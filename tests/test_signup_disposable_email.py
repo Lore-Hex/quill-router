@@ -164,3 +164,11 @@ def test_invite_allows_existing_account_on_disposable_domain() -> None:
 
     assert response.status_code == 200, response.text
     assert STORE.user_is_member(existing.id, workspace.id)
+
+
+@pytest.mark.parametrize("domain", ["mail.cx", "uqu.me", "9k3r.com", "ddker.com"])
+def test_mail_cx_temp_mail_domains_are_disposable(domain: str) -> None:
+    from trusted_router.signup_gate import is_disposable_email
+
+    assert is_disposable_email(f"someone@{domain}")
+    assert is_disposable_email(f"someone@inbox.{domain}")

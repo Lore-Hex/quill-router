@@ -35,6 +35,12 @@ _DISPOSABLE_EMAIL_DOMAINS_PATH = Path(__file__).parent / "data" / "disposable_em
 LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     # 2026-11 stolen-PayPal top-up ring.
     "qtymail.com",
+    # Mail.cx temp-mail service: its site, the domain mail.cx redirects from,
+    # and the domains its web app offers. 2026-11-28 sign-up burst.
+    "mail.cx",
+    "uqu.me",
+    "9k3r.com",
+    "ddker.com",
 })
 
 
@@ -93,11 +99,15 @@ def require_wallet_account_creation(settings: Settings) -> None:
 def starter_credit_for_email(email: str, starter_credit_microdollars: int) -> int:
     """Starter credit a new account with this address receives.
 
-    Hotmail and Outlook addresses (hotmail.com, outlook.com, hotmail.co.uk, ...)
-    receive none: they are free to mint in bulk and carried the 2026-10-14
-    starter-credit farming waves.
+    Only addresses on a ``.com`` domain receive any: throwaway mail services sit
+    on cheap non-.com domains (.me, .cx, .xyz and country codes), and starter
+    credit is a trial, not something every address needs. Hotmail and Outlook
+    addresses (hotmail.com, outlook.com, ...) receive none either: they are free
+    to mint in bulk and carried the 2026-10-14 starter-credit farming waves.
     """
-    domain = email.rsplit("@", 1)[-1].strip().lower()
+    domain = email.rsplit("@", 1)[-1].strip().lower().rstrip(".")
+    if not domain.endswith(".com"):
+        return 0
     if domain.startswith(("hotmail.", "outlook.")):
         return 0
     return starter_credit_microdollars
