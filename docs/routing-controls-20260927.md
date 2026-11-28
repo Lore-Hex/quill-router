@@ -125,14 +125,19 @@ each named case exists:
    `replace`, the strip family, `removeprefix`/`removesuffix` and
    `upper`/`lower` with arguments known in full. Everything else is a part
    not known holding the known text it may contain (a value, an element, a
-   receiver, a separator), the known text around it kept; a str method
-   never removes or changes a part not known; past the bound on renderings
+   receiver, a separator), the known text around it kept; a `%` or
+   `format` field's end is looked for only up to a part not known; a str
+   method never removes or changes a part not known, and keeps as written
+   the known text whose result depends on one; past the bound on renderings
    one rendering keeps every known segment and every word that runs across
    the pieces; and a statement run with a part not known whose known text
    has a write verb is dynamic SQL in any scope;
 3. names, and containers made in the same function, holding the SQL;
-4. augmented assignment, the pieces in source order (a piece in a branch,
-   loop or try may be absent, one in a loop may repeat);
+4. augmented assignment: each binding followed by the pieces that may run
+   after it, in the order they run, an assignment ending the chain before
+   it for the pieces after it in its own block (a piece in a branch, loop,
+   try or with may be absent, and a loop's pieces repeat in body order,
+   twice, then a part not known);
 5. helpers of the same module, when the callee is the helper by every
    binding;
 6. executors by name and through settled aliases, and `getattr` with a
@@ -157,8 +162,15 @@ scanner's docstring and left to code review: user-defined special-method
 adapters it does not see meet the text, namespaces and frames reached from
 another module, callees taken for executors by their names, code outside
 the scan, SQL whose table or limit column arrives from another module
-or from data at run time, and a statement whose known text has no write
-verb made into a write by a part not known.
+or from data at run time, a statement whose known text has no write
+verb made into a write by a part not known, SQL assembled across more
+than one loop repetition, statements whose words form only through
+interactions between parts not known and known text beyond the listed
+cases, a read of a name before later appends to it, and appends to a
+value from another scope (a global in a class body, a nonlocal). The string
+renderer's remaining corners are listed rather than modelled: each review
+round from 15 on found another, and none found a missed code shape this
+repository uses.
 
 The native GoogleSQL checks are `tests/conformance/test_strict_budget_native.py`,
 which CI's spanner-emulator job runs against the Spanner emulator on the

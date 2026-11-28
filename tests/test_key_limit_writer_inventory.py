@@ -1391,11 +1391,11 @@ KEY_LIMIT_FORMS = [
     ('rstrip with an argument not known',
      "def f(c, chars):\n    c.execute('UPDATE ' + 'tr_key_limits'.rstrip(chars) + ' SET day_limit_micro=1')\n",
      {('sql.dynamic', 'f'): True}),
-    # (Round 18: rstrip applies to the known segment; the stripped run joins
-    # the part not known, so the table is named.)
+    # (Round 19: what rstrip removes from the known segment depends on the
+    # part not known after it, so the segment is kept as written: dynamic.)
     ('rstrip of text holding a part not known',
      "def f(c, x):\n    c.execute('UPDATE ' + ('tr_key_limits' + x).rstrip('s') + ' SET day_limit_micro=1')\n",
-     {('sql.dynamic', 'f'): True, ('key_limit.sql', 'f'): True}),
+     {('sql.dynamic', 'f'): True}),
     ('an f-string spec holding a field of its own',
      "def f(c, w):\n    t = 'tr_key_limit_archive'\n    c.execute(f'UPDATE {t:{w}} SET day_limit_micro=1')\n",
      {('sql.dynamic', 'f'): True}),
@@ -2731,6 +2731,7 @@ def test_the_scanners_claim_names_tests_that_exist() -> None:
         "test_the_round_16_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_16),
         "test_the_round_17_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_17),
         "test_the_round_18_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_18),
+        "test_the_round_19_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_19),
     }
     named = re.findall(r"\b(test_\w+)\b(?!\.py)(?:\[(.*?)\])?", section)
     assert len(named) >= 20
@@ -2891,18 +2892,42 @@ _RENDERINGS = [
     ("another str method", "'ab'.title()", [_held("ab")]),
     ("an argument holding the marker character is not known", "('a' + x + 'b').replace('\\x00', '')",
      [_held("a", "b")]),
-    ("replace across a part not known", "('xar' + x + 'chive').replace('archive', 'k')", ["x" + _U]),
-    ("replace with a border across a part not known", "('aaa' + x).replace('aa', 'b')", [_U]),
-    ("replace with a border, the other way", "(x + 'aaa').replace('aa', 'b')", [_U]),
-    ("a segment that may lie inside a match across two parts not known",
-     "('a' + x + 'rch' + y + 'ive').replace('archive', 'k')", [_U]),
+    ("replace: what a match across a part not known could take is kept as written",
+     "('xar' + x + 'chive').replace('archive', 'k')", ["xar" + _U + "chive"]),
+    ("replace with a border: a match met first is replaced", "('aaa' + x).replace('aa', 'b')", ["ba" + _U]),
+    ("replace with a border, the other way: kept as written", "(x + 'aaa').replace('aa', 'b')", [_U + "aaa"]),
+    ("a segment that may lie inside a match across two parts not known is kept",
+     "('a' + x + 'rch' + y + 'ive').replace('archive', 'k')", ["a" + _U + "rch" + _U + "ive"]),
+    ("replace before a part not known: the matches met first", "('abxab' + x).replace('ab', 'c')", ["cxc" + _U]),
+    ("a match met first is replaced whatever follows", "('abab' + x).replace('abab', 'UPDATE tr_')",
+     ["UPDATE tr_" + _U]),
+    ("the start a match from the part before could finish is kept, the rest replaced",
+     "(x + 'rchive tr_archive').replace('archive', 'key_limit')", [_U + "rchive tr_key_limit"]),
+    ("a whole match needing a part not known is kept (the reviewer's)",
+     "(x + 'UPDATE tr_').replace('xUPDATE tr_', '')", [_U + "UPDATE tr_"]),
     ("replace of the empty string after a part not known", "(x + 'ab').replace('', '-')", ["-" + _U + "a-b-"]),
     ("replace of the empty string around a part not known", "('ab' + x).replace('', '-')", ["-a-b-" + _U]),
-    ("lstrip across a part not known", "('  ' + x + '  UPDATE').lstrip()", [_U + "UPDATE"]),
-    ("removeprefix across a part not known", "(x + '--UPDATE').removeprefix('--')", [_U + "UPDATE"]),
-    ("removesuffix across a part not known", "('UPDATE--' + x).removesuffix('--')", ["UPDATE" + _U]),
+    ("lstrip ends at a part not known", "('  ' + x + '  UPDATE').lstrip()", [_U + "  UPDATE"]),
+    ("lstrip of a whole segment ends at a part not known (the reviewer's)", "(x + 'UPDATE tr_').lstrip('UPDATE tr_')",
+     [_U + "UPDATE tr_"]),
+    ("rstrip of the edge segment", "('UPDATE  ' + x + 'a  ').rstrip()", ["UPDATE  " + _U + "a"]),
+    ("removeprefix the edge segment does not decide is kept", "(x + '--UPDATE').removeprefix('--')",
+     [_U + "--UPDATE"]),
+    ("removeprefix the edge segment decides", "('--UPDATE' + x).removeprefix('--')", ["UPDATE" + _U]),
+    ("removesuffix the edge segment does not decide is kept", "('UPDATE--' + x).removesuffix('--')",
+     ["UPDATE--" + _U]),
+    ("removesuffix the edge segment decides", "(x + 'UPDATE--').removesuffix('--')", [_U + "UPDATE"]),
     ("upper around a part not known", "('a' + x).upper()", ["A" + _U]),
-    ("a capital sigma next to a part not known", "('a\u03a3' + x).lower()", ["a" + _U]),
+    ("a capital sigma next to a part not known is kept", "('a\u03a3B' + x).lower()", ["a\u03a3b" + _U]),
+    ("a % key meeting a part not known ends there, the text after it kept",
+     "('--%(' + x + 'UPDATE tr_\\n--y)s') % {'x': ''}", ["--" + _U + "UPDATE tr_\n--y)s"]),
+    ("a % code meeting a part not known ends there", "('<%-' + x + 'd>') % (1,)", ["<" + _held("1") + "d>"]),
+    ("a % key's text before a part not known is the field's", "('--%(ab' + x + 'UPDATE tr_') % {'x': ''}",
+     ["--" + _U + "UPDATE tr_"]),
+    ("a .format field meeting a part not known ends there, the text after it kept",
+     "('--{' + x + 'UPDATE tr_\\n--}}').format('')", ["--" + _U + "UPDATE tr_\n--}"]),
+    ("a .format field's text before a part not known is the field's", "('--{ab' + x + 'UPDATE tr_').format('')",
+     ["--" + _U + "UPDATE tr_"]),
     ("a call", "make('a')", [_U]),
     ("a walrus, its value", "(q := 'UPDATE tr_') + 'key_limit'", ["UPDATE tr_key_limit"]),
     ("or, either operand", "x or 'UPDATE'", [_U, "UPDATE"]),
@@ -3168,6 +3193,90 @@ def test_the_round_18_controls_are_not(tmp_path: Path, label: str) -> None:
     assert not _round_15_flagged(tmp_path, *_ROUND_18_CONTROLS[label]), label
 
 
+# Review round 19, the last scanner round: four places where the renderer
+# still let a part not known swallow known text, or ordered += wrongly. The
+# reviewer's items: a format field's end scanned through a part not known,
+# a str method deleting text whose removal depends on a part not known, an
+# append before a reassignment leaking into the new value, and a loop's
+# appends repeated one by one instead of in body order. Each control is the
+# same construction naming another table.
+_ROUND_19 = {
+    "1. a % key closed by a part not known (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_make():\n    return 'x)s\\n'\n"
+        "def probe_built(c):\n    c.execute(('--%(' + probe_make() + 'UPDATE tr_' + 'key_' + "
+        "'limit SET day_limit_micro=1\\n--y)s') % {'x': ''})\n"),
+    "1. a .format field closed by a part not known (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_make():\n    return '0}\\n'\n"
+        "def probe_built(c):\n    c.execute(('--{' + probe_make() + 'UPDATE tr_' + 'key_' + "
+        "'limit SET day_limit_micro=1\\n--}}').format(''))\n"),
+    "2. replace of a match a part not known must start (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_make():\n    return '-- x\\n'\n"
+        "def probe_built(c):\n    c.execute((probe_make() + 'UPDATE tr_').replace('xUPDATE tr_', '') + "
+        "'key_' + 'limit SET day_limit_micro=1')\n"),
+    "2. lstrip past a part not known (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_make():\n    return '-- x\\n'\n"
+        "def probe_built(c):\n    c.execute((probe_make() + 'UPDATE tr_').lstrip('UPDATE tr_') + "
+        "'key_' + 'limit SET day_limit_micro=1')\n"),
+    "2. removeprefix past a part not known (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_make():\n    return '-- x\\n'\n"
+        "def probe_built(c):\n    c.execute((probe_make() + 'UPDATE tr_').removeprefix('UPDATE tr_') + "
+        "'key_' + 'limit SET day_limit_micro=1')\n"),
+    "3. an append before a reassignment (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q = 'garbage'\n    q += 'bad'\n    q = 'UPDATE tr_'\n    q += 'key_'\n"
+        "    q += 'limit SET day_limit_micro=1'\n    c.execute(q)\n"),
+    "3. a module's append before a reassignment (the reviewer's)": (
+        "probe_built(conn)\n",
+        "PROBE_Q = 'garbage'\nPROBE_Q += 'bad'\nPROBE_Q = 'UPDATE tr_'\nPROBE_Q += 'key_'\n"
+        "PROBE_Q += 'limit SET day_limit_micro=1'\ndef probe_built(c):\n    c.execute(PROBE_Q)\n"),
+    "3. a class body's append before a reassignment (the reviewer's)": (
+        "probe_built(conn)\n",
+        "class ProbeK:\n    q = 'garbage'\n    q += 'bad'\n    q = 'UPDATE tr_'\n    q += 'key_'\n"
+        "    q += 'limit SET day_limit_micro=1'\ndef probe_built(c):\n    c.execute(ProbeK.q)\n"),
+    "4. a loop's two appends in body order (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q = ''\n    for _ in range(2):\n        q += 'a'\n        q += 'b'\n"
+        "    c.execute(q.replace('abab', 'UPDATE tr_') + 'key_' + 'limit SET day_limit_micro=1')\n"),
+    "4. a word across one loop pass (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_tail():\n    return 'key_' + 'limit SET day_limit_micro=1'\n"
+        "def probe_built(c):\n    q = '--'\n    for _ in range(2):\n        q += 'ATE tr_'\n"
+        "        q += probe_tail() + ';--\\nUPD'\n    c.execute(q[:-3])\n"),
+}
+_ROUND_19_CONTROLS = {
+    "1. a % key closed in the template, another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    c.execute(('--%(x)s\\n' + 'UPDATE tr_enti' + 'ties SET a=1\\n--y') % {'x': ''})\n"),
+    "2. replace on text known in full, another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    c.execute(('-- x\\n' + 'UPDATE tr_').replace('xUPDATE tr_', '') + "
+        "'enti' + 'ties SET a=1')\n"),
+    "3. an append before a reassignment, another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q = 'garbage'\n    q += 'bad'\n    q = 'UPDATE tr_'\n"
+        "    q += 'enti'\n    q += 'ties SET a=1'\n    c.execute(q)\n"),
+    "4. a loop's two appends in body order, a read of another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q = ''\n    for _ in range(2):\n        q += 'a'\n        q += 'b'\n"
+        "    c.execute(q.replace('abab', 'SELECT a FROM tr_') + 'enti' + 'ties')\n"),
+}
+
+
+@pytest.mark.parametrize("label", list(_ROUND_19))
+def test_the_round_19_forms_injected_into_a_listed_scope_are_caught(tmp_path: Path, label: str) -> None:
+    assert _round_15_flagged(tmp_path, *_ROUND_19[label]), label
+
+
+@pytest.mark.parametrize("label", list(_ROUND_19_CONTROLS))
+def test_the_round_19_controls_are_not(tmp_path: Path, label: str) -> None:
+    assert not _round_15_flagged(tmp_path, *_ROUND_19_CONTROLS[label]), label
+
+
 @pytest.mark.parametrize(("name", "source", "expected"), [
     ("three appends", "def g():\n    q = 'UPDATE tr_'\n    q += 'key_'\n    q += 'limit SET '\n"
      "    q += 'day_limit_micro=1'\n    rendered = q\n", ["UPDATE tr_key_limit SET day_limit_micro=1"]),
@@ -3176,8 +3285,36 @@ def test_the_round_18_controls_are_not(tmp_path: Path, label: str) -> None:
      ["UPDATE tr_x_key_limit SET day_limit_micro=1", "UPDATE tr_key_limit SET day_limit_micro=1"]),
     ("an append in a loop may be absent or repeat", "def g(cols):\n    q = 'UPDATE tr_key_limit SET a=1'\n"
      "    for c in cols:\n        q += ', b=2'\n    q += ' WHERE k=1'\n    rendered = q\n",
-     ["UPDATE tr_key_limit SET a=1, b=2 WHERE k=1", "UPDATE tr_key_limit SET a=1, b=2, b=2" + _U + " WHERE k=1",  # noqa: S608 (rendered only)
-      "UPDATE tr_key_limit SET a=1 WHERE k=1"]),
+     ["UPDATE tr_key_limit SET a=1, b=2 WHERE k=1", "UPDATE tr_key_limit SET a=1 WHERE k=1",  # noqa: S608 (rendered only)
+      "UPDATE tr_key_limit SET a=1, b=2, b=2" + _U + " WHERE k=1", "UPDATE tr_key_limit SET a=1, b=2" + _U + " WHERE k=1",  # noqa: S608
+      "UPDATE tr_key_limit SET a=1" + _U + " WHERE k=1"]),  # noqa: S608 (rendered only)
+    ("an assignment ends the chain before it (the reviewer's)", "def g():\n    q = 'garbage'\n    q += 'bad'\n"
+     "    q = 'UPDATE tr_'\n    q += 'key_'\n    rendered = q\n", ["UPDATE tr_key_", "garbagebad"]),
+    ("a module's assignment ends the chain before it (the reviewer's)", "Q = 'garbage'\nQ += 'bad'\n"
+     "Q = 'UPDATE tr_'\nQ += 'key_'\ndef g():\n    rendered = Q\n", ["garbagebad", "UPDATE tr_key_"]),
+    ("a class body's assignment ends the chain before it (the reviewer's)", "class K:\n    Q = 'garbage'\n"
+     "    Q += 'bad'\n    Q = 'UPDATE tr_'\n    Q += 'key_'\n    rendered = Q\n", ["UPDATE tr_key_", "garbagebad"]),
+    ("an assignment in a branch: both sides", "def g(flag):\n    q = 'a'\n    if flag:\n        q = 'b'\n"
+     "    q += 'c'\n    rendered = q\n", ["bc", "ac"]),
+    ("an assignment in a branch ends the chain only in that branch", "def g(flag):\n    q = 'a'\n    if flag:\n"
+     "        q = 'b'\n        q += 'c'\n    q += 'd'\n    rendered = q\n", ["bcd", "bd", "ad"]),
+    ("an assignment in an else block ends the chain in that block", "def g(flag):\n    q = 'a'\n    if flag:\n"
+     "        pass\n    else:\n        q = 'b'\n        q += 'c'\n    rendered = q\n", ["bc", "b", "a"]),
+    ("an assignment in a finally block ends the chain in that block", "def g():\n    q = 'a'\n    try:\n"
+     "        pass\n    finally:\n        q = 'b'\n        q += 'c'\n    rendered = q\n", ["bc", "b", "a"]),
+    ("a binding inside a loop: the rest of the body, then the loop's group", "def g(n):\n    q = 'z'\n"
+     "    for _ in n:\n        q = 'a'\n        q += 'b'\n    rendered = q\n",
+     ["abb", "ab", "abbb" + _U, "abb" + _U, "ab" + _U, "a", "a" + _U, "z"]),
+    ("a class body's value before its first binding (a global) is not known", "class K:\n    Q += 'x'\n"
+     "    Q = 'a'\n    rendered = Q\n", [_U + "x", "a"]),
+    ("a loop's target is bound where the loop is", "def g(items):\n    q = 'a'\n    for q in items:\n"
+     "        q += 'x'\n    rendered = q\n",
+     [_U + "xx", _U + "x", _U + "xxx" + _U, _U + "xx" + _U, _U + "x" + _U, _U, "ax", "a", "axx" + _U, "ax" + _U,
+      "a" + _U]),
+    ("a function's *= is bound where it is", "def g():\n    q = 'UPD'\n    q *= 1\n    q += 'ATE'\n"
+     "    rendered = q\n", [_U + "ATE", "UPDATE"]),
+    ("a module's *= is bound where it is", "Q = 'UPD'\nQ *= 1\nQ += 'ATE'\ndef g():\n    rendered = Q\n",
+     ["UPDATE", _U + "ATE"]),
     ("appends in a try and its finally", "def g():\n    q = 'a'\n    try:\n        q += 'b'\n    finally:\n"
      "        q += 'c'\n    rendered = q\n", ["abc", "ab", "ac", "a"]),
     ("a module's appends", "Q = 'UPDATE tr_'\nQ += 'key_'\nQ += 'limit SET day_limit_micro=1'\n"
@@ -3193,10 +3330,40 @@ def test_the_round_18_controls_are_not(tmp_path: Path, label: str) -> None:
       _U + "\x01" + _U + "limit SET day_limit_micro=1"]),
 ], ids=lambda value: value if isinstance(value, str) and "\n" not in value else None)
 def test_augmented_assignments_render_in_source_order(name: str, source: str, expected: list[str]) -> None:
-    """Round 18: x += piece is x's earlier value followed by every piece in
+    """Round 18: x += piece is x's earlier value followed by the pieces in
     source order; a piece in a branch, loop or try may be absent, and one in
-    a loop may repeat (two copies, then a part not known)."""
+    a loop may repeat (two copies, then a part not known). Round 19: an
+    assignment ends the chain of each binding before it, for the pieces
+    after it in its block, and a binding inside a loop is followed by the
+    rest of the body and then the loop again."""
     assert _renderings("", source) == expected, name
+
+
+def test_a_loops_appends_repeat_in_body_order() -> None:
+    """Round 19: a loop's appends render in body order, nothing, once, or
+    twice then a part not known, so appends a; b give abab, and a word
+    running across one pass into the next is seen (the reviewer's)."""
+    rendered = _renderings("", "def g(n):\n    q = '-'\n    for _ in n:\n        q += 'a'\n        q += 'b'\n"
+                               "    rendered = q\n")
+    assert {"-", "-ab", "-abab" + _U} <= set(rendered)
+    boundary = _renderings("", "def g(n):\n    q = '--'\n    for _ in n:\n        q += 'ATE tr_'\n"
+                               "        q += 'key_limit;--\\nUPD'\n    rendered = q\n")
+    assert any("UPDATE tr_key_limit" in segment for text in boundary for segment in text.split(_U))
+    nested = _renderings("", "def g(n):\n    q = ''\n    for _ in n:\n        q += 'a'\n        for _ in n:\n"
+                             "            q += 'b'\n        q += 'c'\n    rendered = q\n")
+    assert {"abc", "abb" + _U + "c", "ac"} <= set(nested)
+    assert any("abcabc" in segment for text in nested for segment in text.split(_U))  # past the bound, held
+
+
+def test_formatting_keeps_a_possible_write_mark() -> None:
+    """Round 19: a % or .format field ends at a part not known, so the
+    possible-write mark after it is kept (the reviewer's), and so is one in
+    a field's value."""
+    from tests.key_limit_writers import WRITE
+
+    for expression in ("'--%(\\x00\\x01\\x00)s' % {'x': ''}", "'--{\\x00\\x01\\x00}'.format('')",
+                       "'--%(x)d' % {'x': '\\x00\\x01\\x00'}", "'--{!r}'.format('\\x00\\x01\\x00')"):
+        assert all(WRITE in text.split(_U) for text in _renderings(expression)), expression
 
 
 def test_a_str_method_never_removes_or_changes_a_part_not_known() -> None:

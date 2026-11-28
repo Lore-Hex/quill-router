@@ -230,10 +230,11 @@ cleared only when what it writes to the table is understood.
   ``#``, a backslash in a quote, a tripled quote or a prefixed literal fails
   closed.
 - Python SQL is rendered exactly only in a plain subset (form 2 below,
-  and _Module._render); ``x += piece`` is the earlier value followed by
-  every piece in source order (form 4). Everything else is a part not
-  known, in place, holding the known text it may contain, the known text
-  around it kept; no known text is dropped and no part not known removed.
+  and _Module._render); ``x += piece`` is each binding of x followed by
+  the pieces that may run after it, in the order they run (form 4).
+  Everything else is a part not known, in place, holding the known text it
+  may contain, the known text around it kept; no known text is dropped and
+  no part not known removed.
   A statement run with a part not known whose known text has a write verb
   (in one known segment) or a possible-write mark is dynamic SQL in any
   scope, and any string holding DML whose target holds a part not known is
@@ -303,20 +304,28 @@ checks that each one exists):
    or a name bound once to a tuple display, the separator between its
    elements). Everything else is a part not known holding the known text it
    may contain: a field with a spec or conversion (its value's text), any
-   other % code or field to its end, with the text after it kept, or a field
-   whose value is not matched (every value's text), a number or bytes (its
-   text), a container, comprehension, loop target, element or slice (the
-   text it is taken from), text * n (none, one, or two copies then a part
-   not known), repr or format of a value, any other str method or one given
-   an argument not known (the receiver's and arguments' text), and join of
-   anything else (the separator and the elements' text); a call of anything
-   else holds nothing. A rendered str method applies to known segments only:
-   a part not known is never removed or changed, and known text an argument
-   could reach across one joins it. Past MAX_RENDERINGS renderings, one
-   keeps the common start and end in place and holds every known segment and
-   every word running across pieces that vary (past MAX_RENDERINGS ** 2 such
-   words, or method calls, a possible-write mark). A statement run with a
-   part not known whose known text has a write verb is dynamic SQL (it fails
+   other % code or field to its end, with the text after it kept (a field's
+   end is looked for only up to a part not known, which may close it: the
+   field ends there, and the text after it is kept), or a
+   field whose value is not matched (every value's text), a number or bytes
+   (its text), a container, comprehension, loop target, element or slice
+   (the text it is taken from), text * n (none, one, or two copies then a
+   part not known), repr or format of a value, any other str method or one
+   given an argument not known (the receiver's and arguments' text), and
+   join of anything else (the separator and the elements' text); a call of
+   anything else holds nothing. A rendered str method applies to known
+   segments only: a part not known is never removed or changed, and known
+   text whose result depends on a part not known is kept as written (a
+   strip ends at the first part not known; removeprefix and removesuffix act
+   only when the edge segment decides them; replace keeps the start of a
+   segment that a match begun in the part before could finish, and replaces
+   the rest exactly, the matches met first; lower keeps a capital sigma).
+   Past MAX_RENDERINGS renderings,
+   one keeps the common start and end in place and holds every known
+   segment and every word running across pieces that vary (past
+   MAX_RENDERINGS ** 2 such words, or method calls, a possible-write mark),
+   and formatting carries such a mark through. A statement run with a part
+   not known whose known text has a write verb is dynamic SQL (it fails
    closed) in any scope.
    test_each_way_to_write_tr_key_limit_is_found[concatenated table
    name | f-string table from a constant | format() SQL | %-formatted SQL |
@@ -341,7 +350,14 @@ checks that each one exists):
    holding a helper's result (the reviewer's) | 3. 64 renderings sharing an
    interior UPDATE (the reviewer's) | 4. replace removing the marker
    character (the reviewer's)],
+   test_the_round_19_forms_injected_into_a_listed_scope_are_caught[1. a %
+   key closed by a part not known (the reviewer's) | 1. a .format field
+   closed by a part not known (the reviewer's) | 2. replace of a match a
+   part not known must start (the reviewer's) | 2. lstrip past a part not
+   known (the reviewer's) | 2. removeprefix past a part not known (the
+   reviewer's)],
    test_each_construction_is_rendered_whole_or_not_known,
+   test_formatting_keeps_a_possible_write_mark,
    test_a_bound_on_renderings_keeps_every_word,
    test_a_str_method_never_removes_or_changes_a_part_not_known,
    test_a_write_with_a_part_not_known_is_dynamic_in_any_scope.
@@ -349,17 +365,34 @@ checks that each one exists):
    test_each_way_to_write_tr_key_limit_is_found[a walrus | an element bound
    and given to a helper | appended to a list given to a helper | put into a
    container through an alias | statements looped over].
-4. Augmented assignment: in a function, a class body or a module, x's
-   earlier value followed by every piece in source order, a piece inside a
-   branch, loop or try possibly absent and one in a loop possibly repeated;
-   an attribute's append, any other value of it followed by the piece, or a
-   part not known followed by it (a possible write when two appends or more
-   hold text). Reads are not ordered against the statements.
+4. Augmented assignment: in a function, a class body or a module, each
+   value x is bound to, followed by the pieces of x += piece that may run
+   after that binding, in the order they run: those after it in source
+   order, and for a binding inside a loop the rest of that loop's body,
+   then the loop again. A piece not directly in the scope's body (inside a
+   branch, loop, try or with) is possibly absent, and a loop's pieces, in
+   body order, are absent, once, or twice then a part not known. An
+   assignment to x (x = ..., x: T = ...) after the binding ends its chain
+   for the pieces after that assignment in its own block, the one place it
+   runs on every path between them; anywhere else (a branch, a try, a loop
+   body seen from after the loop) both sides are kept. The value before a
+   scope's first binding (a module's or class body's name, a function's
+   nonlocal, a name bound nowhere else) is a part not known followed
+   likewise. An attribute's append is any other value of it
+   followed by the piece, or a part not known followed by it (a possible
+   write when two appends or more hold text). Reads are not ordered against
+   the statements: a read sees each chain whole.
    test_each_way_to_write_tr_key_limit_is_found[augmented SQL | conditional
    += | a string built with +=, then run | added with += through an alias],
    test_the_round_18_forms_injected_into_a_listed_scope_are_caught[5. +=
    in source order (the reviewer's) | 5. += with a branch and a loop],
-   test_augmented_assignments_render_in_source_order.
+   test_the_round_19_forms_injected_into_a_listed_scope_are_caught[3. an
+   append before a reassignment (the reviewer's) | 3. a module's append
+   before a reassignment (the reviewer's) | 3. a class body's append before
+   a reassignment (the reviewer's) | 4. a loop's two appends in body order
+   (the reviewer's) | 4. a word across one loop pass (the reviewer's)],
+   test_augmented_assignments_render_in_source_order,
+   test_a_loops_appends_repeat_in_body_order.
 5. Helpers of the same module, the callee being the helper by every
    binding. test_each_way_to_write_tr_key_limit_is_found[a helper of the
    module that changes the statement | a chain of helpers | a helper given
@@ -418,7 +451,10 @@ render), but it makes no promise about other Python constructs: those are
 code review's job, and so are the forms below. Review rounds 2 to 14 each
 found another construct, most of them in the inference of provably builtin
 or in taking a name for what its spelling says; each was closed, and others
-surely remain.
+surely remain. Each round from 15 on found further corners of the string
+renderer, none of them a missed code shape this repository uses; from
+round 19 on, the renderer's remaining corners are listed below rather
+than modelled.
 
 Not modelled (code review covers these):
 
@@ -448,13 +484,29 @@ Not modelled (code review covers these):
   and a cross-module helper whose result runs in a scope that mentions the
   table fails closed (test_a_cross_module_helpers_statement_fails_closed);
 - a statement whose known text has no write verb made into a write by a
-  part not known (an interpolated value carrying SQL, a call's result, or a
-  str method whose arguments are not known rewriting the text): a part not
-  known makes a statement dynamic only when its known text has a write verb;
-  and text a part not known may change is kept as it is written (a str
-  method outside the subset, a field with a spec or conversion, a % or
-  .format field opened inside a part not known), so the known text may hold
-  more than the statement does, never less.
+  part not known (an interpolated value carrying SQL, the result of a call
+  other than str(), repr(), format() and the str methods, which keep their
+  arguments' text, or a str method whose arguments are not known rewriting
+  the text): a part not known makes a statement dynamic only when its known
+  text has a write verb; and text a part not known may change is kept as it
+  is written (a str method outside the subset, a field with a spec or
+  conversion, a % or .format field opened inside a part not known), so the
+  known text may hold more than the statement does, never less;
+- SQL assembled across more than one loop repetition: a loop's pieces are
+  rendered absent, once, or twice in body order, then a part not known, so
+  words that form only across a later pass are not seen;
+- statements whose words form only through interactions between parts not
+  known and known text, beyond the cases above: where a part not known may
+  close a format field, take part in a replace match, or stop a strip or
+  a prefix's removal, the known text it may change is kept as written, and
+  what that text could become instead (replace's new text in place of a
+  match there, a field's text running past the part) is not rendered;
+- a read of x before later pieces are appended to it: each read sees each
+  chain whole, so a statement run from a value partway along a chain is
+  seen only as the whole chain renders it;
+- pieces appended to a value from another scope (a global read by a class
+  body, an enclosing function's name through nonlocal): they follow a part
+  not known, not that scope's values.
 
 api_key entity writers are out of scope by design: whatever writes an entity,
 the mirror changes only through the guarded functions above.
@@ -467,7 +519,7 @@ import builtins
 import hashlib
 import itertools
 import re
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Container, Iterable, Iterator
 from os.path import commonprefix
 from pathlib import Path
 from typing import NamedTuple, cast
@@ -954,6 +1006,8 @@ def _collect(node: ast.AST, found: dict[str, list[ast.AST]], appended: dict[str,
     may be bound to. An ``x += piece`` statement goes to appended (for
     _append_chains), or, when appended is None, its piece to found."""
     def bind(name: str, value: ast.AST) -> None:
+        if getattr(value, "lineno", None) is None:
+            ast.copy_location(value, node)  # a value made here: where it is bound (_append_chains)
         found.setdefault(name, []).append(value)
 
     if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
@@ -1569,13 +1623,13 @@ class _Index:
                 if isinstance(node.op, ast.Add):
                     appended.setdefault(node.target.id, []).append(node)
                 else:
-                    found.setdefault(node.target.id, []).append(ast.Name(id="<parameter>"))
+                    found.setdefault(node.target.id, []).append(ast.copy_location(ast.Name(id="<parameter>"), node))
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     if isinstance(target, ast.Name):
                         found.setdefault(target.id, []).append(node.value)
-        _append_chains(scope, statements, found, appended, parents)
+        _append_chains(statements, found, appended, parents, appended)  # its earlier value may be read
         for name, values in found.items():
             for value in values:
                 self._record(name, value)
@@ -1739,7 +1793,7 @@ class _Module:
                             *([arguments.vararg] if arguments.vararg else []),
                             *([arguments.kwarg] if arguments.kwarg else [])]:
                     found.setdefault(arg.arg, []).append(ast.Name(id="<parameter>"))
-            _append_chains(function, body, found, appended, self.parents)
+            _append_chains(body, found, appended, self.parents, declared)
             for name, kind in declared.items():
                 values = found.pop(name, [])
                 if kind == "nonlocal" and values:
@@ -1779,7 +1833,7 @@ class _Module:
             appended: dict[str, list[ast.AST]] = {}
             for node in _scope_nodes(cls.body):
                 _collect(node, found, appended, self.index.local)
-            _append_chains(cls, cls.body, found, appended, self.parents)
+            _append_chains(cls.body, found, appended, self.parents, appended)  # its earlier value may be read
             self._classes[id(cls)] = found
         return self._classes[id(cls)]
 
@@ -2255,38 +2309,119 @@ def _augmented(node: ast.BinOp) -> ast.BinOp:
 
 
 class _Appended(ast.IfExp):
-    """The piece of an ``x += piece`` statement that may not run (inside a
-    branch, a loop, a try or a with): rendered as the piece or nothing, and,
-    inside a loop, also as two copies then a part not known (it may
-    repeat)."""
+    """What may not run: the piece of an ``x += piece`` statement not
+    directly in its scope's body (inside a branch, a loop, a try or a with),
+    rendered as the piece or nothing; or a loop's pieces in body order,
+    rendered as nothing, once, or twice then a part not known (repeat)."""
 
     def __init__(self, piece: ast.expr, repeat: bool) -> None:
         super().__init__(test=ast.Constant(value=True), body=piece, orelse=ast.Constant(value=""))
         self.repeat = repeat
 
 
-def _append_chains(scope: ast.AST, body: list[ast.stmt] | list[ast.expr], found: dict[str, list[ast.AST]],
-                   appended: dict[str, list[ast.AST]], parents: dict[int, ast.AST]) -> None:
+_LOOPS = (ast.For, ast.AsyncFor, ast.While)
+_FAR = (1 << 62, 0)
+
+
+def _position(node: ast.AST) -> tuple[int, int]:
+    """Where a node starts; a node made here without one (a parameter, the
+    value before a scope's first binding) is before every statement."""
+    return getattr(node, "lineno", None) or 0, getattr(node, "col_offset", None) or 0
+
+
+def _end(node: ast.AST) -> tuple[int, int]:
+    return getattr(node, "end_lineno", None) or 0, getattr(node, "end_col_offset", None) or 0
+
+
+def _block_end(statement: ast.AST, parents: dict[int, ast.AST]) -> tuple[int, int]:
+    """Where the block holding a statement ends (its own end if none is found)."""
+    holder = parents.get(id(statement))
+    for field in ("body", "orelse", "finalbody"):
+        block = getattr(holder, field, None)
+        if isinstance(block, list) and any(item is statement for item in block):
+            return _end(block[-1])
+    return _end(statement)
+
+
+def _append_chains(body: list[ast.stmt] | list[ast.expr], found: dict[str, list[ast.AST]],
+                   appended: dict[str, list[ast.AST]], parents: dict[int, ast.AST],
+                   outside: Container[str]) -> None:
     """x += piece in one scope's body (a function's, a class's or a
-    module's): each earlier value of x followed by every piece in source
-    order. A piece whose statement is not directly in the body may be absent
-    (_Appended), and one inside a loop may repeat. Reads are not ordered
-    against the statements: each read sees the value after all of them."""
+    module's): each value x is bound to, followed by the pieces that may run
+    after that binding, in the order they run (_after), except a piece after
+    an assignment to x (x = ..., x: T = ...) made after the binding, earlier
+    in the piece's block: that assignment runs on every path between them,
+    ending the binding's chain. A name in outside (a module's or a class
+    body's, or a function's global or nonlocal: its value before the scope
+    binds it may be read), or with no other binding, also has a value not
+    known before every statement, followed so. Reads are not ordered
+    against the statements: each read sees every chain whole."""
     direct = {id(statement) for statement in body}
+    loops: list[ast.AST] = sorted((node for node in _scope_nodes(body) if isinstance(node, _LOOPS)), key=_position)
     for name, statements in appended.items():
-        chain: ast.expr | None = None
-        for statement in sorted(statements, key=lambda node: (getattr(node, "lineno", 0),
-                                                               getattr(node, "col_offset", 0))):
-            piece = cast(ast.AugAssign, statement).value
-            part: ast.expr = piece
-            if id(statement) not in direct:
-                part = _Appended(piece, _inside_loop(statement, scope, parents))
-            chain = part if chain is None else ast.BinOp(left=chain, op=ast.Add(), right=part)
-        if chain is None:
+        assignments = [(holder, _block_end(holder, parents)) for value in found.get(name, [])
+                       if isinstance(holder := parents.get(id(value)), (ast.Assign, ast.AnnAssign))]
+        bases = list(found.get(name, []))
+        earliest = ast.Name(id="<parameter>")
+        if name in outside or not bases:
+            bases.insert(0, earliest)
+        chains: list[ast.AST] = []
+        for base in bases:
+            at = _position(base)  # a value is bound where it is written, or where it was placed (_collect)
+            pieces = [piece for piece in statements if not any(
+                _position(assignment) > at and _end(assignment) < _position(piece) <= block_end
+                for assignment, block_end in assignments)]
+            parts = _after(at, pieces, loops, direct)
+            if parts:
+                chains.append(_augmented(ast.BinOp(left=cast(ast.expr, base), op=ast.Add(), right=_sequence(parts))))
+            elif base is not earliest:
+                chains.append(base)
+        found[name] = chains
+
+
+def _after(at: tuple[int, int], pieces: list[ast.AST], loops: list[ast.AST], direct: set[int]) -> list[ast.expr]:
+    """The parts that may run after a binding at a position, in order: for
+    each loop around it, innermost first, the rest of that loop's body then
+    the loop's group (a later pass runs all of it); then what follows."""
+    parts: list[ast.expr] = []
+    start = at
+    for loop in reversed([loop for loop in loops if _position(loop) <= at <= _end(loop)]):
+        parts += _run(start, _end(loop), pieces, loops, direct) + _group(loop, pieces, loops, direct)
+        start = _end(loop)
+    return parts + _run(start, _FAR, pieces, loops, direct)
+
+
+def _run(start: tuple[int, int], stop: tuple[int, int], pieces: list[ast.AST], loops: list[ast.AST],
+         direct: set[int]) -> list[ast.expr]:
+    """The parts between two positions in source order: each piece (one not
+    directly in the scope's body possibly absent), and each loop as its
+    group."""
+    parts: list[ast.expr] = []
+    reached = start
+    for node in sorted([*pieces, *loops], key=_position):
+        if not reached < _position(node) <= stop:
             continue
-        bases = found.get(name) or [ast.Name(id="<parameter>")]
-        found[name] = [_augmented(ast.BinOp(left=cast(ast.expr, base), op=ast.Add(), right=chain))
-                       for base in bases]
+        if isinstance(node, _LOOPS):
+            parts += _group(node, pieces, loops, direct)
+            reached = _end(node)
+        else:
+            piece = cast(ast.AugAssign, node).value
+            parts.append(piece if id(node) in direct else _Appended(piece, False))
+    return parts
+
+
+def _group(loop: ast.AST, pieces: list[ast.AST], loops: list[ast.AST], direct: set[int]) -> list[ast.expr]:
+    """A loop's pieces in body order (its inner loops as their groups):
+    nothing, once, or twice then a part not known."""
+    inside = _run(_position(loop), _end(loop), pieces, loops, direct)
+    return [_Appended(_sequence(inside), True)] if inside else []
+
+
+def _sequence(parts: list[ast.expr]) -> ast.expr:
+    chain = parts[0]
+    for part in parts[1:]:
+        chain = ast.BinOp(left=chain, op=ast.Add(), right=part)
+    return chain
 
 
 class _Earlier(ast.expr):
@@ -2305,15 +2440,6 @@ def _attribute_append(attr: str, piece: ast.expr) -> ast.BinOp:
     node = ast.BinOp(left=_Earlier(attr), op=ast.Add(), right=piece)
     node.appended = True  # type: ignore[attr-defined]
     return node
-
-
-def _inside_loop(node: ast.AST, scope: ast.AST, parents: dict[int, ast.AST]) -> bool:
-    current = parents.get(id(node))
-    while current is not None and current is not scope:
-        if isinstance(current, (ast.For, ast.AsyncFor, ast.While)):
-            return True
-        current = parents.get(id(current))
-    return False
 
 
 def _percent_fields(template: str) -> list[str | tuple[str, str]]:
@@ -2354,11 +2480,16 @@ def _percent_end(template: str, start: int) -> int:
     """Where a % field ends, read only for its extent: a mapping key in
     balanced parentheses, flags, a width, a precision, a length modifier
     and one conversion character. A field cut short (the template cannot
-    run) is the % alone."""
+    run) is the % alone. A part not known stops a mapping key's scan: the
+    field runs to it, and the part and the text after it are kept (the part
+    may close the key). One where the conversion character would be ends
+    the field, which is itself a part not known."""
     j = start + 1
     if template.startswith("(", j):
         depth, j = 1, j + 1
         while j < len(template) and depth:
+            if template[j] == UNKNOWN:
+                return j
             depth += {"(": 1, ")": -1}.get(template[j], 0)
             j += 1
         if depth:
@@ -2371,8 +2502,9 @@ def _format_fields(template: str) -> list[str | tuple[str, str]]:
     """A .format template's literal text and subset fields (("", "auto"),
     ("0", "index"), ("name", "name")); any other field, or a brace outside
     one, is one field not known (("?", "")) to its matching brace, a brace
-    never matched (the template cannot run) only itself. The literal text
-    after any field is kept."""
+    never matched (the template cannot run) only itself, and a field that
+    meets a part not known first only up to that part (which may close
+    it). The literal text after any field, and that part, are kept."""
     tokens: list[str | tuple[str, str]] = []
     literal: list[str] = []
     i = 0
@@ -2394,12 +2526,12 @@ def _format_fields(template: str) -> list[str | tuple[str, str]]:
             i += 1
             continue
         depth, j = 1, i + 1
-        while j < len(template) and depth:
+        while j < len(template) and depth and template[j] != UNKNOWN:
             depth += {"{": 1, "}": -1}.get(template[j], 0)
             j += 1
         if depth:
             tokens.append(("?", ""))
-            i += 1
+            i = j if template[j:j + 1] == UNKNOWN else i + 1
             continue
         content = template[i + 1:j - 1]
         if content == "":
@@ -2459,8 +2591,12 @@ def _apply(text: str, method: str, arguments: tuple[str, ...]) -> str:
     """A rendered str method on one rendering. Without a part not known it
     is Python's own. With one, it applies to the known segments only: each
     part not known stays where it is and as it is (a method never removes
-    or changes one), and known text the arguments could reach across a part
-    not known joins that part."""
+    or changes one), and known text whose result depends on a part not
+    known is kept as written: a strip ends at the first part not known,
+    removeprefix and removesuffix act only when the edge segment decides
+    them, replace keeps the start of a segment that a match begun in the
+    part before could finish (_replace_segments), and lower keeps a capital
+    sigma (its neighbours decide it)."""
     if UNKNOWN not in text:
         return cast(str, getattr(text, method)(*arguments))
     segments = text.split(UNKNOWN)
@@ -2469,98 +2605,50 @@ def _apply(text: str, method: str, arguments: tuple[str, ...]) -> str:
     if method in ("upper", "lower"):
         for i, segment in enumerate(segments):
             if not fixed[i]:
-                # lower() reads a capital sigma's neighbours: next to a part
-                # not known it is not known.
                 parts = segment.split("\u03a3") if method == "lower" else [segment]
-                out[i] = UNKNOWN.join(getattr(part, method)() for part in parts)
+                out[i] = "\u03a3".join(getattr(part, method)() for part in parts)
     elif method in ("strip", "lstrip", "rstrip"):
         chars = arguments[0] if arguments else None
         if method != "rstrip":
-            _strip_edge(out, fixed, chars, range(len(out)), str.lstrip)
+            out[0] = out[0].lstrip(chars)
         if method != "lstrip":
-            _strip_edge(out, fixed, chars, range(len(out) - 1, -1, -1), str.rstrip)
+            out[-1] = out[-1].rstrip(chars)
     elif method == "removeprefix":
-        out = _remove_prefix(out, fixed, arguments[0])
+        out[0] = out[0].removeprefix(arguments[0])
     elif method == "removesuffix":
-        reverse = _remove_prefix([segment[::-1] for segment in reversed(out)], fixed[::-1], arguments[0][::-1])
-        out = [segment[::-1] for segment in reversed(reverse)]
+        out[-1] = out[-1].removesuffix(arguments[0])
     else:
         out = _replace_segments(out, fixed, arguments[0], arguments[1])
     return _collapse(UNKNOWN.join(out))
 
 
-def _strip_edge(out: list[str], fixed: list[bool], chars: str | None, order: Iterable[int],
-                strip: Callable[[str, str | None], str]) -> None:
-    """Strip one end: a segment stripped to nothing lets the part not known
-    after it be stripped too, so the next segment's run of stripped
-    characters joins that part."""
-    for i in order:
-        if fixed[i]:
-            continue
-        out[i] = strip(out[i], chars)
-        if out[i]:
-            return
-
-
-def _remove_prefix(out: list[str], fixed: list[bool], prefix: str) -> list[str]:
-    """removeprefix on segments: exact when the first segment decides it;
-    otherwise each segment the prefix could reach (it starts before
-    len(prefix), the parts not known empty) loses to the part before it its
-    longest start that occurs in the prefix."""
-    out = list(out)
-    first = out[0]
-    if not prefix or (first and not first.startswith(prefix) and not prefix.startswith(first)):
-        return out
-    if first.startswith(prefix):
-        out[0] = first[len(prefix):]
-        return out
-    reach = 0
-    for i, segment in enumerate(list(out)):
-        if reach >= len(prefix):
-            break
-        if fixed[i]:
-            continue
-        cut = 0
-        while cut < len(segment) and segment[:cut + 1] in prefix:
-            cut += 1
-        out[i] = segment[cut:]
-        reach += len(segment)
-    return out
-
-
 def _replace_segments(out: list[str], fixed: list[bool], old: str, new: str) -> list[str]:
     """replace on segments. With old empty, new goes before each character
-    and at the end: exact. Otherwise a match may run across a part not
-    known: a segment that could lie inside one joins it whole, and a
-    segment's start (end) that could finish (begin) one joins the part
-    before (after) it, with every match overlapping that run (one with a
-    border shifts the next). The rest is replaced exactly."""
+    and at the end: exact. Otherwise a match begun in the part not known
+    before a segment may end in it: the segment's start that could finish
+    one, with every match overlapping that run (one with a border shifts
+    the next), is kept as written. From there it is replaced exactly:
+    Python's scan is left to right, so a match met first is replaced
+    whatever follows, and text after the last match (perhaps the start of a
+    match that runs into the part after) is left as written."""
     out = list(out)
     if old == "":
         for i, segment in enumerate(out):
             if not fixed[i]:
                 out[i] = (new if i == 0 else "") + "".join(char + new for char in segment)
         return out
-    width, last = len(old), len(out) - 1
+    width = len(old)
     for i, segment in enumerate(list(out)):
-        if fixed[i] or not segment:
+        if fixed[i]:
             continue
-        before, after = i > 0, i < last
-        if before and after and segment in old:
-            out[i] = ""
-            continue
-        reach = range(1, min(len(segment), width - 1) + 1)
-        head = max((k for k in reach if old.endswith(segment[:k])), default=0) if before else 0
-        tail = max((k for k in reach if old.startswith(segment[-k:])), default=0) if after else 0
-        if head or tail:
-            starts = [p for p in range(len(segment) - width + 1) if segment.startswith(old, p)]
-            for p in starts:
-                if head and p < head:
+        head = 0
+        if i > 0:
+            head = max((k for k in range(1, min(len(segment), width - 1) + 1) if old.endswith(segment[:k])),
+                       default=0)
+            for p in range(len(segment) - width + 1):
+                if p < head and segment.startswith(old, p):
                     head = max(head, p + width)
-            for p in reversed(starts):
-                if tail and p + width > len(segment) - tail:
-                    tail = max(tail, len(segment) - p)
-        out[i] = "" if head + tail >= len(segment) else segment[head:len(segment) - tail].replace(old, new)
+        out[i] = segment[:head] + segment[head:].replace(old, new)
     return out
 
 
