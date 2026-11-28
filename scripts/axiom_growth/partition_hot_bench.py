@@ -14,20 +14,31 @@ from scripts.axiom_growth.partition_store import Transaction
 from scripts.axiom_growth.runtime import INGEST_BATCH
 
 
-def run(store, target, arrival, *, linked=False, progress=False, bisect=True):
+def run(store, target, arrival, *, linked=False, progress=False, bisect=True, wire=None):
     ws = model.digest("one-synthetic-workspace")
     start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
     done, batch, began = 0, arrival, time.monotonic()
+    step = 0
     visitor = model.digest('qualification-visitor')
     facts = [model.project_event({'event': 'acquisition.signup_completed', '_time': start.isoformat(),
              'workspace_fingerprint': ws, 'account_fingerprint': model.digest('qa-account'),
              'anonymous_fingerprint': visitor, 'utm_source': 'synthetic'}, source='axiom')] if linked else []
     if facts:
         tx = Transaction(store)
-        inc.project(tx, [('fact', facts[0]['event_id'], facts[0])], start)
+        seed = [('fact', facts[0]['event_id'], facts[0])]
+        delta = inc.project(tx, wire.source(step, seed) if wire else seed, start)
+        if wire:
+            expected = {r['event_id']:r for r in [*facts, *model.build_journeys(facts, [], start)]}
+            if delta != expected:
+                raise AssertionError('incorrect seed')
+            tx.stage_delivery([list(delta.values())])
         tx.commit({})
+        if wire:
+            wire.drain(store, step, delta)
     first = None
     while done < target:
+        step += 1
+        cycle_start = time.monotonic()
         count = min(batch, target - done)
         rows = []
         for i in range(done, done + count):
@@ -56,7 +67,7 @@ def run(store, target, arrival, *, linked=False, progress=False, bisect=True):
         tx = Transaction(store)
         try:
             end = start + dt.timedelta(days=7, seconds=done)
-            delta = inc.project(tx, rows, end)
+            delta = inc.project(tx, wire.source(step, rows) if wire else rows, end)
             reference = [dict(row) for _, _, row in rows]
             journeys = model.build_journeys(facts, reference, end)
             if journeys:
@@ -95,19 +106,24 @@ def run(store, target, arrival, *, linked=False, progress=False, bisect=True):
                     raise AssertionError("corrupt or duplicate delivery")
                 delivered.add(r["event_id"])
 
-        Transaction(store).drain(accept)
-        if delivered != set(delta):
+        if wire:
+            wire.drain(store, step, delta)
+        else:
+            Transaction(store).drain(accept)
+        if not wire and delivered != set(delta):
             raise AssertionError("incomplete delivery")
         done += count
         first = first or rows[0]
         if progress:
             print(json.dumps({'retained': done, 'batch': count, 'object_ops':tx.ops, 'logical_bytes':tx.transferred,
+                              'cycle_seconds': round(time.monotonic()-cycle_start, 3),
                               'seconds': round(time.monotonic()-began, 2)}), flush=True)
     kind, key, old = first
     corrected = {**old, 'input_tokens': 507}
     end = start + dt.timedelta(days=7, seconds=done+1)
     tx = Transaction(store)
-    delta = inc.project(tx, [(kind, key, corrected)], end)
+    fix = [(kind, key, corrected)]
+    delta = inc.project(tx, wire.source(step+1, fix) if wire else fix, end)
     copy = dict(corrected)
     journeys = model.build_journeys(facts, [copy], end)
     if journeys:
@@ -119,9 +135,12 @@ def run(store, target, arrival, *, linked=False, progress=False, bisect=True):
     tx.stage_delivery([list(delta.values())])
     tx.commit({'usage': end.isoformat()})
     delivered = []
-    Transaction(store).drain(delivered.extend)
-    if len(delivered) != len(expected) or {r['event_id']:r for r in delivered} != expected:
-        raise AssertionError('oldest correction was not delivered exactly')
+    if wire:
+        wire.drain(store, step+1, expected)
+    else:
+        Transaction(store).drain(delivered.extend)
+        if len(delivered) != len(expected) or {r['event_id']:r for r in delivered} != expected:
+            raise AssertionError('oldest correction was not delivered exactly')
     replay = Transaction(store)
     try:
         if inc.project(replay, [(kind, key, corrected)], end):

@@ -6,6 +6,7 @@ import pytest
 
 from scripts.axiom_growth import partition_e2e as bench
 from scripts.axiom_growth import partition_hot_bench as hot
+from scripts.axiom_growth import partition_hot_e2e as hot_cloud
 from scripts.axiom_growth import partition_soak as soak
 from scripts.axiom_growth.partition_bench import LocalObjects
 
@@ -137,6 +138,33 @@ def test_hot_workspace_bisects_to_one_and_preserves_last_commit(tmp_path, monkey
         result = hot.run(db, 20, 4)
         assert result["last_committed"] == 9 and result["rejected_new_rows"] == 1
         assert result["unchanged_root"] and "fanout" in result["error"]
+    finally:
+        db.db.close()
+
+
+def test_linked_cloud_harness_reads_every_committed_body(tmp_path):
+    class Dataset:
+        def __init__(self):
+            self.stages = {}
+
+        def write(self, stage, step, start, values):
+            rows = self.stages.setdefault((stage, step), [])
+            assert start == len(rows)
+            rows.extend(values)
+
+        def read(self, stage, step, count):
+            rows = self.stages[stage, step]
+            assert len(rows) == count
+            return iter(rows)
+
+    db = LocalObjects(tmp_path / 'linked.db')
+    try:
+        wire = hot_cloud.Wire(Dataset())
+        result = hot.run(db, 20, 4, linked=True, bisect=False, wire=wire)
+        assert result['oldest_correction_exact'] == 2 and result['unchanged_replay_outputs'] == 0
+        # One signup, twenty usage sources and one correction. Destination also
+        # contains a seed journey, five changed journey totals and its correction.
+        assert wire.source_count == 22 and wire.delivered == 29
     finally:
         db.db.close()
 

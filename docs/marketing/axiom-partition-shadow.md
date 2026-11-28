@@ -93,6 +93,14 @@ store and committed delivery locally. On a guard failure it bisects the input
 until even one new row cannot commit; check the previous root remains intact.
 This is a retained-state admission test, not a measurement of cloud latency.
 
+For a networked linked-workspace run, use
+`python -m scripts.axiom_growth.partition_hot_e2e --live-isolated --scale 10`
+or `--scale 100`. It sends the signup and every usage source through the
+synthetic Axiom dataset, persists actual private GCS state, drains the outbox
+to the isolated destination and reads back every row and journey total. The
+last step corrects the oldest usage row and verifies its exact new total and
+empty replay. Tokens and retention match the distributed qualification.
+
 The linked-workspace run checks delivered rows against the ordinary journey
 projector, updates the oldest usage row at the end, verifies the resulting
 lifetime calls/tokens and requires an unchanged replay to produce no output.
