@@ -1,0 +1,161 @@
+# Growth export scale qualification
+
+The five-minute growth job remains the only Axiom writer. Never point the
+partition shadow at the marketing ingestion token, Spanner, or the live lock.
+
+The shadow opens a single generation of the committed legacy checkpoint. Every
+run it checks all projected acquisition/usage hashes for today and yesterday,
+changes only dirty slots, reads changed slots back before committing, and
+scrubs one sixteenth of unchanged slots. It separately selects four rotating
+source keys, follows their entire retained visitor/account/workspace graph, and
+independently reprojects facts, usage and journeys in memory against the
+legacy hashes. The first check verifies storage fidelity; only the second
+checks projection logic. Nothing but stable IDs, digests and cursors is written
+to the shadow bucket. A source-generation race or resource bound fails closed.
+
+The verifier also selects matched and unmatched daily usage when available.
+It discards saved billing labels, follows the commercial owner's acquisition
+history even if the caller is someone else, and reconstructs attribution using
+the committed directory. Logs distinguish a successful directory read from a
+stale cached one and report how many usage and ownership links were checked.
+This is independent computation, **not** an independent upstream collector:
+the checkpoint still supplies the directory. An agreement is not a promotion
+receipt for the entire directory, the gateway, or the full history.
+
+The primary records `checkpoint_pack_ms` alongside its existing byte and
+utilization limits. Normalized records and digest batches use the fast JSON
+encoder in bounded pieces. The legacy serialized JSON and restore format are
+unchanged. Shorter write time does not increase the stored-state ceiling.
+
+Immutable pages and a single generation-matched root isolate competing
+writers; a committed outbox is drained before a later generation can advance.
+Acknowledgement loss may duplicate a physical row, but never changes its stable
+ID, body or exported timestamp. A candidate is invisible to delivery. These
+are v2 contracts; they do not change v1's existing publication ordering.
+
+## Start the shadow
+
+1. Require a normal green main release of the growth worker image containing
+   the shadow entry point. Record its Artifact Registry digest from
+   **Deploy marketing analytics worker**. Keep both live collector flags.
+2. Use the isolated Terraform root in `ops/growth-partition-shadow` with that image:
+   `terraform init`, `terraform plan -var verified_image=REGISTRY@sha256:DIGEST -out=shadow.plan`.
+   Inspect the saved plan; no IAM policy replacement or changes to the live
+   worker, its token, its scheduler, or its retention are expected. Apply only
+   the reviewed plan using a deployment-capable identity.
+3. Verify advancing `growth.partition_shadow_verified` receipts with nonzero
+   checked rows, source generation, and component projection count. Startup
+   after a long gap or a new ISO week bootstraps a hash-only namespace.
+   Twenty-one-day lifecycle expiry applies only to the separate shadow bucket.
+   A stale legacy source is not a successful soak, even if hashes agree.
+4. To stop, pause only the shadow scheduler. The live job does not consume its
+   manifest or any of its data. No Axiom rollback is necessary in shadow mode.
+
+## Load and promotion gates
+
+### Compact the live checkpoint without switching writers
+
+The live worker can read and preserve either physical format. Inline is the
+original JSON map. Compact stores one 32-byte digest per retained event/usage
+row in source order, plus explicit ID/digest pairs for every remaining
+projection. A checksum binds each value to its ID. Both formats are one
+generation-matched, self-contained object. There are no external index objects
+to expire, no new IAM and no changes to retention or source cursors.
+
+Deploy the dual reader to the writer and the separate verifier first. Confirm
+both jobs' digests, no old execution in flight, successful scheduled parity and
+current Axiom receipts. Run the release-matched repair CLI for future repairs.
+On the production growth job invoke:
+
+```sh
+gcloud run jobs execute trusted-router-growth-sync --project=quill-cloud-proxy \
+  --region=us-central1 --args=-m,scripts.axiom_growth.checkpoint_migrate,verify --wait
+```
+
+`verify` round-trips the actual candidate through gzip and checks a logical
+digest covering every field and ID/hash pair without writing. Inspect its
+receipt first. With `compact`, the converter acquires the export lease,
+CAS-writes and reads back the new bytes, restores and reads back the *original
+bytes*, then reapplies and reads back the same verified candidate. If the lease
+is busy or a generation changed, retry between scheduled runs; never force a
+write. Confirm two subsequent scheduled commits report compact format and
+advancing Axiom and parity receipts. An older reader cannot treat a compact
+checkpoint as an empty index: the old top-level watermark is absent.
+
+Rollback software to a known dual-reader image. To restore the legacy format,
+use `inline` on that image and verify scheduled commits before deploying any
+older image. This re-encodes the **latest** state; never restore a stale
+generation over newer activity. If the current data no longer fits the original
+limits, inline conversion refuses before writing; keep the compatible reader.
+On a process crash or uncertain upload outcome the lease expires and the
+compatible reader can use either committed format. This bridge reduces
+serialized storage, not the number of retained rows or the live working set;
+it does not qualify the partitioned writer.
+
+### Restore the full projection index
+
+After the verified release, run this as a separate execution of the verifier:
+
+```sh
+gcloud run jobs execute trusted-router-growth-partition-shadow --region=us-central1 \
+  --project=quill-cloud-proxy --args=-m,scripts.axiom_growth.partition_backfill --wait
+```
+
+The first invocation freezes **only** the ID/digest pairs of one fresh, committed
+checkpoint. Four further executions write its 256 key prefixes and four read
+them back using fresh transactions, checking every digest, filter, prefix and
+count. Rerun the same command until `growth.partition_restore_progress` says
+`phase=complete`. A retry resumes at the last durable root, not today's source
+generation. A completed run does not rewrite the index. The UTC ISO week
+selects an isolated namespace; a week boundary starts a new drill. It uses the
+existing private bucket's 21-day expiry and requires no new IAM or schedule.
+The normal parity job and Axiom writer never read this state. This tests the
+projection index, not the original event bodies, identity edges, or delivery.
+
+Run `python -m scripts.axiom_growth.partition_bench --scale 10` and `--scale 100`.
+This seeds every history row locally, then exercises 12 update/commit/drain
+cycles, including compaction. It measures the transport, not Axiom, ClickHouse,
+HTTP latencies, or full identity fanout. Synthetic data only.
+
+Before making v2 authoritative, require 72 hours of matching, advancing
+production shadow evidence, all independent collector cursors, complete
+projection parity (including current commercial ownership, gateway recovery
+and expiration), a bounded resumable initial backfill, and a full five-minute
+source-to-delivery workload at target. Require p95 <210s and RSS <1.5 GiB in a
+2 GiB container. Exercise crash/replay, conflict, tombstones, stale-writer
+fencing and a compensating *visible* rollback against an isolated destination.
+A current billing-owner directory carried by the legacy checkpoint is not an
+independently advancing billing collector. A successful hash mirror or local
+benchmark is not permission to cut over.
+
+### November 28 transport receipt
+
+The busiest of 48 recent production cycles changed 73 projected rows. On a
+local disk-backed object adapter, with synthetic payloads and mocked final
+receipts, 12 update/commit/drain cycles including forced compaction measured:
+
+| Retained rows | Changes / cycle | p95 | Peak process RSS | Max logical compressed bytes / cycle |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,886,940 | 730 | 0.53 s | 67.9 MiB | 1,760,381 |
+| 18,869,400 | 7,300 | 1.35 s | 146.8 MiB | 17,282,014 |
+
+RSS includes seeding. Time excludes seeding. These are not production timings
+or a 100x end-to-end result.
+
+An additional adversarial qualification sent 7,300 independent signups
+(7,300 visitors, accounts and workspaces), then corrected every signup. The
+unpacked index hit the 2,048-operation guard at only 730 signups. Packed
+immutable pages committed 14,600 output changes in 8 object operations for
+the first burst (2.18s) and 12 for the corrections (2.79s); identical limits,
+local adapter, no production calls. This test does not emulate a cold read of
+millions of unrelated pre-existing identity links.
+
+Run `python -m scripts.axiom_growth.partition_bench --scale 100 --mode independent-signups`
+for repeated cold cohorts. Before the negative lookup fix the fifth cohort
+hit the 96 MiB transaction I/O guard. Index layers now contain a negative
+membership filter bound to the immutable page digest. A possible match, or a
+legacy layer with no filter, always consults the actual page. Verified packs
+evicted from the RAM cache can be reread from a private execution-local
+temporary file, bounded by the original transfer budget. On Cloud Run this
+scratch space counts toward the container memory limit. It is not persistent
+state or an alternative to measuring production memory.

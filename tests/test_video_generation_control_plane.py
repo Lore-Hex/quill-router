@@ -6,6 +6,7 @@ from dataclasses import asdict
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.provider_holds import committed_route_taken_down
 from tests.video_vehicles import archived_video_routes  # noqa: F401 - fixture
 from trusted_router.catalog import (
     MODELS,
@@ -18,7 +19,10 @@ from trusted_router.catalog import (
 from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
 from trusted_router.config import Settings
-from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+from trusted_router.provider_contracts import (
+    PREPAID_PROVIDER_HOLD_REASONS,
+    provider_model_operator_held,
+)
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.routing import video_route_endpoint_candidates
 from trusted_router.security import lookup_hash_api_key
@@ -122,10 +126,12 @@ def _manifest_dark_routes() -> set[tuple[str, str]]:
     return dark
 
 
+@pytest.mark.catalog_as_built
 def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     # The launch routes are an explicit list. One leaves the catalog only when
     # its own provider's committed manifest marks the row dark, or the
-    # operator explicitly holds that provider's managed billing routes.
+    # operator explicitly holds that provider's managed billing routes or
+    # that one route (xAI video under ZDR).
     dark = _manifest_dark_routes()
     for model_id in VIDEO_MODELS:
         model = MODELS[model_id]
@@ -140,6 +146,7 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
             host for host in hosts
             if (host, model_id) not in dark and not provider_model_retired(host, model_id)
             and host not in PREPAID_PROVIDER_HOLD_REASONS
+            and not provider_model_operator_held(host, model_id)
             and not closed_weight_route_disallowed(host, model_id)
         ]
         assert [endpoint.provider for endpoint in endpoints] == expected
@@ -159,6 +166,7 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     assert MODELS["minimax/h3-max"].input_modalities == ("text", "image")
 
 
+@pytest.mark.catalog_as_built
 def test_closed_video_models_route_only_through_their_makers() -> None:
     for model_id in ("openai/sora-2", "openai/sora-2-pro"):
         direct = endpoint_for_id(f"{model_id}@openai/prepaid")
@@ -174,8 +182,12 @@ def test_closed_video_models_route_only_through_their_makers() -> None:
     # Seedance routes only through BytePlus, Runway only through Runway, and
     # MiniMax Hailuo (Venice, Atlas Cloud, fal) has no first-party route.
     # An operator hold on BytePlus leaves Seedance with no route at all.
-    seedance_hosts = [] if "byteplus" in PREPAID_PROVIDER_HOLD_REASONS else ["byteplus"]
+    # So does the hourly refresh taking BytePlus's row for the model down.
     for model_id in ("bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast"):
+        seedance_hosts = [] if (
+            "byteplus" in PREPAID_PROVIDER_HOLD_REASONS
+            or committed_route_taken_down(f"{model_id}@byteplus/prepaid")
+        ) else ["byteplus"]
         assert [endpoint.provider for endpoint in endpoints_for_model(model_id)] == seedance_hosts
         assert MODELS[model_id].prepaid_available is bool(seedance_hosts)
     assert [endpoint.provider for endpoint in endpoints_for_model("runway/gen-4.5")] == ["runway"]

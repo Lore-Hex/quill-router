@@ -502,10 +502,11 @@ class CatalogInputs:
         evidence_path = Path(provider_ranking.__file__).with_name("data") / (
             "provider_routing_evidence.json"
         )
+        rerank_ids = {model.id for model in MODELS.values() if model.supports_rerank}
         return cls(
             providers=dict(catalog_data.PROVIDERS),
-            models=tuple(MODELS.values()),
-            endpoints=tuple(MODEL_ENDPOINTS.values()),
+            models=tuple(model for model in MODELS.values() if model.id not in rerank_ids),
+            endpoints=tuple(endpoint for endpoint in MODEL_ENDPOINTS.values() if endpoint.model_id not in rerank_ids),
             requested_models=requested,
             catalog_resolved_at=_floor_seconds(CATALOG_RESOLVED_AT),
             expansions_clock=(before, after),
@@ -531,7 +532,9 @@ def live_aliases() -> Aliases:
             for prefix, replacement in ROUTER_PREFIX_REWRITES
         ),
         router_base_rewrites=dict(ROUTER_BASE_REWRITES),
-        alias_targets=dict(ROUTING_MODEL_ALIAS_TARGETS),
+        # A native id is listed so the evaluator hands it to Python, as it does
+        # an alias; it is not a requested model and expands to nothing here.
+        alias_targets={**routing.native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS},
         dated_suffix_pattern=routing._DATED_SNAPSHOT_RE.pattern,
         bare_vendor_prefix=BARE_VENDOR_PREFIX,
         variant_suffixes=tuple(

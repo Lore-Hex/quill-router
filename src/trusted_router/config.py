@@ -279,6 +279,7 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "attribution_cookie_key": frozenset({"public", "control"}),
     "attribution_cookie_secret": frozenset({"public", "control"}),
     "internal_gateway_token": frozenset({"internal"}),
+    "managed_key_funding_token": frozenset({"internal"}),
     "operator_token": frozenset({"internal"}),
     # Internal owns this only for synthetic/Sentry routes; its billing routes
     # still select internal_gateway_token by path.
@@ -456,6 +457,12 @@ class Settings(BaseSettings):
     )
 
     environment: str = "local"
+    managed_key_generations: dict[str, str] = Field(default_factory=dict)
+    # Arm only after every serving gateway has the exact fal pair loaded.
+    fal_primary_402_enabled: bool = False
+    managed_key_receipt_public_key: str = ""
+    managed_key_receipt_audience: str = ""
+    managed_key_funding_token: str | None = Field(default=None, repr=False)
     release: str = "local"
     source_revision: str = Field(default="", pattern=r"^(?:[0-9a-f]{40})?$")
     service_name: str = "trusted-router"
@@ -590,8 +597,7 @@ class Settings(BaseSettings):
     # Starter credit granted exactly once with a new email/social OAuth account's
     # first workspace. Wallet-only and secondary workspaces receive no grant.
     # This default is the deployed value in every cloud (rollout.sh does not
-    # override it). It is the base allowance when social rewards do not apply;
-    # enrolled accounts receive $0.15 plus fixed rewards, at most $0.30 total.
+    # override it). Social enrollment never increases the starter amount.
     # The value lives in money.py, which the stores' default grant also reads.
     signup_trial_credit_microdollars: int = DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
     # Enabled explicitly in the primary deployment configuration.
@@ -629,6 +635,55 @@ class Settings(BaseSettings):
     # default. Wallets that already have an account still sign in; this
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
+
+    # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
+    # sessions across workspaces and first-week single-model spend. Alert
+    # only unless abuse_tripwire_auto_latch_linked is on. Needs the
+    # ClickHouse reader.
+    abuse_tripwires_enabled: bool = True
+    # When a funded shared-session ring includes an abuse-latched workspace,
+    # also latch its unpaused siblings. Off: the sweep only names them in the
+    # alert as would_latch, so an operator can review the first findings.
+    abuse_tripwire_auto_latch_linked: bool = False
+
+    # PayPal top-up guard (services/paypal_topup_guard.py). PayPal buyers can
+    # reverse a payment weeks after the credit was spent, so new workspaces
+    # get tighter limits. "enforce" refuses on the enforced rules, "log" only
+    # logs what it would refuse, "off" skips the guard. Rules named in
+    # paypal_topup_guard_log_only_rules are logged instead of enforced.
+    paypal_topup_guard_mode: str = "enforce"
+    paypal_topup_guard_log_only_rules: str = ""
+    # Largest single PayPal top-up (credit amount) for a workspace that is not
+    # yet established.
+    paypal_new_workspace_max_topup_cents: int = 2_500
+    # Per-rule switches for workspaces not yet established; off means the rule
+    # is not evaluated (an unverified phone is still logged). To log a rule
+    # without enforcing it, name it in paypal_topup_guard_log_only_rules.
+    # No PayPal until the workspace has a completed top-up on another rail.
+    paypal_require_prior_topup: bool = True
+    # Refuse a payer PayPal reports UNVERIFIED (checked before capture).
+    paypal_require_verified_payer: bool = True
+    # Refuse when the PayPal payer email is not the owner's or the payer's
+    # account email (checked before capture).
+    paypal_require_payer_email_match: bool = True
+    # Refuse when the owner has not verified a phone number.
+    paypal_require_phone_verified: bool = True
+    # Refuse account or payer emails at a typo TLD or misspelled big-provider
+    # domain (services/email_typos.py).
+    paypal_reject_impossible_email: bool = True
+    # PayPal captures per rolling day for a workspace / owner not established.
+    paypal_new_workspace_daily_captures: int = 2
+    paypal_new_owner_daily_captures: int = 3
+    # Established: the owner is identity-verified, or the owner account is at
+    # least this old AND has topped up at least this much in total.
+    paypal_established_min_owner_age_days: int = 30
+    paypal_established_min_lifetime_topup_cents: int = 5_000
+    # Latch a non-established workspace when PayPal reports a dispute or a
+    # reversal on one of its captures. Established workspaces only alert.
+    paypal_adverse_auto_latch: bool = True
+    # Refuse a never-funded new workspace's request whose client session_id
+    # another never-funded workspace already used (services/starter_session_gate.py).
+    starter_session_gate_enabled: bool = True
 
     sentry_dsn: str | None = None
     sentry_traces_sample_rate: float = 0.05
@@ -746,6 +801,8 @@ class Settings(BaseSettings):
     # key no longer meets 429s at ordinary batch rates (4 refused about 0.3% of
     # one customer's ~3.5 req/s), and other keys keep a quarter of the instance.
     gateway_authorize_max_in_flight_per_key: int = 12
+    # Only synchronous Spanner reserves that bypass their own crowded row gate.
+    gateway_authorize_reserve_backpressure: bool = False
     # Settlement has a wider gate because it closes already-issued holds, but
     # one hot key must not consume every Spanner session in an instance.
     settle_per_key_inflight_limit: int = 16
@@ -1576,6 +1633,13 @@ class Settings(BaseSettings):
     # the general synthetic pass budget so an unavailable analytics replica
     # cannot occupy control-plane request capacity for minutes.
     synthetic_remediator_deadline_seconds: float = 15.0
+    # Ceiling on each analytics read inside one remediator pass. A healthy
+    # pass makes ~13 small ClickHouse reads of ~0.1 s each (whole pass
+    # 1.6-2.0 s). The reads run concurrently in at most two dependent rounds,
+    # so a pass whose reads all hit this cap still ends near 2x it, inside the
+    # request deadline above. Without it each read kept the client's 20 s
+    # default and one slow answer outlived the whole 15 s deadline.
+    synthetic_remediator_read_timeout_seconds: float = 5.0
     # Monthly self-funding for the monitor workspace, applied lazily on its
     # own gateway-authorize path (synthetic/funding.py). Each deployment has
     # its own database, so each cloud's monitor funds itself from config —
@@ -2163,6 +2227,8 @@ class Settings(BaseSettings):
             raise ValueError("TR_SYNTHETIC_RUN_DEADLINE_SECONDS must be positive")
         if self.synthetic_remediator_deadline_seconds <= 0:
             raise ValueError("TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS must be positive")
+        if self.synthetic_remediator_read_timeout_seconds <= 0:
+            raise ValueError("TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS must be positive")
         if self.max_in_flight_request_body_bytes < self.max_request_body_bytes:
             raise ValueError(
                 "TR_MAX_IN_FLIGHT_REQUEST_BODY_BYTES must be at least TR_MAX_REQUEST_BODY_BYTES"
@@ -2195,6 +2261,20 @@ class Settings(BaseSettings):
             raise ValueError("TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS cannot be negative")
         if self.stripe_paypal_fee_multiplier_basis_points < 10_000:
             raise ValueError("TR_STRIPE_PAYPAL_FEE_MULTIPLIER_BASIS_POINTS must be at least 10000")
+        if self.paypal_topup_guard_mode not in {"off", "log", "enforce"}:
+            raise ValueError("TR_PAYPAL_TOPUP_GUARD_MODE must be 'off', 'log' or 'enforce'")
+        for name, value in (
+            ("TR_PAYPAL_NEW_WORKSPACE_MAX_TOPUP_CENTS", self.paypal_new_workspace_max_topup_cents),
+            ("TR_PAYPAL_NEW_WORKSPACE_DAILY_CAPTURES", self.paypal_new_workspace_daily_captures),
+            ("TR_PAYPAL_NEW_OWNER_DAILY_CAPTURES", self.paypal_new_owner_daily_captures),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be positive")
+        if (
+            self.paypal_established_min_owner_age_days < 0
+            or self.paypal_established_min_lifetime_topup_cents < 0
+        ):
+            raise ValueError("TR_PAYPAL_ESTABLISHED_* thresholds cannot be negative")
         for name, value in (
             ("TR_STRIPE_CARD_FEE_BASIS_POINTS", self.stripe_card_fee_basis_points),
             (
@@ -2295,7 +2375,7 @@ class Settings(BaseSettings):
         settlement_tokens = parse_settlement_inbound_tokens(
             self.federation_settlement_inbound_tokens
         )
-        if self.operator_token:
+        if self.operator_token or self.managed_key_funding_token:
             for field_name in sorted(operator_credential_setting_names(type(self))):
                 raw_value = getattr(self, field_name)
                 values: tuple[str, ...]
@@ -2305,11 +2385,16 @@ class Settings(BaseSettings):
                     values = (raw_value,) if raw_value else ()
                 else:
                     values = ()
-                if any(value and hmac.compare_digest(self.operator_token, value) for value in values):
+                if self.operator_token and any(value and hmac.compare_digest(self.operator_token, value) for value in values):
                     raise ValueError(
                         "TR_OPERATOR_TOKEN must differ from "
                         f"TR_{field_name.upper()}"
                     )
+                if (
+                    self.managed_key_funding_token and field_name != "managed_key_funding_token"
+                    and any(value and hmac.compare_digest(self.managed_key_funding_token, value) for value in values)
+                ):
+                    raise ValueError(f"TR_MANAGED_KEY_FUNDING_TOKEN must differ from TR_{field_name.upper()}")
         if self.federation_settlement_home_token and not self.federation_home_base_url:
             raise ValueError(
                 "TR_FEDERATION_SETTLEMENT_HOME_TOKEN is set but "
@@ -2847,6 +2932,14 @@ class Settings(BaseSettings):
     def adyen_webhook_ready(self) -> bool:
         return bool(
             self.adyen_hmac_key and self.adyen_reference_key and self.adyen_merchant_account
+        )
+
+    @property
+    def paypal_topup_guard_log_only_rule_set(self) -> frozenset[str]:
+        return frozenset(
+            rule.strip().lower()
+            for rule in self.paypal_topup_guard_log_only_rules.split(",")
+            if rule.strip()
         )
 
     @property

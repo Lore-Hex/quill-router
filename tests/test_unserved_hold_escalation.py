@@ -38,6 +38,17 @@ ROUTE = (PROVIDER, MODEL)
 SIBLINGS = ["google/gemma-3-12b-it", "google/gemma-4-26b-a4b-it", "qwen/qwen3-14b"]
 
 
+@pytest.fixture(autouse=True)
+def _no_route_here_retires(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests replay real incidents under their real route names, some at
+    the wall clock. The hold's planner does not hold a route past its scheduled
+    retirement, so a retirement announced later for one of these routes would
+    turn them red at its cutover instant, on main, with nothing changed.
+    Retirement is covered in tests/test_unserved_hold_live_routes.py; here the
+    planner sees no retirement."""
+    monkeypatch.setattr(plan, "provider_model_retired", lambda *args, **kwargs: False)
+
+
 def _iso(value: dt.datetime) -> str:
     return value.astimezone(dt.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
@@ -100,7 +111,8 @@ def test_a_lift_keeps_the_count_and_records_when_it_lifted(tmp_path: Path) -> No
     lifted_at = NOW + dt.timedelta(hours=24, minutes=31)
     notes = _sweep(tmp_path, lifted_at)
     row = _target(path)
-    assert {"routable", "routable_reason", holds.HELD_AT_FIELD}.isdisjoint(row)
+    assert row["routable"] is True
+    assert {"routable_reason", holds.HELD_AT_FIELD}.isdisjoint(row)
     assert row[holds.HOLD_COUNT_FIELD] == 1
     assert row[holds.LIFTED_AT_FIELD] == _iso(lifted_at)
     assert any("lifted expired" in note for note in notes)

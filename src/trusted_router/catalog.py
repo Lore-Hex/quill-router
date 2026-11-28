@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+from typing import Any
 
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -264,6 +265,7 @@ from trusted_router.provider_lifecycle import (
 )
 from trusted_router.provider_locations import inference_location_metadata, provider_geography
 from trusted_router.provider_precision import endpoint_precision_metadata, endpoint_quantization
+from trusted_router.public_price_tiers import public_token_price_tiers, token_price_tiers_payload
 from trusted_router.reasoning_metadata import reasoning_metadata
 from trusted_router.request_capabilities import (
     endpoint_capabilities,
@@ -334,6 +336,19 @@ from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_prici
 # keyed provider, but Credits endpoints must stay in sync with this set so
 # the control plane cannot authorize a prepaid route the enclave cannot
 # dispatch.
+
+
+def is_publicly_listed(model: Model, *, include_internal: bool = False) -> bool:
+    """Shared visibility rule for public model listings.
+
+    Callers retain their own meta-model, listing-alias and monitor policies.
+    The regional directory historically includes internal models; its explicit
+    opt-in preserves that output while sharing capability visibility here.
+    """
+    return (include_internal or not model.internal_only) and (
+        not model.supports_rerank
+        or bool((provider := PROVIDERS.get(model.provider)) and provider.supports_rerank)
+    )
 
 
 def orchestration_primitive(model_id: str) -> str | None:
@@ -948,7 +963,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         pub_prompt_min = pub_prompt_max = VARIABLE_PRICE_MICRODOLLARS
         pub_completion_min = pub_completion_max = VARIABLE_PRICE_MICRODOLLARS
 
-    pricing: dict[str, str] = {
+    pricing: dict[str, Any] = {
         "prompt": microdollars_per_million_tokens_to_token_decimal(prompt_min),
         "completion": microdollars_per_million_tokens_to_token_decimal(completion_min),
     }
@@ -975,6 +990,21 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     )
     if model_cached is not None:
         pricing["input_cache_read"] = microdollars_per_million_tokens_to_token_decimal(model_cached)
+    if not is_meta:
+        # Several routes can share the headline prompt price. Among them a
+        # Credits route's tiers are shown before any other, so a flat BYOK
+        # route at the same price cannot hide what a prepaid request is charged.
+        headline_prompt = headline_route.prompt_price_microdollars_per_million_tokens
+        candidates: list[Model | ModelEndpoint] = list(endpoints) if endpoints else [headline_route]
+        tied = [
+            route for route in candidates
+            if route.prompt_price_microdollars_per_million_tokens == headline_prompt
+        ]
+        tied.sort(key=lambda route: getattr(route, "usage_type", None) != "Credits")
+        for route in tied:
+            if public_tiers := public_token_price_tiers(route, model):
+                pricing["tiers"] = token_price_tiers_payload(public_tiers)
+                break
     if model.request_price_microdollars:
         pricing["request"] = microdollars_to_decimal(model.request_price_microdollars)
     fixed_image_prices = FIXED_IMAGE_PRICES_MICRODOLLARS.get(model.id)
@@ -998,6 +1028,16 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         auto_candidates = [c.id for c in meta_candidate_models(model.id)]
     if model.hidden_public_metadata:
         route_kind = "private_proxy" if model.id in PRIVATE_PROXY_MODEL_TARGETS else "private_orchestration"
+
+    # A catalog candidate is not evidence of which model saw a prompt. In
+    # particular an advisor, judge or nested panel may require other hops.
+    composite = route_kind.endswith("_orchestration") or route_kind in {"fusion_panel", "private_proxy"}
+    documented = not composite or model.id in WEAKEST_MEMBER_PRIVACY_MODEL_IDS
+    available_tier = _model_max_privacy_tier(model, endpoints) if documented else None
+    display_tier = PRIVACY_TIER_STANDARD if available_tier is None else available_tier
+    default_floor = ROUTING_MODEL_MIN_PRIVACY_TIERS.get(
+        ROUTING_MODEL_ALIAS_TARGETS.get(model.id, model.id), PRIVACY_TIER_STANDARD,
+    )
 
     documentation = (
         model.documentation.to_dict()
@@ -1031,12 +1071,12 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         "required_provider_jurisdiction": (
             PROVIDER_JURISDICTION_US if model.id in US_PROVIDER_ONLY_MODEL_IDS else None
         ),
-        # Highest privacy tier reachable for this model — the max across
-        # every provider that serves it (a request can route to the best
-        # one). Lets the picker / SEO pages show "this model can run
-        # confidential" without re-deriving from raw posture flags.
-        "privacy_tier": _model_max_privacy_tier(model, endpoints),
-        "privacy_tier_label": PRIVACY_TIER_LABELS[_model_max_privacy_tier(model, endpoints)],
+        "privacy_tier": display_tier,
+        "privacy_tier_label": PRIVACY_TIER_LABELS[display_tier],
+        "privacy_tier_scope": "available_route" if documented else "not_established",
+        "available_privacy_tier": available_tier,
+        "default_min_privacy_tier": default_floor,
+        "default_min_privacy_tier_label": PRIVACY_TIER_LABELS[default_floor],
         **({
             "routing_tier": "Trusted",
             "required_provider_slugs": list(TRUSTED_PROVIDER_ORDER),
@@ -1061,8 +1101,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         **({"aliases": router_model_aliases(model.id)} if router_model_aliases(model.id) else {}),
         "configuration_hidden": model.hidden_public_metadata,
         "synthetic_monitor": model.id == MONITOR_MODEL_ID,
-        # The public projection also hides catalog-only rerank metadata.
-        "internal_only": model.internal_only or model.supports_rerank or model.id == MONITOR_MODEL_ID,
+        # Share provider and model visibility across public projections.
+        "internal_only": not is_publicly_listed(model) or model.id == MONITOR_MODEL_ID,
         # Capability flags so OpenRouter-compat clients (and TR's own chat
         # picker) can tell an embedding model from a chat model without
         # parsing `architecture.modality`.
@@ -1092,6 +1132,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         }
            if model.id == POLYPHEMUS_MODEL_ID else {}),
         "supports_embeddings": model.supports_embeddings,
+        "supports_rerank": model.supports_rerank,
         "supports_video": model.supports_video,
         # True for hosted decision models AND for the chat models the gateway
         # drives as decision models on POST /v1/decide.

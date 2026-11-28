@@ -52,6 +52,8 @@ PEARL_GEMMA_4_31B_MODEL_ID = "google/gemma-4-31b-it"
 PEARL_GEMMA_4_31B_HOLD_REASON = "provider-model-not-found"
 MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID = "meta-models/muse-spark-open-816b-a42b-nvfp4"
 MAKORA_MUSE_SPARK_OPEN_816B_HOLD_REASON = "provider-model-not-found"
+GROK_IMAGINE_VIDEO_MODEL_ID = "x-ai/grok-imagine-video"
+GROK_IMAGINE_VIDEO_HOLD_REASON = "provider-access-unavailable"
 THIRD_PARTY_PASSTHROUGH_HOLD_REASON = "third-party-passthrough-disabled"
 # These providers also advertise third-party API wrappers. Only their native
 # hosted namespaces may route here; the original providers serve passthroughs.
@@ -81,21 +83,21 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # Adapter, manifest and secrets are kept; delete this line to re-enable
     # after funding and a successful paid-path recovery canary.
     "zro": "operator-credit-exhausted",
-    # November 23: Nscale refused TR's operator token on every probed chat
-    # route with HTTP 401/403 "Invalid or expired token" (Mistral Large 3
-    # from 00:39Z, Sentry QUILL-ROUTER-J2; GLM 5.3 by 11:37Z, QUILL-ROUTER-J4;
-    # the provider performance page shows Qwen3.8 27B and Qwen3.8 Flash Next
-    # refused as provider_auth_config with no successful sample). One token
-    # refused across models is the account or key, not per-model removals.
-    # This holds every Nscale prepaid route and its probes; customer keys are
-    # unaffected. Delete this line only after the key or account is fixed and
-    # a paid-path recovery canary succeeds.
-    "nscale": "provider-access-unavailable",
     # Sonar is now reformulated as Agent API calls. Its reported input/search
     # costs no longer reconcile with the old fixed-fee catalog contract.
     # Keep managed billing dark until a reviewed adapter accounts for them.
     # https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview
     "perplexity": "billing-contract-unverified",
+    # November 27-28, 2026: every configured-route probe of Databricks has
+    # been refused with HTTP 401/403 "API tokens are disabled for user", the
+    # gateway's Databricks credential (Sentry QUILL-ROUTER-9K, -KS, -M0, -M1;
+    # warnings for GLM 5.2, Qwen3 Next 80B, Llama 4 Maverick, Qwen3.5 122B and
+    # GPT-OSS 120B so far). Databricks is prepaid-only here and the hourly refresh
+    # reads its public docs without a credential, so nothing else notices.
+    # To lift: re-enable API tokens for the account (or issue a new token and
+    # update the gateway's Databricks secret), pass a paid-path recovery
+    # canary, and delete this line.
+    "databricks": "operator-credential-disabled",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -165,6 +167,43 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # hung for the full 90 s with no response, while its other routes
         # serve. Require a reviewed live recovery before re-enabling.
         ("sail-research", "google/gemma-4-12b-it"),
+        # November 27-28, 2026: Phala answers HTTP 502 to every probe of GLM
+        # OCR and GLM 5.3 Uncensored while its other routes serve (Sentry
+        # QUILL-ROUTER-KH and -KV). Each was held by the price refresh as
+        # provider-route-unserved for 24 h, failed again as soon as the hold
+        # lifted, and is now on its second, 48 h hold (QUILL-ROUTER-KY and
+        # -KZ, which ask for this). Require a reviewed live recovery before
+        # re-enabling.
+        ("phala", "z-ai/glm-ocr"),
+        ("phala", "z-ai/glm-5.3-uncensored"),
+        # November 25, 2026: held as GROK_IMAGINE_VIDEO_HOLD_REASON
+        # (provider-access-unavailable). TR's xAI team turned on zero data
+        # retention on November 2 (#2264). Under ZDR xAI stores no outputs, so
+        # a video generation must name a caller-owned output.upload_url for
+        # xAI to PUT the result to (https://docs.x.ai/developers/faq/security).
+        # The gateway's xAI video adapter (quill-cloud-proxy
+        # enclave-go/internal/video/xai.go) sends no output object and reads
+        # xAI's hosted video.url, so every prepaid request is refused with
+        # HTTP 400 naming output.upload_url. The daily video canary failed on
+        # every grok day since ZDR (November 7, 15 and 25, Sentry
+        # QUILL-ROUTER-F9) after passing on October 30. The request is
+        # otherwise valid, and the model is neither renamed nor retired. This
+        # is the model's only route, so it leaves the catalog. To lift: ship
+        # TR-owned upload storage (a short-lived signed PUT URL per job, sent
+        # as output.upload_url, with /content served from it) on every gateway
+        # fleet, or move video to an xAI team without ZDR and narrow the grok
+        # ZDR claim. Then delete this entry after a paid-path canary passes.
+        ("grok", GROK_IMAGINE_VIDEO_MODEL_ID),
+        # November 21, 2026: Chutes lists both Qwen3.5 TEE routes, but its
+        # probes answered HTTP 502 (the 397B on all but one day from
+        # November 11 to 21, the 27B on every day since November 18; Sentry
+        # QUILL-ROUTER-HR, -BS). The refresh has held them since then as
+        # provider-route-unavailable (scripts/pricing/providers/chutes.py
+        # _OPERATOR_HOLD_REASONS, #2835); they are recorded here too so that
+        # freshness reports read the hold as a decision, not as drift. To
+        # lift: remove both entries after a paid-path canary passes.
+        ("chutes", "qwen/qwen3.5-397b-a17b"),
+        ("chutes", "qwen/qwen3.5-27b"),
     }
 )
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(

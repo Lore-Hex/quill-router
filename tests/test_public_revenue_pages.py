@@ -482,7 +482,8 @@ def test_synth_playground_is_public_and_uses_browser_key_proxy(client: TestClien
     assert response.status_code == 200
     assert "trustedrouter/synth" in response.text
     assert "Synthesize many models into one perfect frontier answer." in response.text
-    assert "/chat-proxy/v1" in response.text
+    assert 'apiBaseUrl: "https://api.trustedrouter.com/v1"' in response.text
+    assert "/chat-proxy/" not in response.text
     assert "/internal/chat/issue-browser-key" in response.text
     assert "/static/fusion.css" in response.text
     assert "/static/fusion.js" in response.text
@@ -757,10 +758,10 @@ def test_phala_pages_do_not_claim_verified_provider_e2ee(
 def test_public_meta_model_detail_renders_orchestration_components(
     client: TestClient, monkeypatch: MonkeyPatch
 ) -> None:
-    # GLM 5.2 Fast, a component no host serves after Baseten's 2026-12-24
-    # retirement, is carried here on a fixture route (on Z.ai, which no
-    # retirement names): the page renders the published graph either way.
-    serve_on_fixture_route(monkeypatch, "z-ai/glm-5.2-fast", "zai", author="zai")
+    # GLM 5.3 Fast is carried here on a fixture route (on Z.ai, which no
+    # retirement names), so the page renders the published graph whatever its
+    # live hosts list today.
+    serve_on_fixture_route(monkeypatch, "z-ai/glm-5.3-fast", "zai", author="zai")
     response = client.get("/models/trustedrouter/socrates-1.1")
 
     assert response.status_code == 200
@@ -773,7 +774,7 @@ def test_public_meta_model_detail_renders_orchestration_components(
     else:
         assert "xiaomi/mimo-v2.5-pro-ultraspeed" not in response.text
     assert "minimax/minimax-m3" in response.text
-    assert "z-ai/glm-5.2-fast" in response.text
+    assert "z-ai/glm-5.3-fast" in response.text
     assert "deepseek/deepseek-v4-flash" in response.text
     assert "trustedrouter/zeus-1.0" in response.text
     assert "Model not found" not in response.text
@@ -832,7 +833,7 @@ def test_public_athena_model_detail_hides_orchestration_components(client: TestC
     assert response.status_code == 200
     assert "TrustedRouter Athena" in response.text
     assert "Models used by this orchestration" not in response.text
-    assert "z-ai/glm-5.2-fast" not in response.text
+    assert "z-ai/glm-5.3-fast" not in response.text
     assert "moonshotai/kimi-k2.7-code" not in response.text
     assert "trustedrouter/prometheus-1.0-1m" not in response.text
     assert "Model not found" not in response.text

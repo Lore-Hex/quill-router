@@ -118,10 +118,10 @@
   },
   "boundless": {
     "card_version": 2,
-    "model_count": 15,
+    "model_count": 5,
     "name": "Boundless",
     "privacy": "Policy documented",
-    "route_count": 15,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "boundless"
   },
@@ -208,11 +208,11 @@
   },
   "databricks": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 0,
     "name": "Databricks",
     "privacy": "Policy documented",
-    "route_count": 9,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "databricks"
   },
   "decart": {
@@ -307,20 +307,20 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 16,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 26,
+    "route_count": 32,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
   "fortanix": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 0,
     "name": "Fortanix",
     "privacy": "TR-funded ZDR",
-    "route_count": 1,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "fortanix"
   },
   "friendli": {
@@ -343,10 +343,10 @@
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 20,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 30,
+    "route_count": 38,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -370,10 +370,10 @@
   },
   "grok": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "xAI Grok",
     "privacy": "TR-funded ZDR",
-    "route_count": 14,
+    "route_count": 13,
     "route_mode": "Prepaid + BYOK",
     "slug": "grok"
   },
@@ -505,10 +505,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 8,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 12,
+    "route_count": 15,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -577,10 +577,10 @@
   },
   "muna": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 3,
     "name": "Muna",
     "privacy": "Policy documented",
-    "route_count": 2,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "muna"
   },
@@ -640,20 +640,20 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 82,
+    "model_count": 47,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 159,
+    "route_count": 94,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
   "nscale": {
     "card_version": 2,
-    "model_count": 0,
+    "model_count": 5,
     "name": "Nscale",
     "privacy": "Policy documented",
-    "route_count": 0,
-    "route_mode": "Catalog profile",
+    "route_count": 5,
+    "route_mode": "Prepaid",
     "slug": "nscale"
   },
   "nvidia-nim": {
@@ -721,10 +721,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 2,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 6,
+    "route_count": 4,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -847,10 +847,10 @@
   },
   "siliconflow": {
     "card_version": 2,
-    "model_count": 26,
+    "model_count": 58,
     "name": "SiliconFlow",
     "privacy": "Policy documented",
-    "route_count": 51,
+    "route_count": 115,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
   },
@@ -955,19 +955,19 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 56,
+    "model_count": 57,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 104,
+    "route_count": 106,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
   "voyage": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 9,
     "name": "Voyage AI",
     "privacy": "Zero retention",
-    "route_count": 2,
+    "route_count": 10,
     "route_mode": "Prepaid + BYOK",
     "slug": "voyage"
   },

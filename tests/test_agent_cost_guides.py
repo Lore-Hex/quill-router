@@ -126,7 +126,7 @@ def test_guide_contexts_expire_between_lifecycle_revisions(
     assert guides._catalog_expiries.cache_info().misses == 1
 
 
-@pytest.mark.parametrize("path", PAGES)
+@pytest.mark.parametrize("path", (*PAGES, "/docs/claude-code"))
 def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
@@ -141,7 +141,8 @@ def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> No
     assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
     for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert path in client.get(index).text
-    assert soup.find("time", datetime="2026-11-24")
+    if path != "/docs/claude-code":
+        assert soup.find("time", datetime="2026-11-24")
     graphs = [json.loads(script.string) for script in soup.select('script[type="application/ld+json"]')]
     faqs = [node for graph in graphs for node in graph["@graph"] if node["@type"] == "FAQPage"]
     assert faqs and len(faqs[0]["mainEntity"]) > 1
@@ -429,6 +430,41 @@ def _rates(endpoint: Any, inputs: int = 4000) -> Any:
     )
 
 
+def _price_date_label(stamp: str) -> str:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%B %-d, %Y, %H:%M UTC")
+
+
+def _assert_price_dates(block: Any, stamps: list[str]) -> None:
+    """A caption shows one <time> per displayed minute, carrying that minute's
+    earliest manifest stamp (#2948). One refresh writes the manifests a
+    second or so apart, so a manifest's own stamp is often not the one shown;
+    the 2026-11-26 12:24Z price refresh failed its snapshot CI on looking it up."""
+    labels = list(dict.fromkeys(_price_date_label(stamp) for stamp in sorted(stamps)))
+    nodes = block.select("time")
+    assert sorted(node.get_text() for node in nodes) == sorted(labels)
+    for label in labels:
+        (node,) = [node for node in nodes if node.get_text() == label]
+        assert node["datetime"] == min(stamp for stamp in stamps if _price_date_label(stamp) == label)
+
+
+def _skew_manifest_stamps(monkeypatch: pytest.MonkeyPatch, early: set[str], late_seconds: int) -> None:
+    """Stamp the providers in ``early`` at one time and every other provider
+    ``late_seconds`` later, as a refresh that writes manifests apart does."""
+    if not late_seconds:
+        return
+    original_manifest = guides._manifest
+    base = datetime(2026, 11, 26, 12, 29, 4, tzinfo=UTC)
+
+    def dated_manifest(provider: str) -> dict[str, Any] | None:
+        manifest = original_manifest(provider)
+        if manifest is not None:
+            stamp = base if provider in early else base + timedelta(seconds=late_seconds)
+            manifest["generated_at"] = stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return manifest
+
+    monkeypatch.setattr(guides, "_manifest", dated_manifest)
+
+
 def test_worked_costs_match_catalog_and_rounding(client: TestClient) -> None:
     soup = BeautifulSoup(client.get(PAGES[1]).text, "html.parser")
     savings = BeautifulSoup(client.get(PAGES[3]).text, "html.parser")
@@ -443,6 +479,7 @@ def test_worked_costs_match_catalog_and_rounding(client: TestClient) -> None:
     ]
     totals = {}
     provider_totals = {}
+    stamps: list[str] = []
     for row in rows:
         model_id, provider = row["data-model"], row["data-provider"]
         manifest = guides._manifest(provider)
@@ -450,10 +487,7 @@ def test_worked_costs_match_catalog_and_rounding(client: TestClient) -> None:
         source = next((tier for tier in source.get("price_tiers", [])
                        if tier["max_prompt_tokens"] is None or inputs <= tier["max_prompt_tokens"]), source)
         assert row["data-as-of"] == manifest["generated_at"]
-        stamp = manifest["generated_at"]
-        date = soup.select_one(f'[data-price-dates] time[datetime="{stamp}"]')
-        assert date.get_text() == datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%B %-d, %Y, %H:%M UTC")
-        assert len(soup.select(f'[data-price-dates] time[datetime="{stamp}"]')) == 1
+        stamps.append(manifest["generated_at"])
         assert row.select_one("a").get_text() == guides.MODELS[model_id].name.split(": ", 1)[-1]
         assert f"on {PROVIDERS[provider].name}" in row.get_text()
         assert _decimal(row, "provider-input") == Decimal(source["input_token_price_per_m"]) / 1_000_000
@@ -500,6 +534,10 @@ def test_worked_costs_match_catalog_and_rounding(client: TestClient) -> None:
     assert _shown(soup, "hundred-total") == _cents(100 * (1 + fee))
     for number in ("10,000", "4,000", "1,000"):
         assert number in workload.get_text()
+    captions = soup.select("[data-price-dates]")
+    assert len(captions) == (1 if rows else 0)
+    for caption in captions:
+        _assert_price_dates(caption, stamps)
     for caption in soup.select("[data-price-dates]"):
         assert len(caption.select("a")) == 1
     scale_rows = soup.select("#fee-scale tbody tr")
@@ -512,7 +550,7 @@ def test_worked_costs_match_catalog_and_rounding(client: TestClient) -> None:
             assert f"${_decimal(row, field):,.2f}" in row.select_one(f'[data-value="{field}"]').get_text()
 
 
-def test_route_prices_and_cache_savings_follow_catalog(client: TestClient) -> None:
+def _deepseek_route_amounts() -> tuple[list[ModelEndpoint], list[tuple[Decimal, str, Decimal, Decimal]]]:
     endpoints = [e for e in guides.endpoints_for_model(DEEPSEEK_MODEL)
                  if e.usage_type == "Credits" and e.provider in PROVIDERS
                  and guides._source(guides._manifest(e.provider), DEEPSEEK_MODEL) is not None]
@@ -523,6 +561,11 @@ def test_route_prices_and_cache_savings_follow_catalog(client: TestClient) -> No
         o = Decimal(rates.completion_price_microdollars_per_million_tokens) / 1_000_000
         amounts.append((i + o, endpoint.provider, i, o))
     amounts.sort()
+    return endpoints, amounts
+
+
+def test_route_prices_and_cache_savings_follow_catalog(client: TestClient) -> None:
+    endpoints, amounts = _deepseek_route_amounts()
     for path in PAGES[1:]:
         soup = BeautifulSoup(client.get(path).text, "html.parser")
         for block in soup.select("[data-route-count]"):
@@ -533,11 +576,7 @@ def test_route_prices_and_cache_savings_follow_catalog(client: TestClient) -> No
                 assert _shown(soup, f"route-{which}-output") == route[3]
                 assert block[f"data-{which}-provider"] == route[1]
                 assert PROVIDERS[route[1]].name in block.get_text()
-                manifest = guides._manifest(route[1])
-                stamp = manifest["generated_at"]
-                dates = block.select(f'time[datetime="{stamp}"]')
-                assert len(dates) == 1
-                assert dates[0].get_text() == datetime.fromisoformat(stamp.replace("Z", "+00:00")).strftime("%B %-d, %Y, %H:%M UTC")
+            _assert_price_dates(block, [guides._manifest(route[1])["generated_at"] for route in (low, high)])
     savings = BeautifulSoup(client.get(PAGES[3]).text, "html.parser")
     for percent in savings.select("[data-route-saving-percent]"):
         lever = percent.find_parent("tr")
@@ -558,6 +597,33 @@ def test_route_prices_and_cache_savings_follow_catalog(client: TestClient) -> No
         assert _shown(savings, "cache-input") == prompt
         assert _shown(savings, "cache-saving-percent") == (1 - read / prompt) * 100
 
+
+# 1 second apart shares the shown minute (one <time>); 90 seconds does not (two).
+@pytest.mark.parametrize("late_seconds", [1, 90])
+def test_worked_costs_survive_manifests_written_seconds_apart(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, late_seconds: int,
+) -> None:
+    """2026-11-26 12:24Z: Anthropic's manifest was stamped 12:29:04 and
+    DeepInfra's and OpenAI's 12:29:05, so the caption carried only 12:29:04."""
+    _skew_manifest_stamps(monkeypatch, {"anthropic"}, late_seconds)
+    test_worked_costs_match_catalog_and_rounding(client)
+    soup = BeautifulSoup(client.get(PAGES[1]).text, "html.parser")
+    times = soup.select_one("[data-price-dates]").select("time")
+    assert "2026-11-26T12:29:04Z" in [node["datetime"] for node in times]
+    assert len(times) == (1 if late_seconds < 60 else 2)
+
+
+@pytest.mark.parametrize("late_seconds", [1, 90])
+def test_route_prices_survive_manifests_written_seconds_apart(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, late_seconds: int,
+) -> None:
+    _, amounts = _deepseek_route_amounts()
+    low, high = amounts[0][1], amounts[-1][1]
+    _skew_manifest_stamps(monkeypatch, {low}, late_seconds)
+    test_route_prices_and_cache_savings_follow_catalog(client)
+    soup = BeautifulSoup(client.get(PAGES[1]).text, "html.parser")
+    for block in soup.select("[data-route-count]"):
+        assert len(block.select("time")) == (1 if low == high or late_seconds < 60 else 2)
 
 def test_vendor_comparisons_have_sources_and_date(client: TestClient) -> None:
     soup = BeautifulSoup(client.get(PAGES[1]).text, "html.parser")
@@ -634,11 +700,59 @@ def test_price_dates_show_only_different_providers(
         block = soup.select_one(selector)
         assert [node["datetime"] for node in block.select("time")] == [common_stamp, different_stamp]
         assert "Prices collected November 24, 2026, 17:28 UTC" in block.get_text()
-        assert f"; {PROVIDERS[provider].name}: November 23, 2026, 16:15 UTC" in block.get_text()
+        assert f"; {PROVIDERS[provider].name} prices collected November 23, 2026, 16:15 UTC" in block.get_text()
         assert len(block.select("a")) == 1
     caption = soup.select_one("[data-price-dates]").get_text()
     assert "OpenAI" not in caption
     assert "Anthropic" not in caption
+
+
+def test_price_dates_group_by_the_minute_shown() -> None:
+    """One refresh writes provider manifests a second or so apart (2026-11-25:
+    11:28:23 and 11:28:24). Their labels agree, so the caption names no
+    provider; only a different shown minute earns its own clause."""
+    from trusted_router.agent_cost_guides import _price_dates
+
+    rows = [
+        {"as_of": "2026-11-25T11:28:24Z", "provider_name": "OpenAI"},
+        {"as_of": "2026-11-25T11:28:23Z", "provider_name": "DeepInfra"},
+        {"as_of": "2026-11-25T11:28:23Z", "provider_name": "Anthropic"},
+    ]
+    assert _price_dates(rows) == [{
+        "timestamp": "2026-11-25T11:28:23Z",
+        "label": "November 25, 2026, 11:28 UTC",
+        "providers": ["OpenAI", "DeepInfra", "Anthropic"],
+    }]
+    rows[0]["as_of"] = "2026-11-25T11:29:01Z"
+    dates = _price_dates(rows)
+    assert [date["label"] for date in dates] == ["November 25, 2026, 11:28 UTC", "November 25, 2026, 11:29 UTC"]
+    assert dates[1]["providers"] == ["OpenAI"]
+
+
+@pytest.mark.parametrize("seconds_later", [1, 90])
+def test_a_late_openai_manifest_never_reads_as_a_model_name(
+    monkeypatch: pytest.MonkeyPatch, test_settings: Settings, fixed_catalog: None, seconds_later: int,
+) -> None:
+    """The caption's clause for a provider collected at another time must not
+    read "OpenAI: ", which the guide's prose check reserves for model names.
+    One second later shares the shown minute and adds no clause; 90 seconds
+    later adds "OpenAI prices collected ..."."""
+    from trusted_router import agent_cost_guides
+
+    original_manifest = agent_cost_guides._manifest
+    base = datetime(2026, 11, 25, 11, 28, 23, tzinfo=UTC)
+    late = (base + timedelta(seconds=seconds_later)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def dated_manifest(provider: str) -> dict[str, Any]:
+        manifest = original_manifest(provider)
+        manifest["generated_at"] = late if provider == "openai" else base.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return manifest
+
+    monkeypatch.setattr(agent_cost_guides, "_manifest", dated_manifest)
+    soup = BeautifulSoup(public_page_html(test_settings, PAGES[1].lstrip("/")), "html.parser")
+    caption = soup.select_one("[data-price-dates]").get_text()
+    assert not re.search(r"\b(?:Anthropic|OpenAI|DeepSeek): ", caption)
+    assert ("OpenAI prices collected" in caption) == (seconds_later >= 60)
 
 
 @pytest.mark.parametrize("path", [PAGES[0], PAGES[2]])

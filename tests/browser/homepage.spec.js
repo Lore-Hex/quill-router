@@ -1,5 +1,6 @@
 const { test, expect } = require("@playwright/test");
 const { devices } = require("@playwright/test");
+const { lifecycleNow } = require("./lifecycle_clock");
 
 // The default project is Desktop Chrome. The same scenarios run again as an
 // iPhone 13 (Chromium with the phone's viewport, touch and user agent).
@@ -10,13 +11,14 @@ const scenarios = () => {
 
   test("homepage banner fits and links to the active promotion", async ({ page }, testInfo) => {
     await page.goto("/?utm_source=homepage-browser-test");
-    const expired = Date.now() >= Date.parse("2026-11-28T00:00:00-08:00");
-    const banner = page.locator(expired ? '[data-token-exchange-banner]' : '[data-glm-offer-banner]');
+    // The route suspension takes effect before the advertised promotion ends.
+    const suspended = lifecycleNow() >= Date.parse("2026-11-27T00:00:00Z");
+    const banner = page.locator(suspended ? '[data-token-exchange-banner]' : '[data-glm-offer-banner]');
     await expect(banner).toBeVisible();
     expect(await banner.boundingBox()).toMatchObject({x:0});
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
     await page.screenshot({path:testInfo.outputPath('offer-banner.png')});
-    if (expired) {
+    if (suspended) {
       await expect(banner).toHaveAttribute("href", /^https:\/\/nytokenexchange\.com\//);
       await expect(page.locator('[data-glm-offer-banner]')).toHaveCount(0);
       return;

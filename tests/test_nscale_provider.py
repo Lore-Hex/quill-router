@@ -14,6 +14,7 @@ from scripts.pricing import refresh
 from scripts.pricing.base import ModelPrice, read_stale_provider_manifest
 from scripts.pricing.manifest import apply_canary_results
 from scripts.pricing.providers import nscale
+from tests.provider_holds import manifest_rows, row_taken_down_by_refresh
 from trusted_router import catalog_ingest, provider_lifecycle, provider_manifest_policy
 from trusted_router.catalog import GATEWAY_PREPAID_PROVIDER_SLUGS, PROVIDERS
 from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
@@ -157,14 +158,17 @@ def test_nscale_retired_routes_keep_tombstones_and_manifest_renews(
     assert valid_until is not None
     assert valid_until > _FROZEN_MANIFEST_EXPIRES_AT
     rows = {row["id"]: row for row in raw["models"]}
-    # Everything Nscale still lists keeps routing.
+    # Everything Nscale still lists keeps routing, unless the refresh itself
+    # holds the committed row as unserved: the writer carries that hold forward.
     for model_id in (
         "z-ai/glm-5.3",
         "qwen/qwen3.8-27b",
         "qwen/qwen3.8-flash-next-fp8",
         nscale.EMBEDDING_MODEL_ID,
     ):
-        assert rows[model_id].get("routable") is not False, model_id
+        assert rows[model_id].get("routable") is not False or row_taken_down_by_refresh(
+            rows[model_id]
+        ), model_id
     # Every route the November cutover retired stays a dark tombstone.
     retired = {model_id for model_id, row in rows.items() if row.get("retirement_at") == _RETIRED_AT}
     assert len(retired) == 22
@@ -654,11 +658,12 @@ def test_nscale_secret_is_refreshed_hourly() -> None:
     assert "NSCALE_API_KEY:trustedrouter-nscale-api-key" in workflow
 
 
-def test_nscale_prepaid_routes_are_held_while_the_operator_token_is_refused() -> None:
-    # 2026-11-23: Nscale refused TR's token with HTTP 401/403 "Invalid or
-    # expired token" across models (Sentry QUILL-ROUTER-J2, QUILL-ROUTER-J4),
-    # so the account, not any one model, is the cause. Every prepaid route
-    # stays dark; already-authorized calls keep their settlement tariff.
+def test_nscale_prepaid_routes_serve_after_the_operator_token_was_replaced() -> None:
+    # 2026-11-23 Nscale refused TR's old token on every route ("Invalid or
+    # expired token") and #2885 held the provider. The key was replaced on
+    # 2026-11-25, so the hold is lifted: Nscale prepaid routes are built again
+    # and no reviewed hold blocks them. If Nscale still refuses, route-health
+    # probes alert and the hold should be restored.
     from tests import catalog_vehicles
     from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
     from trusted_router.provider_contracts import (
@@ -666,11 +671,14 @@ def test_nscale_prepaid_routes_are_held_while_the_operator_token_is_refused() ->
         provider_route_reviewed_hold,
     )
 
-    assert PREPAID_PROVIDER_HOLD_REASONS["nscale"] == "provider-access-unavailable"
-    assert "provider-access-unavailable" in refresh.SNAPSHOT_EXCLUDED_HOLD_REASONS
-    assert provider_route_reviewed_hold("nscale", "z-ai/glm-5.3")
+    assert "nscale" not in PREPAID_PROVIDER_HOLD_REASONS
+    assert not provider_route_reviewed_hold("nscale", "z-ai/glm-5.3")
     built = catalog_vehicles.registry_endpoints()
-    assert not [key for key in built if key.endswith("@nscale/prepaid")]
-    held = {key for key in HELD_PREPAID_SETTLEMENT_ENDPOINTS if key.endswith("@nscale/prepaid")}
-    assert "z-ai/glm-5.3@nscale/prepaid" in held
-    assert "qwen/qwen3.8-27b@nscale/prepaid" in held
+    # The provider-wide hold is gone. The refresh's own unserved-route hold on
+    # one of these rows is a different, per-route decision that lifts itself.
+    committed = {row["id"]: row for row in manifest_rows(nscale.SLUG)}
+    for model_id in ("z-ai/glm-5.3", "qwen/qwen3.8-27b"):
+        assert f"{model_id}@nscale/prepaid" in built or row_taken_down_by_refresh(
+            committed[model_id]
+        ), model_id
+    assert not [key for key in HELD_PREPAID_SETTLEMENT_ENDPOINTS if key.endswith("@nscale/prepaid")]

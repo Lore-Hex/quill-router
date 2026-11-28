@@ -102,6 +102,9 @@ DEEPINFRA_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates nvidia/Nemotron-Content-Safety-3.5 on 30 Nov 2026 (date
 # only, so 00:00 UTC); its public model metadata says 02:35 UTC that day.
 DEEPINFRA_NEMOTRON_CONTENT_SAFETY_35_RETIREMENT_AT = datetime(2026, 11, 30, 0, 0, tzinfo=UTC)
+# DeepInfra deprecates ibm-granite/granite-4.2-8b on 3 Dec 2026 (date only, so
+# 00:00 UTC) and then redirects it to Qwen/Qwen3.5-9B.
+DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -110,6 +113,12 @@ BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
 # December 23, 2026. Daylight saving time ended on November 1, so that is
 # 17:00 PST (UTC-8), i.e. 2026-12-24 01:00 UTC.
 BASETEN_DECEMBER_2026_RETIREMENT_AT = datetime(2026, 12, 24, 1, 0, tzinfo=UTC)
+# Thinking Machines' Tinker newsletter of 25 November retires six models on
+# 14 December 2026 (date only, so 00:00 UTC conservatively).
+THINKINGMACHINES_DECEMBER_14_RETIREMENT_AT = datetime(2026, 12, 14, 0, 0, tzinfo=UTC)
+# Together's November 25 notice deprecates openai/gpt-oss-120b on its serverless
+# API on 9 December 2026 (date only, so 00:00 UTC conservatively).
+TOGETHER_DECEMBER_9_RETIREMENT_AT = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
 # Databricks' November 10 notice retires GLM 5.2 on 4 Feb 2027 (date only, so
 # 00:00 UTC conservatively); GLM 5.3 is the recommended replacement.
 DATABRICKS_GLM_52_RETIREMENT_AT = datetime(2027, 2, 4, 0, 0, tzinfo=UTC)
@@ -137,6 +146,11 @@ FORTANIX_GLM_53_FLASH_SUSPENSION_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # 2026-11-06 19:00 UTC: Novita, Tinfoil and Chutes no longer list these routes
 # in their public model APIs; the hourly refresh already marks them dark.
 NOVEMBER_6_DELISTED_RETIREMENT_AT = datetime(2026, 11, 6, 19, 0, tzinfo=UTC)
+# 2026-11-26 05:00 UTC: SambaNova's and Fireworks' model APIs no longer list
+# these routes. The hourly refresh has marked them dark since 2026-11-17 and
+# 2026-11-21, and still did in its runs on either side of this instant
+# (2026-11-26 03:28 and 05:28 UTC).
+NOVEMBER_26_DELISTED_RETIREMENT_AT = datetime(2026, 11, 26, 5, 0, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
@@ -162,13 +176,6 @@ NSCALE_NOVEMBER_2026_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
 # https://docs.nscale.com/docs/ai-services/models (read 2026-11-16): "These
 # changes take effect on 11 December 2026", date only, so 00:00 UTC as above.
 NSCALE_DECEMBER_2026_RETIREMENT_AT = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
-# Mistral Large 3 was due to leave Nscale serverless with the two above, but
-# Nscale began refusing it early: from 2026-11-23 00:39 UTC TR's serverless
-# key got HTTP 401 "Invalid or expired token" for this model alone (three
-# consecutive refusals) while GLM 5.3 and Qwen3.8-27B kept serving on the same
-# key. The public page (read 2026-11-23) still says 11 December, so stop at
-# the first observed refusal rather than wait for it.
-NSCALE_MISTRAL_LARGE_3_RETIREMENT_AT = datetime(2026, 11, 23, 0, 39, tzinfo=UTC)
 # Enforcement starts at the public-doc observation; the exact earlier
 # Scaleway end-of-life dates are not recorded in this repository.
 SCALEWAY_OCTOBER_2026_RETIREMENT_AT = datetime(2026, 10, 7, 0, 0, tzinfo=UTC)
@@ -518,28 +525,20 @@ _RETIREMENTS = (
     # "Retired from serverless" and Mistral-Large-3-675B-Instruct-2512-NVFP4
     # "Moves to dedicated models". Every Nscale route here is serverless, so
     # all three stop. No specific replacement is named, and none is
-    # substituted; GLM 5.3 and Qwen3.8-27B remain. Mistral Large 3 stopped
-    # early and has its own entry below.
+    # substituted; GLM 5.3 and Qwen3.8-27B remain.
     _Retirement(
         provider="nscale",
         model_ids=frozenset({
             "qwen/qwen3.8-flash-next-fp8",
             "qwen/qwen3-embedding-8b",
+            "mistralai/mistral-large-3-675b-instruct-2512-nvfp4",
         }),
         upstream_ids=frozenset({
             "Qwen/Qwen3.8-Flash-Next-FP8",
             "Qwen/Qwen3-Embedding-8B",
+            "mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4",
         }),
         effective_at=NSCALE_DECEMBER_2026_RETIREMENT_AT,
-    ),
-    # Mistral Large 3 "Moves to dedicated models" on the same page, but Nscale
-    # refused it on serverless ahead of 11 December (evidence at the constant).
-    # Only Nscale's route retires; no replacement is named or substituted.
-    _Retirement(
-        provider="nscale",
-        model_ids=frozenset({"mistralai/mistral-large-3-675b-instruct-2512-nvfp4"}),
-        upstream_ids=frozenset({"mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4"}),
-        effective_at=NSCALE_MISTRAL_LARGE_3_RETIREMENT_AT,
     ),
     _Retirement(
         provider="streamlake",
@@ -807,6 +806,20 @@ _RETIREMENTS = (
         model_ids=frozenset({"nvidia/nemotron-3-ultra-550b-a55b"}),
         upstream_ids=frozenset({"nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B"}),
         effective_at=BASETEN_DECEMBER_2026_RETIREMENT_AT,
+    ),
+    # Thinking Machines' Tinker newsletter of 25 November retires Inkling (first
+    # generation), GPT-OSS-20b, Nemotron-3-Ultra-550B-A55B-BF16, Qwen3-8B,
+    # Qwen3.5-35B-A3B-Base and Qwen3.5-9B-Base "on Dec 14" with no time given,
+    # so 00:00 UTC. TrustedRouter routes only Inkling of those through Tinker
+    # (its serverless sampler id); the other five have no Tinker route. Inkling
+    # Small, Inkling 2 Small and GLM 5.3 are not named and stay. No replacement
+    # is quoted: Inkling 2 Small is different weights, not a like-for-like swap.
+    # Tinker is Inkling's last live host, so it leaves the catalog at the cutoff.
+    _Retirement(
+        provider="thinkingmachines",
+        model_ids=frozenset({"thinkingmachines/inkling"}),
+        upstream_ids=frozenset({"thinkingmachines/Inkling:peft:262144:sampling-nvfp4"}),
+        effective_at=THINKINGMACHINES_DECEMBER_14_RETIREMENT_AT,
     ),
     # Venice's September notice replaces deepseek-v4-flash with the separate
     # deepseek-v4-1-flash model on September 15. No time zone was specified;
@@ -1510,6 +1523,30 @@ _RETIREMENTS = (
         effective_at=NOVEMBER_6_DELISTED_RETIREMENT_AT,
         replacement_model_ids=("qwen/qwen3.8-27b",),
     ),
+    # Delisted without a notice: https://api.sambanova.ai/v1/models stopped
+    # listing Meta-Llama-3.3-70B-Instruct on 2026-11-17 and
+    # https://api.fireworks.ai/inference/v1/models stopped listing
+    # gpt-oss-120b on 2026-11-21. Every refresh since, through 2026-11-26
+    # 05:28 UTC, has kept the manifest rows dark (delisted-upstream), and the
+    # catalog dropped the routes on 2026-11-18 and 2026-11-21 (model_changes),
+    # so the cutoff records a loss rather than causing one. Retire
+    # only these two providers' routes: both models stay on their other
+    # hosts. Neither provider named a successor, so no replacement is quoted.
+    # SambaNova headed lev-1.0's chain and Fireworks is third on trev-1.0's;
+    # the names kept serving on the hosts that remained. lev-1.0's chain moved
+    # to W&B, Parasail and IO Intelligence on 2026-11-28 (catalog_data).
+    _Retirement(
+        provider="sambanova",
+        model_ids=frozenset({"meta-llama/llama-3.3-70b-instruct"}),
+        upstream_ids=frozenset({"Meta-Llama-3.3-70B-Instruct"}),
+        effective_at=NOVEMBER_26_DELISTED_RETIREMENT_AT,
+    ),
+    _Retirement(
+        provider="fireworks",
+        model_ids=frozenset({"openai/gpt-oss-120b"}),
+        upstream_ids=frozenset({"accounts/fireworks/models/gpt-oss-120b"}),
+        effective_at=NOVEMBER_26_DELISTED_RETIREMENT_AT,
+    ),
     # DeepInfra's November 8 notice deprecates inclusionAI/Ling-3.1-flash on
     # 15 November 2026 (date only, so 00:00 UTC) and redirects requests to
     # DeepSeek-V4.1-Flash-1017. Retire the identity rather than substitute.
@@ -1553,6 +1590,19 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"nvidia/Nemotron-Content-Safety-3.5"}),
         effective_at=DEEPINFRA_NEMOTRON_CONTENT_SAFETY_35_RETIREMENT_AT,
     ),
+    # DeepInfra's November 26 notice: "Model ibm-granite/granite-4.2-8b is being
+    # deprecated on 2026-12-03" (date only, so 00:00 UTC). Inference keeps
+    # answering after that but is redirected to Qwen/Qwen3.5-9B, a different
+    # model, so serving the old id would mislabel it. Retire DeepInfra's route
+    # instead of accepting the substitution and quote Qwen3.5 9B, as with the
+    # other DeepInfra redirects. W&B's granite-4.2-8b route is unaffected.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"ibm-granite/granite-4.2-8b"}),
+        upstream_ids=frozenset({"ibm-granite/granite-4.2-8b"}),
+        effective_at=DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.5-9b",),
+    ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;
     # the follow-up (21:10 UTC) lists all 18 (13 open, 5 frontier) by
@@ -1564,7 +1614,8 @@ _RETIREMENTS = (
     _Retirement(
         provider="boundless",
         model_ids=frozenset({"moonshotai/kimi-k3"}),
-        upstream_ids=frozenset({"moonshotai/kimi-k3"}),
+        # After the cutover the API can retain only the short ID from the notice.
+        upstream_ids=frozenset({"moonshotai/kimi-k3", "kimi-k3"}),
         effective_at=BOUNDLESS_NOV_26_RETIREMENT_AT,
         replacement_model_ids=("moonshotai/kimi-k3.1-pro",),
     ),
@@ -1579,6 +1630,9 @@ _RETIREMENTS = (
             "deepseek/deepseek-v4-flash-0731",
             "deepseek/deepseek-v4.1-flash",
             "qwen/qwen3.6-35b-a3b",
+            "dsv4",
+            "deepseek-v4.1-flash",
+            "qwen3.6",
         }),
         effective_at=BOUNDLESS_NOV_26_RETIREMENT_AT,
         replacement_model_ids=("deepseek/deepseek-v4.1-flash-1017",),
@@ -1601,6 +1655,10 @@ _RETIREMENTS = (
             "z-ai/glm-5.2",
             "z-ai/glm-5.3",
             "minimax/minimax-m3",
+            "mimo-v2.6-pro",
+            "glm-5.2",
+            "glm-5.3",
+            "minimax-m3",
         }),
         effective_at=BOUNDLESS_NOV_26_RETIREMENT_AT,
     ),
@@ -1631,6 +1689,7 @@ _RETIREMENTS = (
             "nemotron3-super",
             "nvidia/nemotron-3-super-120b-a12b",
             "openai/gpt-oss-120b",
+            "deepseek-v4-pro-0813",
         }),
         effective_at=BOUNDLESS_NOV_26_RETIREMENT_AT,
     ),
@@ -1653,6 +1712,11 @@ _RETIREMENTS = (
             "openai/gpt-5.6-luna",
             "openai/gpt-5.6-sol",
             "openai/gpt-6-sol",
+            "claude-fable-5.1",
+            "claude-opus-5",
+            "gpt-5.6-luna",
+            "gpt-5.6-sol",
+            "gpt-6-sol",
         }),
         effective_at=BOUNDLESS_NOV_26_RETIREMENT_AT,
     ),
@@ -1841,6 +1905,19 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"thinkingmachines/Inkling"}),
         effective_at=TOGETHER_NOVEMBER_6_RETIREMENT_AT,
         replacement_model_ids=("meta-models/muse-spark-open",),
+    ),
+    # Together's November 25 notice deprecates openai/gpt-oss-120b on its
+    # serverless API "on December 09, 2026" (date only; 00:00 UTC). Retire
+    # only Together's route: gpt-oss-120b stays on its many other providers.
+    # No replacement is quoted: Together's suggested GLM-5.3-Flash is a
+    # different model family, not a like-for-like or newer gpt-oss. Its
+    # same-day Inkling notice needs no entry: Together's Inkling route already
+    # retired on 2026-11-06 (above) and is no longer in the catalog.
+    _Retirement(
+        provider="together",
+        model_ids=frozenset({"openai/gpt-oss-120b"}),
+        upstream_ids=frozenset({"openai/gpt-oss-120b"}),
+        effective_at=TOGETHER_DECEMBER_9_RETIREMENT_AT,
     ),
     # DeepInfra's October 28 notice deprecates Step 5 Preview on 2026-11-04
     # and redirects later requests to the different GLM 5.3 Flash model.

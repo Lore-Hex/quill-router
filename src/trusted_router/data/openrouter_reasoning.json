@@ -393,10 +393,13 @@
       "default_effort": "high"
     },
     "baidu/ernie-5.5-flash-preview:free": {
-      "mandatory": true,
+      "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
-        "high"
+        "high",
+        "medium",
+        "low",
+        "none"
       ],
       "default_effort": "high"
     },
@@ -1034,7 +1037,13 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.2-flash:free": {
+    "inclusionai/ling-3.2-flash": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "inclusionai/lingsante-3.1-air-vl": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -1249,6 +1258,15 @@
       "default_effort": "high"
     },
     "mistralai/mistral-small-2603": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "mistralai/mistral-small-2603:batch": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [
@@ -2470,12 +2488,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "qwen/qwen3-235b-a22b-thinking-2507": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "qwen/qwen3-30b-a3b": {
       "mandatory": false,
       "default_enabled": true,
@@ -2880,6 +2892,12 @@
         "none"
       ],
       "default_effort": "high"
+    },
+    "tngtech/deepseek-r1t2-chimera": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
     },
     "upstage/solar-mini-4-5": {
       "mandatory": false,

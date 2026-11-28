@@ -365,6 +365,21 @@ def test_a_transient_server_error_is_retried_once_then_answers(
     assert "retrying gh api in 1 s (retry 1)" in capsys.readouterr().err
 
 
+def test_a_truncated_github_response_is_retried_then_answers(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The 2026-11-25 deploy failure: a 504, then a retry whose body GitHub cut short.
+    calls, waits = _scripted_gh(
+        monkeypatch,
+        (1, "", "gh: We couldn't respond to your request in time. (HTTP 504)"),
+        (1, "", "unexpected end of JSON input"),
+        (0, '{"status": "ahead"}', ""),
+    )
+    assert superseded._gh_json(["api", "repos/o/r/compare/a...b"], 600.0) == {"status": "ahead"}
+    assert len(calls) == 3 and waits == [1.0, 2.0]
+    assert "retrying gh api in 2 s (retry 2)" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize("stderr", [
     SERVER_ERROR,
     "HTTP 500: Internal Server Error (https://api.github.com/repos/o/r/actions/runs)",
@@ -372,6 +387,7 @@ def test_a_transient_server_error_is_retried_once_then_answers(
     "gh: Service Unavailable (HTTP 503)",
     "HTTP 504: Gateway Timeout (https://api.github.com/repos/o/r/compare/a...b)",
     "gh: HTTP 502",
+    "unexpected end of JSON input",
 ])
 def test_a_persistent_server_error_fails_closed_after_bounded_retries(
     monkeypatch: pytest.MonkeyPatch, stderr: str
@@ -488,6 +504,7 @@ def test_an_unreadable_main_head_fails_the_step_without_writing_a_decision(
 
     def step(stub: str) -> tuple[int, str]:
         script = (run.replace(lookup, stub)
+                  .replace('python3 -m scripts.deploy.release_train yield-to-incident --head "$latest_sha"', "false")
                   .replace("${{ github.event_name }}", "push").replace("${{ inputs.track_main }}", "true"))
         assert "${{" not in script
         output = tmp_path / "github_output"
@@ -527,7 +544,7 @@ def _finalize_outcome(needs: dict) -> tuple[str, int]:
 
 
 def _needs(**overrides: dict) -> dict:
-    names = ("admit-cloud", "confirm-regions-ready", "migrate-schema", "sync-runtime-secrets",
+    names = ("admit-cloud", "confirm-regions-ready", "migrate-schema", "sync-runtime-secrets", "sync-public-snapshots",
              "confirm-current-main", "confirm-still-on-main", "deploy", "rollout-secondaries",
              "public-surface-companion", "settle-drain-worker", "verify-cloud-complete", "select-release")
     assert set(names) == set(_workflow()["jobs"]["finalize-cloud"]["needs"])
@@ -546,9 +563,11 @@ def test_finalize_releases_cleanly_after_an_ancestry_refusal() -> None:
     needs = _needs(**{
         "confirm-still-on-main": {"result": "success", "outputs": {"on_main": "false"}},
         "deploy": skipped, "rollout-secondaries": skipped, "public-surface-companion": skipped,
-        "verify-cloud-complete": skipped, "settle-drain-worker": skipped,
+        "verify-cloud-complete": skipped, "settle-drain-worker": skipped, "sync-public-snapshots": skipped,
     })
     assert _finalize_outcome(needs) == ("success", 0)
+    needs["sync-public-snapshots"] = {"result": "success", "outputs": {}}
+    assert _finalize_outcome(needs) == ("failure", 1)
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
@@ -558,6 +577,7 @@ def test_finalize_blocks_the_lease_on_any_other_failure() -> None:
     cases = {
         "worker failed": _needs(**{"settle-drain-worker": {"result": "failure", "outputs": {}}}),
         "worker skipped": _needs(**{"settle-drain-worker": skipped}),
+        "snapshot job cancelled": _needs(**{"sync-public-snapshots": {"result": "cancelled", "outputs": {}}}),
         "deploy failed": _needs(**{"deploy": {"result": "failure", "outputs": {}}, "rollout-secondaries": skipped,
                                    "public-surface-companion": skipped, "verify-cloud-complete": skipped}),
         "ancestry job failed": _needs(**{"confirm-still-on-main": {"result": "failure", "outputs": {}},
@@ -575,15 +595,15 @@ def test_finalize_blocks_the_lease_on_any_other_failure() -> None:
         assert _finalize_outcome(needs) == ("failure", 1), name
 
 
-AFTER_DEPLOY = ("deploy", "rollout-secondaries", "public-surface-companion", "settle-drain-worker",
-                "verify-cloud-complete")
+SERVING_OR_SNAPSHOT_JOBS = ("deploy", "rollout-secondaries", "public-surface-companion", "settle-drain-worker",
+                            "verify-cloud-complete", "sync-public-snapshots")
 
 
 def _unstarted_train(selection: str = "success") -> dict:
     skipped = {"result": "skipped", "outputs": {}}
     return _needs(**{
         "select-release": {"result": selection, "outputs": {"proceed": "false"}},
-        **{name: skipped for name in (*AFTER_DEPLOY, "confirm-regions-ready", "confirm-still-on-main",
+        **{name: skipped for name in (*SERVING_OR_SNAPSHOT_JOBS, "confirm-regions-ready", "confirm-still-on-main",
                                       "migrate-schema", "sync-runtime-secrets")},
     })
 
@@ -598,7 +618,7 @@ def test_unstarted_or_already_delivered_train_releases_lease(selection):
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
 @pytest.mark.parametrize("selection", ["success", "failure", "cancelled"])
-@pytest.mark.parametrize("mutation", [*AFTER_DEPLOY, "migrate-schema", "sync-runtime-secrets"])
+@pytest.mark.parametrize("mutation", [*SERVING_OR_SNAPSHOT_JOBS, "migrate-schema", "sync-runtime-secrets"])
 def test_unstarted_train_never_releases_after_an_unexpected_mutation(selection, mutation):
     needs = _unstarted_train(selection)
     needs[mutation] = {"result": "success", "outputs": {}}
@@ -612,7 +632,7 @@ def test_skipped_selector_is_not_evidence_of_safe_coalescing():
 def _regions_refused(**overrides: dict) -> dict:
     skipped = {"result": "skipped", "outputs": {}}
     return _needs(**{"confirm-regions-ready": {"result": "failure", "outputs": {}},
-                     **{name: skipped for name in AFTER_DEPLOY}, **overrides})
+                     **{name: skipped for name in SERVING_OR_SNAPSHOT_JOBS}, **overrides})
 
 
 @pytest.mark.skipif(shutil.which("jq") is None or shutil.which("bash") is None, reason="the step needs bash and jq")
@@ -640,8 +660,8 @@ def test_finalize_blocks_the_lease_when_a_refused_region_is_not_the_whole_story(
             **{"sync-runtime-secrets": {"result": "cancelled", "outputs": {}}}),
         "the check was skipped, not failed": _regions_refused(**{"confirm-regions-ready": skipped}),
         "the check was cancelled": _regions_refused(**{"confirm-regions-ready": {"result": "cancelled", "outputs": {}}}),
-        **{f"{name} ran anyway": _regions_refused(**{name: success}) for name in AFTER_DEPLOY},
-        **{f"{name} failed": _regions_refused(**{name: failure}) for name in AFTER_DEPLOY},
+        **{f"{name} ran anyway": _regions_refused(**{name: success}) for name in SERVING_OR_SNAPSHOT_JOBS},
+        **{f"{name} failed": _regions_refused(**{name: failure}) for name in SERVING_OR_SNAPSHOT_JOBS},
     }
     for name, needs in cases.items():
         assert _finalize_outcome(needs) == ("failure", 1), name
@@ -698,12 +718,14 @@ def test_the_workflow_asks_the_script_before_skipping() -> None:
     job = _workflow()["jobs"]["confirm-current-main"]
     checkout = job["steps"][0]
     assert checkout["uses"] == "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
-    assert checkout["with"]["sparse-checkout"] == "scripts/deploy/superseded_deploy.py"
+    assert set(checkout["with"]["sparse-checkout"].splitlines()) == {
+        "scripts/deploy/superseded_deploy.py", "scripts/deploy/release_train.py"}
     run = job["steps"][1]["run"]
     head = run.index("python3 scripts/deploy/superseded_deploy.py --mode main-head")
     current = run.index('if [ "${latest_sha}" = "${GITHUB_SHA}" ]')
     script = run.index("python3 scripts/deploy/superseded_deploy.py", current)
-    skip = run.index('echo "proceed=false" >> "$GITHUB_OUTPUT"')
+    skip = run.index('echo "proceed=false" >> "$GITHUB_OUTPUT"', script)
+    assert head < run.index("yield-to-incident") < current
     assert head < current < script < skip
     assert '--base "${GITHUB_SHA}" --head "${latest_sha}"' in run
 
@@ -901,7 +923,8 @@ def test_follow_main_dispatch_is_explicit_and_defaults_to_pinned_manual():
         assert setting["type"] == "boolean" and setting["default"] is False
     assert entry["jobs"]["rollout"]["with"]["track_main"] == "${{ inputs.track_main == true }}"
     assert entry["run-name"] == (
-        "${{ inputs.track_main == true && format('Deploy latest main {0}', github.sha) "
+        "${{ inputs.emergency_incident != '' && format('Emergency main {0}', github.sha) "
+        "|| inputs.track_main == true && format('Deploy latest main {0}', github.sha) "
         "|| format('Deploy revision {0}', github.sha) }}"
     )
 

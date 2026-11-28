@@ -5327,10 +5327,6 @@
       "fingerprint": "891e11509d98842fbee31ff1c54acc67cc2406d7abaa826497469a81555dc04c",
       "reason": "Operator-facing explanation, not executable SQL"
     },
-    "google_ads_reporting:build_google_ads_spend_query:1": {
-      "fingerprint": "48b93cbb83fcbf4c4f406e681ad3fb4463854883baf52870a526bfc0fe417c08",
-      "reason": "Google Ads Query Language, sent to Google Ads"
-    },
     "operational_analytics:benchmark_samples:1": {
       "fingerprint": "32e686b4f122a371d9f0d3d600a87eaa9f1e895c37bad41a3ef8f282b34e1108",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
@@ -5538,6 +5534,14 @@
     "storage_account_closure:txn:1": {
       "fingerprint": "f881176c215bb568ebcb767fb98a043b6bf2d5c29750a5fd10038cb48fda79d9",
       "reason": "PostgreSQL-only account closure transaction; positional bindings and row locks, exercised by PostgreSQL conformance."
+    },
+    "operational_analytics:concentrated_model_spend:1": {
+      "fingerprint": "845ea7f0e622ca3f3bbabe3b86546d78b5462fb9bf9264f7a6fe9e40dbe7ce17",
+      "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
+    },
+    "operational_analytics:shared_client_sessions:1": {
+      "fingerprint": "8e91bbc69c32d225385c205ec0842a7c5c9f02daf9c34680fd10dcc749696996",
+      "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
     }
   }
 }

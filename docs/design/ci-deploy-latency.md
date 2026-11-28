@@ -1,5 +1,57 @@
 # CI and production rollout latency
 
+## Emergency GCP control-plane release
+
+Merge the fix to `main`. From this repository:
+
+```sh
+python3 -m scripts.deploy.release_train incident-plan   # optional, read-only
+gh workflow run deploy.yml --ref main -f emergency_incident=INC-123
+```
+
+Use the actual incident ID. In Actions, choose **Deploy TR control plane → Run workflow**,
+select **main**, fill in **emergency_incident**, and leave the other options off.
+Follow the **Emergency main** run. Do not include customer information in the ID.
+
+This is a forward release of the exact main revision captured at dispatch, not a restart
+or a downgrade. It reuses the normal push's immutable image. When that commit never
+triggered a push build, the incident run builds it using the same Cloud Build job.
+Missing evidence from an existing build, a failed source release, or non-green CI
+does not authorize using a different image. If main advances before selection, inspect
+the new head and dispatch again. Selection rechecks the digest, source run/attempt
+and CI under the production reservation. The selected-release receipt records the
+incident, controller, source build, digest and CI run.
+
+Once the incident is ready and queued, **waiting automatic releases yield before taking
+the cloud reservation**. Active rollouts, pinned manual releases, website publications,
+and other clouds' reservations are not interrupted. Expect queue time if one is active;
+there is no guaranteed incident-to-serving time. Normal canaries, rollback protection,
+billing checks, migrations, drains and regional verification all still run. Look for
+the primary traffic ramp to see **first traffic**; all-region completion is later.
+
+This is not the legacy `hotfix=true` override, an enclave release, or an AWS/Azure deploy.
+Don't use it to test an outage on production: the plan command never dispatches or writes.
+
+## November 25: publish analytics snapshots alongside primary rollout
+
+The last step of the schema job was an analytics worker upload, not a schema
+migration. Its measured step times were 145s, 90s and 76s in full releases
+[45505800208](https://github.com/Lore-Hex/quill-router/actions/runs/45505800208),
+[45523293985](https://github.com/Lore-Hex/quill-router/actions/runs/45523293985)
+and [45531631746](https://github.com/Lore-Hex/quill-router/actions/runs/45531631746).
+All that time preceded the first API warmup. The publisher now uses its own
+runner, checks out the selected commit, asserts the existing GCP reservation,
+and starts alongside the primary once schema, readiness and ancestry pass.
+Finalization still joins it. A publication error still produces a warning;
+an interrupted job is not a clean release.
+
+To measure the effect, compare time from cloud admission to primary warmup
+on **traffic-moving** runs. Check that snapshot publication and the primary
+overlap and that the worker reports all five snapshot products. Don't count
+queue time as a saving, or subtract the upload from a release where a different
+gate was slower. Schema changes are still serial and complete before either
+branch starts. Traffic ramps, canaries and revision retention are unchanged.
+
 ## Publishing just the TrustedRouter website
 
 Merge a PR that modifies existing homepage HTML or copy
@@ -366,6 +418,27 @@ the model checks and the fast path jobs on pull requests. These are estimates
 from one window's cadence, not a measurement of the new workflow.
 
 ## Validation and measurement
+
+Normal releases have three bounded shortcuts:
+
+* Selection reuses the previous main-push selector's immutable receipt. A run
+  ID, attempt, commit or update timestamp mismatch triggers fresh job reads.
+  Missing evidence, a changed verifier, or changed main ancestry causes a cold
+  scan. The log separates total historical rows from reused rows.
+* The typed-counter and fast-path migrations batch named table/column checks
+  against live Spanner metadata. The snapshot lasts one script invocation and
+  is invalidated before any DDL. Index readiness, timestamp options, backfills
+  and fresh reads on a miss still run.
+* For changes confined to reviewed standalone worker entry points, the public
+  site can retain its last smoke-tested image for up to one day. The four
+  serving revisions, public invoker permissions, configuration, secret version
+  metadata, runtime layers and live API release must match the evidence.
+  Anything unknown uses the ordinary public rollout. The public edge smoke
+  always runs. Only the exact control-plane evidence URL follows the API; the
+  gateway attestation documents still follow the trust/public surface.
+
+The first eligible release seeds the receipts. Do not infer a production
+speedup from a cold run or mix worker-only releases with full website releases.
 
 Tests cover process handoffs, late failures, serial fallback, malformed tokens,
 worker cleanup, complete retention, stale fences, primary isolation, prepared

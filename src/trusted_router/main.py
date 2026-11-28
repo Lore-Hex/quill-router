@@ -83,6 +83,10 @@ from trusted_router.routes.internal import (
     register_operator_internal_routes,
     register_routing_snapshot_routes,
 )
+from trusted_router.routes.internal.gateway import (
+    register_fal_primary_402_route,
+    register_managed_key_funding_routes,
+)
 from trusted_router.routes.keys import register_key_routes
 from trusted_router.routes.mcp import register_mcp_routes
 from trusted_router.routes.mcp_advisor import register_advisor_mcp_routes
@@ -93,7 +97,11 @@ from trusted_router.routes.oauth_authorized_apps import register_oauth_authorize
 from trusted_router.routes.oauth_keys import register_oauth_key_routes
 from trusted_router.routes.payouts import register_payout_routes
 from trusted_router.routes.provider_portal import register_provider_portal_routes
-from trusted_router.routes.public import register_public_action_routes, register_public_routes
+from trusted_router.routes.public import (
+    register_control_plane_evidence,
+    register_public_action_routes,
+    register_public_routes,
+)
 from trusted_router.routes.ses_notifications import register_ses_notification_routes
 from trusted_router.routes.settlements import register_settlement_routes
 from trusted_router.routes.signup import register_signup_routes
@@ -135,6 +143,7 @@ _ACQUISITION_CLOUD_FIELDS = (
     "first_creative_id",
     "landing_path",
     "page_path",
+    "catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort",
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
@@ -793,6 +802,8 @@ def create_app(
 
     if surface in {"combined", "public", "observer"}:
         register_public_routes(app, settings)
+    elif surface == "control":
+        register_control_plane_evidence(app, settings)
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
@@ -988,6 +999,21 @@ def _make_api_router(settings: Settings, surface: str) -> APIRouter:
         register_observer_internal_routes(router)
     if surface in {"combined", "internal"} and settings.operator_token:
         register_operator_internal_routes(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.internal_gateway_token
+        and settings.fal_primary_402_enabled
+        and settings.managed_key_generations.get("fal")
+    ):
+        register_fal_primary_402_route(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.managed_key_generations.get("minimax")
+        and settings.managed_key_receipt_public_key
+        and settings.managed_key_receipt_audience
+        and settings.managed_key_funding_token
+    ):
+        register_managed_key_funding_routes(router)
     if surface in {"combined", "internal"} and settings.routing_snapshot_publish_enabled:
         register_routing_snapshot_routes(router)
     if surface in {"combined", "internal"} and settings.edge_policy_publish_enabled:

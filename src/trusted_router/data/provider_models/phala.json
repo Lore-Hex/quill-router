@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-11-25T03:28:56Z",
-  "model_count": 6,
+  "generated_at": "2026-11-28T17:04:44Z",
+  "model_count": 7,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -212,7 +212,7 @@
       "id": "z-ai/glm-5.3",
       "upstream_id": "z-ai/glm-5.3",
       "context_length": 1048576,
-      "max_output_tokens": 1048576,
+      "max_output_tokens": 131072,
       "supported_features": [
         "json_mode",
         "logprobs",
@@ -273,7 +273,55 @@
       "provider_route_class": "standard_pass_through",
       "input_token_price_per_m": 30000,
       "output_token_price_per_m": 30000,
-      "cached_input_token_price_per_m": 10000
+      "cached_input_token_price_per_m": 10000,
+      "unserved_hold_count": 2,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-11-27T21:31:23Z"
+    },
+    {
+      "display_name": "Phala: GLM 5.3 Uncensored",
+      "title": "phala/glm-5.3-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.3-uncensored",
+      "upstream_id": "phala/glm-5.3-uncensored",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "logprobs",
+        "reasoning",
+        "structured_outputs",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "stop",
+        "temperature",
+        "top_k",
+        "top_p"
+      ],
+      "provider_route_class": "confidential_ai",
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000,
+      "unserved_hold_count": 2,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-11-28T03:28:28Z"
     }
   ],
   "price_scale": "microdollars_per_million"

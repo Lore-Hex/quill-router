@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -12,6 +13,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
+from fastapi import HTTPException
 
 from trusted_router.acquisition import record_checkout_started, record_credit_purchase
 from trusted_router.config import Settings
@@ -24,6 +26,16 @@ from trusted_router.money import (
 )
 from trusted_router.schemas import CheckoutRequest
 from trusted_router.services.checkout_fees import rail_processing_fee
+from trusted_router.services.paused_topup import (
+    alert_held_topup,
+    refuse_topup_if_abuse_paused,
+)
+from trusted_router.services.paypal_topup_guard import (
+    PayPalPayerFacts,
+    check_paypal_capture,
+    check_paypal_checkout,
+    observe_paypal_capture,
+)
 from trusted_router.services.stripe_fees import (
     CREDITS_LINE_ITEM_NAME,
     PROCESSING_FEE_LINE_ITEM_NAME,
@@ -34,6 +46,8 @@ from trusted_router.storage_models import CreditProvenance
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 from trusted_router.types import ErrorType
 from trusted_router.url_validation import parse_url
+
+log = logging.getLogger(__name__)
 
 _TOKEN_CACHE_SECONDS_SKEW = 60
 _TOKEN_CACHE_LOCK = threading.Lock()
@@ -61,6 +75,11 @@ class PayPalCaptureResult:
     status: str
     processing_fee_microdollars: int = 0
     charge_amount_microdollars: int = 0
+    # PayPal's seller_protection.status on the capture, when reported.
+    seller_protection: str | None = None
+    # Credited onto an abuse-latched workspace: unspendable until an operator
+    # clears the latch, and alerted for a refund.
+    held: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,6 +105,16 @@ def create_paypal_checkout_session(
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
+    refuse_topup_if_abuse_paused(workspace)
+    # Before any order exists, so a refusal leaves nothing for the buyer to
+    # approve. Runs in mock mode too, so local and test exercise the guard.
+    check_paypal_checkout(
+        STORE,
+        workspace_id=workspace_id,
+        initiating_user_id=initiating_user_id,
+        credit_amount_cents=credit_amount_cents,
+        settings=settings,
+    )
 
     if not settings.paypal_enabled:
         if settings.environment.lower() in {"local", "test"}:
@@ -174,6 +203,17 @@ def capture_paypal_order_for_workspace(
 ) -> PayPalCaptureResult:
     if not settings.paypal_enabled:
         raise api_error(400, "PayPal checkout is not configured", ErrorType.BAD_REQUEST)
+    # Capturing is the moment money moves. Refusing here leaves the approved
+    # order uncaptured: PayPal never charges the buyer and it expires.
+    refuse_topup_if_abuse_paused(STORE.get_workspace(workspace_id))
+    # The payer rules read the approved order first (a GET, no money moves);
+    # established workspaces skip that read.
+    check_paypal_capture(
+        STORE,
+        workspace_id=workspace_id,
+        settings=settings,
+        load_payer=lambda: paypal_payer_facts(fetch_paypal_order(settings, order_id)),
+    )
     order = _paypal_post(
         settings,
         f"/v2/checkout/orders/{order_id}/capture",
@@ -184,6 +224,15 @@ def capture_paypal_order_for_workspace(
         client_error_message="PayPal order could not be captured",
     )
     result = credit_paypal_capture(order, expected_workspace_id=workspace_id)
+    if result.status == "COMPLETED":
+        payer_matches = record_paypal_payer_email_match(order, workspace_id=result.workspace_id)
+        observe_paypal_capture(
+            STORE,
+            workspace_id=result.workspace_id,
+            seller_protection=result.seller_protection,
+            payer_email_matches=payer_matches,
+            settings=settings,
+        )
     if result.order_id == "":
         return PayPalCaptureResult(
             order_id=order_id,
@@ -194,8 +243,92 @@ def capture_paypal_order_for_workspace(
             status=result.status,
             processing_fee_microdollars=result.processing_fee_microdollars,
             charge_amount_microdollars=result.charge_amount_microdollars,
+            seller_protection=result.seller_protection,
+            held=result.held,
         )
     return result
+
+
+def paypal_payer_email(order: Mapping[str, Any]) -> str | None:
+    """The payer email on an approved or captured order, when PayPal reports
+    one: ``payer.email_address``, else ``payment_source.paypal.email_address``."""
+    for holder in (order.get("payer"), _paypal_wallet_source(order)):
+        if isinstance(holder, Mapping):
+            email = holder.get("email_address")
+            if isinstance(email, str) and "@" in email:
+                return email.strip().lower()
+    return None
+
+
+def _paypal_wallet_source(order: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    source = order.get("payment_source")
+    wallet = source.get("paypal") if isinstance(source, Mapping) else None
+    return wallet if isinstance(wallet, Mapping) else None
+
+
+def paypal_payer_account_status(order: Mapping[str, Any]) -> str | None:
+    """``payment_source.paypal.account_status`` (VERIFIED / UNVERIFIED): whether
+    the buyer has verified the financial details on their PayPal account.
+    None when absent, e.g. a guest card payment with no PayPal account."""
+    wallet = _paypal_wallet_source(order)
+    status = wallet.get("account_status") if wallet is not None else None
+    return status.strip().upper()[:32] if isinstance(status, str) and status.strip() else None
+
+
+def paypal_payer_facts(order: Mapping[str, Any]) -> PayPalPayerFacts:
+    """What the guard checks about the buyer of an approved order."""
+    initiating_user_id: str | None = None
+    units = order.get("purchase_units")
+    unit = units[0] if isinstance(units, list) and units else None
+    if isinstance(unit, Mapping):
+        try:
+            initiating_user_id = _paypal_credit_reference(unit, fallback=unit).initiating_user_id
+        except HTTPException:
+            initiating_user_id = None
+    return PayPalPayerFacts(
+        email=paypal_payer_email(order),
+        account_status=paypal_payer_account_status(order),
+        initiating_user_id=initiating_user_id,
+    )
+
+
+def fetch_paypal_order(settings: Settings, order_id: str) -> dict[str, Any]:
+    """GET an order (approved, not yet captured) to read its payer."""
+    if not order_id or any(character in order_id for character in "/?#"):
+        raise api_error(400, "PayPal order could not be captured", ErrorType.BAD_REQUEST)
+    return _paypal_get(
+        settings,
+        f"/v2/checkout/orders/{order_id}",
+        client_error_message="PayPal order could not be captured",
+    )
+
+
+def record_paypal_payer_email_match(order: Mapping[str, Any], *, workspace_id: str) -> bool | None:
+    """Record, as a boolean on the paying user, whether PayPal's payer email
+    equals the account email. An abuse signal only: nothing is refused on it.
+
+    The payer's address is compared in memory and never stored or logged.
+    Runs after the credit committed and swallows every failure, so it can
+    never fail a capture. Returns the recorded value, or None when skipped.
+    """
+    try:
+        payer_email = paypal_payer_email(order)
+        if payer_email is None:
+            return None
+        parsed = _extract_capture(order)
+        user_id = parsed.get("initiating_user_id")
+        if not user_id:
+            workspace = STORE.get_workspace(workspace_id)
+            user_id = workspace.owner_user_id if workspace is not None else None
+        user = STORE.get_user(user_id) if user_id else None
+        if user is None or not user.email:
+            return None
+        matches = user.email.strip().lower() == payer_email
+        STORE.set_user_paypal_payer_match(user.id, matches)
+        return matches
+    except Exception:  # noqa: BLE001 - a signal write must never fail a committed capture
+        log.warning("paypal.payer_match_record_failed", exc_info=True)
+        return None
 
 
 def credit_paypal_capture(
@@ -250,11 +383,19 @@ def credit_paypal_capture(
             or (workspace.owner_user_id if workspace is not None else None)
         ),
     )
+    held = False
     if credited:
         record_credit_purchase(
             workspace_id,
             amount_microdollars=amount_microdollars,
             payment_method="paypal",
+        )
+        held = alert_held_topup(
+            STORE,
+            workspace_id=workspace_id,
+            provider="paypal",
+            payment_ref=capture_id,
+            amount_microdollars=amount_microdollars,
         )
     return PayPalCaptureResult(
         order_id=parsed["order_id"],
@@ -265,6 +406,8 @@ def credit_paypal_capture(
         status=parsed["status"],
         processing_fee_microdollars=processing_fee_microdollars,
         charge_amount_microdollars=charge_amount_microdollars,
+        seller_protection=parsed["seller_protection"],
+        held=held,
     )
 
 
@@ -421,7 +564,12 @@ def fetch_paypal_capture(settings: Settings, capture_id: str) -> dict[str, Any]:
     return _paypal_get(settings, f"/v2/payments/captures/{capture_id}")
 
 
-def _paypal_get(settings: Settings, path: str) -> dict[str, Any]:
+def _paypal_get(
+    settings: Settings,
+    path: str,
+    *,
+    client_error_message: str | None = None,
+) -> dict[str, Any]:
     token = _access_token(settings)
     try:
         with httpx.Client(timeout=15.0) as client:
@@ -434,6 +582,10 @@ def _paypal_get(settings: Settings, path: str) -> dict[str, Any]:
             )
             response.raise_for_status()
             data = response.json()
+    except httpx.HTTPStatusError as exc:
+        if client_error_message is not None and exc.response.status_code in PAYPAL_CLIENT_ERROR_STATUSES:
+            raise api_error(400, client_error_message, ErrorType.BAD_REQUEST) from exc
+        raise api_error(502, "PayPal request failed", ErrorType.INTERNAL_ERROR) from exc
     except (httpx.HTTPError, ValueError) as exc:
         raise api_error(502, "PayPal request failed", ErrorType.INTERNAL_ERROR) from exc
     if not isinstance(data, dict):
@@ -603,7 +755,16 @@ def _paypal_capture_payload(
         "charge_amount_microdollars": charge_amount_microdollars,
         "status": str(capture.get("status") or ""),
         "occurred_at": capture.get("create_time"),
+        "seller_protection": _seller_protection_status(capture),
     }
+
+
+def _seller_protection_status(capture: Mapping[str, Any]) -> str | None:
+    protection = capture.get("seller_protection")
+    if not isinstance(protection, Mapping):
+        return None
+    status = protection.get("status")
+    return status.strip().upper()[:32] if isinstance(status, str) and status.strip() else None
 
 
 def _paypal_credit_reference(

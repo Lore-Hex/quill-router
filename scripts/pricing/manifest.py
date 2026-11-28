@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -190,6 +190,8 @@ def write_discovered_chat_manifest(
     pricing_source_url: str | None = None,
     operator_hold_reasons: dict[str, str] | None = None,
     confirmed_disabled_ids: Collection[str] = (),
+    hold_tier_removal: bool = False,
+    prepare_rows: Callable[[list[Any]], None] | None = None,
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
 
@@ -248,6 +250,32 @@ def write_discovered_chat_manifest(
             row.pop("unresolved_since", None)
 
         price = result.prices.get(model_id)
+        previous_tiers = existing.get("price_tiers") if existing is not None else None
+        # Providers whose prices are read from a web page opt in: a page
+        # redesign can make the parser see one price where there are two, and
+        # the first tier alone under-bills every long prompt. A provider API
+        # that stops reporting a tier is taken at its word, and so is a route
+        # coming back after being delisted, whose old prices may be stale.
+        if (hold_tier_removal and existing is not None
+                and isinstance(previous_tiers, list) and len(previous_tiers) >= 2
+                and price is not None and len(price.tiers) == 1
+                and existing.get("routable_reason") != "delisted-upstream"):
+            # Retain every price field, including absence of a cached headline.
+            # Discovery/canary state and final operator holds still apply.
+            for field in ("input_token_price_per_m", "output_token_price_per_m",
+                          "cached_input_token_price_per_m", "price_tiers"):
+                if field in existing:
+                    row[field] = existing[field]
+                else:
+                    row.pop(field, None)
+            note = (
+                f"kept tiered prices for {model_id}: new parse returned a single price; "
+                "if the tiers are really gone, remove price_tiers from the manifest by hand"
+            )
+            result.notes.append(note)
+            result.price_holds[model_id] = note
+            present_rows[model_id] = row
+            continue
         if price is not None:
             if row.get("routable_reason") == "price-unavailable":
                 row.pop("routable", None)
@@ -301,6 +329,8 @@ def write_discovered_chat_manifest(
         priced_ids=set(result.prices) | request_priced_ids,
         source=result.source,
     )
+    if prepare_rows is not None:
+        prepare_rows(rebuilt)
     # Discovery and tombstone recovery never have authority to clear an
     # operator safety hold. Apply these at the final manifest boundary so a
     # delist/relist cycle cannot accidentally publish a held route.

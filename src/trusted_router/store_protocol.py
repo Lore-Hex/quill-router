@@ -10,6 +10,7 @@ instead of a 4-AM AttributeError.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -174,6 +175,7 @@ class Store(Protocol):
     def set_user_github_identity(
         self, user_id: str, login: str, account_created_at: str | None
     ) -> User | None: ...
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None: ...
     def clear_user_phone(self, user_id: str) -> User | None: ...
     def get_user(self, user_id: str) -> User | None: ...
     def signup(
@@ -350,7 +352,9 @@ class Store(Protocol):
         ttl_seconds: int,
         raw_nonce: str | None = ...,
     ) -> tuple[str, WalletChallenge]: ...
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None: ...
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None: ...
 
     # Email verification tokens -----------------------------------------------
     def create_verification_token(
@@ -424,6 +428,8 @@ class Store(Protocol):
     def claim_reserved_notification(self, session_id: str, owner: str, *, now: int) -> tuple[str, int]: ...
     def finish_reserved_notification(self, session_id: str, owner: str, *, sent: bool) -> None: ...
     def record_webhook_event_once(self, source: str, event_id: str) -> bool: ...
+    def managed_key_promoted(self, provider: str, generation: str) -> bool: ...
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None: ...
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -431,6 +437,19 @@ class Store(Protocol):
 
         The whole batch is claimed before email delivery. Claims never expire,
         including when delivery fails, and contain no recipient addresses.
+        """
+        ...
+
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        """Claim a client session for one never-funded workspace.
+
+        ``session_key`` is a digest of the client session id, never the raw id.
+        Returns the other workspace id when a different workspace claimed the
+        session within ``window_seconds``; that claim is left untouched.
+        Otherwise records (or keeps) this workspace's claim and returns None.
+        With ``record=False`` nothing is written: the same answer, read only.
         """
         ...
 

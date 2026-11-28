@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from bisect import bisect_right
 from copy import deepcopy
 from dataclasses import replace
@@ -20,6 +21,7 @@ from trusted_router.catalog import (
     Model,
     ModelEndpoint,
     endpoints_for_model,
+    is_publicly_listed,
     published_context_length,
     published_max_completion_tokens,
 )
@@ -28,6 +30,7 @@ from trusted_router.pricing import (
     PriceTier,
     resolve_request_rates,
 )
+from trusted_router.routing import native_model_id_targets
 
 DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash"
 COST_GUIDE_ROUTES = (
@@ -37,6 +40,17 @@ COST_GUIDE_ROUTES = (
     ("openai/gpt-6.2-sol", "openai"),
     ("anthropic/claude-opus-5.5", "anthropic"),
 )
+# A working session, not a single prompt: each request re-sends the files and
+# tool results read so far. Chosen so the totals are round token millions.
+CLAUDE_SESSION_REQUESTS = 50
+CLAUDE_CODE_ALIAS_VARIABLES = (
+    ("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+    ("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
+    ("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
+)
+CLAUDE_SESSION_INPUT_TOKENS = 20_000
+CLAUDE_SESSION_OUTPUT_TOKENS = 1_000
 REQUESTS = 10_000
 INPUT_TOKENS = 4_000
 OUTPUT_TOKENS = 1_000
@@ -62,21 +76,35 @@ def _model_name(model: Model) -> str:
     return model.name.split(": ", 1)[-1]
 
 
+def _price_date_label(stamp: str) -> str:
+    return datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(UTC).strftime("%B %-d, %Y, %H:%M UTC")
+
+
 def _price_dates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Group the rows' manifest times by the minute the page shows.
+
+    One refresh writes the provider manifests a second or so apart, so their
+    stamps differ while their labels agree. Grouping by the stamp then listed
+    a provider beside the same displayed time; grouping by the label lists a
+    provider only when its prices were collected at a different shown time.
+    A group's machine-readable time is its earliest stamp.
+    """
     if not rows:
         return []
-    groups: dict[str, list[str]] = {}
+    groups: dict[str, dict[str, Any]] = {}
     for row in rows:
-        providers = groups.setdefault(row["as_of"], [])
-        if row["provider_name"] not in providers:
-            providers.append(row["provider_name"])
-    common = max(groups, key=lambda stamp: sum(row["as_of"] == stamp for row in rows))
+        label = _price_date_label(row["as_of"])
+        group = groups.setdefault(label, {"timestamp": row["as_of"], "providers": [], "rows": 0})
+        group["timestamp"] = min(group["timestamp"], row["as_of"])
+        group["rows"] += 1
+        if row["provider_name"] not in group["providers"]:
+            group["providers"].append(row["provider_name"])
+    common = max(groups, key=lambda label: groups[label]["rows"])
     return [{
-        "timestamp": stamp,
-        "label": datetime.fromisoformat(stamp.replace("Z", "+00:00")).astimezone(UTC)
-        .strftime("%B %-d, %Y, %H:%M UTC"),
-        "providers": providers,
-    } for stamp, providers in sorted(groups.items(), key=lambda item: item[0] != common)]
+        "timestamp": group["timestamp"],
+        "label": label,
+        "providers": group["providers"],
+    } for label, group in sorted(groups.items(), key=lambda item: item[0] != common)]
 
 
 def _rate(value: Decimal) -> str:
@@ -196,6 +224,88 @@ def _opencode_context(revision: tuple[tuple[int, str], int]) -> dict[str, Any]:
             [row["model"] for row in aliases if row["model"].context_length < 1_000_000], "v2", limits_only=True,
         ),
     }
+
+
+def _newest_claude(rows: list[dict[str, Any]], family: str) -> dict[str, Any] | None:
+    numbered = [(tuple(map(int, match.group(1).split("."))), row) for row in rows
+                if (match := re.fullmatch(rf"anthropic/claude-{family}-(\d+(?:\.\d+)*)", row["model"].id))]
+    return max(numbered, key=lambda entry: entry[0])[1] if numbered else None
+
+
+def _native_id_example(model_ids: list[str]) -> dict[str, str] | None:
+    """One of Anthropic's own ids the router accepts, with the listed model it names.
+
+    `model_ids` are the models Claude Code's aliases stand for. The page says
+    the client works without model variables only while the router resolves
+    an Anthropic id for every one of them, so this is None unless all do. The
+    example is the first, by its shortest spelling, read from the router's
+    own map.
+    """
+    spellings: dict[str, list[str]] = {}
+    for spelling, model_id in native_model_id_targets().items():
+        spellings.setdefault(model_id, []).append(spelling)
+    if not model_ids or any(model_id not in spellings for model_id in model_ids):
+        return None
+    first = model_ids[0]
+    return {"native_id": min(spellings[first], key=lambda s: (len(s), s)), "model_id": first}
+
+
+def claude_code_context() -> dict[str, Any]:
+    return _claude_code_context(_context_revision())
+
+
+@lru_cache(maxsize=1)
+def _claude_code_context(revision: tuple[tuple[int, str], int]) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for candidate in MODELS.values():
+        if not candidate.supports_messages or not is_publicly_listed(candidate):
+            continue
+        model = _published_model(candidate.id)
+        if model is None:
+            continue
+        routes = []
+        for endpoint in endpoints_for_model(model.id):
+            if endpoint.usage_type != "Credits":
+                continue
+            rates = resolve_request_rates(
+                endpoint.price_tiers,
+                headline_prompt_micro_per_m=endpoint.prompt_price_microdollars_per_million_tokens,
+                headline_completion_micro_per_m=endpoint.completion_price_microdollars_per_million_tokens,
+                total_prompt_tokens=CLAUDE_SESSION_INPUT_TOKENS,
+            )
+            prompt = Decimal(rates.prompt_price_microdollars_per_million_tokens) / _MILLION
+            output = Decimal(rates.completion_price_microdollars_per_million_tokens) / _MILLION
+            per_request_micro = sum(
+                (tokens * rate).quantize(Decimal(1), rounding=ROUND_HALF_UP)
+                for tokens, rate in ((CLAUDE_SESSION_INPUT_TOKENS, prompt),
+                                    (CLAUDE_SESSION_OUTPUT_TOKENS, output))
+            )
+            total = CLAUDE_SESSION_REQUESTS * max(per_request_micro, Decimal(1)) / _MILLION
+            routes.append({"input": _rate(prompt), "output": _rate(output),
+                           "total_exact": total, "total": _money(total),
+                           "provider": endpoint.provider})
+        if routes:
+            cheapest = min(routes, key=lambda row: (row["total_exact"], row["provider"]))
+            rows.append({**cheapest, "model": model, "providers": len({r["provider"] for r in routes})})
+    rows.sort(key=lambda row: (row["total_exact"], row["model"].id))
+    # The catalog has no capability rank. Select the newest numbered model of
+    # each family explicitly, rather than treating the highest price as a
+    # quality score.
+    newest = {family: _newest_claude(rows, family) for family, _ in CLAUDE_CODE_ALIAS_VARIABLES}
+    premium = newest["opus"]
+    # Claude Code sends Anthropic's own ids for its aliases. While the router
+    # resolves one for every alias's model, the pins are a choice, not a step.
+    pins = [{"variable": variable, "model_id": row["model"].id}
+            for family, variable in CLAUDE_CODE_ALIAS_VARIABLES if (row := newest[family]) is not None]
+    return {"claude_guide": {
+        "rows": rows, "cheapest": rows[0] if rows else None, "premium": premium, "pins": pins,
+        "native_example": _native_id_example([pin["model_id"] for pin in pins]),
+        "requests": CLAUDE_SESSION_REQUESTS,
+        "input_tokens": CLAUDE_SESSION_INPUT_TOKENS, "output_tokens": CLAUDE_SESSION_OUTPUT_TOKENS,
+        "input_millions": _rate(Decimal(CLAUDE_SESSION_REQUESTS * CLAUDE_SESSION_INPUT_TOKENS) / _MILLION),
+        "output_millions": _rate(Decimal(CLAUDE_SESSION_REQUESTS * CLAUDE_SESSION_OUTPUT_TOKENS) / _MILLION),
+        "fee_percent": str(Decimal(STANDARD_PRICE_MARKUP_BASIS_POINTS) / 100).rstrip("0").rstrip("."),
+    }}
 
 
 def gateway_cost_context() -> dict[str, Any]:

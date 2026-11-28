@@ -12,7 +12,9 @@ from scripts.pricing.base import ProviderPricingResult
 from scripts.pricing.providers import databricks
 from scripts.pricing.refresh import PROVIDER_SLUGS
 from tests import catalog_vehicles
+from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router.catalog import PROVIDERS
+from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.providers import OPENAI_COMPATIBLE_PROVIDERS, ProviderClient
 from trusted_router.services.inference_errors import default_provider_secret_ref
@@ -354,8 +356,13 @@ def test_databricks_manifest_activates_only_models_with_passing_canaries(
     by_id = {
         row["id"]: row for row in json.loads(manifest_path.read_text(encoding="utf-8"))["models"]
     }
+    # A passing canary activates the row. It does not lift the refresh's own
+    # unserved-route hold, which the writer carries forward from the committed
+    # row this test starts from.
     for model_id in healthy:
-        assert "routable_reason" not in by_id[model_id]
+        assert "routable_reason" not in by_id[model_id] or row_taken_down_by_refresh(
+            by_id[model_id]
+        )
     held = set(databricks._OPERATOR_HOLD_REASONS)
     for model_id in checked - healthy - held:
         assert by_id[model_id]["routable"] is False
@@ -403,8 +410,11 @@ def test_databricks_canaried_manifest_routes_are_in_catalog() -> None:
     }
 
     built = catalog_vehicles.registry_endpoints()
+    # While the provider-wide prepaid hold is in place (the gateway's
+    # credential is disabled), no Databricks route is built at all.
+    provider_held = "databricks" in PREPAID_PROVIDER_HOLD_REASONS
     for model_id, row in active.items():
-        if provider_model_retired("databricks", model_id, row["upstream_id"]):
+        if provider_held or provider_model_retired("databricks", model_id, row["upstream_id"]):
             assert f"{model_id}@databricks/prepaid" not in built
             continue
         endpoint = built[f"{model_id}@databricks/prepaid"]
@@ -430,10 +440,15 @@ def test_databricks_kimi_k3_is_held_for_disabled_account_access() -> None:
     }
     assert committed[KIMI_K3]["routable"] is False
     assert committed[KIMI_K3]["routable_reason"] == "provider-access-unavailable"
-    assert committed[CONTROL].get("routable") is not False
+    # The control serves, unless the refresh itself holds it as unserved.
+    control_held = row_taken_down_by_refresh(committed[CONTROL])
+    assert committed[CONTROL].get("routable") is not False or control_held
     built = catalog_vehicles.registry_endpoints()
     assert f"{KIMI_K3}@databricks/prepaid" not in built
-    assert f"{CONTROL}@databricks/prepaid" in built
+    # The control is built unless the refresh holds it or the whole provider
+    # is held for prepaid traffic (PREPAID_PROVIDER_HOLD_REASONS).
+    provider_held = "databricks" in PREPAID_PROVIDER_HOLD_REASONS
+    assert (f"{CONTROL}@databricks/prepaid" in built) is not (control_held or provider_held)
 
 
 def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(
@@ -469,7 +484,9 @@ def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(
     }
     assert by_id[KIMI_K3]["routable"] is False
     assert by_id[KIMI_K3]["routable_reason"] == "provider-access-unavailable"
-    assert "routable_reason" not in by_id[CONTROL]
+    # The control carries no hold, unless the refresh's own unserved-route
+    # hold was on the committed row this test starts from.
+    assert "routable_reason" not in by_id[CONTROL] or row_taken_down_by_refresh(by_id[CONTROL])
 
 
 def test_databricks_kimi_k3_hold_stays_out_of_price_index_and_snapshot(

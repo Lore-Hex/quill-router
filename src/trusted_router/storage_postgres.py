@@ -105,10 +105,13 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_codec import (
     SIGNUP_CREDIT_DOMAIN_KIND,
+    STARTER_SESSION_KIND,
     byok_id,
     email_domain,
     member_id,
     normalize_email,
+    starter_session_holder,
+    starter_session_needs_write,
     workspace_key_id,
 )
 from trusted_router.storage_gcp_counters import credit_shard_count, distribute_credit_amount
@@ -594,6 +597,10 @@ def _video_due_id(job: VideoJob) -> str:
     they only have to be internally consistent.
     """
     return f"{job.next_poll_at}#{job.id}"
+
+
+#: Statement bound for the best-effort starter-session gate (services/starter_session_gate.py).
+STARTER_SESSION_STATEMENT_MS = 500
 
 
 class PostgresStore(OperationalAnalyticsReads):
@@ -1553,9 +1560,10 @@ class PostgresStore(OperationalAnalyticsReads):
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         normalized_email = normalize_email(email or user_id)
 
         def ensure(conn: Any) -> User:
@@ -2671,6 +2679,17 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(txn)
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        def txn(conn: Any) -> User | None:
+            user = self._read_entity_tx(conn, "user", user_id, User, for_update=True)
+            if user is None or user.paypal_payer_email_matches is matches:
+                return user
+            user.paypal_payer_email_matches = matches
+            self._write_entity_tx(conn, "user", user.id, user)
+            return user
+
+        return self._run_transaction(txn)
+
     def clear_user_phone(self, user_id: str) -> User | None:
         self._not_implemented("clear_user_phone")
 
@@ -2922,7 +2941,9 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(create)
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
         lookup_hash = lookup_hash_api_key(raw_nonce)
 
         def consume(conn: Any) -> WalletChallenge | None:
@@ -2970,6 +2991,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 raw_nonce=raw_nonce,
                 scope_id=scope_id,
             ):
+                return None
+            if accepts is not None and not accepts(record):
                 return None
             record.consumed_at = iso_now()
             self._write_entity_tx(
@@ -3207,6 +3230,41 @@ class PostgresStore(OperationalAnalyticsReads):
             )
         )
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        def peek(conn: Any) -> str | None:
+            # Best-effort gate read on the authorize path: never wait long.
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            current = self._read_entity_tx(conn, STARTER_SESSION_KIND, session_key, dict)
+            return starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+
+        if not record:
+            return self._run_transaction(peek)
+
+        def txn(conn: Any) -> str | None:
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            # Seed the row before locking it: FOR UPDATE cannot lock an absent
+            # row under READ COMMITTED, so two first claimers would both win.
+            self._insert_entity_once_tx(
+                conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+            )
+            current = self._read_entity_tx(
+                conn, STARTER_SESSION_KIND, session_key, dict, for_update=True,
+            )
+            found = starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+            if found is None and starter_session_needs_write(current, workspace_id, now=now, window_seconds=window_seconds):
+                self._write_entity_tx(
+                    conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+                )
+            return found
+
+        return self._run_transaction(txn)
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -3277,6 +3335,14 @@ class PostgresStore(OperationalAnalyticsReads):
                 self._write_entity_tx(tx, "reserved_notification", session_id, row)
 
         self._run_transaction(txn)
+
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        return self._read_entity("managed_key_promotion", f"{provider}#{generation}", dict) is not None
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        self._run_transaction(lambda conn: self._insert_entity_once_tx(
+            conn, "managed_key_promotion", f"{provider}#{generation}", {"promoted": True},
+        ))
 
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         return self._run_transaction(
