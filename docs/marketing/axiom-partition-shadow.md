@@ -93,6 +93,30 @@ store and committed delivery locally. On a guard failure it bisects the input
 until even one new row cannot commit; check the previous root remains intact.
 This is a retained-state admission test, not a measurement of cloud latency.
 
+The linked-workspace run checks delivered rows against the ordinary journey
+projector, updates the oldest usage row at the end, verifies the resulting
+lifetime calls/tokens and requires an unchanged replay to produce no output.
+Admission alone is not a passing receipt. A run which shrinks an oversized
+batch is not proof that the original batch fits within five minutes.
+
+The candidate partitions hot usage membership into 256-ID pages. A day's
+usage for one exact caller/marketing-workspace pair supplies one additive
+input to the journey projector; actual per-model/provider rows retain their
+own IDs, timestamps and amounts. Normal corrections subtract the old values
+before adding the replacement. Decoded historical pages are evictable; dirty
+writes and manifests remain subject to the original 64 MiB guard.
+
+An ownership or attribution change can legitimately invalidate an entire
+workspace. Large rebuilds persist a private candidate and page cursor by root
+CAS. While pending, the root advertises only the previous watermarks, and
+both new input and outbox delivery are fenced. The candidate driver must call
+`incremental_projection.resume_usage_rebuild(backend)` until
+`remaining_groups == 0`, then open a fresh transaction and drain the committed
+outbox. An interruption before CAS repeats that page; after CAS it continues
+with the next page. An unacknowledged delivery can repeat identical physical
+rows. Grouped roots require a grouped-format reader; do not downgrade the
+reader against those roots. No live marketing writer consumes these roots.
+
 ### Audit the running 72-hour component check
 
 Use the existing five-minute Cloud Scheduler job; do **not** create a second

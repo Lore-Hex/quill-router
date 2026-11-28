@@ -11,8 +11,10 @@ import json
 import re
 import tempfile
 from collections import OrderedDict, defaultdict
+from functools import lru_cache
 
 SCHEMA = 1
+GROUP_SCHEMA = 3
 PAGE_BYTES = 8 * 1024 * 1024
 MAX_DEPTH = 8
 MAX_OPS = 2048
@@ -30,14 +32,18 @@ def encode(value):
     return gzip.compress(raw, compresslevel=1, mtime=0)
 
 
-def decode(blob):
+def decode_sized(blob):
     if len(blob) > PAGE_BYTES + 65536:
         raise ValueError('partition page exceeds wire budget')
     with gzip.GzipFile(fileobj=io.BytesIO(blob)) as stream:
         raw = stream.read(PAGE_BYTES + 1)
     if len(raw) > PAGE_BYTES:
         raise ValueError('partition page exceeds raw budget')
-    return json.loads(raw)
+    return json.loads(raw), len(raw)
+
+
+def decode(blob):
+    return decode_sized(blob)[0]
 
 
 def digest(blob):
@@ -54,14 +60,21 @@ def slot_for(day, kind, key):
     return kind + ':' + key[2 if day.startswith('index-') else 0]
 
 
+@lru_cache(maxsize=512)
+def compaction_phase(day):
+    # Pack directories due for compaction together. A broad arrival batch must
+    # not force every retained directory to compact on the same eighth commit.
+    return hashlib.sha256(day.encode('ascii')).digest()[0] % MAX_DEPTH
+
+
 def bit_positions(key, size):
     raw = bytes.fromhex(key)
     for i in (0, 4, 8, 12, 16, 20):
         yield int.from_bytes(raw[i:i+4], 'big') % (8*size)
 
 
-def key_filter(keys):
-    bits = bytearray(max(8, 2*len(keys)))
+def key_filter(keys, *, bytes_per_key=2):
+    bits = bytearray(max(8, bytes_per_key*len(keys)))
     for key in keys:
         for pos in bit_positions(key, len(bits)):
             bits[pos//8] |= 1 << (pos % 8)
@@ -79,11 +92,16 @@ class Transaction:
     swap(expected_generation, bytes). A transaction that raised must be discarded.
     """
 
-    def __init__(self, backend):
+    def __init__(self, backend, *, resume=False):
         self.backend = backend
         self.version, blob = backend.head()
         self.head = decode(blob) if blob is not None else empty()
-        if self.head['schema'] != SCHEMA:
+        pending = self.head.get('schema') == 'pending-reattribution-v1'
+        if pending and not resume:
+            raise ValueError('resume pending reattribution before advancing or delivering')
+        if resume and not pending:
+            raise ValueError('no pending reattribution')
+        if not pending and self.head['schema'] not in (SCHEMA, GROUP_SCHEMA):
             raise ValueError('unknown partition schema')
         self.original = copy.deepcopy(self.head)
         self.ops = 1
@@ -96,6 +114,13 @@ class Transaction:
         self.cache_size = 0
         self.spill = None
         self.offsets = {}
+        self.base_ref = None
+        if pending:
+            self.base_ref = self.head['base']
+            self.original = self.read(self.base_ref)
+            self.head = self.read(self.head['candidate'])
+            if self.head['schema'] != GROUP_SCHEMA or not self.head.get('usage_rebuild'):
+                raise ValueError('invalid pending candidate')
 
     def charge(self, size=0, ops=1):
         self.ops += ops
@@ -133,17 +158,21 @@ class Transaction:
             self.cache_size += len(blob)
         return blob
 
-    def read(self, ref):
+    def read_sized(self, ref):
         if isinstance(ref, str):
-            return decode(self.blob(ref))
-        pack, start, length, checksum = ref
-        data = self.pending if pack is None else self.blob(pack)
-        if start < 0 or length <= 0 or start + length > len(data):
-            raise ValueError('invalid packed page range')
-        piece = data[start:start+length]
-        if digest(piece) != checksum:
-            raise ValueError('packed page digest mismatch')
-        return decode(piece)
+            piece = self.blob(ref)
+        else:
+            pack, start, length, checksum = ref
+            data = self.pending if pack is None else self.blob(pack)
+            if start < 0 or length <= 0 or start + length > len(data):
+                raise ValueError('invalid packed page range')
+            piece = data[start:start+length]
+            if digest(piece) != checksum:
+                raise ValueError('packed page digest mismatch')
+        return decode_sized(piece)
+
+    def read(self, ref):
+        return self.read_sized(ref)[0]
 
     def flush_pack(self):
         """Resolve all pending page references before serializing their parent."""
@@ -202,7 +231,9 @@ class Transaction:
         pages = self.day(day)
         for slot, patch in groups.items():
             refs = pages.get(slot, [])
-            if len(refs) == MAX_DEPTH:
+            epoch = self.head.get('projection_epoch')
+            due = epoch is not None and epoch % MAX_DEPTH == compaction_phase(day)
+            if len(refs) == MAX_DEPTH or (due and len(refs) >= 2):
                 compact = self.fold(refs)
                 for key, value in patch.items():
                     if value is None:
@@ -218,7 +249,11 @@ class Transaction:
                 if day.startswith('index-'):
                     # Bind the negative summary to the immutable page digest.
                     # Older writers cannot accidentally reuse a stale filter.
-                    pages.setdefault('filter:' + slot, {})[ref[3]] = key_filter(patch)
+                    # A false positive on the large leaf directory can pull a
+                    # whole historical pack. Readers already derive bit width
+                    # from the encoded filter, including older 2-byte layouts.
+                    width = 5 if self.head['schema'] == GROUP_SCHEMA and kind == 'dependency' else 2
+                    pages.setdefault('filter:' + slot, {})[ref[3]] = key_filter(patch, bytes_per_key=width)
             else:
                 pages[slot] = refs
         self.dirty_days[day] = pages
@@ -239,10 +274,19 @@ class Transaction:
         self.failed = False
 
     def drain(self, send):
-        try:
-            return self._drain(send)
-        finally:
-            self.close()
+        current, drained = self, 0
+        while True:
+            try:
+                n, remaining, version = current._drain(send)
+                drained += n
+            finally:
+                current.close()
+            if not remaining:
+                return drained
+            current = Transaction(self.backend)
+            if current.version != version:
+                current.close()
+                raise ValueError('delivery root generation conflict')
 
     def _drain(self, send):
         # Never send from a candidate transaction, even if its uploads succeeded.
@@ -250,15 +294,17 @@ class Transaction:
             raise ValueError('delivery requires a fresh committed root')
         refs = self.head.get('outbox', [])
         if not refs:
-            return 0
+            return 0, False, self.version
         self.failed = True
-        for ref in refs:
+        # Bound both acknowledgement replay and object I/O for a large rebuild.
+        batch, rest = refs[:8], refs[8:]
+        for ref in batch:
             send(self.read(ref))
-        self.head['outbox'] = []
+        self.head['outbox'] = rest
         body = encode(self.head)
         self.charge(len(body))
-        self.backend.swap(self.version, body)
-        return len(refs)
+        version = self.backend.swap(self.version, body)
+        return len(batch), bool(rest), version
 
     def commit(self, watermarks):
         try:
@@ -282,6 +328,16 @@ class Transaction:
             self.head['days'][day] = self.put(pages)
         self.flush_pack()
         self.head['watermarks'].update(watermarks)
+        if self.head.get('usage_rebuild'):
+            # Old readers reject the envelope. Neither a candidate cursor nor its
+            # outbox is reachable by normal readers until the final CAS.
+            base = self.base_ref or self.put(self.original)
+            candidate = self.put(self.head)
+            self.flush_pack()
+            body = encode({'schema': 'pending-reattribution-v1', 'base': base, 'candidate': candidate,
+                           'watermarks': self.original.get('watermarks', {})})
+            self.charge(len(body))
+            return self.backend.swap(self.version, body)
         body = encode(self.head)
         self.charge(len(body))
         return self.backend.swap(self.version, body)
