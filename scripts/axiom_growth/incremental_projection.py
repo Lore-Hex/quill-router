@@ -1,10 +1,10 @@
 """Shadow acquisition/usage projector. The live scheduler must not publish from this module."""
 import base64
 import json
-from collections import defaultdict, deque
+from collections import Counter, OrderedDict, defaultdict, deque
 from itertools import chain
 
-from scripts.axiom_growth import gateway_attempts
+from scripts.axiom_growth import gateway_attempts, grouped_usage
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_store as ps
 from scripts.axiom_growth.runtime import _DERIVED_DAILY, content_hash
@@ -30,14 +30,21 @@ class Overlay:
     """A bounded read-your-writes view. Flush only modified entries into touched partitions."""
     def __init__(self, tx):
         self.tx = tx
-        self.cache, self.manifests, self.filters = {}, {}, {}
+        self.cache, self.manifests, self.filters = OrderedDict(), {}, {}
         self.changed = defaultdict(dict)
         self.size = 0
 
-    def charge(self, row):
-        self.size += len(json.dumps(row, separators=(',', ':')))
+    def charge(self, size):
+        self.size += size
+        while self.cache and self.size > MAX_CACHE_BYTES:
+            _, (_, released) = self.cache.popitem(last=False)
+            self.size -= released
         if self.size > MAX_CACHE_BYTES:
             raise ValueError('incremental projection working set exceeded')
+
+    @staticmethod
+    def weight(row):
+        return len(json.dumps(row, separators=(',', ':')))
 
     def get(self, day, kind, key):
         delta = self.changed.get((day, kind), {})
@@ -46,7 +53,7 @@ class Overlay:
         slot = ps.slot_for(day, kind, key)
         if day not in self.manifests:
             self.manifests[day] = self.tx.day(day)
-            self.charge(self.manifests[day])
+            self.charge(self.weight(self.manifests[day]))
         pages = self.manifests[day]
         for ref in reversed(pages.get(slot, [])):
             checksum = ref if isinstance(ref, str) else ref[3]
@@ -54,19 +61,26 @@ class Overlay:
                 encoded = pages.get('filter:' + slot, {}).get(checksum)
                 if encoded:
                     if checksum not in self.filters:
-                        self.filters[checksum] = base64.b64decode(encoded, validate=True)
+                        bits = base64.b64decode(encoded, validate=True)
+                        self.charge(len(bits))
+                        self.filters[checksum] = bits
                     if not ps.might_contain(self.filters[checksum], key):
                         continue
                 page = self.tx.read(ref)
-                self.charge(page)
-                self.cache[checksum] = page
-            if key in self.cache[checksum]:
-                return self.cache[checksum][key]
+                size = self.weight(page)
+                self.charge(size)
+                self.cache[checksum] = page, size
+            else:
+                self.cache.move_to_end(checksum)
+                page = self.cache[checksum][0]
+            if key in page:
+                return page[key]
         return None
 
     def set(self, day, kind, key, value):
-        self.charge(value)
-        self.changed[day, kind][key] = value
+        delta = self.changed[day, kind]
+        self.charge(self.weight(value) - (self.weight(delta[key]) if key in delta else 0))
+        delta[key] = value
 
     def location(self, key):
         return self.get(index(key), 'dependency', m.digest('location:' + key))
@@ -96,6 +110,76 @@ def project(tx, changes, end, *, milestones=None):
 
 def _project(tx, changes, end, milestones):
     view = Overlay(tx)
+    # Preserve streamed input validation. Buffer at most one ordinary change window.
+    changes = list(_bounded(changes))
+    changes = [(kind, key, {k: v for k, v in row.items() if k not in _DERIVED_DAILY}
+                if kind == 'usage' and row is not None else row) for kind, key, row in changes]
+    counts = Counter(r.get('workspace_fingerprint') for kind, _, r in changes if kind == 'usage' and r)
+    grouped = grouped_usage.Groups(view, index, MAX_COMPONENT)
+    graph = []
+    for kind, key, row in changes:
+        if kind != 'usage' or not grouped.replace(key, row, counts):
+            graph.append((kind, key, row))
+    delta = _graph(tx, view, chain(graph, grouped.summaries()), end, milestones)
+    grouped.expand(delta)
+    view.flush()
+    return delta
+
+
+def _bounded(changes):
+    for n, (kind, key, row) in enumerate(changes):
+        if kind not in {'fact', 'usage'} or not ps.ID.fullmatch(key):
+            raise ValueError('invalid incremental source key')
+        if row is not None and (row['event_id'] != key or '_partition_usage_count' in row):
+            raise ValueError('source row ID mismatch or reserved field')
+        if n >= MAX_COMPONENT:
+            raise ValueError('incremental change budget exceeded')
+        yield kind, key, row
+
+
+def resume_usage_rebuild(backend, *, pages=2):
+    """Advance a fenced, private candidate; no send or source reread on retry."""
+    if not 1 <= pages <= 8:
+        raise ValueError('invalid rebuild page count')
+    tx = ps.Transaction(backend, resume=True)
+    try:
+        view = Overlay(tx)
+        groups = grouped_usage.Groups(view, index, MAX_COMPONENT)
+        todo, rows = tx.head['usage_rebuild'], []
+        for _ in range(pages):
+            gid, page, end = todo[0]
+            template = groups.get(m.digest('usage-labels:' + gid))
+            if template is None:
+                raise ValueError('missing usage rebuild template')
+            for offset, key in groups.page(gid, page).items():
+                loc = view.location(key)
+                if not loc or loc[0] != 'leaf' or loc[2:] != [gid, page * grouped_usage.PAGE + int(offset)]:
+                    raise ValueError('dangling usage rebuild membership')
+                raw = view.get(loc[1], 'usage', key)
+                if raw is None:
+                    raise ValueError('dangling usage rebuild row')
+                out = {**raw, **template}
+                checksum = content_hash(out)
+                if view.get(index(key), 'projection', key) != checksum:
+                    view.set(index(key), 'projection', key, checksum)
+                    rows.append(out)
+            if (page + 1) * grouped_usage.PAGE >= end:
+                todo.pop(0)
+            else:
+                todo[0][1] += 1
+            if not todo:
+                tx.head.pop('usage_rebuild')
+                break
+        view.flush()
+        for n in range(0, len(rows), grouped_usage.PAGE):
+            tx.head.setdefault('outbox', []).append(tx.put(rows[n:n + grouped_usage.PAGE]))
+        tx.commit({})
+        return {'remaining_groups': len(todo), 'new_outputs': len(rows)}
+    finally:
+        tx.close()
+
+
+def _graph(tx, view, changes, end, milestones):
     sequence = tx.head.get('source_sequence', 0)
     dirty, dirty_edges, visitors = set(), set(), set()
     memberships = {}
@@ -185,6 +269,5 @@ def _project(tx, changes, end, milestones):
         if view.get(index(key), 'projection', key) != new:
             view.set(index(key), 'projection', key, new)
             delta[key] = value
-    view.flush()
     tx.head['source_sequence'] = sequence
     return delta

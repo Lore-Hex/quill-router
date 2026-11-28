@@ -13,6 +13,7 @@ import tempfile
 from collections import OrderedDict, defaultdict
 
 SCHEMA = 1
+GROUP_SCHEMA = 2
 PAGE_BYTES = 8 * 1024 * 1024
 MAX_DEPTH = 8
 MAX_OPS = 2048
@@ -79,11 +80,16 @@ class Transaction:
     swap(expected_generation, bytes). A transaction that raised must be discarded.
     """
 
-    def __init__(self, backend):
+    def __init__(self, backend, *, resume=False):
         self.backend = backend
         self.version, blob = backend.head()
         self.head = decode(blob) if blob is not None else empty()
-        if self.head['schema'] != SCHEMA:
+        pending = self.head.get('schema') == 'pending-reattribution-v1'
+        if pending and not resume:
+            raise ValueError('resume pending reattribution before advancing or delivering')
+        if resume and not pending:
+            raise ValueError('no pending reattribution')
+        if not pending and self.head['schema'] not in (SCHEMA, GROUP_SCHEMA):
             raise ValueError('unknown partition schema')
         self.original = copy.deepcopy(self.head)
         self.ops = 1
@@ -96,6 +102,13 @@ class Transaction:
         self.cache_size = 0
         self.spill = None
         self.offsets = {}
+        self.base_ref = None
+        if pending:
+            self.base_ref = self.head['base']
+            self.original = self.read(self.base_ref)
+            self.head = self.read(self.head['candidate'])
+            if self.head['schema'] != GROUP_SCHEMA or not self.head.get('usage_rebuild'):
+                raise ValueError('invalid pending candidate')
 
     def charge(self, size=0, ops=1):
         self.ops += ops
@@ -239,10 +252,19 @@ class Transaction:
         self.failed = False
 
     def drain(self, send):
-        try:
-            return self._drain(send)
-        finally:
-            self.close()
+        current, drained = self, 0
+        while True:
+            try:
+                n, remaining, version = current._drain(send)
+                drained += n
+            finally:
+                current.close()
+            if not remaining:
+                return drained
+            current = Transaction(self.backend)
+            if current.version != version:
+                current.close()
+                raise ValueError('delivery root generation conflict')
 
     def _drain(self, send):
         # Never send from a candidate transaction, even if its uploads succeeded.
@@ -250,15 +272,17 @@ class Transaction:
             raise ValueError('delivery requires a fresh committed root')
         refs = self.head.get('outbox', [])
         if not refs:
-            return 0
+            return 0, False, self.version
         self.failed = True
-        for ref in refs:
+        # Bound both acknowledgement replay and object I/O for a large rebuild.
+        batch, rest = refs[:8], refs[8:]
+        for ref in batch:
             send(self.read(ref))
-        self.head['outbox'] = []
+        self.head['outbox'] = rest
         body = encode(self.head)
         self.charge(len(body))
-        self.backend.swap(self.version, body)
-        return len(refs)
+        version = self.backend.swap(self.version, body)
+        return len(batch), bool(rest), version
 
     def commit(self, watermarks):
         try:
@@ -282,6 +306,16 @@ class Transaction:
             self.head['days'][day] = self.put(pages)
         self.flush_pack()
         self.head['watermarks'].update(watermarks)
+        if self.head.get('usage_rebuild'):
+            # Old readers reject the envelope. Neither a candidate cursor nor its
+            # outbox is reachable by normal readers until the final CAS.
+            base = self.base_ref or self.put(self.original)
+            candidate = self.put(self.head)
+            self.flush_pack()
+            body = encode({'schema': 'pending-reattribution-v1', 'base': base, 'candidate': candidate,
+                           'watermarks': self.original.get('watermarks', {})})
+            self.charge(len(body))
+            return self.backend.swap(self.version, body)
         body = encode(self.head)
         self.charge(len(body))
         return self.backend.swap(self.version, body)
