@@ -145,13 +145,23 @@ class IsolatedDataset:
                 raise ValueError(f"{stage} visible count: {n}, expected {count}")
             time.sleep(1)
         for start in range(0, count, PAGE):
-            page = query(
-                base
-                + f" and bench_page == {start // PAGE} | project bench_seq, bench_body | take {PAGE + 1}"
-            )
+            expected = set(range(start, min(start + PAGE, count)))
+            for attempt in range(5):
+                page = query(
+                    base
+                    + f" and bench_page == {start // PAGE} | project bench_seq, bench_body | take {PAGE + 1}"
+                )
+                seqs = {r["bench_seq"] for r in page}
+                if len(seqs) != len(page) or seqs - expected:
+                    raise ValueError(f"extra or duplicate synthetic rows: {stage}/{step}, offset={start}")
+                if seqs == expected:
+                    break
+                if attempt == 4:
+                    raise ValueError(f"missing {len(expected - seqs)} synthetic rows: {stage}/{step}, offset={start}")
+                # Separate Axiom queries need not see a new ingest simultaneously.
+                # Retry only a short read; never resend or discard a duplicate.
+                time.sleep(0.5 * 2**attempt)
             page.sort(key=lambda r: r["bench_seq"])
-            if [r["bench_seq"] for r in page] != list(range(start, min(start + PAGE, count))):
-                raise ValueError("missing, extra or duplicate synthetic rows")
             yield from (json.loads(r["bench_body"]) for r in page)
 
 

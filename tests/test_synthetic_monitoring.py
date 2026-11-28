@@ -55,6 +55,7 @@ from trusted_router.synthetic.probes import (
     _remaining_probe_seconds,
     _rotation_max_tokens,
     _rotation_omits_temperature,
+    _rotation_sampling_parameters,
     _server_timing_gateway,
     _sse_line_error,
     _sse_line_finish_reason,
@@ -3739,6 +3740,12 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.7")
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.8")
     assert not _rotation_omits_temperature("openai", "openai/gpt-4.1-mini")
+
+
+def test_gmi_deepseek_probe_leaves_sampling_to_provider() -> None:
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-pro") == {}
+    assert _rotation_sampling_parameters("deepseek", "deepseek/deepseek-v4-pro") == {"temperature": 0}
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-flash") == {"temperature": 0}
 
 
 @pytest.mark.asyncio

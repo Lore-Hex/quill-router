@@ -6,6 +6,7 @@ import pytest
 
 from scripts.axiom_growth import partition_e2e as bench
 from scripts.axiom_growth import partition_hot_bench as hot
+from scripts.axiom_growth import partition_hot_e2e as hot_cloud
 from scripts.axiom_growth import partition_soak as soak
 from scripts.axiom_growth.partition_bench import LocalObjects
 
@@ -139,6 +140,57 @@ def test_hot_workspace_bisects_to_one_and_preserves_last_commit(tmp_path, monkey
         assert result["unchanged_root"] and "fanout" in result["error"]
     finally:
         db.db.close()
+
+
+def test_linked_cloud_harness_reads_every_committed_body(tmp_path):
+    class Dataset:
+        def __init__(self):
+            self.stages = {}
+
+        def write(self, stage, step, start, values):
+            rows = self.stages.setdefault((stage, step), [])
+            assert start == len(rows)
+            rows.extend(values)
+
+        def read(self, stage, step, count):
+            rows = self.stages[stage, step]
+            assert len(rows) == count
+            return iter(rows)
+
+    db = LocalObjects(tmp_path / 'linked.db')
+    try:
+        wire = hot_cloud.Wire(Dataset())
+        result = hot.run(db, 20, 4, linked=True, bisect=False, wire=wire)
+        assert result['oldest_correction_exact'] == 2 and result['unchanged_replay_outputs'] == 0
+        # One signup, twenty usage sources and one correction. Destination also
+        # contains a seed journey, five changed journey totals and its correction.
+        assert wire.source_count == 22 and wire.delivered == 29
+    finally:
+        db.db.close()
+
+
+@pytest.mark.parametrize('mode', ['visible_later', 'missing', 'duplicate', 'outside_page'])
+def test_only_missing_synthetic_readback_is_retried(monkeypatch, mode):
+    import httpx
+
+    calls = []
+    def query(req):
+        calls.append(req.method)
+        if len(calls) == 1:
+            return httpx.Response(200, json=[{'n':2}])
+        values = {'visible_later':[0] if len(calls) == 2 else [0,1],
+                  'missing':[0], 'duplicate':[0,0], 'outside_page':[0,2]}[mode]
+        return httpx.Response(200, json=[{'bench_seq':v,'bench_body':str(v)} for v in values])
+    monkeypatch.setattr(bench, 'complete', lambda result: result)
+    monkeypatch.setattr(bench.time, 'sleep', lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(query)) as http:
+        dataset = bench.IsolatedDataset(http, '1'*32, 'fixture')
+        if mode == 'visible_later':
+            assert list(dataset.read('delivered', 0, 2)) == [0, 1] and len(calls) == 3
+        else:
+            with pytest.raises(ValueError, match='missing|extra or duplicate'):
+                list(dataset.read('delivered', 0, 2))
+            assert len(calls) == (6 if mode == 'missing' else 2)
 
 
 def test_cold_cohort_correction_and_replay(tmp_path):
