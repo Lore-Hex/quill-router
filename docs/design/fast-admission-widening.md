@@ -393,7 +393,7 @@ the workspace is never in `tr_fastpath_workspace`; "grant" is a
 | BYOK candidates | request (`funding`; `candidates.byok`) | per request: the same workspace's credit requests stay in |
 | Non-credit funding: partner billing, custom or user-provided models, priced extras | request (`pricing`; `body.priced_extra`, `body.custom_model`) | |
 | Service tiers | request (`service_tier`; `body.service_tier`) | |
-| Lifetime caps, windowed keys, `budget_strict` | request (`key_cap`; `key.*`) | windowed keys stay off (`TR_FASTPATH_PILOT_KEY_WINDOWS=off`) until e2-key-windows §8.3's gate, unchanged here |
+| Lifetime caps, windowed keys, `budget_strict` | request (`key_cap`; `key.*`) | windowed keys off (`TR_FASTPATH_PILOT_KEY_WINDOWS=off`) until e2-key-windows §8.3's gate, enforce since 2026-11-28 |
 | App markup | request (`markup`; `key.app`) | |
 | Federated (deferred-settlement) keys and workspaces | edge `key.federated` and `workspace.federated`; enabler skips a workspace whose entity names a federated home; Python's `pilot_reason` has no such gate today, so PR 5 adds `federated` | |
 | x402 | not excluded: x402 buys credits (`services/x402_billing.py`, `record_credit_purchase`) on the same credit rows, and counts as a qualifying payment for the tier (`TR_TRUST_QUALIFYING_PROVIDERS=stripe,x402`) | §10: there is no x402 key type for §4.11's exclusion to name |

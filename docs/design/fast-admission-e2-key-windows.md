@@ -604,6 +604,15 @@ A count gate, not a calendar one: decided by Joseph on 2026-10-30, the
 disagreements, however long that takes. There is no 7-day minimum. Every
 condition below holds over those 20,000:
 
+**Taken early, 2026-11-28 (Joseph).** The setting moved to `enforce` at the
+shadow's count then, short of 20,000: the serving nodes' counts began when
+they were created, and the earlier nodes' counts went with them. Every
+other condition below held over that count: same inputs, same answer
+without exception, no confirmed `window_race`, no window
+`would_admit_python_refused`, `key_window.unread` well under 0.1%, window
+read p99 under 50 ms, and each `key_window.boundary` the designed pass
+within `BoundaryGuard` of a reset. The way back is unchanged.
+
 - **Enforce:**
   - **same inputs, same answer:** among comparisons where Python's
     `RateLimit-Limit` and `RateLimit-Remaining` equal Go's, every verdict
