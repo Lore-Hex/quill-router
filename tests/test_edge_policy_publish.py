@@ -1095,10 +1095,13 @@ def test_the_golden_files_ignore_the_strict_keys_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_strict_keys_as_a_literal_off() -> None:
+def test_rollout_renders_strict_keys_as_a_literal_shadow() -> None:
+    """Shadow, a literal (docs/design/fast-admission-e2-strict-keys.md section
+    8 step 4): enforce waits for section 6's gate, 20,000 strict_compared with
+    zero strict_would_admit_python_refused."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_STRICT_KEYS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_STRICT_KEYS=off"']
+        '"TR_FASTPATH_PILOT_STRICT_KEYS=shadow"']
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
