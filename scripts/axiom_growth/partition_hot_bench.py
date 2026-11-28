@@ -73,6 +73,9 @@ def run(store, target, arrival, *, linked=False, progress=False):
             if store.head()[0] != tx.version:
                 raise AssertionError("failed candidate changed committed root") from exc
             if batch > 1:
+                if progress:
+                    print(json.dumps({'retained': done, 'rejected_batch': count, 'reason': str(exc),
+                                      'object_ops':tx.ops, 'logical_bytes':tx.transferred}), flush=True)
                 batch = max(1, batch // 2)
                 continue
             return {
@@ -97,7 +100,8 @@ def run(store, target, arrival, *, linked=False, progress=False):
         done += count
         first = first or rows[0]
         if progress:
-            print(json.dumps({'retained': done, 'batch': count, 'seconds': round(time.monotonic()-began, 2)}), flush=True)
+            print(json.dumps({'retained': done, 'batch': count, 'object_ops':tx.ops, 'logical_bytes':tx.transferred,
+                              'seconds': round(time.monotonic()-began, 2)}), flush=True)
     kind, key, old = first
     corrected = {**old, 'input_tokens': 507}
     end = start + dt.timedelta(days=7, seconds=done+1)

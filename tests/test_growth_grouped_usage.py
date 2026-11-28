@@ -14,6 +14,30 @@ END = dt.datetime(2026, 11, 28, tzinfo=dt.UTC)
 WS = m.digest('test-ws')
 
 
+def test_clean_pages_can_be_evicted_but_dirty_writes_keep_the_guard(tmp_path, monkeypatch):
+    store = LocalObjects(tmp_path / 'cache.db')
+    day = END.date().isoformat()
+    keys = [str(i) + '0' * 63 for i in range(8)]
+    try:
+        tx = ps.Transaction(store)
+        tx.apply(day, 'usage', {k:'x' * 4096 for k in keys})
+        tx.commit({})
+        monkeypatch.setattr(inc, 'MAX_CACHE_BYTES', 12000)
+        tx = ps.Transaction(store)
+        view = inc.Overlay(tx)
+        for key in keys + keys[::-1]:
+            assert view.get(day, 'usage', key) == 'x' * 4096
+            assert view.size <= inc.MAX_CACHE_BYTES
+        view.set(day, 'usage', keys[0], 'z' * 8000)
+        for _ in range(5):
+            view.set(day, 'usage', keys[0], 'q' * 8000)
+        with pytest.raises(ValueError, match='working set exceeded'):
+            view.set(day, 'usage', keys[1], 'y' * 8000)
+        tx.close()
+    finally:
+        store.db.close()
+
+
 def test_large_group_reassignment_tombstone_restart_and_visible_rollback(tmp_path, monkeypatch):
     monkeypatch.setattr(g, 'GROUP_AT', 2)
     monkeypatch.setattr(g, 'PAGE', 2)
