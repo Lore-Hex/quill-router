@@ -9,7 +9,7 @@ limit and no spend window. Every other strict key stays on Python.
 
 ## 1. Why
 
-Under `TR_FASTPATH_PILOT_KEY_WINDOWS=off` (production's setting), a strict
+Under `TR_FASTPATH_PILOT_KEY_WINDOWS=off` (production's setting until 2026-11-28), a strict
 key with any window passes as `key.key_window` or `key.key_window_alert`
 (the window gate overrides the reason, `TestAnUncoveredWindowedKeyKeepsItsReason`),
 and one with a lifetime limit as `key.key_cap` (it comes first in the fact

@@ -263,7 +263,7 @@ def test_databricks_fetch_runs_private_canary_when_pair_is_configured(
 
     def fake_probe(**kwargs: Any) -> bool:
         calls.append(copy.deepcopy(kwargs))
-        return kwargs["model"] != "databricks-glm-5-2"
+        return kwargs["model"] != "system.ai.glm-5-2"
 
     monkeypatch.setattr(
         databricks,
@@ -273,19 +273,24 @@ def test_databricks_fetch_runs_private_canary_when_pair_is_configured(
 
     databricks.fetch()
 
+    routed = {
+        model_id for model_id in databricks.EXPECTED_MODELS
+        if databricks.UPSTREAM_ID_MAP[model_id] not in {"databricks-kimi-k3", "databricks-inkling"}
+    }
+    assert len(routed) == 9
     assert calls == [
         {
-            "base_url": "https://dbc-1234.cloud.databricks.com/serving-endpoints",
+            "base_url": "https://dbc-1234.cloud.databricks.com/ai-gateway/mlflow/v1",
             "api_key": "token",
-            "model": databricks.UPSTREAM_ID_MAP[model_id],
+            "model": "system.ai." + databricks.UPSTREAM_ID_MAP[model_id].removeprefix("databricks-"),
             "max_tokens": 4,
+            "require_usage": True,
+            "require_message": True,
         }
-        for model_id in databricks.EXPECTED_MODELS
+        for model_id in databricks.EXPECTED_MODELS if model_id in routed
     ]
-    assert databricks._LIVE_CANARY_CHECKED_MODEL_IDS == set(databricks.EXPECTED_MODELS)
-    assert databricks._LIVE_CANARY_HEALTHY_MODEL_IDS == {
-        model_id for model_id in databricks.EXPECTED_MODELS if model_id != "z-ai/glm-5.2"
-    }
+    assert databricks._LIVE_CANARY_CHECKED_MODEL_IDS == routed
+    assert databricks._LIVE_CANARY_HEALTHY_MODEL_IDS == routed - {"z-ai/glm-5.2"}
 
 
 def test_databricks_fetch_rejects_partial_private_configuration(
@@ -441,7 +446,7 @@ def test_databricks_kimi_k3_is_held_for_disabled_account_access() -> None:
     assert committed[CONTROL].get("routable") is not False or control_held
     built = catalog_vehicles.registry_endpoints()
     assert f"{KIMI_K3}@databricks/prepaid" not in built
-    assert f"{CONTROL}@databricks/prepaid" in built or control_held
+    assert (f"{CONTROL}@databricks/prepaid" in built) is not control_held
 
 
 def test_databricks_kimi_k3_hold_survives_refresh_and_passing_canary(

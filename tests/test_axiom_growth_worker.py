@@ -86,6 +86,28 @@ def test_repeat_export_never_duplicates_purchase_or_unchanged_journey():
     assert second['watermark'] > first['watermark']
 
 
+def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_corrections():
+    from scripts.axiom_growth import checkpoint_index as idx
+
+    original = event()
+    checkpoint, _ = cycle(state(), FakeIO([original]), NOW)
+    compact = idx.compact(runtime.checkpoint_facts(checkpoint))
+    legacy_io = FakeIO()
+    with pytest.raises(KeyError, match='watermark'):
+        cycle(compact, legacy_io, NOW + dt.timedelta(minutes=5))
+    assert legacy_io.sent == []
+    for incoming in ([], [{**original, 'utm_campaign': 'late'}, event('api_key_created')]):
+        left, right = FakeIO(incoming), FakeIO(incoming)
+        next_run = NOW + dt.timedelta(minutes=5)
+        restored = idx.expand(runtime.unpack_checkpoint(runtime.pack_checkpoint(compact)[0]))
+        assert cycle(checkpoint, left, next_run) == cycle(restored, right, next_run)
+        assert left.sent == right.sent
+        if not incoming:
+            assert [r['event'] for r in right.sent] == ['growth.sync_completed']
+        else:
+            assert any(r.get('utm_campaign') == 'late' for r in right.sent)
+
+
 def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
     original = state()
     before = copy.deepcopy(original)
@@ -143,6 +165,21 @@ def test_checkpoint_codec_roundtrip_and_both_size_limits(monkeypatch):
     monkeypatch.setattr(runtime, 'MAX_COMPRESSED_BYTES', len(packed) - 1)
     with pytest.raises(ValueError, match='Compressed state'):
         runtime.pack_checkpoint(value)
+
+
+@pytest.mark.parametrize('value', [
+    {'events': [], 'daily': [], 'hashes': {}},
+    {'events': [{'path': '\u00e9/"quoted"', 'maybe': None, 'flag': False, 'n': 0}],
+     'daily': [{'nested': ['x', 1, None]}], 'billing_owners': [{'large': 'x'*70_000}],
+     'gateway_audits': [[], {'x': []}], 'hashes': {str(i).zfill(64): 'b'*64 for i in range(387)},
+     'source_windows': {'pending': [[1, 2]]}},
+    {'hashes': {2: False, 'a': [None, 'b']}, 'watermark': '2026-11-28T12:00:00Z'},
+])
+def test_fast_checkpoint_is_byte_identical_to_legacy_json(value):
+    expected = json.dumps(value, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+    blob, size = runtime.pack_checkpoint(value)
+    assert gzip.decompress(blob) == expected
+    assert size == len(expected)
 
 
 def test_compact_daily_replays_previous_projection_and_late_ambiguity():
@@ -214,6 +251,35 @@ def test_domain_requires_agreeing_account_evidence_and_never_current_billing_own
     assert not project_attempt([{**signup, 'customer_domain_basis': 'current_workspace_owner_email'}])
     assert not project_attempt([signup], {'billing_account_fingerprint': account})
     assert not project_attempt([signup], {**attempt, 'identity_link_status': 'ambiguous'})
+
+
+def test_workspace_pair_identity_cache_matches_uncached_evidence_across_repairs():
+    from itertools import product
+
+    visitors = [m.digest(f'visitor:{i}') for i in range(4)]
+    owners = [m.digest(f'owner:{i}') for i in range(2)]
+    spaces = [m.digest(f'space:{i}') for i in range(3)]
+    def fact(i, owner, w, alt):
+        return {**event(anonymous_fingerprint=visitors[i]), 'event_id': m.digest(f'{i}:{owner}'),
+                'account_fingerprint': owner, 'workspace_fingerprint': w, 'marketing_workspace_fingerprint': alt}
+    events = [fact(0, owners[0], spaces[0], spaces[1]), fact(1, owners[0], spaces[1], ''),
+              fact(2, '', spaces[2], ''), fact(3, owners[1], '', '')]
+    pairs = list(product([*spaces, None], repeat=2))*4
+    for repair in ([], [fact(0, owners[1], spaces[0], spaces[1])]):
+        current = events + repair
+        daily = [usage(workspace_fingerprint=w, marketing_workspace_fingerprint=a) for w, a in pairs]
+        m.build_journeys(current, daily, NOW)
+        for row, pair in zip(daily, pairs, strict=True):
+            seen = {r['anonymous_fingerprint'] for r in current if any(
+                r[f] and r[f] in pair for f in ('workspace_fingerprint', 'marketing_workspace_fingerprint'))}
+            accounts = [{r['account_fingerprint'] for r in current if
+                         r['anonymous_fingerprint'] == v and r['account_fingerprint']} for v in seen]
+            unique = set().union(*accounts)
+            account = next(iter(unique)) if len(unique) == 1 and all(accounts) else ''
+            visitor = next(iter(seen)) if len(seen) == 1 and len(unique) <= 1 else ''
+            status = 'linked' if account else 'ambiguous' if len(seen) > 1 or len(unique) > 1 else 'orphaned'
+            assert (row['account_fingerprint'], row['anonymous_fingerprint'], row['identity_link_status']) == (
+                account, visitor, status)
 
 
 def test_overlap_cannot_upgrade_an_unverified_change_with_prior_verification():

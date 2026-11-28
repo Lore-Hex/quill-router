@@ -1021,10 +1021,12 @@ def test_the_golden_files_ignore_the_key_windows_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_key_windows_as_a_literal_off() -> None:
+def test_rollout_renders_key_windows_as_a_literal_enforce() -> None:
+    """Enforce, a literal: docs/design/fast-admission-e2-key-windows.md section
+    8.3 records the gate taken on 2026-11-28; off is the way back."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_KEY_WINDOWS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_KEY_WINDOWS=off"']
+        '"TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"']
 
 
 # --- fastpath_pilot_strict_keys (docs/design/fast-admission-e2-strict-keys.md section 5) ---
@@ -1095,10 +1097,13 @@ def test_the_golden_files_ignore_the_strict_keys_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_strict_keys_as_a_literal_off() -> None:
+def test_rollout_renders_strict_keys_as_a_literal_shadow() -> None:
+    """Shadow, a literal (docs/design/fast-admission-e2-strict-keys.md section
+    8 step 4): enforce waits for section 6's gate, 20,000 strict_compared with
+    zero strict_would_admit_python_refused."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_STRICT_KEYS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_STRICT_KEYS=off"']
+        '"TR_FASTPATH_PILOT_STRICT_KEYS=shadow"']
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
