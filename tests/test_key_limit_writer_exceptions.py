@@ -13,7 +13,9 @@ only through the chokepoint).
 from __future__ import annotations
 
 import datetime as dt
+import importlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -33,6 +35,32 @@ from tests.key_limit_writers import (
     sql_tokens,
     written_columns,
 )
+
+
+def _vector_script(name: str) -> Any:
+    """Import one of scripts/fastpath's vector generators. Each deletes
+    every TR_* variable from os.environ when it loads, for its own process;
+    this process's environment is put back, so the tests that run after it
+    in this worker keep theirs (the post-cutover job's lifecycle clock,
+    TR_LIFECYCLE_CLOCK_OVERRIDE, among them)."""
+    saved = dict(os.environ)
+    try:
+        return importlib.import_module(name)
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def test_loading_a_vector_script_keeps_this_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading a vector generator for a pin below leaves os.environ as it
+    was. Imported plainly, it dropped the lifecycle clock override for the
+    rest of the worker, and the post-cutover job's date-dependent tests
+    there failed."""
+    monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2027-05-01T00:00:00Z")
+    for name in ("scripts.fastpath.authorize_vectors", "scripts.fastpath.key_window_vectors"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+        _vector_script(name)
+        assert os.environ.get("TR_LIFECYCLE_CLOCK_OVERRIDE") == "2027-05-01T00:00:00Z", name
 
 
 def _assert_writes_no_limit(statements: list[str]) -> None:
@@ -404,8 +432,9 @@ def test_the_authorize_vectors_record_only_reads_tr_key_limit() -> None:
     read-only mappings (any write raises), it reads a strict key's shard 0."""
     import types
 
-    import scripts.fastpath.authorize_vectors as vectors
     from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
+
+    vectors = _vector_script("scripts.fastpath.authorize_vectors")
 
     frozen = types.MappingProxyType
     limits = {"limit_micro": None, "day_limit_micro": None, "week_limit_micro": None, "month_limit_micro": None}
@@ -566,9 +595,10 @@ def test_the_authorize_vectors_world_is_built_in_the_fake(monkeypatch: pytest.Mo
     rows with the table's name, and on purpose changes a strict key's
     mirrored limit behind the entity's back (a golden case): run, every
     change lands in the in-memory fake it makes, never a database."""
-    import scripts.fastpath.authorize_vectors as vectors
     from tests.fakes.spanner import FakeSpannerDatabase
     from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+
+    vectors = _vector_script("scripts.fastpath.authorize_vectors")
 
     made: list[tuple[Any, Any]] = []
     real = vectors.make_fake_store
@@ -589,7 +619,7 @@ def test_the_key_window_vectors_snapshot_only_answers_its_select() -> None:
     it is given with the SELECT it expects: a read-only test double that
     returns its rows, refuses any other statement, and has no method that
     writes."""
-    from scripts.fastpath import key_window_vectors as vectors
+    vectors = _vector_script("scripts.fastpath.key_window_vectors")
 
     snapshot = vectors._Snapshot([(0, 1, None, 0, None, 0, None)])
     assert snapshot.execute_sql(vectors.SQL, params={"kh": "k", "shard_count": 1}, param_types={"kh": 0,
