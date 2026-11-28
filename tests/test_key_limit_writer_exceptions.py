@@ -651,12 +651,16 @@ def test_the_fast_path_schema_only_defines_tr_key_limit() -> None:
 MIGRATION = ROOT / "scripts" / "deploy" / "migrate_typed_counters.sh"
 
 
-def run_migration(tmp_path: Path, script: str) -> list[str]:
+def run_migration(tmp_path: Path, script: str, batch: bool = False) -> list[str]:
     """Run the migration with a recording gcloud and nothing else on PATH (a
     command it does not expect fails the run), and return every statement it
-    sent: --sql and --ddl."""
+    sent: --sql and --ddl. With batch, its batched schema-presence check
+    runs too (python3 and schema_presence.py beside it)."""
     tools = tmp_path / "bin"
     tools.mkdir(parents=True)
+    if batch:
+        (tools / "python3").symlink_to(sys.executable)
+        (tmp_path / "schema_presence.py").write_text((MIGRATION.parent / "schema_presence.py").read_text())
     log = tmp_path / "gcloud.log"
     gcloud = tools / "gcloud"
     gcloud.write_text(
@@ -678,20 +682,29 @@ def run_migration(tmp_path: Path, script: str) -> list[str]:
     assert bash
     subprocess.run(  # noqa: S603 - the repository's script, against a recording stub
         [bash, str(target)], check=True, capture_output=True, text=True, timeout=120,
-        env={"PATH": str(tools), "SPANNER_INSTANCE_ID": "i", "SPANNER_DATABASE_ID": "d", "GCLOUD_LOG": str(log)})
+        env={"PATH": str(tools), "SPANNER_INSTANCE_ID": "i", "SPANNER_DATABASE_ID": "d", "GCLOUD_LOG": str(log),
+             **({"TR_BATCH_SCHEMA_CHECKS": "true"} if batch else {})})
     statements = []
     for line in log.read_text().splitlines():
-        for arg in json.loads(line):
+        args = json.loads(line)
+        for i, arg in enumerate(args):
             if arg.startswith(("--sql=", "--ddl=")):
                 statements.append(arg[6:])
+            elif arg in ("--sql", "--ddl") and i + 1 < len(args):
+                statements.append(args[i + 1])
     return statements
 
 
-def test_the_typed_counter_migration_only_defines_tr_key_limit(tmp_path: Path) -> None:
+@pytest.mark.parametrize("batch", [False, True], ids=["checks one by one", "batched schema checks"])
+def test_the_typed_counter_migration_only_defines_tr_key_limit(tmp_path: Path, batch: bool) -> None:
     """Its one write word is gcloud's "ddl update" subcommand: run with a
     recording gcloud, every statement it sends is a SELECT or DDL, and those
-    naming tr_key_limit create it or add its columns."""
-    statements = run_migration(tmp_path, MIGRATION.read_text())
+    naming tr_key_limit create it or add its columns. The batched
+    schema-presence check (TR_BATCH_SCHEMA_CHECKS) only reads
+    INFORMATION_SCHEMA."""
+    statements = run_migration(tmp_path, MIGRATION.read_text(), batch)
+    if batch:
+        assert any("INFORMATION_SCHEMA.COLUMNS" in sql for sql in statements), "the batched check runs"
     on_table = [sql for sql in statements if names_table(sql)]
     assert any("day_limit_micro" in sql for sql in on_table), "the run reaches the table's DDL"
     for sql in statements:
