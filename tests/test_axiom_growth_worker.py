@@ -86,6 +86,28 @@ def test_repeat_export_never_duplicates_purchase_or_unchanged_journey():
     assert second['watermark'] > first['watermark']
 
 
+def test_checkpoint_format_switch_neither_resends_history_nor_drops_late_corrections():
+    from scripts.axiom_growth import checkpoint_index as idx
+
+    original = event()
+    checkpoint, _ = cycle(state(), FakeIO([original]), NOW)
+    compact = idx.compact(runtime.checkpoint_facts(checkpoint))
+    legacy_io = FakeIO()
+    with pytest.raises(KeyError, match='watermark'):
+        cycle(compact, legacy_io, NOW + dt.timedelta(minutes=5))
+    assert legacy_io.sent == []
+    for incoming in ([], [{**original, 'utm_campaign': 'late'}, event('api_key_created')]):
+        left, right = FakeIO(incoming), FakeIO(incoming)
+        next_run = NOW + dt.timedelta(minutes=5)
+        restored = idx.expand(runtime.unpack_checkpoint(runtime.pack_checkpoint(compact)[0]))
+        assert cycle(checkpoint, left, next_run) == cycle(restored, right, next_run)
+        assert left.sent == right.sent
+        if not incoming:
+            assert [r['event'] for r in right.sent] == ['growth.sync_completed']
+        else:
+            assert any(r.get('utm_campaign') == 'late' for r in right.sent)
+
+
 def test_failed_ingest_does_not_mutate_checkpoint_or_emit_success():
     original = state()
     before = copy.deepcopy(original)

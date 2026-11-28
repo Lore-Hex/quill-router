@@ -53,6 +53,45 @@ are v2 contracts; they do not change v1's existing publication ordering.
 
 ## Load and promotion gates
 
+### Compact the live checkpoint without switching writers
+
+The live worker can read and preserve either physical format. Inline is the
+original JSON map. Compact stores one 32-byte digest per retained event/usage
+row in source order, plus explicit ID/digest pairs for every remaining
+projection. A checksum binds each value to its ID. Both formats are one
+generation-matched, self-contained object. There are no external index objects
+to expire, no new IAM and no changes to retention or source cursors.
+
+Deploy the dual reader to the writer and the separate verifier first. Confirm
+both jobs' digests, no old execution in flight, successful scheduled parity and
+current Axiom receipts. Run the release-matched repair CLI for future repairs.
+On the production growth job invoke:
+
+```sh
+gcloud run jobs execute trusted-router-growth-sync --project=quill-cloud-proxy \
+  --region=us-central1 --args=-m,scripts.axiom_growth.checkpoint_migrate,verify --wait
+```
+
+`verify` round-trips the actual candidate through gzip and checks a logical
+digest covering every field and ID/hash pair without writing. Inspect its
+receipt first. With `compact`, the converter acquires the export lease,
+CAS-writes and reads back the new bytes, restores and reads back the *original
+bytes*, then reapplies and reads back the same verified candidate. If the lease
+is busy or a generation changed, retry between scheduled runs; never force a
+write. Confirm two subsequent scheduled commits report compact format and
+advancing Axiom and parity receipts. An older reader cannot treat a compact
+checkpoint as an empty index: the old top-level watermark is absent.
+
+Rollback software to a known dual-reader image. To restore the legacy format,
+use `inline` on that image and verify scheduled commits before deploying any
+older image. This re-encodes the **latest** state; never restore a stale
+generation over newer activity. If the current data no longer fits the original
+limits, inline conversion refuses before writing; keep the compatible reader.
+On a process crash or uncertain upload outcome the lease expires and the
+compatible reader can use either committed format. This bridge reduces
+serialized storage, not the number of retained rows or the live working set;
+it does not qualify the partitioned writer.
+
 ### Restore the full projection index
 
 After the verified release, run this as a separate execution of the verifier:
