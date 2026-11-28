@@ -53,6 +53,66 @@ are v2 contracts; they do not change v1's existing publication ordering.
 
 ## Load and promotion gates
 
+### Test source-to-destination arrivals
+
+The operator-only `scripts.axiom_growth.partition_e2e` harness creates synthetic
+signup and daily-usage cohorts, reads them back from a dedicated Axiom dataset,
+projects them with the real incremental projector, commits a generation-matched
+GCS root, drains its outbox, and queries every delivered body. It compares every
+ID and field with a non-incremental oracle before and after delivery. Each
+cycle uses the previous cycle's real GCS state. It cannot target the marketing
+dataset, production state bucket, or shadow bucket. Tokens are scoped to the
+synthetic dataset, expire after two hours, and are revoked on exit.
+
+Use a private `quill-cloud-proxy-growth-qualification` GCS bucket and
+`tr-growth-qualification` Axiom dataset. Both were provisioned with three-day
+expiry for synthetic data; do not change live retention. With operator GCS
+credentials and the Axiom CLI already authenticated:
+
+```sh
+python -m scripts.axiom_growth.partition_e2e --live-isolated --baseline 84 --scale 10
+python -m scripts.axiom_growth.partition_e2e --live-isolated --baseline 84 --scale 100
+# Use the matching run ID, scale, and baseline from the completed test.
+python -m scripts.axiom_growth.partition_e2e --live-isolated --baseline 84 --scale 100 --correct-run RUN_ID
+```
+
+Baseline is changed output rows per healthy five-minute cycle, rounded up to
+whole three-output cohorts. Measure it again for future runs. The timed path
+starts after fixture input is accepted and ends after full destination readback.
+The correction exercise updates the oldest cohort, checks the destination and
+tests no-op replay. These are real Axiom and GCS network calls. They do not
+exercise live ClickHouse, raw Cloud Logging, an independently advancing
+commercial-owner or gateway collector, the entire scaled retained history, or
+container CPU limits. Do not use them as writer-promotion receipts.
+
+Test the separate concentrated-growth case with
+`python -m scripts.axiom_growth.partition_hot_bench --scale 10` (or `100`).
+The synthetic target scales 5,556 distinct seven-day usage rows in a single
+workspace, the largest measured on Nov 28. It runs the actual projector, disk
+store and committed delivery locally. On a guard failure it bisects the input
+until even one new row cannot commit; check the previous root remains intact.
+This is a retained-state admission test, not a measurement of cloud latency.
+
+### Audit the running 72-hour component check
+
+Use the existing five-minute Cloud Scheduler job; do **not** create a second
+writer or scheduler. The read-only audit joins its scheduled Cloud Run executions
+to their actual component-verification logs by execution ID. Manual backfills
+do not fill missing slots. For the Nov 28 compact checkpoint release:
+
+```sh
+python -m scripts.axiom_growth.partition_soak --start 2026-11-28T19:52:00Z \
+  --digest sha256:68e380e1781b07cd60bac60f2f5d25efb8db9ce795af1ac5147b95de5f2facc1
+```
+
+Exit 2 means still collecting, 1 means a failed gate, and 0 means 865 scheduled
+observations spanning the two boundaries 72 hours apart passed. Allow six
+minutes for the final execution and its logs. Archive the result promptly;
+execution metadata has finite retention. Missing executions, non-advancing
+generations, image changes, stale billing evidence and incomplete receipts are
+not green. This certifies **component parity only**. There is no code in this
+audit that can promote a writer.
+
 ### Compact the live checkpoint without switching writers
 
 The live worker can read and preserve either physical format. Inline is the
