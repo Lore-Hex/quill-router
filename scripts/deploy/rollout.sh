@@ -790,10 +790,11 @@ ENV_VARS=(
   "TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO=2000000"
   # Which keys with spend windows the pilot covers, here and on the edge
   # through the edge policy (docs/design/fast-admission-e2-key-windows.md
-  # section 5): off, alert, enforce. Off until Go reads the policy member and
-  # section 8.3's gate passes for the mode. A literal, so no revision
-  # inherits it; off is the way back.
-  "TR_FASTPATH_PILOT_KEY_WINDOWS=off"
+  # section 5): off, alert, enforce. Enforce since 2026-11-28, on Joseph's
+  # decision to take section 8.3's gate before its count (section 8.3
+  # records it). A literal, so no revision inherits it; off is the way
+  # back.
+  "TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"
   # Whether the Go edge decides a budget_strict key with no limit
   # (docs/design/fast-admission-e2-strict-keys.md section 5): off, shadow,
   # enforce. Off until the edge release that reads the member is pinned on

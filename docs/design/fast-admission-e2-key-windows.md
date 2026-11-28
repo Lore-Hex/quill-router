@@ -604,6 +604,12 @@ A count gate, not a calendar one: decided by Joseph on 2026-10-30, the
 disagreements, however long that takes. There is no 7-day minimum. Every
 condition below holds over those 20,000:
 
+**Taken early, 2026-11-28 (Joseph).** The setting moved to `enforce` before
+the shadow reached 20,000, on Joseph's decision; the serving nodes' counts
+began when they were created, and the earlier nodes' counts went with
+them. The conditions below were checked against the shadow at the time.
+The way back is unchanged.
+
 - **Enforce:**
   - **same inputs, same answer:** among comparisons where Python's
     `RateLimit-Limit` and `RateLimit-Remaining` equal Go's, every verdict
