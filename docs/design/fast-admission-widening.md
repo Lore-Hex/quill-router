@@ -264,14 +264,12 @@ reconciler rather than at workspaces, the enabler raises
     refused unless the headroom is at least the floor plus the lease asked
     (`store/grant.go`, `RefusedFloor`), and an ask is about a minute of the
     shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
-    `TopUps`), so no balance under about $20 was ever leased. Read on
-    2026-11-20 over seven days, from the request analytics and the credit
-    rows by key: 55 workspaces at tier 1 or above with traffic were out
-    for their balance alone, about 20% of all requests, and most of that
-    from balances under $5. The largest ordinary hold each could make (its
-    largest prompt and 16,384 output tokens at its models' highest credit
-    rates) was at most $0.50 for 51 of them, at most $1 for 53 and above
-    $2 for one; their largest charge was $1.54.
+    `TopUps`), so no balance under about $20 was ever leased. A read of the
+    request analytics and the credit rows at the time showed a material
+    share of traffic from workspaces at tier 1 or above out for their
+    balance alone, most of it from balances under $5, and nearly all of
+    those workspaces' largest ordinary hold (largest prompt and 16,384
+    output tokens at their models' highest credit rates) at most $1.
   - **The catalog rule is one hold, not four.** At four holds the floor
     could not go under $5.19 (four times $1.296, the figure above at
     2026-11-20), over what those workspaces hold. The test now fails when
