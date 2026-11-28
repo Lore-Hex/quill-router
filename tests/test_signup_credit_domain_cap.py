@@ -169,7 +169,7 @@ def _google_signup(client: TestClient, email: str) -> int:
 
 def test_google_signups_on_one_workspace_domain_stop_getting_credit(google_client: TestClient) -> None:
     allowance = STARTER_CREDIT_ACCOUNTS_PER_DOMAIN
-    farm = [_google_signup(google_client, f"bot{i}@farm.example") for i in range(allowance + 2)]
+    farm = [_google_signup(google_client, f"bot{i}@farmcorp.com") for i in range(allowance + 2)]
     assert farm[:allowance] == [CREDIT] * allowance
     assert farm[allowance:] == [0, 0]
     gmail = [_google_signup(google_client, f"person{i}@gmail.com") for i in range(allowance + 2)]
