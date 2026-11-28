@@ -2750,6 +2750,9 @@ def _rotation_omits_temperature(provider: str, model: str) -> bool:
     model_l = model.lower()
     return (
         (provider_l == "kimi" and "kimi-k2." in model_l)
+        # GMI's DeepSeek V4 Pro returned unsupported_operation with temperature=0;
+        # the same stream completed with usage when sampling was left to GMI.
+        or (provider_l, model_l) == ("gmi", "deepseek/deepseek-v4-pro")
         or ("/o1" in model_l or "/o3" in model_l or "/o4" in model_l or "/gpt-5" in model_l)
         or (
             provider_l == "anthropic"
