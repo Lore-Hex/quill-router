@@ -27,6 +27,8 @@ Enforced rules (``ENFORCED_RULES``), refused in ``enforce`` mode:
   created before that gate still exist).
 * ``new_workspace_amount_cap``: a non-established workspace asks for more
   than ``paypal_new_workspace_max_topup_cents`` in one PayPal top-up.
+* ``invalid_paypal_payer_email``: an invalid or known typo address, or a
+  missing address on an order for a non-established workspace.
 * ``new_workspace_daily_captures`` / ``new_owner_daily_captures``: more
   PayPal captures in a rolling day than the per-workspace / per-owner limit.
 * ``paypal_first_topup``: a non-established workspace with no completed
@@ -36,7 +38,7 @@ Enforced rules (``ENFORCED_RULES``), refused in ``enforce`` mode:
 * ``phone_unverified``: the owner has not verified a phone number.
 * ``impossible_email``: the owner, paying user or PayPal payer email has a
   typo TLD or a misspelled big-provider domain (``services/email_typos``).
-* ``paypal_payer_unverified``: PayPal reports the payer account UNVERIFIED
+* ``paypal_payer_unverified``: PayPal does not report VERIFIED
   (``payment_source.paypal.account_status`` on the approved order).
 * ``payer_email_mismatch``: the PayPal payer email is neither the owner's
   nor the paying user's account email.
@@ -52,11 +54,11 @@ phone is then still logged, as before). A rule named in
 
 Logged-only signals: ``seller_protection_not_eligible`` and
 ``paypal_payer_status_unknown`` (the order carried no account status, so the
-payer rule could not judge it; never refused on). PayPal Seller Protection
+payer rule could not verify it; the verification rule refuses separately). PayPal Seller Protection
 does not cover intangible goods, so most of our captures are expected to be
 NOT_ELIGIBLE; the status is logged to measure that rather than to gate on it.
 
-Established workspaces skip every rule except the two account-state rules:
+Established workspaces skip the new-workspace limits and verification check:
 the owner is identity-verified, or the owner account is at least
 ``paypal_established_min_owner_age_days`` old and has topped up at least
 ``paypal_established_min_lifetime_topup_cents`` in total.
@@ -75,6 +77,7 @@ import logging
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from email_validator import EmailNotValidError, validate_email
 from fastapi import HTTPException
 
 from trusted_router.config import Settings
@@ -94,6 +97,7 @@ RULE_ACCOUNT_RESTRICTED = "account_restricted"
 RULE_NEW_GITHUB_ACCOUNT = "new_github_account"
 RULE_DISPOSABLE_EMAIL = "disposable_email"
 RULE_AMOUNT_CAP = "new_workspace_amount_cap"
+RULE_PAYER_EMAIL = "invalid_paypal_payer_email"
 RULE_WORKSPACE_VELOCITY = "new_workspace_daily_captures"
 RULE_OWNER_VELOCITY = "new_owner_daily_captures"
 RULE_FIRST_TOPUP = "paypal_first_topup"
@@ -113,6 +117,7 @@ ENFORCED_RULES = frozenset({
     RULE_NEW_GITHUB_ACCOUNT,
     RULE_DISPOSABLE_EMAIL,
     RULE_AMOUNT_CAP,
+    RULE_PAYER_EMAIL,
     RULE_WORKSPACE_VELOCITY,
     RULE_OWNER_VELOCITY,
     RULE_FIRST_TOPUP,
@@ -329,9 +334,9 @@ def payer_findings(
     findings: list[str] = []
     status = (facts.account_status or "").strip().upper()
     if settings.paypal_require_verified_payer:
-        if status == "UNVERIFIED":
+        if status != "VERIFIED":
             findings.append(RULE_PAYER_UNVERIFIED)
-        elif status != "VERIFIED":
+        if status not in ("VERIFIED", "UNVERIFIED"):
             findings.append(SIGNAL_PAYER_STATUS_UNKNOWN)
     payer_email = facts.email.strip().lower() if facts.email else None
     if settings.paypal_reject_impossible_email and payer_email and is_impossible_email(payer_email):
@@ -449,6 +454,21 @@ def check_paypal_checkout(
     return subject
 
 
+def precheck_paypal_capture(
+    store: Any, *, workspace_id: str, settings: Settings, now: dt.datetime | None = None,
+) -> GuardSubject | None:
+    if settings.paypal_topup_guard_mode == "off":
+        return None
+    current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
+    subject = load_subject(store, workspace_id, payer_user_id=None, settings=settings, now=current)
+    findings = account_findings(subject, settings)
+    enforced = _enforced(findings, settings)
+    _report("capture", subject, findings, enforced)
+    if enforced:
+        raise _refusal(enforced, settings)
+    return subject
+
+
 def check_paypal_capture(
     store: Any,
     *,
@@ -456,6 +476,7 @@ def check_paypal_capture(
     settings: Settings,
     load_payer: Callable[[], PayPalPayerFacts] | None = None,
     now: dt.datetime | None = None,
+    subject: GuardSubject | None = None,
 ) -> GuardSubject | None:
     """Run right before TrustedRouter captures an approved PayPal order.
 
@@ -463,18 +484,17 @@ def check_paypal_capture(
     created), reads the approved order's payer through ``load_payer`` for a
     non-established workspace, and counts the capture against the daily
     limits. Raises when a rule refuses; the order then stays uncaptured and
-    the buyer is not charged. Established workspaces never read the order.
+    the buyer is not charged. Established workspaces skip payer verification.
     """
-    if settings.paypal_topup_guard_mode == "off":
+    if subject is None:
+        subject = precheck_paypal_capture(store, workspace_id=workspace_id, settings=settings, now=now)
+    if subject is None:
         return None
-    current = (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC)
-    subject = load_subject(store, workspace_id, payer_user_id=None, settings=settings, now=current)
-    findings = account_findings(subject, settings)
+    findings: list[str] = []
     if (
         not subject.established
         and load_payer is not None
         and _payer_rules_on(settings)
-        and not _enforced(findings, settings)
     ):
         facts = _read_payer(load_payer, workspace_id, settings)
         if facts is not None:
@@ -512,6 +532,30 @@ def _read_payer(
             503, "PayPal checkout is temporarily unavailable", ErrorType.SERVICE_UNAVAILABLE,
         ) from failure
     return None
+
+
+def check_approved_paypal_payer(
+    subject: GuardSubject, *, payer_email: object,
+    credit_cents: int, settings: Settings,
+) -> None:
+    """Use only the merchant's authenticated Orders response, never browser fields."""
+    findings: list[str] = []
+    if not subject.established and credit_cents > settings.paypal_new_workspace_max_topup_cents:
+        findings.append(RULE_AMOUNT_CAP)
+    if settings.paypal_reject_impossible_email and (payer_email is not None or not subject.established):
+        try:
+            normalized = validate_email(
+                payer_email.strip() if isinstance(payer_email, str) else "",
+                check_deliverability=False,
+            ).normalized
+        except EmailNotValidError:
+            normalized = ""
+        if is_impossible_email(normalized):
+            findings.append(RULE_PAYER_EMAIL)
+    enforced = _enforced(findings, settings)
+    _report("approved_order", subject, findings, enforced)
+    if enforced:
+        raise _refusal(enforced, settings)
 
 
 def _velocity_findings(store: Any, subject: GuardSubject, settings: Settings) -> list[str]:

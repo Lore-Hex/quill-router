@@ -360,10 +360,13 @@ def test_unverified_paypal_payer_is_refused() -> None:
     assert "verif" not in _message(raised).lower()
 
 
-def test_unknown_payer_status_is_logged_not_refused(caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("status", [None, "", "UNRECOGNIZED"])
+def test_unconfirmed_status_fails_closed(status: str | None, caplog: pytest.LogCaptureFixture) -> None:
     workspace_id, _ = _account()
     with caplog.at_level(logging.INFO, logger=paypal_topup_guard.__name__):
-        assert _capture_check(workspace_id, _facts(status=None)) is not None
+        with pytest.raises(HTTPException) as raised:
+            _capture_check(workspace_id, _facts(status=status))
+        assert _refusal(raised) == (403, GUARD_CODE_UNAVAILABLE)
     assert "paypal_payer_status_unknown" in _observed_rules(caplog)
 
 
@@ -516,6 +519,7 @@ def _approved_order(workspace_id: str, user_id: str, *, email: str = OWNER_EMAIL
         "purchase_units": [{
             "reference_id": workspace_id,
             "custom_id": f"tr1|{workspace_id}|2000|2085|{user_id}",
+            "amount": {"currency_code": "USD", "value": "20.85"},
         }],
     }
     if payer_block:
@@ -536,6 +540,12 @@ def test_payer_facts_tolerate_missing_fields() -> None:
     )
     facts = paypal_payer_facts(_approved_order("ws_1", "user_1", status=None, payer_block=True))
     assert facts.account_status is None and facts.email == OWNER_EMAIL
+
+
+def test_approved_wallet_email_takes_precedence_over_legacy_payer() -> None:
+    order = _approved_order("ws_1", "user_1", email="different@example.net")
+    order["payer"] = {"email_address": OWNER_EMAIL}
+    assert paypal_payer_facts(order).email == "different@example.net"
 
 
 # --- capture path: refused payers never reach PayPal's capture ------------------------
@@ -608,7 +618,7 @@ def test_verified_matching_payer_capture_is_credited(monkeypatch: pytest.MonkeyP
     ]
 
 
-def test_established_capture_skips_the_order_read_even_for_an_unverified_payer(
+def test_established_capture_binds_order_but_does_not_require_verified_status(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     workspace_id, user_id = _account(phone=False, prior_topup=False)
@@ -618,7 +628,7 @@ def test_established_capture_skips_the_order_read_even_for_an_unverified_payer(
         order_id="ORDER-APPROVED", workspace_id=workspace_id, settings=_settings(),
     )
     assert result.credited is True
-    assert calls == ["POST /v2/checkout/orders/ORDER-APPROVED/capture"]
+    assert calls == ["GET /v2/checkout/orders/ORDER-APPROVED", "POST /v2/checkout/orders/ORDER-APPROVED/capture"]
 
 
 def test_order_id_with_a_path_separator_is_refused_before_paypal(monkeypatch: pytest.MonkeyPatch) -> None:

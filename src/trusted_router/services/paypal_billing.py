@@ -32,9 +32,11 @@ from trusted_router.services.paused_topup import (
 )
 from trusted_router.services.paypal_topup_guard import (
     PayPalPayerFacts,
+    check_approved_paypal_payer,
     check_paypal_capture,
     check_paypal_checkout,
     observe_paypal_capture,
+    precheck_paypal_capture,
 )
 from trusted_router.services.stripe_fees import (
     CREDITS_LINE_ITEM_NAME,
@@ -206,14 +208,44 @@ def capture_paypal_order_for_workspace(
     # Capturing is the moment money moves. Refusing here leaves the approved
     # order uncaptured: PayPal never charges the buyer and it expires.
     refuse_topup_if_abuse_paused(STORE.get_workspace(workspace_id))
-    # The payer rules read the approved order first (a GET, no money moves);
-    # established workspaces skip that read.
-    check_paypal_capture(
-        STORE,
-        workspace_id=workspace_id,
-        settings=settings,
-        load_payer=lambda: paypal_payer_facts(fetch_paypal_order(settings, order_id)),
-    )
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", order_id):
+        raise api_error(400, "Invalid PayPal order ID", ErrorType.BAD_REQUEST)
+    subject = precheck_paypal_capture(STORE, workspace_id=workspace_id, settings=settings)
+    try:
+        approved = fetch_paypal_order(settings, order_id)
+    except HTTPException as exc:
+        if exc.status_code == 400 or subject is None or subject.established:
+            raise
+        raise api_error(503, "PayPal checkout is temporarily unavailable", ErrorType.SERVICE_UNAVAILABLE) from exc
+    units = approved.get("purchase_units")
+    if (
+        approved.get("id") != order_id or approved.get("status") not in ("APPROVED", "COMPLETED")
+        or not isinstance(units, list) or len(units) != 1 or not isinstance(units[0], dict)
+    ):
+        raise api_error(400, "PayPal order could not be captured", ErrorType.BAD_REQUEST)
+    unit = units[0]
+    ref = _paypal_credit_reference(unit, fallback=unit)
+    if ref.workspace_id != workspace_id or unit.get("reference_id", workspace_id) != workspace_id:
+        raise api_error(403, "PayPal order belongs to another workspace", ErrorType.FORBIDDEN)
+    if approved.get("status") == "COMPLETED":
+        # A browser refresh or lost POST response: reconcile the existing capture, never charge again.
+        return credit_paypal_capture(approved, expected_workspace_id=workspace_id)
+    gross_cents = _paypal_amount_microdollars(unit.get("amount")) // 10_000
+    if ref.charge_amount_cents is not None and gross_cents != ref.charge_amount_cents:
+        raise api_error(400, "PayPal order amount does not match checkout", ErrorType.BAD_REQUEST)
+    if subject is not None:
+        wallet = _paypal_wallet_source(approved) or {}
+        legacy_payer = approved.get("payer")
+        fallback_email = legacy_payer.get("email_address") if isinstance(legacy_payer, dict) else None
+        check_approved_paypal_payer(
+            subject,
+            payer_email=wallet.get("email_address", fallback_email),
+            credit_cents=ref.credit_amount_cents or gross_cents, settings=settings,
+        )
+        check_paypal_capture(
+            STORE, workspace_id=workspace_id, settings=settings,
+            load_payer=lambda: paypal_payer_facts(approved), subject=subject,
+        )
     order = _paypal_post(
         settings,
         f"/v2/checkout/orders/{order_id}/capture",
@@ -285,8 +317,14 @@ def paypal_payer_facts(order: Mapping[str, Any]) -> PayPalPayerFacts:
             initiating_user_id = _paypal_credit_reference(unit, fallback=unit).initiating_user_id
         except HTTPException:
             initiating_user_id = None
+    wallet = _paypal_wallet_source(order) or {}
+    if "email_address" in wallet:
+        wallet_email = wallet["email_address"]
+        email = wallet_email.strip().lower() if isinstance(wallet_email, str) else None
+    else:
+        email = paypal_payer_email(order)
     return PayPalPayerFacts(
-        email=paypal_payer_email(order),
+        email=email,
         account_status=paypal_payer_account_status(order),
         initiating_user_id=initiating_user_id,
     )
@@ -299,6 +337,7 @@ def fetch_paypal_order(settings: Settings, order_id: str) -> dict[str, Any]:
     return _paypal_get(
         settings,
         f"/v2/checkout/orders/{order_id}",
+        order_lookup=True,
         client_error_message="PayPal order could not be captured",
     )
 
@@ -568,6 +607,7 @@ def _paypal_get(
     settings: Settings,
     path: str,
     *,
+    order_lookup: bool = False,
     client_error_message: str | None = None,
 ) -> dict[str, Any]:
     token = _access_token(settings)
@@ -575,6 +615,7 @@ def _paypal_get(
         with httpx.Client(timeout=15.0) as client:
             response = client.get(
                 f"{_paypal_base_url(settings)}{path}",
+                params={"fields": "payment_source"} if order_lookup else None,
                 headers={
                     "Authorization": f"Bearer {token}",
                     "Content-Type": "application/json",

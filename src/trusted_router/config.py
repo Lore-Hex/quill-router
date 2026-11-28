@@ -661,7 +661,7 @@ class Settings(BaseSettings):
     # without enforcing it, name it in paypal_topup_guard_log_only_rules.
     # No PayPal until the workspace has a completed top-up on another rail.
     paypal_require_prior_topup: bool = True
-    # Refuse a payer PayPal reports UNVERIFIED (checked before capture).
+    # Require an explicit VERIFIED status on the approved PayPal wallet.
     paypal_require_verified_payer: bool = True
     # Refuse when the PayPal payer email is not the owner's or the payer's
     # account email (checked before capture).
