@@ -507,7 +507,7 @@ optional member).
 
 The split of `key.key_window` into `key.key_window` and
 `key.key_window_alert` (§4.7) costs nothing and answers the one fact this
-design lacks: how much of the 78% is alert-only. If alert-only keys are a
+design lacks: how much of the windowed share is alert-only. If alert-only keys are a
 small share, increments 2 and 4 ship together and alert mode is skipped as
 a rollout stage.
 
@@ -690,9 +690,10 @@ edge serves from its caches, come on top of Python's column.
 Settle is unchanged by this design: a leased settle costs what it costs
 today for an uncapped pilot key.
 
-For each windowed authorize it decides, the edge adds one strong
-single-row-range read and removes about five Python calls and every
-credit-row lock the request takes today. The read is a strong
+For each authorize of a key with an enforcing window that it decides, the
+edge adds one strong single-row-range read and removes about five Python
+calls and every credit-row lock the request takes today; an alert-only key
+takes no window read (the table above). The read is a strong
 read of one key's rows: lock-free, though it waits for a settle of the same
 key that is mid-commit, as Python's snapshot read does. Increment 0's shadow
 line can log Python's `data.timing.spanner_rpcs` for these requests to

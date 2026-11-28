@@ -264,12 +264,14 @@ reconciler rather than at workspaces, the enabler raises
     refused unless the headroom is at least the floor plus the lease asked
     (`store/grant.go`, `RefusedFloor`), and an ask is about a minute of the
     shard's spend, at least $0.01 and at most $10 (`owner/shard.go`,
-    `TopUps`), so no balance under about $20 was ever leased. A read of the
-    request analytics and the credit rows at the time showed a material
-    share of traffic from workspaces at tier 1 or above out for their
-    balance alone, most of it from balances under $5, and nearly all of
-    those workspaces' largest ordinary hold (largest prompt and 16,384
-    output tokens at their models' highest credit rates) at most $1.
+    `TopUps`), so no balance under about $20 was ever leased. Read on
+    2026-11-20 over seven days, from the request analytics and the credit
+    rows by key: 55 workspaces at tier 1 or above with traffic were out
+    for their balance alone, about 20% of all requests, and most of that
+    from balances under $5. The largest ordinary hold each could make (its
+    largest prompt and 16,384 output tokens at its models' highest credit
+    rates) was at most $0.50 for 51 of them, at most $1 for 53 and above
+    $2 for one; their largest charge was $1.54.
   - **The catalog rule is one hold, not four.** At four holds the floor
     could not go under $5.19 (four times $1.296, the figure above at
     2026-11-20), over what those workspaces hold. The test now fails when
@@ -391,7 +393,7 @@ the workspace is never in `tr_fastpath_workspace`; "grant" is a
 | BYOK candidates | request (`funding`; `candidates.byok`) | per request: the same workspace's credit requests stay in |
 | Non-credit funding: partner billing, custom or user-provided models, priced extras | request (`pricing`; `body.priced_extra`, `body.custom_model`) | |
 | Service tiers | request (`service_tier`; `body.service_tier`) | |
-| Lifetime caps, windowed keys, `budget_strict` | request (`key_cap`; `key.*`) | windowed keys off (`TR_FASTPATH_PILOT_KEY_WINDOWS=off`) until e2-key-windows §8.3's gate, enforce since 2026-11-28 |
+| Lifetime caps, windowed keys, `budget_strict` | request (`key_cap`; `key.*`) | windowed keys stay off (`TR_FASTPATH_PILOT_KEY_WINDOWS=off`) until e2-key-windows §8.3's gate, unchanged here |
 | App markup | request (`markup`; `key.app`) | |
 | Federated (deferred-settlement) keys and workspaces | edge `key.federated` and `workspace.federated`; enabler skips a workspace whose entity names a federated home; Python's `pilot_reason` has no such gate today, so PR 5 adds `federated` | |
 | x402 | not excluded: x402 buys credits (`services/x402_billing.py`, `record_credit_purchase`) on the same credit rows, and counts as a qualifying payment for the tier (`TR_TRUST_QUALIFYING_PROVIDERS=stripe,x402`) | §10: there is no x402 key type for §4.11's exclusion to name |
