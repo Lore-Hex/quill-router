@@ -5,12 +5,13 @@ and uses GCS generation preconditions. Observed event IDs/times stay unchanged.
 """
 import argparse
 import datetime as dt
-import gzip
 import json
 
+from scripts.axiom_growth import checkpoint_index as idx
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth.admin_api import api, query
 from scripts.axiom_growth.provision import BUCKET, run
+from scripts.axiom_growth.runtime import pack_checkpoint, unpack_checkpoint
 
 FIELDS = ('account_fingerprint', 'marketing_workspace_fingerprint', 'workspace_fingerprint',
           'first_referrer_domain', 'customer_domain', 'customer_domain_verified',
@@ -60,14 +61,14 @@ def load(name):
     uri = f'gs://{BUCKET}/{name}'
     meta = json.loads(run(['gcloud', 'storage', 'objects', 'describe', uri, '--format=json']))
     raw = run(['gcloud', 'storage', 'cat', uri + '#' + str(meta['generation'])])
-    if len(raw) > 40_000_000:
-        raise ValueError('Checkpoint exceeds bounded repair size')
-    return json.loads(gzip.decompress(raw)), str(meta['generation'])
+    physical = unpack_checkpoint(raw)
+    return idx.expand(physical), str(meta['generation']), idx.MARKER in physical
 
 
-def save(name, body, generation):
+def save(name, body, generation, *, compact=False):
+    data, _ = pack_checkpoint(idx.compact(body) if compact else body)
     run(['gcloud', 'storage', 'cp', '-', f'gs://{BUCKET}/{name}',
-         '--if-generation-match='+str(generation)], data=gzip.compress(json.dumps(body).encode()))
+         '--if-generation-match='+str(generation)], data=data)
 
 
 def main():
@@ -85,15 +86,15 @@ def main():
     now = dt.datetime.now(dt.UTC)
     lock_version = None
     if args.apply:
-        lock, version = load('lock.json.gz')
+        lock, version, _ = load('lock.json.gz')
         if m.date(lock['until']) > now:
             raise RuntimeError('Exporter active; retry between scheduled runs')
         save('lock.json.gz', {'until': (now+dt.timedelta(minutes=10)).isoformat()}, version)
-        _, lock_version = load('lock.json.gz')
+        _, lock_version, _ = load('lock.json.gz')
     try:
-        state, generation = load('state.json.gz')
+        state, generation, compact = load('state.json.gz')
         if args.apply:
-            save('backups/evidence-repair-' + generation + '.json.gz', state, '0')
+            save('backups/evidence-repair-' + generation + '.json.gz', state, '0', compact=compact)
         changed = recover(state['events'], history)
         journeys = m.build_journeys(state['events'], state['daily'], m.date(state['watermark']))
         print(json.dumps({'dry_run': not args.apply, 'historical_rows': len(history),
@@ -103,7 +104,7 @@ def main():
             'account_linked_usage_rows': sum(bool(r['account_fingerprint']) for r in state['daily'])}))
         if args.apply:
             # Preserve hashes: next scheduled run exports only changed records.
-            save('state.json.gz', state, generation)
+            save('state.json.gz', state, generation, compact=compact)
     finally:
         if lock_version:
             save('lock.json.gz', {'until': now.isoformat()}, lock_version)

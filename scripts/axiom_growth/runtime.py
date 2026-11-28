@@ -15,7 +15,7 @@ import google.auth
 import httpx
 from google.auth.transport.requests import Request
 
-from scripts.axiom_growth import gateway_attempts
+from scripts.axiom_growth import checkpoint_index, gateway_attempts
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import source_windows as windows
 
@@ -128,6 +128,20 @@ def complete(result):
     ):
         raise ValueError('Incomplete Axiom source result')
     return m.rows(result)
+
+
+def unpack_checkpoint_with_size(data):
+    if len(data) > MAX_COMPRESSED_BYTES:
+        raise ValueError('Compressed state limit exceeded')
+    with gzip.GzipFile(fileobj=streams.BytesIO(data)) as src:
+        raw = src.read(MAX_STATE_BYTES + 1)
+    if len(raw) > MAX_STATE_BYTES:
+        raise ValueError('State size limit exceeded')
+    return json.loads(raw), len(raw)
+
+
+def unpack_checkpoint(data):
+    return unpack_checkpoint_with_size(data)[0]
 
 
 def project(row, source):
@@ -495,25 +509,40 @@ class Sources:
             if result.get('failed') != 0 or result.get('ingested') != count:
                 raise ValueError('Axiom did not accept the complete batch')
 
-    def load(self, name):
+    def read_wire(self, name):
         path = f'https://storage.googleapis.com/storage/v1/b/{self.bucket}/o/{quote(name, safe="")}'
         meta = self.google('GET', path).json()
+        if int(meta['size']) > MAX_COMPRESSED_BYTES:
+            raise ValueError('Compressed state limit exceeded')
         data = self.google('GET', path, params={'alt': 'media', 'generation': meta['generation']}).content
+        if len(data) != int(meta['size']):
+            raise ValueError('Checkpoint download size mismatch')
+        return data, meta['generation']
+
+    def load(self, name):
+        data, generation = self.read_wire(name)
+        state = unpack_checkpoint(data)
+        if name == 'state.json.gz':
+            self.compact_index = checkpoint_index.MARKER in state
+            state = checkpoint_index.expand(state)
+        return state, generation
+
+    def write_wire(self, name, data, generation):
         if len(data) > MAX_COMPRESSED_BYTES:
             raise ValueError('Compressed state limit exceeded')
-        with gzip.GzipFile(fileobj=streams.BytesIO(data)) as src:
-            raw = src.read(MAX_STATE_BYTES + 1)
-        if len(raw) > MAX_STATE_BYTES:
-            raise ValueError('State size limit exceeded')
-        return json.loads(raw), meta['generation']
-
-    def save(self, name, value, generation):
-        started = time.monotonic()
-        data, raw_size = pack_checkpoint(checkpoint_facts(value) if name == 'state.json.gz' else value)
-        pack_ms = round(1000 * (time.monotonic() - started))
         result = self.google('POST', f'https://storage.googleapis.com/upload/storage/v1/b/{self.bucket}/o',
             params={'name': name, 'uploadType': 'media', 'ifGenerationMatch': generation},
             content=data).json()
+        return result['generation']
+
+    def save(self, name, value, generation):
+        started = time.monotonic()
+        physical = checkpoint_facts(value) if name == 'state.json.gz' else value
+        if name == 'state.json.gz' and self.compact_index:
+            physical = checkpoint_index.compact(physical)
+        data, raw_size = pack_checkpoint(physical)
+        pack_ms = round(1000 * (time.monotonic() - started))
+        version = self.write_wire(name, data, generation)
         if name == 'state.json.gz':
             events, daily = len(value['events']), len(value['daily'])
             utilization = max(raw_size / MAX_STATE_BYTES, len(data) / MAX_COMPRESSED_BYTES,
@@ -521,11 +550,12 @@ class Sources:
             print(json.dumps({'event': 'growth.checkpoint_committed',
                               'severity': 'WARNING' if utilization >= 0.7 else 'INFO',
                               'observed_through': value['watermark'], 'state_bytes': raw_size,
+                              'checkpoint_format': 'compact' if self.compact_index else 'inline',
                               'checkpoint_pack_ms': pack_ms,
                               'compressed_bytes': len(data), 'event_rows': events,
                               'usage_rows': daily, 'max_limit_pct': round(100 * utilization, 1)}),
                   flush=True)
-        return result['generation']
+        return version
 
 
 def main():

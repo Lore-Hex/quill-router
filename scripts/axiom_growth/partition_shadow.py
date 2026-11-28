@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import gzip
-import io
 import json
 import os
 from collections import defaultdict, deque
@@ -14,10 +12,11 @@ import google.auth
 import httpx
 from google.auth.transport.requests import Request
 
+from scripts.axiom_growth import checkpoint_index
 from scripts.axiom_growth import incremental_projection as incremental
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import partition_store as ps
-from scripts.axiom_growth.runtime import MAX_COMPRESSED_BYTES, MAX_STATE_BYTES, content_hash
+from scripts.axiom_growth.runtime import MAX_COMPRESSED_BYTES, content_hash, unpack_checkpoint
 
 PREFIX = 'partition-shadow-v1/'
 
@@ -254,11 +253,7 @@ def load_checkpoint(source):
     generation, data = source.read_version('state.json.gz', MAX_COMPRESSED_BYTES)
     if data is None:
         raise ValueError('no legacy checkpoint')
-    with gzip.GzipFile(fileobj=io.BytesIO(data)) as src:
-        raw = src.read(MAX_STATE_BYTES + 1)
-    if len(raw) > MAX_STATE_BYTES:
-        raise ValueError('legacy checkpoint too large')
-    state = json.loads(raw)
+    state = checkpoint_index.expand(unpack_checkpoint(data))
     lag = (dt.datetime.now(dt.UTC) - m.date(state['watermark'])).total_seconds()
     if not 0 <= lag <= 15*60:
         raise ValueError('legacy checkpoint is stale or from the future')
