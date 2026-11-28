@@ -169,6 +169,30 @@ def test_linked_cloud_harness_reads_every_committed_body(tmp_path):
         db.db.close()
 
 
+@pytest.mark.parametrize('mode', ['visible_later', 'missing', 'duplicate', 'outside_page'])
+def test_only_missing_synthetic_readback_is_retried(monkeypatch, mode):
+    import httpx
+
+    calls = []
+    def query(req):
+        calls.append(req.method)
+        if len(calls) == 1:
+            return httpx.Response(200, json=[{'n':2}])
+        values = {'visible_later':[0] if len(calls) == 2 else [0,1],
+                  'missing':[0], 'duplicate':[0,0], 'outside_page':[0,2]}[mode]
+        return httpx.Response(200, json=[{'bench_seq':v,'bench_body':str(v)} for v in values])
+    monkeypatch.setattr(bench, 'complete', lambda result: result)
+    monkeypatch.setattr(bench.time, 'sleep', lambda _: None)
+    with httpx.Client(transport=httpx.MockTransport(query)) as http:
+        dataset = bench.IsolatedDataset(http, '1'*32, 'fixture')
+        if mode == 'visible_later':
+            assert list(dataset.read('delivered', 0, 2)) == [0, 1] and len(calls) == 3
+        else:
+            with pytest.raises(ValueError, match='missing|extra or duplicate'):
+                list(dataset.read('delivered', 0, 2))
+            assert len(calls) == (6 if mode == 'missing' else 2)
+
+
 def test_cold_cohort_correction_and_replay(tmp_path):
     db = LocalObjects(tmp_path / "correct.db")
     try:
