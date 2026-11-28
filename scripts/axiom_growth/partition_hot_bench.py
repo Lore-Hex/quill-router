@@ -14,7 +14,7 @@ from scripts.axiom_growth.partition_store import Transaction
 from scripts.axiom_growth.runtime import INGEST_BATCH
 
 
-def run(store, target, arrival, *, linked=False, progress=False):
+def run(store, target, arrival, *, linked=False, progress=False, bisect=True):
     ws = model.digest("one-synthetic-workspace")
     start = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
     done, batch, began = 0, arrival, time.monotonic()
@@ -72,7 +72,7 @@ def run(store, target, arrival, *, linked=False, progress=False):
             # Isolate a true retained-working-set limit from an oversized input batch.
             if store.head()[0] != tx.version:
                 raise AssertionError("failed candidate changed committed root") from exc
-            if batch > 1:
+            if bisect and batch > 1:
                 if progress:
                     print(json.dumps({'retained': done, 'rejected_batch': count, 'reason': str(exc),
                                       'object_ops':tx.ops, 'logical_bytes':tx.transferred}), flush=True)
@@ -84,6 +84,7 @@ def run(store, target, arrival, *, linked=False, progress=False):
                 "rejected_new_rows": count,
                 "unchanged_root": True,
                 "error": str(exc),
+                "object_ops":tx.ops, "logical_bytes":tx.transferred,
                 "seconds": round(time.monotonic() - began, 2),
             }
         delivered = set()
@@ -138,11 +139,12 @@ def run(store, target, arrival, *, linked=False, progress=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scale", type=int, choices=(10, 100), required=True)
+    parser.add_argument("--bisect", action="store_true", help="diagnose failures; not a full-rate qualification")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         store = LocalObjects(Path(tmp) / "qa.db")
         try:
-            result = run(store, 5556 * args.scale, 84 * args.scale, linked=True, progress=True)
+            result = run(store, 5556 * args.scale, 84 * args.scale, linked=True, progress=True, bisect=args.bisect)
             print(json.dumps(result), flush=True)
             if "error" in result:
                 raise SystemExit(1)

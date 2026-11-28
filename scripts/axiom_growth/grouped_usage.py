@@ -12,7 +12,7 @@ class Groups:
     def __init__(self, view, index, limit):
         self.view, self.index, self.limit = view, index, limit
         self.groups, self.changed, self.hot, self.decisions = {}, {}, {}, {}
-        self.pages = {}
+        self.pages, self.original_hash, self.dirty_pages = {}, {}, set()
 
     def get(self, key):
         return self.view.get(self.index(key), 'dependency', key)
@@ -41,11 +41,32 @@ class Groups:
             self.groups[gid] = dict(state) if state else {}
         return self.groups[gid]
 
-    def page(self, gid, number):
+    def page(self, gid, number, *, dirty=False):
         key = m.digest(f'group-page:{gid}:{number}')
         if key not in self.pages:
-            self.pages[key] = dict(self.get(key) or {})
+            ref = self.get(key)
+            page, size = self.view.tx.read_sized(ref) if ref else ({}, 0)
+            self.view.charge(size)
+            self.pages[key] = page
+        if dirty:
+            self.dirty_pages.add(key)
         return self.pages[key]
+
+    def record(self, loc, key, *, dirty=False):
+        record = self.page(loc[2], loc[3] // PAGE, dirty=dirty).get(str(loc[3] % PAGE))
+        if not record or record[0]['event_id'] != key:
+            raise ValueError('dangling usage membership')
+        return record
+
+    def flush_pages(self):
+        refs = {}
+        for key in sorted(self.dirty_pages):
+            page = self.pages[key]
+            refs[key] = self.view.tx.put(page) if page else None
+        # Keep large usage bodies out of packs used by negative index lookups.
+        self.view.tx.flush_pack()
+        for key, ref in refs.items():
+            self.put(key, ref)
 
     def replace(self, key, row, counts):
         loc = self.view.location(key)
@@ -54,11 +75,10 @@ class Groups:
                                    bool(row and self.is_hot(row.get('workspace_fingerprint'), counts)))
         if not self.decisions[key]:
             return False
-        old = self.view.get(loc[1], 'usage', key) if loc else None
-        if loc and old is None:
-            raise ValueError('dangling usage leaf')
+        old, checksum = self.record(loc, key) if loc else (None, None)
         if old == row:
             return True
+        self.original_hash.setdefault(key, checksum)
         # build_journeys links by this exact pair and counts distinct literal _time values.
         gid = (m.digest('usage-summary:' + repr((row.get('workspace_fingerprint'),
                         row.get('marketing_workspace_fingerprint'), row['_time']))) if row else None)
@@ -68,12 +88,8 @@ class Groups:
             for f in SUMS:
                 state[f] -= old[f]
             if gid != loc[2]:
-                page = self.page(loc[2], loc[3] // PAGE)
-                if page.pop(str(loc[3] % PAGE), None) != key:
-                    raise ValueError('dangling usage membership')
+                del self.page(loc[2], loc[3] // PAGE, dirty=True)[str(loc[3] % PAGE)]
         day = m.date(row['_time']).date().isoformat() if row else None
-        if loc and day != loc[1]:
-            self.view.set(loc[1], 'usage', key, None)
         if row:
             state = self.group(gid)
             if not state:
@@ -88,16 +104,14 @@ class Groups:
             else:
                 ordinal = state['next']
                 state['next'] += 1
-                self.page(gid, ordinal // PAGE)[str(ordinal % PAGE)] = key
-            self.view.set(day, 'usage', key, row)
+            self.view.charge(self.view.weight(row) - (self.view.weight(old) if old else 0))
+            self.page(gid, ordinal // PAGE, dirty=True)[str(ordinal % PAGE)] = [row, checksum]
         self.view.set(self.index(key), 'dependency', m.digest('location:' + key),
                       ['leaf', day, gid, ordinal] if row else None)
         self.changed[key] = row
         return True
 
     def summaries(self):
-        for key, page in self.pages.items():
-            self.put(key, page or None)
         for gid, s in self.groups.items():
             self.put(m.digest('group-state:' + gid), s if s['count'] else None)
             yield ('usage', gid, {**s['base'], **{f: s[f] for f in SUMS}, 'event_id': gid,
@@ -121,14 +135,13 @@ class Groups:
                     self.view.tx.head.setdefault('usage_rebuild', []).append([gid, 0, state['next']])
                     continue
                 for n in range((state['next'] + PAGE - 1) // PAGE):
-                    for key in self.page(gid, n).values():
+                    for raw, checksum in self.page(gid, n).values():
+                        key = raw['event_id']
                         if key not in self.changed:
                             if len(self.changed) >= self.limit:
                                 raise ValueError('usage reattribution requires paged rebuild')
-                            loc = self.view.location(key)
-                            self.changed[key] = self.view.get(loc[1], 'usage', key)
-                            if self.changed[key] is None:
-                                raise ValueError('dangling usage membership')
+                            self.original_hash[key] = checksum
+                            self.changed[key] = raw
         for key, row in self.changed.items():
             out = None
             if row is not None:
@@ -139,6 +152,11 @@ class Groups:
                     raise ValueError('missing usage projection template')
                 out = {**row, **labels[gid]}
             checksum = content_hash(out) if out else None
-            if self.view.get(self.index(key), 'projection', key) != checksum:
-                self.view.set(self.index(key), 'projection', key, checksum)
+            if row is not None:
+                loc = self.view.location(key)
+                if self.record(loc, key)[1] != checksum:
+                    self.record(loc, key, dirty=True)[1] = checksum
+                    self.view.charge(64 if not self.original_hash[key] else 0)
+            if self.original_hash[key] != checksum:
                 delta[key] = out
+        self.flush_pages()

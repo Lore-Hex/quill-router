@@ -14,7 +14,7 @@ from collections import OrderedDict, defaultdict
 from functools import lru_cache
 
 SCHEMA = 1
-GROUP_SCHEMA = 2
+GROUP_SCHEMA = 3
 PAGE_BYTES = 8 * 1024 * 1024
 MAX_DEPTH = 8
 MAX_OPS = 2048
@@ -73,8 +73,8 @@ def bit_positions(key, size):
         yield int.from_bytes(raw[i:i+4], 'big') % (8*size)
 
 
-def key_filter(keys):
-    bits = bytearray(max(8, 2*len(keys)))
+def key_filter(keys, *, bytes_per_key=2):
+    bits = bytearray(max(8, bytes_per_key*len(keys)))
     for key in keys:
         for pos in bit_positions(key, len(bits)):
             bits[pos//8] |= 1 << (pos % 8)
@@ -249,7 +249,11 @@ class Transaction:
                 if day.startswith('index-'):
                     # Bind the negative summary to the immutable page digest.
                     # Older writers cannot accidentally reuse a stale filter.
-                    pages.setdefault('filter:' + slot, {})[ref[3]] = key_filter(patch)
+                    # A false positive on the large leaf directory can pull a
+                    # whole historical pack. Readers already derive bit width
+                    # from the encoded filter, including older 2-byte layouts.
+                    width = 5 if self.head['schema'] == GROUP_SCHEMA and kind == 'dependency' else 2
+                    pages.setdefault('filter:' + slot, {})[ref[3]] = key_filter(patch, bytes_per_key=width)
             else:
                 pages[slot] = refs
         self.dirty_days[day] = pages

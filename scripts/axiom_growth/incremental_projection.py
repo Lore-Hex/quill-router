@@ -152,17 +152,16 @@ def resume_usage_rebuild(backend, *, pages=2):
             template = groups.get(m.digest('usage-labels:' + gid))
             if template is None:
                 raise ValueError('missing usage rebuild template')
-            for offset, key in groups.page(gid, page).items():
+            for offset, record in groups.page(gid, page).items():
+                raw, old_hash = record
+                key = raw['event_id']
                 loc = view.location(key)
                 if not loc or loc[0] != 'leaf' or loc[2:] != [gid, page * grouped_usage.PAGE + int(offset)]:
                     raise ValueError('dangling usage rebuild membership')
-                raw = view.get(loc[1], 'usage', key)
-                if raw is None:
-                    raise ValueError('dangling usage rebuild row')
                 out = {**raw, **template}
                 checksum = content_hash(out)
-                if view.get(index(key), 'projection', key) != checksum:
-                    view.set(index(key), 'projection', key, checksum)
+                if old_hash != checksum:
+                    groups.record(loc, key, dirty=True)[1] = checksum
                     rows.append(out)
             if (page + 1) * grouped_usage.PAGE >= end:
                 todo.pop(0)
@@ -171,6 +170,7 @@ def resume_usage_rebuild(backend, *, pages=2):
             if not todo:
                 tx.head.pop('usage_rebuild')
                 break
+        groups.flush_pages()
         view.flush()
         for n in range(0, len(rows), grouped_usage.PAGE):
             tx.head.setdefault('outbox', []).append(tx.put(rows[n:n + grouped_usage.PAGE]))
