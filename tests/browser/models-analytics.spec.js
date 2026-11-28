@@ -12,12 +12,21 @@ async function capture(page) {
 
 test('catalog events debounce search and preserve privacy without duplicate renders', async ({ page }) => {
   const sent = await capture(page);
+  // These edits represent one burst. Slow browser workers must not accidentally
+  // put them in two real debounce windows.
+  await page.clock.install({time: new Date('2026-01-01T00:00:00Z')});
+  await page.clock.pauseAt(new Date('2026-01-01T01:00:00Z'));
   await page.goto('/models?q=initial-query');
-  await page.waitForTimeout(600);
+  await page.clock.runFor(600);
   expect(sent).toHaveLength(0); // restored URL state is not a new interaction
   const search = page.locator('[data-model-search]');
   await search.fill('private-query-canary');
+  await page.clock.runFor(250);
   await search.fill('private-query-canary-final');
+  await page.clock.runFor(499);
+  expect(sent).toHaveLength(0);
+  await page.clock.runFor(1);
+  await page.clock.resume();
   await expect.poll(() => sent.length).toBe(2);
   expect(sent.map(x => x.body)).toEqual([{event:'models.search_used'}, {event:'models.search_zero_results'}]);
   await search.blur();
