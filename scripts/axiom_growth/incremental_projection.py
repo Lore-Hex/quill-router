@@ -66,8 +66,7 @@ class Overlay:
                         self.filters[checksum] = bits
                     if not ps.might_contain(self.filters[checksum], key):
                         continue
-                page = self.tx.read(ref)
-                size = self.weight(page)
+                page, size = self.tx.read_sized(ref)
                 self.charge(size)
                 self.cache[checksum] = page, size
             else:
@@ -89,8 +88,8 @@ class Overlay:
         return self.get(index(edge), 'dependency', edge) or []
 
     def flush(self):
-        for (day, kind), delta in self.changed.items():
-            self.tx.apply(day, kind, delta)
+        for day, kind in sorted(self.changed, key=lambda p: (ps.compaction_phase(p[0]), *p)):
+            self.tx.apply(day, kind, self.changed[day, kind])
 
 
 def project(tx, changes, end, *, milestones=None):
@@ -122,6 +121,8 @@ def _project(tx, changes, end, milestones):
             graph.append((kind, key, row))
     delta = _graph(tx, view, chain(graph, grouped.summaries()), end, milestones)
     grouped.expand(delta)
+    if view.changed:
+        tx.head['projection_epoch'] = tx.head.get('projection_epoch', 0) + 1
     view.flush()
     return delta
 

@@ -11,6 +11,7 @@ import json
 import re
 import tempfile
 from collections import OrderedDict, defaultdict
+from functools import lru_cache
 
 SCHEMA = 1
 GROUP_SCHEMA = 2
@@ -31,14 +32,18 @@ def encode(value):
     return gzip.compress(raw, compresslevel=1, mtime=0)
 
 
-def decode(blob):
+def decode_sized(blob):
     if len(blob) > PAGE_BYTES + 65536:
         raise ValueError('partition page exceeds wire budget')
     with gzip.GzipFile(fileobj=io.BytesIO(blob)) as stream:
         raw = stream.read(PAGE_BYTES + 1)
     if len(raw) > PAGE_BYTES:
         raise ValueError('partition page exceeds raw budget')
-    return json.loads(raw)
+    return json.loads(raw), len(raw)
+
+
+def decode(blob):
+    return decode_sized(blob)[0]
 
 
 def digest(blob):
@@ -53,6 +58,13 @@ def slot_for(day, kind, key):
     # Directory partitions already consume the first two hex digits. Using
     # the first digit again would funnel an entire directory into one page.
     return kind + ':' + key[2 if day.startswith('index-') else 0]
+
+
+@lru_cache(maxsize=512)
+def compaction_phase(day):
+    # Pack directories due for compaction together. A broad arrival batch must
+    # not force every retained directory to compact on the same eighth commit.
+    return hashlib.sha256(day.encode('ascii')).digest()[0] % MAX_DEPTH
 
 
 def bit_positions(key, size):
@@ -146,17 +158,21 @@ class Transaction:
             self.cache_size += len(blob)
         return blob
 
-    def read(self, ref):
+    def read_sized(self, ref):
         if isinstance(ref, str):
-            return decode(self.blob(ref))
-        pack, start, length, checksum = ref
-        data = self.pending if pack is None else self.blob(pack)
-        if start < 0 or length <= 0 or start + length > len(data):
-            raise ValueError('invalid packed page range')
-        piece = data[start:start+length]
-        if digest(piece) != checksum:
-            raise ValueError('packed page digest mismatch')
-        return decode(piece)
+            piece = self.blob(ref)
+        else:
+            pack, start, length, checksum = ref
+            data = self.pending if pack is None else self.blob(pack)
+            if start < 0 or length <= 0 or start + length > len(data):
+                raise ValueError('invalid packed page range')
+            piece = data[start:start+length]
+            if digest(piece) != checksum:
+                raise ValueError('packed page digest mismatch')
+        return decode_sized(piece)
+
+    def read(self, ref):
+        return self.read_sized(ref)[0]
 
     def flush_pack(self):
         """Resolve all pending page references before serializing their parent."""
@@ -215,7 +231,9 @@ class Transaction:
         pages = self.day(day)
         for slot, patch in groups.items():
             refs = pages.get(slot, [])
-            if len(refs) == MAX_DEPTH:
+            epoch = self.head.get('projection_epoch')
+            due = epoch is not None and epoch % MAX_DEPTH == compaction_phase(day)
+            if len(refs) == MAX_DEPTH or (due and len(refs) >= 2):
                 compact = self.fold(refs)
                 for key, value in patch.items():
                     if value is None:
