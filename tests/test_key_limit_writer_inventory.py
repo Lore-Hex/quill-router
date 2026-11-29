@@ -44,7 +44,27 @@ from tests.key_limit_writers import (
 
 @functools.cache
 def _detail() -> ScanDetail:
-    return scan_repository_detail()
+    """The whole repository's scan, once per process, run untraced: it is
+    minutes of pure Python over every module, and under CI's coverage tracer
+    (on CPython 3.12 it keeps tracing on in every thread, as
+    tests/shadow_v2_gate_fixture_generator.no_line_tracing notes) it passed
+    pytest-timeout's 600 s and lost the worker. The scanner is test code,
+    which coverage does not measure."""
+    import sys
+
+    from coverage import Coverage
+
+    coverage, saved = Coverage.current(), sys.gettrace()
+    if coverage is not None:
+        coverage.stop()
+    sys.settrace(None)
+    try:
+        return scan_repository_detail()
+    finally:
+        if coverage is not None:
+            coverage.start()
+        else:
+            sys.settrace(saved)
 
 
 _COUNTER_DML = "assigns usage, reserved or window usage only; never a limit column"
@@ -382,7 +402,7 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
 
 
 #: The three tests that read the whole repository's scan (_detail, cached per process) share one
-#: xdist worker: one scan per shard, not one per worker (it takes minutes and over a gigabyte).
+#: xdist worker: one scan per shard, not one per worker (minutes of CPU and over a gigabyte).
 _ONE_SCAN = pytest.mark.xdist_group("key-limit-repository-scan")
 
 
