@@ -18,12 +18,14 @@ PROJECT = 'quill-cloud-proxy'
 BUCKET = 'quill-cloud-proxy-growth-sync'
 
 
-def source_filter():
+def acquisition_filter():
     events = ' OR '.join(f'jsonPayload.event="{event}"'
                          for event in sorted(m.BROWSER_EVENTS | m.CONVERSION_EVENTS))
-    return ('(resource.type="cloud_run_revision" '
-            f'{m.ACQUISITION_SERVICE_FILTER} '
-            f'({events})) OR ({gateway_attempts.source_filter()}) OR '
+    return f'(resource.type="cloud_run_revision" {m.ACQUISITION_SERVICE_FILTER} ({events}))'
+
+
+def source_filter():
+    return (f'{acquisition_filter()} OR ({gateway_attempts.source_filter()}) OR '
             '(resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
             'jsonPayload.event="growth.writer_reference_v1")')
 

@@ -183,6 +183,7 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
         ("GET", "/health"),
         ("GET", "/ready"),
         ("POST", "/internal/gateway/validate"),
+        ("POST", "/internal/gateway/growth-attempts"),
         ("POST", "/internal/gateway/key"),
         ("POST", "/internal/gateway/authorize"),
         ("POST", "/internal/gateway/heartbeat"),
