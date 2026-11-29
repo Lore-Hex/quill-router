@@ -156,6 +156,16 @@ NOVEMBER_6_DELISTED_RETIREMENT_AT = datetime(2026, 11, 6, 19, 0, tzinfo=UTC)
 # 2026-11-21, and still did in its runs on either side of this instant
 # (2026-11-26 03:28 and 05:28 UTC).
 NOVEMBER_26_DELISTED_RETIREMENT_AT = datetime(2026, 11, 26, 5, 0, tzinfo=UTC)
+# SiliconFlow withdrew Step 3.5 Flash without notice on api.siliconflow.com.
+# From 2026-11-29 04:24 UTC it answered HTTP 401/403, upstream code 30003
+# "Model disabled", for stepfun-ai/Step-3.5-Flash alone (four consecutive
+# refusals); no other SiliconFlow route alerted, so the account is fine and
+# the model was withdrawn. SiliconFlow's China-platform release notes
+# (https://docs.siliconflow.cn/en/release-notes/overview, read 2026-11-29),
+# entry 2026.11.03, list stepfun-ai/Step-3.5-Flash among the models taken
+# offline on 2026-11-16; the international release notes carry no such entry
+# and its model page still listed the model. Stop at the first refusal.
+SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT = datetime(2026, 11, 29, 4, 24, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
@@ -544,6 +554,17 @@ _RETIREMENTS = (
             "mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4",
         }),
         effective_at=NSCALE_DECEMBER_2026_RETIREMENT_AT,
+    ),
+    # SiliconFlow stopped serving Step 3.5 Flash without a notice to TR
+    # (evidence at the constant). Only SiliconFlow's prepaid and BYOK routes
+    # retire; Featherless keeps serving stepfun-ai/step-3.5-flash and StepFun's
+    # own stepfun/step-3.5-flash routes are a separate model id. No
+    # replacement is named, and none is substituted.
+    _Retirement(
+        provider="siliconflow",
+        model_ids=frozenset({"stepfun-ai/step-3.5-flash"}),
+        upstream_ids=frozenset({"stepfun-ai/Step-3.5-Flash"}),
+        effective_at=SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT,
     ),
     _Retirement(
         provider="streamlake",
