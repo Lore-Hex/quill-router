@@ -82,6 +82,11 @@ MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
 MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
+# Mistral's models page (checked 2026-11-28) deprecates Mistral Large 3
+# (mistral-large-2512) and Voxtral Mini Transcribe 2 (voxtral-mini-2602) on
+# Oct 31, 2026 and retires both on Apr 30, 2027 (date-only, so 00:00 UTC).
+MISTRAL_LARGE_2512_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
+MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # AI Studio redirects gemini-2.5-flash to 3.5 Flash-Lite on 1 Dec 2026 (date only).
 GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 # Lyceum redirects kimi-k2.7-code to kimi-k3 from 4 Nov 2026 (date only).
@@ -1404,6 +1409,29 @@ _RETIREMENTS = (
         model_ids=frozenset({"mistralai/voxtral-mini-tts-2603"}),
         upstream_ids=frozenset({"voxtral-mini-tts-2603"}),
         effective_at=MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT,
+    ),
+    # Mistral's deprecated-models table (https://docs.mistral.ai/models, listed
+    # since at least 2026-11-07, re-checked 2026-11-28) retires Mistral Large 3
+    # (mistral-large-2512) on Apr 30, 2027 and names Mistral Large 4 as the
+    # alternative. Only Mistral's own routes (prepaid and BYOK) retire; Amazon
+    # Bedrock's mistralai/mistral-large-2512 route is unaffected.
+    _Retirement(
+        provider="mistral",
+        model_ids=frozenset({"mistralai/mistral-large-2512"}),
+        upstream_ids=frozenset({"mistral-large-2512"}),
+        effective_at=MISTRAL_LARGE_2512_RETIREMENT_AT,
+        replacement_model_ids=("mistralai/mistral-large-4",),
+    ),
+    # The same table retires Voxtral Mini Transcribe 2 (voxtral-mini-2602, alias
+    # voxtral-mini-latest) on Apr 30, 2027 and names Voxtral Mini Transcribe 3
+    # as its successor. TrustedRouter does not list that model, so no
+    # replacement is quoted. Mistral is this model's only host. The pricing
+    # guard in scripts/pricing/transcription.py checks the same date.
+    _Retirement(
+        provider="mistral",
+        model_ids=frozenset({"mistralai/voxtral-mini-2602"}),
+        upstream_ids=frozenset({"voxtral-mini-2602"}),
+        effective_at=MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT,
     ),
     # AI Studio's November 2 notice redirects gemini-2.5-flash to
     # gemini-3.5-flash-lite on 1 December 2026. Retire the old identity rather
