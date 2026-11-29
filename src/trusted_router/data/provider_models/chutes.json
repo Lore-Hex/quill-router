@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-11-29T17:29:23Z",
+  "generated_at": "2026-11-29T19:30:30Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 22,
+  "model_count": 23,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -673,6 +673,36 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 450000,
       "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "title": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openuncensored/inkling-2-mini-uncensored",
+      "upstream_id": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 10000
     }
   ]
 }
