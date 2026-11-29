@@ -12,7 +12,10 @@ def test_sink_includes_control_plane_without_broadening_event_allowlist():
     assert set(re.findall(r'resource.labels.service_name="([^"]+)"', value)) == {
         "trusted-router-public", "trusted-router-control", "trusted-router",
     }
-    assert set(re.findall(r'jsonPayload.event="([^"]+)"', value)) == (
+    reference = (' OR (resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
+                 'jsonPayload.event="growth.writer_reference_v1")')
+    assert value.endswith(reference)
+    assert set(re.findall(r'jsonPayload.event="([^"]+)"', value.removesuffix(reference))) == (
         growth_model.BROWSER_EVENTS | growth_model.CONVERSION_EVENTS
     )
     assert 'jsonPayload.event="acquisition.nyte.buy_completed"' in value

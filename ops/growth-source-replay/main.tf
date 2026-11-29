@@ -105,6 +105,34 @@ resource "google_cloud_run_v2_job" "read" {
   depends_on = [google_secret_manager_secret_iam_member.read, google_logging_log_view_iam_member.read]
 }
 
+# Separate execution surface so inspecting a new seed does not roll the
+# component verifier's digest or reset the independently running component soak.
+resource "google_cloud_run_v2_job" "seed" {
+  name     = "trusted-router-growth-seed-inventory"
+  location = local.region
+  template {
+    task_count  = 1
+    parallelism = 1
+    template {
+      service_account = "tr-growth-partition-shadow@${local.project}.iam.gserviceaccount.com"
+      timeout         = "210s"
+      max_retries     = 0
+      containers {
+        image   = var.image
+        command = ["python"]
+        args    = ["-m", "scripts.axiom_growth.writer_seed"]
+        resources {
+          limits = { cpu = "1", memory = "2Gi" }
+        }
+        env {
+          name  = "GROWTH_STATE_BUCKET"
+          value = "quill-cloud-proxy-growth-sync"
+        }
+      }
+    }
+  }
+}
+
 resource "google_service_account" "trigger" {
   account_id   = "tr-growth-parity-trigger"
   display_name = "Invoke only the independent growth source reader"
