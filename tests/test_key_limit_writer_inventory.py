@@ -420,6 +420,37 @@ def test_the_scan_covers_python_shell_sql_and_go() -> None:
     assert not any("tests" in p.relative_to(ROOT).parts for p in python + text)
     assert any(p.suffix == ".sh" for p in text) and any(p.suffix == ".sql" for p in text)
     assert any(p.suffix == ".go" for p in text) and not any(p.name.endswith("_test.go") for p in text)
+    # Round 20: the JSON statement fixtures production executes, and no other JSON.
+    assert sorted(p.relative_to(ROOT).as_posix() for p in text if p.suffix == ".json") == list(_SWITCH_FIXTURES)
+
+
+#: The fast path's switch statements: Go embeds the first (switchsql runs it),
+#: the enabler reads the second (fastpath_enabler._apply).
+_SWITCH_FIXTURES = ("fastpath/testdata/switch_statements_v1.json",
+                    "src/trusted_router/data/fastpath_switch_statements_v1.json")
+
+
+@pytest.mark.parametrize("relative", _SWITCH_FIXTURES)
+@pytest.mark.parametrize("entry", ["statements", "mutations"])
+def test_a_limit_write_added_to_a_switch_fixture_fails_the_inventory(tmp_path: Path, relative: str,
+                                                                    entry: str) -> None:
+    """Round 20 (the reviewer's): the switch fixtures hold mutations and DML
+    that production executes, so a tr_key_limit limit write added to one is
+    a limit-column writer nobody listed; the fixture as it is names no such
+    table."""
+    import json
+
+    raw = json.loads((ROOT / relative).read_text())
+    (tmp_path / "clean").mkdir()
+    assert _injected_detail(tmp_path / "clean", relative, json.dumps(raw)) == {}
+    added = ({"sql": "UPDATE tr_key_limit SET day_limit_micro = 1 WHERE key_hash = @workspace", "counts": "n"}
+             if entry == "statements" else {"op": "insert_or_update", "table": "tr_key_limit",
+                                            "columns": ["key_hash", "shard", "day_limit_micro"],
+                                            "values": ["@workspace", 0, 1]})
+    raw["operations"]["enable"][entry].append(added)
+    detail = _injected_detail(tmp_path, relative, json.dumps(raw, indent=1))
+    assert detail == {("key_limit.text", Path(relative).name, "<file>"): True}
+    assert ("key_limit.text", relative, "<file>") not in KEY_LIMIT_WRITERS
 
 
 def _scan_sample(tmp_path: Path, name: str, source: str) -> dict[tuple[str, str], bool]:
@@ -816,7 +847,7 @@ KEY_LIMIT_FORMS = [
      {("key_limit.sql", "f"): False, ("key_limit.escape", "f"): True}),
     ("a helper unpacking the statement (the reviewer's)", "def run(c, batch):\n    q, = batch\n"
      "    c.execute(q + ', day_limit_micro=1')\ndef f(c):\n    run(c, ['UPDATE tr_key_limit SET reserved=0'])\n",
-     {("key_limit.sql", "f"): False, ("key_limit.escape", "f"): True}),
+     {("key_limit.sql", "f"): True, ("key_limit.escape", "f"): True}),  # round 20: q is unpacked from batch
     ("a helper taking the statement in **kwargs (the reviewer's)", "def run(c, **kw):\n"
      "    c.execute(kw['sql'] + ', day_limit_micro=1')\ndef f(c):\n    run(c, sql='UPDATE tr_key_limit SET reserved=0')\n",
      {("key_limit.sql", "f"): False, ("key_limit.escape", "f"): True}),
@@ -1516,6 +1547,18 @@ TEXT_FORMS = [
     ("a table from a psql variable", ".sh", "psql -v t=tr_key_limit <<'SQL'\nUPDATE :t SET day_limit_micro=1;\nSQL\n",
      {("key_limit.text", "<file>"): True, ("sql.dynamic", "<file>"): True}),
     ("a continuation at the end of a comment", ".sh", "# tr_key_limit \\\necho ok\n", {}),
+    # Round 20: a JSON statement fixture (the fast path's switch statements)
+    # is read as text too.
+    ("a JSON fixture's limit statement", ".json",
+     '{"operations": {"x": {"statements": [{"sql": "UPDATE tr_key_limit SET day_limit_micro = 1 '
+     'WHERE key_hash = @k", "counts": "n"}]}}}\n', {("key_limit.text", "<file>"): True}),
+    ("a JSON fixture's limit mutation", ".json",
+     '{"operations": {"x": {"mutations": [{"op": "insert_or_update", "table": "tr_key_limit", '
+     '"columns": ["key_hash", "shard", "day_limit_micro"], "values": ["@k", 0, 1]}]}}}\n',
+     {("key_limit.text", "<file>"): True}),
+    ("a JSON fixture's write of another table", ".json",
+     '{"operations": {"x": {"statements": [{"sql": "DELETE FROM tr_fastpath_workspace_hold '
+     'WHERE workspace_id = @w"}]}}}\n', {}),
 ]
 
 
@@ -2732,6 +2775,7 @@ def test_the_scanners_claim_names_tests_that_exist() -> None:
         "test_the_round_17_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_17),
         "test_the_round_18_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_18),
         "test_the_round_19_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_19),
+        "test_the_round_20_forms_injected_into_a_listed_scope_are_caught": list(_ROUND_20),
     }
     named = re.findall(r"\b(test_\w+)\b(?!\.py)(?:\[(.*?)\])?", section)
     assert len(named) >= 20
@@ -2918,6 +2962,9 @@ _RENDERINGS = [
      ["UPDATE--" + _U]),
     ("removesuffix the edge segment decides", "(x + 'UPDATE--').removesuffix('--')", [_U + "UPDATE"]),
     ("upper around a part not known", "('a' + x).upper()", ["A" + _U]),
+    ("a replace given one argument is not str's (Path.replace)", "Path('a.tmp').replace('a.json')",
+     [_held("a.json")]),
+    ("a str method given too many arguments", "('ab' + x).upper('c')", [_held("ab", "c")]),
     ("a capital sigma next to a part not known is kept", "('a\u03a3B' + x).lower()", ["a\u03a3b" + _U]),
     ("a % key meeting a part not known ends there, the text after it kept",
      "('--%(' + x + 'UPDATE tr_\\n--y)s') % {'x': ''}", ["--" + _U + "UPDATE tr_\n--y)s"]),
@@ -2968,10 +3015,57 @@ _N32 = [f"n{i}" for i in range(32)]
      "def g():\n    rendered = Q\n", "", ["UPDATE tr_key_limit SET day_limit_micro=1"]),  # noqa: S608
     ("a name bound past the bound", _R17_BOUND_33, "q",  # noqa: S608
      ["UPDATE tr_key_limit SET " + _held(*(f"n{i}" for i in range(33))) + "=1"]),  # noqa: S608 (rendered only)
+    # Round 20: names bound by unpacking, a match capture, a module's loop,
+    # or a function's global keep their text.
+    ("a name unpacked from a display, its element", "q, z = 'UPDATE tr_', 0\n", "q", ["UPDATE tr_"]),
+    ("a starred target, the elements it takes", "q, *rest, last = ['a', 'b', 'c', 'd']\n", "rest",
+     [_held("b", "c")]),
+    ("the target after a starred one, its element", "q, *rest, last = ['a', 'b', 'c', 'd']\n", "last", ["d"]),
+    ("nested unpacking, the inner element", "(q, _), z = ('a', 1), 2\n", "q", ["a"]),
+    ("unpacking anything else, the source's text", "PAIR = ('a', 'b')\nhead, tail = PAIR\n", "head",
+     [_held("a", "b")]),
+    ("unpacking a display of another length, its text", "q, z = ('a', 'b', 'c')\n", "q", [_held("a", "b", "c")]),
+    ("a match capture of the whole subject", "match 'UPDATE tr_':\n    case q:\n        pass\n", "q",
+     ["UPDATE tr_"]),
+    ("a capture inside a pattern, the subject's text", "match ('a', 'b'):\n    case [x, y]:\n        pass\n", "x",
+     [_held("a", "b")]),
+    ("a module's loop target read elsewhere, its iterable's text", "for T in ('a', 'b'):\n    pass\n"
+     "def g():\n    rendered = T\n", "", [_held("a", "b")]),
+    ("a name a function declares global, its chain", "def g():\n    global Q\n    Q = 'UPDATE tr_'\n"
+     "    Q += 'key_limit'\n", "Q", ["UPDATE tr_key_limit"]),
+    ("a global appended to before the function binds it", "Q = 'UPDATE tr_'\ndef g():\n    global Q\n"
+     "    Q += 'key_limit'\n", "Q", ["UPDATE tr_", _U + "key_limit"]),
+    ("a global read in the function that binds it", "def g():\n    global Q\n    Q = 'UPDATE tr_'\n"
+     "    Q += 'key_limit'\n    rendered = Q\n", "", ["UPDATE tr_key_limit"]),
+    ("a function's local is not the module name", "Q = 'a'\ndef g():\n    global R\n    R = 'b'\n    Q = 'c'\n",
+     "Q", ["a"]),
+    ("unpacking a str, its text", "x, y = 'ab'\n", "x", [_held("ab")]),
+    ("a function's match capture", "def g():\n    match 'UPDATE tr_':\n        case q:\n            rendered = q\n",
+     "", ["UPDATE tr_"]),
+    ("a function's unpacking", "def g():\n    q, z = 'UPDATE tr_', 0\n    rendered = q\n", "", ["UPDATE tr_"]),
 ], ids=lambda value: value if isinstance(value, str) and " " in value and "\n" not in value else None)
 def test_each_construction_with_bindings_is_rendered_whole_or_not_known(name: str, preamble: str, expression: str,
                                                                      expected: list[str]) -> None:
     assert _renderings(expression, preamble) == expected, name
+
+
+def test_an_unpacked_or_captured_name_is_rendered_but_not_provably_builtin() -> None:
+    """Round 20: an unpacked or captured name now renders the text it is
+    taken from, and is still never provably builtin, with no known string
+    value."""
+    import ast
+
+    from tests.key_limit_writers import _builtin_value, _Index, _Module
+
+    tree = ast.parse("q, z = 'a', 0\nmatch 'b':\n    case c:\n        pass\nr = q\ns = c\n")
+    index = _Index([tree])
+    module = _Module(Path("probe_unpacked.py"), tree, index)
+    index.modules = {id(tree): module}
+    for statement in tree.body[2:]:
+        value = statement.value  # type: ignore[attr-defined]
+        assert module.texts(value) == ["a" if value.id == "q" else "b"]
+        assert not _builtin_value(module, value)
+        assert module.values(value) is None
 
 
 @pytest.mark.parametrize(("name", "expression", "expected"), _RENDERINGS, ids=[case[0] for case in _RENDERINGS])
@@ -3275,6 +3369,77 @@ def test_the_round_19_forms_injected_into_a_listed_scope_are_caught(tmp_path: Pa
 @pytest.mark.parametrize("label", list(_ROUND_19_CONTROLS))
 def test_the_round_19_controls_are_not(tmp_path: Path, label: str) -> None:
     assert not _round_15_flagged(tmp_path, *_ROUND_19_CONTROLS[label]), label
+
+
+# Review round 20: a chain on a name a function declares global rendered
+# only the module's binding, and a name bound by unpacking or a match capture
+# was wholly not known, so neither kept its text; a str method of that name
+# with the wrong number of arguments (Path.replace) crashed the renderer.
+# Each control is the same construction naming another table (a read, where
+# the text is a part not known).
+_ROUND_20 = {
+    "1. a chain on a name the function declares global (the reviewer's)": (
+        "probe_built(conn)\n",
+        "PROBE_Q = 'garbage'\ndef probe_built(c):\n    global PROBE_Q\n    PROBE_Q = 'UPDATE tr_'\n"
+        "    PROBE_Q += 'key_'\n    PROBE_Q += 'limit SET day_limit_micro=1'\n    c.execute(PROBE_Q)\n"),
+    "1. a global chain built in one function, run in another (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_setup():\n    global PROBE_SQL\n    PROBE_SQL = 'UPDATE tr_'\n"
+        "    PROBE_SQL += 'key_limit SET day_limit_micro=1'\n"
+        "def probe_built(c):\n    probe_setup()\n    c.execute(PROBE_SQL)\n"),
+    "2. a name unpacked from a display (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q, z = 'UPDATE tr_', 0\n    q += 'key_'\n    q += 'limit SET day_limit_micro=1'\n"
+        "    c.execute(q)\n"),
+    "2. a starred unpacking (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q, *rest = ['UPDATE tr_', 'x']\n    c.execute(q + 'key_limit SET day_limit_micro=1')\n"),
+    "2. nested unpacking (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    (q, _), z = ('UPDATE tr_', 1), 2\n    c.execute(q + 'key_limit SET day_limit_micro=1')\n"),
+    "2. unpacking a module constant (the reviewer's)": (
+        "probe_built(conn)\n",
+        "PROBE_PAIR = ('UPDATE tr_', 'key_limit SET day_limit_micro=1')\n"
+        "def probe_built(c):\n    head, tail = PROBE_PAIR\n    c.execute(head + tail)\n"),
+    "2. a match capture (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    match 'UPDATE tr_':\n        case q:\n            q += 'key_'\n"
+        "            q += 'limit SET day_limit_micro=1'\n            c.execute(q)\n"),
+    "5. a one-argument replace beside a write (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    import pathlib\n    pathlib.Path('a.tmp').replace('a.json')\n"
+        "    c.execute('UPDATE tr_' + 'key_limit SET day_limit_micro=1')\n"),
+}
+_ROUND_20_CONTROLS = {
+    "1. a global chain, another table": (
+        "probe_built(conn)\n",
+        "PROBE_Q = 'garbage'\ndef probe_built(c):\n    global PROBE_Q\n    PROBE_Q = 'UPDATE tr_'\n"
+        "    PROBE_Q += 'enti'\n    PROBE_Q += 'ties SET a=1'\n    c.execute(PROBE_Q)\n"),
+    "2. a name unpacked from a display, another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    q, z = 'UPDATE tr_', 0\n    q += 'enti'\n    q += 'ties SET a=1'\n    c.execute(q)\n"),
+    "2. unpacking a module constant, a read of another table": (
+        "probe_built(conn)\n",
+        "PROBE_PAIR = ('SELECT a FROM tr_', 'entities')\n"
+        "def probe_built(c):\n    head, tail = PROBE_PAIR\n    c.execute(head + tail)\n"),
+    "2. a match capture, another table": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    match 'UPDATE tr_':\n        case q:\n            q += 'enti'\n"
+        "            q += 'ties SET a=1'\n            c.execute(q)\n"),
+    "5. a one-argument replace (the reviewer's)": (
+        "probe_built(conn)\n",
+        "def probe_built(c):\n    import pathlib\n    pathlib.Path('a.tmp').replace('a.json')\n"),
+}
+
+
+@pytest.mark.parametrize("label", list(_ROUND_20))
+def test_the_round_20_forms_injected_into_a_listed_scope_are_caught(tmp_path: Path, label: str) -> None:
+    assert _round_15_flagged(tmp_path, *_ROUND_20[label]), label
+
+
+@pytest.mark.parametrize("label", list(_ROUND_20_CONTROLS))
+def test_the_round_20_controls_are_not(tmp_path: Path, label: str) -> None:
+    assert not _round_15_flagged(tmp_path, *_ROUND_20_CONTROLS[label]), label
 
 
 @pytest.mark.parametrize(("name", "source", "expected"), [

@@ -15,8 +15,8 @@ reports:
   a string (DML in any case, the bare table name, a piece of an f-string, a
   concatenation, a %-format or a .format), or a constant or variable holding
   one (local, module or class, and across modules by name); in a shell, SQL,
-  Terraform or YAML file, or the fast path's Go, any line that is not a
-  comment;
+  Terraform or YAML file, the fast path's Go, or a JSON statement fixture
+  (the fast path's switch statements), any line that is not a comment;
 - each mutation or DML whose table it cannot resolve: a mutation call (by
   verb, through an alias, with ``**kwargs``, or any call given ``table=``)
   whose table is not a known string, and DML whose table is filled in at run
@@ -270,9 +270,12 @@ cleared only when what it writes to the table is understood.
   only a listed limit column is written; Replace nulls what it omits, so it,
   and any other write call, counts as every column.
 - Only a .sql file is read as SQL. In other text (a shell argument or
-  heredoc, YAML, Terraform, Go), a DML word followed by the table before a
+  heredoc, YAML, Terraform, Go, and a JSON statement fixture: a .json file
+  holding "sql" entries or mutation "op" entries, as the fast path's switch
+  fixtures do), a DML word followed by the table before a
   ``;`` within sixty words, whitespace collapsed, counts as every column, as
-  does one where a comment marker could hide the ``;``. Every check reads
+  does one where a comment marker could hide the ``;``, and so does a JSON
+  fixture's mutation entry in a file naming the table. Every check reads
   the text as written and with shell line continuations joined (as is, and
   with the next line's indentation dropped, as a YAML block scalar drops
   it): a shell joins them on a command line and in a heredoc whose
@@ -311,7 +314,8 @@ checks that each one exists):
    (its text), a container, comprehension, loop target, element or slice
    (the text it is taken from), text * n (none, one, or two copies then a
    part not known), repr or format of a value, any other str method or one
-   given an argument not known (the receiver's and arguments' text), and
+   given an argument not known or another number of arguments than str's
+   (not str's method: Path.replace; the receiver's and arguments' text), and
    join of anything else (the separator and the elements' text); a call of
    anything else holds nothing. A rendered str method applies to known
    segments only: a part not known is never removed or changed, and known
@@ -357,14 +361,31 @@ checks that each one exists):
    known (the reviewer's) | 2. removeprefix past a part not known (the
    reviewer's)],
    test_each_construction_is_rendered_whole_or_not_known,
+   test_the_round_20_forms_injected_into_a_listed_scope_are_caught[5. a
+   one-argument replace beside a write (the reviewer's)],
    test_formatting_keeps_a_possible_write_mark,
    test_a_bound_on_renderings_keeps_every_word,
    test_a_str_method_never_removes_or_changes_a_part_not_known,
    test_a_write_with_a_part_not_known_is_dynamic_in_any_scope.
-3. Names and containers made in the same function holding the SQL.
+3. Names and containers made in the same function holding the SQL. A name
+   bound by unpacking a tuple or list display is bound to its element (a
+   starred target to the elements it takes, as a list); one bound by any
+   other unpacking or a match capture is a part not known holding the text
+   of what it is taken from (a case's whole pattern binds the subject
+   itself); a module's loop target, read anywhere, holds its iterable's
+   text. A name a function declares global: what that function binds it
+   to, its appends chained as for a local, is a binding of the module name,
+   which every read of the name sees beside the module's own.
    test_each_way_to_write_tr_key_limit_is_found[a walrus | an element bound
    and given to a helper | appended to a list given to a helper | put into a
-   container through an alias | statements looped over].
+   container through an alias | statements looped over],
+   test_the_round_20_forms_injected_into_a_listed_scope_are_caught[1. a
+   chain on a name the function declares global (the reviewer's) | 1. a
+   global chain built in one function, run in another (the reviewer's) | 2.
+   a name unpacked from a display (the reviewer's) | 2. a starred unpacking
+   (the reviewer's) | 2. nested unpacking (the reviewer's) | 2. unpacking a
+   module constant (the reviewer's) | 2. a match capture (the reviewer's)],
+   test_each_construction_with_bindings_is_rendered_whole_or_not_known.
 4. Augmented assignment: in a function, a class body or a module, each
    value x is bound to, followed by the pieces of x += piece that may run
    after that binding, in the order they run: those after it in source
@@ -377,8 +398,9 @@ checks that each one exists):
    runs on every path between them; anywhere else (a branch, a try, a loop
    body seen from after the loop) both sides are kept. The value before a
    scope's first binding (a module's or class body's name, a function's
-   nonlocal, a name bound nowhere else) is a part not known followed
-   likewise. An attribute's append is any other value of it
+   global or nonlocal, a name bound nowhere else) is a part not known
+   followed likewise; a function's chain on a name it declares global is a
+   binding of the module name (form 3). An attribute's append is any other value of it
    followed by the piece, or a part not known followed by it (a possible
    write when two appends or more hold text). Reads are not ordered against
    the statements: a read sees each chain whole.
@@ -416,10 +438,14 @@ checks that each one exists):
    constant], test_the_scanner_finds_every_writer_the_chokepoints_replaced.
 8. Batch DML. test_each_way_to_write_tr_key_limit_is_found[batch DML | a list
    literal batched].
-9. Shell, SQL, YAML and Go text. test_each_text_form_is_found[shell DML in an
-   argument | shell heredoc DML | the backstop in a heredoc | SQL file delete |
-   SQL upsert of a limit | Go literal mutation | Go format | YAML job | a
-   table split by a continuation (the reviewer's)].
+9. Shell, SQL, YAML and Go text, and JSON statement fixtures.
+   test_each_text_form_is_found[shell DML in an argument | shell heredoc DML
+   | the backstop in a heredoc | SQL file delete | SQL upsert of a limit | Go
+   literal mutation | Go format | YAML job | a table split by a continuation
+   (the reviewer's) | a JSON fixture's limit statement | a JSON fixture's
+   limit mutation],
+   test_a_limit_write_added_to_a_switch_fixture_fails_the_inventory,
+   test_the_scan_covers_python_shell_sql_and_go.
 10. The backstop: a scope holding the table, a limit column and a write.
     test_each_way_to_write_tr_key_limit_is_found[the backstop: table, limit
     column and a write in one scope | the backstop across a nested function |
@@ -505,8 +531,12 @@ Not modelled (code review covers these):
   chain whole, so a statement run from a value partway along a chain is
   seen only as the whole chain renders it;
 - pieces appended to a value from another scope (a global read by a class
-  body, an enclosing function's name through nonlocal): they follow a part
-  not known, not that scope's values.
+  body, or appended to in a function before the function binds it; an
+  enclosing function's name through nonlocal): they follow a part not
+  known, not that scope's values;
+- statements a program reads from data files other than the kinds scanned
+  (a .sql file, and a JSON statement fixture: a .json file holding "sql" or
+  mutation "op" entries), or from data in another shape.
 
 api_key entity writers are out of scope by design: whatever writes an entity,
 the mirror changes only through the guarded functions above.
@@ -586,6 +616,11 @@ _LETTER = re.compile(r"[A-Za-z_]")
 
 PY_EXCLUDED = ("tests", "tests-e2e", ".venv", "node_modules", ".git", "docs", "frontend")
 TEXT_SUFFIXES = (".sh", ".sql", ".tf", ".yaml", ".yml", ".go")
+#: A JSON statement fixture: a .json file holding statements or mutations the
+#: code executes ("sql": ..., "op": "insert_or_update", ...), as the fast
+#: path's switch fixtures do; it is read as text like the files above.
+_JSON_STATEMENTS = re.compile(r'"sql"\s*:|"op"\s*:\s*"(?:insert|update|replace|delete)', re.IGNORECASE)
+_JSON_MUTATION = re.compile(r'"op"\s*:\s*"(?:insert|update|replace|delete)\w*"', re.IGNORECASE)
 TEXT_EXCLUDED = (*PY_EXCLUDED, "proofs")
 
 
@@ -1023,8 +1058,11 @@ def _collect(node: ast.AST, found: dict[str, list[ast.AST]], appended: dict[str,
             if isinstance(target, ast.Name):
                 bind(target.id, node.value)
             else:
-                for name in _stored_names(target):
-                    bind(name, _unknown())  # unpacked: not the value itself
+                for name, value in _unpacked(target, node.value):
+                    bind(name, value)
+    elif isinstance(node, ast.Match):
+        for name, value in _captures(node):
+            bind(name, value)
     elif isinstance(node, (ast.For, ast.AsyncFor)):
         for name in _stored_names(node.target):
             bind(name, ast.Starred(value=node.iter))
@@ -1047,12 +1085,61 @@ def _collect(node: ast.AST, found: dict[str, list[ast.AST]], appended: dict[str,
                 # are in the index); a module, or a name from elsewhere: not known.
                 bind(alias.asname or alias.name.split(".")[0],
                      ast.Name(id=alias.name, ctx=ast.Load()) if scanned else _unknown())
-    elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
-        bind(node.name, _unknown())
-    elif isinstance(node, ast.MatchMapping) and node.rest:
-        bind(node.rest, _unknown())
     elif isinstance(node, _TYPE_ALIAS) and isinstance(getattr(node, "name", None), ast.Name):
         bind(node.name.id, _unknown())  # type X = ... (3.12)
+
+
+class _Unpacked(ast.Starred):
+    """What a name bound by unpacking or a match capture is bound to: an
+    element of a tuple or list display, rendered as that element (exact),
+    or else a part not known holding the text of what it is taken from.
+    Like a binding not known, it is never provably builtin and has no known
+    string value; what reads a value's parts (a helper's parameters reaching
+    an executor, whether a value may name the table) follows it to what it
+    is taken from."""
+
+    def __init__(self, value: ast.expr, exact: bool) -> None:
+        super().__init__(value=value, ctx=ast.Load())
+        self.exact = exact
+
+
+def _unpacked(target: ast.AST, value: ast.AST) -> Iterator[tuple[str, ast.AST]]:
+    """Each name an unpacking target binds, with what it is bound to: from
+    a tuple or list display holding no starred element, each target its
+    element (nested targets in turn; a starred target the elements it takes,
+    as a list); from anything else, a part not known holding all the
+    source's text."""
+    if isinstance(target, ast.Name):
+        yield target.id, _Unpacked(cast(ast.expr, value), True)
+        return
+    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and not any(
+            isinstance(element, ast.Starred) for element in value.elts):
+        stars = [i for i, element in enumerate(target.elts) if isinstance(element, ast.Starred)]
+        after = len(target.elts) - stars[0] - 1 if stars else 0
+        if len(stars) <= 1 and (len(value.elts) == len(target.elts) if not stars
+                                else len(value.elts) >= len(target.elts) - 1):
+            for i, element in enumerate(target.elts):
+                if stars and i == stars[0]:
+                    taken = value.elts[i:len(value.elts) - after]
+                    yield from _unpacked(cast(ast.Starred, element).value, ast.List(elts=taken, ctx=ast.Load()))
+                else:
+                    source = value.elts[i] if not stars or i < stars[0] else value.elts[len(value.elts) - (
+                        len(target.elts) - i)]
+                    yield from _unpacked(element, source)
+            return
+    for name in _stored_names(target):
+        yield name, _Unpacked(cast(ast.expr, value), False)
+
+
+def _captures(match: ast.Match) -> Iterator[tuple[str, ast.AST]]:
+    """Each name a match statement's patterns capture: the subject itself
+    for a case's whole pattern (case q, case ... as q), otherwise a part not
+    known holding the subject's text."""
+    for case in match.cases:
+        for pattern in ast.walk(case.pattern):
+            name = pattern.rest if isinstance(pattern, ast.MatchMapping) else getattr(pattern, "name", None)
+            if isinstance(pattern, (ast.MatchAs, ast.MatchStar, ast.MatchMapping)) and name:
+                yield name, _Unpacked(match.subject, isinstance(pattern, ast.MatchAs) and pattern is case.pattern)
 
 
 #: Namespace readers: the calling scope's names (locals, vars and dir with
@@ -1587,6 +1674,9 @@ class _Index:
             names: set[str] = set()
             body = {id(node) for node in tree.body}
             self._module_bindings(tree, tree.body, parents)
+            for function in ids.nodes:
+                if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._global_bindings(function, parents)
             for node in tree.body:
                 if isinstance(node, ast.ClassDef):
                     self._module_bindings(node, node.body, parents)
@@ -1612,24 +1702,61 @@ class _Index:
 
     def _module_bindings(self, scope: ast.AST, statements: list[ast.stmt], parents: dict[int, ast.AST]) -> None:
         """A module's (or a top-level class body's) assignments to names,
-        those inside its if, try, with and loops too: each value, and
-        ``x += piece`` as x's earlier values with the pieces in source order
-        (_append_chains)."""
+        those inside its if, try, with and loops too: each value, a name
+        bound by unpacking, a match capture or a loop as _collect binds it,
+        and ``x += piece`` as x's earlier values with the pieces in source
+        order (_append_chains)."""
         found: dict[str, list[ast.AST]] = {}
         appended: dict[str, list[ast.AST]] = {}
+
+        def bind(name: str, value: ast.AST, node: ast.AST) -> None:
+            if getattr(value, "lineno", None) is None:
+                ast.copy_location(value, node)
+            found.setdefault(name, []).append(value)
+
         for node in sorted(_scope_nodes(statements), key=lambda node: (getattr(node, "lineno", 0),
                                                                        getattr(node, "col_offset", 0))):
             if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
                 if isinstance(node.op, ast.Add):
                     appended.setdefault(node.target.id, []).append(node)
                 else:
-                    found.setdefault(node.target.id, []).append(ast.copy_location(ast.Name(id="<parameter>"), node))
+                    bind(node.target.id, ast.Name(id="<parameter>"), node)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
                 for target in targets:
                     if isinstance(target, ast.Name):
-                        found.setdefault(target.id, []).append(node.value)
+                        bind(target.id, node.value, node)
+                    else:
+                        for name, value in _unpacked(target, node.value):
+                            bind(name, value, node)
+            elif isinstance(node, ast.Match):
+                for name, value in _captures(node):
+                    bind(name, value, node)
+            elif isinstance(node, (ast.For, ast.AsyncFor)):
+                for name in _stored_names(node.target):
+                    bind(name, ast.Starred(value=node.iter), node)
         _append_chains(statements, found, appended, parents, appended)  # its earlier value may be read
+        for name, values in found.items():
+            for value in values:
+                self._record(name, value)
+
+    def _global_bindings(self, function: ast.FunctionDef | ast.AsyncFunctionDef,
+                         parents: dict[int, ast.AST]) -> None:
+        """A function's bindings of the names it declares global, its own
+        appends chained as for a local (_append_chains, the value before its
+        first binding a part not known): module names, so a read anywhere,
+        in the function or elsewhere, sees them beside every other binding
+        in the module."""
+        names = {name for node in _scope_nodes(function.body) if isinstance(node, ast.Global) for name in node.names}
+        if not names:
+            return
+        found: dict[str, list[ast.AST]] = {}
+        appended: dict[str, list[ast.AST]] = {}
+        for node in _scope_nodes(function.body):
+            _collect(node, found, appended, self.local)
+        found = {name: values for name, values in found.items() if name in names}
+        appended = {name: pieces for name, pieces in appended.items() if name in names}
+        _append_chains(function.body, found, appended, parents, names)
         for name, values in found.items():
             for value in values:
                 self._record(name, value)
@@ -1919,6 +2046,8 @@ class _Module:
                     return None
                 out.extend(inner)
             return out
+        if isinstance(node, _Unpacked):
+            return None  # an unpacked or captured name's value is not known (its text is rendered)
         if isinstance(node, ast.Starred):
             return self.values(node.value, seen)
         if isinstance(node, ast.IfExp):
@@ -2086,6 +2215,10 @@ class _Module:
         if isinstance(node, _COMPREHENSIONS):
             parts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
             return [_union(text for part in parts for text in self.texts(part))]
+        if isinstance(node, _Unpacked):
+            # A name bound by unpacking or a match capture: a display's
+            # element as it renders, else some of what it is taken from.
+            return self.texts(node.value) if node.exact else [_union(self.texts(node.value))]
         if isinstance(node, (ast.Starred, ast.Subscript)):
             # A loop's (or a comprehension's) target, an element or a slice:
             # some of what it is taken from.
@@ -2242,10 +2375,13 @@ class _Module:
         elements' text."""
         method = cast(ast.Attribute, node.func).attr
         receivers = self.texts(cast(ast.Attribute, node.func).value, seen)
-        if node.keywords or any(isinstance(a, ast.Starred) for a in node.args):
+        if node.keywords or any(isinstance(a, ast.Starred) for a in node.args) or (
+                len(node.args) not in _ARITIES[method]):
+            # Not str's call (another receiver's method of that name, such
+            # as Path.replace, or a call that raises): a part not known.
             return self._opaque(node, receivers)
         if method == "join":
-            return self._join_texts(node, receivers) if len(node.args) == 1 else self._opaque(node, receivers)
+            return self._join_texts(node, receivers)
         arguments: list[list[str]] = []
         for argument in node.args:
             values = self._known(argument)
@@ -2295,6 +2431,10 @@ class _Module:
 #: The str methods rendered exactly with arguments known in full.
 _RENDERED_METHODS = frozenset({"join", "replace", "strip", "lstrip", "rstrip", "removeprefix", "removesuffix",
                                "upper", "lower"})
+#: How many positional arguments each takes in the subset (replace's count
+#: aside: with one it is not rendered).
+_ARITIES = {"join": (1,), "replace": (2,), "strip": (0, 1), "lstrip": (0, 1), "rstrip": (0, 1),
+            "removeprefix": (1,), "removesuffix": (1,), "upper": (0,), "lower": (0,)}
 #: Other str methods: a string expression, a part not known holding the
 #: receiver's and the arguments' text.
 _STRING_METHODS = _RENDERED_METHODS | frozenset({
@@ -3684,6 +3824,8 @@ def _builtin_value(m: _Module, node: ast.AST, seen: frozenset[int] = frozenset()
         return all(_builtin_value(m, part, seen) for part in [*node.keys, *node.values] if part is not None) and (
             None not in node.keys or all(_builtin_value(m, value, seen)
                                          for key, value in zip(node.keys, node.values, strict=True) if key is None))
+    if isinstance(node, _Unpacked):
+        return False  # an unpacked target or a match capture, as before its text was rendered
     if isinstance(node, ast.Starred):
         return _builtin_value(m, node.value, seen)  # a loop's or a spread's element
     if isinstance(node, ast.BinOp):
@@ -4647,6 +4789,10 @@ def _reading_findings(path: Path, text: str) -> Iterator[tuple[str, bool]]:
             limit = _dml_near_table(text)
         if path.suffix == ".go" and _GO_MUTATION.search(text):
             limit = limit or any(re.search(rf'"{column}"', text) for column in LIMIT_COLUMNS)
+        # A JSON statement fixture's mutation entry ("op": "insert_or_update",
+        # ...) in a file naming the table counts as writing every column.
+        if path.suffix == ".json" and _JSON_MUTATION.search(text):
+            limit = True
         # The backstop, per file: the table, a limit column and a write.
         if _LIMIT_WORD.search(text) and _DML_WORD.search(_LOCK.sub(" ", text)):
             limit = True
@@ -4899,8 +5045,9 @@ def _excluded(path: Path, excluded: tuple[str, ...]) -> bool:
 
 def repository_paths() -> tuple[list[Path], list[Path]]:
     python = [p for p in sorted(ROOT.rglob("*.py")) if not _excluded(p, PY_EXCLUDED)]
-    text = [p for p in sorted(ROOT.rglob("*")) if p.suffix in TEXT_SUFFIXES and p.is_file()
-            and not _excluded(p, TEXT_EXCLUDED) and not p.name.endswith("_test.go")]
+    text = [p for p in sorted(ROOT.rglob("*")) if p.is_file() and not _excluded(p, TEXT_EXCLUDED) and (
+            (p.suffix in TEXT_SUFFIXES and not p.name.endswith("_test.go")) or (p.suffix == ".json" and (
+                _JSON_STATEMENTS.search(p.read_text(encoding="utf-8", errors="replace")))))]
     return python, text
 
 

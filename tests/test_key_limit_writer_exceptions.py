@@ -38,29 +38,54 @@ from tests.key_limit_writers import (
 
 
 def _vector_script(name: str) -> Any:
-    """Import one of scripts/fastpath's vector generators. Each deletes
-    every TR_* variable from os.environ when it loads, for its own process;
-    this process's environment is put back, so the tests that run after it
-    in this worker keep theirs (the post-cutover job's lifecycle clock,
-    TR_LIFECYCLE_CLOCK_OVERRIDE, among them)."""
-    saved = dict(os.environ)
+    """Import one of scripts/fastpath's vector generators, putting back what
+    loading one changes for its own process, so the tests that run after it
+    in this worker see none of it:
+    - os.environ: each deletes every TR_* variable (the post-cutover job's
+      lifecycle clock, TR_LIFECYCLE_CLOCK_OVERRIDE, among them);
+    - sys.path: each puts the repository and its src in front;
+    - any attribute of a trusted_router module already loaded that the
+      import replaces: authorize_vectors sets gateway_timing.perf_counter
+      to a constant (loaded first, so its own is put back)."""
+    importlib.import_module("trusted_router.gateway_timing")
+    environment, path = dict(os.environ), list(sys.path)
+    modules = [(module, dict(vars(module))) for loaded, module in list(sys.modules.items())
+               if module is not None and (loaded == "trusted_router" or loaded.startswith("trusted_router."))]
     try:
         return importlib.import_module(name)
     finally:
         os.environ.clear()
-        os.environ.update(saved)
+        os.environ.update(environment)
+        sys.path[:] = path
+        for module, attributes in modules:
+            for attribute, value in attributes.items():
+                if getattr(module, attribute, None) is not value:
+                    setattr(module, attribute, value)
 
 
-def test_loading_a_vector_script_keeps_this_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Loading a vector generator for a pin below leaves os.environ as it
-    was. Imported plainly, it dropped the lifecycle clock override for the
-    rest of the worker, and the post-cutover job's date-dependent tests
-    there failed."""
+def test_loading_a_vector_script_keeps_this_process_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading a vector generator for a pin below leaves os.environ,
+    sys.path and the modules it patches as they were. Imported plainly, it
+    dropped the lifecycle clock override for the rest of the worker (the
+    post-cutover job's date-dependent tests there failed), left
+    gateway_timing.perf_counter a constant, and put the repository on
+    sys.path again."""
+    from trusted_router import gateway_timing
+
     monkeypatch.setenv("TR_LIFECYCLE_CLOCK_OVERRIDE", "2027-05-01T00:00:00Z")
+    perf_counter, path = gateway_timing.perf_counter, list(sys.path)
     for name in ("scripts.fastpath.authorize_vectors", "scripts.fastpath.key_window_vectors"):
         monkeypatch.delitem(sys.modules, name, raising=False)
         _vector_script(name)
         assert os.environ.get("TR_LIFECYCLE_CLOCK_OVERRIDE") == "2027-05-01T00:00:00Z", name
+        assert gateway_timing.perf_counter is perf_counter, name
+        assert sys.path == path, name
+    # And in a fresh process, where nothing loaded gateway_timing before the script.
+    fresh = ("import sys, time\nsys.path.insert(0, '.')\n"
+             "from tests.test_key_limit_writer_exceptions import _vector_script\n"
+             "_vector_script('scripts.fastpath.authorize_vectors')\n"
+             "from trusted_router import gateway_timing\nassert gateway_timing.perf_counter is time.perf_counter\n")
+    subprocess.run([sys.executable, "-c", fresh], check=True, cwd=ROOT, capture_output=True, timeout=600)  # noqa: S603
 
 
 def _assert_writes_no_limit(statements: list[str]) -> None:
@@ -685,7 +710,9 @@ def run_migration(tmp_path: Path, script: str, batch: bool = False) -> list[str]
     """Run the migration with a recording gcloud and nothing else on PATH (a
     command it does not expect fails the run), and return every statement it
     sent: --sql and --ddl. With batch, its batched schema-presence check
-    runs too (python3 and schema_presence.py beside it)."""
+    runs too (python3 and schema_presence.py beside it, dirname on PATH):
+    the stub answers that snapshot (its SQL passed as an argument of its
+    own) with tr_credit_balance present and nothing else."""
     tools = tmp_path / "bin"
     tools.mkdir(parents=True)
     if batch:
@@ -698,11 +725,14 @@ def run_migration(tmp_path: Path, script: str, batch: bool = False) -> list[str]
         "import json, os, sys\n"
         "args = sys.argv[1:]\n"
         "open(os.environ['GCLOUD_LOG'], 'a').write(json.dumps(args) + '\\n')\n"
+        "if '--sql' in args and 'INFORMATION_SCHEMA.COLUMNS' in args[args.index('--sql') + 1]:\n"
+        "    print(json.dumps({'rows': [['tr_credit_balance', 'shard']]}))\n"
+        "    sys.exit(0)\n"
         "sql = next((a[6:] for a in args if a.startswith('--sql=')), '')\n"
         "print('COMMITTED' if 'SPANNER_STATE' in sql else 'READ_WRITE' if 'INDEX_STATE' in sql "
         "else '0' if sql else '')\n")
     gcloud.chmod(0o755)
-    for tool in ("seq", "sleep"):
+    for tool in ("seq", "sleep", "dirname"):
         found = shutil.which(tool)
         assert found
         (tools / tool).symlink_to(found)
@@ -731,10 +761,15 @@ def test_the_typed_counter_migration_only_defines_tr_key_limit(tmp_path: Path, b
     recording gcloud, every statement it sends is a SELECT or DDL, and those
     naming tr_key_limit create it or add its columns. The batched
     schema-presence check (TR_BATCH_SCHEMA_CHECKS) only reads
-    INFORMATION_SCHEMA."""
+    INFORMATION_SCHEMA, and its answer is used: the table it reports
+    present is not checked again one by one."""
     statements = run_migration(tmp_path, MIGRATION.read_text(), batch)
+    snapshot = [sql for sql in statements if "JOIN INFORMATION_SCHEMA.TABLES" in sql]
+    one_by_one = [sql for sql in statements if "INFORMATION_SCHEMA.TABLES WHERE table_name='tr_credit_balance'" in sql]
     if batch:
-        assert any("INFORMATION_SCHEMA.COLUMNS" in sql for sql in statements), "the batched check runs"
+        assert snapshot and not one_by_one, "the batched snapshot runs and answers tr_credit_balance's check"
+    else:
+        assert one_by_one and not snapshot
     on_table = [sql for sql in statements if names_table(sql)]
     assert any("day_limit_micro" in sql for sql in on_table), "the run reaches the table's DDL"
     for sql in statements:

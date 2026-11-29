@@ -108,7 +108,8 @@ never bring back a deleted key or its credential. The writer inventory
 `tests/test_key_limit_writer_inventory.py` looks for the places that name
 `tr_key_limit` (in any case, quoting or string construction, or through a
 constant or variable) or write a table it cannot resolve, in Python, shell,
-SQL, Terraform, YAML and the fast path's Go. It fails on any one not reviewed
+SQL, Terraform, YAML, the fast path's Go, and the JSON statement fixtures the
+code executes (the fast path's switch statements). It fails on any one not reviewed
 and listed, and holds the writers of the limit columns to the two guarded
 functions and the documented exceptions, each pinned by a test and by a
 fingerprint of its reviewed source.
@@ -132,7 +133,11 @@ each named case exists:
    one rendering keeps every known segment and every word that runs across
    the pieces; and a statement run with a part not known whose known text
    has a write verb is dynamic SQL in any scope;
-3. names, and containers made in the same function, holding the SQL;
+3. names, and containers made in the same function, holding the SQL; a name
+   bound by unpacking a tuple or list display is bound to its element, and
+   one bound by any other unpacking or a match capture holds the text of
+   what it is taken from; a function's chain on a name it declares global
+   is a binding of the module name;
 4. augmented assignment: each binding followed by the pieces that may run
    after it, in the order they run, an assignment ending the chain before
    it for the pieces after it in its own block (a piece in a branch, loop,
@@ -144,7 +149,9 @@ each named case exists:
    literal name;
 7. Spanner mutation calls and mutation objects;
 8. batch DML;
-9. shell, SQL, YAML and Go text;
+9. shell, SQL, YAML and Go text, and JSON statement fixtures (a `.json`
+   file holding `"sql"` or mutation `"op"` entries, as the fast path's
+   switch statements do);
 10. the backstop: a scope holding the table, a limit column and a write;
 11. a value naming the table leaving its scope by another route (returned,
     stored, raised, given to a callee not known to be builtin, read through
@@ -166,8 +173,10 @@ or from data at run time, a statement whose known text has no write
 verb made into a write by a part not known, SQL assembled across more
 than one loop repetition, statements whose words form only through
 interactions between parts not known and known text beyond the listed
-cases, a read of a name before later appends to it, and appends to a
-value from another scope (a global in a class body, a nonlocal). The string
+cases, a read of a name before later appends to it, appends to a value
+from another scope (a global in a class body or before a function binds
+it, a nonlocal), and statements read from data files other than `.sql`
+files and JSON statement fixtures. The string
 renderer's remaining corners are listed rather than modelled: each review
 round from 15 on found another, and none found a missed code shape this
 repository uses.
