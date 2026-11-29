@@ -381,6 +381,12 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
 }
 
 
+#: The three tests that read the whole repository's scan (_detail, cached per process) share one
+#: xdist worker: one scan per shard, not one per worker (it takes minutes and over a gigabyte).
+_ONE_SCAN = pytest.mark.xdist_group("key-limit-repository-scan")
+
+
+@_ONE_SCAN
 def test_every_writer_of_tr_key_limit_is_known() -> None:
     unknown = sorted(_detail().keys() - KEY_LIMIT_WRITERS.keys())
     assert not unknown, (
@@ -391,11 +397,13 @@ def test_every_writer_of_tr_key_limit_is_known() -> None:
     )
 
 
+@_ONE_SCAN
 def test_the_writer_inventory_has_no_dead_entries() -> None:
     dead = sorted(KEY_LIMIT_WRITERS.keys() - _detail().keys())
     assert not dead, f"Listed writers no longer found; remove them: {dead}"
 
 
+@_ONE_SCAN
 def test_only_the_chokepoints_write_a_limit_column() -> None:
     writers = limit_column_writers(_detail())
     assert writers - CHOKEPOINTS - LIMIT_COLUMN_EXCEPTIONS.keys() == set(), (
