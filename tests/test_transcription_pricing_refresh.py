@@ -58,6 +58,7 @@ def url(model):
 
 
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
+MISTRAL_DEPRECATED_MODELS_HEADED = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-28.html"
 # Reduced from Mistral's official 26.02 model page on 2026-11-01: the
 # deprecated model's price is absent, not its successor's tariff.
 MISTRAL_DEPRECATED_PAGE = """<h1>Voxtral Mini Transcribe 2</h1>
@@ -65,14 +66,17 @@ MISTRAL_DEPRECATED_PAGE = """<h1>Voxtral Mini Transcribe 2</h1>
     <a href="/models/voxtral-mini-transcribe-3-0">Voxtral Mini Transcribe 3</a>"""
 
 
-def test_deprecated_tariff_is_kept_while_mistral_schedules_retirement(sources, capsys, monkeypatch):
+@pytest.mark.parametrize("lifecycle", [MISTRAL_DEPRECATED_MODELS, MISTRAL_DEPRECATED_MODELS_HEADED], ids=["legacy", "headed"])
+def test_deprecated_tariff_is_kept_while_mistral_schedules_retirement(sources, capsys, monkeypatch, lifecycle):
     # Refresh run 42864346256 (2026-11-10) held all of Mistral for this page.
     # Mistral's models page deprecates voxtral-mini-2602 on 10/31/2026 and
     # retires it on 4/30/2027, the same treatment as Voxtral TTS 26.03.
     path, pages, _ = sources
     previous = json.loads(path.read_text())
+    # Since 2026-11-28 the headed table lists "voxtral-mini-2602
+    # voxtral-mini-latest" in one API cell (runs 46198885213, 46199960467).
     pages[url("mistralai/voxtral-mini-2602")] = MISTRAL_DEPRECATED_PAGE
-    pages[transcription.MISTRAL_MODELS_URL] = MISTRAL_DEPRECATED_MODELS.read_text()
+    pages[transcription.MISTRAL_MODELS_URL] = lifecycle.read_text()
     monkeypatch.setattr(transcription, "_today", lambda: date(2026, 11, 10))
     assert transcription.refresh() == 0
     after = json.loads(path.read_text())
