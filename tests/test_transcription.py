@@ -6,8 +6,17 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from tests import lifecycle_clock
 from tests.pinned_manifests import serve_committed_media_routes
+from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.transcription import TRANSCRIPTION_MODELS
+
+# Transcription routes the catalog clock has not retired (Mistral's Voxtral
+# Mini Transcribe 2 retires 2027-04-30; the post-cutover CI clock runs past it).
+LIVE_TRANSCRIPTION_MODELS = {
+    mid: spec for mid, spec in TRANSCRIPTION_MODELS.items()
+    if not provider_model_retired(spec.provider, mid, spec.upstream_id, at=lifecycle_clock.CATALOG_CLOCK)
+}
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +64,7 @@ def test_audio_quotes_are_not_text_tokens() -> None:
             TRANSCRIPTION_MODELS["openai/whisper-1"].quote(bad)
 
 
-@pytest.mark.parametrize("model", [model for model, spec in TRANSCRIPTION_MODELS.items() if not spec.token_billed])
+@pytest.mark.parametrize("model", [model for model, spec in LIVE_TRANSCRIPTION_MODELS.items() if not spec.token_billed])
 def test_audio_frozen_quote_exactly_once(client: TestClient, transcription_key: str, model: str, monkeypatch: pytest.MonkeyPatch) -> None:
     response = authorize(client, transcription_key, model=model)
     assert response.status_code == 200, response.text
@@ -118,7 +127,7 @@ def test_audio_confidential_route_and_refund(client: TestClient, transcription_k
     assert result.status_code == 200, result.text
 
 
-@pytest.mark.parametrize("model", TRANSCRIPTION_MODELS)
+@pytest.mark.parametrize("model", LIVE_TRANSCRIPTION_MODELS)
 def test_public_audio_pages_use_audio_units(client: TestClient, model: str) -> None:
     page = client.get("/models/" + model)
     assert page.status_code == 200
