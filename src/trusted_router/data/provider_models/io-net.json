@@ -311,7 +311,7 @@
       "status": 1,
       "id": "mistralai/mistral-nemo-instruct-2407",
       "upstream_id": "mistralai/Mistral-Nemo-Instruct-2407",
-      "context_length": 128000,
+      "context_length": 131072,
       "supported_features": [
         "tools",
         "prompt_cache"
@@ -1217,7 +1217,7 @@
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-11-29T07:28:11Z",
+  "generated_at": "2026-11-29T09:28:36Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }
