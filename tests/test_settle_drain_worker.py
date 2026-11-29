@@ -82,6 +82,11 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         if evidence_surface in {"public", "observer", "combined"}:
             routes.append([evidence[0], evidence[1], "register_public_routes.<locals>.trust_control_plane"])
     for prefix in ("", "/v1"):
+        growth = [prefix + "/internal/gateway/growth-attempts", ["POST"], "register.<locals>.growth_attempts"]
+        has_receiver = evidence_surface in {"combined", "internal"}
+        assert routes.count(growth) == int(has_receiver)
+        if has_receiver:
+            routes.remove(growth)
         catalog_route = [f"{prefix}/rerank/models", ["GET"],
                          "register_catalog_routes.<locals>.rerank_models"]
         assert routes.count(catalog_route) == int(rerank_catalog)

@@ -454,8 +454,7 @@ class Sources:
             self.gateway_deadline = time.monotonic() + GATEWAY_SECONDS
             self.gateway_pages = 0
         view = f'projects/{self.project}/locations/global/buckets/tr-growth-source/views/_AllLogs'
-        body = {'resourceNames': [view], 'filter': gateway_attempts.source_filter() +
-                f' timestamp>="{start.isoformat()}" timestamp<"{end.isoformat()}"',
+        body = {'resourceNames': [view], 'filter': gateway_attempts.window_filter(start, end),
                 'pageSize': 1000, 'orderBy': 'timestamp asc'}
         rows = []
         while self.gateway_pages < MAX_GATEWAY_PAGES:

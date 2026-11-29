@@ -10,13 +10,13 @@ from scripts.axiom_growth import provision
 def test_sink_includes_control_plane_without_broadening_event_allowlist():
     value = provision.source_filter()
     assert set(re.findall(r'resource.labels.service_name="([^"]+)"', value)) == {
-        "trusted-router-public", "trusted-router-control", "trusted-router",
+        "trusted-router-public", "trusted-router-control", "trusted-router", "trusted-router-internal",
     }
     reference = (' OR (resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
                  'jsonPayload.event="growth.writer_reference_v1")')
     assert value.endswith(reference)
     assert set(re.findall(r'jsonPayload.event="([^"]+)"', value.removesuffix(reference))) == (
-        growth_model.BROWSER_EVENTS | growth_model.CONVERSION_EVENTS
+        growth_model.BROWSER_EVENTS | growth_model.CONVERSION_EVENTS | {"growth.gateway_attempt_v1"}
     )
     assert 'jsonPayload.event="acquisition.nyte.buy_completed"' in value
     assert '=~' not in value
