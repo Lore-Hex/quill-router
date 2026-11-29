@@ -131,6 +131,8 @@ locals {
   unexpected_secret_reader_filter = join(" AND ", [
     local.secret_read_filter,
     "NOT protoPayload.authenticationInfo.principalEmail=(${join(" OR ", formatlist("\"%s\"", local.all_secret_readers))})",
+    # This verifier is not a general secret reader. Every other secret still pages.
+    "NOT (protoPayload.authenticationInfo.principalEmail=\"tr-growth-parity-source@${local.service_account_domain}\" AND protoPayload.resourceName =~ \"^projects/[^/]+/secrets/(trustedrouter-growth-parity-source|trustedrouter-growth-clickhouse-password)/versions/[^/]+$\")",
     "NOT (${local.operator_login_at_known_address})",
   ])
 

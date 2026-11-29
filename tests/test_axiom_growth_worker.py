@@ -544,7 +544,10 @@ def test_logging_sink_uses_exact_event_allowlist_without_regex_escaping():
     value = source_filter()
     assert '=~' not in value
     assert '\\' not in value
-    assert value.count('jsonPayload.event=') == len(m.BROWSER_EVENTS | m.CONVERSION_EVENTS)
+    reference = (' OR (resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
+                 'jsonPayload.event="growth.writer_reference_v1")')
+    assert value.endswith(reference)
+    assert value.removesuffix(reference).count('jsonPayload.event=') == len(m.BROWSER_EVENTS | m.CONVERSION_EVENTS)
     for name in m.BROWSER_EVENTS | m.CONVERSION_EVENTS:
         assert f'jsonPayload.event="{name}"' in value
     assert 'resource.type="cloud_run_revision"' in value
