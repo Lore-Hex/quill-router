@@ -3037,6 +3037,8 @@ _N32 = [f"n{i}" for i in range(32)]
      "    Q += 'key_limit'\n", "Q", ["UPDATE tr_", _U + "key_limit"]),
     ("a global read in the function that binds it", "def g():\n    global Q\n    Q = 'UPDATE tr_'\n"
      "    Q += 'key_limit'\n    rendered = Q\n", "", ["UPDATE tr_key_limit"]),
+    ("a global appended to before the function binds it later", "Q = 'UPDATE tr_'\ndef g():\n    global Q\n"
+     "    Q += 'key_limit'\n    Q = 'other'\n", "Q", ["UPDATE tr_", _U + "key_limit", "other"]),
     ("a function's local is not the module name", "Q = 'a'\ndef g():\n    global R\n    R = 'b'\n    Q = 'c'\n",
      "Q", ["a"]),
     ("unpacking a str, its text", "x, y = 'ab'\n", "x", [_held("ab")]),
@@ -3057,12 +3059,16 @@ def test_an_unpacked_or_captured_name_is_rendered_but_not_provably_builtin() -> 
 
     from tests.key_limit_writers import _builtin_value, _Index, _Module
 
-    tree = ast.parse("q, z = 'a', 0\nmatch 'b':\n    case c:\n        pass\nr = q\ns = c\n")
+    body = "q, z = 'a', 0\nmatch 'b':\n    case c:\n        pass\nr = q\ns = c\n"
+    # At module level and in a function (where no rule about module names applies).
+    tree = ast.parse(body + "def g():\n" + "".join(f"    {line}\n" for line in body.splitlines()))
     index = _Index([tree])
     module = _Module(Path("probe_unpacked.py"), tree, index)
     index.modules = {id(tree): module}
-    for statement in tree.body[2:]:
-        value = statement.value  # type: ignore[attr-defined]
+    reads = [node for node in ast.walk(tree) if isinstance(node, ast.Assign) and isinstance(node.value, ast.Name)]
+    assert len(reads) == 4
+    for statement in reads:
+        value = statement.value
         assert module.texts(value) == ["a" if value.id == "q" else "b"]
         assert not _builtin_value(module, value)
         assert module.values(value) is None
