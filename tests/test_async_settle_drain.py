@@ -170,7 +170,7 @@ def test_publish_empty_has_heartbeat(fake_store):
 
 def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
     """The unresolved-index read steps over every delete the database still
-    retains (seven days of resolved settles in production), so the 500 ms money
+    retains (its retention period of resolved settles in production), so the 500 ms money
     cut timed it out. It gets 1.5 s and a request tag; the grace read and every
     other read keep 500 ms. The budget plus the warm drain's two-second publish
     interval must stay inside the health freshness window."""

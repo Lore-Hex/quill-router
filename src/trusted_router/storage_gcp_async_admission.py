@@ -126,7 +126,8 @@ def control_statement(identity: str) -> tuple[str, dict[str, Any], dict[str, Any
 # reads. It reads the head of tr_settle_outbox_unresolved, a sparse index that
 # every pending-to-done settle deletes an entry from, and the database keeps
 # deleted versions for its whole version retention period (seven days in
-# production). The read steps over all of them however small the live backlog
+# production until 2026-11-29, one day since, once garbage collection catches
+# up). The read steps over all of them however small the live backlog
 # is: on 2026-11-29 it scanned under one live row and spent about 0.3 CPU-
 # seconds an execution, so the 500 ms cut timed out tens of times an hour and
 # tripped the Spanner API-failure alert. A slow read now publishes evidence
