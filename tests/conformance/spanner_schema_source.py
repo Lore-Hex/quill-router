@@ -55,7 +55,7 @@ DDL_EXEMPTIONS = json.loads((ROOT / EXEMPTION_REGISTRY).read_text())
 # Helper bodies are expanded by their recognized callers below. No wildcard variables.
 REVIEWED_DDL_STATEMENTS = {
     "infra.sh": {
-        r"ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '7d')": "database retention option",
+        r"ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '1d')": "database retention option",
     },
     "migrate_gateway_request_index.sh": {
         "DROP INDEX $OLD": "retire historical unique index",
