@@ -113,15 +113,8 @@ def gcloud(args):
     return json.loads(out)
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--start", type=date, required=True)
-    p.add_argument("--digest", required=True)
-    p.add_argument("--hours", type=int, choices=(12, 72), default=72,
-                   help="Qualification window; the extended audit remains available.")
-    args = p.parse_args()
-    start = args.start.isoformat()
-    stop = (args.start + dt.timedelta(hours=args.hours) + STEP + dt.timedelta(minutes=1)).isoformat()
+def evidence(job, start, stop, events):
+    start, stop = start.isoformat(), stop.isoformat()
     ex = gcloud(
         [
             "run",
@@ -130,7 +123,7 @@ def main():
             "list",
             "--region=us-central1",
             "--project=" + PROJECT,
-            "--job=" + JOB,
+            "--job=" + job,
             "--filter=metadata.creationTimestamp>="
             + start
             + " AND metadata.creationTimestamp<"
@@ -144,9 +137,9 @@ def main():
         [
             "logging",
             "read",
-            f'resource.type="cloud_run_job" AND resource.labels.job_name="{JOB}" '
-            f'AND timestamp>="{start}" AND timestamp<"{stop}" AND (jsonPayload.event="growth.partition_shadow_verified" '
-            'OR jsonPayload.event="growth.partition_shadow_failed" OR severity>=ERROR)',
+            f'resource.type="cloud_run_job" AND resource.labels.job_name="{job}" '
+            f'AND timestamp>="{start}" AND timestamp<"{stop}" AND ('
+            + ' OR '.join(f'jsonPayload.event="{e}"' for e in events) + ' OR severity>=ERROR)',
             "--project=" + PROJECT,
             "--limit=3000",
             '--format=json(timestamp,severity,labels."run.googleapis.com/execution_name",jsonPayload)',
@@ -154,6 +147,18 @@ def main():
     )
     if len(ex) >= 1500 or len(logs) >= 3000:
         raise ValueError("qualification evidence may be truncated")
+    return ex, logs
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--start", type=date, required=True)
+    p.add_argument("--digest", required=True)
+    p.add_argument("--hours", type=int, choices=(12, 72), default=72,
+                   help="Qualification window; the extended audit remains available.")
+    args = p.parse_args()
+    ex, logs = evidence(JOB, args.start, args.start + dt.timedelta(hours=args.hours) + STEP + dt.timedelta(minutes=1),
+                        ('growth.partition_shadow_verified', 'growth.partition_shadow_failed'))
     result = audit(args.start, dt.datetime.now(dt.UTC), args.digest, ex, logs, hours=args.hours)
     print(json.dumps(result))
     if result["failures"]:

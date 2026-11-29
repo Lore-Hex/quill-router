@@ -197,7 +197,7 @@ class Transaction:
         return ref
 
     def day(self, day):
-        if not re.fullmatch('index-[0-9a-f]{2}', day) and dt.date.fromisoformat(day).isoformat() != day:
+        if not re.fullmatch('index-(?:[0-9a-f]{2}|output-[0-9a-f])', day) and dt.date.fromisoformat(day).isoformat() != day:
             raise ValueError('invalid partition day')
         if day in self.dirty_days:
             return self.dirty_days[day]

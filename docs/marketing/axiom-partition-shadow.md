@@ -286,3 +286,39 @@ evicted from the RAM cache can be reread from a private execution-local
 temporary file, bounded by the original transfer budget. On Cloud Run this
 scratch space counts toward the container memory limit. It is not persistent
 state or an alternative to measuring production memory.
+# Independent writer qualification
+
+The existing five-minute component schedule keeps its original digest. The
+production writer emits a hash-only reference after both the delivery ACK and
+checkpoint CAS. Neither event starts the independent 12-hour clock.
+
+1. Verify a current source-reader smoke and seed inventory; both must pass.
+   A seed with an output ID but no retained input cannot qualify. Never
+   populate the candidate's index from the primary writer's output hashes.
+2. Review the optional private trial configuration in
+   `ops/growth-source-replay/trial.tf`. It is off by default. The trial must
+   not send output to the marketing dataset or run under the live writer's
+   identity. Check effective bucket access before staging any data. Only
+   stage the selected immutable primary checkpoint by GCS server-side copy;
+   use destination generation precondition zero and check size and CRC32C.
+   If the source generation expired, select and verify a fresh seed before
+   starting, never mid-trial. The private trial refuses data older than 36
+   hours; the bucket schedules object deletion at age two days.
+3. Run the manual smoke before enabling the `:04 + every five minutes`
+   schedule. Bootstrap, waiting for a reference, stale catch-up, source-only
+   reads and synthetic fixtures are **not** parity receipts. On an unequal
+   source cut, preserve the mismatch; do not change the reference to match a
+   reread of mutable aggregates.
+4. Record the first **scheduled** fresh `growth.independent_writer_verified`
+   slot and the actual immutable component/trial image digests. To check
+   qualification, run:
+
+   ```sh
+   python -m scripts.axiom_growth.writer_soak --writer-start "$FIRST_WRITER_SLOT" \
+     --component-digest "$COMPONENT_DIGEST" --writer-digest "$WRITER_DIGEST"
+   ```
+
+   It verifies 145 consecutive writer slots on the same seed and generation
+   chain, and the component slots bracketing their full twelve hours.
+   Exit 2 means pending; exit 1 means missing or failing evidence. A pass
+   never updates, stops, or promotes a production writer.
