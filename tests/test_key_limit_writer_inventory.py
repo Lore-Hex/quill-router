@@ -25,7 +25,7 @@ from __future__ import annotations
 import functools
 import textwrap
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -37,34 +37,42 @@ from tests.key_limit_writers import (
     repository_paths,
     scan_paths,
     scan_paths_detail,
-    scan_repository_detail,
     written_columns,
 )
+
+_SCAN_IN_A_PROCESS = """\
+import json, sys
+sys.path.insert(0, '.')
+from tests.key_limit_writers import scan_repository_detail
+detail = scan_repository_detail()
+json.dump({'findings': [[list(k), v] for k, v in detail.items()],
+           'fingerprints': [[list(k), v] for k, v in detail.fingerprints.items()]}, sys.stdout)
+"""
 
 
 @functools.cache
 def _detail() -> ScanDetail:
-    """The whole repository's scan, once per process, run untraced: it is
-    minutes of pure Python over every module, and under CI's coverage tracer
-    (on CPython 3.12 it keeps tracing on in every thread, as
-    tests/shadow_v2_gate_fixture_generator.no_line_tracing notes) it passed
-    pytest-timeout's 600 s and lost the worker. The scanner is test code,
-    which coverage does not measure."""
+    """The whole repository's scan (scan_repository_detail), once per
+    process, built in a fresh interpreter: it is minutes of pure Python and
+    over a gigabyte at its peak, and in an xdist worker that had run
+    thousands of tests (coverage on, a large heap to collect) it lost the
+    worker on CI, by pytest-timeout or memory. A fresh process has neither,
+    frees its memory when it ends, and a crash there is this test's failure,
+    with its exit status, not a lost worker. The scanner is test code, which
+    coverage does not measure."""
+    import json
+    import os
+    import subprocess
     import sys
 
-    from coverage import Coverage
-
-    coverage, saved = Coverage.current(), sys.gettrace()
-    if coverage is not None:
-        coverage.stop()
-    sys.settrace(None)
-    try:
-        return scan_repository_detail()
-    finally:
-        if coverage is not None:
-            coverage.start()
-        else:
-            sys.settrace(saved)
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("COV_CORE")}
+    run = subprocess.run([sys.executable, "-c", _SCAN_IN_A_PROCESS], cwd=ROOT, env=environment,  # noqa: S603
+                         capture_output=True, text=True, check=False)
+    assert run.returncode == 0, f"the repository scan exited {run.returncode}: {run.stderr[-3000:]}"
+    data = json.loads(run.stdout)
+    detail = ScanDetail({cast(tuple[str, str, str], tuple(key)): limit for key, limit in data["findings"]})
+    detail.fingerprints = {cast(tuple[str, str], tuple(key)): value for key, value in data["fingerprints"]}
+    return detail
 
 
 _COUNTER_DML = "assigns usage, reserved or window usage only; never a limit column"
