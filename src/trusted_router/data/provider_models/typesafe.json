@@ -3,7 +3,7 @@
   "provider": "typesafe",
   "source": "https://docs.typesafe.ai/models",
   "pricing_source": "https://docs.typesafe.ai/models.md",
-  "generated_at": "2026-11-29T13:28:10Z",
+  "generated_at": "2026-11-29T15:28:49Z",
   "price_scale": "microdollars_per_million",
   "model_count": 1,
   "models": [
