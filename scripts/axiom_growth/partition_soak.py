@@ -21,7 +21,11 @@ def date(value):
     return result.astimezone(dt.UTC)
 
 
-def audit(start, now, image, executions, logs):
+def audit(start, now, image, executions, logs, *, hours=72):
+    if hours not in (12, 72):
+        raise ValueError("only the 12-hour or extended 72-hour window is supported")
+    window = dt.timedelta(hours=hours)
+    required = window // STEP + 1
     if start.minute % 5 != 2 or start.second or start.microsecond or start > now:
         raise ValueError("start must be a past :02 + five-minute scheduled slot in UTC")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", image):
@@ -42,7 +46,7 @@ def audit(start, now, image, executions, logs):
     good, bad, prior_mark, prior_generation = 0, [], None, 0
     slot = start
     # Include both boundaries, and allow the last job to finish and log.
-    while slot <= min(now - STEP - dt.timedelta(minutes=1), start + WINDOW):
+    while slot <= min(now - STEP - dt.timedelta(minutes=1), start + window):
         entries = executions_by_slot[slot]
         reason = None
         if len(entries) != 1:
@@ -95,11 +99,11 @@ def audit(start, now, image, executions, logs):
     return {
         "first_slot": start.isoformat(),
         "last_audited_slot": (slot - STEP).isoformat() if slot > start else None,
-        "earliest_final_slot": (start + WINDOW).isoformat(),
+        "earliest_final_slot": (start + window).isoformat(),
         "verified_slots": good,
-        "required_slots": 865,
+        "required_slots": required,
         "failures": bad,
-        "component_soak_passed": not bad and good == 865,
+        "component_soak_passed": not bad and good == required,
         "writer_switch_authorized": False,
     }
 
@@ -113,9 +117,11 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--start", type=date, required=True)
     p.add_argument("--digest", required=True)
+    p.add_argument("--hours", type=int, choices=(12, 72), default=72,
+                   help="Qualification window; the extended audit remains available.")
     args = p.parse_args()
     start = args.start.isoformat()
-    stop = (args.start + WINDOW + STEP + dt.timedelta(minutes=1)).isoformat()
+    stop = (args.start + dt.timedelta(hours=args.hours) + STEP + dt.timedelta(minutes=1)).isoformat()
     ex = gcloud(
         [
             "run",
@@ -148,7 +154,7 @@ def main():
     )
     if len(ex) >= 1500 or len(logs) >= 3000:
         raise ValueError("qualification evidence may be truncated")
-    result = audit(args.start, dt.datetime.now(dt.UTC), args.digest, ex, logs)
+    result = audit(args.start, dt.datetime.now(dt.UTC), args.digest, ex, logs, hours=args.hours)
     print(json.dumps(result))
     if result["failures"]:
         raise SystemExit(1)

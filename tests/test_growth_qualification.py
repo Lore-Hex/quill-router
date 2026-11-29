@@ -43,16 +43,18 @@ def evidence(i):
     return ex, log
 
 
-def test_elapsed_time_alone_never_completes_evidence_or_authorizes_promotion():
-    ex, logs = map(list, zip(*(evidence(i) for i in range(865)), strict=True))
-    end = START + soak.WINDOW + dt.timedelta(minutes=6)
-    full = soak.audit(START, end, IMAGE, ex, logs)
-    assert full["component_soak_passed"] and full["verified_slots"] == 865
+@pytest.mark.parametrize(("hours", "slots"), [(12, 145), (72, 865)])
+def test_elapsed_time_alone_never_completes_evidence_or_authorizes_promotion(hours, slots):
+    ex, logs = map(list, zip(*(evidence(i) for i in range(slots)), strict=True))
+    end = START + dt.timedelta(hours=hours, minutes=6)
+    full = soak.audit(START, end, IMAGE, ex, logs, hours=hours)
+    assert full["component_soak_passed"] and full["verified_slots"] == full["required_slots"] == slots
     assert not full["writer_switch_authorized"]
-    assert not soak.audit(START, end - dt.timedelta(seconds=1), IMAGE, ex, logs)[
+    assert not soak.audit(START, end - dt.timedelta(seconds=1), IMAGE, ex, logs, hours=hours)[
         "component_soak_passed"
     ]
-    assert not soak.audit(START, end, IMAGE, ex[:-1], logs)["component_soak_passed"]
+    assert not soak.audit(START, end, IMAGE, ex[:1] + ex[2:], logs, hours=hours)["component_soak_passed"]
+    assert not soak.audit(START, end, IMAGE, ex, logs[:-1], hours=hours)["component_soak_passed"]
 
 
 @pytest.mark.parametrize(
