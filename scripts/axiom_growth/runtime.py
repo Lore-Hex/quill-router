@@ -15,7 +15,7 @@ import google.auth
 import httpx
 from google.auth.transport.requests import Request
 
-from scripts.axiom_growth import checkpoint_index, gateway_attempts
+from scripts.axiom_growth import checkpoint_index, gateway_attempts, writer_witness
 from scripts.axiom_growth import model as m
 from scripts.axiom_growth import source_windows as windows
 
@@ -569,7 +569,15 @@ def main():
     version = io.save('lock.json.gz', {'until': (now + dt.timedelta(minutes=10)).isoformat()}, version)
     try:
         state, generation = io.load('state.json.gz')
-        updated, changed = cycle(state, io, now, generation=generation)
+        reference = writer_witness.Reference(io)
+        updated, changed = cycle(state, reference, now, generation=generation)
+        if reference.ack:
+            # The receipt is ancillary and is emitted only after both sink
+            # acknowledgement and checkpoint CAS. Never retry a committed cycle for it.
+            try:
+                print(json.dumps(reference.receipt(generation, updated)), flush=True)
+            except (TypeError, KeyError, ValueError, OverflowError):
+                print(json.dumps({'event': 'growth.writer_reference_incomplete'}), flush=True)
         event = 'growth.sync_success' if updated.get('watermark') != state.get('watermark') else 'growth.sync_no_forward_progress'
         print(json.dumps({'event': event, 'changed_rows': changed,
                           'observed_through': updated['watermark'],

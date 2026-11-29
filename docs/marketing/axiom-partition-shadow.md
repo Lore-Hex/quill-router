@@ -125,20 +125,22 @@ with the next page. An unacknowledged delivery can repeat identical physical
 rows. Grouped roots require a grouped-format reader; do not downgrade the
 reader against those roots. No live marketing writer consumes these roots.
 
-### Audit the running 72-hour component check
+### Audit the running component check at 12 and 72 hours
 
 Use the existing five-minute Cloud Scheduler job; do **not** create a second
 writer or scheduler. The read-only audit joins its scheduled Cloud Run executions
 to their actual component-verification logs by execution ID. Manual backfills
-do not fill missing slots. For the Nov 28 compact checkpoint release:
+do not fill missing slots. For the Nov 28 partition release:
 
 ```sh
-python -m scripts.axiom_growth.partition_soak --start 2026-11-28T19:52:00Z \
-  --digest sha256:68e380e1781b07cd60bac60f2f5d25efb8db9ce795af1ac5147b95de5f2facc1
+python -m scripts.axiom_growth.partition_soak --hours 12 --start 2026-11-28T23:32:00Z \
+  --digest sha256:95e46bb945b822e7caffce28edebb447c21b05ef3c3aef6c2a63e99bbbec33d7
 ```
 
-Exit 2 means still collecting, 1 means a failed gate, and 0 means 865 scheduled
-observations spanning the two boundaries 72 hours apart passed. Allow six
+Exit 2 means still collecting, 1 means a failed gate, and 0 means all 145
+scheduled observations spanning the two boundaries 12 hours apart passed.
+Continue collecting the extended 72-hour check (865 observations, `--hours 72`)
+on the same schedule; the shorter audit neither stops nor resets it. Allow six
 minutes for the final execution and its logs. Archive the result promptly;
 execution metadata has finite retention. Missing executions, non-advancing
 generations, image changes, stale billing evidence and incomplete receipts are
@@ -209,8 +211,12 @@ This seeds every history row locally, then exercises 12 update/commit/drain
 cycles, including compaction. It measures the transport, not Axiom, ClickHouse,
 HTTP latencies, or full identity fanout. Synthetic data only.
 
-Before making v2 authoritative, require 72 hours of matching, advancing
-production shadow evidence, all independent collector cursors, complete
+Before making v2 authoritative, require at least 12 overlapping clean hours
+of advancing component **and independent full-writer** evidence on the
+qualified code. Start counting at the later of the two first verified slots;
+do not credit component-only time. Keep the current writer and its checkpoint
+available for rollback. Replaying source data does not undo already-visible
+incorrect Axiom revisions. Require all independent collector cursors, complete
 projection parity (including current commercial ownership, gateway recovery
 and expiration), a bounded resumable initial backfill, and a full five-minute
 source-to-delivery workload at target. Require p95 <210s and RSS <1.5 GiB in a
