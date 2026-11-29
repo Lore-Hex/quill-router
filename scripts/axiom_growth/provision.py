@@ -23,7 +23,9 @@ def source_filter():
                          for event in sorted(m.BROWSER_EVENTS | m.CONVERSION_EVENTS))
     return ('(resource.type="cloud_run_revision" '
             f'{m.ACQUISITION_SERVICE_FILTER} '
-            f'({events})) OR ({gateway_attempts.source_filter()})')
+            f'({events})) OR ({gateway_attempts.source_filter()}) OR '
+            '(resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
+            'jsonPayload.event="growth.writer_reference_v1")')
 
 
 def update_source_filter():
@@ -63,6 +65,21 @@ def provision_axiom():
         api('DELETE', '/v2/tokens/'+token['id'])
         raise
     print(json.dumps({'created': 'trustedrouter-growth-axiom-token', 'token_id': token['id']}))
+
+
+def provision_parity_source():
+    name = 'trustedrouter-growth-parity-source'
+    expires = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=48)).isoformat()
+    token = api('POST', '/v2/tokens', {
+        'name': name, 'description': 'Temporary growth qualification; source-only, no ingestion',
+        'expiresAt': expires, 'datasetCapabilities': {m.SOURCE_DATASET: {'query': ['read']}},
+        'orgCapabilities': {}})
+    try:
+        new_secret(name, token['token'])
+    except Exception:
+        api('DELETE', '/v2/tokens/'+token['id'])
+        raise
+    print(json.dumps({'created': name, 'token_id': token['id'], 'expires_at': expires}))
 
 
 def provision_clickhouse():
@@ -117,11 +134,13 @@ def bootstrap(cache_path):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('action', choices=['axiom', 'clickhouse', 'bootstrap', 'source-filter'])
+    parser.add_argument('action', choices=['axiom', 'clickhouse', 'bootstrap', 'source-filter', 'parity-source'])
     parser.add_argument('--cache')
     args = parser.parse_args()
     if args.action == 'axiom':
         provision_axiom()
+    elif args.action == 'parity-source':
+        provision_parity_source()
     elif args.action == 'clickhouse':
         provision_clickhouse()
     elif args.action == 'source-filter':

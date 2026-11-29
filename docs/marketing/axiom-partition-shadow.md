@@ -147,6 +147,35 @@ generations, image changes, stale billing evidence and incomplete receipts are
 not green. This certifies **component parity only**. There is no code in this
 audit that can promote a writer.
 
+### Compare independent production source reads
+
+The live writer emits `growth.writer_reference_v1` **after** Axiom accepts
+its changed rows and heartbeat and GCS commits its checkpoint. It binds
+the old/new generation, source ranges and digests, complete retained index
+digest, and accepted changed-row digest. It contains no event bodies.
+
+`ops/growth-source-replay` is a separate job. Its identity can query only
+the growth log view and read the two specified secrets. The Axiom token is
+query-only on the operational source, has no org capabilities and expires
+after 48 hours. The ClickHouse role has only the growth views. Never substitute
+the live writer identity or its Axiom token. Do not persist production bodies
+in the synthetic qualification dataset or in the hash-only shadow bucket.
+
+Provision the temporary token with `python -m scripts.axiom_growth.provision parity-source`
+and preserve its non-secret ID for revocation. Apply the reviewed sink filter
+and the two-secret monitoring rule before granting runtime access. Initialize the
+isolated Terraform root against a release-verified digest; inspect its plan.
+It starts with scheduling paused. Run one bounded execution, compare the independently
+read source counts **and contents** and inspect its receipt. Leave the schedule paused
+on mismatch; increasing the comparison tolerance does not fix a mutable source.
+To stop, pause only this job, revoke its token by ID and remove its scoped access.
+
+An independent source match is **not full-writer parity**. A candidate must also
+advance its own durable cursor, agree on the complete retained index and isolated
+delivered revisions for the same source cut, including deletes and late corrections.
+Do not count a source mismatch, absent receipt or reference-only evidence toward
+the 12 hours.
+
 ### Compact the live checkpoint without switching writers
 
 The live worker can read and preserve either physical format. Inline is the
