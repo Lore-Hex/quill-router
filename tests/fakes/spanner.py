@@ -2539,16 +2539,23 @@ class _FakeSnapshot:
             # reviewed one-second budget. Money reads retain their 500 ms cap.
             runtime_stop = (sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                             and params == {"kind": "async_settle_shadow_control_v2", "id": "stop-v2"})
-            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 0.5)
+            # The health publisher's backlog read crosses the unresolved
+            # index's retained deletes and has its own reviewed 1.5 s budget.
+            backlog = rpc_options["request_options"].get("request_tag") == "tr_async_drain_backlog"
+            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 1.5 if backlog else 0.5)
             assert rpc_options["retry"] is None
             options = dict(rpc_options["request_options"])
             tag = options.pop("request_tag", None)
             assert options == {"priority": "PRIORITY_LOW"}
             # The frozen billing oracle still issues untagged reads. New
-            # diagnostics may tag only these two fixed admission query shapes.
+            # diagnostics may tag only these three fixed query shapes.
             if tag is not None:
                 if sql.startswith("SELECT pending.n, pending.amount, trust.trust_tier"):
                     assert tag == "tr_async_admission"
+                elif tag == "tr_async_drain_backlog":
+                    assert sql == ("SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox"
+                                   "@{FORCE_INDEX=tr_settle_outbox_unresolved} "
+                                   "WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit")
                 else:
                     assert sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                     assert params == {"kind": "settle_drain_control", "id": "fleet-v1"}

@@ -168,6 +168,38 @@ def test_publish_empty_has_heartbeat(fake_store):
     assert decode_health(read_health(fake_store[1]), now=time.monotonic(), wall=time.time())
 
 
+def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
+    """The unresolved-index read steps over every delete the database still
+    retains (seven days of resolved settles in production), so the 500 ms money
+    cut timed it out. It gets 1.5 s and a request tag; the grace read and every
+    other read keep 500 ms. The budget plus the warm drain's two-second publish
+    interval must stay inside the health freshness window."""
+    from trusted_router import storage_gcp_async_admission as adapter
+    from trusted_router.services.async_settle import CACHE_SECONDS
+    store, db = fake_store
+    seed(store, 2)
+    now = dt.datetime.now(dt.UTC)
+    for record in db.settle_outbox.values():
+        # In the inline-grace range, so publish also issues the grace read.
+        record['created_at'] = (now - dt.timedelta(seconds=10)).isoformat()
+    calls = []
+    original = _FakeSnapshot.execute_sql
+    def spy(self, sql, **kwargs):
+        calls.append((sql, kwargs))
+        return original(self, sql, **kwargs)
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    assert publish_health(db)['backlog_count'] == 2
+    backlog_sql = adapter.unresolved_statement()[0]
+    [backlog] = [options for sql, options in calls if sql == backlog_sql]
+    assert backlog['timeout'] == adapter.HEALTH_BACKLOG_READ_SECONDS == 1.5
+    assert backlog['request_options'] == {'priority': 'PRIORITY_LOW', 'request_tag': 'tr_async_drain_backlog'}
+    others = [options for sql, options in calls if sql != backlog_sql]
+    assert any('next_attempt_at' in sql for sql, _ in calls if sql != backlog_sql)
+    assert others and all(o['timeout'] == adapter.READ_DEADLINE_SECONDS == .5 for o in others)
+    assert all(o['request_options'] == {'priority': 'PRIORITY_LOW'} for o in others)
+    assert adapter.HEALTH_BACKLOG_READ_SECONDS + 2 < CACHE_SECONDS
+
+
 @pytest.mark.parametrize('claim', [claim_housekeeping, lambda db: claim_health_publish(db, 2)])
 def test_control_claim_transaction_deadline(fake_store, claim):
     db = fake_store[1]
