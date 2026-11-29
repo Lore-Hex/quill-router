@@ -22,10 +22,12 @@ def frame(stage, at, status=401):
             'marketing_workspace_fingerprint': m.digest('tr-marketing-workspace:ws-private') if stage == 'end' else ''}
 
 
-@pytest.fixture(scope='module')
-def client():
+@pytest.fixture
+def client(optional_executor):
+    # App shutdown closes POST_COMMIT. Exit inside the test's executor fixture,
+    # never after its monkeypatch restores the process-wide production pool.
     settings = Settings(environment='test', internal_gateway_token='fixture-only')  # noqa: S106
-    with TestClient(create_app(settings, init_observability=False)) as value:
+    with TestClient(create_app(settings, configure_store_arg=False, init_observability=False)) as value:
         yield value
 
 
