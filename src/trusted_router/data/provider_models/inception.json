@@ -103,7 +103,7 @@
     }
   ],
   "source": "https://api.inceptionlabs.ai/v1/models",
-  "generated_at": "2026-11-29T15:28:48Z",
+  "generated_at": "2026-11-29T17:29:23Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3,
   "pricing_source": "https://docs.inceptionlabs.ai/get-started/models.md"
