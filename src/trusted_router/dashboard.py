@@ -819,7 +819,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "spend-controls": PublicPage(
         template="public/spend_controls_landing.html",
         title="Programmable LLM API Spend Controls & Budgets",
-        description="Set programmable daily, weekly, monthly and lifetime API key budgets. Include in-flight cost estimates with opt-in strict admission; final charges can exceed estimates.",
+        description="Compare programmable API key budgets in TrustedRouter, OpenRouter and LiteLLM. See reset windows and how TrustedRouter counts concurrent requests.",
     ),
     "prompt-caching": PublicPage(
         template="public/prompt_caching_landing.html",
@@ -886,8 +886,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/seo_abliterated_deepseek.html",
         title="Abliterated DeepSeek: Uncensored API for Cyberdefense",
         description=(
-            "Use abliterated (uncensored) DeepSeek for cyberdefense: SOC alert triage, "
-            "defensive code review and incident response via Maple's Confidential API."
+            "Find the DeepSeek V4.1 Flash 1017 Uncensored API model ID, compare routes, "
+            "and run a private alert-summary test with Maple’s Confidential API."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -4802,6 +4802,18 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
+    description = (
+        f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
+        "policy sources, privacy posture, regional availability, and API support."
+    )
+    pricing_example = None
+    if provider_slug == "byteplus":
+        pricing_example = next(
+            (row for row in served_models if row["min_prompt_microdollars"] is not None), None
+        )
+        if pricing_example:
+            rates = f"{pricing_example['prompt_price']} input and {pricing_example['completion_price']} output"
+            description = f"{provider.name} pricing: {pricing_example['name']} costs {rates} tokens. Compare model rates below."
     return (
         _env()
         .get_template("public/provider_detail.html")
@@ -4812,10 +4824,8 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             heading=provider.name,
             hero_label=hero_label,
             hero_pitch=hero_pitch,
-            description=(
-                f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
-                "policy sources, privacy posture, regional availability, and API support."
-            ),
+            description=description,
+            pricing_example=pricing_example,
             og_image=_absolute_url(settings, provider_og_image_url(provider.slug)),
             og_image_alt=f"{provider.name} models and routes on TrustedRouter",
             provider=provider_view,
@@ -5064,6 +5074,12 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
         comparison=comparison,
         test_mode=test_mode,
     )
+    description = f"{comparison['summary']} Compare price, speed, context, and privacy."
+    if (left.id, right.id) == ("openai/gpt-oss-120b", "qwen/qwen3.8-27b") and left.context_length and right.context_length:
+        description = (
+            f"gpt-oss-120b fits {_compare_tokens(left.context_length)} tokens per request and "
+            f"Qwen3.8 27B fits {_compare_tokens(right.context_length)}. Compare route prices and measured latency for your workload."
+        )
     return (
         _env()
         .get_template("public/model_compare.html")
@@ -5079,9 +5095,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=(
-                f"{comparison['summary']} Compare price, speed, context, and privacy."
-            ),
+            description=description,
             left=left_view,
             right=right_view,
             comparison=comparison,

@@ -18,6 +18,9 @@
     <h1>{{ heading }}</h1>
   </div>
   <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {{ board.verdict }}{% else %}{{ hero_pitch }}{% endif %}</p>
+  {% if left.id == 'abliteration/abliterated-model' and right.id == 'moonshotai/kimi-k3.1-pro' %}
+  <p>Looking for “Kimi K3.1 Pro abliterated”? These are two separate API models. Choose <a href="/models/{{ right.id }}">Kimi K3.1 Pro</a> for MoonshotAI’s release or <a href="/models/{{ left.id }}">Abliterated Model</a> for Abliteration’s listing. For a documented weight-modified DeepSeek checkpoint, see the <a href="/abliterated-deepseek">uncensored DeepSeek guide</a>.</p>
+  {% endif %}
   {{ kit.signup(hero_note, hero=true) }}
 </section>
 {% endblock %}
