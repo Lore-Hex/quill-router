@@ -7665,6 +7665,27 @@ def _comparison_summary(
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
             sentences.append(f"{_seo_model_name(model)} has {joined}.")
+    guidance = {
+        frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
+            "For Gemma 4 31B vs gpt-oss-120b coding tasks, test the same repository change "
+            "with both models and compare passing tests, tool-call reliability and total tokens. "
+            "A lower token rate or larger parameter count alone does not establish better code."
+        ),
+        frozenset(("openai/gpt-oss-120b", "qwen/qwen3.8-27b")): (
+            "For gpt-oss-120b vs Qwen 3.8 27B, start with the lower-priced route for "
+            "cost-sensitive tasks only if it passes your task-specific eval. Compare input, "
+            "cached-input and output rates against your actual token mix; the one-million "
+            "input plus one-million output comparison is not a per-request quote."
+        ),
+        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
+            "For DeepSeek V4 Flash vs Nemotron 3 Ultra, use measured time to first token "
+            "to assess interactive responsiveness and throughput to assess long responses. "
+            "The fastest provider and cheapest provider may differ. Test answer quality "
+            "on the same workload before trading speed for cost."
+        ),
+    }.get(frozenset((left.id, right.id)))
+    if guidance:
+        notes.append(guidance)
     return " ".join(sentences + notes)
 
 

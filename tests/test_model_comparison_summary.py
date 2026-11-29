@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from trusted_router.catalog import MODELS
 from trusted_router.dashboard import _comparison_summary
 
@@ -55,3 +57,32 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
     assert "not enough recent probe data" in summary
     assert "lower" not in summary
     assert "larger context window" not in summary
+
+
+@pytest.mark.parametrize(
+    ("left_id", "right_id", "guidance"),
+    [
+        ("google/gemma-4-31b-it", "openai/gpt-oss-120b", "tool-call reliability"),
+        ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "actual token mix"),
+        (
+            "deepseek/deepseek-v4-flash",
+            "nvidia/nemotron-3-ultra-550b-a55b",
+            "fastest provider and cheapest provider may differ",
+        ),
+    ],
+)
+def test_selected_comparison_guidance_preserves_missing_evidence_and_pair_order(
+    left_id: str, right_id: str, guidance: str,
+) -> None:
+    base = MODELS["z-ai/glm-5.3"]
+    for first, second in ((left_id, right_id), (right_id, left_id)):
+        summary = _comparison_summary(
+            replace(base, id=first, name="Alpha"),
+            replace(base, id=second, name="Beta"),
+            left_total=0, right_total=0, left_routes=0, right_routes=0,
+            left_measured=None, right_measured=None,
+        )
+        assert guidance in summary
+        assert "price comparison is not available" in summary
+        assert "not enough recent probe data" in summary
+        assert "Alpha has" not in summary and "Beta has" not in summary

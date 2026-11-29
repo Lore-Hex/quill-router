@@ -12,15 +12,16 @@
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Require Confidential DeepSeek routing</span><span>Python</span></div>
-    <pre><code>from openai import OpenAI
+    <pre><code>import os
+from openai import OpenAI
 
 client = OpenAI(
     base_url="{{ api_base_url }}",
-    api_key=TR_KEY,
+    api_key=os.environ["TRUSTEDROUTER_API_KEY"],
 )
 
 r = client.chat.completions.create(
-    model="deepseek-v4-pro",  # or deepseek-v4-flash
+    model="deepseek/deepseek-v4-flash-0731",
     messages=[{"role": "user", "content": "Summarize this contract."}],
     extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
@@ -36,7 +37,7 @@ r = client.chat.completions.create(
     <span class="eyebrow">DeepSeek zero data retention</span>
     <h2>Make downstream retention a hard routing rule.</h2>
     <p>{{ content_handling_claim }} For ordinary real-time DeepSeek requests, set <span class="mono">provider.min_privacy</span> to <span class="mono">zdr</span> to consider only providers with a recorded zero-data-retention posture.</p>
-    <p>The filter fails closed. If no eligible DeepSeek endpoint is available, the router returns an error instead of silently sending the request to a weaker privacy tier.</p>
+    <p>ZDR is a retention requirement, not proof of confidential compute. Use <span class="mono">confidential</span> to require verified provider compute, end-to-end encryption and explicit ZDR together. Both filters fail closed if no eligible DeepSeek endpoint is available.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Require ZDR</span><span>JSON</span></div>
@@ -51,10 +52,10 @@ r = client.chat.completions.create(
 </section>
 <section class="compare-matrix" aria-label="api.deepseek.com vs TrustedRouter">
   <div class="matrix-row matrix-head"><span></span><strong>api.deepseek.com</strong><strong>TrustedRouter</strong></div>
-  <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash, plus 600+ models across 100+ providers</span></div>
+  <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash; see the live model catalog</span></div>
   <div class="matrix-row"><span>Pricing</span><span>Vendor list prices, hard to beat</span><span>Thin markup over provider list prices; see <a href="/pricing">/pricing</a></span></div>
   <div class="matrix-row"><span>Where prompts go</span><span>The vendor's own infrastructure</span><span>An attested gateway; Confidential requests never reach the vendor</span></div>
-  <div class="matrix-row"><span>Retention proof</span><span>Privacy policy and terms</span><span>Hardware attestation, checkable live, bound to the TLS session</span></div>
+  <div class="matrix-row"><span>Retention proof</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Confidential adds verified provider compute</span></div>
   <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across providers</span></div>
 </section>
 <section class="quote-feature">
