@@ -904,7 +904,9 @@ Two scans showed this in November 2026:
 
 - `tr_settle_outbox_unresolved`, read in full by the drain's health
   publication (`publish_health`) and by the shadow v2 observer. Each read
-  has a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`).
+  had a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`). The
+  timeouts traced to `publish_health`, which logs
+  `async_drain.health_publish_failed error_class=DeadlineExceeded`.
 - `tr_lease_winners_by_work`, read by the fast path's pending-packs pass
   (request tag `fastpath-pending-packs`).
 
@@ -931,21 +933,41 @@ LIMIT 20
 A sevenfold shorter period means about sevenfold fewer deleted entries to
 step over. Recovery past one day uses the incremental backups (every four
 hours, kept seven days) and the daily isolated copy (kept 30 days).
-Shortening the period takes effect as versions older than the new period
-are garbage-collected, so allow up to a day before judging the result.
+Shortening the period takes effect only as versions older than the new
+period are garbage-collected, in the background. An hour after the change
+the scan's CPU per run had not moved, so judge the result after a day or
+more.
 
-This happened once before. In September 2026 the operational analytics
-outbox's head read (see `operational_analytics_freshness.py` and
-`clickhouse/ingest_operational_outbox.py`) stepped over a week of drained
-rows on every poll. It was fixed in code, with key-range seeks and a
-watermark.
+Meanwhile the health publication's scan got its own deadline,
+`HEALTH_SCAN_DEADLINE_SECONDS` (1.5 s), in place of the 0.5 s shared with
+point reads. A timed-out scan publishes no record, and two in a row leave
+async admission without a fresh one, so it closes until the next publish
+lands. The record's age counts from the scan's start and admission accepts
+it for `CACHE_SECONDS` (5 s). The scan's deadline plus the three 0.5 s
+steps after it (the grace read, the leased-wait read and the publishing
+transaction) come to 3 s, and a test holds that sum under the limit.
 
-If one of these scans grows slow again, do not raise its deadline or bring
-the retention back up. Fix the scan instead:
+This happened once before, in September 2026, with two reads of the
+operational analytics outbox that stepped over a week of drained rows on
+every poll. Both were fixed in code:
+
+- the poller's fetch (`clickhouse/ingest_operational_outbox.py`), with
+  key-range seeks and a watermark;
+- the control plane's per-shard head read, replaced by a point read of the
+  poller's heartbeat (`operational_analytics_freshness.py`).
+
+If one of these scans grows slow again, do not raise its deadline further
+or bring the retention back up. The 1.5 s deadline above has no room left
+inside the record's freshness. Fix the scan instead:
 
 - Give it a lower bound that skips the deleted entries. For the outbox
   index, which is ordered by creation time, the scan can start from the
-  oldest entry the previous complete pass found live.
+  oldest entry the previous complete pass found live. Leave a margin below
+  that: `created_at` is a writer-supplied timestamp, not a commit
+  timestamp, so a row committed after the previous pass can carry an
+  older one. Before relying on the bound, check that no writer moves a row
+  back into `pending` or `dead`, or writes one with an old or NULL
+  `created_at` (NULL sorts at the epoch).
 - That bound does not work for `tr_lease_winners_by_work`. Its entries with
   `work_done_at` NULL are ordered by workspace and a random lease ID, so
   deleted entries sit among the live ones. That index needs a different key,

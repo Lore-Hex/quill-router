@@ -870,6 +870,31 @@ def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch)
     assert len(reads) == 1 and value['complete'] is False
 
 
+def test_health_scan_has_its_own_deadline_inside_the_record_freshness(fake_store, monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+    from trusted_router.services.async_settle import CACHE_SECONDS
+    # The record's age counts from the scan's start. The scan's deadline and
+    # the three bounded steps after it (the grace read, the leased-wait read
+    # and the publishing transaction) must land it while admission still
+    # accepts it.
+    assert adapter.READ_DEADLINE_SECONDS < adapter.HEALTH_SCAN_DEADLINE_SECONDS
+    assert adapter.HEALTH_SCAN_DEADLINE_SECONDS + 3 * adapter.READ_DEADLINE_SECONDS < CACHE_SECONDS
+    db = grace_rows(fake_store, (90, 60, 0, None, 'pending'), (30, 60, 0, None, 'pending'))
+    reads = []
+    original = _FakeSnapshot.execute_sql
+    def spy(self, sql, **kwargs):
+        reads.append((sql.split(' FROM ')[0], kwargs['timeout']))
+        return original(self, sql, **kwargs)
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    publish_health(db)
+    # Only the full scan gets the longer deadline; the bounded reads keep 0.5 s.
+    assert reads == [
+        ('SELECT unresolved_at, actual_cost_micro, status', adapter.HEALTH_SCAN_DEADLINE_SECONDS),
+        ('SELECT unresolved_at, next_attempt_at', adapter.READ_DEADLINE_SECONDS),
+        ('SELECT next_attempt_at, unresolved_at', adapter.READ_DEADLINE_SECONDS)]
+    assert db.last_timeout_secs == adapter.READ_DEADLINE_SECONDS
+
+
 def test_inline_grace_read_failure_publishes_creation_ages(fake_store, monkeypatch, caplog):
     import logging
 

@@ -2536,10 +2536,16 @@ class _FakeSnapshot:
     ) -> list[list[str]]:
         if rpc_options:
             # Runtime stop is a distinct complete-key control read with the
-            # reviewed one-second budget. Money reads retain their 500 ms cap.
+            # reviewed one-second budget. The drain health publication's full
+            # scan of the unresolved index has its reviewed 1.5 s budget
+            # (HEALTH_SCAN_DEADLINE_SECONDS, held inside the record's freshness).
+            # Money reads retain their 500 ms cap.
+            from trusted_router.storage_gcp_async_admission import unresolved_statement
+
             runtime_stop = (sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                             and params == {"kind": "async_settle_shadow_control_v2", "id": "stop-v2"})
-            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 0.5)
+            health_scan = sql == unresolved_statement()[0]
+            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 1.5 if health_scan else 0.5)
             assert rpc_options["retry"] is None
             options = dict(rpc_options["request_options"])
             tag = options.pop("request_tag", None)

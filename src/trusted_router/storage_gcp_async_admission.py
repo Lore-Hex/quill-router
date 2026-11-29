@@ -20,6 +20,15 @@ from trusted_router.storage_gcp_io import (
 
 # São Paulo to nam6 measured ~150 ms per round trip; allow reads and read+commit.
 READ_DEADLINE_SECONDS = 0.5
+# The health publication's scan of the whole unresolved index (publish_health)
+# gets its own, longer deadline. Unlike a point read, its cost includes the
+# deleted index entries the database still keeps (docs/spanner-reliability.md,
+# "Version retention and queue-shaped indexes"), and at 0.5 s its slowest runs
+# timed out and published nothing. The record's age counts from the scan's
+# start, and admission accepts it for CACHE_SECONDS: this deadline plus the
+# three READ_DEADLINE_SECONDS steps after it (the grace read, the leased-wait
+# read and the publishing transaction) stay inside that, which a test holds.
+HEALTH_SCAN_DEADLINE_SECONDS = 1.5
 ROW_LIMIT = 1000
 logger = logging.getLogger(__name__)
 _ReadOperation = Literal["admission", "drain_health", "drain_grace", "drain_leased_wait"]
@@ -341,10 +350,11 @@ def _percentile(sorted_ages: list[float], p: float) -> float:
     return sorted_ages[max(0, math.ceil(len(sorted_ages) * p) - 1)] if sorted_ages else 0.0
 
 
-def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]]) -> list[Any]:
+def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]],
+           deadline_seconds: float = READ_DEADLINE_SECONDS) -> list[Any]:
     sql, params, types = statement
     return list(reader.execute_sql(sql, params=params, param_types=types,
-                timeout=READ_DEADLINE_SECONDS, retry=None, request_options={"priority": "PRIORITY_LOW"}))
+                timeout=deadline_seconds, retry=None, request_options={"priority": "PRIORITY_LOW"}))
 
 
 def read_health(database: Any) -> dict[str, Any] | None:
@@ -478,7 +488,7 @@ def publish_health(database: Any) -> dict[str, Any]:
     observed = time.time()  # read START, never refresh old evidence on receipt
     # One snapshot for both reads: the grace rows are read as of the backlog.
     with database.snapshot(multi_use=True) as snapshot:
-        rows = _query(snapshot, unresolved_statement())
+        rows = _query(snapshot, unresolved_statement(), HEALTH_SCAN_DEADLINE_SECONDS)
         complete = len(rows) <= HEALTH_ROW_LIMIT
         ages = []
         amount = dead = 0
