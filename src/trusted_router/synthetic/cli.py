@@ -537,6 +537,13 @@ async def _post_route_health_if_due(
 ) -> None:
     # Fingerprinting groups emissions into one Sentry issue per route. Hourly
     # re-emission (~24/day/route) keeps the signal fresh without burning quota.
+    #
+    # `now` must be when the invocation STARTED, not when this post happens.
+    # The job is scheduled every three minutes; its probes and ingest take
+    # 1.5-2.5 minutes, so the top-of-hour run posts anywhere from minute 1 to
+    # minute 2. Reading the clock here skipped the full sweep whenever that
+    # run finished after minute 2 (about one hour in eight), and the scoped
+    # pass that ran instead printed the same "route-health flagged: 0" line.
     every_pass = os.environ.get("TR_SYNTHETIC_ROUTE_HEALTH_EVERY_PASS") == "1"
     if not every_pass and (now or dt.datetime.now(dt.UTC)).minute >= 2:
         # Between full sweeps, run only the account-refusal rule: a provider
@@ -671,6 +678,9 @@ async def run_shadow_probe(*, once: bool = False, no_ingest: bool = False,
 
 
 async def run(*, expect_stage_d: bool = False) -> int:
+    # Taken before any probe runs: whether this invocation owes the hourly
+    # full route-health sweep depends on when the scheduler started it.
+    invocation_started_at = dt.datetime.now(dt.UTC)
     settings = get_settings()
     monitor_region = (
         os.environ.get("TR_SYNTHETIC_MONITOR_REGION")
@@ -969,6 +979,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                     client,
                     url=route_health_url,
                     internal_token=observer_token,
+                    now=invocation_started_at,
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok
