@@ -16,7 +16,8 @@ application bugs, quota exhaustion, or hot-row retries.
   regions. `nam6` cannot be edited down to three locations; a three-location
   topology would require a separate migration to `nam7`.
 - Database deletion protection: enabled
-- Point-in-time recovery: 7 days
+- Point-in-time recovery: 1 day (7 days until 2026-11-29; see Version
+  retention and queue-shaped indexes)
 - Backups: daily full plus incremental every 4 hours, retained for 7 days
 - Isolated copy: latest daily full backup copied every day to
   `trustedrouter-dr/trusted-router-backups`, retained for 30 days
@@ -522,6 +523,12 @@ Separate Spanner server latency from network and application latency. Inspect
 the `method`, `status`, and serving-region labels. `ABORTED` is tracked by the
 contention policy; unexpected statuses are tracked by the API-failure policy.
 
+A steady trickle of `ExecuteStreamingSql` `deadline_exceeded`, a few an hour
+that grow from day to day with no slow minute behind them, is a scan running
+out of its deadline rather than an incident. Find the scan in
+`SPANNER_SYS.QUERY_STATS_TOP_HOUR` (`TIMED_OUT_EXECUTION_COUNT`) and see
+Version retention and queue-shaped indexes.
+
 For a gateway billing-path incident:
 
 1. Query Cloud Run request logs for the affected internal gateway path and
@@ -874,6 +881,64 @@ typed-table reads after the first typed authorization is created.
 Spanner table-size metrics include retained historical versions. TTL deletion
 is asynchronous, and physical storage can remain visible until the database
 version-retention window and compaction have elapsed.
+
+## Version retention and queue-shaped indexes
+
+Point-in-time recovery is one day. It was seven days from 2026-07-27 to
+2026-11-29.
+
+Spanner keeps every version of a row, including deletions, for the
+version-retention period. A read at the current time still steps over each
+version kept in the key range it scans, whether or not it returns the row.
+Most of the ledger never notices, because its reads are primary-key reads
+or short ranges of rows that are rarely deleted.
+
+Indexes shaped like queues do notice. In these, an entry is added when work
+starts and removed seconds later when it finishes. The deleted entries pile
+up across the whole retention period. A scan that starts at the beginning of
+such an index, an `ORDER BY` with no lower bound, steps over every entry
+removed during that period, even when the index holds no live rows. Its cost
+grows with request volume times the retention period.
+
+Two scans showed this in November 2026:
+
+- `tr_settle_outbox_unresolved`, read in full by the drain's health
+  publication (`publish_health`) and by the shadow v2 observer. Each read
+  has a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`).
+- `tr_lease_winners_by_work`, read by the fast path's pending-packs pass
+  (request tag `fastpath-pending-packs`).
+
+Their CPU per run rose with traffic while they returned almost no rows. They
+became the two largest Spanner CPU consumers. The outbox scan's slowest runs
+passed their deadline, and those `ExecuteStreamingSql` `deadline_exceeded`
+responses opened **TR Spanner: API failures** again and again.
+
+How to recognise it: in `SPANNER_SYS.QUERY_STATS_TOP_HOUR`, `AVG_CPU_SECONDS`
+is nearly equal to `AVG_LATENCY_SECONDS` (the time is work, not waiting),
+while `AVG_ROWS_SCANNED` stays near zero, and the CPU per run climbs over
+days as volume grows.
+
+```sql
+SELECT INTERVAL_END, REQUEST_TAG, SUBSTR(TEXT, 1, 120) AS text,
+       EXECUTION_COUNT, TIMED_OUT_EXECUTION_COUNT,
+       AVG_LATENCY_SECONDS, AVG_CPU_SECONDS, AVG_ROWS_SCANNED
+FROM SPANNER_SYS.QUERY_STATS_TOP_HOUR
+WHERE INTERVAL_END >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 DAY)
+ORDER BY AVG_CPU_SECONDS * EXECUTION_COUNT DESC
+LIMIT 20
+```
+
+A sevenfold shorter period means about sevenfold fewer deleted entries to
+step over. Recovery past one day uses the incremental backups (every four
+hours, kept seven days) and the daily isolated copy (kept 30 days).
+Shortening the period takes effect as versions older than the new period
+are garbage-collected, so allow up to a day before judging the result.
+
+If one of these scans grows slow again, do not raise its deadline or bring
+the retention back up. Give the scan a lower bound that skips the region of
+deleted entries (for example, start from the oldest entry the previous
+complete pass found live), or keep the summary the scan computes in a row
+that the writers maintain.
 
 ## CPU for background work
 

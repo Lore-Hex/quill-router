@@ -72,10 +72,14 @@ ensure_source_protection() {
       --enable-drop-protection \
       --quiet
   fi
-  if [ "$retention" != "7d" ]; then
+  # One day, not seven (2026-11-29): reads step over every version kept in
+  # the range they scan, and queue-shaped indexes fill with deleted entries.
+  # See "Version retention and queue-shaped indexes" in
+  # docs/spanner-reliability.md. Older restores use the backups below.
+  if [ "$retention" != "1d" ]; then
     run source_gc spanner databases ddl update "$SPANNER_DATABASE_ID" \
       --instance="$SPANNER_INSTANCE_ID" \
-      --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '7d')"
+      --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '1d')"
   fi
   if ! source_gc spanner backup-schedules describe incremental-every-4h \
       --instance="$SPANNER_INSTANCE_ID" \
