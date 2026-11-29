@@ -903,8 +903,8 @@ grows with request volume times the retention period.
 Two scans showed this in November 2026:
 
 - `tr_settle_outbox_unresolved`, read in full by the drain's health
-  publication (`publish_health`) and by the shadow v2 observer, each under
-  a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`). The timeouts
+  publication (`publish_health`) and by the shadow v2 observer, each then
+  under a 0.5 s deadline (`READ_DEADLINE_SECONDS`, `CYCLE_SECONDS`). The timeouts
   traced to `publish_health`, which logs
   `async_drain.health_publish_failed error_class=DeadlineExceeded`.
 - `tr_lease_winners_by_work`, read by the fast path's pending-packs pass
@@ -941,13 +941,17 @@ day or more.
 Meanwhile the drain's backlog read got its own deadline,
 `HEALTH_BACKLOG_READ_SECONDS` (1.5 s), and the request tag
 `tr_async_drain_backlog`, so it shows by name in the statistics above
-(#3047). A timed-out read publishes no health record, and two in a row
-leave async admission without a fresh one, so it closes until the next
-publish lands. The record's age counts from the read's start, and
-admission accepts it for `CACHE_SECONDS` (5 s). The read plus the three
-0.5 s steps after it (the grace read, the leased-wait read and the
-publishing transaction) land it at most 3 s after that start. The shadow
-v2 observer's read keeps its 0.5 s cycle.
+(#3047). The record's age counts from the read's start, and admission
+accepts it for `CACHE_SECONDS` (5 s). The deadlines on the read and on the
+three 0.5 s steps after it (the grace read, the leased-wait read and the
+publishing transaction) add up to 3 s from that start. They apply to each
+RPC attempt: a result stream the SDK restarts gets a fresh deadline, and
+the row handling between steps is not timed, so a record can land later.
+A timed-out read publishes no health record. With a publish every 2 s, two
+in a row always leave async admission without a fresh record, so it closes
+until the next publish lands, and one does too when the next publish takes
+more than about a second to land. The shadow v2 observer's read keeps its
+0.5 s cycle.
 
 This happened once before, in September 2026, with two reads of the
 operational analytics outbox that stepped over a week of drained rows on
