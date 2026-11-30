@@ -1349,35 +1349,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "nex-agi/nex-n2.5-mini": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.5-pro": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.6": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium"
-      ],
-      "default_effort": "high"
-    },
     "nousresearch/hermes-4-405b": {
       "mandatory": false,
       "default_enabled": false,
@@ -3310,6 +3281,17 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-pro-latest": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
