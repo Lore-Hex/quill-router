@@ -226,10 +226,10 @@
   },
   "decisionmodelsio": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Decision Models (Global)",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio"
   },
@@ -577,11 +577,11 @@
   },
   "muna": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 0,
     "name": "Muna",
     "privacy": "Policy documented",
-    "route_count": 2,
-    "route_mode": "Prepaid",
+    "route_count": 0,
+    "route_mode": "Catalog profile",
     "slug": "muna"
   },
   "near-ai": {
@@ -739,10 +739,10 @@
   },
   "privatemode": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 4,
     "name": "Privatemode",
     "privacy": "Confidential + ZDR",
-    "route_count": 7,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "privatemode"
   },

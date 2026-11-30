@@ -1025,12 +1025,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.0-tiny": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "inclusionai/ling-3.1-flash": {
       "mandatory": false,
       "default_enabled": true,
@@ -3127,16 +3121,6 @@
       "default_effort": null
     },
     "z-ai/glm-5.2": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "xhigh",
-        "high",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "z-ai/glm-5.2:batch": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
