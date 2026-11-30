@@ -80,6 +80,17 @@ def test_no_held_route_is_served_or_probed() -> None:
         if row.provider == "muna" and row.usage_type == "Credits"
     ]
     assert "muna" not in rotation_candidates()
+    # A Muna request authorized before the hold still settles at the price it
+    # was quoted: the route is archived for settlement, not for admission.
+    from trusted_router.catalog import endpoint_for_id
+    from trusted_router.catalog_registry import HELD_PREPAID_SETTLEMENT_ENDPOINTS
+    from trusted_router.routes.internal.gateway import _endpoint_for_id_compat
+
+    archived = [row for row in HELD_PREPAID_SETTLEMENT_ENDPOINTS.values() if row.provider == "muna"]
+    assert archived
+    for row in archived:
+        assert endpoint_for_id(row.id) is None
+        assert _endpoint_for_id_compat(row.id) == row
     assert not [
         row for row in MODEL_ENDPOINTS.values()
         if row.provider == "privatemode" and row.model_id in PRIVATEMODE_HELD
