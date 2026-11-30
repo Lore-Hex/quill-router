@@ -30,7 +30,7 @@ r = client.chat.completions.create(
 <section class="marketing-grid three">
   <div class="marketing-card"><span class="card-label">Hosting</span><h3>Confidential skips the vendor</h3><p>Confidential requests run only on third-party confidential-compute hosts, never on DeepSeek's own API. Standard routing can include it. EU-focused routing is available through the <a href="/eu">EU gateway</a>.</p></div>
   <div class="marketing-card"><span class="card-label">Proof</span><h3>Attestation you can run</h3><p>Inspect the gateway source and published image digest, then follow the verification steps to check the deployed gateway. Details at <a href="/security">/security</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routes add contractual guarantees; TEE routes keep prompts sealed even from the hosting provider. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
+  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routing requires an explicit provider ZDR posture. Confidential routing adds verified provider compute and end-to-end encryption. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
 </section>
 <section class="marketing-split" aria-label="DeepSeek zero data retention setup">
   <div class="marketing-copy">
@@ -50,13 +50,13 @@ r = client.chat.completions.create(
 }</code></pre>
   </div>
 </section>
-<section class="compare-matrix" aria-label="api.deepseek.com vs TrustedRouter">
+<section class="compare-matrix compare-matrix-pair" aria-label="api.deepseek.com vs TrustedRouter">
   <div class="matrix-row matrix-head"><span></span><strong>api.deepseek.com</strong><strong>TrustedRouter</strong></div>
   <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash; see the live model catalog</span></div>
   <div class="matrix-row"><span>Pricing</span><span>Vendor list prices</span><span>Compare current route prices at <a href="/pricing">/pricing</a></span></div>
   <div class="matrix-row"><span>Where prompts go</span><span>The vendor's own infrastructure</span><span>An attested gateway; Confidential requests never reach the vendor</span></div>
-  <div class="matrix-row"><span>Retention proof</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Confidential adds verified provider compute</span></div>
-  <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across providers</span></div>
+  <div class="matrix-row"><span>Privacy evidence</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Confidential adds verified provider compute</span></div>
+  <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across eligible providers within your privacy requirements</span></div>
 </section>
 <section class="quote-feature">
   <div><span class="eyebrow">Verify, don't trust</span><h2>Run the attestation check yourself.</h2></div>
