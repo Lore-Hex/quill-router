@@ -1432,12 +1432,6 @@
       ],
       "default_effort": "high"
     },
-    "nvidia/nemotron-3.5-content-safety": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "nvidia/nemotron-3.5-lightning": {
       "mandatory": false,
       "default_enabled": false,
