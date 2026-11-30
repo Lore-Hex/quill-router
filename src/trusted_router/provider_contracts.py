@@ -173,15 +173,6 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # re-enabling.
         ("phala", "z-ai/glm-ocr"),
         ("phala", "z-ai/glm-5.3-uncensored"),
-        # November 29-30, 2026: Privatemode answers HTTP 500 on three of its
-        # four probed chat routes, hourly for at least a day (Sentry
-        # QUILL-ROUTER-M5, -AE, -AD). The unserved-route planner will not hold
-        # them because that is more than half of the provider's probed routes,
-        # and GLM 5.3 Flash still serves. Require a reviewed live recovery
-        # before re-enabling.
-        ("privatemode", "deepseek/deepseek-ocr-2"),
-        ("privatemode", "z-ai/glm-5.3"),
-        ("privatemode", "openai/gpt-oss-120b"),
         # November 25, 2026: held as GROK_IMAGINE_VIDEO_HOLD_REASON
         # (provider-access-unavailable). TR's xAI team turned on zero data
         # retention on November 2 (#2264). Under ZDR xAI stores no outputs, so

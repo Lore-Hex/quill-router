@@ -1,10 +1,12 @@
 """Holds placed on November 30, 2026 from production route-health alerts.
 
-Privatemode answers HTTP 500 on three of its four probed chat routes, more
-than the unserved-route planner may hold for one provider, so those routes are
-held by name. Every Muna route is refused with HTTP 429, a provider-wide
-failure route health never holds one route at a time, so Muna's prepaid routes
-are held. See provider_contracts for the evidence and how to lift each.
+Every Muna route is refused with HTTP 429, a provider-wide failure route
+health never holds one route at a time, so Muna's prepaid routes are held. See
+provider_contracts for the evidence and how to lift it.
+
+The three Privatemode routes held the same day were lifted once every serving
+cloud ran the re-pinned v1.65 attestation manifest: their failures were the
+enclave refusing Privatemode's changed deployment, fail-closed.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from trusted_router.provider_contracts import (
     provider_route_reviewed_hold,
 )
 
-PRIVATEMODE_HELD = ("deepseek/deepseek-ocr-2", "z-ai/glm-5.3", "openai/gpt-oss-120b")
+PRIVATEMODE_LIFTED = ("deepseek/deepseek-ocr-2", "z-ai/glm-5.3", "openai/gpt-oss-120b")
 
 
 def _endpoints(provider: str, models: tuple[str, ...]) -> dict[str, ModelEndpoint]:
@@ -41,21 +43,13 @@ def no_other_filters(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(catalog_ingest, "_AUTHORITATIVE_PROVIDER_MANIFEST_SLUGS", frozenset())
 
 
-@pytest.mark.parametrize("model_id", PRIVATEMODE_HELD)
-def test_privatemode_route_is_held_whatever_discovery_says(no_other_filters: None, model_id: str) -> None:
-    assert ("privatemode", model_id) in OPERATOR_HELD_PROVIDER_MODELS
-    assert provider_route_reviewed_hold("privatemode", model_id, None)
+@pytest.mark.parametrize("model_id", PRIVATEMODE_LIFTED)
+def test_privatemode_routes_are_no_longer_held(no_other_filters: None, model_id: str) -> None:
+    assert ("privatemode", model_id) not in OPERATOR_HELD_PROVIDER_MODELS
+    assert not provider_route_reviewed_hold("privatemode", model_id, None)
     endpoints = _endpoints("privatemode", (model_id, "z-ai/glm-5.3-flash"))
 
-    filtered = catalog_ingest._filter_unserved_provider_endpoints(endpoints)
-
-    assert {row.model_id for row in filtered.values()} == {"z-ai/glm-5.3-flash"}
-
-
-def test_privatemode_holds_are_only_these_routes() -> None:
-    for model_id in PRIVATEMODE_HELD:
-        assert not provider_route_reviewed_hold("other-host", model_id, None)
-    assert not provider_route_reviewed_hold("privatemode", "z-ai/glm-5.3-flash", None)
+    assert catalog_ingest._filter_unserved_provider_endpoints(endpoints) == endpoints
 
 
 def test_muna_prepaid_routes_leave_the_catalog_and_byok_stays(no_other_filters: None) -> None:
@@ -91,8 +85,3 @@ def test_no_held_route_is_served_or_probed() -> None:
     for row in archived:
         assert endpoint_for_id(row.id) is None
         assert _endpoint_for_id_compat(row.id) == row
-    assert not [
-        row for row in MODEL_ENDPOINTS.values()
-        if row.provider == "privatemode" and row.model_id in PRIVATEMODE_HELD
-    ]
-    assert not set(PRIVATEMODE_HELD) & set(rotation_candidates().get("privatemode", ()))
