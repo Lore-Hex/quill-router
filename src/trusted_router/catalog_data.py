@@ -4631,6 +4631,23 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "does not establish where the model weights were built."
         ),
     ),
+    "zero-g": ModelOrigin(
+        country=None,
+        lab_name="0G (0GM fine-tunes of Qwen weights)",
+        source_url="https://huggingface.co/0G-AI/0GM-1.0-35B-A3B-0427",
+        note=(
+            "The zero-g ingest assigns this prefix only to 0G's own 0GM ids; "
+            "other models 0G hosts keep their makers' prefixes. The model card "
+            "lists Qwen/Qwen3.6-35B-A3B as the base of these fine-tunes, so "
+            "the weights start at a Chinese lab. 0G's model page credits the "
+            "0G Foundation, a Cayman Islands foundation company, while the "
+            "page footer and the 0g.ai privacy policy name 0G Labs (Zero "
+            "Gravity Labs, Inc., Delaware). With the base weights from one "
+            "country and the fine-tuner's entity split across two others, no "
+            "single creator country is recorded. 0G's serving jurisdiction "
+            "is on the zero-g provider row and is not read as model origin."
+        ),
+    ),
     "aion-labs": ModelOrigin(
         country=None,
         lab_name="Aion Labs",
