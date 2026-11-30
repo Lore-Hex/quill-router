@@ -102,6 +102,9 @@ DEEPINFRA_LING_31_FLASH_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy4-preview from 00:00:00 Beijing Time (UTC+8) on
 # 7 Dec 2026, i.e. 2026-12-06 16:00 UTC; the notice recommends migrating to hy4.
 TENCENT_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
+# Tencent TokenHub decommissions hy3 from 00:00:00 Beijing Time (UTC+8) on
+# 30 Dec 2026, i.e. 2026-12-29 16:00 UTC; the notice recommends hy4-flash.
+TENCENT_HY3_RETIREMENT_AT = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
 # DeepInfra deprecates tencent/Hy4-preview on 27 Nov 2026 (date only) and redirects it to Hy4.
 DEEPINFRA_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates nvidia/Nemotron-Content-Safety-3.5 on 30 Nov 2026 (date
@@ -1616,6 +1619,20 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"hy4-preview"}),
         effective_at=TENCENT_HY4_PREVIEW_RETIREMENT_AT,
         replacement_model_ids=("tencent/hy4",),
+    ),
+    # Tencent Cloud's November 30 TokenHub notice decommissions Hy3 (model
+    # parameter hy3) from 00:00:00 Beijing Time on December 30, 2026 (UTC+8, so
+    # 2026-12-29 16:00 UTC) and recommends Hy4 flash (hy4-flash). Postpaid
+    # users with pay-as-you-go enabled for hy4-flash are switched to it
+    # silently at hy4-flash's price; retire the identity rather than rely on
+    # that substitution. Only Tencent's routes (prepaid and BYOK) retire; other
+    # providers' tencent/hy3 routes stay.
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"tencent/hy3"}),
+        upstream_ids=frozenset({"hy3"}),
+        effective_at=TENCENT_HY3_RETIREMENT_AT,
+        replacement_model_ids=("tencent/hy4-flash",),
     ),
     # DeepInfra's November 22 notice: "Model tencent/Hy4-preview is being
     # deprecated on 2026-11-27" (date only, so 00:00 UTC) and requests are then
