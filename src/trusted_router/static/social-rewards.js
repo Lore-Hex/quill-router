@@ -246,12 +246,10 @@
   }
   const checkoutReturn = location.pathname === "/console/credits"
     && ["success", "processing", "paypal_pending"].includes(new URLSearchParams(location.search).get("checkout"));
-  const fastPollUntil = Date.now() + 120000;
-  let purchasePoll;
   function canAutoOpen() {
-    return checkoutReturn && document.visibilityState === "visible" && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
+    return checkoutReturn && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
   }
-  async function refresh() {
+  async function refresh(auto = false) {
     if (refreshing) { refreshAgain = true; return; }
     if (pending.size) return;
     refreshing = true;
@@ -265,7 +263,7 @@
         if (current !== generation) return;
       }
       render(next);
-      if (state.eligible && state.enabled && state.purchase_complete && !state.dismissed
+      if (auto && state.eligible && state.enabled && state.first_call_complete && !state.dismissed
           && canAutoOpen()) {
         const shown = await request("/shown", {});
         if (current !== generation) return;
@@ -275,12 +273,6 @@
     } catch { /* Optional offer must not block the console or key setup. */ }
     finally {
       refreshing = false;
-      clearTimeout(purchasePoll);
-      if (checkoutReturn && state?.enabled !== false && !state?.dismissed && !dialog.open) {
-        purchasePoll = setTimeout(() => {
-          if (document.visibilityState === "visible") refresh();
-        }, Date.now() < fastPollUntil ? 3000 : 30000);
-      }
       if (refreshAgain) { refreshAgain = false; refresh(); }
     }
   }
@@ -310,9 +302,6 @@
   });
   dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
   dialog.addEventListener("close", () => returningFocus?.focus());
-  window.addEventListener("focus", () => refresh());
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && checkoutReturn) refresh();
-  });
-  refresh();
+  window.addEventListener("focus", () => refresh(!dialog.open));
+  refresh(true);
 })();

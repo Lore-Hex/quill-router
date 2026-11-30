@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -13,7 +12,6 @@ from trusted_router.acquisition import record_successful_api_call
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.oauth_provider import OAUTH_PROVIDERS, OAuthUserInfo
-from trusted_router.rewards_checkout import COOKIE, checkout_token
 from trusted_router.routes.oauth import _persist_login
 from trusted_router.social_rewards import ACTIONS, campaign_enabled, claim
 from trusted_router.storage import STORE, InMemoryStore
@@ -61,8 +59,6 @@ def _account(settings=None, *, enrolled=True, activated=True, paid=True):
         provider="google", label="test", ttl_seconds=3600,
     )
     client.cookies.set("tr_session", token)
-    session = STORE.get_auth_session_by_raw(token)
-    client.cookies.set(COOKIE, checkout_token(session, result.workspace.id, int(time.time()) - 1))
     return client, result, settings
 
 
@@ -108,7 +104,7 @@ def test_claim_before_first_call_is_committed_once():
     client, result, _ = _account(activated=False)
     response = _post(client, action="github")
     assert response.status_code == 200
-    assert "first_call_complete" not in response.json()
+    assert response.json()["first_call_complete"] is False
     assert response.json()["actions"][0]["claimed"] is True
     assert _post(client, action="github").status_code == 200
     assert live_credit_summary(result.workspace.id)["total_credits"] == 1_060_000
@@ -228,11 +224,11 @@ def test_signup_enrollment_preserves_existing_exclusions():
     assert not returning.first_time
 
 
-@pytest.mark.parametrize("unavailable", ["get_acquisition_attribution", None])
+@pytest.mark.parametrize("unavailable", ["get_acquisition_attribution", "mark_social_reward_first_call", None])
 def test_optional_analytics_cannot_block_status_or_committed_receipts(monkeypatch, unavailable):
     from unittest.mock import Mock
 
-    client, result, _ = _account(activated=False)
+    client, result, _ = _account(activated=unavailable == "mark_social_reward_first_call")
     activity = Mock(side_effect=TimeoutError("ClickHouse unavailable"))
     monkeypatch.setattr(InMemoryStore, "activity_events", activity)
     if unavailable:
@@ -533,33 +529,3 @@ def test_oauth_signup_enrolls_with_youtube_unconfigured():
     )
     assert login.attribution[1] == 30_000
     assert STORE.get_social_reward_enrollment(login.user_id) is not None
-
-
-def test_purchase_without_api_use_can_show_but_missing_checkout_context_cannot():
-    from trusted_router.rewards_checkout import COOKIE
-
-    client, result, _ = _account(activated=False)
-    offer = client.get('/console/social-rewards').json()
-    assert offer['purchase_complete'] and 'first_call_complete' not in offer
-    client.cookies.delete(COOKIE)
-    assert not client.get('/console/social-rewards').json()['purchase_complete']
-    assert not _post(client, 'shown').json()['show_now']
-    assert not STORE.get_social_reward_enrollment(result.user.id).dismissed
-
-
-def test_old_payment_and_invalid_checkout_context_cannot_trigger_popup(monkeypatch):
-    from trusted_router.rewards_checkout import COOKIE, MAX_AGE, checkout_token
-
-    client, result, _ = _account()
-    session = STORE.get_auth_session_by_raw(client.cookies.get('tr_session'))
-    # A valid checkout started after the old payment; no new payment has arrived.
-    now = int(time.time()) + 10
-    monkeypatch.setattr('trusted_router.rewards_checkout.time.time', lambda: now)
-    token = checkout_token(session, result.workspace.id, now)
-    for invalid in (token, token + 'tampered', 'invalid', '1.' + 'x' * 100,
-                    checkout_token(session, result.workspace.id, now - MAX_AGE - 1),
-                    checkout_token(session, result.workspace.id, now + 1),
-                    checkout_token(session, 'another-workspace', now - 20)):
-        client.cookies.set(COOKIE, invalid)
-        assert not _post(client, 'shown').json()['show_now']
-    assert not STORE.get_social_reward_enrollment(result.user.id).dismissed

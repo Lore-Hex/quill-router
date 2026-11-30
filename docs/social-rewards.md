@@ -33,12 +33,9 @@ expiration date.
 
 Eligible paying customers can access rewards from Credits. Users
 can dismiss the offer and return without repeated automatic popups. Automatic
-display is limited to the Credits checkout return page after a committed payment
-for that workspace, newer than the session-bound checkout start. It never opens
-automatically during onboarding or on an ordinary console visit. No API call is
-required. Pending payments are checked while the return page is visible, slowing to
-once every 30 seconds after two minutes; returning focus checks immediately. Support overrides and grants are
-not payment evidence.
+display is limited to the Credits checkout return page and still requires the
+existing paid-account eligibility and first successful API call. It does not
+open automatically during onboarding or cover the one-time API-key reveal.
 
 Each action opens its social destination and requests the credit. This does not
 verify a follow or star, require account linking, or prove social engagement.

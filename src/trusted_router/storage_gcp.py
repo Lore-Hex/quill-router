@@ -817,21 +817,18 @@ class SpannerStore(OperationalAnalyticsReads):
 
         return self._run_in_transaction(txn)
 
-    def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
-        # Seek the workspace prefix of tr_trust_event's primary key. Each
-        # receipt marker lookup uses the complete tr_entities primary key.
-        with self._database.snapshot() as snapshot:
-            rows = list(snapshot.execute_sql(
-                "SELECT event_id FROM tr_trust_event WHERE workspace_id=@workspace_id "
-                "AND kind='payment' AND credited_micro>0 AND recorded_at>=@since "
-                "AND provider_subtype IN ('checkout', 'capture', 'authorisation') "
-                "AND EXISTS (SELECT 1 FROM tr_entities WHERE kind='stripe_event' "
-                "AND id=tr_trust_event.event_id) LIMIT 1",
-                params={"workspace_id": workspace_id, "since": since},
-                param_types={"workspace_id": self._param_types.STRING,
-                             "since": self._param_types.TIMESTAMP},
-            ))
-        return bool(rows)
+    def mark_social_reward_first_call(self, user_id: str) -> bool:
+        def txn(transaction: Any) -> bool:
+            record = self._read_entity_tx(
+                transaction, "social_reward_enrollment", user_id, SocialRewardEnrollment
+            )
+            if record is None or record.first_call_complete:
+                return False
+            record.first_call_complete = True
+            self._write_entity_tx(transaction, "social_reward_enrollment", user_id, record)
+            return True
+
+        return self._run_in_transaction(txn)
 
     def has_credit_grant(self, workspace_id: str, event_id: str) -> bool:
         with self._database.snapshot() as snapshot:

@@ -68,12 +68,29 @@ def _eligible_enrollment(user_id: str, settings: Settings) -> SocialRewardEnroll
     return enrollment
 
 
+def _first_call_complete(enrollment: SocialRewardEnrollment) -> bool:
+    if enrollment.first_call_complete:
+        return True
+    # This is only a hint for the once-only popup, never claim eligibility.
+    # Do not query ClickHouse or let optional attribution block receipt reads.
+    try:
+        attribution = STORE.get_acquisition_attribution(enrollment.workspace_id)
+        successful = bool(attribution and "first_successful_api_call" in attribution.milestones)
+        if successful:
+            STORE.mark_social_reward_first_call(enrollment.user_id)
+        return successful
+    except Exception:  # noqa: BLE001 - optional presentation evidence must fail open.
+        log.warning("social_rewards.first_call_status_unavailable")
+        return False
+
+
 def status(user_id: str, settings: Settings) -> dict[str, Any]:
     enrollment = _eligible_enrollment(user_id, settings)
     workspace = STORE.get_workspace(enrollment.workspace_id) if enrollment else None
     return {
         "eligible": enrollment is not None,
         "enabled": campaign_enabled(settings),
+        "first_call_complete": bool(enrollment and _first_call_complete(enrollment)),
         "dismissed": bool(enrollment and enrollment.dismissed),
         "workspace_name": workspace.name if workspace else "",
         "actions": [

@@ -14,7 +14,7 @@ print(env.get_template('console/_key_next_steps.html').render())
 
 async function rewardsPage(page, options = {}) {
   const state = {
-    eligible: true, enabled: true, purchase_complete: true, dismissed: false,
+    eligible: true, enabled: true, first_call_complete: true, dismissed: false,
     workspace_name: "Personal workspace",
     actions: [
       ["github", "Star TrustedRouter on GitHub"],
@@ -35,8 +35,8 @@ async function rewardsPage(page, options = {}) {
     requests.push({ method: request.method(), url: request.url(), body: request.postDataJSON() });
     if (request.method() === "GET" && options.status) return options.status(route, state);
     if (request.url().endsWith("/shown")) {
-      const showNow = state.eligible && state.enabled && state.purchase_complete && !state.dismissed;
-      if (showNow) state.dismissed = true;
+      const showNow = !state.dismissed;
+      state.dismissed = true;
       if (options.shown) await options.shown();
       return route.fulfill({ json: { ...state, show_now: showNow } });
     }
@@ -141,7 +141,7 @@ test("one click opens the destination and grants without attestation", async ({ 
 });
 
 test("failed manual dismissal survives reload, retries, and still permits reopening", async ({ page }) => {
-  const { state, requests } = await rewardsPage(page, { state: { purchase_complete: false } });
+  const { state, requests } = await rewardsPage(page, { state: { first_call_complete: false } });
   const opener = page.getByRole("button", { name: "Social rewards", exact: true });
   await opener.click();
   let failDismissal = true;
@@ -153,7 +153,7 @@ test("failed manual dismissal survives reload, retries, and still permits reopen
   await page.getByRole("button", { name: "Skip for now" }).click();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   expect(state.dismissed).toBe(false);
-  state.purchase_complete = true;
+  state.first_call_complete = true;
   await page.reload();
   await expect(opener).toBeVisible();
   await expect(page.getByRole("dialog")).not.toBeVisible();
@@ -170,11 +170,11 @@ test("manual dismissal suppresses popups when browser storage is blocked", async
   await page.addInitScript(() => {
     Storage.prototype.getItem = Storage.prototype.setItem = () => { throw new Error("blocked"); };
   });
-  const { state, requests } = await rewardsPage(page, { state: { purchase_complete: false } });
+  const { state, requests } = await rewardsPage(page, { state: { first_call_complete: false } });
   await page.getByRole("button", { name: "Social rewards", exact: true }).click();
   await page.route("**/console/social-rewards/dismiss", (route) => route.abort());
   await page.keyboard.press("Escape");
-  state.purchase_complete = true;
+  state.first_call_complete = true;
   const response = page.waitForResponse((r) => r.url().endsWith("/console/social-rewards"));
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await response;
@@ -227,7 +227,7 @@ test("transient failure retries automatically with the same action", async ({ pa
   expect(attempts).toBe(2);
 });
 
-for (const state of [{ eligible: false }, { enabled: false }, { purchase_complete: false }]) {
+for (const state of [{ eligible: false }, { enabled: false }, { first_call_complete: false }]) {
   test(`ineligible or paused status prevents automatic offer: ${JSON.stringify(state)}`, async ({ page }) => {
     const { requests } = await rewardsPage(page, { state });
     await expect.poll(() => requests.length).toBeGreaterThan(0);
@@ -247,7 +247,7 @@ test("ownership loss clears existing claims and disables the offer", async ({ pa
 });
 
 test("disabled flag hides all invitations and closes an open panel", async ({ page }) => {
-  const { state } = await rewardsPage(page, { keys: true, state: { purchase_complete: false } });
+  const { state } = await rewardsPage(page, { keys: true, state: { first_call_complete: false } });
   await page.locator("[data-rewards-key-card]").getByRole("button").click();
   state.enabled = false;
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -286,7 +286,7 @@ for (const width of [1440, 390, 320]) {
   test(`welcome invitation opens before any request at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const { requests } = await rewardsPage(page, {
-      welcome: true, reveal: true, state: { purchase_complete: false },
+      welcome: true, reveal: true, state: { first_call_complete: false },
     });
     const invitation = page.locator("[data-rewards-key-card]").getByRole("button");
     await expect(invitation).toBeVisible();
@@ -301,7 +301,7 @@ for (const width of [1440, 390, 320]) {
 }
 
  test("early invitation allows claims before activation without interrupting key setup", async ({ page }) => {
-  const { requests } = await rewardsPage(page, { welcome: true, reveal: true, state: { purchase_complete: false } });
+  const { requests } = await rewardsPage(page, { welcome: true, reveal: true, state: { first_call_complete: false } });
   await expect(page.locator("[data-rewards-key-card]").getByRole("button")).toBeVisible();
   await expect(page.getByRole("dialog")).not.toBeVisible();
   await page.locator("[data-rewards-key-card]").getByRole("button").click();
@@ -314,7 +314,7 @@ for (const width of [1440, 390, 320]) {
 
 test("analytics distinguish visible invitations, flow opens, and platform clicks", async ({ page }) => {
   const { requests } = await rewardsPage(page, { welcome: true,
-    state: { purchase_complete: false, dismissed: true } });
+    state: { first_call_complete: false, dismissed: true } });
   const observations = () => requests.filter((r) => r.url.endsWith("/observe")).map((r) => r.body);
   await expect.poll(() => observations().some((r) => r.event === "social_rewards_invitation_viewed"
     && r.placement === "api_key_setup")).toBe(true);
@@ -360,7 +360,7 @@ test("lost claim response and unavailable reconciliation remain safely retryable
 for (const width of [1440, 390, 320]) {
   test(`API Keys invitation opens rewards without overflow at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
-    const { requests } = await rewardsPage(page, { keys: true, state: { purchase_complete: false } });
+    const { requests } = await rewardsPage(page, { keys: true, state: { first_call_complete: false } });
     const card = page.locator('[data-rewards-key-card]');
     await expect(card).toBeVisible();
     await expect(card.getByRole('button')).toContainText('Social rewards');
@@ -374,7 +374,7 @@ for (const width of [1440, 390, 320]) {
 }
 
 test('API Keys invitation reflects progress, pause, completion, and eligibility', async ({ page }) => {
-  const { state } = await rewardsPage(page, { keys: true, state: { purchase_complete: false } });
+  const { state } = await rewardsPage(page, { keys: true, state: { first_call_complete: false } });
   const card = page.locator('[data-rewards-key-card]');
   async function refresh() {
     const response = page.waitForResponse((r) => r.url().endsWith('/console/social-rewards'));
@@ -440,7 +440,7 @@ test('four available rewards complete and a later action returns without losing 
   const actions = ['github', 'x_trustedrouter', 'x_founder', 'linkedin'].map((id) => ({
     id, label: id, url: `https://example.org/${id}`, claimed: true,
   }));
-  const { state } = await rewardsPage(page, { keys: true, state: { actions, purchase_complete: false } });
+  const { state } = await rewardsPage(page, { keys: true, state: { actions, first_call_complete: false } });
   const card = page.locator('[data-rewards-key-card]');
   await expect(card.getByRole('button')).toContainText('View rewards');
   await card.getByRole('button').click();
@@ -461,41 +461,3 @@ for (const path of ['/console/welcome', '/console/api-keys', '/console/credits',
     expect(requests.some((r) => r.url.endsWith('/shown'))).toBe(false);
   });
 }
-
-test('purchase confirmation opens immediately without a first API call', async ({ page }) => {
-  await rewardsPage(page, { state: { purchase_complete: true } });
-  await expect(page.locator('#social-rewards')).toBeVisible();
-});
-
-test('checkout return waits for webhook confirmation without focus or reload', async ({ page }) => {
-  const { state, requests } = await rewardsPage(page, { state: { purchase_complete: false } });
-  await expect(page.getByRole('button', { name: 'Social rewards', exact: true })).toBeVisible();
-  await expect(page.locator('#social-rewards')).not.toBeVisible();
-  expect(requests.some((r) => r.url.endsWith('/shown'))).toBe(false);
-  state.purchase_complete = true;
-  await expect(page.locator('#social-rewards')).toBeVisible({ timeout: 6000 });
-});
-
-test('hidden checkout return waits until visible before consuming the one-time popup', async ({ page }) => {
-  await page.addInitScript(() => {
-    window.qaHidden = true;
-    Object.defineProperty(document, 'visibilityState', {get: () => window.qaHidden ? 'hidden' : 'visible'});
-  });
-  const { requests } = await rewardsPage(page);
-  await expect(page.locator('[data-rewards-open]')).toBeVisible();
-  await expect(page.locator('#social-rewards')).not.toBeVisible();
-  expect(requests.some(r => r.url.endsWith('/shown'))).toBe(false);
-  await page.evaluate(() => {window.qaHidden = false; document.dispatchEvent(new Event('visibilitychange'));});
-  await expect(page.locator('#social-rewards')).toBeVisible();
-});
-
-test('payment confirmation after two minutes still opens without focus or reload', async ({ page }) => {
-  await page.clock.install();
-  const { state, requests } = await rewardsPage(page, { state: { purchase_complete: false } });
-  await expect(page.locator('[data-rewards-open]')).toBeVisible();
-  await page.clock.fastForward(121000);
-  await expect.poll(() => requests.filter(r => r.method === 'GET').length).toBeGreaterThan(1);
-  state.purchase_complete = true;
-  await page.clock.runFor(30000);
-  await expect(page.locator('#social-rewards')).toBeVisible();
-});

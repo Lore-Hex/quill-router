@@ -464,15 +464,13 @@ class InMemoryStore:
             record.dismissed = True
             return True
 
-    def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
+    def mark_social_reward_first_call(self, user_id: str) -> bool:
         with self._lock:
-            return any(
-                event.workspace_id == workspace_id and event.kind == "payment"
-                and event.provider_subtype in {"checkout", "capture", "authorisation"}
-                and int(event.credited_micro or 0) > 0 and event.recorded_at >= since
-                and event.event_id in self.stripe_events
-                for event in self.trust_events.values()
-            )
+            record = self.social_reward_enrollments.get(user_id)
+            if record is None or record.first_call_complete:
+                return False
+            record.first_call_complete = True
+            return True
 
     def has_credit_grant(self, workspace_id: str, event_id: str) -> bool:
         with self._lock:

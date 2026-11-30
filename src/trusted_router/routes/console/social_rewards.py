@@ -14,8 +14,7 @@ from trusted_router.acquisition import log_browser_funnel_event, track_console
 from trusted_router.auth import SettingsDep
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
-from trusted_router.rewards_checkout import COOKIE, checkout_started_at
-from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep
+from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.social_rewards import claim, require_offer, status
 from trusted_router.social_rewards_limits import enforce_social_reward_rate_limit
 from trusted_router.storage import STORE
@@ -66,11 +65,6 @@ def _same_origin(request: Request, settings: Settings) -> None:
         raise HTTPException(403, "Same-origin request required.")
 
 
-def _purchase_complete(request: Request, ctx: ConsoleContext) -> bool:
-    since = checkout_started_at(ctx.session, ctx.workspace.id, request.cookies.get(COOKIE, ""))
-    return bool(since and STORE.has_credit_payment_since(ctx.workspace.id, since))
-
-
 def register(app: FastAPI) -> None:
     @app.post("/console/social-rewards/observe")
     def reward_observe(
@@ -86,12 +80,8 @@ def register(app: FastAPI) -> None:
         return JSONResponse({"recorded": True}, headers=_HEADERS)
 
     @app.get("/console/social-rewards")
-    def reward_status(request: Request, ctx: ConsoleDep, settings: SettingsDep) -> JSONResponse:
-        result = status(ctx.user.id, settings)
-        result["purchase_complete"] = bool(
-            result["enabled"] and result["eligible"] and not result["dismissed"] and _purchase_complete(request, ctx)
-        )
-        return JSONResponse(result, headers=_HEADERS)
+    def reward_status(ctx: ConsoleDep, settings: SettingsDep) -> JSONResponse:
+        return JSONResponse(status(ctx.user.id, settings), headers=_HEADERS)
 
     @app.post("/console/social-rewards/claim")
     def reward_claim(
@@ -106,13 +96,10 @@ def register(app: FastAPI) -> None:
     def reward_shown(request: Request, ctx: ConsoleDep, settings: SettingsDep) -> JSONResponse:
         _same_origin(request, settings)
         require_offer(ctx.user.id, settings)
-        # Recheck committed payment evidence before consuming the once-only offer.
-        purchase_complete = _purchase_complete(request, ctx)
-        show_now = purchase_complete and STORE.dismiss_social_rewards(ctx.user.id)
+        show_now = STORE.dismiss_social_rewards(ctx.user.id)
         if show_now:
             _track(request, "social_rewards_exposed")
-        return JSONResponse({**status(ctx.user.id, settings), "show_now": show_now,
-                             "purchase_complete": purchase_complete}, headers=_HEADERS)
+        return JSONResponse({**status(ctx.user.id, settings), "show_now": show_now}, headers=_HEADERS)
 
     @app.post("/console/social-rewards/dismiss")
     def reward_dismiss(request: Request, ctx: ConsoleDep, settings: SettingsDep) -> JSONResponse:
