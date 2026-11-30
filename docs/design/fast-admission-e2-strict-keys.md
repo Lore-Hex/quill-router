@@ -1,6 +1,7 @@
 # E2 strict keys: the edge decides a strict key with no limit
 
-Status: increment 1, dark (`fastpath_pilot_strict_keys` off). Amends
+Status: enforced since 2026-11-30 (`TR_FASTPATH_PILOT_STRICT_KEYS=enforce`),
+in shadow from 2026-11-28. Amends
 [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §8.1 and
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md) §9,
 which put every `budget_strict` key outside the cohort (`key.budget_strict`).
@@ -164,9 +165,8 @@ the in-flight slot). There are three differences:
 ## 5. The switch
 
 A Python setting, `fastpath_pilot_strict_keys` (`off`, `shadow`, `enforce`;
-default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS` in `rollout.sh`, `enforce` since
-2026-11-30). It is
-published in the edge policy as the optional member
+default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS` in `rollout.sh`, `enforce`
+since 2026-11-30). It is published in the edge policy as the optional member
 `fastpath_pilot_strict_keys`:
 
 - the publisher writes the member only when the setting is not off;
