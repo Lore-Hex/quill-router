@@ -1541,6 +1541,18 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(txn)
 
+    def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT event_id FROM tr_trust_event WHERE workspace_id=%s "
+                "AND kind='payment' AND credited_micro>0 AND recorded_at>=%s "
+                "AND provider_subtype IN ('checkout', 'capture', 'authorisation') "
+                "AND EXISTS (SELECT 1 FROM tr_entities WHERE kind='stripe_event' "
+                "AND id=tr_trust_event.event_id) LIMIT 1",
+                (workspace_id, since),
+            ).fetchone()
+        return row is not None
+
     def has_credit_grant(self, workspace_id: str, event_id: str) -> bool:
         with self._pool.connection() as conn:
             row = conn.execute(

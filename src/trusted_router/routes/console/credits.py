@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, cast
 
 from fastapi import FastAPI, Form, HTTPException, Request
@@ -35,6 +36,7 @@ from trusted_router.money import (
     check_auto_refill_settings,
     money_pair,
 )
+from trusted_router.rewards_checkout import COOKIE, MAX_AGE, checkout_token
 from trusted_router.routes.console._shared import (
     ConsoleDep,
     money,
@@ -246,7 +248,7 @@ def register(app: FastAPI) -> None:
         default_fee = rail_processing_fee(settings, default_rail, selected_preset * 100)
         selected_microdollars = selected_preset * MICRODOLLARS_PER_DOLLAR
         default_fee_microdollars = default_fee.processing_fee_microdollars
-        return HTMLResponse(
+        response = HTMLResponse(
             render(
                 "console/credits.html",
                 settings=settings,
@@ -329,6 +331,9 @@ def register(app: FastAPI) -> None:
             ),
             headers=_PRIVATE_CREDITS_HEADERS,
         )
+        if checkout == "cancel" or error:
+            response.delete_cookie(COOKIE, path="/console")
+        return response
 
     @app.get("/console/credits/stripe-details")
     async def console_credit_stripe_details(
@@ -394,6 +399,7 @@ def register(app: FastAPI) -> None:
         # A completed card checkout saves the paying card as the workspace's
         # card (internal/webhook.py), so buying is a manager action too.
         require_manager(ctx)
+        checkout_started = int(time.time())
         if amount == CHECKOUT_OTHER_AMOUNT:
             # The "Other" preset posts its dollar amount in a second field so
             # the preset radios and the free amount share one form name.
@@ -477,6 +483,15 @@ def register(app: FastAPI) -> None:
         if str(data.get("mode", "")).startswith("mock"):
             suffix = "&purpose=identity_verification" if body.purpose else ""
             return RedirectResponse(url=f"/console/credits?checkout=mock{suffix}", status_code=303)
+
+        def remember_checkout(response: Response) -> Response:
+            response.set_cookie(
+                COOKIE, checkout_token(ctx.session, ctx.workspace.id, checkout_started),
+                max_age=MAX_AGE, path="/console", httponly=True, samesite="lax",
+                secure=settings.environment.lower() not in {"local", "test"},
+            )
+            return response
+
         if data.get("mode") == "adyen":
             adyen_js_url, adyen_css_url = adyen_web_asset_urls(settings)
             checkout_config = {
@@ -486,7 +501,7 @@ def register(app: FastAPI) -> None:
                 "successUrl": success_url,
                 "cancelUrl": f"{origin}/console/credits?checkout=cancel",
             }
-            return HTMLResponse(
+            return remember_checkout(HTMLResponse(
                 render(
                     "console/adyen_checkout.html",
                     settings=settings,
@@ -506,8 +521,8 @@ def register(app: FastAPI) -> None:
                     total_display=money(int(data["total_microdollars"])),
                     api_base_url=ctx.api_base_url,
                 )
-            )
-        return RedirectResponse(url=str(data["url"]), status_code=303)
+            ))
+        return remember_checkout(RedirectResponse(url=str(data["url"]), status_code=303))
 
     @app.get("/console/credits/paypal/capture")
     def console_paypal_capture(

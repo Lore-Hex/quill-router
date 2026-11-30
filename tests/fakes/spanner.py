@@ -4438,6 +4438,14 @@ def _execute_sql(
             ]
         if "kind='payment'" in sql:
             rows = [row for row in rows if row.get("kind") == "payment"]
+        if "provider_subtype IN ('checkout', 'capture', 'authorisation')" in sql:
+            rows = [row for row in rows if row.get("provider_subtype") in {"checkout", "capture", "authorisation"}]
+        if "recorded_at>=@since" in sql:
+            rows = [row for row in rows if row["recorded_at"] >= params["since"]]
+        if "credited_micro>0" in sql:
+            rows = [row for row in rows if int(row.get("credited_micro") or 0) > 0]
+        if "id=tr_trust_event.event_id" in sql:
+            rows = [row for row in rows if ("stripe_event", row["event_id"]) in db.rows]
         if "kind!='payment'" in sql:
             rows = [row for row in rows if row.get("kind") != "payment"]
         if "unrecovered_micro>0" in sql:

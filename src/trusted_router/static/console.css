@@ -1140,7 +1140,7 @@ body.console {
 .social-rewards h2 { color: var(--tr-color-text-primary); font-size: clamp(26px, 4vw, 34px); line-height: 1.15; letter-spacing: -.025em; margin: 0 32px 10px 0; }
 .social-rewards h2 strong { color: var(--tr-color-accent-base); }
 /* The heading takes focus when the popup opens; it is not a control. */
-.social-rewards h2:focus { outline: none; }
+:root .social-rewards h2:focus, :root .social-rewards h2:focus-visible { outline: none; }
 .social-rewards-progress { color: var(--tr-color-text-primary); font-size: 14px; font-weight: 500; margin: 22px 0 10px; }
 .social-rewards progress { display: block; width: 100%; height: 6px; border: 0; border-radius: var(--tr-square, 4px); accent-color: var(--tr-color-accent-base); background: var(--tr-color-surface-selected); }
 .social-rewards progress::-webkit-progress-bar { background: var(--tr-color-surface-selected); border-radius: var(--tr-square, 4px); }

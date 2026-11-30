@@ -85,8 +85,14 @@
 
   async function request(path = "", body, timeoutMs = 15000) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), timeoutMs);
-    try {
+    let timeout;
+    const expired = new Promise((_, reject) => {
+      timeout = setTimeout(() => {
+        controller.abort();
+        reject(new Error("rewards_timeout"));
+      }, timeoutMs);
+    });
+    const operation = async () => {
       const response = await fetch(`/console/social-rewards${path}`, {
         method: body === undefined ? "GET" : "POST",
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
@@ -99,7 +105,9 @@
         throw error;
       }
       return await response.json();
-    } finally { clearTimeout(timeout); }
+    };
+    try { return await Promise.race([operation(), expired]); }
+    finally { clearTimeout(timeout); }
   }
 
   function render(next) {
@@ -236,8 +244,12 @@
     observe("social_rewards_opened");
     dialog.querySelector("h2").focus();
   }
+  const checkoutReturn = location.pathname === "/console/credits"
+    && ["success", "processing", "paypal_pending"].includes(new URLSearchParams(location.search).get("checkout"));
+  const pollUntil = Date.now() + 120000;
+  let purchasePoll;
   function canAutoOpen() {
-    return !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
+    return checkoutReturn && document.visibilityState === "visible" && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
   }
   async function refresh(auto = false) {
     if (refreshing) { refreshAgain = true; return; }
@@ -253,7 +265,7 @@
         if (current !== generation) return;
       }
       render(next);
-      if (auto && state.eligible && state.enabled && state.first_call_complete && !state.dismissed
+      if (auto && state.eligible && state.enabled && state.purchase_complete && !state.dismissed
           && canAutoOpen()) {
         const shown = await request("/shown", {});
         if (current !== generation) return;
@@ -263,6 +275,12 @@
     } catch { /* Optional offer must not block the console or key setup. */ }
     finally {
       refreshing = false;
+      clearTimeout(purchasePoll);
+      if (checkoutReturn && !state?.dismissed && !dialog.open && Date.now() < pollUntil) {
+        purchasePoll = setTimeout(() => {
+          if (document.visibilityState === "visible") refresh(true);
+        }, 3000);
+      }
       if (refreshAgain) { refreshAgain = false; refresh(); }
     }
   }
@@ -293,5 +311,8 @@
   dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
   dialog.addEventListener("close", () => returningFocus?.focus());
   window.addEventListener("focus", () => refresh(!dialog.open));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && checkoutReturn) refresh(!dialog.open);
+  });
   refresh(true);
 })();

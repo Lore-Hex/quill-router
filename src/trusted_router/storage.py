@@ -472,6 +472,16 @@ class InMemoryStore:
             record.first_call_complete = True
             return True
 
+    def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
+        with self._lock:
+            return any(
+                event.workspace_id == workspace_id and event.kind == "payment"
+                and event.provider_subtype in {"checkout", "capture", "authorisation"}
+                and int(event.credited_micro or 0) > 0 and event.recorded_at >= since
+                and event.event_id in self.stripe_events
+                for event in self.trust_events.values()
+            )
+
     def has_credit_grant(self, workspace_id: str, event_id: str) -> bool:
         with self._lock:
             event = self.trust_events.get((workspace_id, event_id))

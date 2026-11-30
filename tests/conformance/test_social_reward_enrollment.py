@@ -200,3 +200,28 @@ def test_enrolled_user_email_lookup_normalizes_and_finds_existing_user(store: St
     found = store.find_user_by_email(f'  {email.upper()}  ')
     assert found is not None and found.id == user.id
     assert store.find_user_by_email(f'missing-{unique}@example.com') is None
+
+
+def test_reward_purchase_evidence_requires_committed_payment(store: Store, unique: str) -> None:
+    import datetime as dt
+
+    from trusted_router.storage_models import CreditProvenance
+
+    user = store.ensure_user(f'purchase-{unique}@example.com', trial_credit_microdollars=30_000,
+                             social_rewards_issuer='primary')
+    enrollment = store.get_social_reward_enrollment(user.id)
+    assert enrollment is not None
+    workspace_id = enrollment.workspace_id
+    since = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=1)
+    assert not store.has_credit_payment_since(workspace_id, since)
+    assert store.credit_workspace_once(workspace_id, 100_000, f'grant-{unique}')
+    assert store.add_lifetime_topup(user.id, 100_000, f'override-{unique}')
+    assert not store.has_credit_payment_since(workspace_id, since)
+    assert store.credit_workspace_typed_direct(
+        workspace_id, 1_000_000, f'payment-{unique}',
+        provenance=CreditProvenance('checkout', 'stripe', f'pi_{unique}', dt.datetime.now(dt.UTC)),
+        payment_amount_microdollars=1_000_000, currency='USD', lifetime_topup_user_id=user.id,
+    )
+    assert store.has_credit_payment_since(workspace_id, since)
+    assert not store.has_credit_payment_since(workspace_id, dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1))
+    assert not store.has_credit_payment_since(f'missing-{unique}', since)
