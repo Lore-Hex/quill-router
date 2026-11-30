@@ -119,7 +119,8 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 480000,
       "cached_input_token_price_per_m": 26667,
-      "limits_source": "api"
+      "limits_source": "api",
+      "missing_since": "2026-11-30"
     },
     {
       "display_name": "0GM-1.0-35B-A3B-SIA",
@@ -284,8 +285,66 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "0GM-1.0",
+      "title": "0GM-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "zero-g/0gm-1.0",
+      "upstream_id": "0gm-1.0",
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "limits_source": "api",
+      "supported_features": [
+        "chat",
+        "completion",
+        "private_inference",
+        "teeml",
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "reasoning",
+        "prompt_caching"
+      ],
+      "supported_parameters": [
+        "chat_template_kwargs",
+        "frequency_penalty",
+        "max_tokens",
+        "presence_penalty",
+        "reasoning_effort",
+        "response_format",
+        "stop",
+        "stream",
+        "temperature",
+        "tool_choice",
+        "tools",
+        "top_k",
+        "top_p"
+      ],
+      "routable": true,
+      "trust_mode": "private",
+      "verifiability": "TeeML",
+      "tee_attested": true,
+      "tee_type": "TDX",
+      "tee_verifier": "dstack",
+      "private_provider_count": 1,
+      "pricing_policy": "maximum-active-private-route",
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 480000,
+      "cached_input_token_price_per_m": 26667
     }
   ],
-  "model_count": 5,
-  "generated_at": "2026-11-30T03:38:58Z"
+  "model_count": 6,
+  "generated_at": "2026-11-30T18:05:04Z"
 }
