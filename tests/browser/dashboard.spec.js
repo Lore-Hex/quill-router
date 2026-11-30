@@ -282,18 +282,19 @@ test("homepage exposes confidentiality, free-start, migration and open-source cl
   ).toBeVisible();
 });
 
-test("homepage press section leads with VentureBeat and links every story", async ({ page }) => {
+test("homepage press section leads with Bloomberg and links every story", async ({ page }) => {
   await page.goto("/");
 
   const press = page.locator("#press");
+  await expect(press).not.toContainText("Our catalog:");
   await expect(press).toBeVisible();
   await expect(press.getByRole("heading", { name: "In the press" })).toBeVisible();
   await expect(press.getByRole("link", { name: "Read the story" })).toHaveAttribute(
     "href",
-    /^https:\/\/venturebeat\.com\//,
+    /^https:\/\/www\.bloomberg\.com\//,
   );
   for (const href of [
-    "https://www.axios.com/2026/08/25/routing-is-coming-for-the-frontier-ai-labs",
+    "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers",
     "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round",
     "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/",
   ]) {
