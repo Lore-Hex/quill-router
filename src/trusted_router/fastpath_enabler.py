@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from trusted_router.job_exit import run_job
 from trusted_router.security import lookup_hash_api_key
 from trusted_router.storage_gcp_io import run_in_transaction_with_retry
 
@@ -900,4 +901,4 @@ def main(argv: Iterable[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run_job(main)
