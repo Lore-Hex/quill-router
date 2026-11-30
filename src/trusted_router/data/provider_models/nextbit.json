@@ -234,8 +234,8 @@
         "top_logprobs"
       ],
       "routable": true,
-      "input_token_price_per_m": 100000,
-      "output_token_price_per_m": 220000
+      "input_token_price_per_m": 170000,
+      "output_token_price_per_m": 340000
     },
     {
       "display_name": "euryale:33-70b",
@@ -440,7 +440,7 @@
     }
   ],
   "source": "https://api.nextbit256.com/v1/models",
-  "generated_at": "2026-11-30T11:03:19Z",
+  "generated_at": "2026-11-30T13:28:24Z",
   "price_scale": "microdollars_per_million",
   "model_count": 11
 }
