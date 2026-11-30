@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from trusted_router.catalog import MODELS
-from trusted_router.dashboard import _comparison_summary
+from trusted_router.dashboard import _comparison_summary, _model_comparison_faq_items
 
 
 def test_summary_groups_all_advantages_under_one_model_name() -> None:
@@ -53,8 +53,8 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
         left, right, left_total=0, right_total=100, left_routes=0, right_routes=2,
         left_measured=None, right_measured=200,
     )
-    assert "price comparison is not available" in summary
-    assert "not enough recent probe data" in summary
+    assert "listed routes for provider pricing" in summary
+    assert "Time a typical request on each route" in summary
     assert "lower" not in summary
     assert "larger context window" not in summary
 
@@ -83,6 +83,21 @@ def test_selected_comparison_guidance_preserves_missing_evidence_and_pair_order(
             left_measured=None, right_measured=None,
         )
         assert guidance in summary
-        assert "price comparison is not available" in summary
-        assert "not enough recent probe data" in summary
+        assert "listed routes for provider pricing" in summary
+        assert "Time a typical request on each route" in summary
         assert "Alpha has" not in summary and "Beta has" not in summary
+
+
+@pytest.mark.parametrize("timings", [(120, None), (None, 120)])
+def test_partial_comparison_faq_shows_only_the_observed_timing(timings: tuple[int | None, int | None]) -> None:
+    base = MODELS["z-ai/glm-5.3"]
+    models = (replace(base, name="Alpha"), replace(base, name="Beta"))
+    answers = dict(_model_comparison_faq_items(*models, comparison={
+        "summary": "", "left_price": "selected route", "right_price": "$2/1M",
+        "has_credits_prices": False, "evidence": tuple({"fastest_ttft_ms": ms} for ms in timings),
+    }))
+    assert "listed routes for provider pricing" in answers["Is Alpha or Beta cheaper?"]
+    speed = answers["Is Alpha or Beta faster?"]
+    assert f"120 ms for {models[timings.index(120)].name}" in speed
+    assert models[timings.index(None)].name not in speed
+    assert "Time a typical request on each route" in speed

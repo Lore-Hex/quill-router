@@ -7257,6 +7257,7 @@ def _comparison_view(
             left_measured=left_measured,
             right_measured=right_measured,
         ),
+        "has_credits_prices": bool(left_routes and right_routes and left_total > 0 and right_total > 0),
         "left_price": _price(left_total),
         "right_price": _price(right_total),
         "left_routes": left_routes,
@@ -7517,7 +7518,10 @@ def _comparison_board(
         add(
             "uptime",
             "Recent route uptime range",
-            (cell(str(comparison["left_uptime"])), cell(str(comparison["right_uptime"]))),
+            tuple(
+                cell(str(item["uptime_range"])) if item["has_uptime"] else cell("Unmeasured", muted=True)
+                for item in evidence
+            ),
         )
 
     # Hero verdict: what each model is better at, in plain words.
@@ -7569,6 +7573,10 @@ def _comparison_board(
     }
 
 
+_COMPARISON_PRICE_GUIDANCE = "Check each model’s listed routes for provider pricing before estimating your costs."
+_COMPARISON_SPEED_GUIDANCE = "Time a typical request on each route to see how long your users would wait."
+
+
 def _model_comparison_faq_items(
     left: Model,
     right: Model,
@@ -7577,16 +7585,24 @@ def _model_comparison_faq_items(
 ) -> tuple[tuple[str, str], ...]:
     left_price = str(comparison["left_price"])
     right_price = str(comparison["right_price"])
-    left_ttft = str(comparison["left_ttft"])
-    right_ttft = str(comparison["right_ttft"])
-    faster = (
-        (
-            f"Is {left.name} or {right.name} faster?",
-            f"Current measured p50 time to first token is {left_ttft} for {left.name} "
-            f"and {right_ttft} for {right.name}. These are routed probe measurements, "
-            "not vendor-advertised speeds, and update as new samples arrive.",
-        ),
-    ) if comparison["has_ttft"] else ()
+    price_answer = (
+        f"The current cheapest TrustedRouter route is {left_price} for {left.name} "
+        f"and {right_price} for {right.name}. The comparison uses current catalog "
+        "prices and updates as provider pricing changes."
+        if comparison["has_credits_prices"] else _COMPARISON_PRICE_GUIDANCE
+    )
+    evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
+    timings = [
+        f"{item['fastest_ttft_ms']} ms for {model.name}"
+        for model, item in zip((left, right), evidence, strict=True)
+        if item["fastest_ttft_ms"] is not None
+    ]
+    speed_questions: list[tuple[str, str]] = []
+    if timings:
+        speed_answer = f"Recent probes put median time to first token at {' and '.join(timings)}."
+        if len(timings) == 1:
+            speed_answer += f" {_COMPARISON_SPEED_GUIDANCE}"
+        speed_questions.append((f"Is {left.name} or {right.name} faster?", speed_answer))
     return (
         (
             f"Which should I use, {left.name} or {right.name}?",
@@ -7594,11 +7610,9 @@ def _model_comparison_faq_items(
         ),
         (
             f"Is {left.name} or {right.name} cheaper?",
-            f"The current cheapest TrustedRouter route is {left_price} for {left.name} "
-            f"and {right_price} for {right.name}. The comparison uses current catalog "
-            "prices and updates as provider pricing changes.",
+            price_answer,
         ),
-        *faster,
+        *speed_questions,
         (
             f"Can I test {left.name} and {right.name} with the same API?",
             _same_api_answer(left, right),
@@ -7665,7 +7679,7 @@ def _comparison_summary(
                 "the lower published input-plus-output rate"
             )
     else:
-        notes.append("A published Credits price comparison is not available for both models.")
+        notes.append(_COMPARISON_PRICE_GUIDANCE)
     if left_routes != right_routes:
         advantages[0 if left_routes > right_routes else 1].append("more Credits provider routes")
     else:
@@ -7685,7 +7699,7 @@ def _comparison_summary(
                 "the lower measured p50 time to first token"
             )
     else:
-        notes.append("There is not enough recent probe data to compare speed.")
+        notes.append(_COMPARISON_SPEED_GUIDANCE)
     sentences = []
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
