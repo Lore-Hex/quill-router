@@ -2,7 +2,7 @@
   "_about": "Provider-native Baseten Model API routes, capabilities, context windows, and account-billable prices refreshed hourly from Baseten's authenticated /v1/models feed.",
   "provider": "baseten",
   "source": "https://inference.baseten.co/v1/models",
-  "generated_at": "2026-11-30T15:28:48Z",
+  "generated_at": "2026-11-30T17:28:34Z",
   "price_scale": "microdollars_per_million",
   "model_count": 35,
   "models": [
@@ -1105,7 +1105,7 @@
       "status": 1,
       "id": "decision-models/baseten-bison-latest",
       "upstream_id": "decision-models/baseten-bison-latest",
-      "context_length": 32768,
+      "context_length": 135168,
       "supported_features": [],
       "supported_sampling_parameters": [],
       "routable": false,

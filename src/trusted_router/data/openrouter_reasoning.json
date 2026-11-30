@@ -312,12 +312,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "anthropic/claude-sonnet-4.5:batch": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "anthropic/claude-sonnet-4.6": {
       "mandatory": false,
       "default_enabled": false,
@@ -1268,18 +1262,6 @@
         "none"
       ],
       "default_effort": "high"
-    },
-    "moondream/moondream3-preview": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "moondream/moondream3.1-9b-a2b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
     },
     "moonshotai/kimi-k2.5": {
       "mandatory": false,
@@ -2741,6 +2723,18 @@
         "low"
       ],
       "default_effort": "medium"
+    },
+    "stepfun/step-5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "max"
     },
     "stepfun/step-5-preview": {
       "mandatory": true,
