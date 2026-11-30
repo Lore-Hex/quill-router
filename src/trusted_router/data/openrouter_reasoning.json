@@ -3259,7 +3259,39 @@
       ],
       "default_effort": "high"
     },
+    "~google/gemini-carbon-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "~google/gemini-flash-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "~google/gemini-hydrogen-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
+    "~google/gemini-neon-latest": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
