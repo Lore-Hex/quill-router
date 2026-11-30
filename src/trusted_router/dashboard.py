@@ -5104,6 +5104,10 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
                     "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
                     "measured latency, context windows, and provider options through TrustedRouter."
                 ),
+                ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
+                    "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
+                    "provider options, then use input and output rates to estimate your API costs."
+                ),
             }.get(
                 (left.id, right.id),
                 description,
