@@ -464,14 +464,6 @@ class InMemoryStore:
             record.dismissed = True
             return True
 
-    def mark_social_reward_first_call(self, user_id: str) -> bool:
-        with self._lock:
-            record = self.social_reward_enrollments.get(user_id)
-            if record is None or record.first_call_complete:
-                return False
-            record.first_call_complete = True
-            return True
-
     def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
         with self._lock:
             return any(

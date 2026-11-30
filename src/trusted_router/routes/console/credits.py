@@ -484,14 +484,6 @@ def register(app: FastAPI) -> None:
             suffix = "&purpose=identity_verification" if body.purpose else ""
             return RedirectResponse(url=f"/console/credits?checkout=mock{suffix}", status_code=303)
 
-        def remember_checkout(response: Response) -> Response:
-            response.set_cookie(
-                COOKIE, checkout_token(ctx.session, ctx.workspace.id, checkout_started),
-                max_age=MAX_AGE, path="/console", httponly=True, samesite="lax",
-                secure=settings.environment.lower() not in {"local", "test"},
-            )
-            return response
-
         if data.get("mode") == "adyen":
             adyen_js_url, adyen_css_url = adyen_web_asset_urls(settings)
             checkout_config = {
@@ -501,7 +493,7 @@ def register(app: FastAPI) -> None:
                 "successUrl": success_url,
                 "cancelUrl": f"{origin}/console/credits?checkout=cancel",
             }
-            return remember_checkout(HTMLResponse(
+            response: Response = HTMLResponse(
                 render(
                     "console/adyen_checkout.html",
                     settings=settings,
@@ -521,8 +513,15 @@ def register(app: FastAPI) -> None:
                     total_display=money(int(data["total_microdollars"])),
                     api_base_url=ctx.api_base_url,
                 )
-            ))
-        return remember_checkout(RedirectResponse(url=str(data["url"]), status_code=303))
+            )
+        else:
+            response = RedirectResponse(url=str(data["url"]), status_code=303)
+        response.set_cookie(
+            COOKIE, checkout_token(ctx.session, ctx.workspace.id, checkout_started),
+            max_age=MAX_AGE, path="/console", httponly=True, samesite="lax",
+            secure=settings.environment.lower() not in {"local", "test"},
+        )
+        return response
 
     @app.get("/console/credits/paypal/capture")
     def console_paypal_capture(

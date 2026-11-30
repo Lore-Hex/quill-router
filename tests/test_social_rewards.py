@@ -547,18 +547,19 @@ def test_purchase_without_api_use_can_show_but_missing_checkout_context_cannot()
     assert not STORE.get_social_reward_enrollment(result.user.id).dismissed
 
 
-def test_old_payment_and_tampered_checkout_context_cannot_trigger_popup():
-    from trusted_router.rewards_checkout import COOKIE, checkout_token
+def test_old_payment_and_invalid_checkout_context_cannot_trigger_popup(monkeypatch):
+    from trusted_router.rewards_checkout import COOKIE, MAX_AGE, checkout_token
 
     client, result, _ = _account()
     session = STORE.get_auth_session_by_raw(client.cookies.get('tr_session'))
     # A valid checkout started after the old payment; no new payment has arrived.
-    token = checkout_token(session, result.workspace.id, int(time.time()))
-    from unittest.mock import patch
-
-    since = dt.datetime.now(dt.UTC) + dt.timedelta(seconds=1)
-    with patch('trusted_router.routes.console.social_rewards.checkout_started_at', return_value=since):
+    now = int(time.time()) + 10
+    monkeypatch.setattr('trusted_router.rewards_checkout.time.time', lambda: now)
+    token = checkout_token(session, result.workspace.id, now)
+    for invalid in (token, token + 'tampered', 'invalid', '1.' + 'x' * 100,
+                    checkout_token(session, result.workspace.id, now - MAX_AGE - 1),
+                    checkout_token(session, result.workspace.id, now + 1),
+                    checkout_token(session, 'another-workspace', now - 20)):
+        client.cookies.set(COOKIE, invalid)
         assert not _post(client, 'shown').json()['show_now']
-    client.cookies.set(COOKIE, token + 'tampered')
-    assert not _post(client, 'shown').json()['show_now']
     assert not STORE.get_social_reward_enrollment(result.user.id).dismissed

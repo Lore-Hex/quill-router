@@ -32,7 +32,7 @@ class SocialRewardEnrollment:
     workspace_id: str
     issuer: str
     dismissed: bool = False
-    first_call_complete: bool = False
+    first_call_complete: bool = False  # Retained to decode historical enrollment records.
 
 
 class AmbiguousGatewayRequestId(ValueError):

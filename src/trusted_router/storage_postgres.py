@@ -1527,20 +1527,6 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(txn)
 
-    def mark_social_reward_first_call(self, user_id: str) -> bool:
-        def txn(conn: Any) -> bool:
-            record = self._read_entity_tx(
-                conn, "social_reward_enrollment", user_id, SocialRewardEnrollment,
-                for_update=True,
-            )
-            if record is None or record.first_call_complete:
-                return False
-            record.first_call_complete = True
-            self._write_entity_tx(conn, "social_reward_enrollment", user_id, record)
-            return True
-
-        return self._run_transaction(txn)
-
     def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
         with self._pool.connection() as conn:
             row = conn.execute(

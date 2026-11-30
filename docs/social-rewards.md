@@ -36,8 +36,8 @@ can dismiss the offer and return without repeated automatic popups. Automatic
 display is limited to the Credits checkout return page after a committed payment
 for that workspace, newer than the session-bound checkout start. It never opens
 automatically during onboarding or on an ordinary console visit. No API call is
-required. Pending payments are checked for up to two minutes while the return
-page is visible; returning focus checks again. Support overrides and grants are
+required. Pending payments are checked while the return page is visible, slowing to
+once every 30 seconds after two minutes; returning focus checks immediately. Support overrides and grants are
 not payment evidence.
 
 Each action opens its social destination and requests the credit. This does not

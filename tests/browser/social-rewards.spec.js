@@ -35,8 +35,8 @@ async function rewardsPage(page, options = {}) {
     requests.push({ method: request.method(), url: request.url(), body: request.postDataJSON() });
     if (request.method() === "GET" && options.status) return options.status(route, state);
     if (request.url().endsWith("/shown")) {
-      const showNow = !state.dismissed;
-      state.dismissed = true;
+      const showNow = state.eligible && state.enabled && state.purchase_complete && !state.dismissed;
+      if (showNow) state.dismissed = true;
       if (options.shown) await options.shown();
       return route.fulfill({ json: { ...state, show_now: showNow } });
     }
@@ -50,9 +50,9 @@ async function rewardsPage(page, options = {}) {
   const previewPath = options.path || "/console/credits?checkout=success";
   await page.route(`**${previewPath}`, (route) => route.fulfill({
     contentType: "text/html; charset=utf-8",
-    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    body: `<!doctype html><html data-brand="nyte"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <link rel="stylesheet" href="/static/tokens.css"><link rel="stylesheet" href="/static/dashboard.css"><link rel="stylesheet" href="/static/console.css"><link rel="stylesheet" href="/static/key-onboarding.css">
-      </head><body class="console"><main style="padding:32px"><h1>Credits</h1><p>Available $0.150000</p><button class="btn" data-rewards-open hidden>Social rewards</button>
+      <link rel="stylesheet" href="/static/nyte-theme.css"></head><body class="console"><main style="padding:32px"><h1>Credits</h1><p>Available $0.150000</p><button class="btn" data-rewards-open hidden>Social rewards</button>
       ${options.keys ? keyInvitation() : ""}
       ${options.welcome ? keyInvitation() : ""}
       ${options.reveal ? '<div data-key-onboarding>One-time API key reveal</div>' : ""}</main>
@@ -463,7 +463,7 @@ for (const path of ['/console/welcome', '/console/api-keys', '/console/credits',
 }
 
 test('purchase confirmation opens immediately without a first API call', async ({ page }) => {
-  await rewardsPage(page, { state: { first_call_complete: false, purchase_complete: true } });
+  await rewardsPage(page, { state: { purchase_complete: true } });
   await expect(page.locator('#social-rewards')).toBeVisible();
 });
 
@@ -486,5 +486,16 @@ test('hidden checkout return waits until visible before consuming the one-time p
   await expect(page.locator('#social-rewards')).not.toBeVisible();
   expect(requests.some(r => r.url.endsWith('/shown'))).toBe(false);
   await page.evaluate(() => {window.qaHidden = false; document.dispatchEvent(new Event('visibilitychange'));});
+  await expect(page.locator('#social-rewards')).toBeVisible();
+});
+
+test('payment confirmation after two minutes still opens without focus or reload', async ({ page }) => {
+  await page.clock.install();
+  const { state, requests } = await rewardsPage(page, { state: { purchase_complete: false } });
+  await expect(page.locator('[data-rewards-open]')).toBeVisible();
+  await page.clock.fastForward(121000);
+  await expect.poll(() => requests.filter(r => r.method === 'GET').length).toBeGreaterThan(1);
+  state.purchase_complete = true;
+  await page.clock.runFor(30000);
   await expect(page.locator('#social-rewards')).toBeVisible();
 });

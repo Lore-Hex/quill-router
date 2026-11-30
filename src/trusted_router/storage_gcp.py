@@ -817,19 +817,6 @@ class SpannerStore(OperationalAnalyticsReads):
 
         return self._run_in_transaction(txn)
 
-    def mark_social_reward_first_call(self, user_id: str) -> bool:
-        def txn(transaction: Any) -> bool:
-            record = self._read_entity_tx(
-                transaction, "social_reward_enrollment", user_id, SocialRewardEnrollment
-            )
-            if record is None or record.first_call_complete:
-                return False
-            record.first_call_complete = True
-            self._write_entity_tx(transaction, "social_reward_enrollment", user_id, record)
-            return True
-
-        return self._run_in_transaction(txn)
-
     def has_credit_payment_since(self, workspace_id: str, since: dt.datetime) -> bool:
         # Seek the workspace prefix of tr_trust_event's primary key. Each
         # receipt marker lookup uses the complete tr_entities primary key.

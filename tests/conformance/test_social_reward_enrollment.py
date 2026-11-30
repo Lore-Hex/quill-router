@@ -97,22 +97,6 @@ def test_social_concurrent_claim_is_exactly_once(store: Store, unique: str) -> N
     assert summary is not None and summary["total_credits"] == 60_000
 
 
-def test_social_first_call_is_durable_and_idempotent(store: Store, unique: str) -> None:
-    user = store.ensure_user(
-        f"first-call-{unique}@example.com",
-        trial_credit_microdollars=30_000,
-        social_rewards_issuer="primary",
-    )
-    enrollment = store.get_social_reward_enrollment(user.id)
-    assert enrollment is not None and not enrollment.first_call_complete
-    assert store.mark_social_reward_first_call(user.id)
-    assert not store.mark_social_reward_first_call(user.id)
-    enrollment = store.get_social_reward_enrollment(user.id)
-    assert enrollment is not None and enrollment.first_call_complete
-    assert not enrollment.dismissed
-    assert not store.mark_social_reward_first_call(f"missing-{unique}")
-
-
 def test_spending_signup_credit_does_not_reset_campaign(store: Store, unique: str) -> None:
     user = store.ensure_user(
         f"spent-{unique}@example.com", trial_credit_microdollars=30_000,
