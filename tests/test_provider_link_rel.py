@@ -18,7 +18,7 @@ from trusted_router.seo_meta import provider_link_rel
     ("https://github.com/Lore-Hex/quill-router", False),
     ("https://trust.trustedrouter.com/policy", False),
     ("/providers/maple", False),
-    ("mailto:provider.ops@nytex.com", False),
+    ("mailto:ops@nytex.com", False),
 ])
 def test_provider_resource_rel(url: str, external: bool) -> None:
     tokens = provider_link_rel(url, blank=True).split()
