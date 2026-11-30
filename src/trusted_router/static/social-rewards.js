@@ -85,14 +85,8 @@
 
   async function request(path = "", body, timeoutMs = 15000) {
     const controller = new AbortController();
-    let timeout;
-    const expired = new Promise((_, reject) => {
-      timeout = setTimeout(() => {
-        controller.abort();
-        reject(new Error("rewards_timeout"));
-      }, timeoutMs);
-    });
-    const operation = async () => {
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
+    try {
       const response = await fetch(`/console/social-rewards${path}`, {
         method: body === undefined ? "GET" : "POST",
         credentials: "same-origin", cache: "no-store", signal: controller.signal,
@@ -105,9 +99,7 @@
         throw error;
       }
       return await response.json();
-    };
-    try { return await Promise.race([operation(), expired]); }
-    finally { clearTimeout(timeout); }
+    } finally { clearTimeout(timeout); }
   }
 
   function render(next) {
@@ -244,12 +236,18 @@
     observe("social_rewards_opened");
     dialog.querySelector("h2").focus();
   }
-  const checkoutReturn = location.pathname === "/console/credits"
-    && ["success", "processing", "paypal_pending"].includes(new URLSearchParams(location.search).get("checkout"));
   function canAutoOpen() {
-    return checkoutReturn && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
+    return document.visibilityState === "visible"
+      && !document.querySelector("[data-key-onboarding]") && !document.querySelector("dialog[open]");
   }
-  async function refresh(auto = false) {
+  const checkout = location.pathname === "/console/credits"
+    ? new URLSearchParams(location.search).get("checkout") : null;
+  let checkCheckout = ["success", "processing", "paypal_pending"].includes(checkout);
+  let reservedOffer = false;
+  // Recheck at roughly 2, 5 and 10 seconds while the first top-up settles.
+  const retryDelays = [2000, 3000, 5000];
+  let retryTimer = null;
+  async function refresh() {
     if (refreshing) { refreshAgain = true; return; }
     if (pending.size) return;
     refreshing = true;
@@ -262,13 +260,29 @@
         try { await request("/dismiss", {}); } catch { /* Retain local suppression for the next visit. */ }
         if (current !== generation) return;
       }
+      // An account already eligible on a pending return may have paid long ago.
+      if (!state && next.eligible && checkout !== "success") checkCheckout = false;
       render(next);
-      if (auto && state.eligible && state.enabled && state.first_call_complete && !state.dismissed
-          && canAutoOpen()) {
+      if (!canAutoOpen()) return;
+      if (!state.enabled || state.dismissed) checkCheckout = false;
+      if (checkCheckout && state.eligible) {
         const shown = await request("/shown", {});
         if (current !== generation) return;
         render(shown);
-        if (shown.show_now && canAutoOpen()) open();
+        checkCheckout = false;
+        reservedOffer = shown.show_now;
+      } else if (checkCheckout && retryTimer === null) {
+        const delay = retryDelays.shift();
+        if (delay === undefined) return; // A later focus can still see a delayed first top-up.
+        retryTimer = setTimeout(() => {
+          retryTimer = null;
+          if (checkCheckout && document.visibilityState === "visible") refresh();
+        }, delay);
+      }
+      // The server reserves the offer once. A tab switch during /shown can delay display.
+      if (reservedOffer && state.eligible && state.enabled && !locallyDismissed && canAutoOpen()) {
+        reservedOffer = false;
+        open("credits");
       }
     } catch { /* Optional offer must not block the console or key setup. */ }
     finally {
@@ -277,6 +291,7 @@
     }
   }
   function dismiss() {
+    reservedOffer = false;
     locallyDismissed = true;
     generation += 1; // Invalidate any automatic opening already in flight.
     try { localStorage.setItem(dismissalKey, "1"); } catch { /* Keep suppression in memory. */ }
@@ -302,6 +317,9 @@
   });
   dialog.addEventListener("cancel", (event) => { event.preventDefault(); dismiss(); });
   dialog.addEventListener("close", () => returningFocus?.focus());
-  window.addEventListener("focus", () => refresh(!dialog.open));
-  refresh(true);
+  window.addEventListener("focus", refresh);
+  document.addEventListener("visibilitychange", () => {
+    if ((checkCheckout || reservedOffer) && document.visibilityState === "visible") refresh();
+  });
+  refresh();
 })();

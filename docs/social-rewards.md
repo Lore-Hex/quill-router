@@ -31,11 +31,13 @@ expiration date.
 
 ## User experience
 
-Eligible paying customers can access rewards from Credits. Users
-can dismiss the offer and return without repeated automatic popups. Automatic
-display is limited to the Credits checkout return page and still requires the
-existing paid-account eligibility and first successful API call. It does not
-open automatically during onboarding or cover the one-time API-key reveal.
+Eligible customers can open rewards from Credits. On a Credits checkout success
+return, the offer can open once the account is eligible, even before its first
+API call. A pending return only opens the offer if the account becomes eligible
+while that page is open. The page checks again after 2, 5 and 10 seconds and
+when the customer returns to the tab. These checks use account-level eligibility.
+They do not verify an individual payment. Onboarding and ordinary console
+visits keep the offer available through its manual invitation.
 
 Each action opens its social destination and requests the credit. This does not
 verify a follow or star, require account linking, or prove social engagement.
