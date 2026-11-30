@@ -637,14 +637,14 @@
       "label": "In the press",
       "lead": {
         "source": "Bloomberg",
-        "quote": "TrustedRouter’s fix is confidential computing, where an AI model runs inside secured hardware that keeps prompts encrypted while they are processed",
+        "quote": "TrustedRouter’s fix is confidential computing, where an AI model runs inside secured hardware that keeps prompts encrypted while they are processed.",
         "link": [
           "Read the story",
           "https://www.bloomberg.com/news/newsletters/2026-11-26/trustedrouter-aims-to-give-companies-greater-privacy-with-ai"
         ]
       },
       "stories": [
-        ["VentureBeat", "Challenging the dominance of major AI providers, TrustedRouter clears more than three billion encrypted tokens on a typical day", "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers"],
+        ["VentureBeat", "Challenging the dominance of major AI providers, TrustedRouter clears more than three billion encrypted tokens on a typical day.", "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers"],
         ["Semafor", "Neither TrustedRouter nor the data center running the model can read a customer’s prompts or outputs.", "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round"],
         ["The Information", "A storefront for businesses wanting to tap any AI model.", "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/"]
       ]
