@@ -1945,7 +1945,8 @@ read it, not a cause, and no code says whether the commit applied (§8.4);
 remembers, and `deadline_exceeded` the local deadline or the
 transaction's own, so several nodes answering unavailable at once point
 at what they share, Spanner among it, without proving it. A period with an
-unavailable answer raises `edge_decide_unavailable`, three such periods
+unavailable answer raises `edge_decide_unavailable` (an incident that
+notifies no one since 2026-11-30: each answer is already Python's), three such periods
 with no 200 between them `edge_decide_unavailable_sustained` (a period
 that answered nothing neither adds to the run nor ends it), and a pass past decision 12's 1 s at
 the edge or 25 s in all `edge_decide_pass_slow` (one slow only by its body's read, beside
