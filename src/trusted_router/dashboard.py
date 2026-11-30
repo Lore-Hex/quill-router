@@ -2829,6 +2829,73 @@ def _provider_hero_figures(
     return figures
 
 
+_COMPARISON_DESCRIPTIONS = {
+    ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
+        "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
+        "context windows, and provider privacy options through TrustedRouter."
+    ),
+    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
+        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
+        "measured latency, context windows, and provider options through TrustedRouter."
+    ),
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
+        "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
+        "provider options, then use input and output rates to estimate your API costs."
+    ),
+    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): (
+        "Compare Nemotron 3 Ultra and GLM 5.3 Flash token prices. Check cached-input rates "
+        "for repeated prompts and see which providers serve each model."
+    ),
+    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"): (
+        "Compare DeepSeek V4.1 Flash and Reflection Beam on provider choice and API pricing. "
+        "Run the same prompt with both models using one TrustedRouter key."
+    ),
+    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"): (
+        "Try the same coding task with Gemma 4 31B and gpt-oss-20b using one API key. "
+        "Compare their answers and use the listed token rates to price each run."
+    ),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"): (
+        "Compare DeepSeek V4.1 Flash and Nemotron 3.5 Lightning on API cost and context size. "
+        "Use the Python example to try the same request with both."
+    ),
+    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): (
+        "Compare Qwen3.8 27B and Thinking Machines Inkling for long prompts. "
+        "Check how much text fits in each request and what input and cached tokens cost."
+    ),
+}
+
+_COMPARISON_WINDOW_NAMES = {
+    ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"): ("Qwen3.5-122B-A10B", "Tencent Hy4 Preview"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Super VL"),
+    ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"): ("gpt-oss-120b", "Qwen 3.8 Max"),
+}
+
+
+def _seo_comparison_description(left: Model, right: Model, summary: str) -> str:
+    pair = (left.id, right.id)
+    if pair in _COMPARISON_DESCRIPTIONS:
+        return _COMPARISON_DESCRIPTIONS[pair]
+    if pair in _COMPARISON_WINDOW_NAMES:
+        first, second = _COMPARISON_WINDOW_NAMES[pair]
+        if not left.context_length or not right.context_length:
+            return f"Compare {first} and {second} on API pricing and provider routes."
+        if left.context_length == right.context_length:
+            return (
+                f"{first} and {second} both have a {left.context_length:,}-token context window. "
+                "Compare provider routes and token prices for your workload."
+            )
+        return (
+            f"{first} has a {left.context_length:,}-token context window and {second} has "
+            f"{right.context_length:,}. Compare input and output token prices."
+        )
+    if pair == ("openai/gpt-oss-120b", "qwen/qwen3.8-27b") and left.context_length and right.context_length:
+        return (
+            f"gpt-oss-120b fits {_compare_tokens(left.context_length)} tokens per request and "
+            f"Qwen3.8 27B fits {_compare_tokens(right.context_length)}. Compare route prices and measured latency for your workload."
+        )
+    return f"{summary} Compare price, speed, context, and privacy."
+
+
 def _seo_comparison_title(left: Model, right: Model) -> str:
     left_name = " ".join(_hero_model_name(left).split())
     right_name = " ".join(_hero_model_name(right).split())
@@ -5074,12 +5141,6 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
         comparison=comparison,
         test_mode=test_mode,
     )
-    description = f"{comparison['summary']} Compare price, speed, context, and privacy."
-    if (left.id, right.id) == ("openai/gpt-oss-120b", "qwen/qwen3.8-27b") and left.context_length and right.context_length:
-        description = (
-            f"gpt-oss-120b fits {_compare_tokens(left.context_length)} tokens per request and "
-            f"Qwen3.8 27B fits {_compare_tokens(right.context_length)}. Compare route prices and measured latency for your workload."
-        )
     return (
         _env()
         .get_template("public/model_compare.html")
@@ -5095,23 +5156,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description={
-                ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
-                    "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
-                    "context windows, and provider privacy options through TrustedRouter."
-                ),
-                ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
-                    "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
-                    "measured latency, context windows, and provider options through TrustedRouter."
-                ),
-                ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
-                    "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
-                    "provider options, then use input and output rates to estimate your API costs."
-                ),
-            }.get(
-                (left.id, right.id),
-                description,
-            ),
+            description=_seo_comparison_description(left, right, str(comparison["summary"])),
             left=left_view,
             right=right_view,
             comparison=comparison,

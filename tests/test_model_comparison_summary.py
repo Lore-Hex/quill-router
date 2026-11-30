@@ -3,7 +3,22 @@ from dataclasses import replace
 import pytest
 
 from trusted_router.catalog import MODELS
-from trusted_router.dashboard import _comparison_summary, _model_comparison_faq_items
+from trusted_router.dashboard import _comparison_summary, _model_comparison_faq_items, _seo_comparison_description
+
+
+@pytest.mark.parametrize(("left_limit", "right_limit"), [(120_000, 250_000), (120_000, 120_000), (0, 250_000), (120_000, 0)])
+def test_comparison_description_uses_current_context_limits(left_limit: int, right_limit: int) -> None:
+    base = MODELS["z-ai/glm-5.3"]
+    left = replace(base, id="qwen/qwen3.5-122b-a10b", context_length=left_limit)
+    right = replace(base, id="tencent/hy4-preview", context_length=right_limit)
+    description = _seo_comparison_description(left, right, "")
+    assert "Qwen3.5-122B-A10B" in description and "Tencent Hy4 Preview" in description
+    if left_limit and right_limit:
+        assert f"{left_limit:,}" in description and f"{right_limit:,}" in description
+        assert ("both have" in description) == (left_limit == right_limit)
+    else:
+        assert "context window" not in description
+    assert len(description) <= 160
 
 
 def test_summary_groups_all_advantages_under_one_model_name() -> None:
