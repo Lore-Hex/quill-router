@@ -164,7 +164,8 @@ the in-flight slot). There are three differences:
 ## 5. The switch
 
 A Python setting, `fastpath_pilot_strict_keys` (`off`, `shadow`, `enforce`;
-default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS=off` in `rollout.sh`). It is
+default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS` in `rollout.sh`, `enforce` since
+2026-11-30). It is
 published in the edge policy as the optional member
 `fastpath_pilot_strict_keys`:
 
@@ -200,6 +201,12 @@ in its own `strict` map on the period line. `fastpathwatch edge` reads it as
 The gate is a count gate, as in e2-key-windows §8.3: 20,000 compared
 limitless strict requests (`strict_compared`) with zero
 `strict_would_admit_python_refused`, then `shadow` to `enforce`.
+
+**Taken early, 2026-11-30 (the operator).** The setting moved to
+`enforce` before the shadow reached 20,000, on the operator's decision,
+as e2-key-windows §8.3's did. Every comparison up to then agreed in full,
+with no `strict_would_admit_python_refused` and no `strict_python_busy`.
+The way back is unchanged.
 
 ## 7. Parity vectors
 
@@ -249,4 +256,5 @@ policy's 60 s maximum age, then e2-decide §9's levers.
    where the rule holds.
 4. **The public docs' latency note** ("strict authorization can be much
    slower ... bypasses local spend leases") stops being true for a limitless
-   strict key under `enforce`. Correct it when the switch moves.
+   strict key under `enforce`. It was corrected with the switch to
+   `enforce` (`spend_controls_docs.html`).

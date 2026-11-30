@@ -1097,13 +1097,13 @@ def test_the_golden_files_ignore_the_strict_keys_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_strict_keys_as_a_literal_shadow() -> None:
-    """Shadow, a literal (docs/design/fast-admission-e2-strict-keys.md section
-    8 step 4): enforce waits for section 6's gate, 20,000 strict_compared with
-    zero strict_would_admit_python_refused."""
+def test_rollout_renders_strict_keys_as_a_literal_enforce() -> None:
+    """Enforce, a literal (docs/design/fast-admission-e2-strict-keys.md section
+    8 step 6): section 6 records the gate taken on 2026-11-30; off is the way
+    back."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_STRICT_KEYS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_STRICT_KEYS=shadow"']
+        '"TR_FASTPATH_PILOT_STRICT_KEYS=enforce"']
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])
