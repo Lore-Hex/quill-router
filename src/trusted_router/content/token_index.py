@@ -9,8 +9,8 @@ AS_OF_ISO = "2026-11-29"
 QUOTES: dict[str, dict[str, object]] = {
     "ALL": {
         "label": "NYTE Token Index",
-        "value": 297,
-        "change_7d": 0.7
+        "value": 304,
+        "change_7d": -0.3
     },
     "AAA": {
         "label": "AAA Frontier",
@@ -19,13 +19,13 @@ QUOTES: dict[str, dict[str, object]] = {
     },
     "A": {
         "label": "A Advanced",
-        "value": 933,
-        "change_7d": -4.3
+        "value": 878,
+        "change_7d": -3.0
     },
     "B": {
         "label": "B Professional",
         "value": 136,
-        "change_7d": -2.4
+        "change_7d": -4.7
     },
     "C": {
         "label": "C Efficient",
@@ -83,8 +83,8 @@ GRADES: list[dict[str, object]] = [
     }
 ]
 CHART_ALT: dict[str, str] = {
-    "nyte": "Line chart of the NYTE Token Index in US dollars per billion tokens from October 2025 to November 2026, peaking near $918 in January and ending near $297.",
-    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to November 2026, ending with Frontier near $1,976, Advanced near $933, Professional near $136, Efficient near $32."
+    "nyte": "Line chart of the NYTE Token Index in US dollars per billion tokens from October 2025 to November 2026, peaking near $918 in January and ending near $304.",
+    "grades": "Log-scale chart of the four NYTE grade indices in US dollars per billion tokens from October 2025 to November 2026, ending with Frontier near $1,976, Advanced near $878, Professional near $136, Efficient near $32."
 }
 
 
