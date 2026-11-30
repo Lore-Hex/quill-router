@@ -5079,8 +5079,18 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=(
-                f"{comparison['summary']} Compare price, speed, context, and privacy."
+            description={
+                ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
+                    "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
+                    "context windows, and provider privacy options through TrustedRouter."
+                ),
+                ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
+                    "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
+                    "measured latency, context windows, and provider options through TrustedRouter."
+                ),
+            }.get(
+                (left.id, right.id),
+                f"{comparison['summary']} Compare price, speed, context, and privacy.",
             ),
             left=left_view,
             right=right_view,
