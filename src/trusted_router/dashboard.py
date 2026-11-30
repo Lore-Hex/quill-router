@@ -916,11 +916,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is the DeepSeek API safe to use?",
-                f"It depends on which endpoint you call. api.deepseek.com is the vendor's own service, and several US states have restricted it on government devices. TrustedRouter serves the same MIT-licensed V4 weights through a hardware-attested gateway, and DeepSeek's own API is one of its routes. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} You can verify the attestation live at any time instead of relying on a policy.",
+                f"TrustedRouter lets you run DeepSeek through an attested gateway and enforce the privacy level your application requires. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} Review the selected provider’s privacy posture alongside the gateway attestation.",
             ),
             (
                 "Does using DeepSeek through TrustedRouter send data to China?",
-                f"It can on Standard routing, where DeepSeek's own API is one of the V4 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes add a contractual guarantee that providers keep nothing. Each route's privacy tier is listed on the models page, and the gateway's attestation is checkable live.",
+                f"Standard routing can include DeepSeek’s own API. {VENDOR_EXCLUSION_CLAIM} Confidential is a privacy requirement, not a geographic setting. For data-residency requirements, also review the selected provider’s inference location.",
             ),
             (
                 "How do I require DeepSeek zero data retention?",
@@ -5095,7 +5095,19 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=description,
+            description={
+                ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
+                    "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
+                    "context windows, and provider privacy options through TrustedRouter."
+                ),
+                ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
+                    "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
+                    "measured latency, context windows, and provider options through TrustedRouter."
+                ),
+            }.get(
+                (left.id, right.id),
+                description,
+            ),
             left=left_view,
             right=right_view,
             comparison=comparison,
@@ -7679,6 +7691,27 @@ def _comparison_summary(
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
             sentences.append(f"{_seo_model_name(model)} has {joined}.")
+    guidance = {
+        frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
+            "Compare Gemma 4 31B and gpt-oss-120b on your coding tasks through the same "
+            "TrustedRouter API. Run the same repository change with each model, then "
+            "compare passing tests, tool-call reliability and total token cost."
+        ),
+        frozenset(("openai/gpt-oss-120b", "qwen/qwen3.8-27b")): (
+            "Try gpt-oss-120b and Qwen 3.8 27B with one TrustedRouter key. Use the input, "
+            "cached-input and output rates above to estimate costs for your actual token mix, "
+            "then compare results on your tasks. The headline price combines one million "
+            "input and one million output tokens."
+        ),
+        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
+            "Try DeepSeek V4 Flash and Nemotron 3 Ultra through the same TrustedRouter API. "
+            "When measurements are available, compare time to first token for interactive "
+            "responses and throughput for longer outputs. Use the provider names alongside "
+            "each figure to compare speed and price for the route you choose."
+        ),
+    }.get(frozenset((left.id, right.id)))
+    if guidance:
+        notes.append(guidance)
     return " ".join(sentences + notes)
 
 

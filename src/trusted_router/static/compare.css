@@ -122,6 +122,8 @@
 .compare-table td.is-win { background: var(--compare-win-bg); }
 .compare-table a { color: var(--tr-color-link-base); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 4px; }
 .compare-table code { font-size: 15px; overflow-wrap: anywhere; }
+.compare-table .provider-identity { max-width: 100%; }
+.compare-table .provider-identity-copy strong { white-space: normal; overflow-wrap: anywhere; }
 /* The price row leads the table, so its numbers read as the headline. */
 .compare-table .compare-row-price .compare-val { font-size: 44px; line-height: 1.1; font-weight: 650; letter-spacing: -0.02em; }
 .compare-table .compare-row-price th { padding-top: 24px; }
