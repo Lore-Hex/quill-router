@@ -756,7 +756,8 @@ what Go would admit is the critical `would_admit_python_refused`.
 Before the setting moves from `shadow` to `enforce` (§6 of the design): 20,000
 `strict_compared` with zero `strict_would_admit_python_refused`. It moves in
 `rollout.sh`, a Python deploy, only once the edge release that reads the
-member is pinned on both nodes.
+member is pinned on both nodes. The gate was taken early on 2026-11-30
+(design §6), and the setting is `enforce`.
 
 ## The way back, fastest first
 
