@@ -67,7 +67,7 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
         (
             "deepseek/deepseek-v4-flash",
             "nvidia/nemotron-3-ultra-550b-a55b",
-            "fastest provider and cheapest provider may differ",
+            "compare speed and price for the route you choose",
         ),
     ],
 )
