@@ -312,12 +312,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "anthropic/claude-sonnet-4.5:batch": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "anthropic/claude-sonnet-4.6": {
       "mandatory": false,
       "default_enabled": false,
@@ -1025,13 +1019,13 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.0-tiny": {
+    "inclusionai/ling-3.1-flash": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
       "default_effort": null
     },
-    "inclusionai/ling-3.1-flash": {
+    "inclusionai/ling-3.2-air": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -1275,18 +1269,6 @@
       ],
       "default_effort": "high"
     },
-    "moondream/moondream3-preview": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "moondream/moondream3.1-9b-a2b": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "moonshotai/kimi-k2.5": {
       "mandatory": false,
       "default_enabled": true,
@@ -1355,35 +1337,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "nex-agi/nex-n2.5-mini": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.5-pro": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "nex-agi/nex-n2.6": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium"
-      ],
-      "default_effort": "high"
-    },
     "nousresearch/hermes-4-405b": {
       "mandatory": false,
       "default_enabled": false,
@@ -1431,12 +1384,6 @@
         "none"
       ],
       "default_effort": "high"
-    },
-    "nvidia/nemotron-3.5-content-safety": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [],
-      "default_effort": null
     },
     "nvidia/nemotron-3.5-lightning": {
       "mandatory": false,
@@ -2783,6 +2730,18 @@
       ],
       "default_effort": "medium"
     },
+    "stepfun/step-5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "stepfun/step-5-preview": {
       "mandatory": true,
       "default_enabled": false,
@@ -3142,16 +3101,6 @@
       ],
       "default_effort": "high"
     },
-    "z-ai/glm-5.2:batch": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "xhigh",
-        "high",
-        "none"
-      ],
-      "default_effort": "high"
-    },
     "z-ai/glm-5.3": {
       "mandatory": true,
       "default_enabled": true,
@@ -3332,6 +3281,17 @@
       "default_effort": "medium"
     },
     "~moonshotai/kimi-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "max"
+    },
+    "~moonshotai/kimi-pro-latest": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

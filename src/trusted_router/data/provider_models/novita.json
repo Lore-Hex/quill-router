@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-11-29T01:28:38Z",
+  "generated_at": "2026-11-30T08:44:42Z",
   "model_count": 188,
   "models": [
     {
@@ -1658,7 +1658,8 @@
       ],
       "status": 1,
       "upstream_id": "moonshotai/kimi-k2.5",
-      "cached_input_token_price_per_m": 1000
+      "cached_input_token_price_per_m": 1000,
+      "missing_since": "2026-11-30"
     },
     {
       "id": "moonshotai/kimi-k2.6",
@@ -4651,7 +4652,8 @@
       "features": [
         "serverless",
         "function-calling",
-        "reasoning"
+        "reasoning",
+        "structured-outputs"
       ],
       "input_modalities": [
         "text"

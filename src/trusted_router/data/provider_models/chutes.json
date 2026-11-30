@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-11-29T01:28:38Z",
+  "generated_at": "2026-11-30T20:28:36Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 18,
+  "model_count": 23,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -555,6 +555,154 @@
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 1750000,
       "cached_input_token_price_per_m": 20000
+    },
+    {
+      "display_name": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED",
+      "title": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/deepseek-v4.1-flash-1017-uncensored",
+      "upstream_id": "dealignai/DeepSeek-V4.1-Flash-1017-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 393216,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 250000,
+      "output_token_price_per_m": 1070000,
+      "cached_input_token_price_per_m": 25000
+    },
+    {
+      "display_name": "orcarouter/Qwen3.8-27B-Uncensored",
+      "title": "orcarouter/Qwen3.8-27B-Uncensored-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "orcarouter/qwen3.8-27b-uncensored",
+      "upstream_id": "orcarouter/Qwen3.8-27B-Uncensored-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 39000,
+      "output_token_price_per_m": 1250000,
+      "cached_input_token_price_per_m": 3900
+    },
+    {
+      "display_name": "coder3101/gemma-4-31B-it-heretic",
+      "title": "coder3101/gemma-4-31B-it-heretic-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coder3101/gemma-4-31b-it-heretic",
+      "upstream_id": "coder3101/gemma-4-31B-it-heretic-TEE",
+      "confidential_compute": true,
+      "context_length": 131072,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 370000,
+      "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "dealignai/GLM-5.3-Flash-UNCENSORED",
+      "title": "dealignai/GLM-5.3-Flash-UNCENSORED-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "dealignai/glm-5.3-flash-uncensored",
+      "upstream_id": "dealignai/GLM-5.3-Flash-UNCENSORED-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 450000,
+      "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "OpenUncensored/Inkling-2-Mini-Uncensored",
+      "title": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "openuncensored/inkling-2-mini-uncensored",
+      "upstream_id": "OpenUncensored/Inkling-2-Mini-Uncensored-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 400000,
+      "cached_input_token_price_per_m": 10000
     }
   ]
 }

@@ -59,6 +59,19 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     assert " OR " not in tf
     assert '"labels.fastpath_alert=\\"${each.key}\\""' in tf
     assert '"severity>=ERROR"' in tf
+    # Every kind notifies at ERROR but the unnotified ones, an incident at
+    # WARNING each: one unavailable period, never the sustained kind.
+    policies = POLICIES.read_text(encoding="utf-8")
+    unnotified = re.search(r"fastpath_alert_kinds_unnotified = toset\(\[(.*?)\]\)", policies, re.S)
+    assert unnotified
+    assert re.findall(r'"(\w+)"', unnotified.group(1)) == ["edge_decide_unavailable"]
+    assert (
+        'severity     = contains(local.fastpath_alert_kinds_unnotified, each.key) ? "WARNING" : "ERROR"'
+    ) in tf
+    assert (
+        "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
+        " ? [] : local.fastpath_alert_channels"
+    ) in tf
     # A log-matched policy must carry a notification rate limit, which
     # terraform validate does not check and the API does.
     assert re.search(r'notification_rate_limit \{\n\s+period = "300s"\n\s+\}\n\s+auto_close = "1800s"', tf)
@@ -103,6 +116,8 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     for kind in [*kinds, "other"]:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
+    unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
+    assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
     # The policies point at the runbook, and the service's comment names it.
     assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 6
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
@@ -153,13 +168,21 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies.
+    # The on-call channel alone is the list every policy notifies: four
+    # policies always, the per-kind one but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 5
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 4
+    assert (
+        tf.count(
+            "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
+            " ? [] : local.fastpath_alert_channels"
+        )
+        == 1
+    )
 
 
 def test_the_auditor_has_its_own_tighter_policies() -> None:

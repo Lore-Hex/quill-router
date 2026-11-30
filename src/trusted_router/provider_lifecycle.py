@@ -82,6 +82,11 @@ MISTRAL_MEDIUM_35_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # Mistral's models page (checked 2026-11-07) deprecates Voxtral TTS 26.03 on
 # 10/31/2026 and retires it on 4/30/2027 (date-only, so 00:00 UTC).
 MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
+# Mistral's models page (checked 2026-11-28) deprecates Mistral Large 3
+# (mistral-large-2512) and Voxtral Mini Transcribe 2 (voxtral-mini-2602) on
+# Oct 31, 2026 and retires both on Apr 30, 2027 (date-only, so 00:00 UTC).
+MISTRAL_LARGE_2512_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
+MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # AI Studio redirects gemini-2.5-flash to 3.5 Flash-Lite on 1 Dec 2026 (date only).
 GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 # Lyceum redirects kimi-k2.7-code to kimi-k3 from 4 Nov 2026 (date only).
@@ -97,6 +102,9 @@ DEEPINFRA_LING_31_FLASH_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy4-preview from 00:00:00 Beijing Time (UTC+8) on
 # 7 Dec 2026, i.e. 2026-12-06 16:00 UTC; the notice recommends migrating to hy4.
 TENCENT_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
+# Tencent TokenHub decommissions hy3 from 00:00:00 Beijing Time (UTC+8) on
+# 30 Dec 2026, i.e. 2026-12-29 16:00 UTC; the notice recommends hy4-flash.
+TENCENT_HY3_RETIREMENT_AT = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
 # DeepInfra deprecates tencent/Hy4-preview on 27 Nov 2026 (date only) and redirects it to Hy4.
 DEEPINFRA_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates nvidia/Nemotron-Content-Safety-3.5 on 30 Nov 2026 (date
@@ -151,6 +159,16 @@ NOVEMBER_6_DELISTED_RETIREMENT_AT = datetime(2026, 11, 6, 19, 0, tzinfo=UTC)
 # 2026-11-21, and still did in its runs on either side of this instant
 # (2026-11-26 03:28 and 05:28 UTC).
 NOVEMBER_26_DELISTED_RETIREMENT_AT = datetime(2026, 11, 26, 5, 0, tzinfo=UTC)
+# SiliconFlow withdrew Step 3.5 Flash without notice on api.siliconflow.com.
+# From 2026-11-29 04:24 UTC it answered HTTP 401/403, upstream code 30003
+# "Model disabled", for stepfun-ai/Step-3.5-Flash alone (four consecutive
+# refusals); no other SiliconFlow route alerted, so the account is fine and
+# the model was withdrawn. SiliconFlow's China-platform release notes
+# (https://docs.siliconflow.cn/en/release-notes/overview, read 2026-11-29),
+# entry 2026.11.03, list stepfun-ai/Step-3.5-Flash among the models taken
+# offline on 2026-11-16; the international release notes carry no such entry
+# and its model page still listed the model. Stop at the first refusal.
+SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT = datetime(2026, 11, 29, 4, 24, tzinfo=UTC)
 # 2026-10-30 10:00 PDT: Crusoe redirects four serverless models to replacements.
 CRUSOE_OCTOBER_30_RETIREMENT_AT = datetime(2026, 10, 30, 17, 0, tzinfo=UTC)
 TELNYX_NOVEMBER_2_RETIREMENT_AT = datetime(2026, 11, 2, 0, 0, tzinfo=UTC)
@@ -539,6 +557,17 @@ _RETIREMENTS = (
             "mistralai/Mistral-Large-3-675B-Instruct-2512-NVFP4",
         }),
         effective_at=NSCALE_DECEMBER_2026_RETIREMENT_AT,
+    ),
+    # SiliconFlow stopped serving Step 3.5 Flash without a notice to TR
+    # (evidence at the constant). Only SiliconFlow's prepaid and BYOK routes
+    # retire; Featherless keeps serving stepfun-ai/step-3.5-flash and StepFun's
+    # own stepfun/step-3.5-flash routes are a separate model id. No
+    # replacement is named, and none is substituted.
+    _Retirement(
+        provider="siliconflow",
+        model_ids=frozenset({"stepfun-ai/step-3.5-flash"}),
+        upstream_ids=frozenset({"stepfun-ai/Step-3.5-Flash"}),
+        effective_at=SILICONFLOW_STEP_35_FLASH_RETIREMENT_AT,
     ),
     _Retirement(
         provider="streamlake",
@@ -1405,6 +1434,29 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"voxtral-mini-tts-2603"}),
         effective_at=MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT,
     ),
+    # Mistral's deprecated-models table (https://docs.mistral.ai/models, listed
+    # since at least 2026-11-07, re-checked 2026-11-28) retires Mistral Large 3
+    # (mistral-large-2512) on Apr 30, 2027 and names Mistral Large 4 as the
+    # alternative. Only Mistral's own routes (prepaid and BYOK) retire; Amazon
+    # Bedrock's mistralai/mistral-large-2512 route is unaffected.
+    _Retirement(
+        provider="mistral",
+        model_ids=frozenset({"mistralai/mistral-large-2512"}),
+        upstream_ids=frozenset({"mistral-large-2512"}),
+        effective_at=MISTRAL_LARGE_2512_RETIREMENT_AT,
+        replacement_model_ids=("mistralai/mistral-large-4",),
+    ),
+    # The same table retires Voxtral Mini Transcribe 2 (voxtral-mini-2602, alias
+    # voxtral-mini-latest) on Apr 30, 2027 and names Voxtral Mini Transcribe 3
+    # as its successor. TrustedRouter does not list that model, so no
+    # replacement is quoted. Mistral is this model's only host. The pricing
+    # guard in scripts/pricing/transcription.py checks the same date.
+    _Retirement(
+        provider="mistral",
+        model_ids=frozenset({"mistralai/voxtral-mini-2602"}),
+        upstream_ids=frozenset({"voxtral-mini-2602"}),
+        effective_at=MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT,
+    ),
     # AI Studio's November 2 notice redirects gemini-2.5-flash to
     # gemini-3.5-flash-lite on 1 December 2026. Retire the old identity rather
     # than silently substitute weights; Vertex is a separate notice.
@@ -1567,6 +1619,20 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"hy4-preview"}),
         effective_at=TENCENT_HY4_PREVIEW_RETIREMENT_AT,
         replacement_model_ids=("tencent/hy4",),
+    ),
+    # Tencent Cloud's November 30 TokenHub notice decommissions Hy3 (model
+    # parameter hy3) from 00:00:00 Beijing Time on December 30, 2026 (UTC+8, so
+    # 2026-12-29 16:00 UTC) and recommends Hy4 flash (hy4-flash). Postpaid
+    # users with pay-as-you-go enabled for hy4-flash are switched to it
+    # silently at hy4-flash's price; retire the identity rather than rely on
+    # that substitution. Only Tencent's routes (prepaid and BYOK) retire; other
+    # providers' tencent/hy3 routes stay.
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"tencent/hy3"}),
+        upstream_ids=frozenset({"hy3"}),
+        effective_at=TENCENT_HY3_RETIREMENT_AT,
+        replacement_model_ids=("tencent/hy4-flash",),
     ),
     # DeepInfra's November 22 notice: "Model tencent/Hy4-preview is being
     # deprecated on 2026-11-27" (date only, so 00:00 UTC) and requests are then

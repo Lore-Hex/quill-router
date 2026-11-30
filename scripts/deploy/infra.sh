@@ -32,11 +32,13 @@ if ! gc spanner databases describe "$SPANNER_DATABASE_ID" --instance="$SPANNER_I
     --database-dialect=GOOGLE_STANDARD_SQL \
     --ddl='CREATE TABLE tr_entities (kind STRING(64) NOT NULL, id STRING(512) NOT NULL, body STRING(MAX) NOT NULL, updated_at TIMESTAMP NOT NULL OPTIONS (allow_commit_timestamp=true)) PRIMARY KEY (kind, id)'
 fi
+# One day, the same as scripts/deploy/spanner_reliability.sh (why: "Version
+# retention and queue-shaped indexes" in docs/spanner-reliability.md).
 if [ "$(gc spanner databases describe "$SPANNER_DATABASE_ID" \
-    --instance="$SPANNER_INSTANCE_ID" --format='value(versionRetentionPeriod)')" != "7d" ]; then
+    --instance="$SPANNER_INSTANCE_ID" --format='value(versionRetentionPeriod)')" != "1d" ]; then
   gc spanner databases ddl update "$SPANNER_DATABASE_ID" \
     --instance="$SPANNER_INSTANCE_ID" \
-    --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '7d')"
+    --ddl="ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '1d')"
 fi
 if [ "$(gc spanner databases describe "$SPANNER_DATABASE_ID" \
     --instance="$SPANNER_INSTANCE_ID" --format='value(enableDropProtection)')" != "True" ]; then

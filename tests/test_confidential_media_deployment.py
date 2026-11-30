@@ -77,8 +77,11 @@ def test_media_discovery_and_authorization_follow_gateway_release(
             from trusted_router.main import create_app
 
             allowed = os.environ["TR_SERVING_REGION"] in {"us-central1", "europe-west4"}
+            # Privatemode's OCR route is operator-held (provider_contracts,
+            # November 30, 2026), so it is not built in any region.
+            assert not any(e.model_id == "deepseek/deepseek-ocr-2" and e.provider == "privatemode"
+                           for e in MODEL_ENDPOINTS.values())
             routes = {
-                ("deepseek/deepseek-ocr-2", "privatemode"),
                 ("nomic-ai/nomic-embed-text", "tinfoil"),
                 ("qwen/qwen3-embedding-4b", "privatemode"),
                 ("openai/whisper-large-v3", "privatemode"),

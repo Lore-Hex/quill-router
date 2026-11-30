@@ -41,7 +41,7 @@
   {% if model.id == 'trustedrouter/trusted' %}
   <p class="md-note"><strong>Trusted.</strong> Confidential inference only through operators selected by TrustedRouter for operator physical security and reliability history. Every fallback remains in this tier. Also available as <code>nyte/trusted</code>. <a href="/docs#trusted-tier">API and qualification details</a></p>
   {% endif %}
-  {% if model.id == 'deepseek/deepseek-v4-1-flash-uncensored' %}
+  {% if model.id in ['deepseek/deepseek-v4-1-flash-uncensored', 'deepseek/deepseek-v4-1-flash-1017-uncensored'] %}
   <div id="first-request">
     <p>Model ID <code>{{ model.id }}</code></p>
     {% set first_curl %}curl {{ api_base_url }}/chat/completions \

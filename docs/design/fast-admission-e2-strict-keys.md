@@ -1,6 +1,7 @@
 # E2 strict keys: the edge decides a strict key with no limit
 
-Status: increment 1, dark (`fastpath_pilot_strict_keys` off). Amends
+Status: enforced since 2026-11-30 (`TR_FASTPATH_PILOT_STRICT_KEYS=enforce`),
+in shadow from 2026-11-28. Amends
 [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §8.1 and
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md) §9,
 which put every `budget_strict` key outside the cohort (`key.budget_strict`).
@@ -73,6 +74,15 @@ So the four limit fields, and their `tr_key_limit` mirrors (written in the
 same commit), never go from all unset to any set. No limit can appear that
 would need the edge's holds counted, and the edge takes none. The fence is
 still needed for a key that gains a limit; this cohort cannot.
+
+The edge reads the mirror (§4.2), and the mirror holds the rule by itself: every
+write of its limit columns goes through one guarded function per backend
+(`storage_gcp_key_limit_mirror.write_key_limit_rows` on Spanner,
+`PostgresStore._write_key_limit_caps_tx` on Postgres) that refuses, in the
+writing transaction, a strict key's rows going from every limit unset to any
+set, whatever wrote the entity. `tests/test_key_limit_writer_inventory.py`
+holds every other writer of the table to a reviewed list
+(`docs/routing-controls-20260927.md`, "Strict spending").
 
 ## 4. The rule
 
@@ -155,8 +165,8 @@ the in-flight slot). There are three differences:
 ## 5. The switch
 
 A Python setting, `fastpath_pilot_strict_keys` (`off`, `shadow`, `enforce`;
-default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS=off` in `rollout.sh`). It is
-published in the edge policy as the optional member
+default `off`; `TR_FASTPATH_PILOT_STRICT_KEYS` in `rollout.sh`, `enforce`
+since 2026-11-30). It is published in the edge policy as the optional member
 `fastpath_pilot_strict_keys`:
 
 - the publisher writes the member only when the setting is not off;
@@ -191,6 +201,12 @@ in its own `strict` map on the period line. `fastpathwatch edge` reads it as
 The gate is a count gate, as in e2-key-windows §8.3: 20,000 compared
 limitless strict requests (`strict_compared`) with zero
 `strict_would_admit_python_refused`, then `shadow` to `enforce`.
+
+**Taken early, 2026-11-30 (the operator).** The setting moved to
+`enforce` before the shadow reached 20,000, on the operator's decision,
+as e2-key-windows §8.3's did. Every comparison up to then agreed in full,
+with no `strict_would_admit_python_refused` and no `strict_python_busy`.
+The way back is unchanged.
 
 ## 7. Parity vectors
 
@@ -240,4 +256,5 @@ policy's 60 s maximum age, then e2-decide §9's levers.
    where the rule holds.
 4. **The public docs' latency note** ("strict authorization can be much
    slower ... bypasses local spend leases") stops being true for a limitless
-   strict key under `enforce`. Correct it when the switch moves.
+   strict key under `enforce`. It was corrected with the switch to
+   `enforce` (`spend_controls_docs.html`).

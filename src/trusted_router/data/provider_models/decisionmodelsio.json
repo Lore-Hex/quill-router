@@ -236,7 +236,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Previous Pro version, kept for customers who pin it: Perplexity Decider v1.1 27B, an open typed-decision model served in NVFP4; noul/choice/score answers with probabilities. Available through 30 November 2026. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price.",
+        "description": "Previous Pro version, kept for customers who pin it: Perplexity Decider v1.1 27B, an open typed-decision model served in NVFP4; noul/choice/score answers with probabilities. The planned retirement has been postponed. We will announce a new date before retirement. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price.",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -452,7 +452,7 @@
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-11-29T01:28:38Z",
+  "generated_at": "2026-11-30T20:28:36Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

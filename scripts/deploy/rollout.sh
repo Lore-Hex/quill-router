@@ -666,7 +666,7 @@ ENV_VARS=(
   # inline finalize, and /internal/gateway/settle-outbox/drain recovers any
   # that were lost so the reaper never free-releases a completed request.
   # DDL applied 2026-07-04 (migrate_typed_counters.sh); reaper guard armed.
-  # Flipped 2026-07-04 with Joseph's authorization. Remove to revert — the
+  # Flipped 2026-07-04 with the operator's authorization. Remove to revert: the
   # flag-off settle path is byte-identical.
   "TR_SETTLE_OUTBOX_ENABLED=true"
   # A contended one-commit settle defers to the drain instead of finalizing
@@ -769,7 +769,7 @@ ENV_VARS=(
   # the fast path's leases does not is answered 503 with Retry-After, not
   # 402. A literal, so no revision inherits it; false is the way back. On
   # since 2026-11-13, before the enabler admits balances near the floor
-  # (section 8.2: Joseph's $30 join balance), so a hold that meets a lease
+  # (section 8.2: the operator's $30 join balance), so a hold that meets a lease
   # holding the rest is retried, never refused.
   "TR_FASTPATH_LEASE_HEADROOM_503=true"
   # The fast path nodes' floor, in microdollars, for the 503 above: the
@@ -790,19 +790,18 @@ ENV_VARS=(
   "TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO=2000000"
   # Which keys with spend windows the pilot covers, here and on the edge
   # through the edge policy (docs/design/fast-admission-e2-key-windows.md
-  # section 5): off, alert, enforce. Enforce since 2026-11-28, on Joseph's
+  # section 5): off, alert, enforce. Enforce since 2026-11-28, on the operator's
   # decision to take section 8.3's gate before its count (section 8.3
   # records it). A literal, so no revision inherits it; off is the way
   # back.
   "TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"
   # Whether the Go edge decides a budget_strict key with no limit
   # (docs/design/fast-admission-e2-strict-keys.md section 5): off, shadow,
-  # enforce. Shadow, which only compares (Python answers every strict key),
-  # since 2026-11-28 with the edge release that reads the member pinned on
-  # both nodes; enforce only after the product rule (#2902) is deployed and
-  # section 6's gate passes. A literal, so no revision inherits it; off is
-  # the way back.
-  "TR_FASTPATH_PILOT_STRICT_KEYS=shadow"
+  # enforce. Shadow from 2026-11-28; enforce since 2026-11-30, after the
+  # product rule (#2902) deployed, on the operator's decision to take section
+  # 6's gate before its count (section 6 records it). A literal, so no revision
+  # inherits it; off is the way back.
+  "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the
@@ -817,7 +816,7 @@ ENV_VARS=(
   "TR_FASTPATH_PILOT_STREAMS=true"
   # "off" until every fast-path node runs a release that reads the members;
   # then "shadow" until the shadow shows agreement; then "on".
-  # 2026-11-20 (Joseph): "shadow". Both nodes run 5e3ebc8b7 since 23:40Z
+  # 2026-11-20 (the operator): "shadow". Both nodes run 5e3ebc8b7 since 23:40Z
   # (pinned by #2810), which reads the members. The policy now carries
   # async_settle.decide_route, so a node composes a hosted decide
   # authorize, async-v1 shape included, for the shadow to compare, and
@@ -825,7 +824,7 @@ ENV_VARS=(
   # A chat model on route decide that asks for async-v1 is answered with
   # the additions Python gives, where the edge answered false-only.
   # Way back: "off".
-  # 2026-11-21 (Joseph): "on". The policy also carries
+  # 2026-11-21 (the operator): "on". The policy also carries
   # fastpath_edge_hosted_decide, so a node answers a hosted decide
   # authorize itself, with Python's rows, hold and answer, and with the
   # async-v1 additions when the call asks for them. Every other gate at the
@@ -912,9 +911,9 @@ ENV_VARS=(
   "TR_ASYNC_SETTLE_PROTECTION=true"
   # 2026-11-02: read ahead; preserve synchronous admission freshness limits.
   "TR_ASYNC_SETTLE_ADMISSION_REFRESH_ENABLED=true"
-  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (Joseph)
+  # 2026-11-03: accept async handoffs in memory; a crash may lose queued settles (the operator)
   "TR_ASYNC_SETTLE_HANDOFF_MODE=memory"
-  # 2026-11-10: every workspace (Joseph; docs/design/fast-admission-widening.md
+  # 2026-11-10: every workspace (the operator; docs/design/fast-admission-widening.md
   # section 9.1). The async pilot set is empty, which in all mode admits each
   # workspace but the reserved list below. The pilot cap stays per workspace.
   # The way back is this one pin: name the R3 pilot set again (the operator
@@ -948,7 +947,7 @@ ENV_VARS=(
   # edge_tickets member only with this set, and a node release before
   # d23591a1f refuses a policy carrying it, so this is set only once every
   # node runs that release or a later one (infra/fastpath.tf). The operator
-  # workspace from 2026-11-13; every workspace from 2026-11-14 (Joseph): "*"
+  # workspace from 2026-11-13; every workspace from 2026-11-14 (the operator): "*"
   # covers each workspace async admission takes, so the reserved list above
   # keeps the edge's own answers without a ticket. A ticket that is late or
   # fails is not spliced, and the enclave settles that request synchronously.
@@ -966,7 +965,7 @@ ENV_VARS=(
   # sync_required("unsupported_cohort") before opening a transaction. Add a
   # region only with measured handoff percentiles.
   "TR_ASYNC_SETTLE_ACCEPT_REGIONS=us-central1,us-east4"
-  # 2026-11-20 (Joseph): hosted typed-decision calls negotiate async
+  # 2026-11-20 (the operator): hosted typed-decision calls negotiate async
   # settlement as chat does. On only now that every region runs a release
   # with decide async support: an older release answers 400 to a decide
   # envelope, and the enclave does not fall back from that answer. The way
@@ -994,7 +993,7 @@ ENV_VARS=(
   # us-central1 (terminal route, #2293), and the memory handoff (#2296)
   # answers before any Spanner work (router p50/p99 7/11 ms). us-east4 joins
   # first; Europe follows after an hour of measured us-east4 handoffs.
-  # 2026-11-21 (Joseph): Europe joins. us-east4 has negotiated since
+  # 2026-11-21 (the operator): Europe joins. us-east4 has negotiated since
   # 2026-11-04 with its settles accepted in us-central1. A europe-west4
   # enclave's handoff is one round trip to us-central1 in place of the
   # synchronous settle it makes there today. europe-west4's own router is

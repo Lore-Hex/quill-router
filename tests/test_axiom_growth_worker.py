@@ -547,15 +547,16 @@ def test_logging_sink_uses_exact_event_allowlist_without_regex_escaping():
     reference = (' OR (resource.type="cloud_run_job" resource.labels.job_name="trusted-router-growth-sync" '
                  'jsonPayload.event="growth.writer_reference_v1")')
     assert value.endswith(reference)
-    assert value.removesuffix(reference).count('jsonPayload.event=') == len(m.BROWSER_EVENTS | m.CONVERSION_EVENTS)
-    for name in m.BROWSER_EVENTS | m.CONVERSION_EVENTS:
+    expected = m.BROWSER_EVENTS | m.CONVERSION_EVENTS | {'growth.gateway_attempt_v1'}
+    assert value.removesuffix(reference).count('jsonPayload.event=') == len(expected)
+    for name in expected:
         assert f'jsonPayload.event="{name}"' in value
     assert 'resource.type="cloud_run_revision"' in value
 
 
 @pytest.mark.parametrize('ip_enabled', [False, True])
 def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkeypatch, ip_enabled):
-    from scripts.axiom_growth.provision import source_filter
+    from scripts.axiom_growth.provision import acquisition_filter, source_filter
 
     sources = object.__new__(Sources)
     sources.project = 'quill-cloud-proxy'
@@ -581,7 +582,8 @@ def test_control_plane_nyte_event_reaches_the_sanitized_worker_projection(monkey
         body = kwargs['json']
         services = set(re.findall(r'resource.labels.service_name="([^"]+)"', body['filter']))
         assert services == {'trusted-router', 'trusted-router-public', 'trusted-router-control'}
-        assert services == set(re.findall(r'resource.labels.service_name="([^"]+)"', source_filter()))
+        assert source_filter().startswith(acquisition_filter() + ' OR ')
+        assert services == set(re.findall(r'resource.labels.service_name="([^"]+)"', acquisition_filter()))
         assert set(re.findall(r'jsonPayload.event="([^"]+)"', body['filter'])) == m.BROWSER_EVENTS
         assert body['resourceNames'] == [
             'projects/quill-cloud-proxy/locations/global/buckets/tr-growth-source/views/_AllLogs',

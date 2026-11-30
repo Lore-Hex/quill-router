@@ -43,7 +43,12 @@ class DenseHistoricalWindow(AuditBudgetExceeded):
         self.retry_seconds = max(1, seconds // 2)
 
 
-def source_filter():
+FRAME_EVENT = 'growth.gateway_attempt_v1'
+FRAME_SERVICES = ('trusted-router', 'trusted-router-internal')
+FINGERPRINTS = ('workspace_fingerprint', 'marketing_workspace_fingerprint', 'credential_fingerprint')
+
+
+def _legacy_filter():
     def field(name):
         names = ' OR '.join(f'jsonPayload.{name}:' + json.dumps('enclave.request_' + s + ' ')
                            for s in ('start', 'end'))
@@ -52,9 +57,62 @@ def source_filter():
     return 'resource.type="gce_instance" (' + ' OR '.join(map(field, MESSAGE_FIELDS)) + ')'
 
 
+def _frame_filter():
+    services = ' OR '.join(f'resource.labels.service_name="{name}"' for name in FRAME_SERVICES)
+    return f'resource.type="cloud_run_revision" ({services}) jsonPayload.event="{FRAME_EVENT}"'
+
+
+def source_filter():
+    return f'(({_legacy_filter()}) OR ({_frame_filter()}))'
+
+
+def window_filter(start, end):
+    old = f'{_legacy_filter()} timestamp>="{start.isoformat()}" timestamp<"{end.isoformat()}"'
+    # Received batches can straddle a window. Bound the indexed Logging time
+    # as well as selecting by occurrence time; the receiver enforces freshness.
+    early, late = start - dt.timedelta(minutes=1), end + dt.timedelta(minutes=11)
+    new = (f'{_frame_filter()} timestamp>="{early.isoformat()}" timestamp<"{late.isoformat()}" '
+           f'jsonPayload.at_ms>={-(-micros(start) // 1000)} jsonPayload.at_ms<{-(-micros(end) // 1000)}')
+    return f'(({old}) OR ({new}))'
+
+
+def micros(value):
+    return (value - dt.datetime(1970, 1, 1, tzinfo=dt.UTC)) // dt.timedelta(microseconds=1)
+
+
+def _project_frame(entry, payload):
+    resource = entry.get('resource') or {}
+    if (resource.get('type') != 'cloud_run_revision'
+            or resource.get('labels', {}).get('service_name') not in FRAME_SERVICES
+            or set(payload) != {'event', 'route', 'stage', 'attempt_id', 'at_ms',
+                                'http_status', 'elapsed_ms', *FINGERPRINTS}):
+        return None
+    stage, attempt, at = payload['stage'], payload['attempt_id'], payload['at_ms']
+    status, elapsed = payload['http_status'], payload['elapsed_ms']
+    if (stage not in ('start', 'end') or payload['route'] not in ROUTES
+            or not isinstance(attempt, str) or not m.HASH.fullmatch(attempt)
+            or type(at) is not int or not 946684800000 <= at <= 4102444800000
+            or type(status) is not int or not (status == 0 or 100 <= status <= 599)
+            or type(elapsed) is not int or not 0 <= elapsed <= 86400000
+            or any(not isinstance(payload[k], str) or (payload[k] and not m.HASH.fullmatch(payload[k]))
+                   for k in FINGERPRINTS)
+            or bool(payload[FINGERPRINTS[0]]) != bool(payload[FINGERPRINTS[1]])
+            or (stage == 'start' and (status or elapsed or payload[FINGERPRINTS[0]]))):
+        return None
+    when = dt.datetime(1970, 1, 1, tzinfo=dt.UTC) + dt.timedelta(milliseconds=at)
+    row = {'_time': when.isoformat(), 'stage': stage, 'route': payload['route'], 'cloud_scope': 'gcp',
+           'attempt_id': attempt, 'event_id': m.digest(attempt + ':' + stage),
+           **{k: payload[k] for k in FINGERPRINTS}}
+    if stage == 'end':
+        row.update(http_status=status, elapsed_ms=elapsed)
+    return row
+
+
 def project(entry):
     """Discard the entire operational payload after selecting fixed metadata."""
     payload = entry.get('jsonPayload', {})
+    if payload.get('event') == FRAME_EVENT:
+        return _project_frame(entry, payload)
     message, match = '', None
     for field in MESSAGE_FIELDS:
         value = payload.get(field)
@@ -194,7 +252,12 @@ def collect(state, io, now, end):
             raise ValueError('Gateway audit outside requested interval')
         prior = rows.get(row['event_id'])
         # Duplicate delivery is normal. Conflicting end records must stay visible.
-        if prior and prior != row:
+        if prior and prior != row and {**prior, '_time': row['_time']} == row:
+            # Same observation from both transports. Legacy launcher time can
+            # differ from the frame's millisecond clock. Keep one boundary.
+            pick = min if row['stage'] == 'start' else max
+            row = pick((prior, row), key=lambda value: m.date(value['_time']))
+        elif prior and prior != row:
             row = {**row, 'event_id': m.digest(row['event_id'] + json.dumps(row, sort_keys=True))}
         rows[row['event_id']] = row
     if len(rows) > MAX_AUDITS:

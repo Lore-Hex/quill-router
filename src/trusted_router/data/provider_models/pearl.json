@@ -521,8 +521,52 @@
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 300000,
       "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Tencent: Hy4 Flash",
+      "title": "tencent/Hy4-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tencent/hy4-flash",
+      "upstream_id": "tencent/Hy4-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 1048576,
+      "supported_features": [
+        "chat",
+        "completion",
+        "tools",
+        "json_mode",
+        "reasoning",
+        "structured_outputs",
+        "prompt_caching"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 200000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
-  "generated_at": "2026-11-29T01:28:38Z",
-  "model_count": 12
+  "generated_at": "2026-11-30T20:28:36Z",
+  "model_count": 13
 }

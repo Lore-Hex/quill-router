@@ -53,6 +53,14 @@ def test_agent_verification_prompt_is_in_the_first_section_on_both_trust_surface
     assert script.has_attr("defer")
 
 
+def test_gateway_license_and_launch_policy_are_disclosed() -> None:
+    page = BeautifulSoup(trust_html(Settings(environment="test")), "html.parser")
+    assert page.find("a", href="https://trust.trustedrouter.com/#gcp-launch-policy")
+    assert page.find("a", string="Business Source License 1.1")["href"].endswith("/LICENSE")
+    assert "open-source workload" not in page.get_text()
+    assert "open-source deployment" not in str(page)
+
+
 @pytest.mark.parametrize("status", ["stale", "unavailable"])
 def test_prompt_keeps_release_failures_visible(status: str) -> None:
     page = BeautifulSoup(
