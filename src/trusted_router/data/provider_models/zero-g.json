@@ -108,7 +108,7 @@
         "top_k",
         "top_p"
       ],
-      "routable": true,
+      "routable": false,
       "trust_mode": "private",
       "verifiability": "TeeML",
       "tee_attested": true,
@@ -120,7 +120,8 @@
       "output_token_price_per_m": 480000,
       "cached_input_token_price_per_m": 26667,
       "limits_source": "api",
-      "missing_since": "2026-11-30"
+      "missing_since": "2026-11-30",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "0GM-1.0-35B-A3B-SIA",
@@ -346,5 +347,5 @@
     }
   ],
   "model_count": 6,
-  "generated_at": "2026-11-30T18:05:04Z"
+  "generated_at": "2026-11-30T20:28:36Z"
 }

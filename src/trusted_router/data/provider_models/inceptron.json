@@ -364,11 +364,11 @@
         "top_p"
       ],
       "routable": true,
-      "input_token_price_per_m": 100000,
+      "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-11-30T18:05:04Z",
+  "generated_at": "2026-11-30T20:28:36Z",
   "model_count": 8
 }
