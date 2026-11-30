@@ -666,7 +666,7 @@ ENV_VARS=(
   # inline finalize, and /internal/gateway/settle-outbox/drain recovers any
   # that were lost so the reaper never free-releases a completed request.
   # DDL applied 2026-07-04 (migrate_typed_counters.sh); reaper guard armed.
-  # Flipped 2026-07-04 with the operator's authorization. Remove to revert — the
+  # Flipped 2026-07-04 with the operator's authorization. Remove to revert: the
   # flag-off settle path is byte-identical.
   "TR_SETTLE_OUTBOX_ENABLED=true"
   # A contended one-commit settle defers to the drain instead of finalizing
