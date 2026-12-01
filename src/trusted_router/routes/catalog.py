@@ -5,10 +5,11 @@ import hashlib
 import json
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
@@ -201,8 +202,8 @@ def _public_catalog_payload(revision: tuple[int, str]) -> _PublicCatalogPayload:
             trustedrouter["last_route_change_at"] = last_changes.get(model.id)
         shapes.append(shape)
     frozen_shapes = tuple(shapes)
-    full_body = _json_bytes({"data": frozen_shapes})
-    body = _json_bytes({"data": [_list_model_shape(shape) for shape in frozen_shapes]})
+    full_body = _json_bytes(_model_list(frozen_shapes))
+    body = _json_bytes(_model_list([_list_model_shape(shape) for shape in frozen_shapes]))
     picker_body = _json_bytes({"data": [_picker_model_shape(shape) for shape in frozen_shapes]})
     gzip_body = gzip.compress(body, compresslevel=6, mtime=0)
     full_gzip_body = gzip.compress(full_body, compresslevel=6, mtime=0)
@@ -515,6 +516,19 @@ def _image_endpoint_shape(model: Any, endpoint: ModelEndpoint) -> dict[str, Any]
     }
 
 
+class ModelListResponse(BaseModel):
+    """Schema for GET /v1/models: OpenAI's list envelope around OpenRouter rows."""
+
+    object: Literal["list"]
+    data: list[dict[str, Any]]
+
+
+def _model_list(shapes: Any) -> dict[str, Any]:
+    """GET /v1/models envelope. OpenRouter sends only `data`; OpenAI also sends
+    `"object": "list"`, and strict OpenAI-compatible clients check for it."""
+    return {"object": "list", "data": shapes}
+
+
 def public_video_models() -> dict[str, Any]:
     return {"data": [
         dedicated_video_row(row) for row in _current_catalog_payload().shapes
@@ -588,7 +602,7 @@ def register_catalog_routes(router: APIRouter) -> None:
 
     @router.get(
         "/models",
-        response_model=dict[str, list[dict[str, Any]]],
+        response_model=ModelListResponse,
         summary="List public models",
         description=(
             "Returns the live public model catalog. No API key is required. "
@@ -662,7 +676,7 @@ def register_catalog_routes(router: APIRouter) -> None:
         shapes = _public_model_shapes(request)
         if not include_endpoints:
             shapes = [_list_model_shape(shape) for shape in shapes]
-        body = _json_bytes({"data": shapes})
+        body = _json_bytes(_model_list(shapes))
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
         return _cached_json_response(
             request,

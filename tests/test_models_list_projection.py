@@ -58,7 +58,7 @@ def _rebuilt_pre_projection_body() -> bytes:
             trustedrouter["last_route_change_at"] = last_changes.get(model.id)
         rows.append(shape)
     return json.dumps(
-        {"data": rows}, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        {"object": "list", "data": rows}, ensure_ascii=False, allow_nan=False, separators=(",", ":")
     ).encode()
 
 
