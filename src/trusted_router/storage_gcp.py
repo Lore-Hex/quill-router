@@ -129,7 +129,10 @@ from trusted_router.storage_gcp_channel_failover import (
 )
 from trusted_router.storage_gcp_codec import (
     SIGNUP_CREDIT_DOMAIN_KIND,
+    STARTER_SESSION_KIND,
     email_domain,
+    starter_session_holder,
+    starter_session_needs_write,
 )
 from trusted_router.storage_gcp_codec import (
     generation_workspace_id as _generation_workspace_id,
@@ -444,6 +447,10 @@ def _iso_timestamp(value: dt.datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=dt.UTC)
     return value.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
+
+
+# Per-page RPC deadline for the deploy-time receipt-key projection backfill.
+RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS = 30.0
 
 
 class SpannerStore(OperationalAnalyticsReads):
@@ -849,9 +856,10 @@ class SpannerStore(OperationalAnalyticsReads):
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         normalized_email = _normalize_email(email or user_id)
 
         def txn(transaction: Any) -> User:
@@ -2616,6 +2624,17 @@ class SpannerStore(OperationalAnalyticsReads):
                 return None
             user.github_login = login
             user.github_account_created_at = account_created_at
+            self._write_entity_tx(transaction, "user", user.id, user)
+            return user
+
+        return self._run_in_transaction(txn)
+
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        def txn(transaction: Any) -> User | None:
+            user = self._read_entity_tx(transaction, "user", user_id, User)
+            if user is None or user.paypal_payer_email_matches is matches:
+                return user
+            user.paypal_payer_email_matches = matches
             self._write_entity_tx(transaction, "user", user.id, user)
             return user
 
@@ -7305,8 +7324,10 @@ class SpannerStore(OperationalAnalyticsReads):
             raw_nonce=raw_nonce,
         )
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
-        return self.wallet_challenges.consume(raw_nonce)
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
+        return self.wallet_challenges.consume(raw_nonce, accepts=accepts)
 
     def create_verification_token(
         self,
@@ -7357,6 +7378,32 @@ class SpannerStore(OperationalAnalyticsReads):
 
     def record_sns_message_once(self, message_id: str) -> bool:
         return self.email_blocks.record_message_once(message_id)
+
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        # A plain read answers the common cases (this workspace already holds the
+        # session, or another one does) without a read-write transaction.
+        claim = self._read_entity(STARTER_SESSION_KIND, session_key, dict)
+        holder = starter_session_holder(claim, workspace_id, now=now, window_seconds=window_seconds)
+        if (
+            not record
+            or holder is not None
+            or not starter_session_needs_write(claim, workspace_id, now=now, window_seconds=window_seconds)
+        ):
+            return holder
+
+        def txn(transaction: Any) -> str | None:
+            current = self._read_entity_tx(transaction, STARTER_SESSION_KIND, session_key, dict)
+            found = starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+            if found is None and starter_session_needs_write(current, workspace_id, now=now, window_seconds=window_seconds):
+                self._write_entity_tx(
+                    transaction, STARTER_SESSION_KIND, session_key,
+                    {"workspace_id": workspace_id, "at": now},
+                )
+            return found
+
+        return self._run_in_transaction(txn)
 
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
@@ -7425,6 +7472,13 @@ class SpannerStore(OperationalAnalyticsReads):
                 self._write_entity_tx(tx, "reserved_notification", session_id, row)
 
         self._run_in_transaction(txn)
+
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        return self._read_entity("managed_key_promotion", f"{provider}#{generation}", dict) is not None
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        # Same value on all deliveries. No inverse operation or TTL.
+        self._write_entity("managed_key_promotion", f"{provider}#{generation}", {"promoted": True})
 
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         entity_id = f"{source}#{event_id}"
@@ -7639,6 +7693,10 @@ class SpannerStore(OperationalAnalyticsReads):
                     "after": self._param_types.STRING,
                     "limit": self._param_types.INT64,
                 },
+                # A deploy step runs this; a read with no deadline once hung the
+                # deploy for hours (2026-11-24). Seek on (kind, id), low priority.
+                timeout=RECEIPT_KEY_BACKFILL_PAGE_TIMEOUT_SECONDS,
+                request_options={"priority": "PRIORITY_LOW"},
             )
             known = {field.name for field in dataclasses.fields(ReceiptKey)}
             updated: list[str] = []

@@ -5,10 +5,11 @@ import hashlib
 import json
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
@@ -28,6 +29,7 @@ from trusted_router.catalog import (
     endpoint_zero_data_retention,
     endpoint_zero_data_retention_scope,
     endpoints_for_model,
+    is_publicly_listed,
     model_to_openrouter_shape,
     provider_to_openrouter_shape,
     providers_for_display,
@@ -56,11 +58,14 @@ from trusted_router.openai_service_tiers import (
 from trusted_router.provider_lifecycle import (
     _utc_now,
     provider_catalog_revision,
+    provider_model_retired,
     provider_pricing_schedule,
+    provider_retirements,
 )
 from trusted_router.provider_locations import inference_location_metadata
 from trusted_router.provider_precision import endpoint_precision_metadata, endpoint_quantization
-from trusted_router.public_openapi import inference_servers
+from trusted_router.public_openapi import catalog_pricing_responses, inference_servers
+from trusted_router.public_price_tiers import public_token_price_tiers, token_price_tiers_payload
 from trusted_router.regions import choose_region, region_payload
 from trusted_router.request_capabilities import endpoint_capabilities
 from trusted_router.routes.model_changes import register_model_change_routes
@@ -172,6 +177,7 @@ def _picker_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
 def _public_catalog_payload(revision: tuple[int, str]) -> _PublicCatalogPayload:
     shapes: list[dict[str, Any]] = []
     last_changes = last_route_changes(timestamp(_utc_now()))
+    retired = _models_with_a_retired_route()
     for model in MODELS.values():
         if is_listing_alias(model.id, MODELS):
             continue
@@ -179,12 +185,25 @@ def _public_catalog_payload(revision: tuple[int, str]) -> _PublicCatalogPayload:
         trustedrouter = shape.get("trustedrouter")
         if isinstance(trustedrouter, dict) and trustedrouter.get("internal_only"):
             continue
+        if (
+            isinstance(trustedrouter, dict)
+            and not (trustedrouter.get("prepaid_available") or trustedrouter.get("byok_available"))
+            and model.id not in retired
+        ):
+            # No route can serve it (no prepaid and no BYOK route; pools and
+            # named decision models answer these flags from what authorize can
+            # serve), so every request for it is a 400, and listing it made
+            # catalog readers offer a model that cannot run: reseller ids that
+            # closed-weight admission refuses, ids whose last route was
+            # removed. A retired model stays listed: retirement disables its
+            # routes but keeps its public metadata.
+            continue
         if isinstance(trustedrouter, dict):
             trustedrouter["last_route_change_at"] = last_changes.get(model.id)
         shapes.append(shape)
     frozen_shapes = tuple(shapes)
-    full_body = _json_bytes({"data": frozen_shapes})
-    body = _json_bytes({"data": [_list_model_shape(shape) for shape in frozen_shapes]})
+    full_body = _json_bytes(_model_list(frozen_shapes))
+    body = _json_bytes(_model_list([_list_model_shape(shape) for shape in frozen_shapes]))
     picker_body = _json_bytes({"data": [_picker_model_shape(shape) for shape in frozen_shapes]})
     gzip_body = gzip.compress(body, compresslevel=6, mtime=0)
     full_gzip_body = gzip.compress(full_body, compresslevel=6, mtime=0)
@@ -203,6 +222,18 @@ def _public_catalog_payload(revision: tuple[int, str]) -> _PublicCatalogPayload:
         picker_etag=_content_etag(picker_body),
         picker_gzip_body=picker_gzip_body,
         picker_gzip_etag=_content_etag(picker_gzip_body),
+    )
+
+
+def _models_with_a_retired_route() -> frozenset[str]:
+    # A retirement in effect at the lifecycle clock names the model; the
+    # catalog drops the retired endpoint itself, so the endpoint table cannot
+    # answer this.
+    return frozenset(
+        model_id
+        for retirement in provider_retirements()
+        for model_id in retirement.model_ids
+        if provider_model_retired(retirement.provider, model_id)
     )
 
 
@@ -317,7 +348,7 @@ def _openai_service_tier_metadata(provider: str, model_id: str) -> dict[str, Any
     return {"service_tiers": ["default"]}
 
 
-def _endpoint_pricing_payload(endpoint: ModelEndpoint) -> dict[str, str]:
+def _endpoint_pricing_payload(endpoint: ModelEndpoint) -> dict[str, Any]:
     from trusted_router.speech import SPEECH_MODELS
     from trusted_router.transcription import TRANSCRIPTION_MODELS
     from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_pricing
@@ -329,7 +360,7 @@ def _endpoint_pricing_payload(endpoint: ModelEndpoint) -> dict[str, str]:
         return transcription.pricing
     if (spec := SPEECH_MODELS.get(endpoint.model_id)) and not spec.token_billed:
         return spec.non_token_pricing
-    payload = {
+    payload: dict[str, Any] = {
         "prompt": microdollars_per_million_tokens_to_token_decimal(
             endpoint.prompt_price_microdollars_per_million_tokens
         ),
@@ -341,6 +372,9 @@ def _endpoint_pricing_payload(endpoint: ModelEndpoint) -> dict[str, str]:
     cached_price = tiers[0].prompt_cached_price_microdollars_per_million_tokens if tiers else None
     if cached_price is not None:
         payload["input_cache_read"] = microdollars_per_million_tokens_to_token_decimal(cached_price)
+    model = MODELS.get(endpoint.model_id)
+    if model is not None and (public_tiers := public_token_price_tiers(endpoint, model)):
+        payload["tiers"] = token_price_tiers_payload(public_tiers)
     return payload
 
 
@@ -482,6 +516,19 @@ def _image_endpoint_shape(model: Any, endpoint: ModelEndpoint) -> dict[str, Any]
     }
 
 
+class ModelListResponse(BaseModel):
+    """Schema for GET /v1/models: OpenAI's list envelope around OpenRouter rows."""
+
+    object: Literal["list"]
+    data: list[dict[str, Any]]
+
+
+def _model_list(shapes: Any) -> dict[str, Any]:
+    """GET /v1/models envelope. OpenRouter sends only `data`; OpenAI also sends
+    `"object": "list"`, and strict OpenAI-compatible clients check for it."""
+    return {"object": "list", "data": shapes}
+
+
 def public_video_models() -> dict[str, Any]:
     return {"data": [
         dedicated_video_row(row) for row in _current_catalog_payload().shapes
@@ -500,6 +547,13 @@ def register_catalog_routes(router: APIRouter) -> None:
     def embeddings_models() -> dict[str, list[dict[str, Any]]]:
         return {
             "data": [model_to_openrouter_shape(m) for m in MODELS.values() if m.supports_embeddings]
+        }
+
+    @router.get("/rerank/models")
+    def rerank_models() -> dict[str, list[dict[str, Any]]]:
+        return {
+            "data": [model_to_openrouter_shape(m) for m in MODELS.values()
+                     if m.supports_rerank and is_publicly_listed(m)]
         }
 
     @router.get("/images/models")
@@ -548,11 +602,13 @@ def register_catalog_routes(router: APIRouter) -> None:
 
     @router.get(
         "/models",
-        response_model=dict[str, list[dict[str, Any]]],
+        response_model=ModelListResponse,
         summary="List public models",
         description=(
             "Returns the live public model catalog. No API key is required. "
             "The canonical production URL is https://api.trustedrouter.com/v1/models. "
+            "pricing.tiers lists the headline route's ordered token rates when tiered; "
+            "the tier is chosen by total prompt tokens including cached tokens. "
             "trustedrouter.capabilities agrees with model discovery declarations: "
             "tools, seed, vision (image input), and confidential booleans, plus reasoning_effort. "
             "tools and seed reflect the model's supported_parameters; vision reflects "
@@ -620,7 +676,7 @@ def register_catalog_routes(router: APIRouter) -> None:
         shapes = _public_model_shapes(request)
         if not include_endpoints:
             shapes = [_list_model_shape(shape) for shape in shapes]
-        body = _json_bytes({"data": shapes})
+        body = _json_bytes(_model_list(shapes))
         compressed = gzip.compress(body, compresslevel=6, mtime=0)
         return _cached_json_response(
             request,
@@ -647,7 +703,10 @@ def register_catalog_routes(router: APIRouter) -> None:
             gzip_etag=catalog_payload.picker_gzip_etag,
         )
 
-    @router.get("/models/{author}/{slug}/endpoints")
+    @router.get(
+        "/models/{author}/{slug}/endpoints",
+        openapi_extra={"responses": catalog_pricing_responses()},
+    )
     def model_endpoints(
         author: str,
         slug: str,

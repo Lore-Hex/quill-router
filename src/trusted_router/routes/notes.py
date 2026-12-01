@@ -8,6 +8,7 @@ from fastapi import FastAPI, Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from trusted_router.dashboard import public_openrouter_notice_html
+from trusted_router.notes_redirects import NOTE_REDIRECTS
 
 _ORIGIN = "https://raw.githubusercontent.com/Lore-Hex/quill-router/published-notes"
 _SLUG = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -43,9 +44,10 @@ def register_notes(app: FastAPI) -> None:
 
     @app.api_route("/notes/{slug}", methods=["GET", "HEAD"], include_in_schema=False)
     def note(slug: str, request: Request) -> Response:
-        if slug == "openrouter-minimax-prompt-notice":
+        target = NOTE_REDIRECTS.get(slug)
+        if target is not None:
             query = request.url.query
-            return RedirectResponse("/openrouter" + (f"?{query}" if query else ""), status_code=308)
+            return RedirectResponse(target + (f"?{query}" if query else ""), status_code=308)
         if len(slug) > 160 or not _SLUG.fullmatch(slug):
             return Response(status_code=404)
         return _document(f"{slug}/index.html", "text/html")

@@ -88,7 +88,7 @@ def test_provider_onboarding_page_has_machine_readable_requirements(
 
     assert response.status_code == 200
     assert "List your models on TrustedRouter." in response.text
-    assert "provider.ops@nytex.com" not in response.text.lower()
+    assert "ops@nytex.com" not in response.text.lower()
     assert "providers@trustedrouter.com" not in response.text
     soup = BeautifulSoup(response.text, "html.parser")
     contact = soup.select('a[data-provider-contact]')

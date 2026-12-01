@@ -51,7 +51,7 @@ Manager with dedicated worker access and authorized operator access. No personal
 image. Operator provisioning uses the existing local login; it is never scheduled.
 The Axiom token expires in one year and must be rotated before expiry.
 
-The job uses 1 CPU and 1 GiB only while running. ClickHouse queries use at most
+The job uses 1 CPU and 2 GiB only while running. ClickHouse queries use at most
 two threads, 512 MiB and 45 seconds. Incremental export avoids reingesting every
 historical journey each run. No data goes to Google Ads or another ad platform.
 
@@ -72,12 +72,36 @@ Keep source transport and timestamps unchanged when replaying historical data.
 The `deploy-growth-sync` workflow keeps the gateway-attempt and billing-owner
 collector flags exactly as the running job has them unless the operator picks
 `true` or `false` for that run; its summary records the before and after values.
-The isolated export job has 1 GiB of memory because 512 MiB runs exhausted
-memory while serializing the retained checkpoint after ingest. Its existing
+On November 25 the 1 GiB worker stopped committing its checkpoint. It repeatedly
+sent data and a heartbeat and was killed for memory before committing. Subsequent
+executions sometimes exited successfully only because a stale lease was active.
+The worker now shares immutable historical rows, sends at most 500 changed rows
+at once, compresses JSON incrementally, and emits the heartbeat **after** the
+generation-checked save. The job has 2 GiB of working headroom. Its existing
 row limits, timeout, CPU, network and identity remain unchanged. A failed
 release execution restores the previous image, memory limit and collector
-flags. Verify completed Cloud Run executions, not just pre-checkpoint Axiom
-heartbeats, when checking the two scheduled cycles.
+flags. Verify two advancing committed watermarks and late-day acquisition and
+UTC daily usage in Axiom. A successful lease skip is not a completed export.
+
+### Growth capacity
+
+The committed-checkpoint log includes uncompressed and compressed bytes and the
+fraction of the highest state limit. At 70% it logs a warning. The limits are
+300,000 acquisition events, 100,000 usage rows, 180 MB of JSON and 40 MB of gzip;
+do not increase them to silence failures. The November incident involved about
+126,000 retained events. **The single-checkpoint design is not qualified for
+10x sustained volume.** Before reaching a guard, partition event and daily usage
+history, keep identity and attribution indexes across partitions, and recompute
+only affected journeys. Publish immutable changed partitions before atomically
+advancing a manifest; keep the old generation available for rollback. Qualify
+the migration against the existing projection in shadow, with 10x retained
+cardinality and arrival rate, late and conflicting evidence, crash/replay,
+both collectors enabled and two consecutive on-time commits. Replaying into
+the production Axiom dataset is not a load test.
+
+The worker does not request website IPs from Axiom or project them from Cloud
+Logging unless the operator explicitly sets `GROWTH_WEBSITE_IP_ENABLED=true`
+after reviewing dataset access. The recovery deploy does not set this flag.
 
 ### Gateway Attempt Recovery
 
@@ -153,3 +177,43 @@ heartbeat alone do not prove source delivery.
 The optional operator tool `scripts.axiom_growth.alerts` configures a debounced
 email monitor. It has not been enabled: notification delivery requires separate
 approval. Freshness warnings on all four dashboards are active.
+
+## Dense-source recovery
+
+A requested source window that exceeds a recognized row, query, or pagination
+budget now switches the worker into segmented mode. The transition saves only
+the query plan under the existing checkpoint generation; it does not ingest,
+emit a success heartbeat, or advance an acquisition/usage cursor. Authentication,
+incomplete results, and unexpected upstream errors are not capacity signals.
+
+Segmented runs retain the original source quotas and issue at most one
+acquisition window and one bounded ClickHouse usage query per execution.
+Forward acquisitions alternate with a resumable 24-hour late-arrival sweep.
+An older backlog gets priority without erasing the pending sweep. Usage reads
+alternate completed live days with a rolling 30-day repair, independently of
+the acquisition lane. A dense usage day bisects a stable SHA-256 key range;
+only a completely read range replaces its old rows. A failed read or CAS does
+not skip a slice. Learned widths are retained. Crossing source retention or
+exhausting the smallest slice requires intervention, never dropping data.
+
+`growth.source_replanned` is not evidence of delivery. On actual delivery
+inspect `source_window_mode`, `observed_through`, `acquisition_repair_next`,
+`usage_repair_next`, and `usage_live_day`. A partly refreshed day is not a
+consistent point-in-time usage snapshot. These source controls do not waive
+the separate retained-state limits or the partition shadow promotion gates.
+
+Offline receipt: `python -m scripts.axiom_growth.source_bench` drives 6,300
+arrivals per five minutes and 111,000 distinct usage groups per day. Both the
+24-hour event sweep and the 30-day usage sweep finished in 248 scheduled
+cycles (20h40m simulated) with zero final forward lag. Largest successful
+reads were 19,530 events and 28,075 usage groups; eight capacity replans
+advanced no cursor. This tests the planner and shard membership, not live
+ClickHouse query cost.
+
+Gateway audit replay has a separate budget. If the first settled, forward-only
+window exhausts a fresh execution's budget, the worker records a smaller
+window for the next execution. It retries at the original cursor; partial pages
+never count. A `growth.gateway_replanned` log is a plan change, not delivery.
+Reaching the one-second minimum without progress is an operator condition.
+Live late-arrival overlap is never shortened. Twelve completed windows can
+increase the width back toward five minutes without raising any source limit.

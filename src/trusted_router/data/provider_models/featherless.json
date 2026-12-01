@@ -438,12 +438,14 @@
       "id": "z-ai/glm-5.1",
       "upstream_id": "zai-org/GLM-5.1",
       "context_length": 202752,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 1300000,
       "output_token_price_per_m": 4300000,
       "supported_features": [
         "tools"
-      ]
+      ],
+      "missing_since": "2026-11-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3.8-2.4T-A95B",
@@ -788,12 +790,14 @@
       "id": "z-ai/glm-5",
       "upstream_id": "zai-org/GLM-5",
       "context_length": 202752,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 3150000,
       "supported_features": [
         "tools"
-      ]
+      ],
+      "missing_since": "2026-11-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen-AgentWorld-35B-A3B",
@@ -1570,9 +1574,11 @@
       "supported_features": [
         "tools"
       ],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 550000,
-      "output_token_price_per_m": 2200000
+      "output_token_price_per_m": 2200000,
+      "missing_since": "2026-11-24",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "zai-org/GLM-4.7",
@@ -1687,12 +1693,10 @@
       "upstream_id": "XiaomiMiMo/MiMo-V2.6-Flash-RL",
       "context_length": 1048576,
       "supported_features": [],
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 107800,
       "output_token_price_per_m": 280000,
-      "max_output_tokens": 32768,
-      "missing_since": "2026-11-23",
-      "routable_reason": "delisted-upstream"
+      "max_output_tokens": 32768
     },
     {
       "display_name": "XiaomiMiMo/MiMo-V2.6-Flash-MOPD",
@@ -1714,13 +1718,13 @@
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": true,
-      "input_token_price_per_m": 107800,
-      "output_token_price_per_m": 280000
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 420000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-11-23T21:28:34Z",
+  "generated_at": "2026-11-25T03:28:56Z",
   "price_scale": "microdollars_per_million",
   "model_count": 69
 }

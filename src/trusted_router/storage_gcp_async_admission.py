@@ -122,6 +122,21 @@ def control_statement(identity: str) -> tuple[str, dict[str, Any], dict[str, Any
             {"kind": param_types.STRING, "id": param_types.STRING})
 
 
+# The health publisher's backlog read gets a longer deadline than the money
+# reads. It reads the head of tr_settle_outbox_unresolved, a sparse index that
+# every pending-to-done settle deletes an entry from, and the database keeps
+# deleted versions for its whole version retention period (seven days in
+# production until 2026-11-29, one day since, once garbage collection catches
+# up). The read steps over all of them however small the live backlog
+# is: on 2026-11-29 it scanned under one live row and spent about 0.3 CPU-
+# seconds an execution, so the 500 ms cut timed out tens of times an hour and
+# tripped the Spanner API-failure alert. A slow read now publishes evidence
+# observed at its START (so it is never fresher than it is), instead of none;
+# 1.5 s plus the 2 s publish interval stays inside the 5 s health freshness.
+HEALTH_BACKLOG_READ_SECONDS = 1.5
+HEALTH_BACKLOG_REQUEST_TAG = "tr_async_drain_backlog"
+
+
 def unresolved_statement() -> tuple[str, dict[str, Any], dict[str, Any]]:
     # Sparse covering index includes old rows without workspace ownership, dead
     # rows and active leases. A sentinel makes truncation explicitly unhealthy.
@@ -341,10 +356,14 @@ def _percentile(sorted_ages: list[float], p: float) -> float:
     return sorted_ages[max(0, math.ceil(len(sorted_ages) * p) - 1)] if sorted_ages else 0.0
 
 
-def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]]) -> list[Any]:
+def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]], *,
+           timeout: float = READ_DEADLINE_SECONDS, request_tag: str | None = None) -> list[Any]:
     sql, params, types = statement
+    options: dict[str, str] = {"priority": "PRIORITY_LOW"}
+    if request_tag is not None:
+        options["request_tag"] = request_tag
     return list(reader.execute_sql(sql, params=params, param_types=types,
-                timeout=READ_DEADLINE_SECONDS, retry=None, request_options={"priority": "PRIORITY_LOW"}))
+                timeout=timeout, retry=None, request_options=options))
 
 
 def read_health(database: Any) -> dict[str, Any] | None:
@@ -478,7 +497,8 @@ def publish_health(database: Any) -> dict[str, Any]:
     observed = time.time()  # read START, never refresh old evidence on receipt
     # One snapshot for both reads: the grace rows are read as of the backlog.
     with database.snapshot(multi_use=True) as snapshot:
-        rows = _query(snapshot, unresolved_statement())
+        rows = _query(snapshot, unresolved_statement(), timeout=HEALTH_BACKLOG_READ_SECONDS,
+                      request_tag=HEALTH_BACKLOG_REQUEST_TAG)
         complete = len(rows) <= HEALTH_ROW_LIMIT
         ages = []
         amount = dead = 0

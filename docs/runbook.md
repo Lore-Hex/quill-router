@@ -5,6 +5,7 @@ monitor pages, find the matching section and follow the steps. Every entry
 came from a real incident; the linked commits are the receipts.
 
 Index:
+- [Ship a critical fix to the GCP control plane](design/ci-deploy-latency.md#emergency-gcp-control-plane-release)
 - [Router-core four-nines page fires](#router-core-page)
 - [Drain or disable one gateway region](#region-drain)
 - [Spanner or ClickHouse is degraded](#storage-degraded)
@@ -340,10 +341,31 @@ carries it. The dispatch therefore comes at the first refresh run that reaches
 its last step after those four hours. (From `65ceb7c`, 2026-05-13,
 until this rule, every snapshot push dispatched a rollout of its own.)
 
+**Protective snapshots skip the four hours.** When the route history
+(`src/trusted_router/data/model_changes.jsonl`) gained, beyond the delivered
+release, a net removal of an endpoint or model (how a `routable: false` hold
+of any reason, or a dropped endpoint, shows up) or a retirement whose
+effective time has passed, the check dispatches on the first refresh run that
+reaches its last step, usually the run that published the hold. A snapshot
+that mixes a hold with price changes or new routes counts as protective;
+price-only snapshots, additions and re-admissions keep the four-hour rule, as
+does a range the check cannot classify (the compare omitted the history's
+patch). The fast path dispatches only when no deploy run of main's head
+exists (one dispatch per head still holds), no `deploy.yml` run on main is in
+flight (later protective snapshots coalesce into the next rollout instead of
+queueing a storm), and main's head has a green `ci.yml` run, the one
+`gate-on-ci` reads. The deploy's own CI gate, mutex, FIFO leases and bake
+rules are unchanged. Expected hold-to-live: about one rollout (1 to 1.5 h)
+after the hold reaches main, or one more rollout when another deploy is
+already in flight, instead of 3 to 7 h. Its `wait` lines say which condition
+held it (`coalesces into the next rollout`, `already had its one automatic
+deploy`, `no dispatch before CI is green`).
+
 If the deployed catalog stays stale for longer than that:
 1. Read that step's log in the latest `refresh-prices.yml` run. It prints the
    decision and the reason. `wait` names what the snapshot waits for: it is
-   younger than the limit, or a deploy run that has not completed carries it.
+   younger than the limit and not protective, or a deploy run that has not
+   completed carries it, or (protective) one of the fast path's conditions.
    `dispatch` is followed by the `dispatched deploy.yml for a waiting
    snapshot` log line.
 2. A failed step whose log says `stuck` means the snapshot is past the limit,
@@ -782,6 +804,17 @@ The accepted values are `off`, `observe` and `act`; case and surrounding
 whitespace do not matter. Anything else (`disabled`, `false`, an empty value)
 refuses to start, so a misspelling is an error in front of you and the previous
 revision keeps serving, instead of a remediator that silently kept running.
+
+A pass that outlives `TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS` (15 s) answers
+202 with `"deadline_exceeded": true` and `"worker": "continuing"` (the worker
+thread finishes on its own and keeps the process's single-flight slot, so the
+next tick gets 429 "already in progress" and skips) or `"abandoned"` (it never
+started and was cancelled). One overrun logs
+`synthetic.remediator_deadline_exceeded` at WARNING; the third in a row in one
+process logs it at ERROR with `repeated=true`, which reaches Sentry. Each
+analytics read inside a pass is capped at
+`TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS` (5 s), so repeated overruns mean
+ClickHouse is unreachable or very slow; check the analytics cluster first.
 
 Until 2026-09-21 `off` covered only the in-process loop. Both AWS observers ran
 with it set and a scheduled pass still read about 309 MB from DSQL every two

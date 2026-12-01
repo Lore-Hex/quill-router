@@ -86,7 +86,21 @@ HEALTH_PROBE_PATHS = frozenset({"/health", "/v1/health"})
 # keys or fetch release records, and where the route is not mounted the path
 # is a 404 page render.
 CONTROL_PLANE_EVIDENCE_PATH = "/trust/control-plane.json"
-CONTROL_PLANE_EVIDENCE_SURFACES = frozenset({"combined", "public", "observer"})
+CONTROL_PLANE_EVIDENCE_SURFACES = frozenset({"combined", "public", "observer", "control"})
+# The public status document every cloud's peer_monitor fetches
+# (synthetic/fleet.py), and the surfaces that mount it (the same
+# register_public_routes surfaces as the evidence route). It is metered in its
+# OWN bucket instead of the shared source bucket. In `untrusted` mode one
+# source bucket admits a whole deployment, so one client walking a path
+# wordlist (cheap 404s) spends it in seconds and every other request is
+# refused for the rest of the window: the AWS and Azure observers, which have
+# no front door to tell clients apart, then answer the fleet's watchers 429
+# and the cloud is reported down while serving fine. Its own bucket keeps the
+# document readable through traffic on other paths, and keeps it metered:
+# the body is served from the status response cache, and a flood of this one
+# path still exhausts only this one bucket.
+STATUS_DOCUMENT_PATH = "/status.json"
+STATUS_DOCUMENT_SURFACES = frozenset({"combined", "public", "observer"})
 STATUS_HOST_EXACT_PATHS = frozenset(
     {
         "/",
@@ -433,14 +447,8 @@ def current_csp_nonce() -> str:
 
 
 #: The policy the site would have to satisfy before CSP can be enforced.
-#: Derived from what the templates actually reference today (jsdelivr for a
-#: couple of scripts, the trust and status subdomains, GitHub links), not from
-#: a generic template -- a policy nobody measured is one that gets switched to
-#: report-only forever.
-#: Script origins the templates actually load today: our own static files,
-#: four jsdelivr libraries, and Adyen's checkout SDK on the credits page.
+#: Chat libraries are served from 'self'. The credits page also uses Adyen.
 CSP_SCRIPT_ORIGINS = (
-    "https://cdn.jsdelivr.net",
     "https://checkoutshopper-live.cdn.adyen.com",
     "https://checkoutshopper-test.cdn.adyen.com",
 )
@@ -463,9 +471,9 @@ def content_security_policy(nonce: str) -> str:
         (
             "default-src 'self'",
             f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS),
-            "style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+            "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: https:",
-            "font-src 'self' data: https://cdn.jsdelivr.net",
+            "font-src 'self' data:",
             "connect-src 'self' https://api.trustedrouter.com "
             "https://trust.trustedrouter.com https://status.trustedrouter.com",
             "frame-src 'self' https://checkoutshopper-live.cdn.adyen.com "
@@ -613,6 +621,14 @@ async def _rate_limit_request(
             namespace = "internal_ip"
             subject = fingerprint_subject(source)
             limit = settings.rate_limit_ip_per_window
+    elif (
+        request.method == "GET"
+        and routed_path == STATUS_DOCUMENT_PATH
+        and settings.service_surface in STATUS_DOCUMENT_SURFACES
+    ):
+        namespace = "status_document"
+        subject = fingerprint_subject(source)
+        limit = settings.rate_limit_status_document_per_window
     else:
         namespace = "ip"
         subject = fingerprint_subject(source)

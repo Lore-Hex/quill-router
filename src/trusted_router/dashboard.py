@@ -9,7 +9,7 @@ import json
 import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
@@ -21,6 +21,11 @@ from xml.sax.saxutils import escape as xml_escape
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
+from trusted_router.agent_cost_guides import (
+    claude_code_context,
+    gateway_cost_context,
+    opencode_context,
+)
 from trusted_router.ai_iq import ai_iq_for_model
 from trusted_router.bedrock_group_buy import (
     BEDROCK_GROUP_BUY_SPEND_SOURCES,
@@ -60,6 +65,7 @@ from trusted_router.catalog import (
     endpoint_retention_metadata,
     endpoint_zero_data_retention,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
     model_eu_focused_provider_available,
     model_open_weights,
@@ -103,6 +109,7 @@ from trusted_router.content.legal import (
 )
 from trusted_router.content.token_index import token_index_context
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM, VENDOR_EXCLUSION_CLAIM
+from trusted_router.decision_model_page import decide_page_context
 from trusted_router.domains import canonical_public_url
 from trusted_router.fortanix_launch import COMPARISON_MODEL_ID as LAUNCH_OFFER_BASE_MODEL_ID
 from trusted_router.fortanix_launch import MODEL_ID as LAUNCH_OFFER_MODEL_ID
@@ -112,6 +119,7 @@ from trusted_router.fortanix_launch import (
     fortanix_launch_offer,
     launch_offer_facts,
 )
+from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import measured_for_model, measured_for_provider
 from trusted_router.middleware import current_csp_nonce
@@ -144,6 +152,8 @@ from trusted_router.provider_locations import (
     provider_model_locations,
 )
 from trusted_router.provider_precision import endpoint_precision_metadata
+from trusted_router.public_price_tiers import public_token_price_tiers
+from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
 from trusted_router.seo_meta import (
     SEO_TITLE_MAX_LENGTH,
@@ -249,6 +259,11 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/legal",
     "/privacy",
     "/who-can-see-your-data",
+    "/docs/opencode",
+    "/docs/claude-code",
+    "/docs/opencode-deepseek",
+    "/docs/cut-llm-api-costs",
+    "/llm-gateway-pricing",
     "/terms",
     "/support",
     "/bedrock-group-buy",
@@ -278,6 +293,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/sign-in-with-trustedrouter",
     *(f"/{slug}" for slug in COMPANY_SIGNIN_PAGES),
     "/openai-compatible-llm-api",
+    "/free-llm-api",
     "/kimi-k2-api",
     "/gemini-flash-alternative",
     "/llm-provider-latency-benchmarks",
@@ -803,7 +819,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "spend-controls": PublicPage(
         template="public/spend_controls_landing.html",
         title="Programmable LLM API Spend Controls & Budgets",
-        description="Set programmable daily, weekly, monthly and lifetime API key budgets. Include in-flight cost estimates with opt-in strict admission; final charges can exceed estimates.",
+        description="Compare programmable API key budgets in TrustedRouter, OpenRouter and LiteLLM. See reset windows and how TrustedRouter counts concurrent requests.",
     ),
     "prompt-caching": PublicPage(
         template="public/prompt_caching_landing.html",
@@ -870,8 +886,8 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         template="public/seo_abliterated_deepseek.html",
         title="Abliterated DeepSeek: Uncensored API for Cyberdefense",
         description=(
-            "Use abliterated (uncensored) DeepSeek for cyberdefense: SOC alert triage, "
-            "defensive code review and incident response via Maple's Confidential API."
+            "Find the DeepSeek V4.1 Flash 1017 Uncensored API model ID, compare routes, "
+            "and run a private alert-summary test with Maple’s Confidential API."
         ),
         faq_items=(
             ("Are abliterated DeepSeek and uncensored DeepSeek the same model?",
@@ -900,11 +916,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Is the DeepSeek API safe to use?",
-                f"It depends on which endpoint you call. api.deepseek.com is the vendor's own service, and several US states have restricted it on government devices. TrustedRouter serves the same MIT-licensed V4 weights through a hardware-attested gateway, and DeepSeek's own API is one of its routes. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} You can verify the attestation live at any time instead of relying on a policy.",
+                f"TrustedRouter lets you run DeepSeek through an attested gateway and enforce the privacy level your application requires. {VENDOR_EXCLUSION_CLAIM} {CONTENT_HANDLING_CLAIM} Review the selected provider’s privacy posture alongside the gateway attestation.",
             ),
             (
                 "Does using DeepSeek through TrustedRouter send data to China?",
-                f"It can on Standard routing, where DeepSeek's own API is one of the V4 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes add a contractual guarantee that providers keep nothing. Each route's privacy tier is listed on the models page, and the gateway's attestation is checkable live.",
+                f"Standard routing can include DeepSeek’s own API. {VENDOR_EXCLUSION_CLAIM} Confidential is a privacy requirement, not a geographic setting. For data-residency requirements, also review the selected provider’s inference location.",
             ),
             (
                 "How do I require DeepSeek zero data retention?",
@@ -1452,6 +1468,25 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "model routing, streaming, provider controls, and live gateway verification."
         ),
     ),
+    "free-llm-api": PublicPage(
+        template="public/free_llm_api.html",
+        title="Free LLM API",
+        description=(
+            "Get a free LLM API key with up to 1 million free tokens. No card required. "
+            "After that, pay per token through one OpenAI-compatible API."
+        ),
+        faq_items=(
+            (
+                "Is the LLM API free?",
+                "Your first tokens are free: up to 1 million, with no card. After that, you pay per token, "
+                "with no subscription.",
+            ),
+            (
+                "Do I need a new SDK?",
+                "No. Use the OpenAI SDK you already have and change the base URL and API key.",
+            ),
+        ),
+    ),
     "docs/migrate-from-openai": PublicPage(
         template="public/migrate_from_openai.html",
         title="Migrate from the OpenAI API",
@@ -1481,6 +1516,98 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             "The control plane never receives production inference prompt or output bodies; "
             "ordinary inference keeps no prompt or output logs. "
             "Anyone can verify the running image against the published release."
+        ),
+    ),
+    "docs/claude-code": PublicPage(
+        template="public/claude_code_docs.html",
+        title="Use Claude Code through TrustedRouter",
+        description=(
+            "Keep the same Claude Code with one TrustedRouter key, Claude models from multiple providers, "
+            "and per-key spend caps. Connect through the Anthropic Messages API with two environment variables."
+        ),
+        faq_items=(
+            ("How do I point Claude Code at a gateway, proxy or router?",
+             "Set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
+             "ANTHROPIC_AUTH_TOKEN to your TrustedRouter API key. Claude Code's default model IDs are accepted "
+             "for listed models that Anthropic serves directly. For any other model, set the alias variables "
+             "(ANTHROPIC_DEFAULT_OPUS_MODEL, ANTHROPIC_DEFAULT_SONNET_MODEL, ANTHROPIC_DEFAULT_HAIKU_MODEL and "
+             "ANTHROPIC_DEFAULT_FABLE_MODEL) or ANTHROPIC_MODEL to listed IDs, which carry the "
+             "anthropic/ prefix."),
+            ("What ANTHROPIC_BASE_URL should Claude Code use?",
+             "Use ANTHROPIC_BASE_URL=https://api.trustedrouter.com without /v1; the client appends /v1/messages. "
+             "Set ANTHROPIC_AUTH_TOKEN to your TrustedRouter key. To pick a model, ANTHROPIC_MODEL takes a "
+             "listed ID with the anthropic/ prefix, or Anthropic's own ID for a listed model that Anthropic "
+             "serves directly."),
+            ("Can I set a Claude Code spend limit per key?",
+             "Yes: use a dedicated TrustedRouter key as ANTHROPIC_AUTH_TOKEN with daily, weekly or monthly limits. "
+             "Strict mode includes outstanding estimates; actual charges can exceed estimates."),
+            ("What does Claude Code cost per session?",
+             "Add up the input and output tokens of every request in the session and multiply by the model's "
+             "price per million. The guide works an example of 50 requests at current prices for the cheapest "
+             "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
+             "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
+        ),
+    ),
+    "docs/opencode": PublicPage(
+        template="public/opencode.html",
+        title="OpenCode with TrustedRouter: API key, models and config",
+        description="Set up OpenCode with TrustedRouter: API keys, seven built-in aliases, model limits, V2 and 1.x configs, and switching from OpenRouter.",
+        faq_items=(
+            ("How do I connect a TrustedRouter API key in OpenCode?",
+             "Create a key at Console → API Keys, run /connect, choose TrustedRouter, "
+             "enter the key, then run /models. A saved account takes precedence over "
+             "TRUSTEDROUTER_API_KEY in the server environment."),
+            ("Why is the OpenCode selector trustedrouter/trustedrouter/zdr?",
+             "The first trustedrouter is the OpenCode provider ID. Everything after "
+             "the first slash is the TrustedRouter model ID, trustedrouter/zdr."),
+        ),
+    ),
+    "docs/opencode-deepseek": PublicPage(
+        template="public/opencode_deepseek.html",
+        title="DeepSeek in OpenCode: direct, OpenRouter or TrustedRouter",
+        description="Compare three DeepSeek routes in OpenCode, with exact selectors, credentials, V2 and 1.x configuration, and TrustedRouter provider prices.",
+        faq_items=(
+            ("How do I use DeepSeek directly in OpenCode?",
+             "DeepSeek recommends OpenCode v1.18.30 or later. Run /connect, select "
+             "deepseek, enter a DeepSeek key, then select DeepSeek-V4-Flash."),
+            ("How do I use DeepSeek through TrustedRouter in OpenCode?",
+             "Connect TrustedRouter and add deepseek/deepseek-v4.1-flash to its models "
+             "map, then select trustedrouter/deepseek/deepseek-v4.1-flash."),
+        ),
+    ),
+    "llm-gateway-pricing": PublicPage(
+        template="public/llm_gateway_pricing.html",
+        title="LLM gateway pricing: fees, markup and a worked example",
+        description="OpenRouter and Cloudflare charge 5% to 8% on credits; Vercel has no gateway fee; TrustedRouter adds 5.5% to tokens with no monthly or seat fee.",
+        faq_items=(
+            ("What is the cheapest OpenAI-compatible LLM gateway?",
+             "Self-hosted LiteLLM has no gateway fee; include infrastructure costs. "
+             "For $100.00 of inference in gateway fee terms on fully spent credits, Vercel "
+             "costs $100.00, Cloudflare Unified Billing and OpenRouter crypto $105.00, "
+             "TrustedRouter and OpenRouter Standard $105.50, and OpenRouter Business $108.00."),
+            ("Which LLM gateways show per-request cost?",
+             "TrustedRouter, OpenRouter, LiteLLM, Portkey (Prisma AIRS AI Gateway), "
+             "Cloudflare AI Gateway and Vercel AI Gateway expose request cost or spend "
+             "views. Some show calculated estimates rather than settled charges."),
+            ("Is an LLM gateway worth the markup versus calling the provider directly?",
+             "Direct is cheaper by the fee for one provider and unchanged usage. "
+             "For several providers, fallback, one bill and per-key budgets can justify "
+             "a gateway's fee; compare the all-in cost for your workload."),
+        ),
+    ),
+    "docs/cut-llm-api-costs": PublicPage(
+        template="public/cut_llm_api_costs.html",
+        title="Cut LLM API costs without rewriting your code",
+        description="Keep your OpenAI SDK, change the base URL and model, and compare cheaper models, fallback, quality escalation, caching and 50% native Batch discounts.",
+        faq_items=(
+            ("How can I cut AI API costs without rewriting code?",
+             "Keep the OpenAI SDK request shape, configure the TrustedRouter base URL "
+             "and credential, and choose a cheaper model for suitable tasks. Compare "
+             "the 80/20 model allocation and eligible 50% native Batch discount."),
+            ("How do I route to cheaper models and fall back to premium ones?",
+             "Put the cheaper model in model and the premium model in models. "
+             "TrustedRouter tries them in order for serving failures. Quality "
+             "escalation needs application validation and can bill both calls."),
         ),
     ),
     "docs/simple-start": PublicPage(
@@ -2469,6 +2596,8 @@ def _model_kind_phrase(model: Model, view: Mapping[str, object]) -> str:
         return "speech-to-text model"
     if view["fetch"]:
         return "web fetch tool"
+    if model.supports_rerank:
+        return "reranking model"
     if view["supports_embeddings"] and not view["supports_chat"]:
         return "embedding model"
     if view["supports_decide"] and not view["supports_chat"]:
@@ -2577,9 +2706,15 @@ def _model_page(
         f"Use {short_name} through TrustedRouter in this project.",
         "",
         f"1. Read {llms_url}",
-        "2. Point the OpenAI-compatible client at",
-        f"   {settings.api_base_url} and read the key from",
-        "   TRUSTEDROUTER_API_KEY.",
+        *((
+            "2. Send POST requests to",
+            f"   {settings.api_base_url}/rerank and read the key from",
+            "   TRUSTEDROUTER_API_KEY.",
+        ) if model.supports_rerank else (
+            "2. Point the OpenAI-compatible client at",
+            f"   {settings.api_base_url} and read the key from",
+            "   TRUSTEDROUTER_API_KEY.",
+        )),
     )
     return {
         "short_name": short_name,
@@ -2737,6 +2872,8 @@ def _env() -> Environment:
     env.globals["decide_path"] = DECIDE_PATH
     env.globals["decide_path_aliases"] = DECIDE_PATH_ALIASES
     env.globals["content_handling_claim"] = CONTENT_HANDLING_CLAIM
+    env.globals["gateway_processing_claim"] = gateway_processing_claim
+    env.globals["gateway_hop_claim"] = GATEWAY_HOP_CLAIM
     env.globals["vendor_exclusion_claim"] = VENDOR_EXCLUSION_CLAIM
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
@@ -3235,6 +3372,9 @@ def public_page_html(
 ) -> str:
     page = PUBLIC_PAGES[page_key]
     path = f"/{page_key}"
+    free_api = _free_llm_api_context() if page_key == "free-llm-api" else None
+    if free_api is not None and free_api["free_api_floor"]:
+        page = _free_llm_api_page(page, free_api["free_api_floor"])
     return _render_public_page(
         settings,
         page,
@@ -3245,15 +3385,89 @@ def public_page_html(
             canonical_public_url(settings, canonical_path) if canonical_path is not None else None
         ),
         robots_meta=robots_meta,
+        extra_json_ld=(
+            {
+                "@type": "WebPage",
+                "name": page.title,
+                "url": canonical_public_url(settings, canonical_path or path),
+                "description": page.description,
+            },
+        ) if page_key == "llm-gateway-pricing" else (),
         extra_context=(
-            _green_tokens_context() if page_key == "green-tokens"
+            (opencode_context() | gateway_cost_context())
+            if page_key in {"docs/opencode", "docs/opencode-deepseek"}
+            else claude_code_context() if page_key == "docs/claude-code"
+            else gateway_cost_context()
+            if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
+            else decide_page_context() if page_key == "docs/decide"
+            else _green_tokens_context() if page_key == "green-tokens"
             else token_index_context() if page_key == "index"
             else company_signin_context(page_key) if page_key in COMPANY_SIGNIN_PAGES
             else {"hero_price_bars": _popular_price_bars(test_mode=settings.environment == "test")}
             if page_key == "pricing"
+            else free_api if free_api is not None
             else None
         ),
     )
+
+
+def _cents_per_million(microdollars_per_million: int) -> str:
+    """Price per million tokens in cents, the way the 1¢ floor is quoted."""
+    cents = Decimal(microdollars_per_million) / Decimal(MICRODOLLARS_PER_DOLLAR // 100)
+    if cents >= 100:
+        return f"${cents / 100:.2f}"
+    rounded = cents.quantize(Decimal("1")) if cents >= 10 else cents.quantize(Decimal("0.1"))
+    return f"{rounded.normalize():f}¢"
+
+
+def _free_llm_api_context() -> dict[str, Any]:
+    """The price table plus its lowest per-token price, so the header, meta
+    description and FAQ quote the same live number as the table."""
+    models = free_llm_api_models()
+    floor = min((model["floor_micro"] for model in models), default=None)
+    return {
+        "free_api_models": models,
+        "free_api_floor": _cents_per_million(floor) if floor is not None else None,
+    }
+
+
+def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
+    faq = dict(page.faq_items)
+    faq["Is the LLM API free?"] = (
+        f"Your first tokens are free: up to 1 million, with no card. After that, the cheapest models "
+        f"cost {floor} per million tokens, so small projects cost very little."
+    )
+    return replace(
+        page,
+        description=(
+            "Get a free LLM API key with up to 1 million free tokens. No card required. "
+            f"After that, models start at {floor} per million tokens through one OpenAI-compatible API."
+        ),
+        faq_items=tuple(faq.items()),
+    )
+
+
+def free_llm_api_models(limit: int = 6) -> list[dict[str, Any]]:
+    """The trustedrouter/cheap pool, cheapest first, priced from the live catalog."""
+    offer_label = LaunchOfferFacts.end_label if fortanix_launch_offer() else None
+    rows: list[tuple[int, dict[str, Any]]] = []
+    for model in cheap_candidate_models():
+        if model.internal_only:
+            continue
+        route = _cheapest_priced_route(model)
+        if route is None:
+            continue
+        prompt = route.prompt_price_microdollars_per_million_tokens
+        completion = route.completion_price_microdollars_per_million_tokens
+        rows.append((prompt + completion, {
+            "id": model.id,
+            "input": _cents_per_million(prompt),
+            "output": _cents_per_million(completion),
+            "offer": offer_label if model.id == LAUNCH_OFFER_MODEL_ID else None,
+            "floor_micro": min(prompt, completion),
+        }))
+    rows.sort(key=lambda row: (row[0], row[1]["id"]))
+    return [row for _, row in rows[:limit]]
 
 
 def _green_tokens_context() -> dict[str, Any]:
@@ -3483,6 +3697,13 @@ def public_competitor_compare_html(settings: Settings, slug: str) -> str | None:
     )
 
 
+def _rerank_example_model() -> str | None:
+    """A listed Voyage rerank model for the docs example, or none while unlisted."""
+    listed = [m.id for m in MODELS.values()
+              if m.provider == "voyage" and m.supports_rerank and is_publicly_listed(m)]
+    return "voyage/rerank-2.5" if "voyage/rerank-2.5" in listed else next(iter(listed), None)
+
+
 def _render_public_page(
     settings: Settings,
     page: PublicPage,
@@ -3533,6 +3754,7 @@ def _render_public_page(
         .render(
             api_base_url=settings.api_base_url,
             control_plane_api_base_url=f"https://{settings.trusted_domain}/v1",
+            rerank_example_model=_rerank_example_model(),
             site_url=resolved_site_url,
             canonical_url=canonical_url,
             title=f"{page.title} | TrustedRouter",
@@ -4133,7 +4355,7 @@ def _popular_price_bars(*, test_mode: bool) -> list[dict[str, Any]]:
             _model_view(model, test_mode=test_mode)
             for model in MODELS.values()
             if model.id in _MODEL_DISCOVERY_PRIORITY_INDEX
-            and not model.internal_only
+            and is_publicly_listed(model)
             and not is_listing_alias(model.id, MODELS)
         ]
     )
@@ -4142,7 +4364,7 @@ def _popular_price_bars(*, test_mode: bool) -> list[dict[str, Any]]:
 def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
     test_mode = settings.environment == "test"
     all_models = [_model_view(model, test_mode=test_mode) for model in MODELS.values()
-                  if not model.internal_only and not is_listing_alias(model.id, MODELS)]
+                  if is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)]
     all_models.sort(key=_model_discovery_sort_key)
     models = all_models
     normalized_filter = model_filter.strip().lower()
@@ -4488,16 +4710,7 @@ def public_chat_html(settings: Settings) -> str:
         _env()
         .get_template("public/chat.html")
         .render(
-            # CRITICAL: chat playground uses /chat-proxy/v1 (same-origin
-            # streaming pipe in routes/chat_proxy.py) to forward to
-            # api.trustedrouter.com. Direct browser fetch to api.trustedrouter.com
-            # is blocked by CORS (the attested gateway 401s preflight
-            # with no ACAO headers). The proxy pipes raw bytes without
-            # inspecting / logging them — privacy posture matches the
-            # attested gateway itself. Same-origin also means x-trustedrouter-
-            # provider response headers are visible without any CORS
-            # expose-headers work, so "via {provider}" lights up.
-            api_base_url="/chat-proxy/v1",
+            api_base_url=settings.api_base_url.rstrip("/"),
             # Catalog discovery is public control-plane metadata. Keep it
             # same-origin so browsers never depend on gateway CORS policy.
             catalog_base_url="/v1",
@@ -4521,7 +4734,7 @@ def public_fusion_html(settings: Settings) -> str:
         _env()
         .get_template("public/fusion_playground.html")
         .render(
-            api_base_url="/chat-proxy/v1",
+            api_base_url=settings.api_base_url.rstrip("/"),
             catalog_base_url="/v1",
             site_url=f"https://{settings.trusted_domain}/synth",
             title="Synth | TrustedRouter",
@@ -4589,6 +4802,18 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
+    description = (
+        f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
+        "policy sources, privacy posture, regional availability, and API support."
+    )
+    pricing_example = None
+    if provider_slug == "byteplus":
+        pricing_example = next(
+            (row for row in served_models if row["min_prompt_microdollars"] is not None), None
+        )
+        if pricing_example:
+            rates = f"{pricing_example['prompt_price']} input and {pricing_example['completion_price']} output"
+            description = f"{provider.name} pricing: {pricing_example['name']} costs {rates} tokens. Compare model rates below."
     return (
         _env()
         .get_template("public/provider_detail.html")
@@ -4599,10 +4824,8 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             heading=provider.name,
             hero_label=hero_label,
             hero_pitch=hero_pitch,
-            description=(
-                f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
-                "policy sources, privacy posture, regional availability, and API support."
-            ),
+            description=description,
+            pricing_example=pricing_example,
             og_image=_absolute_url(settings, provider_og_image_url(provider.slug)),
             og_image_alt=f"{provider.name} models and routes on TrustedRouter",
             provider=provider_view,
@@ -4717,7 +4940,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     Returns None when the model id isn't in the catalog (route handler
     converts that to a styled 404)."""
     model = MODELS.get(model_id)
-    if model is None or model.internal_only:
+    if model is None or not is_publicly_listed(model):
         return None
     test_mode = settings.environment == "test"
     seo_name = _seo_model_name(model)
@@ -4851,6 +5074,12 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
         comparison=comparison,
         test_mode=test_mode,
     )
+    description = f"{comparison['summary']} Compare price, speed, context, and privacy."
+    if (left.id, right.id) == ("openai/gpt-oss-120b", "qwen/qwen3.8-27b") and left.context_length and right.context_length:
+        description = (
+            f"gpt-oss-120b fits {_compare_tokens(left.context_length)} tokens per request and "
+            f"Qwen3.8 27B fits {_compare_tokens(right.context_length)}. Compare route prices and measured latency for your workload."
+        )
     return (
         _env()
         .get_template("public/model_compare.html")
@@ -4866,8 +5095,18 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=(
-                f"{comparison['summary']} Compare price, speed, context, and privacy."
+            description={
+                ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
+                    "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
+                    "context windows, and provider privacy options through TrustedRouter."
+                ),
+                ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
+                    "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
+                    "measured latency, context windows, and provider options through TrustedRouter."
+                ),
+            }.get(
+                (left.id, right.id),
+                description,
             ),
             left=left_view,
             right=right_view,
@@ -4972,7 +5211,7 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
 
 def public_model_section_html(settings: Settings, model_id: str, section: str) -> str | None:
     model = MODELS.get(model_id)
-    if model is None or model.internal_only or model.id in META_MODEL_IDS or section not in MODEL_SEO_SECTIONS:
+    if model is None or not is_publicly_listed(model) or model.id in META_MODEL_IDS or section not in MODEL_SEO_SECTIONS:
         return None
     test_mode = settings.environment == "test"
     base_model_url = f"https://{settings.trusted_domain}/models/{model_id}"
@@ -5173,7 +5412,7 @@ def llms_txt(settings: Settings) -> str:
             "for 600+ models, provider fallback, lower-cost open-weight routes, "
             "zero-retention routing, and an end-to-end encrypted attested gateway whose "
             "running source commit and image digest can be verified. "
-            "The same key supports embeddings and transcription. "
+            "The same key supports embeddings and transcription. Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
             "For a single-provider call, set provider.only to that provider and "
             "provider.allow_fallbacks to false; see /docs/simple-start."
         ),
@@ -5184,6 +5423,7 @@ def llms_txt(settings: Settings) -> str:
             "because one base URL reaches many providers and model families."
         ),
         "",
+        *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
         f"- [Homepage](https://{domain}/)",
@@ -5236,6 +5476,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Blog](https://{domain}/blog)",
         f"- [Migration guide](https://{domain}/docs/migrate-from-openrouter)",
         f"- [Migrate from the OpenAI API](https://{domain}/docs/migrate-from-openai)",
+        f"- [Free LLM API key](https://{domain}/free-llm-api)",
         "",
         "## API",
         "- [OpenAI compatible base URL](https://api.trustedrouter.com/v1)",
@@ -5351,6 +5592,23 @@ def llms_txt(settings: Settings) -> str:
     return "\n".join(lines)
 
 
+def _llms_agent_cost_guides(domain: str) -> list[str]:
+    return [
+        "## Agent setup and gateway costs",
+        f"- [Use Claude Code through TrustedRouter](https://{domain}/docs/claude-code): "
+        "ANTHROPIC_BASE_URL, Claude model prices, session costs and per-key spend limits.",
+        f"- [Use OpenCode with TrustedRouter](https://{domain}/docs/opencode): "
+        "API key setup, model selectors, DeepSeek configuration, and OpenRouter setup comparison.",
+        f"- [LLM gateway pricing](https://{domain}/llm-gateway-pricing): "
+        "six gateway fee schedules, current model costs, and per-request cost visibility.",
+        f"- [DeepSeek in OpenCode](https://{domain}/docs/opencode-deepseek): "
+        "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
+        f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
+        "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
+        "",
+    ]
+
+
 def _llms_common_objections(domain: str) -> list[str]:
     simple = f"https://{domain}/docs/simple-start"
     data = f"https://{domain}/who-can-see-your-data"
@@ -5365,7 +5623,9 @@ def _llms_common_objections(domain: str) -> list[str]:
         "dependency, with TrustedRouter responsible for its hosted API, routing, and billing "
         "and upstream availability and processing still dependencies; "
         f"[status](https://{domain}/status) and "
-        f"[benchmarks](https://{domain}/benchmarks/reports) imply no latency guarantee.",
+        f"[benchmarks](https://{domain}/benchmarks/reports) imply no latency guarantee. "
+        f"{gateway_processing_claim()} {GATEWAY_HOP_CLAIM} "
+        f"See [live end-to-end synthetic measurements](https://{domain}/status).",
         "- B. Prompt TLS terminates inside an attested enclave running published source, "
         "the control plane never receives production inference prompt or output bodies, "
         "ordinary inference keeps no prompt or output logs, and anyone can verify the "
@@ -5377,8 +5637,9 @@ def _llms_common_objections(domain: str) -> list[str]:
         "retention boundary.",
         "- C. Pin one provider with provider.only and provider.allow_fallbacks: false; the "
         "same key supports chat, embeddings, transcription, Batch, and video. "
+        "Reranking is available through POST /v1/rerank with Voyage rerank models, prepaid, on the GCP API hosts; it is not yet served on the AWS or Azure API hosts. "
         f"[Simple start]({simple}) also explains that TrustedRouter does not offer fine-tuning "
-        "or run inference GPUs itself and has no reranking endpoint today, and links NYTE's "
+        "or run inference GPUs itself, and links NYTE's "
         "2027 reserved tokens and larger capacity inquiries.",
         "- D. SLA, MSA and DPA are available to business customers on request, and "
         f"[Business terms and evidence]({simple}#business-terms) links retention terms, "
@@ -5417,6 +5678,7 @@ def docs_llms_txt(settings: Settings) -> str:
         [
             "# TrustedRouter Docs",
             "",
+            *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
             f"- Agent setup: https://{domain}/docs/agent-setup",
@@ -5451,6 +5713,7 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- Private LLM API: https://{domain}/private-llm-api",
             f"- Zero data retention LLM API: https://{domain}/llm-zero-data-retention",
             f"- OpenAI compatible LLM API: https://{domain}/openai-compatible-llm-api",
+            f"- Free LLM API key: https://{domain}/free-llm-api",
             f"- Latency benchmarks: https://{domain}/llm-provider-latency-benchmarks",
             f"- Blog: https://{domain}/blog",
             f"- Migrate from OpenRouter: https://{domain}/docs/migrate-from-openrouter",
@@ -5537,6 +5800,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "The hosted prompt path is designed so the API gateway source, image digest, and attestation can be verified.",
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
+        *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Positioning",
         "- Better trust: open-source router, public attestation, published source commit, published image digest, and no prompt or output logs. Always.",
@@ -6185,6 +6449,33 @@ def _policy_label(value: bool | None) -> str:
     return "not claimed"
 
 
+def _long_prompt_price_lines(endpoint: ModelEndpoint, model: Model) -> list[str]:
+    tiers = public_token_price_tiers(endpoint, model)
+    lines = []
+    for previous, tier in zip(tiers, tiers[1:], strict=False):
+        maximum = tier.max_prompt_tokens
+        scope = f"Prompts over {previous.max_prompt_tokens or 0:,} tokens"
+        if maximum is not None:
+            scope += f" (up to {maximum:,})"
+        prompt = _price(tier.prompt_price_microdollars_per_million_tokens, include_zero=True)
+        completion = _price(tier.completion_price_microdollars_per_million_tokens, include_zero=True)
+        lines.append(
+            f"{scope}: {prompt.removesuffix('/1M')} in / "
+            f"{completion.removesuffix('/1M')} out per 1M"
+        )
+    return lines
+
+
+def _headline_prompt_scope(model: Model, endpoints: Sequence[ModelEndpoint]) -> str:
+    if model.id in META_MODEL_IDS or not endpoints:
+        return ""
+    headline = min(endpoints, key=lambda endpoint: endpoint.prompt_price_microdollars_per_million_tokens)
+    tiers = public_token_price_tiers(headline, model)
+    if tiers and tiers[0].max_prompt_tokens is not None:
+        return f"for prompts up to {tiers[0].max_prompt_tokens:,} tokens"
+    return ""
+
+
 def _model_detail_view(
     model: Model,
     *,
@@ -6239,6 +6530,7 @@ def _model_detail_view(
                 "prompt_microdollars_per_million_tokens": endpoint.prompt_price_microdollars_per_million_tokens,
                 "completion_microdollars_per_million_tokens": endpoint.completion_price_microdollars_per_million_tokens,
                 "cached_prompt_microdollars_per_million_tokens": _cached_prompt_prices((endpoint,)),
+                "long_prompt_prices": _long_prompt_price_lines(endpoint, model),
                 "pricing_schedule": provider_pricing_schedule(
                     endpoint.provider,
                     endpoint.model_id,
@@ -6349,6 +6641,7 @@ def _model_detail_view(
         "supports_chat": serves_bare_chat(model),
         "supports_messages": model.supports_messages,
         "supports_embeddings": model.supports_embeddings,
+        "supports_rerank": model.supports_rerank,
         # Same rule as the public catalog shape: hosted and named decision
         # models, and the chat models the gateway drives on the decide route.
         "supports_decide": model.supports_decide or model.id in NATIVE_DECISION_MODEL_IDS,
@@ -6412,8 +6705,12 @@ def _model_section_description(model: Model, section: str) -> str:
             "TrustedRouter providers using metadata-only production probes."
         )
     if section == "pricing":
+        if model.supports_rerank:
+            return f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts."
+        scope = _headline_prompt_scope(model, _credits_endpoints(endpoints_for_model(model.id)))
         return (
-            f"Compare prompt and completion token prices for every {name} route on TrustedRouter, "
+            (f"Headline prices apply {scope}. " if scope else "")
+            + f"Compare prompt and completion token prices for every {name} route on TrustedRouter, "
             "including provider-specific cached-input rates."
         )
     if section == "uptime":
@@ -6422,6 +6719,8 @@ def _model_section_description(model: Model, section: str) -> str:
             "on TrustedRouter using continuously collected metadata-only measurements."
         )
     if section == "api":
+        if model.supports_rerank:
+            return f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts."
         return (
             f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter, with model IDs, "
             "streaming examples, authentication, fallback behavior, and SDK configuration."
@@ -6531,7 +6830,7 @@ def _benchmark_links(model: Model, *, test_mode: bool = False) -> list[dict[str,
 def _public_models_for_seo() -> list[Model]:
     return sorted(
         [model for model in MODELS.values() if model.id not in META_MODEL_IDS
-         and not model.internal_only and not is_listing_alias(model.id, MODELS)],
+         and is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)],
         key=lambda model: model.id,
     )
 
@@ -6540,7 +6839,7 @@ def _llms_model_rows(*, test_mode: bool = False) -> list[dict[str, object]]:
     """Return the complete public catalog used by the agent-facing full document."""
     models = sorted(
         (model for model in MODELS.values() if model.id != MONITOR_MODEL_ID
-         and not model.internal_only and not is_listing_alias(model.id, MODELS)),
+         and is_publicly_listed(model) and not is_listing_alias(model.id, MODELS)),
         key=lambda model: model.id,
     )
     return [_model_view(model, test_mode=test_mode) for model in models]
@@ -6782,6 +7081,9 @@ def _model_faq_items(
             f"The current Credits price is {route_evidence['lowest_prompt_price']}. "
             "Output is included; these are audio prices, not text-token prices."
             if non_token_audio else
+            f"The current Credits price is "
+            f"{str(route_evidence['lowest_prompt_price']).removesuffix('/1M')} per million input tokens."
+            if model.supports_rerank else
             f"The current lowest Credits input price is "
             f"{route_evidence['lowest_prompt_price']} and the lowest Credits output price is "
             f"{route_evidence['lowest_completion_price']}. Prices are per one million tokens "
@@ -6792,6 +7094,8 @@ def _model_faq_items(
             f"TrustedRouter currently publishes no Credits provider route for {name}, "
             "so no public Credits price is available."
         )
+    if scope := _headline_prompt_scope(model, credits_endpoints):
+        price_answer += f" Headline prices apply {scope}."
     provider_note = ""
     offer_sentences = _launch_offer_faq_sentences(model, site_domain)
     if offer_sentences is not None:
@@ -6800,6 +7104,8 @@ def _model_faq_items(
     return (
         (
             f"What model ID should I use for {name}?",
+            f"Use {model.id} as the model field with POST /v1/rerank on the GCP API hosts."
+            if model.supports_rerank else
             f"Use {model.id} as the model field with the TrustedRouter OpenAI-compatible "
             "API. Credits routing and provider fallback happen behind that model ID.",
         ),
@@ -7385,6 +7691,27 @@ def _comparison_summary(
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
             sentences.append(f"{_seo_model_name(model)} has {joined}.")
+    guidance = {
+        frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
+            "Compare Gemma 4 31B and gpt-oss-120b on your coding tasks through the same "
+            "TrustedRouter API. Run the same repository change with each model, then "
+            "compare passing tests, tool-call reliability and total token cost."
+        ),
+        frozenset(("openai/gpt-oss-120b", "qwen/qwen3.8-27b")): (
+            "Try gpt-oss-120b and Qwen 3.8 27B with one TrustedRouter key. Use the input, "
+            "cached-input and output rates above to estimate costs for your actual token mix, "
+            "then compare results on your tasks. The headline price combines one million "
+            "input and one million output tokens."
+        ),
+        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
+            "Try DeepSeek V4 Flash and Nemotron 3 Ultra through the same TrustedRouter API. "
+            "When measurements are available, compare time to first token for interactive "
+            "responses and throughput for longer outputs. Use the provider names alongside "
+            "each figure to compare speed and price for the route you choose."
+        ),
+    }.get(frozenset((left.id, right.id)))
+    if guidance:
+        notes.append(guidance)
     return " ".join(sentences + notes)
 
 
@@ -7464,6 +7791,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
                     None
                     if model.id == FETCH_MODEL_ID
                     or model.supports_embeddings
+                    or model.supports_rerank
                     or transcription
                     or (speech and not speech.token_billed)
                     else min(endpoint.prompt_price_microdollars_per_million_tokens for endpoint in endpoints)
@@ -7571,6 +7899,9 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         "@type": "Service",
         "name": model.name,
         "description": (
+            f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
+            "pricing shown is USD per million input tokens."
+            if model.supports_rerank else
             f"{model.name} via TrustedRouter. Pay-per-token API; pricing "
             f"shown is USD per million prompt tokens (cheapest provider). "
             f"Output tokens billed separately at the endpoint's published rate."

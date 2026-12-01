@@ -9,11 +9,15 @@
 # Scoped by runbook step. What its API permissions deliberately leave out:
 #   * any KMS write or cryptographic operation. Admission to the
 #     recipient-only keys is the key administrator's reviewed
-#     tools/aws-secrets Terraform apply; the workflow waits for it and only
-#     reads the two key policies. Those keys delegate nothing to IAM, so the
-#     read works only because their key policy names this role (the
-#     RolloutReadsPolicy statement in that module); the statement below
-#     alone would not.
+#     tools/aws-secrets Terraform apply, and admission to the TLS cache key
+#     the administrator's reviewed key-policy install
+#     (docs/runbooks/aws-tls-cache-cutover.md). The workflow waits for both
+#     and only reads those keys' metadata, policies and (TLS cache key only)
+#     grants. None of these keys delegates anything to IAM, so the reads work
+#     only because each key's own policy names this role (a
+#     RolloutReadsPolicy statement in each). The statements below alone
+#     would not allow them; they record the same reads in this role's own
+#     policy.
 #   * Secrets Manager, IAM writes, DNS, target groups, UpdateAutoScalingGroup
 #     and ModifyLaunchTemplate (a template's default version never moves).
 #   * terminating any instance but its own quill-release-candidate hosts, and
@@ -49,6 +53,12 @@ locals {
   gateway_attested_keys = [
     "arn:aws:kms:eu-west-1:${local.aws_account_id}:key/8eb99ae5-e78a-4427-86ab-7762bf8285bc",
     "arn:aws:kms:eu-west-3:${local.aws_account_id}:key/a21065e5-ee25-44f3-8662-b4ca30b89447",
+  ]
+  # tools/aws-secrets/tls-cache-key.json in quill-cloud-proxy: both copies of
+  # the TLS cache wrapping key (Dublin primary, Paris replica).
+  gateway_tls_cache_keys = [
+    for region in ["eu-west-1", "eu-west-3"] :
+    "arn:aws:kms:${region}:${local.aws_account_id}:key/mrk-1e7e58415672499ba5b418da9ad86ee9"
   ]
   gateway_rollout_workflow_ref = "${local.github_owner}/quill-cloud-proxy/.github/workflows/rollout-aws-gateway.yml@refs/heads/main"
 }
@@ -249,6 +259,17 @@ resource "aws_iam_role_policy" "trustedrouter_github_gateway_rollout" {
         Effect   = "Allow"
         Action   = ["kms:DescribeKey", "kms:GetKeyPolicy"]
         Resource = local.gateway_attested_keys
+      },
+      {
+        # aws_tls_cache_policy.verify_keys, from the same wait: both copies of
+        # the TLS cache key must serve exactly the published set with no
+        # grants. Three reads and nothing else. The key's serve policy names
+        # this role directly (RolloutReadsPolicy), which grants these reads on
+        # its own; this statement keeps the role's inventory complete.
+        Sid      = "ReadTlsCacheKeyPolicies"
+        Effect   = "Allow"
+        Action   = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"]
+        Resource = local.gateway_tls_cache_keys
       },
       {
         # aws_fargate_pins: widen and narrow the PCR0 pin set of the two API

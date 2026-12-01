@@ -309,11 +309,11 @@
     "scripts/deploy/spanner_reliability.sh": {
       "run source_gc spanner databases ddl update \"$SPANNER_DATABASE_ID\" \\": {
         "count": 1,
-        "reason": "Reliability provisioning repeats the reviewed infra.sh seven-day PITR database option; no table/index migration."
+        "reason": "Reliability provisioning repeats the reviewed infra.sh one-day PITR database option; no table/index migration."
       },
-      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '7d')\"": {
+      "--ddl=\"ALTER DATABASE \\`${SPANNER_DATABASE_ID}\\` SET OPTIONS (version_retention_period = '1d')\"": {
         "count": 1,
-        "reason": "Seven-day PITR database option matches the reviewed infra.sh retention setting."
+        "reason": "One-day PITR database option matches the reviewed infra.sh retention setting."
       }
     },
     "scripts/deploy/spanner_zero_downtime_cutover.sh": {

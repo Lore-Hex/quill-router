@@ -21,6 +21,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from scripts.pricing import unserved_route_holds as holds
+from trusted_router import unserved_route_hold_plan
 from trusted_router.storage_models import ProviderBenchmarkSample
 from trusted_router.synthetic import route_health
 from trusted_router.synthetic.route_health import (
@@ -33,6 +34,17 @@ from trusted_router.synthetic.route_health import (
 NOW = dt.datetime(2026, 11, 21, 1, 0, tzinfo=dt.UTC)
 ROUTE = ("chutes", "qwen/qwen3.5-27b")
 SIBLING = ("chutes", "deepseek/deepseek-v4-flash-0731")
+
+
+@pytest.fixture(autouse=True)
+def _no_route_here_retires(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests replay real incidents under their real route names, some at
+    the wall clock. The hold's planner does not hold a route past its scheduled
+    retirement, so a retirement announced later for one of these routes would
+    turn them red at its cutover instant, on main, with nothing changed.
+    Retirement is covered in tests/test_unserved_hold_live_routes.py; here the
+    planner sees no retirement."""
+    monkeypatch.setattr(unserved_route_hold_plan, "provider_model_retired", lambda *args, **kwargs: False)
 
 
 def _sample(
@@ -333,6 +345,41 @@ def test_route_health_pass_keeps_paging_when_the_refresh_caps_refuse_the_hold(
         manifest_models=[ROUTE[1], second[1], SIBLING[1]],
     )
     # After the helper's two-route default: probe all three chutes routes.
+    monkeypatch.setattr(route_health, "rotation_candidates",
+                        lambda: {"chutes": [ROUTE[1], second[1], SIBLING[1]]})
+    response = client.post(
+        "/v1/internal/synthetic/route-health",
+        headers={"x-trustedrouter-internal-token": "test-observer-secret"},
+    )
+    assert response.status_code == 200, response.text
+    assert sorted(fp for fp in events if fp[0].startswith("route-")) == [
+        ["route-availability", *second], ["route-availability", *ROUTE],
+    ]
+
+
+def test_route_health_pass_counts_the_routes_it_probes_not_the_rows_listed(
+    monkeypatch, tmp_path: Path,
+) -> None:
+    # The same two outages among three probed routes, in a manifest that also
+    # lists six rows this deployment does not serve. Two of nine rows would
+    # be held; two of the three served routes is a provider-wide problem, so
+    # the refresh holds neither and both keep paging.
+    second = ("chutes", "other/a")
+    events: list[list[str]] = []
+    monkeypatch.setattr(
+        "trusted_router.synthetic.alerts.ops_alert",
+        lambda message, *, fingerprint, tags=None, **_claim: events.append(fingerprint) or True,
+    )
+    second_outage = [
+        _sample(second, minutes_ago=sample_minutes)
+        for sample_minutes in range(1, 13 * 60 + 1, 60)
+    ]
+    samples = _shift_to_now(_outage() + second_outage + [_sibling_success()])
+    client = _route_health_client(
+        monkeypatch, samples, tmp_path,
+        flags=[_availability_flag(), _availability_flag(second)],
+        manifest_models=[ROUTE[1], second[1], SIBLING[1], *[f"listed/only-{index}" for index in range(6)]],
+    )
     monkeypatch.setattr(route_health, "rotation_candidates",
                         lambda: {"chutes": [ROUTE[1], second[1], SIBLING[1]]})
     response = client.post(

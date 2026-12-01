@@ -1,842 +1,689 @@
 {
-  "generated_at": "2026-11-23T00:21:51.721Z",
+  "generated_at": "2026-12-01T00:37:31.234Z",
   "routes": [
     {
       "input_bucket": 1,
-      "model": "abliteration/abliterated-model-large-flash",
-      "provider": "abliteration",
-      "throughput_samples": 28,
-      "tps_milli": 172261,
-      "ttft_ms": 1288,
-      "ttft_samples": 28
-    },
-    {
-      "input_bucket": 0,
-      "model": "anthropic/claude-haiku-5.5",
+      "model": "anthropic/claude-haiku-4.5",
       "provider": "anthropic",
-      "throughput_samples": 15,
-      "tps_milli": null,
-      "ttft_ms": 876,
-      "ttft_samples": 30
+      "throughput_samples": 50,
+      "tps_milli": 80883,
+      "ttft_ms": 875,
+      "ttft_samples": 53
     },
     {
       "input_bucket": 1,
+      "model": "anthropic/claude-haiku-5.5",
+      "provider": "amazon-bedrock",
+      "throughput_samples": 209,
+      "tps_milli": 141957,
+      "ttft_ms": 4948,
+      "ttft_samples": 213
+    },
+    {
+      "input_bucket": 2,
       "model": "anthropic/claude-opus-5.5",
-      "provider": "anthropic",
+      "provider": "amazon-bedrock",
+      "throughput_samples": 51,
+      "tps_milli": 66285,
+      "ttft_ms": 7444,
+      "ttft_samples": 51
+    },
+    {
+      "input_bucket": 0,
+      "model": "bytedance/dola-seed-2-1-turbo-260628",
+      "provider": "byteplus",
       "throughput_samples": 37,
-      "tps_milli": 92794,
-      "ttft_ms": 3057,
-      "ttft_samples": 38
+      "tps_milli": 42306,
+      "ttft_ms": 1431,
+      "ttft_samples": 45
+    },
+    {
+      "input_bucket": 2,
+      "model": "bytedance/dola-seed-2-1-turbo-260628",
+      "provider": "byteplus",
+      "throughput_samples": 22,
+      "tps_milli": null,
+      "ttft_ms": 5402,
+      "ttft_samples": 28
     },
     {
       "input_bucket": 0,
       "model": "cerebras/gpt-oss-120b",
       "provider": "cerebras",
-      "throughput_samples": 119,
+      "throughput_samples": 77,
       "tps_milli": 126613,
       "ttft_ms": 518,
-      "ttft_samples": 659
+      "ttft_samples": 502
+    },
+    {
+      "input_bucket": 1,
+      "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
+      "provider": "chutes",
+      "throughput_samples": 30,
+      "tps_milli": 67636,
+      "ttft_ms": 6421,
+      "ttft_samples": 32
     },
     {
       "input_bucket": 0,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 37,
-      "tps_milli": 87989,
+      "throughput_samples": 101,
+      "tps_milli": 144105,
       "ttft_ms": 1282,
-      "ttft_samples": 84
+      "ttft_samples": 139
     },
     {
       "input_bucket": 1,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 191,
+      "throughput_samples": 181,
       "tps_milli": 132364,
-      "ttft_ms": 1803,
-      "ttft_samples": 206
+      "ttft_ms": 1346,
+      "ttft_samples": 197
     },
     {
       "input_bucket": 2,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 671,
-      "tps_milli": 97812,
+      "throughput_samples": 337,
+      "tps_milli": 126556,
       "ttft_ms": 1508,
-      "ttft_samples": 674
+      "ttft_samples": 362
     },
     {
       "input_bucket": 3,
       "model": "dealignai/deepseek-v4.1-flash-1017-uncensored",
       "provider": "maple",
-      "throughput_samples": 1360,
-      "tps_milli": 71239,
-      "ttft_ms": 2242,
-      "ttft_samples": 1367
+      "throughput_samples": 79,
+      "tps_milli": 101634,
+      "ttft_ms": 2237,
+      "ttft_samples": 81
+    },
+    {
+      "input_bucket": 3,
+      "model": "dealignai/glm-5.3-flash-uncensored",
+      "provider": "chutes",
+      "throughput_samples": 35,
+      "tps_milli": 51960,
+      "ttft_ms": 3259,
+      "ttft_samples": 50
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4-1-flash-1017",
       "provider": "venice",
-      "throughput_samples": 334,
-      "tps_milli": 156585,
-      "ttft_ms": 822,
-      "ttft_samples": 343
+      "throughput_samples": 42,
+      "tps_milli": 78805,
+      "ttft_ms": 1555,
+      "ttft_samples": 44
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-1-flash-1017",
       "provider": "venice",
-      "throughput_samples": 935,
-      "tps_milli": 171798,
-      "ttft_ms": 1407,
-      "ttft_samples": 935
+      "throughput_samples": 246,
+      "tps_milli": 86012,
+      "ttft_ms": 1701,
+      "ttft_samples": 248
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4-1-flash-1017",
       "provider": "venice",
-      "throughput_samples": 569,
-      "tps_milli": 59845,
-      "ttft_ms": 3352,
-      "ttft_samples": 574
+      "throughput_samples": 423,
+      "tps_milli": 61532,
+      "ttft_ms": 2843,
+      "ttft_samples": 433
     },
     {
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 304,
-      "tps_milli": 91934,
+      "throughput_samples": 95,
+      "tps_milli": 121612,
       "ttft_ms": 810,
-      "ttft_samples": 374
+      "ttft_samples": 143
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 1164,
+      "throughput_samples": 985,
       "tps_milli": 117101,
       "ttft_ms": 1041,
-      "ttft_samples": 1211
+      "ttft_samples": 1026
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 6536,
+      "throughput_samples": 4740,
       "tps_milli": 112721,
       "ttft_ms": 1592,
-      "ttft_samples": 6750
+      "ttft_samples": 4858
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4-1-flash-1017-uncensored",
       "provider": "venice",
-      "throughput_samples": 10959,
-      "tps_milli": 80390,
-      "ttft_ms": 2270,
-      "ttft_samples": 11202
+      "throughput_samples": 9530,
+      "tps_milli": 59182,
+      "ttft_ms": 3173,
+      "ttft_samples": 9797
     },
     {
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 165,
-      "tps_milli": 158410,
+      "throughput_samples": 108,
+      "tps_milli": 120573,
       "ttft_ms": 765,
-      "ttft_samples": 364
+      "ttft_samples": 139
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 2305,
+      "throughput_samples": 377,
       "tps_milli": 155873,
       "ttft_ms": 1059,
-      "ttft_samples": 2354
+      "ttft_samples": 394
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 23958,
-      "tps_milli": 172288,
+      "throughput_samples": 5193,
+      "tps_milli": 130643,
       "ttft_ms": 1395,
-      "ttft_samples": 24172
+      "ttft_samples": 5294
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4-1-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 40833,
+      "throughput_samples": 39959,
       "tps_milli": 87575,
       "ttft_ms": 2139,
-      "ttft_samples": 41786
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4-flash-vision-exp",
-      "provider": "deepinfra",
-      "throughput_samples": 31,
-      "tps_milli": 86902,
-      "ttft_ms": 1298,
-      "ttft_samples": 31
+      "ttft_samples": 41162
     },
     {
       "input_bucket": 2,
-      "model": "deepseek/deepseek-v4-flash-vision-exp",
-      "provider": "deepinfra",
-      "throughput_samples": 96,
-      "tps_milli": 95939,
-      "ttft_ms": 1321,
-      "ttft_samples": 96
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4-flash-vision-exp",
-      "provider": "siliconflow",
-      "throughput_samples": 42,
-      "tps_milli": 111060,
-      "ttft_ms": 1526,
-      "ttft_samples": 42
+      "model": "deepseek/deepseek-v4-flash",
+      "provider": "parasail",
+      "throughput_samples": 149,
+      "tps_milli": 80412,
+      "ttft_ms": 1135,
+      "ttft_samples": 149
     },
     {
       "input_bucket": 2,
-      "model": "deepseek/deepseek-v4-flash-vision-exp",
-      "provider": "siliconflow",
-      "throughput_samples": 61,
-      "tps_milli": 103610,
-      "ttft_ms": 1473,
-      "ttft_samples": 61
+      "model": "deepseek/deepseek-v4-flash-0731-fast",
+      "provider": "venice",
+      "throughput_samples": 132,
+      "tps_milli": 95494,
+      "ttft_ms": 1548,
+      "ttft_samples": 134
     },
     {
-      "input_bucket": 3,
-      "model": "deepseek/deepseek-v4-flash-vision-exp",
-      "provider": "siliconflow",
-      "throughput_samples": 104,
-      "tps_milli": 74639,
-      "ttft_ms": 3052,
-      "ttft_samples": 104
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4-flash-0731-fast",
+      "provider": "wafer",
+      "throughput_samples": 84,
+      "tps_milli": 95254,
+      "ttft_ms": 715,
+      "ttft_samples": 85
+    },
+    {
+      "input_bucket": 2,
+      "model": "deepseek/deepseek-v4-flash-0731-fast",
+      "provider": "wafer",
+      "throughput_samples": 29,
+      "tps_milli": 87436,
+      "ttft_ms": 1284,
+      "ttft_samples": 30
+    },
+    {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4-pro",
+      "provider": "deepseek",
+      "throughput_samples": 173,
+      "tps_milli": 50537,
+      "ttft_ms": 1682,
+      "ttft_samples": 173
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4-pro",
-      "provider": "wafer",
-      "throughput_samples": 46,
-      "tps_milli": 136804,
-      "ttft_ms": 2738,
-      "ttft_samples": 46
+      "provider": "deepseek",
+      "throughput_samples": 96,
+      "tps_milli": 53110,
+      "ttft_ms": 1635,
+      "ttft_samples": 96
+    },
+    {
+      "input_bucket": 1,
+      "model": "deepseek/deepseek-v4.1-flash",
+      "provider": "tinfoil",
+      "throughput_samples": 430,
+      "tps_milli": 108897,
+      "ttft_ms": 1118,
+      "ttft_samples": 486
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "baseten",
-      "throughput_samples": 102,
-      "tps_milli": 173934,
-      "ttft_ms": 1515,
-      "ttft_samples": 102
+      "provider": "tinfoil",
+      "throughput_samples": 141,
+      "tps_milli": 112539,
+      "ttft_ms": 2412,
+      "ttft_samples": 159
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "coralbricks",
-      "throughput_samples": 131,
-      "tps_milli": 119020,
-      "ttft_ms": 1442,
-      "ttft_samples": 132
+      "provider": "together",
+      "throughput_samples": 32,
+      "tps_milli": 295987,
+      "ttft_ms": 744,
+      "ttft_samples": 41
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "coralbricks",
-      "throughput_samples": 219,
-      "tps_milli": 31337,
-      "ttft_ms": 2487,
-      "ttft_samples": 320
+      "provider": "together",
+      "throughput_samples": 55,
+      "tps_milli": 311086,
+      "ttft_ms": 852,
+      "ttft_samples": 61
     },
     {
-      "input_bucket": 0,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "telnyx",
-      "throughput_samples": 55,
-      "tps_milli": 217823,
-      "ttft_ms": 815,
+      "input_bucket": 3,
+      "model": "deepseek/deepseek-v4.1-flash-1017",
+      "provider": "inceptron",
+      "throughput_samples": 69,
+      "tps_milli": 61854,
+      "ttft_ms": 4277,
       "ttft_samples": 69
     },
     {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "telnyx",
-      "throughput_samples": 19,
-      "tps_milli": null,
-      "ttft_ms": 1140,
-      "ttft_samples": 25
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "telnyx",
-      "throughput_samples": 37,
-      "tps_milli": 76238,
-      "ttft_ms": 2661,
-      "ttft_samples": 37
-    },
-    {
-      "input_bucket": 1,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "tinfoil",
-      "throughput_samples": 393,
-      "tps_milli": 143415,
-      "ttft_ms": 1118,
-      "ttft_samples": 462
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "tinfoil",
-      "throughput_samples": 109,
-      "tps_milli": 123380,
-      "ttft_ms": 1646,
-      "ttft_samples": 124
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "together",
-      "throughput_samples": 346,
-      "tps_milli": 246662,
-      "ttft_ms": 776,
-      "ttft_samples": 507
-    },
-    {
-      "input_bucket": 3,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "together",
-      "throughput_samples": 46,
-      "tps_milli": 314842,
-      "ttft_ms": 852,
-      "ttft_samples": 46
-    },
-    {
-      "input_bucket": 2,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "wafer",
-      "throughput_samples": 32,
-      "tps_milli": 137324,
-      "ttft_ms": 1077,
-      "ttft_samples": 32
-    },
-    {
-      "input_bucket": 3,
-      "model": "deepseek/deepseek-v4.1-flash",
-      "provider": "wafer",
-      "throughput_samples": 28,
-      "tps_milli": 142817,
-      "ttft_ms": 1131,
-      "ttft_samples": 29
-    },
-    {
-      "input_bucket": 3,
-      "model": "deepseek/deepseek-v4.1-flash-1017",
-      "provider": "nebius",
-      "throughput_samples": 20,
-      "tps_milli": null,
-      "ttft_ms": 2368,
-      "ttft_samples": 90
-    },
-    {
       "input_bucket": 0,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "tinfoil",
-      "throughput_samples": 87,
+      "throughput_samples": 90,
       "tps_milli": 135124,
       "ttft_ms": 991,
-      "ttft_samples": 113
+      "ttft_samples": 139
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "tinfoil",
-      "throughput_samples": 251,
+      "throughput_samples": 184,
       "tps_milli": 157159,
       "ttft_ms": 1034,
-      "ttft_samples": 269
+      "ttft_samples": 192
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "tinfoil",
-      "throughput_samples": 375,
+      "throughput_samples": 840,
       "tps_milli": 141716,
       "ttft_ms": 1789,
-      "ttft_samples": 376
+      "ttft_samples": 875
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "tinfoil",
-      "throughput_samples": 28,
+      "throughput_samples": 256,
       "tps_milli": 88807,
-      "ttft_ms": 2212,
-      "ttft_samples": 28
+      "ttft_ms": 2820,
+      "ttft_samples": 289
     },
     {
       "input_bucket": 1,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "wafer",
-      "throughput_samples": 160,
+      "throughput_samples": 3911,
       "tps_milli": 178258,
-      "ttft_ms": 932,
-      "ttft_samples": 169
+      "ttft_ms": 642,
+      "ttft_samples": 4229
     },
     {
       "input_bucket": 2,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "wafer",
-      "throughput_samples": 855,
-      "tps_milli": 124427,
-      "ttft_ms": 1447,
-      "ttft_samples": 1282
+      "throughput_samples": 17369,
+      "tps_milli": 151419,
+      "ttft_ms": 604,
+      "ttft_samples": 17993
     },
     {
       "input_bucket": 3,
       "model": "deepseek/deepseek-v4.1-flash-1017",
       "provider": "wafer",
-      "throughput_samples": 346,
-      "tps_milli": 110098,
-      "ttft_ms": 1752,
-      "ttft_samples": 365
+      "throughput_samples": 2075,
+      "tps_milli": 106905,
+      "ttft_ms": 1824,
+      "ttft_samples": 2249
     },
     {
       "input_bucket": 0,
       "model": "fortanix/glm-5.3-flash",
       "provider": "fortanix",
-      "throughput_samples": 27123,
-      "tps_milli": 25541,
+      "throughput_samples": 9950,
+      "tps_milli": 40147,
       "ttft_ms": 903,
-      "ttft_samples": 27161
+      "ttft_samples": 9958
     },
     {
       "input_bucket": 1,
       "model": "fortanix/glm-5.3-flash",
       "provider": "fortanix",
-      "throughput_samples": 674,
-      "tps_milli": 55752,
-      "ttft_ms": 1015,
-      "ttft_samples": 782
+      "throughput_samples": 592,
+      "tps_milli": 32263,
+      "ttft_ms": 1267,
+      "ttft_samples": 648
     },
     {
       "input_bucket": 2,
       "model": "fortanix/glm-5.3-flash",
       "provider": "fortanix",
-      "throughput_samples": 1367,
-      "tps_milli": 37928,
+      "throughput_samples": 630,
+      "tps_milli": 25442,
       "ttft_ms": 2165,
-      "ttft_samples": 1644
+      "ttft_samples": 750
     },
     {
       "input_bucket": 3,
       "model": "fortanix/glm-5.3-flash",
       "provider": "fortanix",
-      "throughput_samples": 346,
-      "tps_milli": 18429,
-      "ttft_ms": 4736,
-      "ttft_samples": 443
-    },
-    {
-      "input_bucket": 0,
-      "model": "google/gemini-3.8-flash",
-      "provider": "google-ai-studio",
-      "throughput_samples": 30,
-      "tps_milli": 82334,
-      "ttft_ms": 2044,
-      "ttft_samples": 40
+      "throughput_samples": 86,
+      "tps_milli": 33254,
+      "ttft_ms": 5705,
+      "ttft_samples": 87
     },
     {
       "input_bucket": 0,
       "model": "google/gemini-3.8-flash",
       "provider": "google-vertex",
-      "throughput_samples": 28,
-      "tps_milli": 44455,
-      "ttft_ms": 2100,
-      "ttft_samples": 55
+      "throughput_samples": 64,
+      "tps_milli": 58976,
+      "ttft_ms": 1575,
+      "ttft_samples": 70
+    },
+    {
+      "input_bucket": 1,
+      "model": "google/gemini-3.8-flash",
+      "provider": "google-vertex",
+      "throughput_samples": 110,
+      "tps_milli": 101695,
+      "ttft_ms": 1834,
+      "ttft_samples": 112
+    },
+    {
+      "input_bucket": 2,
+      "model": "google/gemini-3.8-flash",
+      "provider": "google-vertex",
+      "throughput_samples": 102,
+      "tps_milli": 171379,
+      "ttft_ms": 2487,
+      "ttft_samples": 102
     },
     {
       "input_bucket": 0,
       "model": "google/gemma-4-31b-it",
       "provider": "tinfoil",
-      "throughput_samples": 34,
+      "throughput_samples": 55,
       "tps_milli": 78753,
       "ttft_ms": 765,
-      "ttft_samples": 233
-    },
-    {
-      "input_bucket": 1,
-      "model": "google/gemma-4-31b-it",
-      "provider": "tinfoil",
-      "throughput_samples": 4,
-      "tps_milli": null,
-      "ttft_ms": 567,
-      "ttft_samples": 38
-    },
-    {
-      "input_bucket": 1,
-      "model": "google/gemma-4-31b-it-turbo",
-      "provider": "deepinfra",
-      "throughput_samples": 0,
-      "tps_milli": null,
-      "ttft_ms": 411,
-      "ttft_samples": 39
-    },
-    {
-      "input_bucket": 0,
-      "model": "minimax/minimax-m3.1-flash",
-      "provider": "nebius",
-      "throughput_samples": 34,
-      "tps_milli": 124793,
-      "ttft_ms": 774,
-      "ttft_samples": 34
-    },
-    {
-      "input_bucket": 3,
-      "model": "minimax/minimax-m3.1-flash",
-      "provider": "nebius",
-      "throughput_samples": 25,
-      "tps_milli": 110813,
-      "ttft_ms": 1725,
-      "ttft_samples": 28
-    },
-    {
-      "input_bucket": 2,
-      "model": "mistralai/mistral-large-4",
-      "provider": "mistral",
-      "throughput_samples": 40,
-      "tps_milli": 65676,
-      "ttft_ms": 2205,
-      "ttft_samples": 47
-    },
-    {
-      "input_bucket": 3,
-      "model": "moonshotai/kimi-k3",
-      "provider": "together",
-      "throughput_samples": 73,
-      "tps_milli": 51667,
-      "ttft_ms": 2714,
-      "ttft_samples": 76
+      "ttft_samples": 338
     },
     {
       "input_bucket": 2,
       "model": "moonshotai/kimi-k3",
       "provider": "wafer",
-      "throughput_samples": 99,
+      "throughput_samples": 128,
       "tps_milli": 82014,
-      "ttft_ms": 1334,
-      "ttft_samples": 105
-    },
-    {
-      "input_bucket": 3,
-      "model": "moonshotai/kimi-k3",
-      "provider": "wafer",
-      "throughput_samples": 148,
-      "tps_milli": 68958,
-      "ttft_ms": 1647,
-      "ttft_samples": 151
+      "ttft_ms": 1045,
+      "ttft_samples": 128
     },
     {
       "input_bucket": 0,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 11776,
-      "tps_milli": 149960,
+      "throughput_samples": 85375,
+      "tps_milli": 105059,
       "ttft_ms": 980,
-      "ttft_samples": 11801
+      "ttft_samples": 85394
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 14429,
-      "tps_milli": 100719,
+      "throughput_samples": 10707,
+      "tps_milli": 125013,
       "ttft_ms": 1243,
-      "ttft_samples": 14983
+      "ttft_samples": 10806
     },
     {
       "input_bucket": 2,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 10213,
-      "tps_milli": 114862,
+      "throughput_samples": 19364,
+      "tps_milli": 143358,
       "ttft_ms": 1344,
-      "ttft_samples": 10213
+      "ttft_samples": 19367
     },
     {
       "input_bucket": 3,
       "model": "openai/gpt-6-luna",
       "provider": "openai",
-      "throughput_samples": 143,
-      "tps_milli": 134440,
+      "throughput_samples": 1441,
+      "tps_milli": 163499,
       "ttft_ms": 2348,
-      "ttft_samples": 145
-    },
-    {
-      "input_bucket": 1,
-      "model": "openai/gpt-6-sol",
-      "provider": "openai",
-      "throughput_samples": 23,
-      "tps_milli": null,
-      "ttft_ms": 1844,
-      "ttft_samples": 110
+      "ttft_samples": 1450
     },
     {
       "input_bucket": 0,
       "model": "openai/gpt-6.1-sol",
       "provider": "openai",
-      "throughput_samples": 1064,
+      "throughput_samples": 56,
       "tps_milli": 48711,
       "ttft_ms": 2044,
-      "ttft_samples": 1166
+      "ttft_samples": 64
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-6.1-sol",
       "provider": "openai",
-      "throughput_samples": 1432,
+      "throughput_samples": 100,
       "tps_milli": 53965,
-      "ttft_ms": 3568,
-      "ttft_samples": 1508
+      "ttft_ms": 1886,
+      "ttft_samples": 100
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-6.2-sol",
       "provider": "openai",
-      "throughput_samples": 29,
-      "tps_milli": 37190,
-      "ttft_ms": 2251,
-      "ttft_samples": 37
+      "throughput_samples": 33,
+      "tps_milli": 49297,
+      "ttft_ms": 2009,
+      "ttft_samples": 40
     },
     {
-      "input_bucket": 2,
+      "input_bucket": 3,
       "model": "openai/gpt-6.2-sol",
       "provider": "openai",
-      "throughput_samples": 21,
-      "tps_milli": null,
-      "ttft_ms": 1745,
-      "ttft_samples": 30
+      "throughput_samples": 106,
+      "tps_milli": 34716,
+      "ttft_ms": 4071,
+      "ttft_samples": 116
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-oss-120b",
       "provider": "tinfoil",
-      "throughput_samples": 99,
-      "tps_milli": 69391,
+      "throughput_samples": 10,
+      "tps_milli": null,
       "ttft_ms": 894,
-      "ttft_samples": 553
+      "ttft_samples": 1022
+    },
+    {
+      "input_bucket": 2,
+      "model": "openai/gpt-oss-120b",
+      "provider": "tinfoil",
+      "throughput_samples": 38,
+      "tps_milli": 98097,
+      "ttft_ms": 1498,
+      "ttft_samples": 40
     },
     {
       "input_bucket": 1,
       "model": "openai/gpt-oss-20b",
       "provider": "parasail",
-      "throughput_samples": 40,
-      "tps_milli": 83668,
-      "ttft_ms": 1001,
+      "throughput_samples": 28,
+      "tps_milli": 43813,
+      "ttft_ms": 2676,
       "ttft_samples": 44
+    },
+    {
+      "input_bucket": 2,
+      "model": "openai/gpt-oss-20b",
+      "provider": "parasail",
+      "throughput_samples": 31,
+      "tps_milli": 73316,
+      "ttft_ms": 2510,
+      "ttft_samples": 36
+    },
+    {
+      "input_bucket": 0,
+      "model": "orcarouter/qwen-3.8-27b-uncensored",
+      "provider": "muna",
+      "throughput_samples": 128,
+      "tps_milli": 98238,
+      "ttft_ms": 609,
+      "ttft_samples": 143
+    },
+    {
+      "input_bucket": 1,
+      "model": "orcarouter/qwen-3.8-27b-uncensored",
+      "provider": "muna",
+      "throughput_samples": 30,
+      "tps_milli": 112376,
+      "ttft_ms": 611,
+      "ttft_samples": 34
+    },
+    {
+      "input_bucket": 0,
+      "model": "prism-ml/ternary-bonsai-27b",
+      "provider": "together",
+      "throughput_samples": 33,
+      "tps_milli": 45873,
+      "ttft_ms": 1068,
+      "ttft_samples": 33
+    },
+    {
+      "input_bucket": 1,
+      "model": "tencent/hy4-flash",
+      "provider": "deepinfra",
+      "throughput_samples": 35,
+      "tps_milli": 63125,
+      "ttft_ms": 2031,
+      "ttft_samples": 44
+    },
+    {
+      "input_bucket": 2,
+      "model": "tencent/hy4-flash",
+      "provider": "deepinfra",
+      "throughput_samples": 170,
+      "tps_milli": 76462,
+      "ttft_ms": 2186,
+      "ttft_samples": 198
     },
     {
       "input_bucket": 0,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 34,
-      "tps_milli": 130613,
+      "throughput_samples": 74,
+      "tps_milli": 101074,
       "ttft_ms": 865,
-      "ttft_samples": 52
+      "ttft_samples": 83
     },
     {
       "input_bucket": 1,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 439,
-      "tps_milli": 111662,
-      "ttft_ms": 1317,
-      "ttft_samples": 490
+      "throughput_samples": 269,
+      "tps_milli": 85973,
+      "ttft_ms": 1583,
+      "ttft_samples": 303
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 1601,
-      "tps_milli": 74950,
+      "throughput_samples": 339,
+      "tps_milli": 90361,
       "ttft_ms": 1726,
-      "ttft_samples": 1779
+      "ttft_samples": 382
     },
     {
       "input_bucket": 3,
       "model": "z-ai/glm-5-3-flash-uncensored",
       "provider": "venice",
-      "throughput_samples": 866,
-      "tps_milli": 49291,
-      "ttft_ms": 3364,
-      "ttft_samples": 1031
-    },
-    {
-      "input_bucket": 1,
-      "model": "z-ai/glm-5.2",
-      "provider": "parasail",
-      "throughput_samples": 49,
-      "tps_milli": 146697,
-      "ttft_ms": 1298,
-      "ttft_samples": 49
-    },
-    {
-      "input_bucket": 1,
-      "model": "z-ai/glm-5.3",
-      "provider": "nebius",
-      "throughput_samples": 27,
-      "tps_milli": 82231,
-      "ttft_ms": 1483,
+      "throughput_samples": 35,
+      "tps_milli": 23070,
+      "ttft_ms": 6811,
       "ttft_samples": 42
     },
     {
       "input_bucket": 1,
-      "model": "z-ai/glm-5.3",
-      "provider": "tinfoil",
-      "throughput_samples": 38,
-      "tps_milli": 103364,
-      "ttft_ms": 1499,
-      "ttft_samples": 56
-    },
-    {
-      "input_bucket": 2,
-      "model": "z-ai/glm-5.3",
-      "provider": "tinfoil",
-      "throughput_samples": 187,
-      "tps_milli": 85633,
-      "ttft_ms": 1473,
-      "ttft_samples": 295
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3",
-      "provider": "tinfoil",
-      "throughput_samples": 41,
-      "tps_milli": 37883,
-      "ttft_ms": 2303,
-      "ttft_samples": 55
+      "model": "z-ai/glm-5.3-flash",
+      "provider": "together",
+      "throughput_samples": 290,
+      "tps_milli": 137292,
+      "ttft_ms": 1041,
+      "ttft_samples": 346
     },
     {
       "input_bucket": 2,
       "model": "z-ai/glm-5.3-flash",
-      "provider": "greenference",
-      "throughput_samples": 62,
-      "tps_milli": 63147,
-      "ttft_ms": 1825,
-      "ttft_samples": 76
+      "provider": "together",
+      "throughput_samples": 333,
+      "tps_milli": 138663,
+      "ttft_ms": 1177,
+      "ttft_samples": 448
     },
     {
       "input_bucket": 3,
       "model": "z-ai/glm-5.3-flash",
-      "provider": "greenference",
-      "throughput_samples": 345,
-      "tps_milli": 25049,
-      "ttft_ms": 6101,
-      "ttft_samples": 397
+      "provider": "together",
+      "throughput_samples": 216,
+      "tps_milli": 165953,
+      "ttft_ms": 2534,
+      "ttft_samples": 252
     },
     {
-      "input_bucket": 3,
+      "input_bucket": 0,
       "model": "z-ai/glm-5.3-flash",
-      "provider": "inceptron",
-      "throughput_samples": 152,
-      "tps_milli": 10081,
-      "ttft_ms": 13485,
-      "ttft_samples": 174
-    },
-    {
-      "input_bucket": 2,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "nebius",
-      "throughput_samples": 844,
-      "tps_milli": 32650,
-      "ttft_ms": 4057,
-      "ttft_samples": 1054
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "nebius",
-      "throughput_samples": 28,
-      "tps_milli": 18963,
-      "ttft_ms": 6088,
-      "ttft_samples": 34
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "parasail",
-      "throughput_samples": 219,
-      "tps_milli": 10806,
-      "ttft_ms": 13766,
-      "ttft_samples": 235
-    },
-    {
-      "input_bucket": 2,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "privatemode",
-      "throughput_samples": 47,
-      "tps_milli": 80822,
-      "ttft_ms": 1737,
-      "ttft_samples": 47
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "privatemode",
-      "throughput_samples": 48,
-      "tps_milli": 64822,
-      "ttft_ms": 1476,
-      "ttft_samples": 48
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "telnyx",
-      "throughput_samples": 284,
-      "tps_milli": 31515,
-      "ttft_ms": 4919,
-      "ttft_samples": 370
+      "provider": "wafer",
+      "throughput_samples": 15761,
+      "tps_milli": 137659,
+      "ttft_ms": 624,
+      "ttft_samples": 15770
     },
     {
       "input_bucket": 1,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "together",
-      "throughput_samples": 554,
-      "tps_milli": 137292,
-      "ttft_ms": 1041,
-      "ttft_samples": 649
-    },
-    {
-      "input_bucket": 2,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "together",
-      "throughput_samples": 753,
-      "tps_milli": 138663,
-      "ttft_ms": 1177,
-      "ttft_samples": 899
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "together",
-      "throughput_samples": 2196,
-      "tps_milli": 78656,
-      "ttft_ms": 1995,
-      "ttft_samples": 2554
-    },
-    {
-      "input_bucket": 3,
-      "model": "z-ai/glm-5.3-flash",
-      "provider": "wafer",
-      "throughput_samples": 542,
-      "tps_milli": 20474,
-      "ttft_ms": 6969,
-      "ttft_samples": 707
+      "model": "zai-org/autoglm-phone-9b-multilingual",
+      "provider": "novita",
+      "throughput_samples": 126,
+      "tps_milli": 10983,
+      "ttft_ms": 6508,
+      "ttft_samples": 129
     }
   ],
   "source": "ClickHouse successful streamed prepaid generations; GCP",

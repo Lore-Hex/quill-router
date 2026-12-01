@@ -114,6 +114,11 @@ _ICON_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # Shorter header sentences for phones, by page path. A page with no entry
 # shows its full description on every screen size.
 SHORT_LINES: dict[str, str] = {
+    "docs/claude-code": "One key, Claude models, and per-key spend caps.",
+    "docs/opencode": "Connect a key, choose a model, and check the bill.",
+    "llm-gateway-pricing": "Compare fees and reproduce a monthly bill.",
+    "docs/opencode-deepseek": "Three routes, with keys and model selectors.",
+    "docs/cut-llm-api-costs": "Change the model, measure the saving.",
     "abliterated-deepseek": "Abliterated DeepSeek for cyberdefense via Maple's Confidential API.",
     "about": "The company, its legal identity, and checkable trust evidence.",
     "anonymous-llm-api": "Pay for 600+ models with crypto by x402 or MetaMask sign-in.",
@@ -139,6 +144,7 @@ SHORT_LINES: dict[str, str] = {
     "docs": "Quickstarts, Python and TypeScript SDKs, and API reference.",
     "docs/agent-setup": "Set the base URL for Claude Code, Codex, Cursor, and SDK agents.",
     "docs/migrate-from-openai": "Change the base URL and key. Keep the OpenAI SDK.",
+    "free-llm-api": "Up to 1 million free tokens. No card required.",
     "docs/batch": "Submit inline batches and poll encrypted results by batch ID.",
     "docs/byok": "List, create, update, and delete upstream provider keys.",
     "docs/decide": "Typed boolean, choice, and score questions with probabilities.",

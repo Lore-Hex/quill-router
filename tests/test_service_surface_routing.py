@@ -183,6 +183,7 @@ def test_internal_surface_route_inventory_matches_capability_audit() -> None:
         ("GET", "/health"),
         ("GET", "/ready"),
         ("POST", "/internal/gateway/validate"),
+        ("POST", "/internal/gateway/growth-attempts"),
         ("POST", "/internal/gateway/key"),
         ("POST", "/internal/gateway/authorize"),
         ("POST", "/internal/gateway/heartbeat"),
@@ -402,6 +403,11 @@ def test_catalog_public_and_authenticated_paths_have_distinct_owners(prefix: str
 def test_anonymous_actions_leave_the_public_renderer(path: str) -> None:
     assert URL_MAP.route_surface(path) == "actions"
     assert URL_MAP.route_surface(path.removesuffix("/inquiry")) == "public"
+
+
+def test_control_release_evidence_follows_api_not_website() -> None:
+    assert _emitted_backend(_emitted_map(), "/trust/control-plane.json") == LEGACY_BACKEND
+    assert _emitted_backend(_emitted_map(), "/trust/gcp-release.json") == PUBLIC_BACKEND
 
 
 def test_enterprise_download_is_an_action_not_a_static_asset() -> None:

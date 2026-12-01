@@ -55,6 +55,7 @@ from trusted_router.synthetic.probes import (
     _remaining_probe_seconds,
     _rotation_max_tokens,
     _rotation_omits_temperature,
+    _rotation_sampling_parameters,
     _server_timing_gateway,
     _sse_line_error,
     _sse_line_finish_reason,
@@ -2878,6 +2879,94 @@ async def test_route_health_caller_obeys_hourly_gate_and_override(
 
 
 @pytest.mark.asyncio
+async def test_top_of_hour_invocation_runs_full_sweep_even_when_probes_overrun_minute_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The hourly full sweep is owed to the invocation the scheduler starts
+    at the top of the hour, not to whichever minute its probes finish in.
+
+    Regression: the */3 job started at 21:00:29, its probes and ingest ran
+    until 21:02:09, and the gate read the clock at post time (minute 2). The
+    pass posted only the account-refusal scope, logged "route-health flagged:
+    0", and every sustained-outage alert went quiet for the hour while the
+    routes kept failing.
+    """
+    from trusted_router.synthetic import cli as cli_module
+
+    clock = {"now": dt.datetime(2026, 11, 29, 21, 0, 29, tzinfo=dt.UTC)}
+
+    class _Clock(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:  # type: ignore[override]
+            return clock["now"]
+
+    fake_dt = type("fake_dt", (), {"datetime": _Clock, "UTC": dt.UTC, "timedelta": dt.timedelta})
+
+    @dataclasses.dataclass
+    class _Sample:
+        provider: str = "p"
+        model: str = "m"
+
+    async def slow_pass(**_kwargs: Any) -> tuple[list[Any], list[Any]]:
+        # The probes take 1m40s, as the production pass did.
+        clock["now"] = dt.datetime(2026, 11, 29, 21, 2, 9, tzinfo=dt.UTC)
+        return [], [_Sample()]
+
+    seen_urls: list[str] = []
+
+    class _Response:
+        status_code = 200
+        text = '{"data":{"recorded":1}}'
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {"data": {"flagged": [], "evaluated": True}}
+
+    class _Client:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> _Client:
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, url: str, **_kwargs: Any) -> _Response:
+            seen_urls.append(url)
+            return _Response()
+
+    settings = Settings(
+        environment="test",
+        sentry_dsn=None,
+        internal_gateway_token="billing-only",  # noqa: S106 - test placeholder.
+        observer_internal_token="observer-only",  # noqa: S106 - test placeholder.
+    )
+    monkeypatch.setattr(cli_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli_module, "_probe_and_rotation_pass", slow_pass)
+    monkeypatch.setattr(cli_module.httpx, "AsyncClient", _Client)
+    monkeypatch.setattr(cli_module, "dt", fake_dt)
+    monkeypatch.setenv("TR_SYNTHETIC_RUNS_PER_INVOCATION", "1")
+    for name in (
+        "TR_SYNTHETIC_ROUTE_HEALTH_EVERY_PASS",
+        "TR_SYNTHETIC_REMEDIATOR_URL",
+        "TR_SYNTHETIC_ROTATION_ENABLED",
+        "TR_SYNTHETIC_THROUGHPUT_ENABLED",
+        "TR_SYNTHETIC_THROUGHPUT_ONLY",
+        "TR_SYNTHETIC_ROUTE_HEALTH_URL",
+        "TR_SYNTHETIC_BENCHMARK_INGEST_URL",
+        "TR_SYNTHETIC_CONTROL_PLANE_URL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    assert await cli_module.run() == 0
+    route_health = [url for url in seen_urls if "/synthetic/route-health" in url]
+    assert route_health == ["https://trustedrouter.com/v1/internal/synthetic/route-health"]
+
+
+@pytest.mark.asyncio
 async def test_remediator_caller_reports_success_and_failure(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -2950,6 +3039,47 @@ async def test_remediator_caller_treats_only_active_overlap_as_success(
     assert rate_limited is False
     assert "remediator skipped: another pass is already in progress" in output.out
     assert output.err.count("remediator check failed: HTTPStatusError:") == 1
+
+
+@pytest.mark.asyncio
+async def test_remediator_caller_accepts_a_deadline_overrun_answer(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from trusted_router.synthetic import cli as cli_module
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/malformed"):
+            return httpx.Response(202, json={"data": {"decisions": None}})
+        return httpx.Response(
+            202,
+            json={
+                "data": {
+                    "decisions": None,
+                    "deadline_exceeded": True,
+                    "worker": "continuing",
+                    "elapsed_seconds": 15.0,
+                    "consecutive_overruns": 1,
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        overrun = await cli_module._post_remediator(
+            client,
+            url="https://trustedrouter.com/v1/internal/synthetic/remediate",
+            internal_token="internal",  # noqa: S106 - test placeholder.
+        )
+        malformed = await cli_module._post_remediator(
+            client,
+            url="https://trustedrouter.com/malformed",
+            internal_token="internal",  # noqa: S106 - test placeholder.
+        )
+
+    output = capsys.readouterr()
+    assert overrun is True
+    assert malformed is False
+    assert "remediator deadline exceeded: worker=continuing" in output.out
+    assert "did not contain a decision count" in output.err
 
 
 @pytest.mark.asyncio
@@ -3698,6 +3828,12 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.7")
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.8")
     assert not _rotation_omits_temperature("openai", "openai/gpt-4.1-mini")
+
+
+def test_gmi_deepseek_probe_leaves_sampling_to_provider() -> None:
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-pro") == {}
+    assert _rotation_sampling_parameters("deepseek", "deepseek/deepseek-v4-pro") == {"temperature": 0}
+    assert _rotation_sampling_parameters("gmi", "deepseek/deepseek-v4-flash") == {"temperature": 0}
 
 
 @pytest.mark.asyncio

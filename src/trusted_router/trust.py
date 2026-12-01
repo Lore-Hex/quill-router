@@ -361,7 +361,7 @@ def trust_html(
     trust_title = "Verify TrustedRouter Attestation and Running Code"
     trust_description = (
         "Verify the live TrustedRouter gateway attestation, image digest, source commit, "
-        "TLS boundary, and open-source deployment before sending prompts."
+        "TLS boundary, and measured launch policy before sending prompts."
     )
     og_image = canonical_public_url(settings, "/og.png")
     # The @graph form so the operating company travels with the page. /trust is

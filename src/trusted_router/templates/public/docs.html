@@ -73,7 +73,7 @@ const r = await client.chat.completions.create({
 
 <section style="margin-top:48px" id="trusted-tier">
   <h2 id="trusted-selected-operators-confidential-inference">{{ topic("trusted-tier", "Trusted: selected operators, confidential inference") }}</h2>
-  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Confidential endpoints from <a href="/providers/tinfoil">Tinfoil</a>, <a href="/providers/privatemode">Privatemode</a>, and <a href="/providers/maple">Maple</a>. For Maple, only the managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies. Other Maple models and customer keys do not. TrustedRouter selects these operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
+  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Confidential endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Confidential, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
   <p>Every eligible endpoint must also meet the Confidential requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
   <pre><code>{
   "model": "trustedrouter/trusted",
@@ -81,6 +81,7 @@ const r = await client.chat.completions.create({
   "stream": true
 }</code></pre>
   <p>To choose a specific model instead, send <code>provider.min_privacy: "trusted"</code> on the ordinary API. Catalog endpoints in this tier report <code>privacy_tier: 4</code> and <code>privacy_tier_label: "Trusted"</code>. Provider filters can narrow the tier, never expand it.</p>
+  <p>In <code>/v1/models</code>, a model's <code>available_privacy_tier</code> describes a route you can select, not a promise about the default route. <code>default_min_privacy_tier</code> is the floor required by the model ID itself. A null available tier means the catalog cannot establish the tier across all required hops.</p>
   <p>On <code>api.confidential.nytokenexchange.com</code> or <code>api.confidential.trustedrouter.com</code>, use <code>model: "nyte/trusted"</code> with the host's required <code>provider.min_privacy: "confidential"</code>. The model's stronger Trusted restriction still applies. These aliases use your TrustedRouter credits; pricing follows the selected eligible route.</p>
 </section>
 
@@ -99,7 +100,7 @@ response = client.chat.completions.create(
     messages=[{"role": "user", "content": "Hello"}],
     extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
-  <p>Chat Completions, Responses, and Anthropic Messages use the same hard confidential filter, including internal orchestration calls and fallback candidates. If no eligible endpoint remains, the request fails instead of using an ordinary provider. Hosted web search, batch/files, embeddings, and media APIs are not supported on this hostname.</p>
+  <p>Chat Completions, Responses, and Anthropic Messages use the same hard confidential filter, including internal orchestration calls and fallback candidates. If no eligible endpoint remains, the request fails instead of using an ordinary provider. Hosted web search, batch/files, embeddings, rerank, and media APIs are not supported on this hostname.</p>
   <p>The equivalent mirror base URLs are <code>https://api.confidential.quillrouter.com/v1</code>, <code>https://api.confidential.allyrouter.com/v1</code>, and <code>https://api.confidential.uptimerouter.com/v1</code>. They require the same explicit setting. Health, attestation, and public catalog discovery remain available without it; the catalog is not a filtered list of eligible endpoints.</p>
   <p>The ordinary API hostname is unchanged. A hostname and HTTPS alone are not independent proof of confidential execution: clients that verify hardware attestation should still follow the <a href="/security">attestation verification guide</a>.</p>
 </section>
@@ -109,7 +110,7 @@ response = client.chat.completions.create(
   <div class="marketing-grid three">
     <a class="marketing-card card-as-link" href="#deidentification"><h3>Deidentify</h3><p>Mask detected personal information before a provider receives your request.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/for-developers"><h3>60-second quickstart</h3><p>Make one request, inspect the catalog, and verify the live prompt path.</p><span class="card-link">Open →</span></a>
-    <a class="marketing-card card-as-link" href="/docs/agent-setup"><h3>Agent setup</h3><p>Point Codex, Claude Code, Hermes, Cursor, or any OpenAI-compatible client at TrustedRouter.</p><span class="card-link">Open →</span></a>
+    <a class="marketing-card card-as-link" href="/docs/agent-setup"><h3>Agent setup</h3><p>Use the OpenAI-compatible base URL for Codex, Cursor, Hermes, and other OpenAI clients; use the Anthropic-compatible base URL for Claude Code and Anthropic SDKs.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/mcp"><h3>MCP server</h3><p>Let agents inspect live models, pricing, provider posture, credits, docs, and quick test messages.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/agent-setup#codex-skill"><h3>Agent skill</h3><p>Help Codex, Claude Code, Hermes, and other agents choose models using speed, cost, AI IQ, privacy, context length, and prompt-cache fit.</p><span class="card-link">Open →</span></a>
     <a class="marketing-card card-as-link" href="/docs/migrate-from-openai"><h3>Migrate from OpenAI</h3><p>Change the base URL and key. Keep the OpenAI SDK and your model names.</p><span class="card-link">Open →</span></a>
@@ -188,6 +189,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
 
 <section id="model-capabilities" style="margin-top:48px">
   <h2 class="section-center" id="model-request-capabilities">{{ topic("model-capabilities", "Model request capabilities") }}</h2>
+  <p>Some models price long prompts higher. In the models API, <code>pricing.tiers</code> lists each tier's prompt, completion, and available cache-read prices. The tier is chosen by the request's total prompt tokens, counting cached tokens, including cache reads and cache creation.</p>
   <h3 id="media-discovery">{{ topic("media-discovery", "Media options and prices") }}</h3>
   <p>To budget a video, use <code>pricing</code> on <code>/v1/videos/models</code> or <code>trustedrouter.media.pricing</code> on <code>/v1/models</code>. The general catalog's <code>pricing.prompt</code> and <code>pricing.completion</code> are token prices, not the cost of a video.</p>
   <p>Match the provider, resolution, audio and input mode. Multiply <code>usd_per_second</code> by a duration in <code>priced_durations</code>, or look up the exact total in <code>usd_by_duration</code> where rounding or a minimum applies.</p>
@@ -211,6 +213,25 @@ GET /v1/models/changes?upcoming=true</code></pre>
   <p>Routing aliases such as <code>trustedrouter/auto</code>, orchestration models, and hidden routes omit the object because their selected models and internal calls can vary. Absence is not a declaration of no support. A routing pool (<code>trustedrouter/auto</code>, <code>cheap</code>, <code>fast</code>, <code>frontier</code>, <code>advanced</code>, <code>professional</code>, <code>efficient</code>, <code>eu</code>, <code>zdr</code>, <code>e2e</code>, <code>green</code>) lists a parameter in <code>supported_parameters</code> only when every model it can route to has one of the pool's routes that accepts it, so a request that sends it with <code>provider.require_parameters: true</code> keeps every model in the pool. Its <code>architecture.input_modalities</code> lists what any of its routes accepts; routing sends image input only to routes that accept images. Its <code>context_length</code> is the largest window among the models it routes to: chat routing sends a request only to models whose window holds its estimated prompt plus <code>max_tokens</code>, and answers <code>400</code> <code>context_length_exceeded</code> when none does. Otherwise the legacy <code>supported_parameters</code> union and <code>architecture.input_modalities</code> remain discovery fields; they need not describe every endpoint.</p>
 </section>
 
+<section class="marketing-section" id="embeddings">
+  <h2>{{ topic("embeddings", "Embeddings") }}</h2>
+  <p>Use <code>POST /v1/embeddings</code> with an embedding model from <code>GET /v1/embeddings/models</code>.</p>
+</section>
+
+<section class="marketing-section" id="rerank">
+  <h2>{{ topic("rerank", "Rerank") }}</h2>
+  <p>Use <code>POST /v1/rerank</code> with Voyage rerank models from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
+  <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
+  <p>Send a non-empty <code>query</code> and 1 to 1,000 <code>documents</code>, each a string or an object containing only a string <code>text</code>; image documents are refused. Optional <code>top_n</code> is a positive integer capped at the document count, and <code>return_documents</code> is a boolean defaulting to <code>true</code>. Optional <code>user</code>, <code>session_id</code>, and <code>provider</code> preferences work as for embeddings, limited to prepaid.</p>
+  {% if rerank_example_model %}<pre><code>curl {{ api_base_url }}/rerank \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"{{ rerank_example_model }}","query":"Which city is in France?","documents":["Paris is in France.",{"text":"Tokyo is in Japan."}],"top_n":2}'</code></pre>{% endif %}
+  <p>The response contains <code>id</code>, <code>model</code>, <code>provider</code>, <code>results</code>, and <code>usage</code>. Results are sorted by <code>relevance_score</code> descending, ties by <code>index</code>, and cut to <code>top_n</code>; each contains <code>index</code>, <code>relevance_score</code>, and a <code>document</code> object with the request's <code>text</code>, omitted when <code>return_documents</code> is false. Usage contains <code>total_tokens</code> and the same cost fields as the embeddings response.</p>
+  <p>Billing uses prepaid credits only at the model's listed price per input token, counting the query once per document plus every document.</p>
+  <p>Rerank is synchronous and is not available through Batch, the confidential-only hostname, or a customer's own provider key.</p>
+</section>
+
 <section style="margin-top:48px">
   <h2 class="section-center" id="api-reference">{{ topic("api-reference", "API reference") }}</h2>
   <div class="marketing-grid two">
@@ -220,7 +241,8 @@ GET /v1/models/changes?upcoming=true</code></pre>
       <ul class="check-list">
         <li><code>POST /v1/chat/completions</code></li>
         <li><code>POST /v1/responses</code></li>
-        <li><code>POST /v1/embeddings</code></li>
+        <li><a href="#embeddings"><code>POST /v1/embeddings</code></a></li>
+        <li><a href="#rerank"><code>POST /v1/rerank</code></a> — GCP API hosts, prepaid</li>
         <li><a href="#text-to-speech"><code>POST /v1/audio/speech</code></a></li>
         <li><a href="#transcription"><code>POST /v1/audio/transcriptions</code></a></li>
             <li><code>POST {{ decide_path }}</code> — decision models: shared <code>state</code> plus typed <code>questions</code> (boolean, choice, score) in, verified answers with probabilities out. Like chat completions, <code>trustedrouter.routing</code> identifies the model and provider that served the decision, omitting fields the gateway cannot establish. It also answers to the paths Vercel AI Gateway (<code>/v1/evaluate</code>) and OpenRouter (<code>/api/alpha/decisions</code>) use for the same request. Use <code>trustedrouter/trev-1.0</code>, <code>typesafe-ai/jev</code>, or any chat model. See <a href="/docs/decide">/docs/decide</a>.</li>
@@ -309,10 +331,11 @@ HTTP 200
       <p>By default, window checks are approximate: in-flight holds are not included. Use <code>RateLimit-Remaining</code> to slow down before rejection, and treat <code>Retry-After</code> as authoritative after a <code>429</code>.</p>
       <h3 id="strict-budgets">{{ topic("strict-budgets", "Strict budget admission") }}</h3>
       <p><a href="/docs/spend-controls">Full spend-controls guide</a>: key creation, mode selection, and retry handling. Strict mode is off by default.</p>
-      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases.</p>
+      <p>Set <code>budget_strict: true</code> when creating an API key to count outstanding reservations against daily, weekly, and monthly limits atomically. This mode is fixed at creation; create a new key to switch. It can be much slower because authorization uses a shared database counter instead of approximate snapshots or local spend leases (a strict key with no limit may skip the counter).</p>
       <pre><code>{"name":"Strict project budget","limit_daily":5,"limit_monthly":100,"budget_strict":true}</code></pre>
+      <p>Set a strict key's limits when you create it. A strict key with no limit (no <code>limit</code>, <code>limit_daily</code>, <code>limit_weekly</code> or <code>limit_monthly</code>) cannot gain one: <code>PATCH /v1/keys/{hash}</code> answers <code>400</code> and leaves the key unchanged. Create a new strict key with the limits instead. A strict key's existing limits can still be changed, and removed in the console; once its last limit is removed, it can never have a limit again.</p>
       <p>Strict mode bounds admission using estimated cost, not final provider usage. Actual charges can exceed estimates. Outstanding holds continue to count across UTC window resets until settlement or refund. <code>budget_alert_only: true</code> still means notify without blocking; use its default <code>false</code> for enforced limits.</p>
-      <p>Strict authorization has a five-second database-work budget and bounded concurrency without an in-memory waiting queue. Busy requests return a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
+      <p>Strict authorization has a five-second database-work budget and bounded concurrency: a request that cannot get an admission slot waits up to one second for one. A request still waiting then, or arriving when too many are already waiting, returns a retryable <code>503</code>; use exponential backoff with jitter. Window exhaustion returns <code>429</code> with <code>Retry-After</code>. Successful authorizations release the admission slot before generation, so long model responses do not hold it.</p>
     </div>
     <div class="copy-terminal">
       <div class="code-head"><span>Agent backoff loop</span><span>Python</span></div>

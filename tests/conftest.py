@@ -57,7 +57,6 @@ from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR
 from trusted_router.routes import catalog as catalog_routes
-from trusted_router.routes.wallet_oauth import reset_attach_send_limits
 from trusted_router.storage import STORE, InMemoryStore, configure_store
 
 
@@ -146,12 +145,24 @@ def lock_order_guard(request: pytest.FixtureRequest):
 
 
 @pytest.fixture(autouse=True)
+def clear_agent_cost_guide_caches() -> Iterator[None]:
+    """No guide context or expiry schedule may outlive a test's catalog inputs."""
+    from trusted_router import agent_cost_guides
+
+    caches = (agent_cost_guides._opencode_context, agent_cost_guides._gateway_cost_context,
+              agent_cost_guides._claude_code_context, agent_cost_guides._catalog_expiries)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
+
+
+@pytest.fixture(autouse=True)
 def reset_store() -> None:
     if not isinstance(STORE.target, InMemoryStore):
         configure_store(InMemoryStore())
     STORE.reset()
-    # Per-process send counters key on user ids, which repeat after a reset.
-    reset_attach_send_limits()
 
 
 @pytest.fixture(autouse=True)
@@ -258,7 +269,7 @@ def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
         if trial_credit_microdollars is None:
             self.credit_workspace_once(
                 ws.id,
-                # This is test execution budget, not the product's $0.30
+                # This is test execution budget, not the product's ordinary
                 # signup grant. Some billing tests reserve more than ten
                 # cents to exercise large-request and tool-cost paths.
                 10 * MICRODOLLARS_PER_DOLLAR,

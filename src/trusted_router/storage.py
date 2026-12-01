@@ -6,6 +6,7 @@ import datetime as dt
 import hmac
 import threading
 import uuid
+from collections.abc import Callable
 from typing import Any, cast
 
 from trusted_router import credit_transfer, phone_verification
@@ -52,7 +53,11 @@ from trusted_router.storage_byok import InMemoryByok
 from trusted_router.storage_custom_models import InMemoryCustomModels
 from trusted_router.storage_email_blocks import InMemoryEmailBlocks
 from trusted_router.storage_errors import StoreConflict
-from trusted_router.storage_gcp_codec import email_domain
+from trusted_router.storage_gcp_codec import (
+    email_domain,
+    starter_session_holder,
+    starter_session_needs_write,
+)
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_group_buy import InMemoryBedrockGroupBuy
 from trusted_router.storage_keys import InMemoryApiKeys
@@ -209,11 +214,14 @@ class InMemoryStore:
         self.resale_entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.reserved_notifications: dict[str, dict[str, Any]] = {}
         self.webhook_events: set[tuple[str, str]] = set()
+        self.managed_key_promotions: set[tuple[str, str]] = set()
         self.retirement_notices: dict[str, dict[str, str]] = {}
         self.earnings_money: dict[str, tuple[int, int]] = {}
         self.user_transfer_daily: dict[tuple[str, str], int] = {}
         #: Starter-credit grants per email domain (see signup_gate).
         self.signup_credit_domains: dict[str, int] = {}
+        #: Client sessions claimed by never-funded workspaces (starter_session_gate).
+        self.starter_sessions: dict[str, dict[str, Any]] = {}
         self.credit_movements: dict[tuple[str, str], CreditMovement] = {}
         self.routable_payout_profiles: dict[str, RoutablePayoutProfile] = {}
         self.routable_payout_profile_users_by_company: dict[str, str] = {}
@@ -296,11 +304,13 @@ class InMemoryStore:
             self.reserved_notifications.clear()
             self.resale_entities.clear()
             self.webhook_events.clear()
+            self.managed_key_promotions.clear()
             self.retirement_notices.clear()
             self.earnings_money.clear()
             self.credit_movements.clear()
             self.user_transfer_daily.clear()
             self.signup_credit_domains.clear()
+            self.starter_sessions.clear()
             self.routable_payout_profiles.clear()
             self.routable_payout_profile_users_by_company.clear()
             self.earnings_cashouts.clear()
@@ -478,9 +488,10 @@ class InMemoryStore:
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         with self._lock:
             normalized_email = _normalize_email(email or user_id)
             existing_id = self.user_ids_by_email.get(normalized_email)
@@ -1479,6 +1490,14 @@ class InMemoryStore:
                 return None
             user.github_login = login
             user.github_account_created_at = account_created_at
+            return user
+
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        with self._lock:
+            user = self.users.get(user_id)
+            if user is None:
+                return None
+            user.paypal_payer_email_matches = matches
             return user
 
     def clear_user_phone(self, user_id: str) -> User | None:
@@ -3868,8 +3887,10 @@ class InMemoryStore:
             raw_nonce=raw_nonce,
         )
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
-        return self.wallet_challenges.consume(raw_nonce)
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
+        return self.wallet_challenges.consume(raw_nonce, accepts=accepts)
 
     def create_verification_token(
         self,
@@ -4008,6 +4029,16 @@ class InMemoryStore:
     def record_sns_message_once(self, message_id: str) -> bool:
         return self.email_blocks.record_message_once(message_id)
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        with self._lock:
+            claim = self.starter_sessions.get(session_key)
+            holder = starter_session_holder(claim, workspace_id, now=now, window_seconds=window_seconds)
+            if record and holder is None and starter_session_needs_write(claim, workspace_id, now=now, window_seconds=window_seconds):
+                self.starter_sessions[session_key] = {"workspace_id": workspace_id, "at": now}
+            return holder
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -4055,6 +4086,14 @@ class InMemoryStore:
             row = self.reserved_notifications.get(session_id, {})
             if row.get("owner") == owner:
                 row.update(sent=sent, lease_until=0)
+
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        with self._lock:
+            return (provider, generation) in self.managed_key_promotions
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        with self._lock:
+            self.managed_key_promotions.add((provider, generation))
 
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         with self._lock:

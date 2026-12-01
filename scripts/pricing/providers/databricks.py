@@ -26,6 +26,14 @@ from scripts.pricing.manifest import (
 from scripts.pricing.openai_catalog import probe_openai_chat
 
 SLUG = "databricks"
+# Keep in step with databricksUnityModel in the attested gateway. A model being
+# listed or priced does not mean that the managed gateway can dispatch it.
+_GATEWAY_UNITY_ENDPOINTS = frozenset({
+    "databricks-gemma-3-12b", "databricks-meta-llama-3-1-8b-instruct",
+    "databricks-meta-llama-3-3-70b-instruct", "databricks-llama-4-maverick",
+    "databricks-gpt-oss-20b", "databricks-gpt-oss-120b", "databricks-glm-5-2",
+    "databricks-qwen3-next-80b-a3b-instruct", "databricks-qwen35-122b-a10b",
+})
 PRICING_URL = "https://www.databricks.com/product/pricing/foundation-model-serving"
 SUPPORTED_MODELS_URL = (
     "https://docs.databricks.com/aws/en/machine-learning/"
@@ -396,14 +404,19 @@ def fetch() -> ProviderPricingResult:
     _LIVE_CANARY_CHECKED_MODEL_IDS = set()
     _LIVE_CANARY_HEALTHY_MODEL_IDS = set()
     if token and host:
-        base_url = f"{normalize_workspace_host(host)}/serving-endpoints"
+        base_url = f"{normalize_workspace_host(host)}/ai-gateway/mlflow/v1"
         for model_id, row in discovered.items():
+            endpoint = str(row["upstream_id"])
+            if endpoint not in _GATEWAY_UNITY_ENDPOINTS or model_id in _OPERATOR_HOLD_REASONS:
+                continue
             _LIVE_CANARY_CHECKED_MODEL_IDS.add(model_id)
             if probe_openai_chat(
                 base_url=base_url,
                 api_key=token,
-                model=str(row["upstream_id"]),
+                model="system.ai." + endpoint.removeprefix("databricks-"),
                 max_tokens=4,
+                require_usage=True,
+                require_message=True,
             ):
                 _LIVE_CANARY_HEALTHY_MODEL_IDS.add(model_id)
 

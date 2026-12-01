@@ -1233,7 +1233,16 @@ The exact covering observation statement is:
 SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit
 ```
 
-`@limit=10001` bounds the 0.5-second low-priority, no-retry query. More than
+`@limit=10001` bounds the low-priority, no-retry query. Its deadline is 1.5
+seconds (`HEALTH_BACKLOG_READ_SECONDS`), not the 0.5 seconds of the money reads,
+and it carries the request tag `tr_async_drain_backlog`. The read starts at the
+head of the index, so it steps over every entry a pending-to-done settle
+deleted that the database still retains (its seven-day version retention in
+production), however small the live backlog. On 2026-11-29 that cost about 0.3
+CPU-seconds an execution for under one live row, and the 0.5-second cut tripped
+the Spanner API-failure alert. A slow read publishes evidence observed at its
+start; 1.5 seconds plus the two-second warm publish interval stays inside the
+five-second health freshness. More than
 10,000 rows or invalid returned evidence means incomplete/ineligible; counts
 and sums then describe only the bounded observation, never the full backlog.
 Empty is healthy only after a complete fleet observation with a fresh heartbeat.

@@ -88,6 +88,17 @@ def _write_manifest(directory: Path, *, held_at: str | None) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_route_here_retires(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests replay real incidents under their real route names, some at
+    the wall clock. The hold's planner does not hold a route past its scheduled
+    retirement, so a retirement announced later for one of these routes would
+    turn them red at its cutover instant, on main, with nothing changed.
+    Retirement is covered in tests/test_unserved_hold_live_routes.py; here the
+    planner sees no retirement."""
+    monkeypatch.setattr(plan, "provider_model_retired", lambda *args, **kwargs: False)
+
+
+@pytest.fixture(autouse=True)
 def _reset_operation_limits() -> Iterator[None]:
     from trusted_router.routes.internal import synthetic as synthetic_routes
 
@@ -126,6 +137,12 @@ class _Sweeps:
         monkeypatch.setattr(plan, "PACKAGED_MANIFEST_DIR", manifest_dir)
         monkeypatch.setattr(synthetic_routes, "evaluate_route_health", lambda _store: list(self.flags))
         monkeypatch.setattr(synthetic_routes, "evaluate_unserved_routes", lambda _store: list(self.evidence))
+        # The hold counts the routes this deployment serves and probes: here,
+        # every row of the fixture manifest, not today's catalog.
+        monkeypatch.setattr(
+            synthetic_routes, "probed_routes",
+            lambda: frozenset((ROUTE[0], model) for model in (ROUTE[1], *OTHER_MODELS)),
+        )
         monkeypatch.setattr(synthetic_routes, "report_catalog_freshness", lambda: None)
         monkeypatch.setattr(synthetic_routes, "_sweep_hour", lambda now=None: f"2026-11-23T{self.hour:02d}")
         # Keep the daily degradation digest out of these sweeps.
@@ -228,7 +245,9 @@ def test_an_expired_hold_that_still_fails_alerts_again(
     # stale stamp (the lift rides a later snapshot), but an expired hold is
     # not live, and the route-health pass judges the hold the refresh would
     # place after lifting it. The re-probed route failed again: a new streak,
-    # after the gap the hold left, is a new episode.
+    # after the gap the hold left, is a new episode. It qualified right after
+    # the lift, so it is a repeat hold: route-hold-repeat (a longer hold and a
+    # nudge toward a permanent operator hold) instead of another route-hold.
     expired = _iso(_now() - dt.timedelta(hours=plan.HOLD_HOURS + 1))
     _write_manifest(tmp_path, held_at=expired)
     assert plan.applied_unserved_route_holds(manifest_dir=tmp_path) == set()
@@ -236,7 +255,9 @@ def test_an_expired_hold_that_still_fails_alerts_again(
     sweeps.evidence = [_evidence(qualified_ago=dt.timedelta(minutes=30), first_failure_at=second_episode)]
     sweeps.run()
     sweeps.run()
-    assert _kinds(alerts) == ["route-hold", "route-hold"]
+    assert _kinds(alerts) == ["route-hold", "route-hold-repeat"]
+    assert "hold 2" in alerts[-1][1] and "48h" in alerts[-1][1]
+    assert "permanent operator hold" in alerts[-1][1]
 
 
 def test_applied_holds_are_the_unexpired_unserved_holds(tmp_path: Path) -> None:

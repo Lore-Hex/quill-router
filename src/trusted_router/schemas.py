@@ -171,7 +171,13 @@ class CreateKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     # False = hard-limit (429, default); True = alert by email without blocking.
     budget_alert_only: bool = False
-    budget_strict: bool = False
+    budget_strict: bool = Field(
+        default=False,
+        description=(
+            "Strict estimated-cost admission, fixed for the key's lifetime. Set the key's "
+            "limits here: a strict key created with no limit can never gain one."
+        ),
+    )
     include_byok_in_limit: bool = True
     # Drop unknown and unsupported request parameters instead of refusing.
     lenient: bool = False
@@ -651,6 +657,7 @@ class GatewaySettleRequest(_Lenient):
     # and Gemini prompt counts INCLUDE the cached subset.
     cache_read_input_tokens: int | None = Field(default=None, ge=0)
     cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_1h_input_tokens: int | None = Field(default=None, ge=0)
     # Provider-reported initial context used only to choose a context-priced
     # tier. actual_input_tokens remains the complete billable input count.
     price_tier_input_tokens: int | None = Field(default=None, ge=0)
@@ -706,6 +713,10 @@ class GatewaySettleRequest(_Lenient):
     @property
     def cache_creation_count(self) -> int:
         return self.cache_creation_input_tokens or 0
+
+    @property
+    def cache_creation_1h_count(self) -> int:
+        return min(self.cache_creation_1h_input_tokens or 0, self.cache_creation_count)
 
     @property
     def selected_model_id(self) -> str | None:

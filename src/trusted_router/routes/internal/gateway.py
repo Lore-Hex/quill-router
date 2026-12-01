@@ -23,6 +23,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import replace
 from functools import lru_cache
 from itertools import product
@@ -61,6 +62,7 @@ from trusted_router.authorize_candidates import (
     NamedChainRefusal,
     finish_candidates,
     plan_route,
+    require_rerank_route,
     resolve_candidates,
 )
 from trusted_router.authorize_candidates import (
@@ -173,6 +175,7 @@ from trusted_router.routing import (
     _required_privacy_postures,
     canonical_model_id,
     endpoint_supports_input_modalities,
+    native_model_id_target,
     provider_route_preferences,
     resolved_route_preferences,
 )
@@ -191,7 +194,7 @@ from trusted_router.scopes import SCOPE_INFERENCE
 # Stable injected ports also consumed by the byte-pinned gateway regression oracle.
 from trusted_router.security import lookup_hash_api_key as lookup_hash_api_key
 from trusted_router.services import fastpath_frontdoor as _fastpath
-from trusted_router.services import federation
+from trusted_router.services import federation, managed_key_cutovers, starter_session_gate
 from trusted_router.services.broadcast import (
     drain_broadcast_queue,
     enqueue_metadata_broadcast,
@@ -292,6 +295,7 @@ from trusted_router.web_fetch import (
     FETCH_ROUTE_TYPE,
     FETCH_UPSTREAM_COST_MICRODOLLARS,
 )
+from trusted_router.workspace_billing_gate import observe_reserve_pressure, reserve_under_pressure
 from trusted_router.workspace_origin_policy import POLICIES, eligible_candidates
 
 logger = logging.getLogger(__name__)
@@ -402,6 +406,7 @@ _SETTLE_REPAIR_FIELDS = frozenset(
         "output_tokens",
         "cache_read_input_tokens",
         "cache_creation_input_tokens",
+        "cache_creation_1h_input_tokens",
         "service_tier",
         "request_id",
         "finish_reason",
@@ -593,21 +598,30 @@ async def authorize_gateway(
     """
     subject = body.api_key_lookup_hash or body.api_key_hash
     assert subject is not None  # GatewayAuthorizeRequest validates one identifier.
+    observe = (
+        settings.gateway_authorize_reserve_backpressure
+        and settings.storage_backend == "spanner-clickhouse"
+    )
+    limit = settings.gateway_authorize_max_in_flight_per_key
+    narrowed = observe and limit > 2 and reserve_under_pressure(subject)
+    if narrowed:
+        limit = 2
     if not _AUTHORIZE_ADMISSION.try_acquire(
         subject,
-        limit=settings.gateway_authorize_max_in_flight_per_key,
+        limit=limit,
     ):
         logger.warning(
-            "billing.authorize_admission_limited",
+            "billing.authorize_reserve_backpressure" if narrowed else "billing.authorize_admission_limited",
             extra={
                 "request_id": getattr(request.state, "request_id", None),
                 "key_subject_fingerprint": hashlib.sha256(subject.encode("utf-8")).hexdigest()[:16],
-                "limit": settings.gateway_authorize_max_in_flight_per_key,
+                "limit": limit,
             },
         )
         raise api_error(
             429,
-            "Too many concurrent requests for this API key",
+            "Too many concurrent reserves for this API key"
+            if narrowed else "Too many concurrent requests for this API key",
             ErrorType.RATE_LIMITED,
             headers={"Retry-After": "1"},
         )
@@ -619,14 +633,15 @@ async def authorize_gateway(
             # channel. Real routed requests always provide the exact cached bytes.
             raw_body = b""
         continuation = worker_continuation() if settings.speculative_provider_shadow_enabled else None
-        return await run_in_threadpool(
-            cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
-            request,
-            body,
-            settings,
-            raw_body,
-            **({"_shadow_continuation": continuation} if continuation is not None else {}),
-        )
+        with observe_reserve_pressure(subject) if observe else nullcontext():
+            return await run_in_threadpool(
+                cast(Any, _authorize_gateway_sync),  # wrapper consumes the private handoff keyword
+                request,
+                body,
+                settings,
+                raw_body,
+                **({"_shadow_continuation": continuation} if continuation is not None else {}),
+            )
     finally:
         _AUTHORIZE_ADMISSION.release(subject)
 
@@ -1051,6 +1066,43 @@ def _authorize_gateway_sync(
     return _authorize_gateway_sync_impl(request, body, settings, boot_context)
 
 
+def _starter_session_gate(
+    request: Request,
+    workspace: Any,
+    session_id: str | None,
+    settings: Settings,
+    *,
+    has_existing_authorization: Callable[[], bool],
+) -> starter_session_gate.GateDecision:
+    """402 when another never-funded workspace already ran this client session.
+
+    A retry of an authorization this workspace already holds is never refused:
+    its response may have been lost, and the reservation already exists.
+    """
+    decision = starter_session_gate.check(
+        STORE,
+        workspace,
+        session_id,
+        now=dt.datetime.now(dt.UTC),
+        starter_credit_microdollars=settings.signup_trial_credit_microdollars,
+    )
+    if decision.holder is None:
+        return decision
+    try:
+        # Under the gate's own short deadline: billing keeps its budget.
+        if starter_session_gate.bounded(has_existing_authorization):
+            return starter_session_gate.EXEMPT
+    except Exception:  # noqa: BLE001 - fail open: this may be a retry of an admitted request
+        logger.warning("billing.starter_session_replay_check_failed workspace_id=%s", _log_value(workspace.id))
+        return starter_session_gate.EXEMPT
+    logger.warning(
+        "billing.starter_session_reused workspace_id=%s holder_workspace_id=%s request_id=%s",
+        _log_value(workspace.id), _log_value(decision.holder),
+        _log_value(getattr(request.state, "request_id", None)),
+    )
+    raise api_error(402, starter_session_gate.REFUSAL_MESSAGE, ErrorType.STARTER_CREDIT_SESSION_REUSED)
+
+
 def _authorize_gateway_sync_impl(
     request: Request,
     body: GatewayAuthorizeRequest,
@@ -1211,6 +1263,21 @@ def _authorize_gateway_sync_impl(
                     "without a routing variant or dated suffix",
                     ErrorType.BAD_REQUEST,
                 )
+        # With fallbacks disabled the gateway checks the authorized model
+        # against the request's own spelling on the chat and Responses routes,
+        # and it does not know a native id there. Refuse it here, before any
+        # hold, instead of authorizing a request the gateway then fails. The
+        # Messages route does not run that check.
+        if body.route_type != "messages":
+            native_target = native_model_id_target(requested_model_id)
+            if native_target is not None and not resolved_route_preferences(
+                body_dict, settings
+            ).allow_fallbacks:
+                raise api_error(
+                    400,
+                    f"With fallbacks disabled, request {native_target} by its catalog id",
+                    ErrorType.BAD_REQUEST,
+                )
         if body.models and any(
             canonical_model_id(model_id) == POLYPHEMUS_MODEL_ID
             for model_id in (requested_model_id, *body.models)
@@ -1276,6 +1343,7 @@ def _authorize_gateway_sync_impl(
     if not catalog_video_request:
         prepare_live_routing()
     region = choose_region(settings, body.region or None)
+    require_rerank_route(body.route_type, (route_model_id, *(body.models or [])))
     is_video_request = body.route_type == "videos"
     is_image_request = body.route_type == "images"
     is_speech_request = body.route_type == "audio.speech"
@@ -1603,6 +1671,36 @@ def _authorize_gateway_sync_impl(
         for _candidate_model, candidate_endpoint in endpoint_candidates
     )
     reservation_usage_type = UsageType.CREDITS if has_credit_candidate else UsageType.BYOK
+    starter_gate = starter_session_gate.EXEMPT
+    if (
+        has_credit_candidate
+        and not is_monitor_request
+        and settings.starter_session_gate_enabled
+        and not workspace.federated_home
+        and not api_key.federated_home
+    ):
+        # Only a request that can spend credits can spend starter credit; a
+        # BYOK-only request is the customer's own provider account. A
+        # federated shadow's funding lives on its home plane, not this ledger.
+
+        def _has_existing_authorization() -> bool:
+            if not request_idempotency_key:
+                return False
+            existing = (
+                _typed_store.get_typed_authorization_by_idempotency(
+                    workspace.id, api_key.hash, request_idempotency_key,
+                )
+                if _typed_store is not None
+                else STORE.get_gateway_authorization_by_idempotency_key(
+                    workspace.id, api_key.hash, request_idempotency_key,
+                )
+            )
+            return existing is not None
+
+        starter_gate = _starter_session_gate(
+            request, workspace, body.session_id, settings,
+            has_existing_authorization=_has_existing_authorization,
+        )
     receipt_fee_basis_points = (
         SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS if body.inference_receipt else 0
     )
@@ -2355,6 +2453,10 @@ def _authorize_gateway_sync_impl(
                     ErrorType.CONFLICT,
                 )
             return _replay_response(authorization)
+    if not idempotent_replay:
+        # Admitted: only now does this workspace hold the session, so a request
+        # refused for credits or limits never blocks another account.
+        starter_session_gate.claim(STORE, starter_gate, workspace.id, now=dt.datetime.now(dt.UTC))
     byok_config = (
         _get_byok_provider(workspace.id, endpoint.provider, byok_configs) if model_usage_type.is_byok() else None
     )
@@ -2494,6 +2596,32 @@ def _gateway_key_info_sync(
     return {"data": self_key_shape(api_key)}
 
 
+def register_fal_primary_402_route(router: APIRouter) -> None:
+    @router.post("/internal/gateway/fal-primary-402")
+    def fal_primary_402(
+        request: Request, body: managed_key_cutovers.FalPaymentRequired, settings: SettingsDep,
+    ) -> dict[str, str | bool]:
+        require_internal_gateway(request, settings)
+        try:
+            managed_key_cutovers.record_fal_402(settings, STORE, body)
+        except ValueError:
+            raise api_error(403, "Not an enrolled fal primary attempt", ErrorType.FORBIDDEN) from None
+        return {"accepted": True, "generation": body.primary_generation}
+
+
+def register_managed_key_funding_routes(router: APIRouter) -> None:
+    @router.post("/internal/gateway/managed-key-funding-event")
+    async def managed_key_funding_event(
+        request: Request, body: managed_key_cutovers.Delivery, settings: SettingsDep,
+    ) -> dict[str, str | bool]:
+        require_internal_gateway(request, settings)
+        try:
+            provider, generation = await run_in_threadpool(managed_key_cutovers.accept, settings, STORE, body)
+        except ValueError:
+            raise api_error(403, "Funding event not accepted", ErrorType.FORBIDDEN) from None
+        return {"accepted": True, "provider": provider, "generation": generation}
+
+
 def register(router: APIRouter) -> None:
     # Every handler below does synchronous storage IO. They run it via
     # run_in_threadpool so a slow/contended transaction on one request never
@@ -2532,7 +2660,12 @@ def register(router: APIRouter) -> None:
         body: GatewayAuthorizeRequest,
         settings: SettingsDep,
     ) -> dict[str, Any]:
-        return await authorize_gateway(request, body, settings)
+        reply = await authorize_gateway(request, body, settings)
+        if settings.managed_key_generations:
+            cutovers = await run_in_threadpool(managed_key_cutovers.decisions, settings, STORE, reply["data"])
+            if cutovers:
+                reply = {**reply, "data": {**reply["data"], "managed_key_cutovers": cutovers}}
+        return reply
 
     @router.post("/internal/gateway/heartbeat")
     async def gateway_heartbeat(
@@ -4375,6 +4508,9 @@ def _settle_gateway_authorization(
     uncached_input, total_input, cache_read, cache_creation = normalized_prompt_accounting(
         selected_endpoint.provider, body, model_id=selected_endpoint.model_id
     )
+    cache_creation_1h = body.cache_creation_1h_count
+    if (body.cache_creation_1h_input_tokens or 0) > cache_creation:
+        logger.warning("gateway.settle cache_creation_1h_input_tokens clamped to cache creation total")
     if user_model_pair is not None:
         uncached_input = total_input
     partner_mode = _partner_billing_mode_or_error(
@@ -4445,6 +4581,7 @@ def _settle_gateway_authorization(
             output_tokens,
             cache_read_tokens=cache_read,
             cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
         )
         if billing_snapshot is not None
@@ -4454,6 +4591,7 @@ def _settle_gateway_authorization(
             output_tokens,
             cache_read_tokens=cache_read,
             cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
             effective_at=authorization.created_at,
             service_tier=service_tier,
@@ -4654,6 +4792,7 @@ def _settle_gateway_authorization(
             output_tokens,
             cache_read_tokens=cache_read,
             cache_creation_tokens=cache_creation,
+            cache_creation_1h_tokens=cache_creation_1h,
             price_tier_input_tokens=price_tier_input_tokens,
             effective_at=authorization.created_at,
             service_tier=service_tier,
@@ -5317,6 +5456,7 @@ def _settle_gateway_authorization(
         # caller-supplied root field become forgeable broadcast metadata.
         broadcast_settle_body.pop("app_id", None)
         broadcast_settle_body.pop("price_tier_input_tokens", None)
+        broadcast_settle_body.pop("cache_creation_1h_input_tokens", None)
         try:
             enqueue_metadata_broadcast(generation, settle_body=broadcast_settle_body)
             broadcast_enqueued = True
