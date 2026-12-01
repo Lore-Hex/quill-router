@@ -16,7 +16,7 @@
 #     grants. None of these keys delegates anything to IAM, so the reads work
 #     only because each key's own policy names this role (a
 #     RolloutReadsPolicy statement in each). The statements below alone
-#     would not grant them; they record the same reads in this role's own
+#     would not allow them; they record the same reads in this role's own
 #     policy.
 #   * Secrets Manager, IAM writes, DNS, target groups, UpdateAutoScalingGroup
 #     and ModifyLaunchTemplate (a template's default version never moves).
