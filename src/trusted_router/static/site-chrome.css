@@ -348,6 +348,12 @@ html {
   .trnav .signin.button-primary { min-height: 44px; padding: 0 14px; font-size: 14px; }
 }
 
+/* Under 360px "Start building" (comparison pages) leaves no room for the
+   search label, so the search shows its icon only; its accessible name stays. */
+@media (max-width: 359px) {
+  .trnav .tbar:has(.nav-signup) .search span[aria-hidden="true"] { display: none; }
+}
+
 @media (max-width: 480px) {
   .trnav .menu { margin-left: 0; }
   .trnav .search-count { display: none; }

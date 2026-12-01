@@ -1,11 +1,11 @@
 {# Shared pieces of the /compare pages: the sign-up button with its note, the
    question list, the sideways chip row and the closing band. #}
 
-{# Only the hero button carries data-catalog-cta: it marks the page's one
-   above-the-fold sign-up action. #}
-{% macro signup(note, hero=false) -%}
+{# The page's above-the-fold sign-up button (data-catalog-cta) is the header's
+   Start building (_nav.html); these buttons sit lower on the page. #}
+{% macro signup(note) -%}
 <div class="compare-cta">
-  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup"{% if hero %} data-catalog-cta{% endif %}>Start building</button>
+  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
   {% if note %}<p class="compare-cta-note">{{ note }}</p>{% endif %}
 </div>
 {%- endmacro %}
