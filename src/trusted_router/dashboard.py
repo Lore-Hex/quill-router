@@ -7724,19 +7724,19 @@ def _comparison_summary(
     notes: list[str] = []
     if left_routes and right_routes and left_total > 0 and right_total > 0:
         if left_total == right_total:
-            notes.append("The lowest published input-plus-output rates are equal.")
+            notes.append("At their lowest listed Credits rates, both models cost the same for a 50/50 mix of input and output tokens.")
         else:
             advantages[0 if left_total < right_total else 1].append(
-                "the lower published input-plus-output rate"
+                "the lower listed price for a 50/50 mix of input and output tokens"
             )
     else:
         notes.append(_COMPARISON_PRICE_GUIDANCE)
     if left_routes != right_routes:
-        advantages[0 if left_routes > right_routes else 1].append("more Credits provider routes")
+        advantages[0 if left_routes > right_routes else 1].append("more routes available with Credits")
     elif left_routes == 1:
-        notes.append("Each model has one Credits provider route.")
+        notes.append("Each model has one route available with Credits.")
     elif left_routes:
-        notes.append(f"Both have {left_routes} Credits provider routes.")
+        notes.append(f"Each model has {left_routes} routes available with Credits.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
             notes.append("Their context windows are the same size.")
@@ -7759,7 +7759,7 @@ def _comparison_summary(
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
-            sentences.append(f"{_seo_model_name(model)} has {joined}.")
+            sentences.append(f"{_hero_model_name(model)} has {joined}.")
     guidance = {
         frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
             "Give both models the same coding task using one TrustedRouter key. Compare which tests pass, "

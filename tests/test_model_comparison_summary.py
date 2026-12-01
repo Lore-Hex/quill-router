@@ -29,8 +29,8 @@ def test_summary_groups_all_advantages_under_one_model_name() -> None:
         left_measured=100, right_measured=200,
     )
     assert summary.count("Alpha") == 1
-    assert "lower published input-plus-output rate" in summary
-    assert "more Credits provider routes" in summary
+    assert "lower listed price for a 50/50 mix of input and output tokens" in summary
+    assert "more routes available with Credits" in summary
     assert "larger context window" in summary
     assert "shorter median time to first token on its fastest sampled route" in summary
     assert "Beta has" not in summary
@@ -44,7 +44,7 @@ def test_summary_keeps_price_and_speed_winners_separate() -> None:
         left_measured=100, right_measured=200,
     )
     assert "Alpha has the larger context window and the shorter median time to first token on its fastest sampled route." in summary
-    assert "Beta has the lower published input-plus-output rate and more Credits provider routes." in summary
+    assert "Beta has the lower listed price for a 50/50 mix of input and output tokens and more routes available with Credits." in summary
 
 
 def test_summary_reports_ties_without_declaring_a_winner() -> None:
@@ -55,8 +55,8 @@ def test_summary_reports_ties_without_declaring_a_winner() -> None:
         left_measured=100, right_measured=100,
     )
     assert "Alpha has" not in summary and "Beta has" not in summary
-    assert "rates are equal" in summary
-    assert "Both have 2 Credits provider routes" in summary
+    assert "both models cost the same" in summary
+    assert "Each model has 2 routes available with Credits" in summary
     assert "context windows are the same size" in summary
     assert "same median time to first token" in summary
 
