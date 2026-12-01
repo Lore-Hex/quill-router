@@ -5,10 +5,11 @@ import hashlib
 import json
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Request
 from fastapi.responses import Response
+from pydantic import BaseModel
 
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.catalog import (
@@ -515,6 +516,13 @@ def _image_endpoint_shape(model: Any, endpoint: ModelEndpoint) -> dict[str, Any]
     }
 
 
+class ModelListResponse(BaseModel):
+    """Schema for GET /v1/models: OpenAI's list envelope around OpenRouter rows."""
+
+    object: Literal["list"]
+    data: list[dict[str, Any]]
+
+
 def _model_list(shapes: Any) -> dict[str, Any]:
     """GET /v1/models envelope. OpenRouter sends only `data`; OpenAI also sends
     `"object": "list"`, and strict OpenAI-compatible clients check for it."""
@@ -594,7 +602,7 @@ def register_catalog_routes(router: APIRouter) -> None:
 
     @router.get(
         "/models",
-        response_model=dict[str, list[dict[str, Any]]],
+        response_model=ModelListResponse,
         summary="List public models",
         description=(
             "Returns the live public model catalog. No API key is required. "
