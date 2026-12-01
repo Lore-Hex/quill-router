@@ -5,9 +5,9 @@
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek API privacy</span>
     <h2>DeepSeek V4 on attested infrastructure. With Confidential privacy, your prompts never reach the model vendor.</h2>
-    <p><strong>Is the DeepSeek API private?</strong> It depends on the route you choose. Set <code>provider.min_privacy</code> to <code>confidential</code> to require a qualified confidential-compute host and exclude DeepSeek's own API. If no eligible route is available, the request fails instead of falling back to a weaker privacy tier.</p>
-    <p>For teams asking "is the DeepSeek API safe?", the hosting provider, retention policy and encryption of the request path matter. TrustedRouter lets you choose a DeepSeek model and enforce the privacy requirements for its route through an OpenAI-compatible API.</p>
-    <p>TrustedRouter serves deepseek-v4-pro and deepseek-v4-flash through a hardware-attested confidential-compute gateway, and DeepSeek's own API is one of the routes. {{ vendor_exclusion_claim }} {{ content_handling_claim }} Zero-Data-Retention routes are available, and each route's privacy tier is listed on the models page. Keep your OpenAI SDK: configure the TrustedRouter base URL and API key, then choose your model and privacy setting.</p>
+    <p><strong>Is the DeepSeek API private?</strong> You can choose who handles your request. Set <code>provider.min_privacy</code> to <code>confidential</code> to run DeepSeek on an eligible third-party confidential-compute host. If no eligible route is available, TrustedRouter returns an error and keeps your privacy requirement in force.</p>
+    <p>For zero data retention, choose <code>zdr</code>. For verified provider compute and end-to-end encryption as well, choose <code>confidential</code>. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
+    <p>Keep your OpenAI SDK. Set the TrustedRouter base URL and API key, then choose a DeepSeek model and privacy level for your request.</p>
     <p><a class="btn primary" href="/pricing">See DeepSeek pricing</a> <a class="btn" href="/security">Check the attestation</a></p>
   </div>
   <div class="copy-terminal">
@@ -36,7 +36,7 @@ r = client.chat.completions.create(
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek zero data retention</span>
     <h2>Make downstream retention a hard routing rule.</h2>
-    <p>{{ content_handling_claim }} For ordinary real-time DeepSeek requests, set <span class="mono">provider.min_privacy</span> to <span class="mono">zdr</span> to consider only providers with a recorded zero-data-retention posture.</p>
+    <p>For ordinary real-time DeepSeek requests, set <span class="mono">provider.min_privacy</span> to <span class="mono">zdr</span> to consider only providers with a recorded zero-data-retention posture.</p>
     <p>For verified provider compute and end-to-end encryption alongside explicit ZDR, choose <span class="mono">confidential</span>. Both settings enforce the privacy level you select: if no eligible DeepSeek endpoint is available, the request fails rather than lowering that requirement.</p>
   </div>
   <div class="copy-terminal">
@@ -60,7 +60,7 @@ r = client.chat.completions.create(
 </section>
 <section class="quote-feature">
   <div><span class="eyebrow">Verify, don't trust</span><h2>Run the attestation check yourself.</h2></div>
-  <div><p>TrustedRouter gives your team a gateway it can verify and explicit provider privacy requirements it can enforce. Gateway attestation verifies the gateway boundary; the selected provider’s retention posture is assessed separately. Your compliance team can review the <a href="/legal/dpa">DPA</a>, <a href="/legal/subprocessors">subprocessor list</a>, and <a href="/legal/soc2-readiness">SOC 2 readiness</a> documentation alongside the gateway evidence.</p>
+  <div><p>Check the gateway attestation to verify the software handling your request. The selected provider’s retention policy tells you how that provider handles content. For a compliance review, pair this evidence with the <a href="/legal/dpa">DPA</a>, <a href="/legal/subprocessors">subprocessor list</a>, and <a href="/legal/soc2-readiness">SOC 2 readiness</a> documentation.</p>
   <p>Use the <a href="/models?query=deepseek">live model catalog</a> for current DeepSeek model IDs, try one in the <a href="/chat">playground</a>, compare current latency on the <a href="/llm-provider-latency-benchmarks">live leaderboard</a>, and inspect stable history in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p></div>
 </section>
 {% endblock %}

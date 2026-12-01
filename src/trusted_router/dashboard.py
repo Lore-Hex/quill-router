@@ -2831,12 +2831,12 @@ def _provider_hero_figures(
 
 _COMPARISON_DESCRIPTIONS = {
     ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
-        "Compare Gemma 4 31B and gpt-oss-120b on API pricing, measured latency, "
-        "context windows, and provider privacy options through TrustedRouter."
+        "Try Gemma 4 31B and gpt-oss-120b on the same coding task with one API key. "
+        "Compare test results, context limits and token costs before choosing a model."
     ),
     ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
-        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing, "
-        "measured latency, context windows, and provider options through TrustedRouter."
+        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing and provider routes. "
+        "Try the same prompt with both to see how quickly each responds."
     ),
     ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
         "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
@@ -2868,6 +2868,7 @@ _COMPARISON_WINDOW_NAMES = {
     ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"): ("Qwen3.5-122B-A10B", "Tencent Hy4 Preview"),
     ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Super VL"),
     ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"): ("gpt-oss-120b", "Qwen 3.8 Max"),
+    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"): ("gpt-oss-120b", "Qwen3.8 27B"),
 }
 
 
@@ -2887,11 +2888,6 @@ def _seo_comparison_description(left: Model, right: Model, summary: str) -> str:
         return (
             f"{first} has a {left.context_length:,}-token context window and {second} has "
             f"{right.context_length:,}. Compare input and output token prices."
-        )
-    if pair == ("openai/gpt-oss-120b", "qwen/qwen3.8-27b") and left.context_length and right.context_length:
-        return (
-            f"gpt-oss-120b fits {_compare_tokens(left.context_length)} tokens per request and "
-            f"Qwen3.8 27B fits {_compare_tokens(right.context_length)}. Compare route prices and measured latency for your workload."
         )
     return f"{summary} Compare price, speed, context, and privacy."
 
@@ -7287,8 +7283,12 @@ def _comparison_view(
     *,
     test_mode: bool = False,
 ) -> dict[str, object]:
-    left_total = _cheapest_total_microdollars(left)
-    right_total = _cheapest_total_microdollars(right)
+    priced_routes = (_cheapest_priced_route(left), _cheapest_priced_route(right))
+    left_total, right_total = (
+        route.prompt_price_microdollars_per_million_tokens + route.completion_price_microdollars_per_million_tokens
+        if route is not None else 0
+        for route in priced_routes
+    )
     left_routes = len(_credits_endpoints(endpoints_for_model(left.id)))
     right_routes = len(_credits_endpoints(endpoints_for_model(right.id)))
     left_evidence = _model_route_evidence(left, test_mode=test_mode)
@@ -7306,9 +7306,9 @@ def _comparison_view(
             left_measured=left_measured,
             right_measured=right_measured,
         ),
-        "has_credits_prices": bool(left_routes and right_routes and left_total > 0 and right_total > 0),
-        "left_price": _price(left_total),
-        "right_price": _price(right_total),
+        "priced_routes": priced_routes,
+        "left_price": _compare_dollars(left_total) if left_total else None,
+        "right_price": _compare_dollars(right_total) if right_total else None,
         "left_routes": left_routes,
         "right_routes": right_routes,
         "left_privacy": _privacy_summary(left),
@@ -7433,7 +7433,7 @@ def _comparison_board(
     models = (left, right)
     views = (left_view, right_view)
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
-    routes = tuple(_cheapest_priced_route(model) for model in models)
+    routes = cast(tuple[ModelEndpoint | None, ModelEndpoint | None], comparison["priced_routes"])
     rows: list[dict[str, object]] = []
     wins: tuple[list[str], list[str]] = ([], [])
 
@@ -7454,19 +7454,17 @@ def _comparison_board(
             wins[winner].append(key)
         rows.append({"key": key, "label": label, "left": cells[0], "right": cells[1]})
 
-    # Same total as the FAQ answer and the summary (_cheapest_total_microdollars,
-    # which falls back to bring-your-own-key and list prices); a winner only
-    # when both models have Credits routes, as in _comparison_summary.
+    # Display a catalog reference when available. Only compare two priced Credits routes.
     totals = tuple(_cheapest_total_microdollars(model) for model in models)
     both_routed = all(route is not None for route in routes)
     if all(total > 0 for total in totals):
         add(
             "price",
-            "Price, 1M in + out",
+            "Price, 1M in + 1M out",
             tuple(
                 cell(
                     _compare_dollars(total),
-                    f"{_provider_display_name(route.provider)}, cheapest route" if route is not None else "Your provider key",
+                    f"{_provider_display_name(route.provider)}, cheapest route" if route is not None else "Catalog reference price",
                 )
                 for total, route in zip(totals, routes, strict=True)
             ),
@@ -7507,7 +7505,7 @@ def _comparison_board(
             tuple(
                 cell(_compare_seconds(ms), f"via {_provider_display_name(str(item['fastest_ttft_provider']))}")
                 if ms is not None
-                else cell("Measuring", muted=True)
+                else cell("Unmeasured", muted=True)
                 for ms, item in zip(ttfts, evidence, strict=True)
             ),
             ttfts,
@@ -7521,7 +7519,7 @@ def _comparison_board(
             tuple(
                 cell(f"{speed:.0f} tok/s", f"via {_provider_display_name(str(item['fastest_throughput_provider']))}")
                 if speed is not None
-                else cell("Measuring", muted=True)
+                else cell("Unmeasured", muted=True)
                 for speed, item in zip(speeds, evidence, strict=True)
             ),
             speeds,
@@ -7622,8 +7620,8 @@ def _comparison_board(
     }
 
 
-_COMPARISON_PRICE_GUIDANCE = "Check each model’s listed routes for provider pricing before estimating your costs."
-_COMPARISON_SPEED_GUIDANCE = "Time a typical request on each route to see how long your users would wait."
+_COMPARISON_PRICE_GUIDANCE = "Use the pricing for your chosen provider route to estimate the cost of a typical request."
+_COMPARISON_SPEED_GUIDANCE = "Time the same request on both routes to see which responds sooner in your app."
 
 
 def _model_comparison_faq_items(
@@ -7632,14 +7630,18 @@ def _model_comparison_faq_items(
     *,
     comparison: Mapping[str, object],
 ) -> tuple[tuple[str, str], ...]:
-    left_price = str(comparison["left_price"])
-    right_price = str(comparison["right_price"])
-    price_answer = (
-        f"The current cheapest TrustedRouter route is {left_price} for {left.name} "
-        f"and {right_price} for {right.name}. The comparison uses current catalog "
-        "prices and updates as provider pricing changes."
-        if comparison["has_credits_prices"] else _COMPARISON_PRICE_GUIDANCE
-    )
+    names = (_hero_model_name(left), _hero_model_name(right))
+    prices = [
+        f"{price} for {name}"
+        for name, price in zip(names, (comparison["left_price"], comparison["right_price"]), strict=True)
+        if price is not None
+    ]
+    price_answer = _COMPARISON_PRICE_GUIDANCE
+    if prices:
+        price_answer = (
+            f"At the lowest listed Credits rates, one million input tokens plus one million output tokens "
+            f"cost about {' and '.join(prices)}. Use your own input and output counts to estimate what a request will cost."
+        )
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
     timings = [
         f"{item['fastest_ttft_ms']} ms for {model.name}"
@@ -7648,7 +7650,7 @@ def _model_comparison_faq_items(
     ]
     speed_questions: list[tuple[str, str]] = []
     if timings:
-        speed_answer = f"Recent probes put median time to first token at {' and '.join(timings)}."
+        speed_answer = f"Across recently sampled routes, the lowest median time to the first token was {' and '.join(timings)}."
         if len(timings) == 1:
             speed_answer += f" {_COMPARISON_SPEED_GUIDANCE}"
         speed_questions.append((f"Is {left.name} or {right.name} faster?", speed_answer))
@@ -7731,7 +7733,9 @@ def _comparison_summary(
         notes.append(_COMPARISON_PRICE_GUIDANCE)
     if left_routes != right_routes:
         advantages[0 if left_routes > right_routes else 1].append("more Credits provider routes")
-    else:
+    elif left_routes == 1:
+        notes.append("Each model has one Credits provider route.")
+    elif left_routes:
         notes.append(f"Both have {left_routes} Credits provider routes.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
@@ -7740,14 +7744,16 @@ def _comparison_summary(
             advantages[0 if left.context_length > right.context_length else 1].append(
                 "the larger context window"
             )
+    pair = frozenset((left.id, right.id))
+    speed_guidance_pair = frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"))
     if left_measured is not None and right_measured is not None:
         if left_measured == right_measured:
-            notes.append("Recent probes show equal p50 time to first token.")
+            notes.append("Both models had the same median time to first token on their fastest sampled routes.")
         else:
             advantages[0 if left_measured < right_measured else 1].append(
-                "the lower measured p50 time to first token"
+                "the shorter median time to first token on its fastest sampled route"
             )
-    else:
+    elif pair != speed_guidance_pair:
         notes.append(_COMPARISON_SPEED_GUIDANCE)
     sentences = []
     for model, metrics in zip((left, right), advantages, strict=True):
@@ -7756,23 +7762,20 @@ def _comparison_summary(
             sentences.append(f"{_seo_model_name(model)} has {joined}.")
     guidance = {
         frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
-            "Compare Gemma 4 31B and gpt-oss-120b on your coding tasks through the same "
-            "TrustedRouter API. Run the same repository change with each model, then "
-            "compare passing tests, tool-call reliability and total token cost."
+            "Give both models the same coding task using one TrustedRouter key. Compare which tests pass, "
+            "how reliably each model calls tools, and what each run costs."
         ),
         frozenset(("openai/gpt-oss-120b", "qwen/qwen3.8-27b")): (
-            "Try gpt-oss-120b and Qwen 3.8 27B with one TrustedRouter key. Use the input, "
-            "cached-input and output rates above to estimate costs for your actual token mix, "
-            "then compare results on your tasks. The headline price combines one million "
-            "input and one million output tokens."
+            "Try gpt-oss-120b and Qwen 3.8 27B with one TrustedRouter key. Price each model "
+            "using your actual token mix, including cached input when your provider offers it. "
+            "Then compare the answers on a task you run often."
         ),
-        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
-            "Try DeepSeek V4 Flash and Nemotron 3 Ultra through the same TrustedRouter API. "
-            "When measurements are available, compare time to first token for interactive "
-            "responses and throughput for longer outputs. Use the provider names alongside "
-            "each figure to compare speed and price for the route you choose."
+        speed_guidance_pair: (
+            "Use one TrustedRouter key to try DeepSeek V4 Flash and Nemotron 3 Ultra. "
+            "For chat, time how long the first token takes to appear. For longer answers, "
+            "compare output tokens per second on the provider routes you plan to use."
         ),
-    }.get(frozenset((left.id, right.id)))
+    }.get(pair)
     if guidance:
         notes.append(guidance)
     return " ".join(sentences + notes)
