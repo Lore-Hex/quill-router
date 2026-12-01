@@ -253,11 +253,11 @@ resource "aws_iam_role_policy" "trustedrouter_github_gateway_rollout" {
       },
       {
         # Reconnecting a port forward after its websocket blips: the Session
-        # Manager plugin calls ResumeSession on the same session. Without it
-        # each AWS rollout logged 12-36 AccessDenied records (and tripped
-        # CIS-UnauthorizedAPICalls) while the plugin started over. Bound like
-        # the data channel above: only sessions this same principal started
-        # (AWS's documented tag condition for role sessions).
+        # Manager plugin calls ResumeSession on the same session, then opens a
+        # new data channel (the statement above). Without it every reconnect
+        # attempt is an AccessDenied that trips CIS-UnauthorizedAPICalls.
+        # Bound like the data channel: only sessions this same principal
+        # started (AWS's documented tag condition for role sessions).
         Sid      = "ResumeOwnSession"
         Effect   = "Allow"
         Action   = ["ssm:ResumeSession"]
