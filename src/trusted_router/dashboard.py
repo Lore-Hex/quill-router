@@ -2831,40 +2831,61 @@ def _provider_hero_figures(
 
 _GEMMA_CODING_PAIR = ("google/gemma-4-31b-it", "openai/gpt-oss-120b")
 
-_COMPARISON_PRICE_NAMES = {
-    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): ("Nemotron 3 Ultra", "Nemotron 3.5 Lightning"),
-    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): ("Nemotron 3 Ultra", "GLM 5.3 Flash"),
-    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"): ("DeepSeek V4.1 Flash", "Reflection Beam"),
-    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"): ("Gemma 4 31B", "gpt-oss-20b"),
-    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Lightning"),
-    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): ("DeepSeek V4 Flash 0423", "Nemotron 3 Ultra"),
+_COMPARISON_PRICE_PAIRS = {
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"),
+    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"),
+    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"),
+    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"),
+    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"),
 }
 
-_COMPARISON_WINDOW_NAMES = {
-    ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"): ("Qwen3.5-122B-A10B", "Tencent Hy4 Preview"),
-    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Super VL"),
-    ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"): ("gpt-oss-120b", "Qwen 3.8 Max"),
-    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"): ("gpt-oss-120b", "Qwen3.8 27B"),
-    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): ("Qwen3.8 27B", "Thinking Machines Inkling"),
-    _GEMMA_CODING_PAIR: ("Gemma 4 31B", "gpt-oss-120b"),
+_COMPARISON_WINDOW_PAIRS = {
+    ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"),
+    ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"),
+    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
+    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
+    _GEMMA_CODING_PAIR,
 }
+
+_FEATURED_COMPARISON_PAIRS = _COMPARISON_PRICE_PAIRS | _COMPARISON_WINDOW_PAIRS
+
+
+def _comparison_model_name(model: Model) -> str:
+    # Use the catalog's publisher label, which can differ from the serving provider.
+    # Retain established public spellings for these catalog labels.
+    if model.id == "reflection/beam-1.0" and model.name == "Beam":
+        return "Reflection Beam"
+    if model.id == "tencent/hy4-preview" and model.name == "Tencent: Hy4 preview":
+        return "Tencent Hy4 Preview"
+    publisher, separator, name = model.name.partition(": ")
+    if not separator:
+        return model.name
+    if name.casefold().startswith(publisher.casefold()):
+        return name
+    if publisher.casefold() == "z.ai":
+        publisher = "Z.AI"
+    return f"{publisher} {name}"
+
+
+def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
+    display = _comparison_model_name if (left.id, right.id) in _FEATURED_COMPARISON_PAIRS else _hero_model_name
+    return display(left), display(right)
 
 
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     pair = (left.id, right.id)
-    price_names = _COMPARISON_PRICE_NAMES.get(pair)
-    if price_names and comparison["left_price"] is not None and comparison["right_price"] is not None:
-        first, second = price_names
-        return (
-            f"{first} costs about {comparison['left_price']} and {second} {comparison['right_price']} "
-            "for 1M input + 1M output tokens at the lowest listed TrustedRouter Credits rates."
-        )
-
-    names = price_names or _COMPARISON_WINDOW_NAMES.get(pair)
-    if names is None:
+    if pair not in _FEATURED_COMPARISON_PAIRS:
         return f"{comparison['summary']} Compare price, speed, context, and privacy.".strip()
 
-    first, second = names
+    first, second = _comparison_model_name(left), _comparison_model_name(right)
+    if pair in _COMPARISON_PRICE_PAIRS and comparison["left_price"] is not None and comparison["right_price"] is not None:
+        return (
+            f"{first} starts at about {comparison['left_price']} and {second} at {comparison['right_price']} "
+            "for 1M input + 1M output tokens with TrustedRouter Credits."
+        )
+
     if not left.context_length or not right.context_length:
         return f"{first} vs {second} on TrustedRouter."
     if left.context_length == right.context_length:
@@ -2886,7 +2907,7 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
             )
         lead = "For coding, " if pair == _GEMMA_CODING_PAIR else ""
         return (
-            f"{lead}{cheaper} has the lower starting price on TrustedRouter for a 50/50 input/output token mix. "
+            f"{lead}{cheaper} starts at a lower price on TrustedRouter for a 50/50 input/output token mix. "
             f"{other} fits {larger.context_length:,} tokens vs {smaller.context_length:,}."
         )
 
@@ -2898,15 +2919,18 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
 
 
 def _seo_comparison_title(left: Model, right: Model) -> str:
-    left_name = " ".join(_hero_model_name(left).split())
-    right_name = " ".join(_hero_model_name(right).split())
-    base = f"{left_name} vs {right_name}"
+    left_name, right_name = _comparison_heading_names(left, right)
+    base = " ".join(f"{left_name} vs {right_name}".split())
     context_title_pairs = {
         ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
         ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
     }
     if (left.id, right.id) in context_title_pairs and left.context_length and right.context_length:
-        return f"{base}: {_compare_tokens(left.context_length)} vs {_compare_tokens(right.context_length)} context"
+        left_limit, right_limit = _compare_tokens(left.context_length), _compare_tokens(right.context_length)
+        title = f"{base}: {left_limit} vs {right_limit} context"
+        if len(title) <= SEO_TITLE_MAX_LENGTH:
+            return title
+        return f"{base}: {left_limit}/{right_limit} context"
     detailed_suffix = ": Price, Speed & Context"
     compact_suffix = ": Price & Speed"
     if len(f"{base}{detailed_suffix}") <= SEO_TITLE_MAX_LENGTH:
@@ -5150,7 +5174,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             site_url=f"https://{settings.trusted_domain}{site_path}",
             title=_seo_comparison_title(left, right),
             preserve_title=True,
-            heading=f"{_hero_model_name(left)} vs {_hero_model_name(right)}",
+            heading=" vs ".join(_comparison_heading_names(left, right)),
             hero_label=hero_label,
             hero_pitch=hero_pitch,
             free_to_start=hero_label == HERO_FREE_TO_START,
@@ -7645,7 +7669,7 @@ def _model_comparison_faq_items(
             )
         items.append((f"Which should I use, {left.name} or {right.name}?", answer))
 
-    names = (_hero_model_name(left), _hero_model_name(right))
+    names = (_comparison_model_name(left), _comparison_model_name(right))
     prices = [
         (name, price)
         for name, price in zip(names, (comparison["left_price"], comparison["right_price"]), strict=True)
@@ -7766,7 +7790,7 @@ def _comparison_summary(
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
-            sentences.append(f"{_hero_model_name(model)} has {joined}.")
+            sentences.append(f"{_comparison_model_name(model)} has {joined}.")
     return " ".join(sentences + notes)
 
 

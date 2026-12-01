@@ -1455,10 +1455,10 @@ def test_model_comparison_search_titles_surface_buyer_decision_factors() -> None
     )
 
     assert _seo_comparison_title(gemma, gpt_oss) == (
-        "Gemma 4 31B vs gpt-oss-120b: Price, Speed & Context"
+        "Google Gemma 4 31B vs OpenAI gpt-oss-120b: Price & Speed"
     )
     assert _seo_comparison_title(deepseek, nemotron) == (
-        "DeepSeek V4 Flash 0423 vs Nemotron 3 Ultra: Price & Speed"
+        "DeepSeek V4 Flash 0423 vs NVIDIA Nemotron 3 Ultra"
     )
 
 

@@ -8,9 +8,8 @@ from trusted_router.dashboard import _comparison_summary, _model_comparison_faq_
 
 @pytest.mark.parametrize(("left_limit", "right_limit"), [(120_000, 250_000), (120_000, 120_000), (0, 250_000), (120_000, 0)])
 def test_comparison_description_uses_current_context_limits(left_limit: int, right_limit: int) -> None:
-    base = MODELS["z-ai/glm-5.3"]
-    left = replace(base, id="qwen/qwen3.5-122b-a10b", context_length=left_limit)
-    right = replace(base, id="tencent/hy4-preview", context_length=right_limit)
+    left = replace(MODELS["qwen/qwen3.5-122b-a10b"], context_length=left_limit)
+    right = replace(MODELS["tencent/hy4-preview"], context_length=right_limit)
     description = _seo_comparison_description(left, right, {"summary": ""})
     assert "TrustedRouter" in description
     assert "Qwen3.5-122B-A10B" in description and "Tencent Hy4 Preview" in description
@@ -32,7 +31,7 @@ def test_context_description_tracks_the_lower_priced_model(cheaper_id: str | Non
         assert "Qwen3.5-122B-A10B fits 500,000 tokens vs 250,000 for Tencent Hy4 Preview" in description
         assert "It also has the lower starting price" in description
     elif cheaper_id == right.id:
-        assert "Tencent Hy4 Preview has the lower starting price" in description
+        assert "Tencent Hy4 Preview starts at a lower price" in description
         assert "Qwen3.5-122B-A10B fits 500,000 tokens vs 250,000" in description
     else:
         assert "lower starting price" not in description
@@ -44,7 +43,7 @@ def test_equal_context_description_pairs_each_starting_price_with_its_model() ->
     description = _seo_comparison_description(left, right, {"left_price": "$1.30", "right_price": "$0.72"})
     assert "Both fit 250,000 tokens" in description
     assert "1M input + 1M output tokens" in description
-    assert "$1.30 with DeepSeek V4.1 Flash and $0.72 with Nemotron 3.5 Super VL" in description
+    assert "$1.30 with DeepSeek V4.1 Flash and $0.72 with NVIDIA Nemotron 3.5 Super VL" in description
 
 
 def test_summary_groups_all_advantages_under_one_model_name() -> None:
@@ -105,13 +104,28 @@ def test_nemotron_search_description_uses_catalog_prices(prices: tuple[str | Non
     left = MODELS["nvidia/nemotron-3-ultra-550b-a55b"]
     right = MODELS["nvidia/nemotron-3.5-lightning"]
     description = _seo_comparison_description(left, right, {"left_price": prices[0], "right_price": prices[1]})
-    assert "Nemotron 3 Ultra" in description and "Nemotron 3.5 Lightning" in description
+    assert "NVIDIA Nemotron 3 Ultra" in description and "NVIDIA Nemotron 3.5 Lightning" in description
     assert "TrustedRouter" in description and len(description) <= 160
     if prices[0] is None:
         assert "$" not in description
     else:
         assert f"about {prices[0]}" in description and prices[1] in description
         assert "1M input + 1M output tokens" in description
+
+
+def test_nemotron_publisher_survives_in_both_comparison_faq_answers() -> None:
+    left = MODELS["nvidia/nemotron-3-ultra-550b-a55b"]
+    right = MODELS["nvidia/nemotron-3.5-lightning"]
+    summary = _comparison_summary(
+        left, right, left_total=200, right_total=100, left_routes=4, right_routes=2,
+        left_measured=None, right_measured=None,
+    )
+    items = _model_comparison_faq_items(left, right, comparison={
+        "summary": summary, "left_price": "$2.00", "right_price": "$1.00",
+        "evidence": ({"fastest_ttft_ms": None},) * 2,
+    })
+    for _, answer in items[:2]:
+        assert "NVIDIA Nemotron 3 Ultra" in answer and "NVIDIA Nemotron 3.5 Lightning" in answer
 
 
 def test_comparison_without_a_price_or_verdict_keeps_the_api_answer() -> None:
