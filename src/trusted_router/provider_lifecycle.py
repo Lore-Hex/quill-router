@@ -119,6 +119,9 @@ DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
 # notices arrived 2026-11-30 21:45 and 21:54 UTC, about two hours before the
 # cutover; the redirect makes 00:00 UTC the cutover, not a later refusal.
 DEEPINFRA_SAO10K_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+# DeepInfra deprecates microsoft/phi-4 on 31 Dec 2026 (date only, so 00:00
+# UTC) and then redirects it to google/gemma-4-26B-A4B-it under the old id.
+DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -1699,6 +1702,20 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"Sao10K/L3-8B-Lunaris-v1-Turbo"}),
         effective_at=DEEPINFRA_SAO10K_RETIREMENT_AT,
         replacement_model_ids=("meta-llama/meta-llama-3.1-8b-instruct-turbo",),
+    ),
+    # DeepInfra's December 1 notice: "Model microsoft/phi-4 is being
+    # deprecated on 2026-12-31" (date only, so 00:00 UTC). Inference keeps
+    # answering under the old id but is redirected to
+    # google/gemma-4-26B-A4B-it, so a TR route claiming Phi-4 would serve and
+    # bill Gemma 4. Retire DeepInfra's routes at the cutover instead of
+    # accepting the substitution and quote the redirect target's DeepInfra
+    # route as the replacement. No other provider serves microsoft/phi-4.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"microsoft/phi-4"}),
+        upstream_ids=frozenset({"microsoft/phi-4"}),
+        effective_at=DEEPINFRA_PHI_4_RETIREMENT_AT,
+        replacement_model_ids=("google/gemma-4-26b-a4b-it",),
     ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;
