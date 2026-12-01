@@ -1466,6 +1466,21 @@ def test_model_comparison_search_titles_surface_buyer_decision_factors() -> None
         "DeepSeek V4 Flash 0423 vs NVIDIA Nemotron 3 Ultra Pricing"
     )
 
+    # Context-title pairs name both windows in the shorter form that fits, and
+    # drop the suffix rather than the model names when neither fits.
+    qwen = Model(id="qwen/qwen3.8-27b", name="Qwen: Qwen3.8 27B", provider="qwen", context_length=65_536)
+    inkling = Model(
+        id="thinkingmachines/inkling", name="Thinking Machines: Inkling", provider="thinkingmachines",
+        context_length=131_072,
+    )
+    assert _seo_comparison_title(qwen, inkling, untimed) == (
+        "Qwen3.8 27B vs Thinking Machines Inkling: 66K/131K context"
+    )
+    long_qwen = replace(qwen, name="Qwen: Qwen3.8 27B Instruct Long Context Preview")
+    assert _seo_comparison_title(long_qwen, inkling, untimed) == (
+        "Qwen3.8 27B Instruct Long Context Preview vs Thinking Machines Inkling"
+    )
+
 
 def test_long_comparison_titles_preserve_model_identity_in_all_metadata(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,

@@ -2886,7 +2886,12 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
     pair = (left.id, right.id)
     if pair not in _FEATURED_COMPARISON_PAIRS:
         compared = "price, speed, context, and privacy" if comparison.get("both_timed") else "price, context, and privacy"
-        return f"{comparison['summary']} Compare {compared}.".strip()
+        description = f"{comparison['summary']} Compare {compared}.".strip()
+        # A one-line summary leaves the snippet thin: name both models too.
+        if len(description) < 120:
+            first, second = _comparison_heading_names(left, right)
+            description = f"{comparison['summary']} Compare {compared} for {first} and {second} on TrustedRouter.".strip()
+        return description
 
     # Searchers type the bare "X vs Y": answer with both prices and both
     # context windows, then one reason to try them here.
