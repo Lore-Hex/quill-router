@@ -15,8 +15,9 @@
 #     and only reads those keys' metadata, policies and (TLS cache key only)
 #     grants. None of these keys delegates anything to IAM, so the reads work
 #     only because each key's own policy names this role (a
-#     RolloutReadsPolicy statement in each); the statements below alone
-#     would not, and record the same reads in the role's own policy.
+#     RolloutReadsPolicy statement in each). The statements below alone
+#     would not grant them; they record the same reads in this role's own
+#     policy.
 #   * Secrets Manager, IAM writes, DNS, target groups, UpdateAutoScalingGroup
 #     and ModifyLaunchTemplate (a template's default version never moves).
 #   * terminating any instance but its own quill-release-candidate hosts, and
