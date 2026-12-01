@@ -23,10 +23,16 @@ URL = f"{BASE_URL}/models"
 # document. Region tabs must stay separate.
 PRICING_URL = "https://intl.cloud.tencent.com/document/product/1300/78937"
 MODELS_DOC_URL = "https://intl.cloud.tencent.com/document/product/1300/78934"
-# Markers of the EdgeOne bot-challenge script served in place of a document.
+# Marker sets of the EdgeOne bot-challenge variants served in place of a
+# document: the 2026-11-19 cookie script, and from 2026-11-30 the
+# EOJsChallengeSDK interstitial (no tables, no cookie names). A response is a
+# challenge only when it has no table and carries every marker of one variant.
 # Never solve or evade it: name it so the hold says why, and keep the committed
 # manifest until it expires.
-_BOT_CHALLENGE_MARKERS = ("__tst_status", "EO_Bot_Ssid")
+_BOT_CHALLENGE_MARKER_SETS = (
+    ("__tst_status", "EO_Bot_Ssid"),
+    ("TEOJsChallengeSdk", "EOJsChallengeSDK"),
+)
 MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/tencent.json"
 MANIFEST_STALE_FALLBACK = True
 _METADATA: dict[str, dict[str, Any]] = {}
@@ -60,7 +66,9 @@ def _name(value: str) -> str:
 
 def _document(url: str) -> str:
     html = fetch_html(url)
-    if "<table" not in html and all(marker in html for marker in _BOT_CHALLENGE_MARKERS):
+    if "<table" not in html and any(
+        all(marker in html for marker in markers) for markers in _BOT_CHALLENGE_MARKER_SETS
+    ):
         raise ValueError("tencent: documentation host served a JavaScript bot challenge, not the document")
     return html
 
