@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for SiliconFlow models whose live /v1/models feed is ahead of the shared snapshot. Verified against https://api.siliconflow.com/v1/models on 2026-06-22.",
   "provider": "siliconflow",
   "source": "https://api.siliconflow.com/v1/models",
-  "generated_at": "2026-12-01T09:28:46Z",
+  "generated_at": "2026-12-01T11:28:06Z",
   "model_count": 85,
   "models": [
     {
@@ -1072,10 +1072,11 @@
       "status": 1,
       "id": "qwen/qwen3-vl-30b-a3b-thinking",
       "upstream_id": "Qwen/Qwen3-VL-30B-A3B-Thinking",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 1000000,
-      "missing_since": "2026-12-01"
+      "missing_since": "2026-12-01",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen/Qwen3-VL-32B-Instruct",
@@ -1312,10 +1313,11 @@
       "status": 1,
       "id": "stepfun-ai/step-3.5-flash",
       "upstream_id": "stepfun-ai/Step-3.5-Flash",
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 300000,
-      "missing_since": "2026-12-01"
+      "missing_since": "2026-12-01",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "tencent/Hunyuan-A13B-Instruct",
