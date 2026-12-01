@@ -252,6 +252,21 @@ resource "aws_iam_role_policy" "trustedrouter_github_gateway_rollout" {
         }
       },
       {
+        # Reconnecting a port forward after its websocket blips: the Session
+        # Manager plugin calls ResumeSession on the same session. Without it
+        # each AWS rollout logged 12-36 AccessDenied records (and tripped
+        # CIS-UnauthorizedAPICalls) while the plugin started over. Bound like
+        # the data channel above: only sessions this same principal started
+        # (AWS's documented tag condition for role sessions).
+        Sid      = "ResumeOwnSession"
+        Effect   = "Allow"
+        Action   = ["ssm:ResumeSession"]
+        Resource = [for region in local.gateway_rollout_regions : "arn:aws:ssm:${region}:${local.aws_account_id}:session/*"]
+        Condition = {
+          StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }
+        }
+      },
+      {
         # aws_kms_admission.check_keys: both recipient-only policies must equal
         # the published set. Two reads and nothing else. Effective only with
         # the matching statement in the keys' own policy (see the header).

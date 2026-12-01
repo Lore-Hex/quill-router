@@ -526,3 +526,12 @@ def test_gateway_rollout_role_has_no_key_secret_or_identity_write() -> None:
     assert 'Action   = ["ssmmessages:OpenDataChannel"]' in channel
     assert ':session/*"]' in channel
     assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in channel
+    # ResumeSession, likewise only on sessions this principal started; no
+    # other session-level SSM action (TerminateSession, SendCommand, ...).
+    resume = code[code.index('Sid      = "ResumeOwnSession"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["ssm:ResumeSession"]' in resume
+    assert ':session/*"]' in resume
+    assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in resume
+    assert policy.count("ssm:ResumeSession") == 1
+    assert {action for action in actions if action.startswith("ssm:")} == {
+        "ssm:DescribeInstanceInformation", "ssm:StartSession", "ssm:ResumeSession"}
