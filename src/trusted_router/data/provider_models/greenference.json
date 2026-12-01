@@ -99,8 +99,7 @@
       },
       "input_token_price_per_m": 9000,
       "output_token_price_per_m": 45000,
-      "cached_input_token_price_per_m": 4500,
-      "missing_since": "2026-12-01"
+      "cached_input_token_price_per_m": 4500
     },
     {
       "display_name": "Qwen: Qwen3 14B",
@@ -132,7 +131,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -150,9 +149,7 @@
       },
       "input_token_price_per_m": 76000,
       "output_token_price_per_m": 228000,
-      "cached_input_token_price_per_m": 38000,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-11-29"
+      "cached_input_token_price_per_m": 38000
     },
     {
       "display_name": "Qwen: Qwen3 30B A3B",
@@ -183,7 +180,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -201,9 +198,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-11-30"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen: Qwen3 32B",
@@ -234,7 +229,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -252,9 +247,7 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500,
-      "routable_reason": "delisted-upstream",
-      "missing_since": "2026-11-29"
+      "cached_input_token_price_per_m": 47500
     },
     {
       "display_name": "Qwen: Qwen3 8B",
@@ -303,8 +296,7 @@
       },
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 250000,
-      "cached_input_token_price_per_m": 40000,
-      "missing_since": "2026-12-01"
+      "cached_input_token_price_per_m": 40000
     },
     {
       "display_name": "Qwen: Qwen3.5 9B",
@@ -353,8 +345,7 @@
       },
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 65000,
-      "cached_input_token_price_per_m": 20000,
-      "missing_since": "2026-12-01"
+      "cached_input_token_price_per_m": 20000
     },
     {
       "display_name": "Qwen: Qwen3.6 27B",
@@ -404,8 +395,7 @@
       },
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 1350000,
-      "cached_input_token_price_per_m": 75000,
-      "missing_since": "2026-12-01"
+      "cached_input_token_price_per_m": 75000
     },
     {
       "display_name": "Zai Org: GLM 4.7 Flash",
@@ -456,8 +446,7 @@
       },
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 407560,
-      "cached_input_token_price_per_m": 14331,
-      "missing_since": "2026-12-01"
+      "cached_input_token_price_per_m": 14331
     },
     {
       "display_name": "Zai Org: GLM 5.3 Flash",
@@ -513,7 +502,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-01T07:10:15Z",
+  "generated_at": "2026-12-01T09:28:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }

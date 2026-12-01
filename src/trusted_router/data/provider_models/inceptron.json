@@ -365,10 +365,10 @@
       ],
       "routable": true,
       "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 500000,
+      "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-01T07:10:15Z",
+  "generated_at": "2026-12-01T09:28:46Z",
   "model_count": 8
 }
