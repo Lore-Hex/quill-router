@@ -113,6 +113,12 @@ DEEPINFRA_NEMOTRON_CONTENT_SAFETY_35_RETIREMENT_AT = datetime(2026, 11, 30, 0, 0
 # DeepInfra deprecates ibm-granite/granite-4.2-8b on 3 Dec 2026 (date only, so
 # 00:00 UTC) and then redirects it to Qwen/Qwen3.5-9B.
 DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
+# DeepInfra deprecates Sao10K/L3.1-70B-Euryale-v2.2 and
+# Sao10K/L3-8B-Lunaris-v1-Turbo on 1 Dec 2026 (date only, so 00:00 UTC) and
+# then redirects them to different Llama weights under the old ids. The
+# notices arrived 2026-11-30 21:45 and 21:54 UTC, about two hours before the
+# cutover; the redirect makes 00:00 UTC the cutover, not a later refusal.
+DEEPINFRA_SAO10K_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -1668,6 +1674,31 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"ibm-granite/granite-4.2-8b"}),
         effective_at=DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT,
         replacement_model_ids=("qwen/qwen3.5-9b",),
+    ),
+    # DeepInfra's November 30 notices: "Model Sao10K/L3.1-70B-Euryale-v2.2 is
+    # being deprecated on 2026-12-01" and the same for
+    # Sao10K/L3-8B-Lunaris-v1-Turbo (date only, so 00:00 UTC). Inference keeps
+    # answering under the old ids but is redirected to
+    # meta-llama/Llama-3.3-70B-Instruct-Turbo and
+    # meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo, so a TR route claiming
+    # Euryale or Lunaris would serve and bill a Llama model. Retire DeepInfra's
+    # routes at the cutover instead of accepting the substitution and quote
+    # the redirect targets' DeepInfra routes as replacements. No other
+    # provider serves these TR model ids (Novita's sao10k/l31-70b-euryale-v2.2
+    # and sao10k/l3-8b-lunaris are separate ids and are untouched).
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"sao10k/l3.1-70b-euryale-v2.2"}),
+        upstream_ids=frozenset({"Sao10K/L3.1-70B-Euryale-v2.2"}),
+        effective_at=DEEPINFRA_SAO10K_RETIREMENT_AT,
+        replacement_model_ids=("meta-llama/llama-3.3-70b-instruct-turbo",),
+    ),
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"sao10k/l3-8b-lunaris-v1-turbo"}),
+        upstream_ids=frozenset({"Sao10K/L3-8B-Lunaris-v1-Turbo"}),
+        effective_at=DEEPINFRA_SAO10K_RETIREMENT_AT,
+        replacement_model_ids=("meta-llama/meta-llama-3.1-8b-instruct-turbo",),
     ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;
