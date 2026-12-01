@@ -10,14 +10,18 @@ import pytest
 from fastapi.testclient import TestClient
 
 from scripts.axiom_growth import model
+from trusted_router.acquisition import PAGE_SCOPED_BROWSER_EVENTS
 from trusted_router.main import _ApplicationConsoleFormatter
 from trusted_router.routes.acquisition import MarketingEventRequest
 
 STATIC = Path(__file__).resolve().parents[1] / "src/trusted_router/static"
 CTA_MODULES = ("hero", "migration", "closing")  # trackHomepageCta in homepage.js
+IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148"
 
 
-@pytest.mark.parametrize("event", ["landing_viewed", "landing_engaged"])
+@pytest.mark.parametrize("event", [
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+])
 def test_page_counts_follow_navigation_without_replacing_campaign_landing(
     client: TestClient, caplog: pytest.LogCaptureFixture, event: str,
 ) -> None:
@@ -28,11 +32,12 @@ def test_page_counts_follow_navigation_without_replacing_campaign_landing(
         caplog.clear()
         response = client.post(
             "/analytics/events", json={"event": event},
-            headers={"referer": f"http://testserver{path}?private=value#fragment"},
+            headers={"referer": f"http://testserver{path}?private=value#fragment", "user-agent": IPHONE},
         )
         assert response.status_code == 204
         record = next(r for r in caplog.records if r.getMessage() == f"acquisition.{event}")
         assert record.page_path == path
+        assert record.device_category == "mobile"
         assert record.landing_path == "/pricing"
         assert record.utm_source == "page-count-test"
         # Browser events reach the worker through Cloud Logging's allowlist.
@@ -42,6 +47,11 @@ def test_page_counts_follow_navigation_without_replacing_campaign_landing(
         }, source="cloud_logging")
         assert exported["page_path"] == path
         assert exported["landing_path"] == "/pricing"
+        assert exported["device_category"] == "mobile"
+
+
+def test_worker_and_app_agree_on_page_scoped_events() -> None:
+    assert model.PAGE_SCOPED_EVENTS == {f"acquisition.{name}" for name in PAGE_SCOPED_BROWSER_EVENTS}
 
 
 @pytest.mark.parametrize("referer", [None, "https://elsewhere.example/pricing"])

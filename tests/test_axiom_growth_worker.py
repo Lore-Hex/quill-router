@@ -451,13 +451,13 @@ def test_dashboards_use_live_cohort_age_and_source_watermark():
         assert doc['dashboard']['owner'] == 'X-AXIOM-EVERYONE'
 
 
-@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY'])
+@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY', 'PAGES_QUERY'])
 def test_console_panels_reuse_the_filtered_event_snapshot(name):
     from scripts.axiom_growth import dashboards as d
     query = getattr(d, name)
     assert query.startswith(d.EVENTS)  # one dedupe, one filter chain, shared with every event panel
     assert d.FILTER in d.EVENTS and d.EVENTS.index('arg_max(exported_at') < d.EVENTS.index(d.FILTER)
-    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action'):
+    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action', 'page_path'):
         assert column in d.EVENTS[:d.EVENTS.index(d.FILTER)]
 
 
@@ -717,6 +717,17 @@ def test_paths_are_normalized_and_cardinality_bounded(raw, expected):
 ])
 def test_model_comparisons_are_apart_from_competitor_pages_and_guides_are_named(raw, expected):
     assert m.safe_path(raw) == expected
+
+
+def test_every_public_page_route_has_a_page_label(client):
+    from fastapi.responses import HTMLResponse
+    from fastapi.routing import APIRoute
+
+    pages = {route.path for route in client.app.routes if isinstance(route, APIRoute)
+             and route.response_class is HTMLResponse and 'GET' in route.methods}
+    pages |= {'/notes', '/notes/a-note'}  # notes routes return their own response type
+    unlabelled = sorted(p for p in pages if m.safe_path(re.sub(r'\{[^}]+\}', 'x', p)) == '(unclassified)')
+    assert not unlabelled, 'Add these pages to PUBLIC_LANDINGS or SEO_GUIDES in scripts/axiom_growth/model.py'
 
 
 def test_every_guide_and_comparison_page_is_classified():

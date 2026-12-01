@@ -212,8 +212,10 @@ def project_event(
     if row.get("signup_path"):
         # The page a sign-up started on; present on signup_completed rows only.
         output["signup_path"] = safe_path(row["signup_path"])
-    if event in {"acquisition.landing_viewed", "acquisition.landing_engaged"}:
+    if event in PAGE_SCOPED_EVENTS:
         output["page_path"] = safe_path(row.get("page_path"))
+    if row.get("device_category") in DEVICE_CATEGORIES:
+        output["device_category"] = row["device_category"]
     if event.startswith("acquisition.models."):
         output["page_path"] = "/models"
         for field in CATALOG_FIELDS:
@@ -229,8 +231,6 @@ def project_event(
         market = row.get("market") if row.get("market") in EXCHANGE_MARKETS else EXCHANGE_MARKETS_BY_DOMAIN.get(str(output["site_domain"]), "")
         output["market"] = market
         output["exchange_market"] = market
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
     if event.startswith("acquisition.nyte."):
         for field in ("cta", "position", "form", "unit", "underlying_kind", "grade"):
             output[field] = safe_label(row.get(field))
@@ -296,8 +296,6 @@ def project_event(
     if event in {"acquisition.console_api_keys_viewed", "acquisition.social_rewards_invitation_viewed",
                  "acquisition.social_rewards_opened", "acquisition.social_reward_clicked",
                  "acquisition.social_reward_claimed"}:
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
         if event == "acquisition.console_api_keys_viewed":
             output["page_path"] = "/console/api-keys"
         if row.get("reward_placement") in {"api_key_setup", "first_request_success", "credits", "console_fallback"}:
@@ -312,6 +310,10 @@ def project_event(
     return output
 
 
+DEVICE_CATEGORIES = frozenset({"desktop", "mobile", "tablet", "unknown"})
+PAGE_SCOPED_EVENTS = frozenset(f"acquisition.{name}" for name in (
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+))
 HASH = re.compile(r'[a-f0-9]{64}\Z')
 
 
@@ -355,7 +357,7 @@ def safe_path(value, exchange=False):
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
-    for family in ('models', 'providers', 'blog', 'docs', 'compare', 'benchmarks', 'rankings'):
+    for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
     if path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
@@ -372,6 +374,12 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
+    'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'api/reference', 'fusion', 'synth',
+    'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
+    'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
+    'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
+    'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
+    'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
 ))
 
 # Search-guide pages (templates/public/seo_*.html). Each is our own fixed slug, so

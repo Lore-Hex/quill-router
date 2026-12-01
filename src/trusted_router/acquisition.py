@@ -627,6 +627,12 @@ def _record_post_signup_milestone_safely(
     return True
 
 
+# Browser events whose page is the one the visitor is on, so views and sign-in opens count per page.
+PAGE_SCOPED_BROWSER_EVENTS = frozenset({
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+})
+
+
 def log_browser_funnel_event(
     request: Request, event: str, *, attempt_id: str | None = None,
     http_status: int | None = None, elapsed_ms: int | None = None,
@@ -641,7 +647,8 @@ def log_browser_funnel_event(
            if event.startswith("models.") else {}),
         # Page counts describe the sender, not the visitor's original landing.
         **({"page_path": same_site_referer_path(request) or ""}
-           if event in {"landing_viewed", "landing_engaged"} else {}),
+           if event in PAGE_SCOPED_BROWSER_EVENTS else {}),
+        "device_category": device_category(request.headers.get("user-agent", "")),
         **({
             "attempt_id": attempt_id, "flow": "welcome_test",
             "http_status": http_status, "elapsed_ms": elapsed_ms,
