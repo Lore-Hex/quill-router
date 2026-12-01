@@ -1260,6 +1260,8 @@
       "status": 1,
       "id": "microsoft/phi-4",
       "upstream_id": "microsoft/phi-4",
+      "retirement_at": "2026-12-31T00:00:00Z",
+      "replacement_model_id": "google/gemma-4-26b-a4b-it",
       "context_length": 16384,
       "max_output_tokens": 16384,
       "input_token_price_per_m": 70000,
