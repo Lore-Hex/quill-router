@@ -658,10 +658,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -955,10 +955,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 54,
+    "model_count": 53,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 100,
+    "route_count": 98,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
