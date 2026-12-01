@@ -12,6 +12,7 @@ def test_comparison_description_uses_current_context_limits(left_limit: int, rig
     left = replace(base, id="qwen/qwen3.5-122b-a10b", context_length=left_limit)
     right = replace(base, id="tencent/hy4-preview", context_length=right_limit)
     description = _seo_comparison_description(left, right, "")
+    assert "TrustedRouter" in description
     assert "Qwen3.5-122B-A10B" in description and "Tencent Hy4 Preview" in description
     if left_limit and right_limit:
         assert f"{left_limit:,}" in description and f"{right_limit:,}" in description

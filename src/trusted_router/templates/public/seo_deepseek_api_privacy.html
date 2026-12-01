@@ -6,7 +6,7 @@
     <span class="eyebrow">DeepSeek API privacy</span>
     <h2>DeepSeek V4 on attested infrastructure. With Confidential privacy, your prompts never reach the model vendor.</h2>
     <p><strong>Is the DeepSeek API private?</strong> You can choose who handles your request. Set <code>provider.min_privacy</code> to <code>confidential</code> to run DeepSeek on an eligible third-party confidential-compute host. If no eligible route is available, TrustedRouter returns an error and keeps your privacy requirement in force.</p>
-    <p>For zero data retention, choose <code>zdr</code>. For verified provider compute and end-to-end encryption as well, choose <code>confidential</code>. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
+    <p>Zero data retention (ZDR) limits routing to providers with an explicit zero-retention policy. Confidential adds verified provider compute and end-to-end encryption. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
     <p>Keep your OpenAI SDK. Set the TrustedRouter base URL and API key, then choose a DeepSeek model and privacy level for your request.</p>
     <p><a class="btn primary" href="/pricing">See DeepSeek pricing</a> <a class="btn" href="/security">Check the attestation</a></p>
   </div>
@@ -36,7 +36,7 @@ r = client.chat.completions.create(
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek zero data retention</span>
     <h2>Make downstream retention a hard routing rule.</h2>
-    <p>For ordinary real-time DeepSeek requests, set <span class="mono">provider.min_privacy</span> to <span class="mono">zdr</span> to consider only providers with a recorded zero-data-retention posture.</p>
+    <p>To require ZDR for a real-time DeepSeek request, set <code>provider.min_privacy</code> to <code>"zdr"</code>. TrustedRouter will consider only providers with a recorded zero-retention policy.</p>
     <p>For verified provider compute and end-to-end encryption alongside explicit ZDR, choose <span class="mono">confidential</span>. Both settings enforce the privacy level you select: if no eligible DeepSeek endpoint is available, the request fails rather than lowering that requirement.</p>
   </div>
   <div class="copy-terminal">

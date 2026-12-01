@@ -2831,36 +2831,36 @@ def _provider_hero_figures(
 
 _COMPARISON_DESCRIPTIONS = {
     ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
-        "Try Gemma 4 31B and gpt-oss-120b on the same coding task with one API key. "
-        "Compare test results, context limits and token costs before choosing a model."
+        "Try Gemma 4 31B and gpt-oss-120b on the same coding task with one TrustedRouter API key. "
+        "Compare test results, context limits, and token costs."
     ),
     ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
         "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on context window, token pricing, and provider choice. "
         "Switch models with one TrustedRouter API key."
     ),
     ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
-        "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
-        "provider options, then use input and output rates to estimate your API costs."
+        "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning on TrustedRouter. "
+        "See which providers serve each model and estimate costs from input and output rates."
     ),
     ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): (
-        "Compare Nemotron 3 Ultra and GLM 5.3 Flash token prices. Check cached-input rates "
-        "for repeated prompts and see which providers serve each model."
+        "Compare Nemotron 3 Ultra and GLM 5.3 Flash token prices on TrustedRouter. "
+        "See which providers serve each model and what they charge for cached input."
     ),
     ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"): (
         "Compare DeepSeek V4.1 Flash and Reflection Beam on provider choice and API pricing. "
         "Run the same prompt with both models using one TrustedRouter key."
     ),
     ("google/gemma-4-31b-it", "openai/gpt-oss-20b"): (
-        "Try the same coding task with Gemma 4 31B and gpt-oss-20b using one API key. "
-        "Compare their answers and use the listed token rates to price each run."
+        "Try the same coding task with Gemma 4 31B and gpt-oss-20b using one TrustedRouter key. "
+        "Compare their answers and estimate each run’s cost from token rates."
     ),
     ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"): (
-        "Compare DeepSeek V4.1 Flash and Nemotron 3.5 Lightning on API cost and context size. "
-        "Use the Python example to try the same request with both."
+        "Compare DeepSeek V4.1 Flash and Nemotron 3.5 Lightning on TrustedRouter. "
+        "Check token costs and context limits, then try both with the Python example."
     ),
     ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): (
-        "Compare Qwen3.8 27B and Thinking Machines Inkling for long prompts. "
-        "Check how much text fits in each request and what input and cached tokens cost."
+        "Compare Qwen3.8 27B and Thinking Machines Inkling for long prompts on TrustedRouter. "
+        "Check the context window and prices for regular and cached input."
     ),
 }
 
@@ -2879,15 +2879,15 @@ def _seo_comparison_description(left: Model, right: Model, summary: str) -> str:
     if pair in _COMPARISON_WINDOW_NAMES:
         first, second = _COMPARISON_WINDOW_NAMES[pair]
         if not left.context_length or not right.context_length:
-            return f"Compare {first} and {second} on API pricing and provider routes."
+            return f"Compare {first} and {second} on TrustedRouter. Explore API pricing and provider routes."
         if left.context_length == right.context_length:
             return (
                 f"{first} and {second} both have a {left.context_length:,}-token context window. "
-                "Compare provider routes and token prices for your workload."
+                "Compare routes and token prices on TrustedRouter."
             )
         return (
             f"{first} has a {left.context_length:,}-token context window and {second} has "
-            f"{right.context_length:,}. Compare input and output token prices."
+            f"{right.context_length:,}. Compare token prices on TrustedRouter."
         )
     return f"{summary} Compare price, speed, context, and privacy."
 
