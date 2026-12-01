@@ -2832,25 +2832,26 @@ def _provider_hero_figures(
 
 _GEMMA_CODING_PAIR = ("google/gemma-4-31b-it", "openai/gpt-oss-120b")
 
-_COMPARISON_PRICE_PAIRS = {
+# Pairs whose title names both context windows instead of "Price & ...".
+_CONTEXT_TITLE_PAIRS = {
+    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
+    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
+}
+
+# Comparisons searched as a bare "X vs Y": the snippet gives both prices and
+# both context windows, and the heading keeps each publisher.
+_FEATURED_COMPARISON_PAIRS = _CONTEXT_TITLE_PAIRS | {
     ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"),
     ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"),
     ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"),
     ("google/gemma-4-31b-it", "openai/gpt-oss-20b"),
     ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"),
     ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"),
-}
-
-_COMPARISON_WINDOW_PAIRS = {
     ("qwen/qwen3.5-122b-a10b", "tencent/hy4-preview"),
     ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"),
     ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"),
-    ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
-    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
     _GEMMA_CODING_PAIR,
 }
-
-_FEATURED_COMPARISON_PAIRS = _COMPARISON_PRICE_PAIRS | _COMPARISON_WINDOW_PAIRS
 
 
 def _comparison_model_name(model: Model) -> str:
@@ -2907,26 +2908,20 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
         "Test both on your code with one TrustedRouter key."
         if pair == _GEMMA_CODING_PAIR else "Try both with one TrustedRouter key."
     )
-    for closing in (hook, "Try both on TrustedRouter."):
-        description = " ".join((*facts, closing))
-        if len(description) <= SEO_DESCRIPTION_MAX_LENGTH:
-            return description
-    return " ".join((facts[0], "Try both on TrustedRouter."))
+    description = " ".join((*facts, hook))
+    if len(description) <= SEO_DESCRIPTION_MAX_LENGTH:
+        return description
+    return " ".join((*facts, "Try both on TrustedRouter."))
 
 
 def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     left_name, right_name = _comparison_heading_names(left, right)
     base = " ".join(f"{left_name} vs {right_name}".split())
-    context_title_pairs = {
-        ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"),
-        ("qwen/qwen3.8-27b", "thinkingmachines/inkling"),
-    }
-    if (left.id, right.id) in context_title_pairs and left.context_length and right.context_length:
+    if (left.id, right.id) in _CONTEXT_TITLE_PAIRS and left.context_length and right.context_length:
         left_limit, right_limit = _compare_tokens(left.context_length), _compare_tokens(right.context_length)
-        title = f"{base}: {left_limit} vs {right_limit} context"
-        if len(title) <= SEO_TITLE_MAX_LENGTH:
-            return title
-        return f"{base}: {left_limit}/{right_limit} context"
+        for title in (f"{base}: {left_limit} vs {right_limit} context", f"{base}: {left_limit}/{right_limit} context"):
+            if len(title) <= SEO_TITLE_MAX_LENGTH:
+                return title
     # Promise speed only when both models have measurements.
     suffixes = (
         (": Price, Speed & Context", ": Price & Speed") if comparison.get("both_timed") else (": Price & Context",)
@@ -7315,9 +7310,6 @@ def _comparison_view(
         if route is not None else 0
         for route in priced_routes
     )
-    lower_price_model = None
-    if left_total and right_total and left_total != right_total:
-        lower_price_model = left.id if left_total < right_total else right.id
     left_routes = len(_credits_endpoints(endpoints_for_model(left.id)))
     right_routes = len(_credits_endpoints(endpoints_for_model(right.id)))
     left_evidence = _model_route_evidence(left, test_mode=test_mode)
@@ -7336,23 +7328,12 @@ def _comparison_view(
             right_measured=right_measured,
         ),
         "priced_routes": priced_routes,
-        "lower_price_model": lower_price_model,
         "left_price": _compare_dollars(left_total) if left_total else None,
         "right_price": _compare_dollars(right_total) if right_total else None,
         "left_routes": left_routes,
         "right_routes": right_routes,
         "left_privacy": _privacy_summary(left),
         "right_privacy": _privacy_summary(right),
-        "left_ttft": left_evidence["fastest_ttft"],
-        "right_ttft": right_evidence["fastest_ttft"],
-        "left_ttft_provider": left_evidence["fastest_ttft_provider"],
-        "right_ttft_provider": right_evidence["fastest_ttft_provider"],
-        "left_throughput": left_evidence["fastest_throughput"],
-        "right_throughput": right_evidence["fastest_throughput"],
-        "left_throughput_provider": left_evidence["fastest_throughput_provider"],
-        "right_throughput_provider": right_evidence["fastest_throughput_provider"],
-        "left_uptime": left_evidence["uptime_range"],
-        "right_uptime": right_evidence["uptime_range"],
         # Rows and FAQ answers with no measurement for either model are left out.
         "has_ttft": left_measured is not None or right_measured is not None,
         # Titles and descriptions promise a speed comparison only when both are timed.
