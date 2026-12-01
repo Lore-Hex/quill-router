@@ -65,6 +65,19 @@ def test_muna_prepaid_routes_leave_the_catalog_and_byok_stays(no_other_filters: 
     }
 
 
+def test_lifted_privatemode_routes_are_built_and_probed() -> None:
+    """The real catalog, with no filter stubbed, builds and probes each route."""
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.synthetic.probes import rotation_candidates
+
+    built = {
+        row.model_id for row in MODEL_ENDPOINTS.values()
+        if row.provider == "privatemode" and row.usage_type == "Credits"
+    }
+    assert set(PRIVATEMODE_LIFTED) <= built
+    assert set(PRIVATEMODE_LIFTED) <= set(rotation_candidates().get("privatemode", ()))
+
+
 def test_no_held_route_is_served_or_probed() -> None:
     from trusted_router.catalog import MODEL_ENDPOINTS
     from trusted_router.synthetic.probes import rotation_candidates
