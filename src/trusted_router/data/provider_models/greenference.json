@@ -502,7 +502,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-01T20:28:37Z",
+  "generated_at": "2026-12-01T22:28:47Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
