@@ -58,7 +58,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-2 through 30 November 2026, s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
+        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-2 (retirement postponed), s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -452,7 +452,7 @@
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-01T01:49:47Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
