@@ -37,10 +37,11 @@ def test_abliterated_price_requires_exact_sku() -> None:
 
 def test_held_morph_variant_not_served_under_either_key_path() -> None:
     rows = json.loads(Path(morph.MANIFEST_PATH).read_text())["models"]
-    (entry,) = [r for r in rows if r["id"] == MORPH_KIMI_ABLITERATED_ID]
-    assert entry["upstream_id"] == MORPH_KIMI_ABLITERATED_NATIVE
-    assert entry["routable"] is False
-    assert entry["routable_reason"] == MORPH_KIMI_ABLITERATED_HOLD
+    # The bot, not a hand-edited snapshot, owns discovery. If listed, it must be held.
+    for entry in rows:
+        if entry["id"] == MORPH_KIMI_ABLITERATED_ID or entry.get("upstream_id") == MORPH_KIMI_ABLITERATED_NATIVE:
+            assert entry["routable"] is False
+            assert entry["routable_reason"] == MORPH_KIMI_ABLITERATED_HOLD
     assert provider_model_operator_held("morph", MORPH_KIMI_ABLITERATED_ID)
     assert provider_model_operator_held("morph", "other", MORPH_KIMI_ABLITERATED_NATIVE)
     assert not provider_model_operator_held("morph", "moonshotai/kimi-k3.1-pro", "morph-kimik31")
@@ -69,6 +70,7 @@ def test_authenticated_refresh_preserves_hold_and_existing_price_index(
     morph.write_provider_manifest(result)
     rows = json.loads(morph.MANIFEST_PATH.read_text())["models"]
     (held,) = [row for row in rows if row["id"] == MORPH_KIMI_ABLITERATED_ID]
+    assert held["upstream_id"] == MORPH_KIMI_ABLITERATED_NATIVE
     assert held["routable"] is False
     assert held["routable_reason"] == MORPH_KIMI_ABLITERATED_HOLD
     assert held["cached_input_token_price_per_m"] == 580_000

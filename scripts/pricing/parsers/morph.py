@@ -17,7 +17,6 @@ from bs4 import BeautifulSoup
 PriceRow: TypeAlias = dict[str, int]
 
 MODEL_IDS = {
-    "morph-kimik3-abliterated": "morph/kimi-k3.1-pro-abliterated",
     "morph-v3-fast": "morph/morph-v3-fast",
     "morph-v3-large": "morph/morph-v3-large",
     "morph-glm52-744b": "z-ai/glm-5.2",
@@ -28,6 +27,8 @@ MODEL_IDS = {
     "morph-dsv4flash": "deepseek/deepseek-v4-flash",
     "morph-dsv41flash-1017": "deepseek/deepseek-v4.1-flash-1017",
 }
+# This SKU may be priced from an exact upstream row, never a checkpoint fallback.
+_PRICE_ROW_IDS = {**MODEL_IDS, "morph-kimik3-abliterated": "morph/kimi-k3.1-pro-abliterated"}
 
 # Published pricing (USD per 1M tokens) for Morph's current chat catalog.
 # Source: https://www.morphllm.com/pricing (as of the last successful fetch).
@@ -73,7 +74,7 @@ def parse(html: str) -> dict[str, PriceRow]:
     lines = [row.get_text(" ", strip=True) for row in table_rows] if table_rows else html.splitlines()
     for raw_line in lines:
         line = re.sub(r"\s+", " ", raw_line)
-        native_id = next((item for item in re.findall(r"\bmorph-[\w.-]+", line) if item in MODEL_IDS), None)
+        native_id = next((item for item in re.findall(r"\bmorph-[\w.-]+", line) if item in _PRICE_ROW_IDS), None)
         if native_id is None:
             continue
         # This row wraps the amount separately from the currency sign. Do
@@ -87,7 +88,7 @@ def parse(html: str) -> dict[str, PriceRow]:
         }
         if len(values) >= 3:
             row["prompt_cached_micro_per_m"] = _micro_per_m(values[1])
-        output[MODEL_IDS[native_id]] = row
+        output[_PRICE_ROW_IDS[native_id]] = row
 
     flat = re.sub(r"\s+", " ", html)
     for native_id in ("morph-v3-fast", "morph-v3-large"):
