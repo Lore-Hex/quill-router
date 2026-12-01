@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal, NamedTuple
 from urllib.parse import urlsplit
 
-from pydantic import Field, PrivateAttr, field_validator, model_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -441,6 +441,12 @@ def operational_analytics_sink_problems(settings: Any) -> list[str]:
     return problems
 
 
+class MorphCustomerApproval(BaseModel):
+    workspace_id: str = Field(min_length=1)
+    user_id: str = Field(min_length=1)
+    domain: str = Field(min_length=1)
+
+
 class Settings(BaseSettings):
     """Runtime configuration, including independent async admission/protection.
 
@@ -457,6 +463,8 @@ class Settings(BaseSettings):
     )
 
     environment: str = "local"
+    # Operator-reviewed customer use case, scoped to one TR key ID (never its secret).
+    morph_privileged_approvals: dict[str, MorphCustomerApproval] = Field(default_factory=dict, repr=False)
     managed_key_generations: dict[str, str] = Field(default_factory=dict)
     # Arm only after every serving gateway has the exact fal pair loaded.
     fal_primary_402_enabled: bool = False

@@ -129,6 +129,7 @@ from trusted_router.gateway_timing import (
 )
 from trusted_router.model_aliases import names_router_model
 from trusted_router.money import format_money_precise, money_pair
+from trusted_router.morph_privileged import verified_morph_customer
 from trusted_router.oauth_app_policy import oauth_app_is_effectively_suspended
 from trusted_router.openai_safety import owner_digest, valid_digest
 from trusted_router.partner_billing import (
@@ -148,6 +149,8 @@ from trusted_router.pricing import (
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
+    MORPH_KIMI_ABLITERATED_ID,
+    MORPH_KIMI_ABLITERATED_NATIVE,
     provider_model_has_private_price_tier_basis,
 )
 from trusted_router.provider_locations import inference_location_metadata
@@ -1251,6 +1254,17 @@ def _authorize_gateway_sync_impl(
         # variant suffixes and missed the dated one.
         for raw_model_id in (requested_model_id, *(body.models or [])):
             catalog_id = canonical_model_id(raw_model_id)
+            if catalog_id in (MORPH_KIMI_ABLITERATED_ID, MORPH_KIMI_ABLITERATED_NATIVE):
+                if raw_model_id != MORPH_KIMI_ABLITERATED_ID or body.models:
+                    raise api_error(400, "Use the exact Morph model ID without fallback models", ErrorType.BAD_REQUEST)
+                if not verified_morph_customer(
+                    STORE, api_key, workspace, settings.morph_privileged_approvals.get(api_key.hash),
+                ):
+                    raise api_error(403, "This model requires an approved, fully verified organization account",
+                                    ErrorType.FORBIDDEN)
+                # Never fall through to the normal prepaid key or workspace BYOK.
+                # A dedicated customer credential must be bound before serving.
+                raise api_error(503, "No dedicated Morph route is available", ErrorType.SERVICE_UNAVAILABLE)
             if catalog_id == raw_model_id:
                 continue
             catalog_model = MODELS.get(catalog_id)
