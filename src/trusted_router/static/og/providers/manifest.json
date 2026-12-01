@@ -334,10 +334,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 48,
+    "model_count": 47,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 55,
+    "route_count": 54,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -739,10 +739,10 @@
   },
   "privatemode": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 7,
     "name": "Privatemode",
     "privacy": "Confidential + ZDR",
-    "route_count": 4,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "privatemode"
   },
@@ -955,10 +955,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 57,
+    "model_count": 54,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 106,
+    "route_count": 100,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
