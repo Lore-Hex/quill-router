@@ -347,8 +347,11 @@ def safe_path(value, exchange=False):
     if exchange and EXCHANGE_PATH_RE.fullmatch(path):
         # Exchange pages are static files we publish; a new page counts under its own slug.
         return path
-    if path in PUBLIC_LANDINGS:
+    if path in PUBLIC_LANDINGS or path in SEO_GUIDES:
         return path
+    if path.startswith('/compare/models/'):
+        # Model-vs-model pages; /compare/* below is then competitor pages only.
+        return '/compare/models/*'
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
@@ -365,11 +368,25 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
     '', 'pricing', 'models', 'providers', 'leaderboard', 'blog', 'docs', 'trust', 'status',
     'choose', 'marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
-    'openrouter-alternative', 'compare', 'eu', 'token-exchange', 'green-tokens',
-    'private-llm-api', 'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
+    'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens',
+    'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
-    'latest-model-apis', 'hipaa-llm-api', 'llm-zero-data-retention', 'claude-api-privacy',
+))
+
+# Search-guide pages (templates/public/seo_*.html). Each is our own fixed slug, so
+# exact paths keep cardinality bounded. A test fails when a new guide is missing here.
+SEO_GUIDES = frozenset(('/' + p) for p in (
+    'abliterated-deepseek', 'anonymous-llm-api', 'aws-bedrock-alternative', 'azure-openai-alternative',
+    'best-llm-router', 'china-ai-models', 'chinese-ai-models-us-hosted', 'claude-api-privacy',
+    'cline-api-provider', 'confidential-computing-llm', 'deepseek-api-privacy', 'eu-ai-act-llm-compliance',
+    'eu-ai-models', 'free-llm-api', 'gdpr-compliant-llm-api', 'gemini-flash-alternative', 'glm-5-api',
+    'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
+    'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
+    'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
+    'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
+    'tinfoil-alternative', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',
 ))
 
 

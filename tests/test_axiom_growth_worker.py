@@ -711,6 +711,28 @@ def test_paths_are_normalized_and_cardinality_bounded(raw, expected):
 
 
 @pytest.mark.parametrize('raw, expected', [
+    ('/compare/models/openai/gpt-5.5/vs/z-ai/glm-5.3', '/compare/models/*'),
+    ('/compare/models', '/compare/models'), ('/compare/openrouter?ref=x', '/compare/*'),
+    ('/deepseek-api-privacy', '/deepseek-api-privacy'), ('/Free-LLM-API/', '/free-llm-api'),
+])
+def test_model_comparisons_are_apart_from_competitor_pages_and_guides_are_named(raw, expected):
+    assert m.safe_path(raw) == expected
+
+
+def test_every_guide_and_comparison_page_is_classified():
+    from trusted_router.competitor_comparisons import COMPETITOR_COMPARISONS
+    from trusted_router.dashboard import PUBLIC_PAGES
+
+    guides = {'/' + slug for slug, page in PUBLIC_PAGES.items() if page.template.startswith('public/seo_')}
+    assert guides <= m.SEO_GUIDES
+    assert not m.SEO_GUIDES & m.PUBLIC_LANDINGS
+    for path in guides:
+        assert m.safe_path(path) == path
+    for comparison in COMPETITOR_COMPARISONS:
+        assert m.safe_path(comparison.href) == '/compare/*'
+
+
+@pytest.mark.parametrize('raw, expected', [
     ('www.google.com', 'google'), ('www.google.com.hk', 'google'), ('cn.bing.com', 'bing'),
     ('gemini.google.com', 'gemini'), ('chatgpt.com', 'chatgpt'), ('t.co', 'x'),
     ('news.ycombinator.com', 'hackernews'), ('creator', 'creator'),
