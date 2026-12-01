@@ -36,7 +36,7 @@ from trusted_router.routes.inference import _validate_chat_messages
 from trusted_router.routing import _requested_model_ids, provider_route_preferences
 from trusted_router.schemas import CreateKeyRequest, GatewayAuthorizeRequest
 
-PAGES = ("/docs/opencode", "/llm-gateway-pricing", "/docs/opencode-deepseek", "/docs/cut-llm-api-costs")
+PAGES = ("/docs/opencode", "/llm-gateway-pricing", "/docs/opencode-deepseek", "/docs/cut-llm-api-costs", "/docs/deepseek-harness")
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY_FEE_SCOPE = (
     "These amounts compare gateway fees on fully spent credits; taxes, payment processing "
@@ -141,7 +141,9 @@ def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> No
     assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
     for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert path in client.get(index).text
-    if path != "/docs/claude-code":
+    if path == "/docs/deepseek-harness":
+        assert soup.find("time", datetime="2026-12-01")
+    elif path != "/docs/claude-code":
         assert soup.find("time", datetime="2026-11-24")
     graphs = [json.loads(script.string) for script in soup.select('script[type="application/ld+json"]')]
     faqs = [node for graph in graphs for node in graph["@graph"] if node["@type"] == "FAQPage"]

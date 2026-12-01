@@ -1,0 +1,64 @@
+{% extends "public/_base.html" %}
+{% from "public/_agent_guide_macros.html" import route_range %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p>DeepSeek Harness (DSH) can send its model requests through TrustedRouter. Add TrustedRouter as a <strong>Custom model API</strong> with the base URL <code>{{ api_base_url }}</code> and the OpenAI Chat Completions protocol, then pick models. Settings names checked against DeepSeek Harness 0.2.2 on <time datetime="2026-12-01">December 1, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why route DeepSeek Harness through TrustedRouter</h2>
+<p>One key reaches 600+ models, including the DeepSeek V4 family, from 100+ providers. You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when an agent runs unattended.</p>
+</section>
+<section class="content-section" id="app"><h2>Set it up in the app</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In DeepSeek Harness, open <strong>Settings → Models</strong>, choose <strong>Add model provider</strong>, then switch the card to <strong>Custom model API</strong>.</li>
+<li>Enter the Provider ID <code>trustedrouter</code>, the base URL <code>{{ api_base_url }}</code>, the API protocol <strong>OpenAI Chat Completions</strong>, and your key. The Provider ID can't be changed later.</li>
+<li>Under <strong>Models</strong>, choose <strong>Fetch available models</strong>, tick the models you want, and choose <strong>Update list</strong>. Start with <code>deepseek/deepseek-v4.1-flash</code> and one of the routing pools below.</li>
+<li>Save, then pick a TrustedRouter model in the model picker. It becomes the default for new sessions.</li>
+</ol>
+</section>
+<section class="content-section" id="config"><h2>Set it up in a config file</h2>
+<p>Add the route to <code>$DSH_HOME/profiles/&lt;profile&gt;/cordis.patch.yml</code>. For <code>dsh web</code>, the profile is <code>web</code>. A Cordis override replaces the whole entry, so if the file already has an <code>llm-pi-ai</code> entry, add <code>trustedrouter</code> to its <code>providers</code> instead of adding a second entry.</p>
+<pre data-example="cordis-patch"><code>- id: llm-pi-ai
+  config:
+    providers:
+      trustedrouter:
+        apiKeyEnv: TRUSTEDROUTER_API_KEY
+        api: openai-completions
+        baseURL: {{ api_base_url }}
+        models:
+          - id: deepseek/deepseek-v4.1-flash
+          - id: trustedrouter/eu
+          - id: trustedrouter/zdr
+          - id: trustedrouter/e2e</code></pre>
+<p>Set <code>TRUSTEDROUTER_API_KEY</code> in the environment that runs DeepSeek Harness. <code>apiKeyEnv</code> names the variable, so the key never enters the file. DeepSeek Harness reads the file again on the next request, so nothing needs a restart. See DeepSeek Harness's <a href="https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/providers.md">model configuration guide</a> for images, reasoning levels and request settings.</p>
+<p>To check the key and model before starting a session:</p>
+<pre data-example="curl"><code>curl {{ api_base_url }}/chat/completions \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"Reply with PONG only."}],"max_tokens":16}'</code></pre>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/deepseek/deepseek-v4.1-flash"><code>deepseek/deepseek-v4.1-flash</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>DeepSeek V4.1 Flash with tool calls and a 1,048,576-token context, from any catalog provider that serves it.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Pins an EU-focused provider set.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Restricted to providers with cited zero-retention terms.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes to providers running their own confidential compute with end-to-end encryption.</td></tr>
+</tbody></table></div>
+<p>A specific model ID, such as <code>deepseek/deepseek-v4.1-flash</code>, can be served by any provider listed on its <a href="/models/deepseek/deepseek-v4.1-flash">model page</a>. If a prompt must stay with certain operators or regions, use a pool above, or read <a href="/who-can-see-your-data">who can see your data</a> to choose.</p>
+</section>
+{% if cost_guide.route_count %}<section class="content-section" id="price"><h2>What DeepSeek through TrustedRouter costs</h2>
+{{ route_range(cost_guide) }}
+<p>See <a href="/llm-gateway-pricing">gateway fees and a monthly workload</a>.</p>
+</section>{% endif %}
+<section class="content-section" id="mobile"><h2>DSH Go on a phone</h2>
+<p>DSH Go runs DeepSeek Harness on the phone or connects to a DeepSeek Harness host. Model providers belong to that DeepSeek Harness, so add TrustedRouter there with the steps above.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong><code>MISSING_CREDENTIAL</code>:</strong> the variable named in <code>apiKeyEnv</code> is empty in the environment that runs DeepSeek Harness.</li>
+<li><strong>401:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>The model picker has no Effort menu:</strong> models added by hand declare no reasoning levels. Add them under the model's <strong>Model options</strong>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}
