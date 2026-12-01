@@ -11,7 +11,7 @@ def test_comparison_description_uses_current_context_limits(left_limit: int, rig
     base = MODELS["z-ai/glm-5.3"]
     left = replace(base, id="qwen/qwen3.5-122b-a10b", context_length=left_limit)
     right = replace(base, id="tencent/hy4-preview", context_length=right_limit)
-    description = _seo_comparison_description(left, right, "")
+    description = _seo_comparison_description(left, right, {"summary": ""})
     assert "TrustedRouter" in description
     assert "Qwen3.5-122B-A10B" in description and "Tencent Hy4 Preview" in description
     if left_limit and right_limit:
@@ -44,7 +44,7 @@ def test_summary_keeps_price_and_speed_winners_separate() -> None:
         left, right, left_total=200, right_total=100, left_routes=2, right_routes=3,
         left_measured=100, right_measured=200,
     )
-    assert "Alpha has the larger context window and the shorter median time to first token on its fastest sampled route." in summary
+    assert "Alpha has the larger context window (200,000 vs 100,000 tokens) and the shorter median time to first token on its fastest sampled route." in summary
     assert "Beta has the lower listed price for a 50/50 mix of input and output tokens and more routes available with Credits." in summary
 
 
@@ -58,7 +58,7 @@ def test_summary_reports_ties_without_declaring_a_winner() -> None:
     assert "Alpha has" not in summary and "Beta has" not in summary
     assert "both models cost the same" in summary
     assert "Each model has 2 routes available with Credits" in summary
-    assert "context windows are the same size" in summary
+    assert "Both have a 100,000-token context window." in summary
     assert "same median time to first token" in summary
 
 
@@ -69,38 +69,32 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
         left, right, left_total=0, right_total=100, left_routes=0, right_routes=2,
         left_measured=None, right_measured=200,
     )
-    assert "pricing for your chosen provider route" in summary
+    assert "Beta has more routes available with Credits." in summary
     assert "time" not in summary.lower()
     assert "lower" not in summary
     assert "larger context window" not in summary
 
 
-@pytest.mark.parametrize(
-    ("left_id", "right_id", "guidance"),
-    [
-        ("google/gemma-4-31b-it", "openai/gpt-oss-120b", "which tests pass"),
-        ("openai/gpt-oss-120b", "qwen/qwen3.8-27b", "actual token mix"),
-        (
-            "deepseek/deepseek-v4-flash",
-            "nvidia/nemotron-3-ultra-550b-a55b",
-            "charges for output tokens",
-        ),
-    ],
-)
-def test_selected_comparison_guidance_preserves_missing_evidence_and_pair_order(
-    left_id: str, right_id: str, guidance: str,
-) -> None:
+@pytest.mark.parametrize("prices", [("$2.80", "$0.23"), ("$1.25", "$1.40"), (None, "$0.23")])
+def test_nemotron_search_description_uses_catalog_prices(prices: tuple[str | None, str]) -> None:
+    left = MODELS["nvidia/nemotron-3-ultra-550b-a55b"]
+    right = MODELS["nvidia/nemotron-3.5-lightning"]
+    description = _seo_comparison_description(left, right, {"left_price": prices[0], "right_price": prices[1]})
+    assert "Nemotron 3 Ultra" in description and "Nemotron 3.5 Lightning" in description
+    assert "TrustedRouter" in description and len(description) <= 160
+    if prices[0] is None:
+        assert "$" not in description
+    else:
+        assert f"about {prices[0]}" in description and prices[1] in description
+        assert "1M input + 1M output tokens" in description
+
+
+def test_comparison_without_a_price_or_verdict_keeps_the_api_answer() -> None:
     base = MODELS["z-ai/glm-5.3"]
-    for first, second in ((left_id, right_id), (right_id, left_id)):
-        summary = _comparison_summary(
-            replace(base, id=first, name="Alpha"),
-            replace(base, id=second, name="Beta"),
-            left_total=0, right_total=0, left_routes=0, right_routes=0,
-            left_measured=None, right_measured=None,
-        )
-        assert guidance in summary
-        assert "pricing for your chosen provider route" in summary
-        assert "Alpha has" not in summary and "Beta has" not in summary
+    answers = _model_comparison_faq_items(replace(base, name="Alpha"), replace(base, name="Beta"), comparison={
+        "summary": "", "left_price": None, "right_price": None, "evidence": ({"fastest_ttft_ms": None},) * 2,
+    })
+    assert [question for question, _ in answers] == ["Can I test Alpha and Beta with the same API?"]
 
 
 @pytest.mark.parametrize("timings", [(120, None), (None, 120)])
@@ -111,7 +105,8 @@ def test_partial_comparison_faq_shows_only_the_observed_timing(timings: tuple[in
         "summary": "", "left_price": None, "right_price": "$2.00",
         "evidence": tuple({"fastest_ttft_ms": ms} for ms in timings),
     }))
-    price = answers["Is Alpha or Beta cheaper?"]
+    assert "Is Alpha or Beta cheaper?" not in answers
+    price = answers["How much does Beta cost with Credits?"]
     assert "one million input tokens plus one million output tokens" in price
     assert "$2.00 for Beta" in price and "Alpha" not in price
     measured = models[timings.index(120)].name

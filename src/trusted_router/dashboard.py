@@ -2829,39 +2829,13 @@ def _provider_hero_figures(
     return figures
 
 
-_COMPARISON_DESCRIPTIONS = {
-    ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): (
-        "Try Gemma 4 31B and gpt-oss-120b on the same coding task with one TrustedRouter API key. "
-        "Compare test results, context limits, and token costs."
-    ),
-    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
-        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on context window, token pricing, and provider choice. "
-        "Switch models with one TrustedRouter API key."
-    ),
-    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
-        "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning on TrustedRouter. "
-        "See which providers serve each model and estimate costs from input and output rates."
-    ),
-    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): (
-        "Compare Nemotron 3 Ultra and GLM 5.3 Flash token prices on TrustedRouter. "
-        "See which providers serve each model and what they charge for cached input."
-    ),
-    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"): (
-        "Compare DeepSeek V4.1 Flash and Reflection Beam on provider choice and API pricing. "
-        "Run the same prompt with both models using one TrustedRouter key."
-    ),
-    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"): (
-        "Try the same coding task with Gemma 4 31B and gpt-oss-20b using one TrustedRouter key. "
-        "Compare their answers and estimate each run’s cost from token rates."
-    ),
-    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"): (
-        "Compare DeepSeek V4.1 Flash and Nemotron 3.5 Lightning on TrustedRouter. "
-        "Check token costs and context limits, then try both with the Python example."
-    ),
-    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): (
-        "Compare Qwen3.8 27B and Thinking Machines Inkling for long prompts on TrustedRouter. "
-        "Check the context window and prices for regular and cached input."
-    ),
+_COMPARISON_PRICE_NAMES = {
+    ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): ("Nemotron 3 Ultra", "Nemotron 3.5 Lightning"),
+    ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): ("Nemotron 3 Ultra", "GLM 5.3 Flash"),
+    ("deepseek/deepseek-v4.1-flash", "reflection/beam-1.0"): ("DeepSeek V4.1 Flash", "Reflection Beam"),
+    ("google/gemma-4-31b-it", "openai/gpt-oss-20b"): ("Gemma 4 31B", "gpt-oss-20b"),
+    ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-lightning"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Lightning"),
+    ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): ("DeepSeek V4 Flash 0423", "Nemotron 3 Ultra"),
 }
 
 _COMPARISON_WINDOW_NAMES = {
@@ -2869,27 +2843,35 @@ _COMPARISON_WINDOW_NAMES = {
     ("deepseek/deepseek-v4.1-flash", "nvidia/nemotron-3.5-super-vl"): ("DeepSeek V4.1 Flash", "Nemotron 3.5 Super VL"),
     ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"): ("gpt-oss-120b", "Qwen 3.8 Max"),
     ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"): ("gpt-oss-120b", "Qwen3.8 27B"),
+    ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): ("Qwen3.8 27B", "Thinking Machines Inkling"),
+    ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): ("Gemma 4 31B", "gpt-oss-120b"),
 }
 
 
-def _seo_comparison_description(left: Model, right: Model, summary: str) -> str:
+def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     pair = (left.id, right.id)
-    if pair in _COMPARISON_DESCRIPTIONS:
-        return _COMPARISON_DESCRIPTIONS[pair]
-    if pair in _COMPARISON_WINDOW_NAMES:
-        first, second = _COMPARISON_WINDOW_NAMES[pair]
-        if not left.context_length or not right.context_length:
-            return f"Compare {first} and {second} on TrustedRouter. Explore API pricing and provider routes."
-        if left.context_length == right.context_length:
-            return (
-                f"{first} and {second} both have a {left.context_length:,}-token context window. "
-                "Compare routes and token prices on TrustedRouter."
-            )
+    price_names = _COMPARISON_PRICE_NAMES.get(pair)
+    if price_names and comparison["left_price"] is not None and comparison["right_price"] is not None:
+        first, second = price_names
         return (
-            f"{first} has a {left.context_length:,}-token context window and {second} has "
-            f"{right.context_length:,}. Compare token prices on TrustedRouter."
+            f"{first} costs about {comparison['left_price']} and {second} {comparison['right_price']} "
+            "for 1M input + 1M output tokens at the lowest listed TrustedRouter Credits rates."
         )
-    return f"{summary} Compare price, speed, context, and privacy."
+
+    names = price_names or _COMPARISON_WINDOW_NAMES.get(pair)
+    if names is None:
+        return f"{comparison['summary']} Compare price, speed, context, and privacy.".strip()
+
+    first, second = names
+    if not left.context_length or not right.context_length:
+        return f"{first} vs {second} on TrustedRouter."
+    if left.context_length == right.context_length:
+        return f"{first} and {second} both have a {left.context_length:,}-token context window on TrustedRouter."
+    lead = "For coding on TrustedRouter" if pair == ("google/gemma-4-31b-it", "openai/gpt-oss-120b") else "On TrustedRouter"
+    return (
+        f"{lead}, {first} has a {left.context_length:,}-token context window "
+        f"and {second} has {right.context_length:,}."
+    )
 
 
 def _seo_comparison_title(left: Model, right: Model) -> str:
@@ -5152,7 +5134,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             board=board,
             left_short=_hero_model_name(left),
             right_short=_hero_model_name(right),
-            description=_seo_comparison_description(left, right, str(comparison["summary"])),
+            description=_seo_comparison_description(left, right, comparison),
             left=left_view,
             right=right_view,
             comparison=comparison,
@@ -7620,61 +7602,52 @@ def _comparison_board(
     }
 
 
-_COMPARISON_PRICE_GUIDANCE = "Use the pricing for your chosen provider route to estimate the cost of a typical request."
-
-
 def _model_comparison_faq_items(
     left: Model,
     right: Model,
     *,
     comparison: Mapping[str, object],
 ) -> tuple[tuple[str, str], ...]:
+    items: list[tuple[str, str]] = []
+    if comparison["summary"]:
+        items.append((f"Which should I use, {left.name} or {right.name}?", str(comparison["summary"])))
+
     names = (_hero_model_name(left), _hero_model_name(right))
     prices = [
-        f"{price} for {name}"
+        (name, price)
         for name, price in zip(names, (comparison["left_price"], comparison["right_price"]), strict=True)
         if price is not None
     ]
-    price_answer = _COMPARISON_PRICE_GUIDANCE
     if prices:
-        price_answer = (
-            f"At the lowest listed Credits rates, one million input tokens plus one million output tokens "
-            f"cost about {' and '.join(prices)}. Use your own input and output counts to estimate what a request will cost."
+        question = (
+            f"How much does {prices[0][0]} cost with Credits?" if len(prices) == 1
+            else f"Is {left.name} or {right.name} cheaper?"
         )
+        costs = " and ".join(f"{price} for {name}" for name, price in prices)
+        items.append((
+            question,
+            f"At the lowest listed Credits rates, one million input tokens plus one million output tokens cost about {costs}.",
+        ))
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
     timings = [
         (model.name, item["fastest_ttft_ms"])
         for model, item in zip((left, right), evidence, strict=True)
         if item["fastest_ttft_ms"] is not None
     ]
-    speed_questions: list[tuple[str, str]] = []
     if len(timings) == 1:
         name, milliseconds = timings[0]
-        speed_questions.append((
+        items.append((
             f"What is the measured time to first token for {name}?",
             f"Across recently sampled routes for {name}, the lowest median time to first token was {milliseconds} ms.",
         ))
     elif timings:
         results = " and ".join(f"{ms} ms for {name}" for name, ms in timings)
-        speed_questions.append((
+        items.append((
             f"Is {left.name} or {right.name} faster?",
             f"Across recently sampled routes, the lowest median time to the first token was {results}.",
         ))
-    return (
-        (
-            f"Which should I use, {left.name} or {right.name}?",
-            str(comparison["summary"]),
-        ),
-        (
-            f"Is {left.name} or {right.name} cheaper?",
-            price_answer,
-        ),
-        *speed_questions,
-        (
-            f"Can I test {left.name} and {right.name} with the same API?",
-            _same_api_answer(left, right),
-        ),
-    )
+    items.append((f"Can I test {left.name} and {right.name} with the same API?", _same_api_answer(left, right)))
+    return tuple(items)
 
 
 def _takes_decisions(model: Model) -> bool:
@@ -7735,8 +7708,6 @@ def _comparison_summary(
             advantages[0 if left_total < right_total else 1].append(
                 "the lower listed price for a 50/50 mix of input and output tokens"
             )
-    else:
-        notes.append(_COMPARISON_PRICE_GUIDANCE)
     if left_routes != right_routes:
         advantages[0 if left_routes > right_routes else 1].append("more routes available with Credits")
     elif left_routes == 1:
@@ -7745,12 +7716,12 @@ def _comparison_summary(
         notes.append(f"Each model has {left_routes} routes available with Credits.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
-            notes.append("Their context windows are the same size.")
+            notes.append(f"Both have a {left.context_length:,}-token context window.")
         else:
-            advantages[0 if left.context_length > right.context_length else 1].append(
-                "the larger context window"
+            larger, smaller = sorted((left.context_length, right.context_length), reverse=True)
+            advantages[0 if left.context_length == larger else 1].append(
+                f"the larger context window ({larger:,} vs {smaller:,} tokens)"
             )
-    pair = frozenset((left.id, right.id))
     if left_measured is not None and right_measured is not None:
         if left_measured == right_measured:
             notes.append("Both models had the same median time to first token on their fastest sampled routes.")
@@ -7763,23 +7734,6 @@ def _comparison_summary(
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
             sentences.append(f"{_hero_model_name(model)} has {joined}.")
-    guidance = {
-        frozenset(("google/gemma-4-31b-it", "openai/gpt-oss-120b")): (
-            "Give both models the same coding task using one TrustedRouter key. Compare which tests pass, "
-            "how reliably each model calls tools, and what each run costs."
-        ),
-        frozenset(("openai/gpt-oss-120b", "qwen/qwen3.8-27b")): (
-            "Try gpt-oss-120b and Qwen 3.8 27B with one TrustedRouter key. Price each model "
-            "using your actual token mix, including cached input when your provider offers it. "
-            "Then compare the answers on a task you run often."
-        ),
-        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
-            "For long documents, compare the context windows and input rates. "
-            "For long answers, compare what each provider charges for output tokens."
-        ),
-    }.get(pair)
-    if guidance:
-        notes.append(guidance)
     return " ".join(sentences + notes)
 
 

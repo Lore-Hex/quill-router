@@ -1497,7 +1497,7 @@ def test_model_comparison_meta_description_leads_with_generated_verdict(
     assert match is not None
     description = html_lib.unescape(match.group(1))
     assert "Kimi K2.6" in description
-    assert "published input-plus-output rate" in description
+    assert "lower listed price for a 50/50 mix of input and output tokens" in description
     assert "compare current API pricing" not in description
     assert len(description) <= 160
 
