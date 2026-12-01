@@ -16,7 +16,7 @@
 #     grants. None of these keys delegates anything to IAM, so the reads work
 #     only because each key's own policy names this role (a
 #     RolloutReadsPolicy statement in each); the statements below alone
-#     would not.
+#     would not, and record the same reads in the role's own policy.
 #   * Secrets Manager, IAM writes, DNS, target groups, UpdateAutoScalingGroup
 #     and ModifyLaunchTemplate (a template's default version never moves).
 #   * terminating any instance but its own quill-release-candidate hosts, and
@@ -262,8 +262,9 @@ resource "aws_iam_role_policy" "trustedrouter_github_gateway_rollout" {
       {
         # aws_tls_cache_policy.verify_keys, from the same wait: both copies of
         # the TLS cache key must serve exactly the published set with no
-        # grants. Three reads and nothing else. Effective only with the
-        # RolloutReadsPolicy statement in that key's serve policy.
+        # grants. Three reads and nothing else. The key's serve policy names
+        # this role directly (RolloutReadsPolicy), which grants these reads on
+        # its own; this statement keeps the role's inventory complete.
         Sid      = "ReadTlsCacheKeyPolicies"
         Effect   = "Allow"
         Action   = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"]
