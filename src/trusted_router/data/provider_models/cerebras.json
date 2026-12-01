@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement generated from Cerebras's public model catalog. Canonical model IDs and cerebras/* provider aliases are included when the upstream catalog exposes them.",
   "provider": "cerebras",
   "source": "https://api.cerebras.ai/public/v1/models",
-  "generated_at": "2026-12-01T16:39:57Z",
+  "generated_at": "2026-12-01T18:29:19Z",
   "model_count": 8,
   "models": [
     {

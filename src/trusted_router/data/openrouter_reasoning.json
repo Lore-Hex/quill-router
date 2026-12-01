@@ -40,6 +40,18 @@
       ],
       "default_effort": "high"
     },
+    "amazon/ergo-1.0": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "medium"
+    },
     "amazon/nova-2-lite-v1": {
       "mandatory": false,
       "default_enabled": false,
