@@ -7537,7 +7537,7 @@ def _comparison_board(
             tuple(
                 cell(_compare_seconds(ms), f"via {_provider_display_name(str(item['fastest_ttft_provider']))}")
                 if ms is not None
-                else cell("Unmeasured", muted=True)
+                else cell("Measuring", muted=True)
                 for ms, item in zip(ttfts, evidence, strict=True)
             ),
             ttfts,
@@ -7551,7 +7551,7 @@ def _comparison_board(
             tuple(
                 cell(f"{speed:.0f} tok/s", f"via {_provider_display_name(str(item['fastest_throughput_provider']))}")
                 if speed is not None
-                else cell("Unmeasured", muted=True)
+                else cell("Measuring", muted=True)
                 for speed, item in zip(speeds, evidence, strict=True)
             ),
             speeds,
@@ -7598,7 +7598,7 @@ def _comparison_board(
             "uptime",
             "Recent route uptime range",
             tuple(
-                cell(str(item["uptime_range"])) if item["has_uptime"] else cell("Unmeasured", muted=True)
+                cell(str(item["uptime_range"])) if item["has_uptime"] else cell("Measuring", muted=True)
                 for item in evidence
             ),
         )
