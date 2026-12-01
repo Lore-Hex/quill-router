@@ -99,7 +99,8 @@
       },
       "input_token_price_per_m": 9000,
       "output_token_price_per_m": 45000,
-      "cached_input_token_price_per_m": 4500
+      "cached_input_token_price_per_m": 4500,
+      "missing_since": "2026-12-01"
     },
     {
       "display_name": "Qwen: Qwen3 14B",
@@ -302,7 +303,8 @@
       },
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 250000,
-      "cached_input_token_price_per_m": 40000
+      "cached_input_token_price_per_m": 40000,
+      "missing_since": "2026-12-01"
     },
     {
       "display_name": "Qwen: Qwen3.5 9B",
@@ -351,7 +353,8 @@
       },
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 65000,
-      "cached_input_token_price_per_m": 20000
+      "cached_input_token_price_per_m": 20000,
+      "missing_since": "2026-12-01"
     },
     {
       "display_name": "Qwen: Qwen3.6 27B",
@@ -401,7 +404,8 @@
       },
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 1350000,
-      "cached_input_token_price_per_m": 75000
+      "cached_input_token_price_per_m": 75000,
+      "missing_since": "2026-12-01"
     },
     {
       "display_name": "Zai Org: GLM 4.7 Flash",
@@ -452,7 +456,8 @@
       },
       "input_token_price_per_m": 70000,
       "output_token_price_per_m": 407560,
-      "cached_input_token_price_per_m": 14331
+      "cached_input_token_price_per_m": 14331,
+      "missing_since": "2026-12-01"
     },
     {
       "display_name": "Zai Org: GLM 5.3 Flash",
@@ -508,7 +513,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-01T05:28:06Z",
+  "generated_at": "2026-12-01T07:10:15Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
