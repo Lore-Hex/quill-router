@@ -69,7 +69,7 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
         left_measured=None, right_measured=200,
     )
     assert "pricing for your chosen provider route" in summary
-    assert "Time the same request on both routes" in summary
+    assert "time" not in summary.lower()
     assert "lower" not in summary
     assert "larger context window" not in summary
 
@@ -82,7 +82,7 @@ def test_summary_does_not_treat_missing_prices_or_probes_as_winners() -> None:
         (
             "deepseek/deepseek-v4-flash",
             "nvidia/nemotron-3-ultra-550b-a55b",
-            "compare output tokens per second",
+            "charges for output tokens",
         ),
     ],
 )
@@ -113,7 +113,9 @@ def test_partial_comparison_faq_shows_only_the_observed_timing(timings: tuple[in
     price = answers["Is Alpha or Beta cheaper?"]
     assert "one million input tokens plus one million output tokens" in price
     assert "$2.00 for Beta" in price and "Alpha" not in price
-    speed = answers["Is Alpha or Beta faster?"]
-    assert f"120 ms for {models[timings.index(120)].name}" in speed
-    assert models[timings.index(None)].name not in speed
-    assert "Time the same request on both routes" in speed
+    measured = models[timings.index(120)].name
+    unmeasured = models[timings.index(None)].name
+    assert "Is Alpha or Beta faster?" not in answers
+    speed = answers[f"What is the measured time to first token for {measured}?"]
+    assert measured in speed and "120 ms" in speed
+    assert unmeasured not in speed

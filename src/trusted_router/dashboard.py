@@ -2835,8 +2835,8 @@ _COMPARISON_DESCRIPTIONS = {
         "Compare test results, context limits and token costs before choosing a model."
     ),
     ("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"): (
-        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on API pricing and provider routes. "
-        "Try the same prompt with both to see how quickly each responds."
+        "Compare DeepSeek V4 Flash 0423 and Nemotron 3 Ultra on context window, token pricing, and provider choice. "
+        "Switch models with one TrustedRouter API key."
     ),
     ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): (
         "Compare Nemotron 3 Ultra and Nemotron 3.5 Lightning. Check context limits and "
@@ -7621,7 +7621,6 @@ def _comparison_board(
 
 
 _COMPARISON_PRICE_GUIDANCE = "Use the pricing for your chosen provider route to estimate the cost of a typical request."
-_COMPARISON_SPEED_GUIDANCE = "Time the same request on both routes to see which responds sooner in your app."
 
 
 def _model_comparison_faq_items(
@@ -7644,16 +7643,23 @@ def _model_comparison_faq_items(
         )
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
     timings = [
-        f"{item['fastest_ttft_ms']} ms for {model.name}"
+        (model.name, item["fastest_ttft_ms"])
         for model, item in zip((left, right), evidence, strict=True)
         if item["fastest_ttft_ms"] is not None
     ]
     speed_questions: list[tuple[str, str]] = []
-    if timings:
-        speed_answer = f"Across recently sampled routes, the lowest median time to the first token was {' and '.join(timings)}."
-        if len(timings) == 1:
-            speed_answer += f" {_COMPARISON_SPEED_GUIDANCE}"
-        speed_questions.append((f"Is {left.name} or {right.name} faster?", speed_answer))
+    if len(timings) == 1:
+        name, milliseconds = timings[0]
+        speed_questions.append((
+            f"What is the measured time to first token for {name}?",
+            f"Across recently sampled routes for {name}, the lowest median time to first token was {milliseconds} ms.",
+        ))
+    elif timings:
+        results = " and ".join(f"{ms} ms for {name}" for name, ms in timings)
+        speed_questions.append((
+            f"Is {left.name} or {right.name} faster?",
+            f"Across recently sampled routes, the lowest median time to the first token was {results}.",
+        ))
     return (
         (
             f"Which should I use, {left.name} or {right.name}?",
@@ -7745,7 +7751,6 @@ def _comparison_summary(
                 "the larger context window"
             )
     pair = frozenset((left.id, right.id))
-    speed_guidance_pair = frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b"))
     if left_measured is not None and right_measured is not None:
         if left_measured == right_measured:
             notes.append("Both models had the same median time to first token on their fastest sampled routes.")
@@ -7753,8 +7758,6 @@ def _comparison_summary(
             advantages[0 if left_measured < right_measured else 1].append(
                 "the shorter median time to first token on its fastest sampled route"
             )
-    elif pair != speed_guidance_pair:
-        notes.append(_COMPARISON_SPEED_GUIDANCE)
     sentences = []
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
@@ -7770,10 +7773,9 @@ def _comparison_summary(
             "using your actual token mix, including cached input when your provider offers it. "
             "Then compare the answers on a task you run often."
         ),
-        speed_guidance_pair: (
-            "Use one TrustedRouter key to try DeepSeek V4 Flash and Nemotron 3 Ultra. "
-            "For chat, time how long the first token takes to appear. For longer answers, "
-            "compare output tokens per second on the provider routes you plan to use."
+        frozenset(("deepseek/deepseek-v4-flash", "nvidia/nemotron-3-ultra-550b-a55b")): (
+            "For long documents, compare the context windows and input rates. "
+            "For long answers, compare what each provider charges for output tokens."
         ),
     }.get(pair)
     if guidance:
