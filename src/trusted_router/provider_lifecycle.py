@@ -89,6 +89,8 @@ MISTRAL_LARGE_2512_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # AI Studio redirects gemini-2.5-flash to 3.5 Flash-Lite on 1 Dec 2026 (date only).
 GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+# AI Studio redirects gemini-4-argon to gemini-4-carbon on 15 Dec 2026 (date only).
+GOOGLE_AI_STUDIO_GEMINI_4_ARGON_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Lyceum redirects kimi-k2.7-code to kimi-k3 from 4 Nov 2026 (date only).
 LYCEUM_KIMI_K27_CODE_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # Friendli drops GLM-5.1 from its Model APIs at 00:00 UTC on 20 Nov 2026.
@@ -1475,6 +1477,21 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"gemini-2.5-flash"}),
         effective_at=GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT,
         replacement_model_ids=("google/gemini-3.5-flash-lite",),
+    ),
+    # AI Studio's December 1 notice deprecates gemini-4-argon on 15 December
+    # 2026 (date only, so 00:00 UTC). After that it is no longer a standalone
+    # model in the Gemini API or AI Studio: requests to the old id redirect to
+    # gemini-4-carbon and bill at Carbon rates, so a TR route claiming Argon
+    # would serve Carbon. Retire the old identity and quote the redirect
+    # target. Vertex's model versions page still lists gemini-4-argon with
+    # retirement "October 13, 2027 or later", so Vertex keeps serving, as do
+    # Atlas Cloud, GMI and ZRO.
+    _Retirement(
+        provider="google-ai-studio",
+        model_ids=frozenset({"google/gemini-4-argon"}),
+        upstream_ids=frozenset({"gemini-4-argon"}),
+        effective_at=GOOGLE_AI_STUDIO_GEMINI_4_ARGON_RETIREMENT_AT,
+        replacement_model_ids=("google/gemini-4-carbon",),
     ),
     # Lyceum's November 3 notice answers moonshotai/kimi-k2.7-code with
     # moonshotai/kimi-k3 (at K3 prices) from 4 November 2026. Retire the old
