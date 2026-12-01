@@ -92,8 +92,8 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 855000,
-      "output_token_price_per_m": 4200000,
+      "input_token_price_per_m": 647400,
+      "output_token_price_per_m": 3150000,
       "cached_input_token_price_per_m": 150000
     },
     {
@@ -274,8 +274,8 @@
       ],
       "routable": true,
       "input_token_price_per_m": 1000000,
-      "output_token_price_per_m": 3400000,
-      "cached_input_token_price_per_m": 130800
+      "output_token_price_per_m": 3525000,
+      "cached_input_token_price_per_m": 94300
     },
     {
       "display_name": "GLM 5.3 Flash",
@@ -317,8 +317,8 @@
         "top_logprobs"
       ],
       "routable": true,
-      "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 500000,
+      "input_token_price_per_m": 160000,
+      "output_token_price_per_m": 450000,
       "cached_input_token_price_per_m": 50000
     },
     {
@@ -365,10 +365,10 @@
       ],
       "routable": true,
       "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 500000,
+      "output_token_price_per_m": 800000,
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-01T18:29:19Z",
   "model_count": 8
 }

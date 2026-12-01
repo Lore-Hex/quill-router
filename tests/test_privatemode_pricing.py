@@ -86,12 +86,7 @@ def test_confidential_privatemode_has_only_reviewed_priced_credits_routes():
     assert catalog.PROVIDERS["privatemode"].provider_e2ee is True
     assert catalog.PROVIDERS["privatemode"].supports_byok is False
     manifest = json.loads(privatemode.MANIFEST_PATH.read_text(encoding="utf-8"))
-    from trusted_router.provider_contracts import OPERATOR_HELD_PROVIDER_MODELS
-
-    routable = {
-        row["id"] for row in manifest["models"]
-        if row.get("routable") is not False and ("privatemode", row["id"]) not in OPERATOR_HELD_PROVIDER_MODELS
-    }
+    routable = {row["id"] for row in manifest["models"] if row.get("routable") is not False}
     built = catalog_vehicles.registry_endpoints()
     for model_id, upstream_id in privatemode.UPSTREAM_ID_MAP.items():
         routes = [

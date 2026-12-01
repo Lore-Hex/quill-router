@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-01T18:29:19Z",
   "price_scale": "microdollars_per_million",
   "model_count": 23,
   "models": [
@@ -103,7 +103,7 @@
         "chat/completions"
       ],
       "input_token_price_per_m": 90000,
-      "output_token_price_per_m": 280000,
+      "output_token_price_per_m": 270000,
       "input_modalities": [
         "text",
         "image",
@@ -525,7 +525,7 @@
       ],
       "input_token_price_per_m": 140000,
       "output_token_price_per_m": 290000,
-      "cached_input_token_price_per_m": 30000,
+      "cached_input_token_price_per_m": 24000,
       "routable": true,
       "max_output_tokens": 131072
     },

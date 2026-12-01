@@ -118,10 +118,10 @@
   },
   "boundless": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Boundless",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "boundless"
   },
@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 15,
     "name": "Chutes",
     "privacy": "Confidential + ZDR",
-    "route_count": 28,
+    "route_count": 30,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -226,28 +226,28 @@
   },
   "decisionmodelsio": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 3,
     "name": "Decision Models (Global)",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio"
   },
   "decisionmodelsio-eu": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 4,
     "name": "Decision Models (EU)",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "decisionmodelsio-eu"
   },
   "deepinfra": {
     "card_version": 2,
-    "model_count": 77,
+    "model_count": 75,
     "name": "DeepInfra",
     "privacy": "Policy documented",
-    "route_count": 153,
+    "route_count": 149,
     "route_mode": "Prepaid + BYOK",
     "slug": "deepinfra"
   },
@@ -334,19 +334,19 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 48,
+    "model_count": 47,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 55,
+    "route_count": 54,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
   "google-ai-studio": {
     "card_version": 2,
-    "model_count": 20,
+    "model_count": 19,
     "name": "Google AI Studio",
     "privacy": "Policy documented",
-    "route_count": 38,
+    "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "google-ai-studio"
   },
@@ -361,10 +361,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 10,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 7,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -658,10 +658,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 7,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -739,10 +739,10 @@
   },
   "privatemode": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 7,
     "name": "Privatemode",
     "privacy": "Confidential + ZDR",
-    "route_count": 4,
+    "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "privatemode"
   },
@@ -847,10 +847,10 @@
   },
   "siliconflow": {
     "card_version": 2,
-    "model_count": 57,
+    "model_count": 55,
     "name": "SiliconFlow",
     "privacy": "Policy documented",
-    "route_count": 113,
+    "route_count": 109,
     "route_mode": "Prepaid + BYOK",
     "slug": "siliconflow"
   },
@@ -955,10 +955,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 57,
+    "model_count": 54,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 106,
+    "route_count": 100,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },

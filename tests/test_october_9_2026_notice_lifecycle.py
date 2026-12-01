@@ -50,6 +50,10 @@ class Case:
 
 
 _CASES = [
+    Case("deepinfra", "sao10k/l3.1-70b-euryale-v2.2", "Sao10K/L3.1-70B-Euryale-v2.2",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct-turbo"),
+    Case("deepinfra", "sao10k/l3-8b-lunaris-v1-turbo", "Sao10K/L3-8B-Lunaris-v1-Turbo",
+         datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/meta-llama-3.1-8b-instruct-turbo"),
     Case("deepinfra", "ibm-granite/granite-4.2-8b", "ibm-granite/granite-4.2-8b",
          datetime(2026, 12, 3, tzinfo=UTC), "qwen/qwen3.5-9b"),
     Case("deepinfra", "nvidia/nemotron-content-safety-3.5", "nvidia/Nemotron-Content-Safety-3.5",

@@ -215,21 +215,21 @@
       "upstream_id": "gpt-5.6-sol",
       "created": 1782228018,
       "routable": true,
-      "input_token_price_per_m": 4000000,
-      "output_token_price_per_m": 20000000,
-      "cached_input_token_price_per_m": 400000,
+      "input_token_price_per_m": 5000000,
+      "output_token_price_per_m": 30000000,
+      "cached_input_token_price_per_m": 500000,
       "price_tiers": [
         {
           "max_prompt_tokens": 272000,
-          "input_token_price_per_m": 4000000,
-          "output_token_price_per_m": 20000000,
-          "cached_input_token_price_per_m": 400000
+          "input_token_price_per_m": 5000000,
+          "output_token_price_per_m": 30000000,
+          "cached_input_token_price_per_m": 500000
         },
         {
           "max_prompt_tokens": null,
-          "input_token_price_per_m": 8000000,
-          "output_token_price_per_m": 30000000,
-          "cached_input_token_price_per_m": 800000
+          "input_token_price_per_m": 10000000,
+          "output_token_price_per_m": 45000000,
+          "cached_input_token_price_per_m": 1000000
         }
       ]
     },
@@ -1241,7 +1241,7 @@
     }
   ],
   "source": "https://api.openai.com/v1/models",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-01T18:29:19Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }

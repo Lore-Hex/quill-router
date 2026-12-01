@@ -504,12 +504,34 @@ def test_gateway_rollout_role_has_no_key_secret_or_identity_write() -> None:
     lists = re.findall(r"^\s+Action\s*=\s*\[(.*?)\]", policy, re.MULTILINE | re.DOTALL)
     assert len(lists) == policy.count("Effect ") == policy.count("Sid ")
     actions = {action for body in lists for action in re.findall(r'"([^"]+)"', body)}
-    assert {action for action in actions if action.startswith("kms:")} == {"kms:DescribeKey", "kms:GetKeyPolicy"}
+    assert {action for action in actions if action.startswith("kms:")} == {
+        "kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"}
+    # ListGrants only on the two TLS cache key copies, never the bootstrap keys.
+    tls = code[code.index('Sid      = "ReadTlsCacheKeyPolicies"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"]' in tls
+    assert "Resource = local.gateway_tls_cache_keys" in tls
+    # ...and that local is exactly the two copies of the one recorded key.
+    keys = code[code.index("  gateway_tls_cache_keys = [") :].split("\n  ]\n", 1)[0]
+    assert keys == (
+        "  gateway_tls_cache_keys = [\n"
+        '    for region in ["eu-west-1", "eu-west-3"] :\n'
+        '    "arn:aws:kms:${region}:${local.aws_account_id}:key/mrk-1e7e58415672499ba5b418da9ad86ee9"'
+    )
+    assert policy.count("kms:ListGrants") == 1
     assert {action for action in actions if action.startswith("iam:")} == {"iam:PassRole", "iam:GetInstanceProfile"}
     assert not {action for action in actions if action.startswith(("secretsmanager:", "route53:", "sts:"))}
     assert not {action for action in actions if "*" in action}
     assert "autoscaling:UpdateAutoScalingGroup" not in actions and "ec2:ModifyLaunchTemplate" not in actions
     channel = code[code.index('Sid      = "OpenOwnSessionDataChannel"') :].split("\n      },\n", 1)[0]
     assert 'Action   = ["ssmmessages:OpenDataChannel"]' in channel
-    assert ':session/*"]' in channel
+    assert 'Resource = [for region in local.gateway_rollout_regions : "arn:aws:ssm:${region}:${local.aws_account_id}:session/*"]' in channel
     assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in channel
+    # ResumeSession, likewise only on sessions this principal started; no
+    # other session-level SSM action (TerminateSession, SendCommand, ...).
+    resume = code[code.index('Sid      = "ResumeOwnSession"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["ssm:ResumeSession"]' in resume
+    assert 'Resource = [for region in local.gateway_rollout_regions : "arn:aws:ssm:${region}:${local.aws_account_id}:session/*"]' in resume
+    assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in resume
+    assert policy.count("ssm:ResumeSession") == 1
+    assert {action for action in actions if action.startswith("ssm:")} == {
+        "ssm:DescribeInstanceInformation", "ssm:StartSession", "ssm:ResumeSession"}

@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for DeepInfra models whose live /v1/openai/models feed is ahead of the shared snapshot. Verified against https://api.deepinfra.com/v1/openai/models on 2026-06-20. DeepInfra uses mixed-case upstream author/model IDs, so the enclave preserves upstream_id verbatim for this provider.",
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-01T18:29:19Z",
   "model_count": 132,
   "models": [
     {
@@ -2500,6 +2500,8 @@
       "status": 1,
       "id": "sao10k/l3-8b-lunaris-v1-turbo",
       "upstream_id": "Sao10K/L3-8B-Lunaris-v1-Turbo",
+      "retirement_at": "2026-12-01T00:00:00Z",
+      "replacement_model_id": "meta-llama/meta-llama-3.1-8b-instruct-turbo",
       "context_length": 8192,
       "max_output_tokens": 8192,
       "input_token_price_per_m": 40000,
@@ -2509,7 +2511,9 @@
         "json-mode"
       ],
       "limits_source": "placeholder",
-      "missing_since": "2026-11-30"
+      "missing_since": "2026-11-30",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Sao10K/L3.1-70B-Euryale-v2.2",
@@ -2527,6 +2531,8 @@
       "status": 1,
       "id": "sao10k/l3.1-70b-euryale-v2.2",
       "upstream_id": "Sao10K/L3.1-70B-Euryale-v2.2",
+      "retirement_at": "2026-12-01T00:00:00Z",
+      "replacement_model_id": "meta-llama/llama-3.3-70b-instruct-turbo",
       "context_length": 131072,
       "max_output_tokens": 131072,
       "input_token_price_per_m": 850000,
@@ -2536,7 +2542,9 @@
         "json-mode"
       ],
       "limits_source": "placeholder",
-      "missing_since": "2026-11-30"
+      "missing_since": "2026-11-30",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "stepfun-ai/Step-3.7-Flash",
