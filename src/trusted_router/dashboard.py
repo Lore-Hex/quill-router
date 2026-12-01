@@ -1579,15 +1579,17 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/deepseek-harness": PublicPage(
         template="public/deepseek_harness_docs.html",
         title="DeepSeek Harness with TrustedRouter: setup and models",
-        description="Add TrustedRouter to DeepSeek Harness as a custom model API, choose DeepSeek V4.1 Flash or a ZDR, EU or E2E pool, and set it up in the app or config.",
+        description="Add TrustedRouter to DeepSeek Harness as a custom model API, choose DeepSeek V4.1 Flash or a ZDR, E2E or EU pool, and set it up in the app or config.",
         faq_items=(
             ("How do I use TrustedRouter in DeepSeek Harness?",
              "Open Settings, Models, Add model provider, and choose Custom model API. Enter the "
              "Provider ID trustedrouter, the base URL https://api.trustedrouter.com/v1, the "
              "OpenAI Chat Completions protocol and a TrustedRouter key, then fetch models."),
             ("Which providers serve DeepSeek through TrustedRouter?",
-             "A specific model ID can be served by any provider on its model page. To limit "
-             "who sees a prompt, select trustedrouter/zdr, trustedrouter/eu or trustedrouter/e2e."),
+             "A specific model ID can be served by any provider on its model page. To keep that "
+             "model and limit who sees a prompt, set provider.min_privacy, for example zdr or e2e. "
+             "The trustedrouter/zdr and trustedrouter/e2e pools also restrict providers, but they "
+             "choose the model too, so they may not answer with DeepSeek."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -3410,10 +3412,10 @@ def public_page_html(
         ) if page_key == "llm-gateway-pricing" else (),
         extra_context=(
             (opencode_context() | gateway_cost_context())
-            if page_key in {"docs/opencode", "docs/opencode-deepseek"}
+            if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
-            if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs", "docs/deepseek-harness"}
+            if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
             else decide_page_context() if page_key == "docs/decide"
             else _green_tokens_context() if page_key == "green-tokens"
             else token_index_context() if page_key == "index"

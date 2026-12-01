@@ -1,5 +1,7 @@
 {% extends "public/_base.html" %}
-{% from "public/_agent_guide_macros.html" import route_range %}
+{% from "public/_agent_guide_macros.html" import pong_check, route_range %}
+{% set dsh_model = opencode_model %}
+{% set dsh_pools = opencode_aliases|selectattr("model.id", "in", ["trustedrouter/zdr", "trustedrouter/e2e"])|list %}
 {% block body_attributes %}data-docs-code{% endblock %}
 {% block body %}
 <div class="content-document" data-content-toc>
@@ -12,7 +14,7 @@
 <li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
 <li>In DeepSeek Harness, open <strong>Settings → Models</strong>, choose <strong>Add model provider</strong>, then switch the card to <strong>Custom model API</strong>.</li>
 <li>Enter the Provider ID <code>trustedrouter</code>, the base URL <code>{{ api_base_url }}</code>, the API protocol <strong>OpenAI Chat Completions</strong>, and your key. The Provider ID can't be changed later.</li>
-<li>Under <strong>Models</strong>, choose <strong>Fetch available models</strong>, tick the models you want, and choose <strong>Update list</strong>. Start with <code>deepseek/deepseek-v4.1-flash</code> and one of the routing pools below.</li>
+<li>Under <strong>Models</strong>, choose <strong>Fetch available models</strong>, tick the models you want, and choose <strong>Update list</strong>. {% if dsh_model %}Start with <code>{{ dsh_model.id }}</code>, and add a routing pool below if you want TrustedRouter to choose the model.{% else %}Choose models from the <a href="/models">catalog</a>.{% endif %}</li>
 <li>Save, then pick a TrustedRouter model in the model picker. It becomes the default for new sessions.</li>
 </ol>
 </section>
@@ -25,33 +27,29 @@
         apiKeyEnv: TRUSTEDROUTER_API_KEY
         api: openai-completions
         baseURL: {{ api_base_url }}
-        models:
-          - id: deepseek/deepseek-v4.1-flash
-          - id: trustedrouter/eu
-          - id: trustedrouter/zdr
-          - id: trustedrouter/e2e</code></pre>
+        models:{% if dsh_model %}
+          - id: {{ dsh_model.id }}{% endif %}{% for row in dsh_pools %}
+          - id: {{ row.model.id }}{% endfor %}
+          - id: trustedrouter/eu</code></pre>
 <p>Set <code>TRUSTEDROUTER_API_KEY</code> in the environment that runs DeepSeek Harness. <code>apiKeyEnv</code> names the variable, so the key never enters the file. DeepSeek Harness reads the file again on the next request, so nothing needs a restart. See DeepSeek Harness's <a href="https://github.com/deepseek-ai/deepseek-harness/blob/main/docs/user/guide/providers.md">model configuration guide</a> for images, reasoning levels and request settings.</p>
-<p>To check the key and model before starting a session:</p>
-<pre data-example="curl"><code>curl {{ api_base_url }}/chat/completions \
-  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"Reply with PONG only."}],"max_tokens":16}'</code></pre>
+{% if dsh_model %}<p>To check the key and model before starting a session:</p>
+{{ pong_check(api_base_url, dsh_model) }}
+<p>A 200 response means the key and model work. The reply text can be empty when the model spends the small token budget on reasoning.</p>{% endif %}
 </section>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/deepseek/deepseek-v4.1-flash"><code>deepseek/deepseek-v4.1-flash</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>DeepSeek V4.1 Flash with tool calls and a 1,048,576-token context, from any catalog provider that serves it.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Pins an EU-focused provider set.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Restricted to providers with cited zero-retention terms.</td></tr>
-<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes to providers running their own confidential compute with end-to-end encryption.</td></tr>
+{% if dsh_model %}<tr data-model="{{ dsh_model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/{{ dsh_model.id }}"><code>{{ dsh_model.id }}</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>{{ opencode_model_name }} with {{ "{:,}".format(dsh_model.context_length) }} context tokens, from any catalog provider that serves it.</td></tr>
+{% endif %}{% for row in dsh_pools %}<tr data-alias="{{ row.model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>{{ row.model.id }}</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>{{ row.policy }}</td></tr>
+{% endfor %}<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Prefers EU-focused and privacy-forward routes. A preference, not a data-residency guarantee; see <a href="/eu">Europe-focused routing</a>.</td></tr>
 </tbody></table></div>
-<p>A specific model ID, such as <code>deepseek/deepseek-v4.1-flash</code>, can be served by any provider listed on its <a href="/models/deepseek/deepseek-v4.1-flash">model page</a>. If a prompt must stay with certain operators or regions, use a pool above, or read <a href="/who-can-see-your-data">who can see your data</a> to choose.</p>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider, so a request can be answered by a model other than DeepSeek. A specific model ID{% if dsh_model %}, such as <code>{{ dsh_model.id }}</code>,{% endif %} stays on that model but can be served by any provider on its model page. To keep a specific model and limit who sees a prompt, the API's <code>provider.min_privacy</code> request field (for example <code>zdr</code> or <code>e2e</code>) filters providers; read <a href="/who-can-see-your-data">who can see your data</a> to choose. For EU work, the regional base URL is <code>https://api-europe-west4.quillrouter.com/v1</code>, and strict residency needs an approved provider list.</p>
 </section>
 {% if cost_guide.route_count %}<section class="content-section" id="price"><h2>What DeepSeek through TrustedRouter costs</h2>
 {{ route_range(cost_guide) }}
 <p>See <a href="/llm-gateway-pricing">gateway fees and a monthly workload</a>.</p>
 </section>{% endif %}
 <section class="content-section" id="mobile"><h2>DSH Go on a phone</h2>
-<p>DSH Go runs DeepSeek Harness on the phone or connects to a DeepSeek Harness host. Model providers belong to that DeepSeek Harness, so add TrustedRouter there with the steps above.</p>
+<p>DSH Go is a community-built Android app, not made by DeepSeek. It runs DeepSeek Harness on the phone or connects to a DeepSeek Harness host. Model providers belong to that DeepSeek Harness, so add TrustedRouter there with the steps above.</p>
 </section>
 <section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
 <ul>
