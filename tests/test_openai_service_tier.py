@@ -8,7 +8,7 @@ from fastapi.testclient import TestClient
 
 from scripts.pricing.parsers.openai import parse as parse_openai_pricing
 from tests.pinned_manifests import OPENAI_GPT_4O_MINI, OPENAI_GPT_5_6_SOL, serve_manifest_rows
-from trusted_router.catalog import endpoint_for_id
+from trusted_router.catalog import effective_endpoint, endpoint_for_id
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import token_cost_microdollars
@@ -117,6 +117,12 @@ def test_priority_authorization_uses_only_openai_and_reserves_priority_price() -
 def test_priority_settlement_bills_actual_returned_tier() -> None:
     client, key = _client_and_key()
 
+    # Authorization locks the tariff at the wall clock, so the expected
+    # Standard-tier price is the catalog entry with the announced price
+    # schedule applied at that instant (effective_endpoint), not the raw
+    # manifest row: GPT-5.6 Sol's Standard tier leaves its promotion at
+    # OPENAI_GPT56_SOL_STANDARD_PRICING_EFFECTIVE_AT.
+    priced_at = datetime.now(UTC)
     downgraded = _authorize(client, key, idempotency_key="priority-downgraded")
     default_settle = client.post(
         "/v1/internal/gateway/settle",
@@ -130,15 +136,16 @@ def test_priority_settlement_bills_actual_returned_tier() -> None:
         },
     )
     assert default_settle.status_code == 200, default_settle.text
-    endpoint = endpoint_for_id(str(downgraded["endpoint_id"]))
-    assert endpoint is not None
+    raw_endpoint = endpoint_for_id(str(downgraded["endpoint_id"]))
+    assert raw_endpoint is not None
+    endpoint = effective_endpoint(raw_endpoint, at=priced_at)
     expected_default = token_cost_microdollars(
         1_000, endpoint.prompt_price_microdollars_per_million_tokens
     ) + token_cost_microdollars(1_000, endpoint.completion_price_microdollars_per_million_tokens)
     assert default_settle.json()["data"]["cost_microdollars"] == expected_default
 
     priority = _authorize(client, key, idempotency_key="priority-served")
-    prompt, _cached, completion = _sol_fast_rates(datetime.now(UTC))
+    prompt, _cached, completion = _sol_fast_rates(priced_at)
     priority_settle = client.post(
         "/v1/internal/gateway/settle",
         json={
