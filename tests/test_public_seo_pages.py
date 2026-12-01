@@ -1416,14 +1416,14 @@ def test_model_comparison_pages_are_public(
     # rather than saying "not enough data".
     assert "not enough data" not in response.text
     assert "First token, p50" not in response.text
-    assert "MoonshotAI: Kimi K2.6 or Z.ai: GLM 5.1 faster?" not in response.text
+    assert "MoonshotAI Kimi K2.6 or Z.AI GLM 5.1 faster?" not in response.text
     assert 'href="https://aiiq.org/models/kimi-k2.6/"' in response.text
     assert "IQ 116" in response.text
     assert "/models/moonshotai/kimi-k2.6/pricing" in response.text
     assert "/models/z-ai/glm-5.1/providers" in response.text
     assert "openrouter.ai" not in response.text.lower()
-    assert "Which should I use, MoonshotAI: Kimi K2.6 or Z.ai: GLM 5.1?" in response.text
-    assert "Can I test MoonshotAI: Kimi K2.6 and Z.ai: GLM 5.1 with the same API?" in response.text
+    assert "Which should I use, MoonshotAI Kimi K2.6 or Z.AI GLM 5.1?" in response.text
+    assert "Can I test MoonshotAI Kimi K2.6 and Z.AI GLM 5.1 with the same API?" in response.text
     comparison_schema = _json_ld(response.text)
     assert "FAQPage" in json.dumps(comparison_schema)
 
@@ -1454,11 +1454,16 @@ def test_model_comparison_search_titles_surface_buyer_decision_factors() -> None
         context_length=128_000,
     )
 
-    assert _seo_comparison_title(gemma, gpt_oss) == (
+    untimed: dict[str, object] = {"both_timed": False}
+    timed: dict[str, object] = {"both_timed": True}
+    assert _seo_comparison_title(gemma, gpt_oss, untimed) == (
+        "Google Gemma 4 31B vs OpenAI gpt-oss-120b: Price & Context"
+    )
+    assert _seo_comparison_title(gemma, gpt_oss, timed) == (
         "Google Gemma 4 31B vs OpenAI gpt-oss-120b: Price & Speed"
     )
-    assert _seo_comparison_title(deepseek, nemotron) == (
-        "DeepSeek V4 Flash 0423 vs NVIDIA Nemotron 3 Ultra"
+    assert _seo_comparison_title(deepseek, nemotron, untimed) == (
+        "DeepSeek V4 Flash 0423 vs NVIDIA Nemotron 3 Ultra Pricing"
     )
 
 
@@ -1497,7 +1502,8 @@ def test_model_comparison_meta_description_leads_with_generated_verdict(
     assert match is not None
     description = html_lib.unescape(match.group(1))
     assert "Kimi K2.6" in description
-    assert "lower listed price for a 50/50 mix of input and output tokens" in description
+    assert "lower price per 1M input + 1M output tokens" in description
+    assert "speed" not in description
     assert "compare current API pricing" not in description
     assert len(description) <= 160
 

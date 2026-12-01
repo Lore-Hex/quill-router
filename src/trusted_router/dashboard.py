@@ -156,6 +156,7 @@ from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
 from trusted_router.seo_meta import (
+    SEO_DESCRIPTION_MAX_LENGTH,
     SEO_TITLE_MAX_LENGTH,
     provider_link_rel,
     seo_meta_description,
@@ -2870,55 +2871,50 @@ def _comparison_model_name(model: Model) -> str:
 
 
 def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
-    display = _comparison_model_name if (left.id, right.id) in _FEATURED_COMPARISON_PAIRS else _hero_model_name
-    return display(left), display(right)
+    if (left.id, right.id) not in _FEATURED_COMPARISON_PAIRS:
+        return _hero_model_name(left), _hero_model_name(right)
+    left_name, right_name = _comparison_model_name(left), _comparison_model_name(right)
+    # "NVIDIA X vs NVIDIA Y" names the publisher once.
+    publisher = left_name.removesuffix(_hero_model_name(left)).strip()
+    if publisher and right_name.startswith(f"{publisher} "):
+        right_name = right_name.removeprefix(f"{publisher} ")
+    return left_name, right_name
 
 
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     pair = (left.id, right.id)
     if pair not in _FEATURED_COMPARISON_PAIRS:
-        return f"{comparison['summary']} Compare price, speed, context, and privacy.".strip()
+        compared = "price, speed, context, and privacy" if comparison.get("both_timed") else "price, context, and privacy"
+        return f"{comparison['summary']} Compare {compared}.".strip()
 
-    first, second = _comparison_model_name(left), _comparison_model_name(right)
-    if pair in _COMPARISON_PRICE_PAIRS and comparison["left_price"] is not None and comparison["right_price"] is not None:
-        return (
-            f"{first} starts at about {comparison['left_price']} and {second} at {comparison['right_price']} "
-            "for 1M input + 1M output tokens with TrustedRouter Credits."
+    # Searchers type the bare "X vs Y": answer with both prices and both
+    # context windows, then one reason to try them here.
+    first, second = _comparison_heading_names(left, right)
+    facts = []
+    left_price, right_price = comparison.get("left_price"), comparison.get("right_price")
+    if left_price is not None and right_price is not None:
+        facts.append(f"1M in + 1M out: {first} from {left_price}, {second} from {right_price}.")
+    if left.context_length and right.context_length:
+        left_window, right_window = _compare_tokens(left.context_length), _compare_tokens(right.context_length)
+        label = "Context" if facts else f"{first} vs {second} context"
+        facts.append(
+            f"{label}: both fit {left_window} tokens." if left_window == right_window
+            else f"{label}: {left_window} vs {right_window} tokens."
         )
-
-    if not left.context_length or not right.context_length:
-        return f"{first} vs {second} on TrustedRouter."
-    if left.context_length == right.context_length:
-        if comparison.get("left_price") and comparison.get("right_price"):
-            return (
-                f"Both fit {left.context_length:,} tokens. On TrustedRouter, 1M input + 1M output tokens "
-                f"start at {comparison['left_price']} with {first} and {comparison['right_price']} with {second}."
-            )
-        return f"{first} and {second} both have a {left.context_length:,}-token context window on TrustedRouter."
-
-    lower_price_model = comparison.get("lower_price_model")
-    if lower_price_model:
-        cheaper, other = (first, second) if lower_price_model == left.id else (second, first)
-        larger, smaller = sorted((left, right), key=lambda model: model.context_length, reverse=True)
-        if larger.id == lower_price_model:
-            return (
-                f"{cheaper} fits {larger.context_length:,} tokens vs {smaller.context_length:,} for {other}. "
-                "It also has the lower starting price on TrustedRouter for a 50/50 input/output token mix."
-            )
-        lead = "For coding, " if pair == _GEMMA_CODING_PAIR else ""
-        return (
-            f"{lead}{cheaper} starts at a lower price on TrustedRouter for a 50/50 input/output token mix. "
-            f"{other} fits {larger.context_length:,} tokens vs {smaller.context_length:,}."
-        )
-
-    lead = "For coding on TrustedRouter" if pair == _GEMMA_CODING_PAIR else "On TrustedRouter"
-    return (
-        f"{lead}, {first} has a {left.context_length:,}-token context window "
-        f"and {second} has {right.context_length:,}."
+    if not facts:
+        return f"{first} vs {second} on TrustedRouter. Try both with one API key."
+    hook = (
+        "Test both on your code with one TrustedRouter key."
+        if pair == _GEMMA_CODING_PAIR else "Try both with one TrustedRouter key."
     )
+    for closing in (hook, "Try both on TrustedRouter."):
+        description = " ".join((*facts, closing))
+        if len(description) <= SEO_DESCRIPTION_MAX_LENGTH:
+            return description
+    return " ".join((facts[0], "Try both on TrustedRouter."))
 
 
-def _seo_comparison_title(left: Model, right: Model) -> str:
+def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     left_name, right_name = _comparison_heading_names(left, right)
     base = " ".join(f"{left_name} vs {right_name}".split())
     context_title_pairs = {
@@ -2931,12 +2927,13 @@ def _seo_comparison_title(left: Model, right: Model) -> str:
         if len(title) <= SEO_TITLE_MAX_LENGTH:
             return title
         return f"{base}: {left_limit}/{right_limit} context"
-    detailed_suffix = ": Price, Speed & Context"
-    compact_suffix = ": Price & Speed"
-    if len(f"{base}{detailed_suffix}") <= SEO_TITLE_MAX_LENGTH:
-        return f"{base}{detailed_suffix}"
-    if len(f"{base}{compact_suffix}") <= SEO_TITLE_MAX_LENGTH:
-        return f"{base}{compact_suffix}"
+    # Promise speed only when both models have measurements.
+    suffixes = (
+        (": Price, Speed & Context", ": Price & Speed") if comparison.get("both_timed") else (": Price & Context",)
+    ) + (" Pricing",)
+    for suffix in suffixes:
+        if len(f"{base}{suffix}") <= SEO_TITLE_MAX_LENGTH:
+            return f"{base}{suffix}"
     # Model versions and sizes distinguish the query intent. Drop boilerplate
     # before names; the search engine can choose its own display truncation.
     return base
@@ -5172,7 +5169,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
         .render(
             api_base_url=settings.api_base_url,
             site_url=f"https://{settings.trusted_domain}{site_path}",
-            title=_seo_comparison_title(left, right),
+            title=_seo_comparison_title(left, right, comparison),
             preserve_title=True,
             heading=" vs ".join(_comparison_heading_names(left, right)),
             hero_label=hero_label,
@@ -7358,6 +7355,8 @@ def _comparison_view(
         "right_uptime": right_evidence["uptime_range"],
         # Rows and FAQ answers with no measurement for either model are left out.
         "has_ttft": left_measured is not None or right_measured is not None,
+        # Titles and descriptions promise a speed comparison only when both are timed.
+        "both_timed": left_measured is not None and right_measured is not None,
         "has_throughput": bool(left_evidence["has_throughput"] or right_evidence["has_throughput"]),
         "has_uptime": bool(left_evidence["has_uptime"] or right_evidence["has_uptime"]),
         # Route evidence for both models, reused by _comparison_board.
@@ -7660,6 +7659,8 @@ def _model_comparison_faq_items(
     comparison: Mapping[str, object],
 ) -> tuple[tuple[str, str], ...]:
     items: list[tuple[str, str]] = []
+    names = (_comparison_model_name(left), _comparison_model_name(right))
+    left_name, right_name = names
     if comparison["summary"]:
         answer = str(comparison["summary"])
         if (left.id, right.id) == _GEMMA_CODING_PAIR:
@@ -7667,9 +7668,8 @@ def _model_comparison_faq_items(
                 " With one TrustedRouter API key, give each model the same coding task. "
                 "Check whether its patch passes your tests and its tool calls succeed."
             )
-        items.append((f"Which should I use, {left.name} or {right.name}?", answer))
+        items.append((f"Which should I use, {left_name} or {right_name}?", answer))
 
-    names = (_comparison_model_name(left), _comparison_model_name(right))
     prices = [
         (name, price)
         for name, price in zip(names, (comparison["left_price"], comparison["right_price"]), strict=True)
@@ -7677,18 +7677,18 @@ def _model_comparison_faq_items(
     ]
     if prices:
         question = (
-            f"How much does {prices[0][0]} cost with Credits?" if len(prices) == 1
-            else f"Is {left.name} or {right.name} cheaper?"
+            f"How much does {prices[0][0]} cost on TrustedRouter?" if len(prices) == 1
+            else f"Is {left_name} or {right_name} cheaper?"
         )
         costs = " and ".join(f"{price} for {name}" for name, price in prices)
         items.append((
             question,
-            f"At the lowest listed Credits rates, one million input tokens plus one million output tokens cost about {costs}.",
+            f"At the lowest listed TrustedRouter rates, 1M input + 1M output tokens cost about {costs}.",
         ))
     evidence = cast(tuple[Mapping[str, object], Mapping[str, object]], comparison["evidence"])
     timings = [
-        (model.name, item["fastest_ttft_ms"])
-        for model, item in zip((left, right), evidence, strict=True)
+        (name, item["fastest_ttft_ms"])
+        for name, item in zip(names, evidence, strict=True)
         if item["fastest_ttft_ms"] is not None
     ]
     if len(timings) == 1:
@@ -7700,10 +7700,10 @@ def _model_comparison_faq_items(
     elif timings:
         results = " and ".join(f"{ms} ms for {name}" for name, ms in timings)
         items.append((
-            f"Is {left.name} or {right.name} faster?",
+            f"Is {left_name} or {right_name} faster?",
             f"Across recently sampled routes, the lowest median time to the first token was {results}.",
         ))
-    items.append((f"Can I test {left.name} and {right.name} with the same API?", _same_api_answer(left, right)))
+    items.append((f"Can I test {left_name} and {right_name} with the same API?", _same_api_answer(left, right)))
     return tuple(items)
 
 
@@ -7760,17 +7760,22 @@ def _comparison_summary(
     notes: list[str] = []
     if left_routes and right_routes and left_total > 0 and right_total > 0:
         if left_total == right_total:
-            notes.append("At their lowest listed Credits rates, both models cost the same for a 50/50 mix of input and output tokens.")
+            notes.append("Both models cost the same per 1M input + 1M output tokens.")
         else:
             advantages[0 if left_total < right_total else 1].append(
-                "the lower listed price for a 50/50 mix of input and output tokens"
+                "the lower price per 1M input + 1M output tokens"
             )
     if left_routes != right_routes:
-        advantages[0 if left_routes > right_routes else 1].append("more routes available with Credits")
+        # Provider fallback needs a second route; one route against none is
+        # only the option to pay through TrustedRouter.
+        advantages[0 if left_routes > right_routes else 1].append(
+            "more providers to fall back on" if max(left_routes, right_routes) > 1
+            else "a route you can pay for with TrustedRouter credits"
+        )
     elif left_routes == 1:
-        notes.append("Each model has one route available with Credits.")
+        notes.append("Each model is served by one provider.")
     elif left_routes:
-        notes.append(f"Each model has {left_routes} routes available with Credits.")
+        notes.append(f"Each model is served by {_count_word(left_routes)} providers, so requests can fall back.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
             notes.append(f"Both have a {left.context_length:,}-token context window.")
