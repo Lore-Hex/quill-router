@@ -22,6 +22,31 @@ def test_comparison_description_uses_current_context_limits(left_limit: int, rig
     assert len(description) <= 160
 
 
+@pytest.mark.parametrize("cheaper_id", ["qwen/qwen3.5-122b-a10b", "tencent/hy4-preview", None])
+def test_context_description_tracks_the_lower_priced_model(cheaper_id: str | None) -> None:
+    left = replace(MODELS["qwen/qwen3.5-122b-a10b"], context_length=500_000)
+    right = replace(MODELS["tencent/hy4-preview"], context_length=250_000)
+    description = _seo_comparison_description(left, right, {"lower_price_model": cheaper_id})
+    assert "500,000" in description and "250,000" in description
+    if cheaper_id == left.id:
+        assert "Qwen3.5-122B-A10B fits 500,000 tokens vs 250,000 for Tencent Hy4 Preview" in description
+        assert "It also has the lower starting price" in description
+    elif cheaper_id == right.id:
+        assert "Tencent Hy4 Preview has the lower starting price" in description
+        assert "Qwen3.5-122B-A10B fits 500,000 tokens vs 250,000" in description
+    else:
+        assert "lower starting price" not in description
+
+
+def test_equal_context_description_pairs_each_starting_price_with_its_model() -> None:
+    left = replace(MODELS["deepseek/deepseek-v4.1-flash"], context_length=250_000)
+    right = replace(MODELS["nvidia/nemotron-3.5-super-vl"], context_length=250_000)
+    description = _seo_comparison_description(left, right, {"left_price": "$1.30", "right_price": "$0.72"})
+    assert "Both fit 250,000 tokens" in description
+    assert "1M input + 1M output tokens" in description
+    assert "$1.30 with DeepSeek V4.1 Flash and $0.72 with Nemotron 3.5 Super VL" in description
+
+
 def test_summary_groups_all_advantages_under_one_model_name() -> None:
     left = replace(MODELS["z-ai/glm-5.3"], name="Alpha", context_length=200_000)
     right = replace(left, name="Beta", context_length=100_000)

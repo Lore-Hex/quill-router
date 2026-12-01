@@ -2829,6 +2829,8 @@ def _provider_hero_figures(
     return figures
 
 
+_GEMMA_CODING_PAIR = ("google/gemma-4-31b-it", "openai/gpt-oss-120b")
+
 _COMPARISON_PRICE_NAMES = {
     ("nvidia/nemotron-3-ultra-550b-a55b", "nvidia/nemotron-3.5-lightning"): ("Nemotron 3 Ultra", "Nemotron 3.5 Lightning"),
     ("nvidia/nemotron-3-ultra-550b-a55b", "z-ai/glm-5.3-flash"): ("Nemotron 3 Ultra", "GLM 5.3 Flash"),
@@ -2844,7 +2846,7 @@ _COMPARISON_WINDOW_NAMES = {
     ("openai/gpt-oss-120b", "qwen/qwen-3-8-max"): ("gpt-oss-120b", "Qwen 3.8 Max"),
     ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"): ("gpt-oss-120b", "Qwen3.8 27B"),
     ("qwen/qwen3.8-27b", "thinkingmachines/inkling"): ("Qwen3.8 27B", "Thinking Machines Inkling"),
-    ("google/gemma-4-31b-it", "openai/gpt-oss-120b"): ("Gemma 4 31B", "gpt-oss-120b"),
+    _GEMMA_CODING_PAIR: ("Gemma 4 31B", "gpt-oss-120b"),
 }
 
 
@@ -2866,8 +2868,29 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
     if not left.context_length or not right.context_length:
         return f"{first} vs {second} on TrustedRouter."
     if left.context_length == right.context_length:
+        if comparison.get("left_price") and comparison.get("right_price"):
+            return (
+                f"Both fit {left.context_length:,} tokens. On TrustedRouter, 1M input + 1M output tokens "
+                f"start at {comparison['left_price']} with {first} and {comparison['right_price']} with {second}."
+            )
         return f"{first} and {second} both have a {left.context_length:,}-token context window on TrustedRouter."
-    lead = "For coding on TrustedRouter" if pair == ("google/gemma-4-31b-it", "openai/gpt-oss-120b") else "On TrustedRouter"
+
+    lower_price_model = comparison.get("lower_price_model")
+    if lower_price_model:
+        cheaper, other = (first, second) if lower_price_model == left.id else (second, first)
+        larger, smaller = sorted((left, right), key=lambda model: model.context_length, reverse=True)
+        if larger.id == lower_price_model:
+            return (
+                f"{cheaper} fits {larger.context_length:,} tokens vs {smaller.context_length:,} for {other}. "
+                "It also has the lower starting price on TrustedRouter for a 50/50 input/output token mix."
+            )
+        lead = "For coding, " if pair == _GEMMA_CODING_PAIR else ""
+        return (
+            f"{lead}{cheaper} has the lower starting price on TrustedRouter for a 50/50 input/output token mix. "
+            f"{other} fits {larger.context_length:,} tokens vs {smaller.context_length:,}."
+        )
+
+    lead = "For coding on TrustedRouter" if pair == _GEMMA_CODING_PAIR else "On TrustedRouter"
     return (
         f"{lead}, {first} has a {left.context_length:,}-token context window "
         f"and {second} has {right.context_length:,}."
@@ -7271,6 +7294,9 @@ def _comparison_view(
         if route is not None else 0
         for route in priced_routes
     )
+    lower_price_model = None
+    if left_total and right_total and left_total != right_total:
+        lower_price_model = left.id if left_total < right_total else right.id
     left_routes = len(_credits_endpoints(endpoints_for_model(left.id)))
     right_routes = len(_credits_endpoints(endpoints_for_model(right.id)))
     left_evidence = _model_route_evidence(left, test_mode=test_mode)
@@ -7289,6 +7315,7 @@ def _comparison_view(
             right_measured=right_measured,
         ),
         "priced_routes": priced_routes,
+        "lower_price_model": lower_price_model,
         "left_price": _compare_dollars(left_total) if left_total else None,
         "right_price": _compare_dollars(right_total) if right_total else None,
         "left_routes": left_routes,
@@ -7610,7 +7637,13 @@ def _model_comparison_faq_items(
 ) -> tuple[tuple[str, str], ...]:
     items: list[tuple[str, str]] = []
     if comparison["summary"]:
-        items.append((f"Which should I use, {left.name} or {right.name}?", str(comparison["summary"])))
+        answer = str(comparison["summary"])
+        if (left.id, right.id) == _GEMMA_CODING_PAIR:
+            answer += (
+                " With one TrustedRouter API key, give each model the same coding task. "
+                "Check whether its patch passes your tests and its tool calls succeed."
+            )
+        items.append((f"Which should I use, {left.name} or {right.name}?", answer))
 
     names = (_hero_model_name(left), _hero_model_name(right))
     prices = [
