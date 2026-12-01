@@ -19,9 +19,9 @@
       "upstream_id": "deepseek-v4-flash-0731",
       "created": 1786376637,
       "routable": true,
-      "input_token_price_per_m": 457548,
-      "output_token_price_per_m": 915096,
-      "cached_input_token_price_per_m": 91510
+      "input_token_price_per_m": 458094,
+      "output_token_price_per_m": 916188,
+      "cached_input_token_price_per_m": 91619
     },
     {
       "display_name": "gemma-4-26b-a4b-it",
@@ -41,8 +41,8 @@
       "upstream_id": "gemma-4-26b-a4b-it",
       "created": 1777469299,
       "routable": true,
-      "input_token_price_per_m": 285968,
-      "output_token_price_per_m": 571935
+      "input_token_price_per_m": 286309,
+      "output_token_price_per_m": 572618
     },
     {
       "display_name": "llama-3.3-70b-instruct",
@@ -62,8 +62,8 @@
       "upstream_id": "llama-3.3-70b-instruct",
       "created": 1736258559,
       "routable": true,
-      "input_token_price_per_m": 1029483,
-      "output_token_price_per_m": 1029483
+      "input_token_price_per_m": 1030712,
+      "output_token_price_per_m": 1030712
     },
     {
       "display_name": "mistral-medium-3.5-128b",
@@ -83,8 +83,8 @@
       "upstream_id": "mistral-medium-3.5-128b",
       "created": 1778158991,
       "routable": true,
-      "input_token_price_per_m": 1715805,
-      "output_token_price_per_m": 8579025
+      "input_token_price_per_m": 1717853,
+      "output_token_price_per_m": 8589263
     },
     {
       "display_name": "mistral-small-3.2-24b-instruct-2506",
@@ -104,8 +104,8 @@
       "upstream_id": "mistral-small-3.2-24b-instruct-2506",
       "created": 1755006551,
       "routable": true,
-      "input_token_price_per_m": 171581,
-      "output_token_price_per_m": 400355
+      "input_token_price_per_m": 171786,
+      "output_token_price_per_m": 400833
     },
     {
       "display_name": "pixtral-12b-2409",
@@ -148,8 +148,8 @@
       "upstream_id": "gpt-oss-120b",
       "created": 1755093042,
       "routable": true,
-      "input_token_price_per_m": 171581,
-      "output_token_price_per_m": 686322
+      "input_token_price_per_m": 171786,
+      "output_token_price_per_m": 687141
     },
     {
       "display_name": "qwen3-235b-a22b-instruct-2507",
@@ -169,8 +169,8 @@
       "upstream_id": "qwen3-235b-a22b-instruct-2507",
       "created": 1754049528,
       "routable": true,
-      "input_token_price_per_m": 857903,
-      "output_token_price_per_m": 2573708
+      "input_token_price_per_m": 858927,
+      "output_token_price_per_m": 2576779
     },
     {
       "display_name": "qwen3-coder-30b-a3b-instruct",
@@ -213,8 +213,8 @@
       "upstream_id": "qwen3.5-397b-a17b",
       "created": 1773394870,
       "routable": true,
-      "input_token_price_per_m": 686322,
-      "output_token_price_per_m": 4117932
+      "input_token_price_per_m": 687141,
+      "output_token_price_per_m": 4122846
     },
     {
       "display_name": "qwen3.6-35b-a3b",
@@ -234,8 +234,8 @@
       "upstream_id": "qwen3.6-35b-a3b",
       "created": 1778158991,
       "routable": true,
-      "input_token_price_per_m": 285968,
-      "output_token_price_per_m": 1715805
+      "input_token_price_per_m": 286309,
+      "output_token_price_per_m": 1717853
     },
     {
       "display_name": "glm-5.2",
@@ -265,7 +265,7 @@
   ],
   "source": "https://api.scaleway.ai/v1/models",
   "pricing_source": "https://api.scaleway.com/product-catalog/v2alpha1/public-catalog/products",
-  "generated_at": "2026-12-01T13:28:29Z",
+  "generated_at": "2026-12-01T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }
