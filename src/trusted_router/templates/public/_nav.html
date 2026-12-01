@@ -16,7 +16,13 @@
   <button type="button" class="search" data-open-search aria-haspopup="dialog"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><span><span class="search-name">Search 600+ models</span><span aria-hidden="true"><span class="search-verb">Search </span><span class="search-count">600+ </span><span class="search-noun">models</span></span></span> <kbd>⌘K</kbd></button>
   {% endif %}
   <nav id="homepage-nav" aria-label="Main navigation"><a href="/models">Models</a><a href="/chat">Chat</a><a href="/pricing">Pricing</a><a href="/trust">Trust</a><a href="/docs">Docs</a><a class="homepage-status" data-homepage-status href="/status"><span class="homepage-status-dot" aria-hidden="true"></span><span>Status</span></a></nav>
+  {% if nav_signup_cta %}
+  {# Pages whose hero has no button (model comparisons): the header carries the
+     one orange sign-up button. It opens the same dialog, which also signs in. #}
+  <button type="button" class="signin button button-primary nav-signup" data-action="open-signin" data-signin-mode="signup" data-catalog-cta>Start building</button>
+  {% else %}
   <button type="button" class="signin button button-primary" data-action="open-signin">Sign in</button>
+  {% endif %}
   <button class="menu" type="button" aria-label="Menu" aria-expanded="false" aria-controls="homepage-nav"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg><span>Menu</span></button>
 </header></div>
 {% if not catalog_header_search %}

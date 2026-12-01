@@ -1,11 +1,10 @@
 const { expect, test } = require("@playwright/test");
 
-// Catalog pages (model, comparison, provider) carry one page-specific sign-up
+// Catalog pages (model section, provider) carry one page-specific sign-up
 // call to action in the hero. It must be the first thing a phone shows below
 // the header, and it must open the shared dialog in sign-up mode.
 const PAGES = [
   { family: "model section", path: "/models/moonshotai/kimi-k3/pricing", label: null, pitch: /^Try Kimi K3 on us\. One key/ },
-  { family: "comparison", path: "/compare/models/moonshotai/kimi-k3/vs/z-ai/glm-5.3", hero: ".compare-hero", lead: ".compare-lead", label: null, pitch: /One API key runs both\.$/ },
   { family: "provider", path: "/providers/tinfoil", hero: ".pd-hero", lead: ".pd-lead", label: null, pitch: /^Try Tinfoil on us\. One key/ },
 ];
 
@@ -83,6 +82,32 @@ for (const { viewport, firstRow } of [
 
     const box = await page.locator(firstRow).boundingBox();
     expect(box.y + box.height).toBeLessThanOrEqual(viewport.height);
+  });
+}
+
+// Comparison pages have no hero button: the header's orange Start building is
+// the page's sign-up button. Phones show the short Practical read, laptops the
+// full sentence.
+for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1440, height: 900 }]) {
+  test(`comparison header Start building opens sign-up at ${viewport.width}px`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
+    await page.goto("/compare/models/moonshotai/kimi-k3/vs/z-ai/glm-5.3");
+
+    const hero = page.locator(".compare-hero");
+    await expect(hero.locator("button")).toHaveCount(0);
+    const phone = viewport.width <= 700;
+    await expect(hero.locator(".compare-verdict-short")).toBeVisible({ visible: phone });
+    await expect(hero.locator(".compare-verdict-full")).toBeVisible({ visible: !phone });
+    await expect(hero.locator(".compare-verdict-full")).toHaveText(/One API key runs both\.$/);
+
+    const cta = page.locator(".trnav [data-catalog-cta]");
+    await expect(cta).toHaveText("Start building");
+    await expect(cta).toBeVisible();
+    await cta.click();
+    const dialog = page.locator("#signinModal");
+    await expect(dialog).toBeVisible();
+    await expect(dialog).toHaveAttribute("data-mode", "signup");
   });
 }
 
