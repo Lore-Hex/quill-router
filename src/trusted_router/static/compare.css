@@ -79,6 +79,9 @@
 .compare-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .compare-section-head h2 { margin: 0; }
 .compare-note { margin: 16px 0 0; color: var(--tr-color-text-secondary); font-size: 15px; line-height: 1.55; }
+/* The note closes its section, so it adds no space of its own: every gap
+   between sections is the section padding alone. */
+.public-wrap .compare-section > .compare-note { margin-bottom: 0; }
 
 
 /* Two-item comparison table. Same shape as pattern A in the shared table
@@ -311,7 +314,10 @@
   .compare-band .compare-band-lead { display: none; }
   .compare-cta .btn.primary { width: 100%; justify-content: center; }
   .compare-cta-note { width: 100%; text-align: center; }
-  .compare-section { padding-bottom: 44px; }
+  /* Phones have short screens: tighter gaps between sections. */
+  .compare-section { padding-bottom: 24px; }
+  /* Overview, Pricing, Providers do not fit one line in a column: one per line. */
+  .compare-links { flex-direction: column; gap: 6px; }
   .public-wrap .compare-section > p { font-size: 16px; }
   .compare-faq summary { font-size: 16px; padding: 14px 0; }
   .compare-faq details p { font-size: 15px; }
