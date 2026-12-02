@@ -31,6 +31,7 @@ MANIFEST_PATH = (
     / "morph.json"
 )
 _NATIVE_TO_MODEL_ID = {
+    "morph-ergo": "amazon/ergo",
     "morph-glm52-744b": "z-ai/glm-5.2",
     "morph-qwen35-397b": "qwen/qwen3.5-397b-a17b",
     "morph-qwen36-27b": "qwen/qwen3.6-27b",
@@ -46,6 +47,7 @@ UPSTREAM_ID_MAP = {
     model_id: native_id for native_id, model_id in _NATIVE_TO_MODEL_ID.items()
 }
 _CONTEXT_LENGTHS = {
+    "morph-ergo": 1_048_576,
     "morph-glm52-744b": 1_048_576,
     "morph-qwen35-397b": 262_144,
     "morph-qwen36-27b": 131_072,
@@ -89,15 +91,15 @@ def fetch() -> ProviderPricingResult:
         payload = response.json()
 
     rows = payload.get("data") if isinstance(payload, dict) else payload
-    live_ids = {
-        row.get("id")
+    live_rows = {
+        row["id"]: row
         for row in rows
         if isinstance(row, dict) and isinstance(row.get("id"), str)
-    } if isinstance(rows, list) else set()
+    } if isinstance(rows, list) else {}
     discovered: dict[str, dict[str, Any]] = {}
     prices = {}
     for native_id, model_id in _NATIVE_TO_MODEL_ID.items():
-        if native_id not in live_ids or model_id not in pricing.prices:
+        if native_id not in live_rows or model_id not in pricing.prices:
             continue
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, native_id)
         discovered[model_id] = {
@@ -107,6 +109,11 @@ def fetch() -> ProviderPricingResult:
             "context_length": _CONTEXT_LENGTHS[native_id],
             "endpoints": ["chat/completions"],
         }
+        if native_id == "morph-ergo":
+            discovered[model_id].update(display_name="Amazon Ergo", max_output_tokens=131_072)
+            parameters = live_rows[native_id].get("supported_parameters")
+            if isinstance(parameters, list):
+                discovered[model_id]["supported_parameters"] = [p for p in parameters if isinstance(p, str)]
         prices[model_id] = pricing.prices[model_id]
 
     _DISCOVERED_MANIFEST_ROWS = discovered
