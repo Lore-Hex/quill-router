@@ -182,12 +182,14 @@ locals {
     "trustedrouter-arcee-api-key",
     "trustedrouter-inception-api-key",
     "trustedrouter-zero-g-api-key",
+    "trustedrouter-tencentcloud-pricing-api-credential",
   ]
 
   # The secrets the workflow runs `gcloud secrets describe` on before reading
   # them, which takes secretmanager.secrets.get as well.
   ci_prices_described_secret_ids = [
     "trustedrouter-zero-g-api-key",
+    "trustedrouter-tencentcloud-pricing-api-credential",
   ]
 }
 
@@ -304,6 +306,23 @@ resource "google_storage_bucket_iam_member" "ci_probe_baseline_bucket" {
 
 # --- prices ----------------------------------------------------------------
 
+# Read-only Tencent Cloud CAM credential for TokenHub DescribeModelList, as
+# JSON {"SecretId": ..., "SecretKey": ...}. The container is managed here so
+# the CI bindings below apply before the operator adds the first version by
+# hand; the workflow keeps the documentation path until a version exists.
+resource "google_secret_manager_secret" "tencentcloud_pricing_api_credential" {
+  project   = local.gcp_project_id
+  secret_id = "trustedrouter-tencentcloud-pricing-api-credential"
+
+  replication {
+    auto {}
+  }
+
+  lifecycle {
+    prevent_destroy = true
+  }
+}
+
 resource "google_secret_manager_secret_iam_member" "ci_prices_secret" {
   for_each = toset(local.ci_prices_secret_ids)
 
@@ -311,6 +330,9 @@ resource "google_secret_manager_secret_iam_member" "ci_prices_secret" {
   secret_id = each.key
   role      = "roles/secretmanager.secretAccessor"
   member    = google_service_account.ci_tier["prices"].member
+
+  # The Tencent pricing credential's container is created in this config.
+  depends_on = [google_secret_manager_secret.tencentcloud_pricing_api_credential]
 }
 
 resource "google_secret_manager_secret_iam_member" "ci_prices_described_secret" {
@@ -320,4 +342,7 @@ resource "google_secret_manager_secret_iam_member" "ci_prices_described_secret" 
   secret_id = each.key
   role      = "roles/secretmanager.viewer"
   member    = google_service_account.ci_tier["prices"].member
+
+  # The Tencent pricing credential's container is created in this config.
+  depends_on = [google_secret_manager_secret.tencentcloud_pricing_api_credential]
 }
