@@ -153,6 +153,7 @@ locals {
     "trustedrouter-hixtube-api-key",
     "trustedrouter-muna-api-key",
     "trustedrouter-negbeta-api-key",
+    "trustedrouter-lyber-api-key",
     "trustedrouter-coralbricks-api-key",
     "trustedrouter-boundless-api-key",
     "trustedrouter-zro-api-key",
