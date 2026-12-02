@@ -212,24 +212,40 @@ def test_the_balancer_writes_the_proxy_line() -> None:
     # the live setting (Lore-Hex/quill-cloud-proxy#977); this pins the source
     # that setting is applied from. Exactly one setting in the block, so a
     # second or conditional one cannot hide behind the first.
-    proxy = resource(source(), "google_compute_target_tcp_proxy", "gateway")
+    text = source()
+    proxy = resource(text, "google_compute_target_tcp_proxy", "gateway")
     assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["PROXY_V1"]
-    # And nothing that keeps the written setting from being the applied one:
+    # And nothing that keeps the written setting from being the applied one.
     # uncommented() strips # lines only, so a block comment around the line
-    # would still match above while Terraform applied the default, NONE; and
-    # an ignored change would leave whatever production holds.
-    raw = GATEWAY_LB.read_text(encoding="utf-8")
-    assert "/*" not in raw and "*/" not in raw
-    assert "ignore_changes" not in source()
+    # would still match above while Terraform applied the default, NONE: the
+    # file's configuration has no block comment (a # comment may still name a
+    # glob). And the proxy ignores no change, which would leave whatever
+    # production holds; other resources in the file may, as step 3 of the
+    # note plans for the backend service's capacity.
+    assert "/*" not in text and "*/" not in text
+    assert "ignore_changes" not in proxy
 
 
 def test_the_health_check_carries_no_proxy_line() -> None:
     # A health check has a proxy_header of its own, separate from the proxy's.
     # The liveness port answers plain HTTP and does not read a PROXY line, so
     # a probe that began with one would fail, every backend would go
-    # unhealthy, and the balancer would have nowhere to send.
+    # unhealthy, and the balancer would have nowhere to send. The setting is
+    # left out altogether (the default is NONE): writing NONE fails here too.
     check = resource(source(), "google_compute_health_check", "gateway")
     assert "proxy_header" not in check
+
+
+def test_nothing_overrides_these_files() -> None:
+    # Terraform merges an override file over the blocks it names, and reads
+    # JSON configuration beside the .tf files. Either could set the proxy's
+    # header back, ignore a change to it, put a PROXY line on the health
+    # check or declare a second proxy, and the scans in this file would not
+    # see it: they read *.tf and look for the resources' dotted addresses.
+    # This root has neither kind of file.
+    infra = ROOT / "infra"
+    assert sorted(path.name for path in infra.glob("*override.tf")) == []
+    assert sorted(path.name for path in infra.glob("*.tf.json")) == []
 
 
 def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:
