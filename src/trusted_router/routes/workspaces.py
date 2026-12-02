@@ -20,6 +20,8 @@ from trusted_router.types import ErrorType
 
 MAX_WORKSPACE_MEMBER_MUTATIONS = 100
 MAX_WORKSPACE_MEMBER_IDENTIFIER_LENGTH = 320
+# Shared with the console rename form so both paths enforce one limit.
+MAX_WORKSPACE_NAME = 120
 
 
 def register_workspace_routes(router: APIRouter) -> None:
@@ -45,10 +47,12 @@ def register_workspace_routes(router: APIRouter) -> None:
         if principal.user is None:
             raise api_error(403, "User auth is required to create workspaces", ErrorType.FORBIDDEN)
         body = await json_body(request)
+        raw_name = body.get("name")
+        name = "Workspace" if raw_name is None or raw_name == "" else _workspace_name(raw_name)
         workspace = await run_in_threadpool(
             STORE.create_workspace,
             principal.user.id,
-            str(body.get("name") or "Workspace"),
+            name,
             # Starter credit belongs to the account's first workspace only.
             trial_credit_microdollars=0,
         )
@@ -84,7 +88,7 @@ def register_workspace_routes(router: APIRouter) -> None:
             )
         if "name" in body:
             updated = await run_in_threadpool(
-                STORE.update_workspace, workspace.id, name=str(body["name"])
+                STORE.update_workspace, workspace.id, name=_workspace_name(body["name"])
             )
             if updated is None:
                 raise api_error(404, "Resource not found", ErrorType.NOT_FOUND)
@@ -133,6 +137,17 @@ def register_workspace_routes(router: APIRouter) -> None:
         def add_members() -> dict[str, Any]:
             # Store reads and writes: worker thread, not the event loop.
             _require_managed_workspace(id, principal)
+            # Re-adding the owner's address with another role would overwrite
+            # the owner membership and lock the owner out of their workspace.
+            owner_ids = _owner_user_ids(id)
+            for email in normalized_emails:
+                user = STORE.find_user_by_email(email)
+                if user is not None and user.id in owner_ids:
+                    raise api_error(
+                        400,
+                        "The workspace owner's membership cannot be changed",
+                        ErrorType.BAD_REQUEST,
+                    )
             # add_members intentionally creates a user record for an unknown email.
             # Preflight the whole batch so a closed gate cannot partially add the
             # existing members before discovering a new-account invite later.
@@ -177,6 +192,17 @@ def register_workspace_routes(router: APIRouter) -> None:
 
         def remove_members() -> None:
             _require_managed_workspace(id, principal)
+            # Identifiers may be user ids or emails; resolve both before
+            # deciding, so an admin cannot remove the owner by either form.
+            owner_ids = _owner_user_ids(id)
+            for identifier in normalized_user_ids:
+                user = STORE.find_user_by_email(identifier) if "@" in identifier else None
+                if identifier in owner_ids or (user is not None and user.id in owner_ids):
+                    raise api_error(
+                        400,
+                        "The workspace owner cannot be removed",
+                        ErrorType.BAD_REQUEST,
+                    )
             STORE.remove_members(id, normalized_user_ids)
 
         await run_in_threadpool(remove_members)
@@ -189,6 +215,33 @@ def register_workspace_routes(router: APIRouter) -> None:
     )
     def organization_members(principal: ManagementPrincipal) -> dict[str, list[dict[str, Any]]]:
         return {"data": [member_shape(m) for m in STORE.list_members(principal.workspace.id)]}
+
+
+def _workspace_name(value: object) -> str:
+    """Validate a workspace name from an API body.
+
+    The value is stored and shown in the console switcher and OAuth consent
+    page, so it must be a real, bounded string, not any JSON value coerced
+    with str().
+    """
+    if not isinstance(value, str):
+        raise api_error(400, "name must be a string", ErrorType.BAD_REQUEST)
+    cleaned = value.strip()
+    if not cleaned:
+        raise api_error(400, "name must not be blank", ErrorType.BAD_REQUEST)
+    if len(cleaned) > MAX_WORKSPACE_NAME:
+        raise api_error(
+            400,
+            f"name may be at most {MAX_WORKSPACE_NAME} characters",
+            ErrorType.BAD_REQUEST,
+        )
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise api_error(400, "name must not contain control characters", ErrorType.BAD_REQUEST)
+    return cleaned
+
+
+def _owner_user_ids(workspace_id: str) -> set[str]:
+    return {m.user_id for m in STORE.list_members(workspace_id) if m.role == "owner"}
 
 
 def _require_managed_workspace(workspace_id: str, principal: Principal) -> Any:
