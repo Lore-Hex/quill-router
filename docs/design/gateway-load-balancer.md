@@ -129,6 +129,28 @@ version, which asked for either order:
   `proxy_header` must not go back to `NONE` while a release that reads lines
   serves.
 
+What the gateway change and its rollout have to hold to:
+
+- **Exactly one line.** The gateway consumes one line and then expects TLS.
+  The balancer does not strip a line the caller sends after its own, so a
+  parser that accepted a second line would believe the caller's.
+- **`PROXY UNKNOWN`.** The balancer sends it when it does not know the
+  caller's address. The gateway then charges the peer, as it does today.
+- **Every path, not this one header.** Once a release reads lines, any other
+  route from Google's proxy ranges to a gateway's 443 that does not write the
+  line reopens the hole: a second proxy on this backend service, or a second
+  balancer over the same groups. `tests/test_gateway_lb_terraform.py` keeps
+  this file the only place that reaches the groups, the backend service or
+  the proxy.
+- **The switch takes time to spread.** After `PROXY_V1` is applied, the dark
+  path has to be seen failing, repeatedly and for several minutes, before the
+  first gateway that reads lines serves.
+- **Rollback after the cutover.** A region rolled back to an image from before
+  this change closes every connection from the balancer while its liveness
+  check stays healthy, so the balancer keeps sending to it. That is harmless
+  while dark. The cutover (step 4) waits until the image a rollback would
+  restore also reads the line.
+
 This is a change to the measured image.
 
 ## Step 3: the deploy tooling and the reconciler

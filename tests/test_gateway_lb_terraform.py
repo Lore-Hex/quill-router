@@ -67,7 +67,16 @@ def group_entries(text: str) -> list[str]:
     return [line.strip() for line in match.group(1).splitlines() if line.strip()]
 
 
-GROUP_REFERENCES = ("quill-enclave-mig", "gateway_groups", "google_compute_region_instance_group.gateway")
+# The gateway groups by name, this file's map and lookup, and the backend
+# service and proxy themselves: a second proxy on the same backend service
+# would be a second path to the gateways with its own PROXY header setting.
+GROUP_REFERENCES = (
+    "quill-enclave-mig",
+    "gateway_groups",
+    "google_compute_region_instance_group.gateway",
+    "google_compute_backend_service.gateway",
+    "google_compute_target_tcp_proxy.gateway",
+)
 
 
 def others_naming_the_groups(files: dict[str, str]) -> set[str]:
@@ -184,9 +193,9 @@ def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
     # the one a rollout waits out. The groups are named here and nowhere else:
     # not by name, and not through this file's map or its lookup, which is how
     # a second balancer over the same groups would naturally be written.
-    assert others_naming_the_groups(
-        {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
-    ) == set()
+    files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
+    assert GATEWAY_LB.name in files and len(files) > 1
+    assert others_naming_the_groups(files) == set()
 
 
 def test_no_proxy_line_until_the_gateway_reads_one() -> None:
@@ -246,10 +255,12 @@ def test_the_checks_find_what_they_guard_against() -> None:
             "by_lookup.tf": second % "data.google_compute_region_instance_group.gateway",
             "by_map.tf": second % "local.gateway_groups",
             "by_name.tf": '  group = "regions/us-west1/instanceGroups/quill-enclave-mig-uswest1"\n',
+            "second_proxy.tf": "  backend_service = google_compute_backend_service.gateway.id\n",
+            "second_listener.tf": "  target = google_compute_target_tcp_proxy.gateway.id\n",
             "in_a_comment.tf": "# quill-enclave-mig-us is described in gateway_lb.tf\n",
             "unrelated.tf": 'resource "google_compute_firewall" "y" {\n}\n',
         }
-    ) == {"by_lookup.tf", "by_map.tf", "by_name.tf"}
+    ) == {"by_lookup.tf", "by_map.tf", "by_name.tf", "second_listener.tf", "second_proxy.tf"}
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'
