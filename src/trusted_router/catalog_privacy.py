@@ -30,7 +30,12 @@ from trusted_router.catalog_data import (
     model_vendor_provider_slugs,
 )
 from trusted_router.managed_retention import managed_retention_policy
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_MODEL_ID,
+    maple_gateway_regions,
+    maple_managed_endpoint,
+)
 from trusted_router.wafer_policy import wafer_zdr_support
 
 
@@ -78,8 +83,18 @@ def provider_privacy_tier(provider: Provider) -> int:
 def _model_provider_privacy_override(
     model_id: str, provider_slug: str
 ) -> ModelProviderPrivacyOverride | None:
-    if provider_slug == "maple" and model_id != MAPLE_MODEL_ID:
-        return _unqualified_maple_privacy()
+    if provider_slug == "maple":
+        if model_id != MAPLE_MODEL_ID and not maple_gateway_regions(model_id):
+            return _unqualified_maple_privacy()
+        if model_id == MAPLE_ERGO_MODEL_ID:
+            return ModelProviderPrivacyOverride(
+                privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
+                stores_content=False, provider_zero_data_retention=True,
+                provider_policy="Managed API requests use Maple Transport V2. The measured gateway "
+                "accepts only the reproduced Maple front that pins the dedicated Ergo worker. "
+                "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
+                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/issues/970",
+            )
     override = _MODEL_PROVIDER_PRIVACY_OVERRIDES.get(
         (model_id, provider_slug)
     ) or _MODEL_PROVIDER_PRIVACY_OVERRIDES.get((model_id, "*"))
@@ -115,9 +130,8 @@ def _unqualified_maple_privacy() -> ModelProviderPrivacyOverride:
 def _endpoint_privacy_override(
     endpoint: ModelEndpoint,
 ) -> ModelProviderPrivacyOverride | None:
-    if endpoint.provider == "maple" and (
-        endpoint.model_id != MAPLE_MODEL_ID or endpoint.upstream_id != MAPLE_NATIVE_ID
-        or endpoint.usage_type != "Credits"
+    if endpoint.provider == "maple" and not maple_managed_endpoint(
+        endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
     ):
         return _unqualified_maple_privacy()
     retention = managed_retention_policy(
