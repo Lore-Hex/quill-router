@@ -9,6 +9,27 @@ from trusted_router.acquisition import log_browser_funnel_event
 from trusted_router.catalog import MODELS, PROVIDERS
 
 
+class PageClickDetails(BaseModel):
+    """Labels from the shared click tracker in dashboard.ts; never link text or queries."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    section: Literal["site_menu", "header", "body", "footer"]
+    kind: Literal["sign_in", "link", "outside_link", "same_page", "copy", "expand", "button"]
+    destination_path: str | None = Field(default=None, max_length=300, pattern=r"^/[A-Za-z0-9._~%/-]*$")
+    destination_host: str | None = Field(
+        default=None, max_length=253, pattern=r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$",
+    )
+
+    @model_validator(mode="after")
+    def destination_matches_kind(self) -> Self:
+        if self.destination_path is not None and self.kind != "link":
+            raise ValueError("Only a same-site link has a destination path")
+        if self.destination_host is not None and self.kind != "outside_link":
+            raise ValueError("Only an outside link has a destination host")
+        return self
+
+
 class CatalogEventDetails(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -57,6 +78,7 @@ class MarketingEventRequest(BaseModel):
         "home.cta_clicked.hero",
         "home.cta_clicked.migration",
         "home.cta_clicked.closing",
+        "page.clicked",
         "landing_viewed",
         "landing_engaged",
         "sign_in_opened",
@@ -68,6 +90,7 @@ class MarketingEventRequest(BaseModel):
         "onboarding_call_failed",
     ]
     catalog: CatalogEventDetails | None = None
+    click: PageClickDetails | None = None
     attempt_id: UUID4 | None = None
     http_status: int | None = Field(default=None, ge=0, le=599, strict=True)
     elapsed_ms: int | None = Field(default=None, ge=0, le=120_000, strict=True)
@@ -79,7 +102,13 @@ class MarketingEventRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_event(self) -> Self:
-        details = self.model_dump(exclude={"event", "catalog"}, exclude_none=True)
+        details = self.model_dump(exclude={"event", "catalog", "click"}, exclude_none=True)
+        if (self.event == "page.clicked") != (self.click is not None):
+            raise ValueError("Click details belong to page.clicked only")
+        if self.event == "page.clicked":
+            if details or self.catalog is not None:
+                raise ValueError("Invalid click event metadata")
+            return self
         if self.event.startswith("models."):
             required = {
                 "models.search_used": set(), "models.search_zero_results": set(),
@@ -125,5 +154,6 @@ def register_acquisition_routes(router: APIRouter) -> None:
             http_status=body.http_status, elapsed_ms=body.elapsed_ms,
             failure_reason=body.failure_reason, finish_reason=body.finish_reason,
             catalog=body.catalog.model_dump(exclude_none=True) if body.catalog else None,
+            click=body.click.model_dump(exclude_none=True) if body.click else None,
         )
         return Response(status_code=204)

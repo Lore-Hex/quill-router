@@ -59,6 +59,17 @@ that sent the event. `landing_path` remains the original campaign landing;
 `signup_path` is the page where sign-up started. Missing page referrers and
 historical events without `page_path` export as `(unknown)`, never as the
 campaign landing. Page paths use the exporter's existing privacy filters.
+Sign-in opens and mode switches carry `page_path` too, and every browser event
+carries `device_category` (desktop, mobile, tablet or unknown, from the user
+agent; the user agent itself is never kept).
+
+`acquisition.page.clicked` comes from one shared click tracker in
+`frontend/src/dashboard.ts` on every page that loads it. It records only fixed
+labels: `click_section` (site_menu, header, body, footer), `click_kind`
+(sign_in, link, outside_link, same_page, copy, expand, button), and for links
+`destination_path` (exported as a page name) or `destination_host`. Never link
+text, queries or fragments. Clicks inside dialogs are skipped, and one page view
+sends at most 30 clicks.
 
 `public.page_view` is a server-request metric and is deliberately labeled
 `measurement_tier=server_request`. Paid-landing reports should use

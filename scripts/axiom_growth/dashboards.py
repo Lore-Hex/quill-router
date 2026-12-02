@@ -55,8 +55,9 @@ USAGE=snapshot('growth.daily_usage')+FILTER
 # Console-only columns may not exist in the dataset yet; Axiom cannot carry a column_ifexists
 # default through arg_max, so they are grouping keys (stable per event_id) instead.
 EVENTS=f"""['{DATASET}'] | where event startswith 'acquisition.'
-| extend device_category=tostring(column_ifexists('device_category','')), reward_action=tostring(column_ifexists('reward_action',''))
-| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action
+| extend device_category=tostring(column_ifexists('device_category','')), reward_action=tostring(column_ifexists('reward_action','')), page_path=tostring(column_ifexists('page_path',''))
+| extend click_section=tostring(column_ifexists('click_section','')), click_kind=tostring(column_ifexists('click_kind','')), destination_path=tostring(column_ifexists('destination_path','')), destination_host=tostring(column_ifexists('destination_host',''))
+| summarize arg_max(exported_at, _time, event, anonymous_fingerprint, account_fingerprint, workspace_fingerprint, utm_source, utm_medium, utm_campaign, creative_id, landing_path, referrer_domain, customer_domain, amount_microdollars) by event_id, device_category, reward_action, page_path, click_section, click_kind, destination_path, destination_host
 """+FILTER
 FRESH=f"['{DATASET}'] | where event == 'growth.sync_completed' | summarize arg_max(_time, observed_through) | project Latest_export=todatetime(_time), Observed_through=todatetime(observed_through) | extend Minutes_behind=datetime_diff('minute',now(),Observed_through) | extend Status=iff(isnull(Observed_through) or Minutes_behind>15,'STALE: refresh delayed','Automatic refresh every 5 minutes')"
 REWARD_STAGES=(
@@ -73,6 +74,21 @@ CONSOLE_EVENTS=EVENTS+f"""| where event in ({', '.join(repr(e) for e,_ in REWARD
 | extend device_category=iff(isempty(device_category),'unknown',device_category), internal_tagged=({INTERNAL_TAG})
 """
 CUSTOMER_CONSOLE=CONSOLE_EVENTS+"| where not(internal_tagged)\n"
+# The page the visitor was on, not landing_path. Device type and the sign-in page are recorded
+# from 2026-12 on; older rows show as unknown.
+PAGES_QUERY=EVENTS+f"""| where event in ('acquisition.landing_viewed','acquisition.landing_engaged','acquisition.sign_in_opened') and not({INTERNAL_TAG})
+| extend device_category=iff(isempty(device_category),'unknown',device_category), page_path=iff(isempty(page_path),'(unknown)',page_path)
+| summarize Visitors=dcountif(anonymous_fingerprint,event=='acquisition.landing_viewed'), Engaged=dcountif(anonymous_fingerprint,event=='acquisition.landing_engaged'), Sign_in_openers=dcountif(anonymous_fingerprint,event=='acquisition.sign_in_opened') by page_path, device_category
+| extend Sign_in_openers_per_100_engaged=iff(Engaged>0,round(100.0*Sign_in_openers/Engaged,1),real(null))
+| sort by Visitors desc | take 200
+"""
+# Shared click tracker (dashboard.ts). Destination is a page name for same-site links and a
+# host for outside links. Clicks are recorded from 2026-12 on.
+CLICKS_QUERY=EVENTS+f"""| where event=='acquisition.page.clicked' and not({INTERNAL_TAG})
+| extend device_category=iff(isempty(device_category),'unknown',device_category), page_path=iff(isempty(page_path),'(unknown)',page_path), Destination=case(isnotempty(destination_path),destination_path,isnotempty(destination_host),destination_host,'')
+| summarize Clickers=dcount(anonymous_fingerprint), Clicks=count() by page_path, click_section, click_kind, Destination, device_category
+| sort by Clickers desc | take 300
+"""
 DEVICE_QUERY=CUSTOMER_CONSOLE+"""| where event=='acquisition.console_api_keys_viewed' and isnotempty(account_fingerprint)
 | summarize Desktop=countif(device_category=='desktop'), Mobile=countif(device_category=='mobile'), Tablet=countif(device_category=='tablet'), Unknown=countif(device_category=='unknown'), Views=count() by account_fingerprint
 | extend Device_group=case(Desktop>0 and Mobile==0 and Tablet==0 and Unknown==0,'Desktop only',Mobile>0 and Desktop==0 and Tablet==0 and Unknown==0,'Mobile only',Tablet>0 and Desktop==0 and Mobile==0 and Unknown==0,'Tablet only',Unknown>0 and Desktop==0 and Mobile==0 and Tablet==0,'Unknown only','Multiple categories')
@@ -226,6 +242,8 @@ def build():
         ('Onboarding experiment: exposed accounts, not assigned visitors','Table',experiment_query(),12),
         ('First source versus latest tagged source','Table',JOURNEY+' | summarize Visitors=count(), Signups=countif(has_signup), Activated=countif(active_after_signup), Purchasers=countif(paid_after_signup) by first_source, last_source, first_touch_basis | sort by Signups desc | take 40',12),
         ('Content carried by each conversion event','Table',EVENTS+" | where event in ('acquisition.signup_completed','acquisition.first_successful_api_call','acquisition.credit_purchase_completed') | summarize Visitors=dcount(anonymous_fingerprint), Events=count() by event, landing_path, utm_source, utm_campaign | sort by Visitors desc | take 60",12),
+        ('Pages by device: visitors, engaged and sign-in opens on that page','Table',PAGES_QUERY,12),
+        ('Clicks by page, section and destination','Table',CLICKS_QUERY,12),
         ('Referring domains','Table',by_dimension('referrer_domain'),12),
         ('Tag and content coverage','Table',JOURNEY+" | summarize Journeys=count(), Known_source=countif(utm_source!='(unknown)'), Named_campaign=countif(isnotempty(utm_campaign)), Known_landing=countif(landing_path !in ('(other)','(unknown)')), Stored_first_touch=countif(first_touch_basis=='stored_cookie') | extend Tagged_campaign_pct=round(100.0*Named_campaign/Journeys,1), Known_landing_pct=round(100.0*Known_landing/Journeys,1)",12),
       ]),
