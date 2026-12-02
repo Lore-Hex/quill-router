@@ -62,9 +62,15 @@ Lookup fallback uses shard 0 only when no count is known, also retrying after
 10 s. After shrink, a missing selected row re-books on shard 0; after growth,
 an older count selects existing rows.
 Refunds book nothing; strict and single-shard keys still book on shard 0.
-Lifetime-capped keys are not admitted to the leased path
-(`services/fastpath_frontdoor.py` and the edge's `gwstate`), so per-shard escrow
-headroom is unaffected for the supported cohort.
+Python's own pilot admits no lifetime-capped key to the leased path
+(`services/fastpath_frontdoor.py`), so per-shard escrow headroom is unaffected
+there. The Go edge may answer a capped key that is not strict behind
+`fastpath_pilot_soft_caps` (`docs/design/fast-admission-e2-soft-caps.md`), and
+its leased charge then lands on the derived row with no hold. That rule
+answers only while every row of the key has room for ten of the request's
+holds, so a row passes its sub-budget only by what the key's edge-answered
+requests in flight go on to cost, and settlement never needs a row's limit to
+cover its usage.
 
 ## Activation and reversal
 

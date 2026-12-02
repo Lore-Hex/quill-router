@@ -759,6 +759,45 @@ Before the setting moves from `shadow` to `enforce` (§6 of the design): 20,000
 member is pinned on both nodes. The gate was taken early on 2026-11-30
 (design §6), and the setting is `enforce`.
 
+## 8. Keys with a lifetime cap
+
+A key with a lifetime cap that is not `budget_strict` is gated by the setting
+`fastpath_pilot_soft_caps`, which the edge policy carries
+(`docs/design/fast-admission-e2-soft-caps.md` §5). Absent, which is off,
+every capped key passes `key.key_cap` as before and its rows are never read.
+`shadow` composes such a key's answer for the shadow, which reads the key's
+`tr_key_limit` rows off the request path and compares; the edge still passes
+it `key.key_cap`. `enforce` reads the rows for each request (request tag
+`fastpath-read-key-cap`) and answers when every row has room for ten of the
+request's holds, with no key hold. Otherwise Python answers, and the pass
+says why: `key_cap.near` (near the cap, or past it), `key_cap.unread` (the
+read failed or ran past 300 ms), `key_cap.rows` (rows missing or not as
+Python's writers leave them), `key_cap.config_drift` (the cap changed since
+the edge read the key) or `key_cap.overflow`. A strict key with a cap passes
+`key.key_cap` under every setting.
+
+The cap is not exact for a key the edge answers: its usage can pass the cap
+by what its edge-answered requests in flight at one moment go on to cost
+(design §4.5). After that the key reads no room, the edge passes it, and
+Python answers the 402.
+
+The shadow line's `soft_cap` map counts the classes of these keys'
+decisions and its `caps` map the checks. `fastpathwatch edge` gives
+`soft_cap_compared`, `soft_cap_agree_full`,
+`soft_cap_would_admit_python_refused`, `soft_cap_near`,
+`soft_cap_would_pass`, `soft_cap_unchecked`, `soft_cap_reads`,
+`soft_cap_admits` and `soft_cap_unread`. Python's refusal of what Go would
+admit is the critical `would_admit_python_refused`; for a 402 of the cap its
+line carries the room and the need Go read.
+
+Before the setting moves from `shadow` to `enforce` (§6 of the design):
+20,000 `soft_cap_admits` with zero `soft_cap_would_admit_python_refused`,
+`soft_cap_unread` under 0.1% of `soft_cap_reads`, and the reads' p99 under
+50 ms. It moves in `rollout.sh`, a Python deploy, and from `off` only once
+the edge release that reads the member is pinned on every node: a node on an
+earlier release refuses a policy that carries it and passes everything
+(`cache.policy`).
+
 ## The way back, fastest first
 
 As §9 and decision 17 give it. Each step leaves the ones after it
@@ -781,6 +820,10 @@ untouched, and what the edge admitted settles through Python as before.
    **Strict keys only**, every workspace: `fastpath_pilot_strict_keys` back
    to `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
    every strict key `key.budget_strict` within the policy's 60 s life (§7).
+   **Capped keys only**, every workspace: `fastpath_pilot_soft_caps` back to
+   `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
+   every capped key `key.key_cap` within the policy's 60 s life, before any
+   read (§8). What it already answered settles through Python as before.
    Under the wildcard, `decide off WORKSPACE` writes an own off row,
    which wins over it; `decide status WORKSPACE` exits 0 with `via` `own`.
    Never `decide delete` an off row to undo a step under an on wildcard:

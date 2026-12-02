@@ -584,10 +584,14 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
 	if cfg.Edge.DecideShadow {
 		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
+		// The cap check's reader (docs/design/fast-admission-e2-soft-caps.md
+		// section 4.3), as the decide path's below.
+		decideShadow.Caps = s
 	}
 	if cfg.Edge.Decide {
 		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
 		decide.CacheWait = cfg.Edge.DecideCacheWait
+		decide.Caps = s
 	}
 	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,

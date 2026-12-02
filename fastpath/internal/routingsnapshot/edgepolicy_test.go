@@ -914,6 +914,106 @@ func TestTheStrictKeysModeIsOptional(t *testing.T) {
 	}
 }
 
+// softCapsMember matches a fastpath_pilot_soft_caps member, whatever its
+// value, so the tests run on a golden body with or without one.
+var softCapsMember = regexp.MustCompile(`"fastpath_pilot_soft_caps":("[^"]*"|[^,]*),`)
+
+// withSoftCaps is the body with its fastpath_pilot_soft_caps member set to
+// value (raw JSON) in its canonical place, just before
+// fastpath_pilot_strict_keys when the body carries one and before
+// fastpath_pilot_workspaces otherwise; "" removes it.
+func withSoftCaps(t *testing.T, raw []byte, value string) []byte {
+	t.Helper()
+	out := softCapsMember.ReplaceAll(raw, nil)
+	if value == "" {
+		return out
+	}
+	at := []byte(`"fastpath_pilot_strict_keys":`)
+	if !bytes.Contains(out, at) {
+		at = []byte(`"fastpath_pilot_workspaces":`)
+	}
+	if bytes.Count(out, at) != 1 {
+		t.Fatal("the golden body has no single place for fastpath_pilot_soft_caps")
+	}
+	return bytes.Replace(out, at, append([]byte(`"fastpath_pilot_soft_caps":`+value+`,`), at...), 1)
+}
+
+// TestTheSoftCapsModeIsOptional (docs/design/fast-admission-e2-soft-caps.md
+// section 5): Go ships before Python publishes the member, so a body without
+// fastpath_pilot_soft_caps parses and reads as off, the only form of off; a
+// body with it parses "shadow" and "enforce" as published, beside the strict
+// keys' member or without it, and verifies under a manifest signed for it;
+// "off", null, another string, another type and a member out of canonical
+// order are refused, as Python's parse_edge_policy refuses them.
+func TestTheSoftCapsModeIsOptional(t *testing.T) {
+	m, published := policyGolden(t)
+	raw := withSoftCaps(t, withStrictKeys(t, published, ""), "")
+	p, err := ParseEdgePolicy(raw)
+	if err != nil || p.FastpathPilotSoftCaps != nil || p.SoftCapsMode() != SoftCapsOff {
+		t.Fatalf("absent fastpath_pilot_soft_caps: %v, %+v", err, p)
+	}
+	for _, mode := range []string{SoftCapsShadow, SoftCapsEnforce} {
+		for _, strict := range []string{"", `"enforce"`} {
+			body := withSoftCaps(t, withStrictKeys(t, raw, strict), `"`+mode+`"`)
+			got, err := ParseEdgePolicy(body)
+			if err != nil || got.FastpathPilotSoftCaps == nil || got.SoftCapsMode() != mode {
+				t.Fatalf("%s beside strict %q: %v, %+v", mode, strict, err, got)
+			}
+			// Every other field is what the body said without the member,
+			// the other two key switches' modes among them.
+			if (got.StrictKeysMode() == StrictKeysEnforce) != (strict != "") || got.KeyWindowsMode() != p.KeyWindowsMode() {
+				t.Fatalf("%s moved another mode: strict %q windows %q", mode, got.StrictKeysMode(), got.KeyWindowsMode())
+			}
+			got.FastpathPilotSoftCaps, got.FastpathPilotStrictKeys = nil, nil
+			if a, b := canonical(got), canonical(p); !bytes.Equal(a, b) {
+				t.Fatalf("%s changed another field:\n%s\n%s", mode, a, b)
+			}
+		}
+	}
+	signed := withSoftCaps(t, raw, `"enforce"`)
+	s := testKeySigner(t, m)
+	verified, _, err := VerifyEdgePolicy(s.signPolicy(t, signed), []TrustedKey{goldenKey(t, m)}, signed,
+		policyOptions(m, policyIssuedAt))
+	if err != nil || verified.SoftCapsMode() != SoftCapsEnforce {
+		t.Fatalf("a signed body with fastpath_pilot_soft_caps: %v, %+v", err, verified)
+	}
+	for name, value := range map[string]string{
+		"off":             `"off"`,
+		"null":            `null`,
+		"empty":           `""`,
+		"upper case":      `"ENFORCE"`,
+		"another mode":    `"alert"`,
+		"padded":          `" shadow"`,
+		"a bool":          `true`,
+		"an integer":      `1`,
+		"an object":       `{"mode":"shadow"}`,
+		"an array":        `["shadow"]`,
+		"unknown key":     `"shadow","fastpath_pilot_soft_caps_x":"shadow"`,
+		"a factor member": `"enforce","fastpath_pilot_soft_caps_factor":10`,
+	} {
+		if got, err := ParseEdgePolicy(withSoftCaps(t, raw, value)); err == nil {
+			t.Errorf("%s: accepted as %v", name, got.SoftCapsMode())
+		}
+	}
+	// Out of canonical order: the member before fastpath_pilot_regions, and
+	// after fastpath_pilot_strict_keys.
+	at := []byte(`"fastpath_pilot_regions":`)
+	misplaced := bytes.Replace(raw, at, append([]byte(`"fastpath_pilot_soft_caps":"shadow",`), at...), 1)
+	if _, err := ParseEdgePolicy(misplaced); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("a misplaced member: %v", err)
+	}
+	at = []byte(`"fastpath_pilot_workspaces":`)
+	after := bytes.Replace(withStrictKeys(t, raw, `"shadow"`), at,
+		append([]byte(`"fastpath_pilot_soft_caps":"shadow",`), at...), 1)
+	if _, err := ParseEdgePolicy(after); err == nil || !strings.Contains(err.Error(), "canonical") {
+		t.Errorf("the member after the strict keys': %v", err)
+	}
+	// The positive control for the refusals: the same splice accepts a mode.
+	if _, err := ParseEdgePolicy(withSoftCaps(t, raw, `"shadow"`)); err != nil {
+		t.Fatalf("the refusals' control: %v", err)
+	}
+}
+
 // TestTheStreamsMemberVectors: fastpath_edge_streams as Python publishes and
 // reads it (scripts/fastpath/edge_policy_vectors.py writes
 // edge_policy_streams_v1.json; tests/test_edge_policy_publish.py holds

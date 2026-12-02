@@ -472,7 +472,29 @@ def test_the_authorize_vectors_record_only_reads_tr_key_limit() -> None:
            "federated_home": "", "app_id": "", "limit_microdollars": None, "budget_alert_only": False}
     world = {"key": key, "workspace": {"id": "ws", "billing_pause_causes": [], "federated_home": "",
                                        "deleted": False}}
-    assert vectors.stored(database, world)["key_limit_row"] == limits
+    recorded = vectors.stored(database, world)
+    assert recorded["key_limit_row"] == limits and "key_cap_rows" not in recorded
+    # A capped key that is not strict: its rows, every shard, in the columns
+    # the edge's cap check reads (docs/design/fast-admission-e2-soft-caps.md
+    # section 7), read from the same read-only mappings.
+    capped = SimpleNamespace(rows=frozen({}), typed=frozen({
+        CREDIT_BALANCE_TABLE: database.typed[CREDIT_BALANCE_TABLE],
+        KEY_LIMIT_TABLE: frozen({
+            ("kh", 1): frozen({"limit_micro": 40, "usage": 7, "byok_usage": 0, "reserved": 3, "include_byok": True}),
+            ("kh", 0): frozen({"limit_micro": 60, "usage": 0, "byok_usage": 5, "reserved": 0, "include_byok": True,
+                               "day_limit_micro": 9, "day_usage": 2,
+                               "day_start": dt.datetime(2026, 12, 2, tzinfo=dt.UTC)}),
+            ("other", 0): frozen({"limit_micro": 1}),
+        }),
+    }))
+    world = {"key": dict(key, budget_strict=False, limit_microdollars=100), "workspace": world["workspace"]}
+    recorded = vectors.stored(capped, world)
+    assert "key_limit_row" not in recorded
+    rows = recorded["key_cap_rows"]
+    assert [(row["shard"], row["limit_micro"], row["usage"], row["byok_usage"], row["reserved"]) for row in rows] == [
+        (0, 60, 0, 5, 0), (1, 40, 7, 0, 3)]
+    assert rows[0]["day_limit_micro"] == 9 and rows[0]["day_usage"] == 2 and rows[0]["day_start_us"] == 1796169600000000
+    assert rows[1]["day_limit_micro"] is None and rows[1]["day_start_us"] is None
 
 
 def test_the_orphan_replay_trace_check_only_reads() -> None:
@@ -637,6 +659,18 @@ def test_the_authorize_vectors_world_is_built_in_the_fake(monkeypatch: pytest.Mo
     _store, database = vectors.build_world(world, vectors.DEFAULT_POLICY)
     assert len(made) == 1 and database is made[0][1] and isinstance(database, FakeSpannerDatabase)
     assert any(row.get("limit_micro") == 1 for row in database.typed[KEY_LIMIT_TABLE].values())
+    # A capped key with two usage shards (docs/design/fast-admission-e2-soft-caps.md
+    # section 7): a row for each in the same fake, the cap split over them
+    # by the store's own partition, and the case's change to shard 0's
+    # counters; again never a database.
+    world = vectors._merge(vectors.DEFAULT_WORLD, {
+        "key": {"limit_microdollars": 10_000_000, "usage_shard_count": 2}, "key_limit_row": {"usage": 7},
+    })
+    _store, database = vectors.build_world(world, vectors.DEFAULT_POLICY)
+    assert len(made) == 2 and database is made[1][1] and isinstance(database, FakeSpannerDatabase)
+    rows = {shard: row for (_key, shard), row in database.typed[KEY_LIMIT_TABLE].items()}
+    assert sorted(rows) == [0, 1] and [rows[shard]["limit_micro"] for shard in (0, 1)] == [5_000_000, 5_000_000]
+    assert rows[0]["usage"] == 7 and rows[1]["usage"] == 0
 
 
 def test_the_key_window_vectors_snapshot_only_answers_its_select() -> None:
@@ -654,6 +688,65 @@ def test_the_key_window_vectors_snapshot_only_answers_its_select() -> None:
                              param_types={"kh": 0, "shard_count": 0})
     assert written_columns(vectors.SQL) == set()
     assert not any(hasattr(snapshot, name) for name in ("execute_update", "batch_update", "insert", "update"))
+
+
+def test_the_key_cap_vectors_scratch_table_is_in_memory_sqlite(monkeypatch: pytest.MonkeyPatch) -> None:
+    """scripts/fastpath/key_cap_vectors._scratch_table makes an in-memory
+    SQLite table of the key-limit table's name and inserts the case's one
+    row, limit column included: a scratch copy the generator runs Python's
+    own reserve statement on. Run with sqlite3.connect recorded: every
+    database it opens is ":memory:", it holds the row given, and the
+    statements reserve_key runs on it name the table and assign reserved
+    alone, each on a fresh copy, so the case's row is never changed."""
+    from trusted_router.storage_gcp_counter_dml import EXCLUSIVE_SCAN_HINT
+    from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+
+    vectors = _vector_script("scripts.fastpath.key_cap_vectors")
+
+    opened: list[Any] = []
+    real_connect = vectors.sqlite3.connect
+
+    def connect(database: Any, *args: Any, **kwargs: Any) -> Any:
+        opened.append(database)
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(vectors.sqlite3, "connect", connect)
+    row = {"shard": 0, "limit_micro": 100, "usage": 10, "byok_usage": 0, "reserved": 5, "include_byok": True}
+    before = dict(row)
+    connection = vectors._scratch_table(row)
+    try:
+        assert connection.execute(
+            f"SELECT limit_micro, usage, reserved FROM {KEY_LIMIT_TABLE}",  # noqa: S608 - a constant table name
+        ).fetchall() == [(100, 10, 5)]
+    finally:
+        connection.close()
+    empty = vectors._scratch_table(None)
+    try:
+        assert empty.execute(f"SELECT COUNT(*) FROM {KEY_LIMIT_TABLE}").fetchall() == [(0,)]  # noqa: S608
+    finally:
+        empty.close()
+
+    statements: list[str] = []
+    real_run = vectors._RowTransaction._run
+
+    def run(self: Any, sql: str, params: dict[str, Any]) -> Any:
+        statements.append(sql.removeprefix(EXCLUSIVE_SCAN_HINT))
+        return real_run(self, sql, params)
+
+    monkeypatch.setattr(vectors._RowTransaction, "_run", run)
+    transaction = vectors._RowTransaction(row)
+    reserve = vectors.reserve_key
+    assert reserve(transaction, vectors.PARAM_TYPES, vectors.KEY_HASH, 85, is_byok=False, shard=0) == "accepted"
+    assert reserve(transaction, vectors.PARAM_TYPES, vectors.KEY_HASH, 86, is_byok=False, shard=0) == "insufficient"
+    assert reserve(vectors._RowTransaction(None), vectors.PARAM_TYPES, vectors.KEY_HASH, 1, is_byok=False,
+                   shard=0) == "missing"
+    assert len(statements) == 5 and all(names_table(sql) for sql in statements)
+    assert sorted(len(written_columns(sql)) for sql in statements) == [0, 0, 1, 1, 1]
+    for sql in statements:
+        assert written_columns(sql) <= {"reserved"}, sql
+    assert opened and all(database == ":memory:" for database in opened)
+    assert row == before
+    assert not any(hasattr(transaction, name) for name in ("insert", "update", "insert_or_update", "batch_update"))
 
 
 def test_the_credit_stress_reads_only_its_fake(monkeypatch: pytest.MonkeyPatch) -> None:

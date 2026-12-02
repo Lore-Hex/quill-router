@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -138,10 +139,11 @@ const (
 // at_edge, as at_edge.<phase>: the body's read; the boot check, whose boot
 // is read from the store on a cache miss (a cold boot, or one past BootTTL)
 // for up to BootWait; the decide pipeline, which reads only what the edge
-// holds; and the admission after the decision (the in-flight count, an
-// enforcing windowed key's window read, the owner's admit and the insert,
-// whose passed counts of the same period, key_window.unread, budget.spent,
-// owner.* and insert.*, say which). A request the edge passes before reading its body
+// holds; and the admission after the decision (the in-flight count, a
+// capped key's cap read or an enforcing windowed key's window read, the
+// owner's admit and the insert, whose passed counts of the same period,
+// key_cap.unread, key_window.unread, budget.spent, owner.* and insert.*, say
+// which). A request the edge passes before reading its body
 // whole is never counted slow, so it has no phase.
 const (
 	SlowPhaseBody   = "body"
@@ -173,6 +175,10 @@ type DecideConfig struct {
 	// Windows reads an enforcing windowed key's tr_key_limit rows; nil
 	// passes every such key (key_window.unread).
 	Windows KeyWindowReader
+	// Caps reads a capped key's tr_key_limit rows for its cap check
+	// (docs/design/fast-admission-e2-soft-caps.md section 4.3); nil passes
+	// every such key (key_cap.unread).
+	Caps KeyCapReader
 	// Mint makes the ids the edge mints; nil funcs are gwauth's random
 	// ones. A test pins them.
 	Mint Mint
@@ -257,7 +263,8 @@ type decider struct {
 // passed by §3 reason, the forwarded passes slow at the edge (at_edge, and
 // at_edge.<phase> by the phase each spent the most time in) or in all
 // (in_all), and the window checks (windows: reads made, unread,
-// latency.<bucket>, verdict.<outcome>), and every answer (answered and
+// latency.<bucket>, verdict.<outcome>) and the cap checks (caps, the same
+// names), and every answer (answered and
 // unavailable) by where its decide row's answer came from (via: own or
 // wildcard, Decided.Via; logged as decided_via, docs/design/
 // fast-admission-widening.md section 6.1). slowOwn, not logged, counts the
@@ -295,13 +302,17 @@ type decideTally struct {
 	ticketCall, ticketWait, insertCall                  elapsedTotals
 	cacheMiss, cacheWait                                map[string]int64
 	cacheWaitTime                                       elapsedTotals
+	// caps are the cap checks' counts (checkCap): reads made, unread,
+	// latency.<bucket> and verdict.<outcome>, as windows are the window
+	// checks'.
+	caps map[string]int64
 }
 
 func newDecideTally() decideTally {
 	return decideTally{unavailable: map[string]int64{}, passed: map[string]int64{}, slow: map[string]int64{},
 		windows: map[string]int64{}, via: map[string]int64{}, tickets: map[string]int64{},
 		floatAt: map[string]int64{}, passedEnabled: map[string]int64{}, passedUnknown: map[string]int64{},
-		cacheMiss: map[string]int64{}, cacheWait: map[string]int64{}}
+		cacheMiss: map[string]int64{}, cacheWait: map[string]int64{}, caps: map[string]int64{}}
 }
 
 func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.Time, every time.Duration) *decider {
@@ -481,10 +492,24 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 			}
 		}()
 	}
-	// The Spanner calls the 200 counts: the insert, its read-back, and an
-	// enforcing windowed key's window read.
+	// The Spanner calls the 200 counts: the insert, its read-back, and a
+	// capped key's cap read or an enforcing windowed key's window read.
 	var rpcs int64
-	if d.Windows != nil {
+	if d.Cap != nil {
+		// A key with a lifetime cap is admitted only on its cap check
+		// (docs/design/fast-admission-e2-soft-caps.md section 4.3): one
+		// read of its tr_key_limit rows within the decide budget, at most
+		// WindowReadBudget; ten of the request's holds must fit the room on
+		// every row, and its enforcing windows, if it has any, are checked
+		// on the same rows. Anything but an admit passes; nothing has been
+		// admitted, so nothing is refunded, and nothing is written to the
+		// key's rows, now or on an admit.
+		c := dp.checkCap(detached, d, at, budget)
+		rpcs++
+		if reason := c.pass(); reason != "" {
+			return pass(reason)
+		}
+	} else if d.Windows != nil {
 		// Admitted only on its window check (key-windows section 4.2): one
 		// read of its tr_key_limit rows within the decide budget, at most
 		// WindowReadBudget, evaluated at the request's instant. Anything but
@@ -863,6 +888,29 @@ func (dp *decider) checkWindows(ctx context.Context, d *Decision, at, budget tim
 	return w.verdict
 }
 
+// checkCap is the decide path's cap check of a capped key's decision
+// (readCap), within the decide budget, counted: the read and its latency
+// and the cap's verdict under caps, and, for a key with enforcing windows
+// too, the windows' verdict under windows as checkWindows counts one (the
+// read itself counted once, under caps).
+func (dp *decider) checkCap(ctx context.Context, d *Decision, at, budget time.Time) capRead {
+	c := readCap(ctx, dp.cfg.Caps, d, at, budget)
+	dp.count(func(t *decideTally) {
+		if c.made {
+			t.caps["reads"]++
+			t.caps[windowLatency(c.took)]++
+		}
+		if c.verdict.Pass == keycap.PassUnread {
+			t.caps["unread"]++
+		}
+		t.caps[capOutcome(c.verdict)]++
+		if c.windows != nil && c.verdict.Admit() {
+			t.windows[windowOutcome(c.windows.verdict)]++
+		}
+	})
+	return c
+}
+
 func (dp *decider) pass(reason string) {
 	dp.count(func(t *decideTally) { t.passed[reason]++ })
 }
@@ -952,6 +1000,8 @@ type DecideCounts struct {
 	FloatAt, PassedEnabled, PassedUnknown                   map[string]int64
 	EnabledUnknown, MixDropped                              int64
 	CacheMiss, CacheWait                                    map[string]int64
+	// Caps are the cap checks' counts (decideTally's caps).
+	Caps map[string]int64
 }
 
 // DecideCounts are the counts now; zero with the decide path off.
@@ -969,7 +1019,7 @@ func (e *Edge) DecideCounts() DecideCounts {
 		DecidedVia: maps.Clone(t.via), Tickets: maps.Clone(t.tickets), FloatAt: maps.Clone(t.floatAt),
 		PassedEnabled: maps.Clone(t.passedEnabled), PassedUnknown: maps.Clone(t.passedUnknown),
 		EnabledUnknown: sum(t.passedUnknown), MixDropped: t.mixDropped, CacheMiss: maps.Clone(t.cacheMiss),
-		CacheWait: maps.Clone(t.cacheWait)}
+		CacheWait: maps.Clone(t.cacheWait), Caps: maps.Clone(t.caps)}
 }
 
 func sum(m map[string]int64) int64 {
@@ -1031,18 +1081,19 @@ func (dp *decider) flush() {
 	}
 	dp.mu.Unlock()
 	// The pass mix goes after every field a reader of the line before it
-	// knew, and the cache's counts after it.
+	// knew, the cache's counts after it, and the cap checks' after those.
 	dp.logf("fastpath edge decide: answered=%d read_back=%d unavailable=%d refunded=%d refund_failed=%d "+
 		"unavailable_by_code=%s passed=%s slow=%s windows=%s decided_via=%s tickets=%s "+
 		"ticket_call_ms_sum=%d ticket_call_ms_max=%d ticket_wait_ms_sum=%d ticket_wait_ms_max=%d "+
 		"insert_call_ms_sum=%d insert_call_ms_max=%d float_at=%s passed_enabled=%s passed_unknown=%s "+
-		"enabled_unknown=%d mix_dropped=%d cache_miss=%s cache_wait=%s cache_wait_ms_sum=%d cache_wait_ms_max=%d",
+		"enabled_unknown=%d mix_dropped=%d cache_miss=%s cache_wait=%s cache_wait_ms_sum=%d cache_wait_ms_max=%d "+
+		"caps=%s",
 		p.answered, p.readBack, unavailable,
 		p.refunded, p.refundFailed, jsonOf(p.unavailable), jsonOf(p.passed), jsonOf(p.slow), jsonOf(p.windows),
 		jsonOf(p.via), jsonOf(p.tickets), p.ticketCall.sum, p.ticketCall.max, p.ticketWait.sum, p.ticketWait.max,
 		p.insertCall.sum, p.insertCall.max, jsonOf(p.floatAt), jsonOf(p.passedEnabled), jsonOf(p.passedUnknown),
 		sum(p.passedUnknown), p.mixDropped, jsonOf(p.cacheMiss), jsonOf(p.cacheWait), p.cacheWaitTime.sum,
-		p.cacheWaitTime.max)
+		p.cacheWaitTime.max, jsonOf(p.caps))
 	if unavailable > 0 {
 		dp.alert(AlertUnavailable, fmt.Sprintf("the edge answered %d authorizes unavailable, their insert's "+
 			"outcome not known; by the insert's gRPC code: %s", unavailable, jsonOf(p.unavailable)))

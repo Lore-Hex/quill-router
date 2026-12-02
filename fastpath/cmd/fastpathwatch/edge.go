@@ -16,6 +16,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 )
 
 // The edge report (fastpathwatch edge, G12 of
@@ -146,6 +147,28 @@ type i2 struct {
 	StrictAgreeFull  int64 `json:"strict_agree_full"`
 	StrictWouldAdmit int64 `json:"strict_would_admit_python_refused"`
 	StrictPythonBusy int64 `json:"strict_python_busy"`
+	// The gate of fastpath_pilot_soft_caps
+	// (docs/design/fast-admission-e2-soft-caps.md section 6). From the
+	// shadow's soft_cap map, the classes of the capped keys' decisions:
+	// SoftCapCompared their comparable requests (agree_full and differ),
+	// SoftCapAgreeFull those that agreed, SoftCapWouldAdmit Python's
+	// refusals of one Go would admit (the gate's zero), SoftCapNear the
+	// requests Go would pass as near the cap, whatever Python answered,
+	// SoftCapWouldPass every request Go would pass for a key_cap.* reason
+	// (near among them) and SoftCapUnchecked Python's cap refusals of a
+	// decision whose rows the shadow did not read. From its caps map, the
+	// cap checks: SoftCapReads the reads made, SoftCapAdmits the checks that
+	// would admit (the gate's count: what enforce would answer) and
+	// SoftCapUnread the reads that failed or ran late.
+	SoftCapCompared   int64 `json:"soft_cap_compared"`
+	SoftCapAgreeFull  int64 `json:"soft_cap_agree_full"`
+	SoftCapWouldAdmit int64 `json:"soft_cap_would_admit_python_refused"`
+	SoftCapNear       int64 `json:"soft_cap_near"`
+	SoftCapWouldPass  int64 `json:"soft_cap_would_pass"`
+	SoftCapUnchecked  int64 `json:"soft_cap_unchecked"`
+	SoftCapReads      int64 `json:"soft_cap_reads"`
+	SoftCapAdmits     int64 `json:"soft_cap_admits"`
+	SoftCapUnread     int64 `json:"soft_cap_unread"`
 }
 
 // i3 are the I3 gate's figures (docs/design/fast-admission-e2-g15-async.md
@@ -307,6 +330,28 @@ func (r *edgeReport) gates() {
 			g.StrictWouldAdmit += n
 		}
 	}
+	for class, n := range sh.ByName["soft_cap"] {
+		switch {
+		case class == edge.ClassAgreeFull:
+			g.SoftCapAgreeFull += n
+			g.SoftCapCompared += n
+		case class == edge.ClassDifferAny:
+			g.SoftCapCompared += n
+		case strings.HasPrefix(class, edge.ClassWouldAdmit+"."):
+			g.SoftCapWouldAdmit += n
+		case strings.HasPrefix(class, edge.ClassCapUnchecked+"."):
+			g.SoftCapUnchecked += n
+		case strings.HasPrefix(class, edge.ClassPythonAnsweredGoPassed+".key_cap."),
+			strings.HasPrefix(class, edge.ClassGoPassed+".key_cap."):
+			g.SoftCapWouldPass += n
+			if strings.HasSuffix(class, "."+keycap.PassNear) {
+				g.SoftCapNear += n
+			}
+		}
+	}
+	caps := sh.ByName["caps"]
+	g.SoftCapReads, g.SoftCapAdmits, g.SoftCapUnread = caps["read.made"], caps["verdict.admit"],
+		caps["verdict."+keycap.PassUnread]
 	r.I2 = g
 	r.I3 = r.asyncGates(g.Followed)
 }

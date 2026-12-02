@@ -904,6 +904,15 @@ charges nothing more.
 - **Capped keys stay synchronous at first,** like window-limited and
   `budget_strict` keys (§4.11). On the fast path, a lowered cap could be
   overspent by the leases already out.
+  - One class no longer does, behind a switch: a capped key that is not
+    `budget_strict`, while the room under its cap is at least ten of the
+    request's holds, is answered by the edge with no key hold
+    ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md)).
+    That gives up the exact cap for that class: the key's usage can pass the
+    cap by what its edge-answered requests in flight at one moment go on to
+    cost (that note's §4.5), which the workspace's leases bound in holds. A
+    request near the cap, and every strict key with a cap, stays
+    synchronous.
 - **Uncapped keys:**
   - The auditor books usage per key to `tr_key_limit`, with the lease's other
     bookings. It advances the key's window counters too, as `release_key`
@@ -1508,7 +1517,10 @@ it is put in. These stay on today's Python path:
 - keys with lifetime caps or window limits, and `budget_strict` keys (§4.6).
   A `budget_strict` key with no limit, which can never gain one, is the
   exception the edge decides behind a switch, with no key hold
-  ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md));
+  ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md)).
+  A capped key that is not strict, while it is far from its cap, is another,
+  behind its own switch, with a stated overshoot
+  ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md));
 - OAuth-app keys with a markup, and synthetic-probe workspaces;
 - workspaces that are paused, in debt, below the minimum balance, or below the
   trust tier that allows leases. That tier is 3 at first (`trust_tiers.py`).

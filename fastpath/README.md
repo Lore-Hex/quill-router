@@ -36,6 +36,14 @@ spike its rollout's step 5 describes (`docs/design/fast-admission-spike.md`).
   own functions by `testdata/key_window_vectors_v1.json`, which
   `scripts/fastpath/key_window_vectors.py` writes; a Python test fails when
   it is stale.
+- `internal/keycap`: the soft check of a key's lifetime spend cap
+  (`docs/design/fast-admission-e2-soft-caps.md` §4.4): the room Python's own
+  reserve statement finds on each of the key's `tr_key_limit` rows, and the
+  rule that the edge answers only with ten of the request's holds on the
+  least. Pure. It is held to Python's statement by
+  `testdata/key_cap_vectors_v1.json`, which
+  `scripts/fastpath/key_cap_vectors.py` writes; a Python test fails when it
+  is stale.
 - `internal/pyjson`: Python's JSON bytes (float repr, `json.dumps` escaping,
   `json_body`'s sorted form, `JSONResponse`'s insertion order for error
   bodies, and pydantic-core's `TypeAdapter.dump_json`, which FastAPI writes

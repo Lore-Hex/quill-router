@@ -158,6 +158,9 @@ def fixture_settings(**overrides: object) -> Settings:
         # body carries no fastpath_pilot_strict_keys, the member Go nodes
         # accept only from e2-strict-keys' edge release.
         fastpath_pilot_strict_keys="off",
+        # Off, as deployed: the body carries no fastpath_pilot_soft_caps, the
+        # member Go nodes accept only from e2-soft-caps' edge release.
+        fastpath_pilot_soft_caps="off",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
