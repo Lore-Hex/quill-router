@@ -14,8 +14,10 @@ into the rest of the suite.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 _CHILD = r"""
 import importlib.metadata as metadata
@@ -96,8 +98,11 @@ print(json.dumps({
 
 
 def test_first_event_reads_no_distribution_metadata() -> None:
+    # The child imports this checkout's package, whatever the environment's
+    # installed copy points at.
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
     done = subprocess.run(  # noqa: S603 - fixed script, this interpreter, no shell
-        [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=120, check=False,
+        [sys.executable, "-c", _CHILD], capture_output=True, text=True, timeout=120, check=False, env=env,
     )
     assert done.returncode == 0, done.stderr[-2000:]
     seen = json.loads(done.stdout.strip().splitlines()[-1])
