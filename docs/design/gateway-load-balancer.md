@@ -29,8 +29,9 @@ Google's guest agent installs a local route for that address. The hardened
 Confidential Space image disables the guest agent
 (`configure_systemd_units_for_hardened` in google/go-tpm-tools,
 `launcher/image/preload.sh`). The probes, and any client traffic, were dropped
-in the guest. The older gateways that did pass ran the debug image, which
-keeps the agent.
+in the guest. The debug image keeps the agent, which is consistent with the
+one group that passed then: it predated the fleet's move to the hardened
+image.
 
 A proxy Network Load Balancer does not need the agent. It ends the client's
 TCP connection at Google's edge and opens its own connection to the VM's
@@ -63,6 +64,26 @@ Proof that the path works, before anything depends on it: every backend
 reports healthy, and a client that connects to the balancer's address with the
 API name (`--connect-ip` in `tools/verify-attestation.py`) gets a verified
 attestation and a served request.
+
+**Dark means unpublished, not unreachable.** The address is public, and
+whoever connects to it with an API server name is served, as they are today
+on any gateway's own public address. Until step 2, two things differ for a
+caller who chooses the unpublished address, and for no one else: failed
+sign-ins on this path are counted against Google's proxy addresses, so those
+callers share buckets; and during a rollout the balancer can hand them a new
+VM before the rollout's gates have passed it. Both are accepted for the dark
+stage. Neither is acceptable for customers, which is why no name points here
+before step 2 and, for the second, step 3.
+
+**Switching it off.** Empty `local.gateway_groups` in `infra/gateway_lb.tf`:
+the backend service keeps no backend, an in-place update that CI applies.
+Reverting the file plans deletions, which the apply's plan guard refuses, and
+that blocks every later apply of the root; deleting the resources is an
+operator's plan. The same list is the first thing to edit before a gateway
+group is deleted or renamed: GCP will not delete a group a backend service
+names, and the root's plan fails on a group it cannot find. The gateway
+repository's runbooks still say the fleet has no balancer and must never get
+one; they are corrected with step 3, and until then this note is the record.
 
 ## Step 2: the gateway learns the caller's address
 
@@ -122,9 +143,11 @@ overflows to other regions meanwhile.
 
 ## Costs and limits
 
-- The balancer bills a listener (tens of dollars a month) and each gigabyte
-  through the proxy. At today's volume that is small; at a thousand times it,
-  a few thousand dollars a month. An estimate, not a quote.
+- The balancer bills a listener and each gigabyte through the proxy. API
+  traffic is small in bytes, so this is minor next to the VMs it fronts.
+- The backend service logs every connection while dark, and a log line
+  carries the caller's address. Keeping, sampling or stopping that once
+  customers' connections arrive is a cutover decision, for privacy first.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
 - A gateway that accepts connections but is otherwise broken stays in the
@@ -135,6 +158,8 @@ overflows to other regions meanwhile.
 ## Decisions for the operator
 
 - Step 2 needs a gateway release, with the per-image grants a release needs.
+- Whether the balancer logs customers' connections (their addresses) after
+  the cutover, and at what sample rate.
 - Whether the per-region names stay on VM addresses for good or get regional
   balancers later.
 - Machine size. #432 doubled it to c3-standard-8; this plan keeps

@@ -13,8 +13,9 @@
 # (google/go-tpm-tools, launcher/image/preload.sh,
 # configure_systemd_units_for_hardened), so every probe and every client
 # packet is dropped in the guest. That is what the 2026-06 passthrough trials
-# saw as "the health check never passes on an enclave, on any port", and why
-# instances on the debug image, which keeps the agent, passed.
+# saw as "the health check never passes on an enclave, on any port". The debug
+# image keeps the agent, which is consistent with the one group that passed
+# then: it predated the fleet's move to the hardened image.
 #
 # A proxy Network Load Balancer ends the client's TCP connection at Google's
 # edge and opens its own to the instance's primary internal address, as do its
@@ -28,12 +29,39 @@
 # The four regional managed instance groups quill-cloud-proxy's deploy tooling
 # creates and rolls (tools/gcp-enclave-migs.txt there). They are looked up, not
 # managed: the measured release and the groups' size stay with that tooling.
-# A group must carry the named port below; the deploy tooling sets it, and a
-# group without it shows here as a backend whose instances never turn healthy.
+# A group must carry the named port below: it is the port the balancer sends
+# that group's connections to. It was set by hand on the four groups, and
+# nothing in the deploy tooling changes it; step 3 of the design note makes
+# that tooling assert it.
 #
 # The firewall: quill-allow-public-tls already admits 443 from everywhere,
 # which includes Google's proxy ranges, so client traffic needs no new rule.
 # The health check's port does: see google_compute_firewall.gateway_health.
+#
+# THE ADDRESS IS PUBLIC
+#
+# Dark means unpublished, not unreachable. Whoever connects to the address
+# with an API server name is served by a gateway, as they are today on any
+# gateway's own public address. Two things differ on this path until step 2,
+# and both touch only callers who choose the unpublished address: the gateway
+# counts their failed sign-ins against Google's proxy addresses, so they share
+# buckets with each other; and during a rollout the balancer can hand them a
+# new instance before the rollout's gates have passed it. That is accepted for
+# the dark stage and is why no name may point here before step 2.
+#
+# SWITCHING IT OFF, AND CHANGING THE GROUPS
+#
+# Through CI, the switch is local.gateway_groups: emptied, the backend service
+# keeps no backend (an in-place update), nothing is probed and nothing is
+# served. Reverting this file instead plans deletions, which infra-apply's
+# plan guard refuses, and that blocks every later apply; deleting these
+# resources is an operator's plan and apply. A hand-removed backend comes back
+# on the next apply.
+#
+# Before a gateway group is deleted or renamed, take it out of
+# local.gateway_groups and apply: GCP refuses to delete a group a backend
+# service names, and the lookup below fails every plan of this root for a
+# group that is gone.
 
 locals {
   gateway_tls_port      = 443
@@ -80,9 +108,11 @@ resource "google_compute_global_address" "gateway" {
 # The gateways' liveness port, from Google's health checkers only. The
 # listener answers every path with 200 "ok", or 503 "draining" once the
 # workload has been told to stop; it reads nothing from the request and
-# returns nothing else, which is why it may be plaintext. No client can reach
-# it: only the checker ranges are admitted, and local.google_lb_ranges
-# (fastpath_edge_backend.tf) are not routable from the Internet.
+# returns nothing else, which is why it may be plaintext. Nothing on the
+# Internet can reach it: this rule admits only the checker ranges
+# (local.google_lb_ranges, fastpath_edge_backend.tf), which cannot be sourced
+# from outside Google. Inside the network, default-allow-internal already
+# admitted the port.
 resource "google_compute_firewall" "gateway_health" {
   project     = local.gcp_project_id
   name        = "tr-gateway-lb-health"
@@ -167,6 +197,11 @@ resource "google_compute_backend_service" "gateway" {
     }
   }
 
+  # Every connection is logged while the balancer is dark, when the only
+  # connections are the proof's own and whoever scans the address. A log line
+  # carries the caller's address. Whether to keep, sample or stop these once
+  # customers' connections arrive is a decision of the cutover (step 4), for
+  # privacy first and cost second.
   log_config {
     enable      = true
     sample_rate = 1.0

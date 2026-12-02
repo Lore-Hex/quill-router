@@ -49,6 +49,18 @@ def key_material(text: str) -> list[str]:
     )
 
 
+def declared(text: str) -> list[str]:
+    """Every resource the file declares, as kind.name."""
+    return sorted(f"{kind}.{name}" for kind, name in re.findall(r'^resource "([a-z_]+)" "([a-z0-9_]+)" \{', text, re.MULTILINE))
+
+
+def group_entries(text: str) -> list[str]:
+    """The entries of local.gateway_groups, one per line as terraform fmt writes them."""
+    match = re.search(r"^  gateway_groups = \{\n(.*?)^  \}", text, re.MULTILINE | re.DOTALL)
+    assert match is not None, "local.gateway_groups is not a map literal"
+    return [line.strip() for line in match.group(1).splitlines() if line.strip()]
+
+
 def health_sources(text: str) -> str:
     rule = resource(text, "google_compute_firewall", "gateway_health")
     match = re.search(r"^\s*source_ranges\s*=\s*(.+)$", rule, re.MULTILINE)
@@ -65,9 +77,32 @@ def test_the_balancer_carries_tcp_and_holds_no_key() -> None:
     assert key_material(text) == []
     backend = resource(text, "google_compute_backend_service", "gateway")
     assert re.search(r'^\s*protocol\s*=\s*"TCP"$', backend, re.MULTILINE)
+    assert re.search(r'^\s*load_balancing_scheme\s*=\s*"EXTERNAL_MANAGED"$', backend, re.MULTILINE)
+    assert re.search(r"^\s*port_name\s*=\s*local\.gateway_tls_port_name$", backend, re.MULTILINE)
+    assert re.search(r'^\s*gateway_tls_port_name\s*=\s*"tls"$', text, re.MULTILINE)
     listener = resource(text, "google_compute_global_forwarding_rule", "gateway_tls")
+    assert re.search(r'^\s*load_balancing_scheme\s*=\s*"EXTERNAL_MANAGED"$', listener, re.MULTILINE)
     assert re.search(r'^\s*ip_protocol\s*=\s*"TCP"$', listener, re.MULTILINE)
+    assert re.search(r"^\s*port_range\s*=\s*tostring\(local\.gateway_tls_port\)$", listener, re.MULTILINE)
+    assert re.search(r"^\s*ip_address\s*=\s*google_compute_global_address\.gateway\.id$", listener, re.MULTILINE)
     assert re.search(r"^\s*target\s*=\s*google_compute_target_tcp_proxy\.gateway\.id$", listener, re.MULTILINE)
+    proxy = resource(text, "google_compute_target_tcp_proxy", "gateway")
+    assert re.search(r"^\s*backend_service\s*=\s*google_compute_backend_service\.gateway\.id$", proxy, re.MULTILINE)
+
+
+def test_the_file_declares_one_balancer_and_nothing_else() -> None:
+    # A second listener, backend service or firewall rule beside these would
+    # escape every other test here: a listener on another proxy, a backend
+    # service whose draining time the groups would inherit (the longest of a
+    # group's backend services wins), a rule opening the liveness port wider.
+    assert declared(source()) == [
+        "google_compute_backend_service.gateway",
+        "google_compute_firewall.gateway_health",
+        "google_compute_global_address.gateway",
+        "google_compute_global_forwarding_rule.gateway_tls",
+        "google_compute_health_check.gateway",
+        "google_compute_target_tcp_proxy.gateway",
+    ]
 
 
 def test_the_liveness_port_admits_googles_checkers_only() -> None:
@@ -77,6 +112,11 @@ def test_the_liveness_port_admits_googles_checkers_only() -> None:
     assert re.search(r'^\s*direction\s*=\s*"INGRESS"$', rule, re.MULTILINE)
     assert re.findall(r"^\s*ports\s*=\s*(.+)$", rule, re.MULTILINE) == ["[tostring(local.gateway_health_port)]"]
     assert re.search(r"^\s*target_tags\s*=\s*\[local\.gateway_network_tag\]$", rule, re.MULTILINE)
+    assert re.search(r'^\s*gateway_network_tag\s*=\s*"quill-enclave"$', text, re.MULTILINE)
+    # One allow block, TCP, that port: a second block would open more.
+    assert len(re.findall(r"^\s*(?:allow|deny)\s*\{", rule, re.MULTILINE)) == 1
+    assert re.findall(r'^\s*protocol\s*=\s*"([a-z0-9]+)"$', rule, re.MULTILINE) == ["tcp"]
+    assert not re.search(r"^\s*(?:source_tags|source_service_accounts|target_service_accounts)\s*=", rule, re.MULTILINE)
     # The ranges are Google's health checker and proxy ranges, which the
     # Internet cannot source from, and nothing wider.
     edge = uncommented((ROOT / "infra" / "fastpath_edge_backend.tf").read_text(encoding="utf-8"))
@@ -93,8 +133,19 @@ def test_the_liveness_port_admits_googles_checkers_only() -> None:
 
 def test_the_backends_are_the_gateway_fleet() -> None:
     text = source()
-    groups = dict(re.findall(r'\{\s*name\s*=\s*"(quill-enclave-mig-[a-z0-9]+)",\s*region\s*=\s*"([a-z0-9-]+)"\s*\}', text))
-    assert groups == GATEWAY_GROUPS
+    entries = group_entries(text)
+    parsed = [
+        re.fullmatch(r'[a-z0-9]+\s*=\s*\{\s*name\s*=\s*"([^"]+)",\s*region\s*=\s*"([^"]+)"\s*\}', entry)
+        for entry in entries
+    ]
+    assert all(parsed), entries
+    assert len(entries) == len(GATEWAY_GROUPS)
+    assert {m.group(1): m.group(2) for m in parsed if m} == GATEWAY_GROUPS
+    lookup = re.search(
+        r'^data "google_compute_region_instance_group" "gateway" \{\n(.*?)^\}', text, re.MULTILINE | re.DOTALL
+    )
+    assert lookup is not None
+    assert re.search(r"^\s*for_each\s*=\s*local\.gateway_groups$", lookup.group(1), re.MULTILINE)
     backend = resource(text, "google_compute_backend_service", "gateway")
     assert re.search(r"^\s*for_each\s*=\s*data\.google_compute_region_instance_group\.gateway$", backend, re.MULTILINE)
     assert re.search(r"^\s*health_checks\s*=\s*\[google_compute_health_check\.gateway\.id\]$", backend, re.MULTILINE)
@@ -132,6 +183,14 @@ def test_the_checks_find_what_they_guard_against() -> None:
     assert key_material(text + '\nresource "google_certificate_manager_certificate" "x" {\n}\n') == [
         "google_certificate_manager_certificate"
     ]
+    assert "google_compute_firewall.other" in declared(text + '\nresource "google_compute_firewall" "other" {\n}\n')
+    fifth = text.replace(
+        '    eu      = { name = "quill-enclave-mig-eu", region = "europe-west4" }\n',
+        '    eu      = { name = "quill-enclave-mig-eu", region = "europe-west4" }\n'
+        '    other   = { name = "some-other-group", region = "us-central1" }\n',
+    )
+    assert fifth != text
+    assert len(group_entries(fifth)) == len(GATEWAY_GROUPS) + 1
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'
