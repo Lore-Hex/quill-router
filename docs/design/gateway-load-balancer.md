@@ -67,16 +67,19 @@ attestation and a served request.
 
 **Dark means unpublished, not unreachable.** The address is public, and
 whoever connects to it with an API server name is served, as they are today
-on any gateway's own public address. Until step 2, two things differ for a
-caller who chooses the unpublished address, and for no one else: failed
-sign-ins on this path are counted against Google's proxy addresses, so those
-callers share buckets; and during a rollout the balancer can hand them a new
-VM before the rollout's gates have passed it. Both are accepted for the dark
+on any gateway's own public address. Until step 2, two things differ on this
+path. Failed sign-ins are counted against Google's proxy addresses: callers
+here share buckets, and one caller's failures are spread over many proxy
+addresses, which loosens the limit for that caller (the extra key checks reach
+the control plane, as they already do for a caller who tries each gateway's
+address in turn). And during a rollout the balancer can hand a caller a new VM
+before the rollout's gates have passed it. Both are accepted for the dark
 stage. Neither is acceptable for customers, which is why no name points here
 before step 2 and, for the second, step 3.
 
-**Switching it off.** Empty `local.gateway_groups` in `infra/gateway_lb.tf`:
-the backend service keeps no backend, an in-place update that CI applies.
+**Switching it off.** Empty `local.gateway_groups` in `infra/gateway_lb.tf`
+(`= {}`): the backend service keeps no backend, an in-place update that CI
+applies, and the file's tests accept the empty map as that state.
 Reverting the file plans deletions, which the apply's plan guard refuses, and
 that blocks every later apply of the root; deleting the resources is an
 operator's plan. The same list is the first thing to edit before a gateway

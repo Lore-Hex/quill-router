@@ -51,11 +51,17 @@ def key_material(text: str) -> list[str]:
 
 def declared(text: str) -> list[str]:
     """Every resource the file declares, as kind.name."""
-    return sorted(f"{kind}.{name}" for kind, name in re.findall(r'^resource "([a-z_]+)" "([a-z0-9_]+)" \{', text, re.MULTILINE))
+    return sorted(f"{kind}.{name}" for kind, name in re.findall(r'^resource "([^"]+)" "([^"]+)" \{', text, re.MULTILINE))
 
 
 def group_entries(text: str) -> list[str]:
-    """The entries of local.gateway_groups, one per line as terraform fmt writes them."""
+    """The entries of local.gateway_groups, one per line as terraform fmt writes them.
+
+    An empty map is the documented way to switch the balancer off, so `{}` on
+    one line is a map with no entries, not a parse failure.
+    """
+    if re.search(r"^  gateway_groups = \{\}$", text, re.MULTILINE):
+        return []
     match = re.search(r"^  gateway_groups = \{\n(.*?)^  \}", text, re.MULTILINE | re.DOTALL)
     assert match is not None, "local.gateway_groups is not a map literal"
     return [line.strip() for line in match.group(1).splitlines() if line.strip()]
@@ -95,6 +101,7 @@ def test_the_file_declares_one_balancer_and_nothing_else() -> None:
     # escape every other test here: a listener on another proxy, a backend
     # service whose draining time the groups would inherit (the longest of a
     # group's backend services wins), a rule opening the liveness port wider.
+    assert not re.search(r'^module "', source(), re.MULTILINE)
     assert declared(source()) == [
         "google_compute_backend_service.gateway",
         "google_compute_firewall.gateway_health",
@@ -115,6 +122,7 @@ def test_the_liveness_port_admits_googles_checkers_only() -> None:
     assert re.search(r'^\s*gateway_network_tag\s*=\s*"quill-enclave"$', text, re.MULTILINE)
     # One allow block, TCP, that port: a second block would open more.
     assert len(re.findall(r"^\s*(?:allow|deny)\s*\{", rule, re.MULTILINE)) == 1
+    assert "dynamic" not in rule
     assert re.findall(r'^\s*protocol\s*=\s*"([a-z0-9]+)"$', rule, re.MULTILINE) == ["tcp"]
     assert not re.search(r"^\s*(?:source_tags|source_service_accounts|target_service_accounts)\s*=", rule, re.MULTILINE)
     # The ranges are Google's health checker and proxy ranges, which the
@@ -139,8 +147,11 @@ def test_the_backends_are_the_gateway_fleet() -> None:
         for entry in entries
     ]
     assert all(parsed), entries
-    assert len(entries) == len(GATEWAY_GROUPS)
-    assert {m.group(1): m.group(2) for m in parsed if m} == GATEWAY_GROUPS
+    # Every gateway group, or none: the empty map is the off switch
+    # (docs/design/gateway-load-balancer.md), and nothing in between is.
+    groups = {m.group(1): m.group(2) for m in parsed if m}
+    assert len(entries) == len(groups)
+    assert groups in (GATEWAY_GROUPS, {})
     lookup = re.search(
         r'^data "google_compute_region_instance_group" "gateway" \{\n(.*?)^\}', text, re.MULTILINE | re.DOTALL
     )
@@ -149,6 +160,22 @@ def test_the_backends_are_the_gateway_fleet() -> None:
     backend = resource(text, "google_compute_backend_service", "gateway")
     assert re.search(r"^\s*for_each\s*=\s*data\.google_compute_region_instance_group\.gateway$", backend, re.MULTILINE)
     assert re.search(r"^\s*health_checks\s*=\s*\[google_compute_health_check\.gateway\.id\]$", backend, re.MULTILINE)
+    # The looked-up groups are the only backends: no backend block written
+    # out beside the generated ones.
+    assert len(re.findall(r'^\s*dynamic "backend" \{$', backend, re.MULTILINE)) == 1
+    assert not re.search(r"^\s*backend \{$", backend, re.MULTILINE)
+
+
+def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
+    # A second backend service over the same groups, in any file, would bring
+    # its own draining time, and the longest of a group's backend services is
+    # the one a rollout waits out. The groups are named here and nowhere else.
+    others = {
+        path.name
+        for path in sorted((ROOT / "infra").glob("*.tf"))
+        if path != GATEWAY_LB and "quill-enclave-mig" in uncommented(path.read_text(encoding="utf-8"))
+    }
+    assert others == set()
 
 
 def test_no_proxy_line_until_the_gateway_reads_one() -> None:
@@ -184,13 +211,20 @@ def test_the_checks_find_what_they_guard_against() -> None:
         "google_certificate_manager_certificate"
     ]
     assert "google_compute_firewall.other" in declared(text + '\nresource "google_compute_firewall" "other" {\n}\n')
-    fifth = text.replace(
-        '    eu      = { name = "quill-enclave-mig-eu", region = "europe-west4" }\n',
-        '    eu      = { name = "quill-enclave-mig-eu", region = "europe-west4" }\n'
-        '    other   = { name = "some-other-group", region = "us-central1" }\n',
+    assert "google_compute_firewall.gateway-health-wide" in declared(
+        text + '\nresource "google_compute_firewall" "gateway-health-wide" {\n}\n'
     )
-    assert fifth != text
-    assert len(group_entries(fifth)) == len(GATEWAY_GROUPS) + 1
+    sample = (
+        "locals {\n  gateway_groups = {\n"
+        '    eu    = { name = "quill-enclave-mig-eu", region = "europe-west4" }\n'
+        '    other = { name = "some-other-group", region = "us-central1" }\n'
+        "  }\n}\n"
+    )
+    assert group_entries(sample) == [
+        'eu    = { name = "quill-enclave-mig-eu", region = "europe-west4" }',
+        'other = { name = "some-other-group", region = "us-central1" }',
+    ]
+    assert group_entries("locals {\n  gateway_groups = {}\n}\n") == []
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'

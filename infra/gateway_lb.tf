@@ -42,18 +42,22 @@
 #
 # Dark means unpublished, not unreachable. Whoever connects to the address
 # with an API server name is served by a gateway, as they are today on any
-# gateway's own public address. Two things differ on this path until step 2,
-# and both touch only callers who choose the unpublished address: the gateway
-# counts their failed sign-ins against Google's proxy addresses, so they share
-# buckets with each other; and during a rollout the balancer can hand them a
-# new instance before the rollout's gates have passed it. That is accepted for
-# the dark stage and is why no name may point here before step 2.
+# gateway's own public address. Two things differ on this path until step 2:
+# the gateway counts failed sign-ins against Google's proxy addresses, so
+# callers here share buckets with each other, and one caller's failures are
+# spread over many proxy addresses, which loosens the limit for that caller
+# (the extra key checks reach the control plane, as they do today for a
+# caller who tries each gateway's address in turn); and during a rollout the
+# balancer can hand a caller a new instance before the rollout's gates have
+# passed it. That is accepted for the dark stage and is why no name may point
+# here before step 2.
 #
 # SWITCHING IT OFF, AND CHANGING THE GROUPS
 #
-# Through CI, the switch is local.gateway_groups: emptied, the backend service
-# keeps no backend (an in-place update), nothing is probed and nothing is
-# served. Reverting this file instead plans deletions, which infra-apply's
+# Through CI, the switch is local.gateway_groups: emptied (`= {}`), the
+# backend service keeps no backend (an in-place update), nothing is probed and
+# nothing is served. tests/test_gateway_lb_terraform.py accepts the empty map
+# as that state. Reverting this file instead plans deletions, which infra-apply's
 # plan guard refuses, and that blocks every later apply; deleting these
 # resources is an operator's plan and apply. A hand-removed backend comes back
 # on the next apply.
