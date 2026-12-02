@@ -646,7 +646,11 @@ e2-decide §9's levers.
   ([`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md)).
 - **Lifetime caps** (`limit_microdollars`), alone or with windows: they
   take a key hold whose release the lease does not model; batched-settlement
-  §4.6 keeps them synchronous. They stay `key.key_cap`.
+  §4.6 keeps them synchronous. They stay `key.key_cap`. A capped key that is
+  not strict, while the room under its cap is at least ten of the request's
+  holds, is answered by the edge with no key hold behind
+  `fastpath_pilot_soft_caps`, its windows checked on the same read
+  ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md)).
 - **BYOK**: the cohort is credits only, so the `include_byok_in_limit`
   branch of §2.3 never applies.
 - **Other planes**: the edge decides only on GCP (`policy.Plane.Cloud`).

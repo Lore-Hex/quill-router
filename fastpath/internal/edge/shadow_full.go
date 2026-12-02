@@ -22,6 +22,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -113,7 +114,35 @@ const (
 	// failed or late re-read, a window reset since). It pages as a
 	// would-admit does, since it cannot be told from a defect of Go's read.
 	ClassWindowRaceUnconfirmed = "window_race_unconfirmed"
+	// ClassCapUnchecked: Python refused the lifetime cap of a capped key
+	// (a 402 that says key_limit_exceeded; a 402 whose body was not read
+	// may be a credit refusal and keeps its class), and Go's decision
+	// carries no cap verdict to compare (Decision.Cap, its rows not read: no
+	// reader, or the limiter): neither an agreement nor a would-admit
+	// (docs/design/fast-admission-e2-soft-caps.md section 6). With a
+	// verdict, the same refusal is passed.key_cap.* when Go would have
+	// passed too, and a cap race candidate when Go would have answered.
+	ClassCapUnchecked = "cap_unchecked"
+	// ClassCapRace: Go read the key's rows and would have admitted (ten
+	// holds of room on every row), Python refused the cap, and Go's strong
+	// re-read of the rows right after Python's answer shows them still the
+	// cached cap's, whole, with no room for the request's hold on any row
+	// nor on all together (confirmCapRace): Python's own reserve refuses
+	// the request on those rows, so the room Go read was spent between its
+	// read, at the hand-off, and Python's reserve. Counted, never paged;
+	// each one is read (section 6).
+	ClassCapRace = "cap_race"
+	// ClassCapRaceUnconfirmed: a cap race candidate no re-read settled (the
+	// limiter, a failed or late re-read, rows that are no longer the cached
+	// cap's). It pages as a would-admit does, since it cannot be told from
+	// a defect of Go's read. A re-read that still finds room for the hold is
+	// the would-admit itself.
+	ClassCapRaceUnconfirmed = "cap_race_unconfirmed"
 )
+
+// capRefusal is the error type of Python's 402 for a lifetime cap, and for
+// a key with no tr_key_limit row (gateway.py, ErrorType.KEY_LIMIT_EXCEEDED).
+const capRefusal = "key_limit_exceeded"
 
 // WindowReadTimestampHeader is the header of Python's internal authorize
 // that names the read timestamp of the snapshot its window refusal summed
@@ -201,6 +230,11 @@ type DecideShadowConfig struct {
 	// read timestamp to settle a race, within ReadsPerSecond of its own; nil
 	// checks none.
 	Windows ShadowWindowReader
+	// Caps reads a capped key's tr_key_limit rows for the shadow's cap check
+	// (soft-caps section 6), and again after Python's cap refusal of a
+	// request Go would admit (confirmCapRace), each within ReadsPerSecond of
+	// its own, apart from the window reads'; nil checks none.
+	Caps KeyCapReader
 	// Credit reads a workspace's credit rows after Python refused a request
 	// Go would have answered for credit, to tell a balance that ran out from
 	// a debt mark Go's gate missed (confirmFunding), within ReadsPerSecond
@@ -261,6 +295,12 @@ type fullShadow struct {
 		tokens float64
 		at     time.Time
 	}
+	// capLimiter bounds the cap checks' reads (checkCap) and capRaceLimiter
+	// the re-reads that settle a cap race (confirmCapRace), each the same
+	// way and apart from the window reads': a capped key's traffic takes no
+	// read from a window check or a window race's confirmation, nor a cap
+	// check from a cap race's.
+	capLimiter, capRaceLimiter readLimiter
 
 	mu       sync.Mutex
 	tallies  map[string]*fullTally
@@ -311,6 +351,11 @@ type fullTally struct {
 	// fastpath_pilot_strict_keys counts its comparisons there
 	// (docs/design/fast-admission-e2-strict-keys.md section 6).
 	strict map[string]int
+	// softCap are the classes of the requests whose decision is a capped
+	// key's (Decision.Cap): the gate of fastpath_pilot_soft_caps counts its
+	// comparisons there (docs/design/fast-admission-e2-soft-caps.md section
+	// 6). caps are the cap checks' counts (compareCapped).
+	softCap, caps map[string]int
 	// async are the async-v1 counts (§4.4 of
 	// docs/design/fast-admission-e2-g15-async.md), by the line's map name
 	// (asyncCounts).
@@ -343,7 +388,7 @@ var asyncCounts = []string{asyncSeen, asyncCompared, asyncFields, asyncShape, as
 func newFullTally() *fullTally {
 	t := &fullTally{classes: map[string]int{}, fields: map[string]int{}, rows: map[string]int{}, decide: map[string]int{},
 		cohort: map[string]int{}, windows: map[string]int{}, streams: map[string]int{}, strict: map[string]int{},
-		async: map[string]map[string]int{}}
+		softCap: map[string]int{}, caps: map[string]int{}, async: map[string]map[string]int{}}
 	for _, name := range asyncCounts {
 		t.async[name] = map[string]int{}
 	}
@@ -354,7 +399,7 @@ func (t *fullTally) clone() *fullTally {
 	c := &fullTally{classes: clonedCounts(t.classes), fields: clonedCounts(t.fields), rows: clonedCounts(t.rows),
 		decide: clonedCounts(t.decide), cohort: clonedCounts(t.cohort), readBack: t.readBack,
 		windows: clonedCounts(t.windows), streams: clonedCounts(t.streams), strict: clonedCounts(t.strict),
-		async: map[string]map[string]int{}}
+		softCap: clonedCounts(t.softCap), caps: clonedCounts(t.caps), async: map[string]map[string]int{}}
 	for name, m := range t.async {
 		c.async[name] = clonedCounts(m)
 	}
@@ -400,7 +445,34 @@ func newFullShadow(cfg DecideShadowConfig, logf func(string, ...any), clock func
 	sh.limiter.tokens = cfg.ReadsPerSecond
 	sh.windowLimiter.tokens = cfg.ReadsPerSecond
 	sh.fundingLimiter.tokens = cfg.ReadsPerSecond
+	sh.capLimiter.tokens = cfg.ReadsPerSecond
+	sh.capRaceLimiter.tokens = cfg.ReadsPerSecond
 	return sh, nil
+}
+
+// readLimiter is a bucket of reads: at most rate tokens, refilled at rate a
+// second.
+type readLimiter struct {
+	sync.Mutex
+	tokens float64
+	at     time.Time
+}
+
+// take takes one read from the bucket, refilled at rate a second up to
+// rate; false when it holds none.
+func (l *readLimiter) take(rate float64) bool {
+	l.Lock()
+	defer l.Unlock()
+	now := time.Now()
+	if !l.at.IsZero() {
+		l.tokens = min(rate, l.tokens+now.Sub(l.at).Seconds()*rate)
+	}
+	l.at = now
+	if l.tokens < 1 {
+		return false
+	}
+	l.tokens--
+	return true
 }
 
 func (sh *fullShadow) reserve(n int64) bool {
@@ -597,6 +669,14 @@ func (sh *fullShadow) follow(job *fullJob) {
 	// An enforcing windowed key's window check, at about the instant
 	// Python makes its own, before its answer is awaited.
 	windows := sh.checkWindows(decided, job.in.Request.At)
+	// A capped key's cap check, at the hand-off too: before Python's
+	// authorize has run, so what Python reserves against can be older rows
+	// by as long as its authorize takes. Its read carries the key's window
+	// check.
+	caps := sh.checkCap(decided, job.in.Request.At)
+	if caps != nil && caps.windows != nil {
+		windows = caps.windows
+	}
 	var a pyAnswer
 	wait := time.NewTimer(sh.cfg.Wait)
 	select {
@@ -614,10 +694,13 @@ func (sh *fullShadow) follow(job *fullJob) {
 			a.why = why
 		}
 	}
-	r := sh.safeCompare(decided, a, windows, job.decidePass)
+	r := sh.safeCompareCapped(decided, a, windows, caps, job.decidePass)
 	if r.race != nil {
 		sh.confirmRace(decided.ForShadow(), windows, &r)
 	}
+	// Python's cap refusal of a request Go read room for: one more read
+	// says whether the room is gone.
+	sh.confirmCapRace(decided.ForShadow(), &r)
 	// The eviction first: it shares its cache with the decide path and
 	// waits on no read.
 	sh.evict(decided, a, job.in.Request.Body)
@@ -648,22 +731,30 @@ func (sh *fullShadow) safeDecide(in DecideInputs) (d Decided) {
 }
 
 func (sh *fullShadow) safeCompare(d Decided, a pyAnswer, w *windowRead, decidePass string) (r fullResult) {
+	return sh.safeCompareCapped(d, a, w, nil, decidePass)
+}
+
+// safeCompareCapped is safeCompare with the cap check the shadow made of a
+// capped key's decision (checkCap), nil for none.
+func (sh *fullShadow) safeCompareCapped(d Decided, a pyAnswer, w *windowRead, c *capRead,
+	decidePass string) (r fullResult) {
 	defer func() {
 		if recover() != nil {
 			r = fullResult{class: ClassUnread + ".compare_failed"}
 		}
 	}()
 	strict := d.ForShadow() != nil && d.ForShadow().StrictLimitless
+	softCap := d.ForShadow() != nil && d.ForShadow().Cap != nil
 	if leased, ok := leasedUnleased(d, a); ok {
-		r = inFlightAgreed(compareWindowed(d, leased, w), leased, decidePass)
+		r = inFlightAgreed(compareCapped(compareWindowed(d, leased, w), d, leased, c), leased, decidePass)
 		// Python's own answer carried a ticket: counted as such, and its
 		// async members are not the ones compared (G15 section 4.4).
 		r.async.pythonAdmitted, r.async.compared, r.async.fields = true, "", nil
-		r.strict = strict
+		r.strict, r.softCap = strict, softCap
 		return r
 	}
-	r = inFlightAgreed(compareWindowed(d, a, w), a, decidePass)
-	r.strict = strict
+	r = inFlightAgreed(compareCapped(compareWindowed(d, a, w), d, a, c), a, decidePass)
+	r.strict, r.softCap = strict, softCap
 	return r
 }
 
@@ -817,6 +908,15 @@ type fullResult struct {
 	// strict: Go's decision is a limitless strict key's
 	// (Decision.StrictLimitless), whose class the strict map counts too.
 	strict bool
+	// softCap: Go's decision is a capped key's (Decision.Cap), whose class
+	// the soft_cap map counts too; caps are the cap check's counts and
+	// capNote its room and need for a critical line (compareCapped).
+	// capRace: Python refused the cap of a request Go's check admitted, a
+	// race candidate until the re-read settles it (confirmCapRace).
+	softCap bool
+	caps    []string
+	capNote string
+	capRace bool
 	// key is the request's lookup hash (Decided.LookupHash), for
 	// distinct_keys; never logged.
 	key string
@@ -1674,6 +1774,12 @@ func (sh *fullShadow) record(digest string, r fullResult) {
 		for _, w := range r.windows {
 			tally.windows[w]++
 		}
+		for _, c := range r.caps {
+			tally.caps[c]++
+		}
+		if r.softCap {
+			boundedTo(tally.softCap, r.class, maxShadowReasons*4)
+		}
 		if r.stream != "" {
 			tally.streams[r.stream]++
 		}
@@ -1707,10 +1813,11 @@ func (sh *fullShadow) record(digest string, r fullResult) {
 		sh.fundingLogs++
 		sh.logf("fastpath edge decide shadow funding: class=%s %s %s", r.class, f.line(), digest)
 	}
-	pages := strings.HasPrefix(r.class, ClassWouldAdmit+".") || strings.HasPrefix(r.class, ClassWindowRaceUnconfirmed+".")
+	pages := strings.HasPrefix(r.class, ClassWouldAdmit+".") || strings.HasPrefix(r.class, ClassWindowRaceUnconfirmed+".") ||
+		strings.HasPrefix(r.class, ClassCapRaceUnconfirmed+".")
 	if pages && sh.critical < maxCriticalLogs {
 		sh.critical++
-		note := windowNote(r.windows) + r.funding.note()
+		note := windowNote(r.windows) + r.capNote + r.funding.note()
 		if sh.cfg.Alert != nil {
 			sh.cfg.Alert(AlertWouldAdmit, digest, "the edge would have answered an authorize Python refused: "+r.class+note)
 		} else {
@@ -1775,8 +1882,8 @@ func (sh *fullShadow) flush() {
 			line += " " + name + "=%s"
 			args = append(args, jsonOf(t.async[name]))
 		}
-		line += " streams=%s strict=%s"
-		args = append(args, jsonOf(t.streams), jsonOf(t.strict))
+		line += " streams=%s strict=%s soft_cap=%s caps=%s"
+		args = append(args, jsonOf(t.streams), jsonOf(t.strict), jsonOf(t.softCap), jsonOf(t.caps))
 		sh.logf(line, args...)
 	}
 	// Every count of the line is the period's, the cache's too: its own
@@ -1819,7 +1926,10 @@ type DecideShadowCounts struct {
 	Streams map[string]int
 	// Strict are the classes of the limitless strict keys' decisions (the
 	// line's strict map).
-	Strict             map[string]int
+	Strict map[string]int
+	// SoftCap are the classes of the capped keys' decisions (the line's
+	// soft_cap map), Caps their cap checks' counts (its caps map).
+	SoftCap, Caps      map[string]int
 	Async              map[string]map[string]int
 	ReadBack           int
 	Dropped, Evictions int64
@@ -1841,7 +1951,7 @@ func (e *Edge) DecideShadowCounts() DecideShadowCounts {
 	keys := len(sh.keys)
 	sh.mu.Unlock()
 	return DecideShadowCounts{Classes: t.classes, Fields: t.fields, Rows: t.rows, Decide: t.decide, Cohort: t.cohort,
-		Windows: t.windows, Streams: t.streams, Strict: t.strict,
+		Windows: t.windows, Streams: t.streams, Strict: t.strict, SoftCap: t.softCap, Caps: t.caps,
 		Async: t.async, ReadBack: t.readBack, Dropped: sh.dropped.Load(), Evictions: sh.evictions.Load(),
 		DistinctKeys: keys, DistinctKeysSince: sh.keysSince}
 }
@@ -1870,11 +1980,142 @@ func (e *Edge) WaitDecideShadow() {
 // (the comparison is then window_unchecked, as before the read).
 func (sh *fullShadow) checkWindows(d Decided, at time.Time) *windowRead {
 	dec := d.ForShadow()
-	if dec == nil || dec.Windows == nil || sh.cfg.Windows == nil || !sh.windowSample() {
+	// A capped key's windows are checked on its cap read (checkCap).
+	if dec == nil || dec.Windows == nil || dec.Cap != nil || sh.cfg.Windows == nil || !sh.windowSample() {
 		return nil
 	}
 	w := readWindows(context.Background(), sh.cfg.Windows, dec, at, time.Now().Add(WindowReadBudget))
 	return &w
+}
+
+// checkCap is the shadow's cap check of a decision for a capped key
+// (docs/design/fast-admission-e2-soft-caps.md section 6): the decide path's
+// read and evaluation with nothing pending (readCap; the shadow answers
+// nothing, so it keeps no pending sum), off the request path, within
+// ReadsPerSecond of its own (capLimiter). nil when the decision needs none,
+// no reader is configured, or the limiter refuses (a cap refusal of
+// Python's is then cap_unchecked).
+func (sh *fullShadow) checkCap(d Decided, at time.Time) *capRead {
+	dec := d.ForShadow()
+	if dec == nil || dec.Cap == nil || sh.cfg.Caps == nil || !sh.capLimiter.take(sh.cfg.ReadsPerSecond) {
+		return nil
+	}
+	c := readCap(context.Background(), sh.cfg.Caps, dec, at, time.Now().Add(WindowReadBudget))
+	return &c
+}
+
+// compareCapped is r, the comparison so far (compareWindowed's), with the
+// cap check's verdict for a capped key's decision (section 6); r itself for
+// any other decision. The cap comes before the windows, as in the decide
+// path.
+//
+// Go would admit (ten holds of room on every row): Python's 200 is compared
+// as any, and its refusal is what the comparison made it. For a 402 of the
+// cap that is a cap race candidate, unconfirmed (and so paging) until the
+// re-read settles it (confirmCapRace): with that much room Python's own
+// reserve accepts the request on whichever row it tries, so its refusal is
+// a defect of Go's read or arithmetic, or the room spent between Go's read
+// and Python's reserve. Go would pass (any key_cap.* reason): Python's 200
+// is python_answered_go_passed by that reason (benign: near the cap Python
+// answers, with its own hold), its refusal passed by it. No verdict (c nil):
+// Python's refusal that says it is the cap's is cap_unchecked; a 402 whose
+// body was not read may be a credit refusal, and keeps its class.
+//
+// The counts add the read, its latency and the verdict, and the two the
+// gate's floors read (section 6): admit.answered, a check that admits (the
+// cap, and the key's windows where it has them) whose answer from Python
+// arrived (a refusal of it would have been seen), and near.cap_refused, a
+// check that passed as key_cap.near where Python answered the cap's 402
+// (Python's cap refusals seen on checked requests).
+func compareCapped(r fullResult, d Decided, a pyAnswer, c *capRead) fullResult {
+	dec := d.ForShadow()
+	if dec == nil || dec.Cap == nil {
+		return r
+	}
+	capRefused := a.status == http.StatusPaymentRequired && a.why == "" && errorOf(a).kind == capRefusal
+	if c == nil {
+		r.caps = []string{"read.none"}
+		if r.class == ClassWouldAdmit+".402."+capRefusal {
+			r.class = ClassCapUnchecked + strings.TrimPrefix(r.class, ClassWouldAdmit)
+		}
+		return r
+	}
+	v := c.verdict
+	r.caps = []string{"read.made", windowLatency(c.took), capOutcome(v)}
+	switch {
+	case c.admits() && a.status != 0:
+		r.caps = append(r.caps, "admit.answered")
+	case v.Pass == keycap.PassNear && capRefused:
+		r.caps = append(r.caps, "near.cap_refused")
+	}
+	if v.Decided {
+		r.capNote = " caps=" + strings.Join(r.caps, ",") + " room=" + strconv.FormatInt(v.Room, 10) + " need=" +
+			strconv.FormatInt(v.Need, 10)
+	}
+	refused := false
+	for _, class := range []string{ClassWouldAdmit, ClassWindowUnchecked, ClassWindowRaceUnconfirmed,
+		ClassGoPassed + ".key_window"} {
+		refused = refused || strings.HasPrefix(r.class, class+".")
+	}
+	switch {
+	case v.Admit() && r.class == ClassWouldAdmit+".402."+capRefusal:
+		// Unconfirmed until the re-read settles it (confirmCapRace).
+		r.class, r.capRace = ClassCapRaceUnconfirmed+strings.TrimPrefix(r.class, ClassWouldAdmit), true
+	case v.Admit():
+	case refused:
+		r.class, r.race = ClassGoPassed+"."+v.Pass, nil
+	case a.status == http.StatusOK:
+		r = fullResult{class: ClassPythonAnsweredGoPassed + "." + v.Pass, decided: true, gate: r.gate, async: r.async,
+			windows: r.windows, stream: r.stream, caps: r.caps}
+	}
+	return r
+}
+
+// confirmCapRace settles a cap race candidate (compareCapped), after
+// Python's answer, with one strong read more of the key's rows, right away,
+// within ReadsPerSecond of its own (capRaceLimiter) and WindowReadBudget.
+// Go's first read, at the hand-off, found ten holds of room on every row;
+// Python then refused the cap. The race is confirmed (ClassCapRace,
+// counted, never paged) only when the rows read now are still exactly the
+// cached shards, their limits still add up to the cached cap, and Python's
+// own predicate fails on them for this request's hold however it is tried:
+// no row has the room, nor have all together (keycap.Refuses), so the room
+// Go read is gone, spent between its read and Python's reserve. Rows that
+// still hold the hold refute it: Python refused what the rows take, the
+// critical would-admit. No re-read (no reader, the limiter, a failed or
+// late read) and rows that are not the cached cap's whole and current
+// (shards, drift, an overflow) leave it unconfirmed
+// (ClassCapRaceUnconfirmed), which pages as a would-admit does: it cannot
+// be told from a defect of Go's read.
+func (sh *fullShadow) confirmCapRace(dec *Decision, r *fullResult) {
+	if !r.capRace || dec == nil || dec.Cap == nil {
+		return
+	}
+	suffix := strings.TrimPrefix(r.class, ClassCapRaceUnconfirmed)
+	why := ""
+	if sh.cfg.Caps == nil || !sh.capRaceLimiter.take(sh.cfg.ReadsPerSecond) {
+		why = "limiter"
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), WindowReadBudget)
+		rows, err := sh.cfg.Caps.ReadKeyCap(ctx, dec.KeyHash)
+		cancel()
+		if err != nil {
+			why = "unread"
+		} else if refuses, reason := keycap.Refuses(dec.Cap.Limit, dec.Cap.Shards, rows, dec.Estimate); !refuses {
+			why = map[string]string{keycap.RefusesRoom: "room", keycap.PassRows: "rows",
+				keycap.PassConfigDrift: "drift", keycap.PassOverflow: "overflow"}[reason]
+		}
+	}
+	switch why {
+	case "":
+		r.class = ClassCapRace + suffix
+		r.caps = append(r.caps, "race.confirmed")
+	case "room":
+		r.class = ClassWouldAdmit + suffix
+		r.caps = append(r.caps, "race.refuted")
+	default:
+		r.caps = append(r.caps, "race.unconfirmed."+why)
+	}
 }
 
 // windowSample is one window read within ReadsPerSecond (a bucket of that

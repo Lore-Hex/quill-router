@@ -146,7 +146,11 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402
-from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE  # noqa: E402
+from trusted_router.storage_gcp_counters import (  # noqa: E402
+    CREDIT_BALANCE_TABLE,
+    KEY_LIMIT_TABLE,
+    partition_key_limit,
+)
 from trusted_router.storage_models import CreditAccount, GatewayBoot, Workspace  # noqa: E402
 
 CASES_OUTPUT = "fastpath/testdata/authorize_cases_v1.json"
@@ -618,6 +622,21 @@ def build_world(world: dict[str, Any], policy: dict[str, Any]) -> tuple[Any, Any
     # shard 0 (Python's strict reserve then answers KEY_MISSING), a mapping
     # changes its mirrored limits behind the entity's back
     # (docs/design/fast-admission-e2-strict-keys.md section 7).
+    if key["limit_microdollars"] is not None and not key["budget_strict"] and key.get("usage_shard_count", 1) > 1:
+        # A capped key with several usage shards: a row for each, the cap
+        # split over them by the store's own partition, as a reshard leaves a
+        # key nothing has spent on (docs/design/key-usage-row-sharding.md).
+        shards = key["usage_shard_count"]
+        base = database.typed[KEY_LIMIT_TABLE][(created.hash, 0)]
+        limits = partition_key_limit(
+            key["limit_microdollars"], usage_parts=[0] * shards, byok_usage_parts=[0] * shards,
+            reserved_parts=[0] * shards, include_byok=bool(key["include_byok_in_limit"]),
+        )
+        for shard in range(shards):
+            database.typed[KEY_LIMIT_TABLE][(created.hash, shard)] = {**base, "shard": shard, "limit_micro": limits[shard]}
+    # A capped key's shard 0 takes the same changes: its usage, its BYOK
+    # usage, Python's holds, or a limit the entity does not carry
+    # (docs/design/fast-admission-e2-soft-caps.md section 7).
     row_change = world.get("key_limit_row")
     if row_change == "missing":
         del database.typed[KEY_LIMIT_TABLE][(created.hash, 0)]
@@ -678,8 +697,29 @@ def stored(database: Any, world: dict[str, Any]) -> dict[str, Any]:
             column: row.get(column) for column in ("limit_micro", "day_limit_micro", "week_limit_micro",
                                                    "month_limit_micro")
         }}
+    # A capped key's tr_key_limit rows, every shard, as the edge's cap check
+    # reads them for each request (store.ReadKeyCap): the columns Python's
+    # reserve computes a row's room from, and each window's usage, start and
+    # mirrored limit. Recorded for keys with a lifetime cap that are not
+    # strict, the only keys the check is made for, as the rows stood before
+    # the case's request.
+    cap_rows: dict[str, Any] = {}
+    if key["limit_microdollars"] is not None and not key["budget_strict"]:
+        cap_rows = {"key_cap_rows": [
+            {
+                "shard": shard,
+                **{column: row.get(column) for column in ("limit_micro", "usage", "byok_usage", "reserved",
+                                                           "include_byok")},
+                **{f"{prefix}_{column}": row.get(f"{prefix}_{column}")
+                   for prefix in ("day", "week", "month") for column in ("usage", "limit_micro")},
+                **{f"{prefix}_start_us": _us(row.get(f"{prefix}_start")) for prefix in ("day", "week", "month")},
+            }
+            for (candidate, shard), row in sorted(database.typed.get(KEY_LIMIT_TABLE, {}).items())
+            if candidate == key["hash"]
+        ]}
     return {
         **strict_row,
+        **cap_rows,
         "key": {"lookup_body": body("api_key_lookup", lookup_hash(key["hash"])), "key_body": key_body},
         "workspace": {"body": workspace_body, "credit_rows": credit_rows},
         "byok_entity_ids": byok,
@@ -976,6 +1016,13 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
                 MODELS[async_model.id] = async_model
             for async_endpoint in ASYNC_ENDPOINTS:
                 MODEL_ENDPOINTS[async_endpoint.id] = async_endpoint
+        # A key with several usage shards has its rows tried in an order
+        # the store draws at random (SystemRandom): shard order here, so a
+        # case's answer and rows do not depend on the draw. A key with one
+        # shard, every case but the two-shard ones, never reaches the draw.
+        draw = storage_gcp.randomized_credit_shards
+        stack.enter_context(patched(storage_gcp, "randomized_credit_shards",
+                                    lambda count, **kwargs: tuple(sorted(draw(count, **kwargs)))))
         # The route's process-local routing state, fresh for every case.
         stack.enter_context(patched(gateway, "ROUTING_STATE", _seeded_routing_state(case, sessions, region)))
         store, database = build_world(world, policy)
@@ -1100,6 +1147,18 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             # the key has no limit (docs/design/fast-admission-e2-strict-keys.md
             # section 7): Python's 200, byte for byte Go's, and its rows,
             # today's path's (its key hold), not the edge's.
+            expect["shadow"] = answered()
+        if reason == "key.key_cap" and response.status_code == 200 and not leased \
+                and not world["key"]["budget_strict"] and "settlement_ticket" not in json.loads(body)["data"]:
+            # A capped key that is not strict, which Python answered on
+            # today's path with its key hold, and which the edge composes
+            # under fastpath_pilot_soft_caps shadow or enforce
+            # (docs/design/fast-admission-e2-soft-caps.md section 7):
+            # Python's 200, byte for byte Go's, and its rows, today's path's
+            # (the estimate held on the key), not the edge's. Not an answer
+            # that carries a ticket (the async file's admission cases): its
+            # iat, exp and signature are not reproducible, and the file
+            # records only that Python answered with one.
             expect["shadow"] = answered()
         return {**world_rows, "_models": models, "_response": body, "expect": expect}
     if case["insert"] == "failed_precondition" and response.status_code != 503:
@@ -1679,6 +1738,45 @@ def cases() -> list[dict[str, Any]]:
     # A strict key with a lifetime limit: key.key_cap, whatever the mode.
     add("pass:key.key_cap:strict", "key.key_cap",
         world={"key": {"budget_strict": True, "limit_microdollars": 10_000_000}})
+    # A key with a lifetime cap that is not strict
+    # (docs/design/fast-admission-e2-soft-caps.md section 7). pass:key.key_cap
+    # above is one far from its cap. The base request's estimate is 2,640
+    # microdollars, so ten holds are 26,400: a key with exactly that much
+    # room, with one microdollar less, with room for one hold only, and
+    # spent, by settled usage, by Python's in-flight holds, and by BYOK usage
+    # the row counts or does not.
+    cap = 10_000_000
+    capped = {"limit_microdollars": cap}
+    add("pass:key.key_cap:ten_holds", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 26_400}})
+    add("pass:key.key_cap:under_ten_holds", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"usage": cap - 26_399}})
+    add("pass:key.key_cap:one_hold", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 2_640}})
+    add("pass:key.key_cap:under_one_hold", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 2_639}})
+    add("pass:key.key_cap:held", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"usage": 4_000_000, "reserved": cap - 4_000_000 - 26_399}})
+    add("pass:key.key_cap:byok_counted", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"byok_usage": cap - 26_399}})
+    add("pass:key.key_cap:byok_excluded", "key.key_cap",
+        world={"key": {**capped, "include_byok_in_limit": False}, "key_limit_row": {"byok_usage": 3 * cap}})
+    # Rows the edge does not answer on: none (Python's KEY_MISSING, a 402),
+    # one with no limit (Python takes no hold and admits), and one whose
+    # limit is not the entity's.
+    add("pass:key.key_cap:no_row", "key.key_cap", world={"key": capped, "key_limit_row": "missing"})
+    add("pass:key.key_cap:row_uncapped", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"limit_micro": None}})
+    add("pass:key.key_cap:row_limit_differs", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"limit_micro": cap // 2}})
+    # Two usage shards, each with half the cap; and the same key with one
+    # shard spent, where Python's reserve finds room on the other.
+    add("pass:key.key_cap:two_shards", "key.key_cap", world={"key": {**capped, "usage_shard_count": 2}})
+    add("pass:key.key_cap:two_shards:one_spent", "key.key_cap",
+        world={"key": {**capped, "usage_shard_count": 2}, "key_limit_row": {"usage": cap // 2}})
+    # A cap with spend windows: enforcing ones, checked on the same rows,
+    # and alert-only ones, which Python's authorize never checks.
+    add("pass:key.key_cap:windows", "key.key_cap",
+        world={"key": {**capped, "limit_daily_microdollars": 5_000_000}})
+    add("pass:key.key_cap:alert_only", "key.key_cap",
+        world={"key": {**capped, "limit_daily_microdollars": 1_000, "budget_alert_only": True}})
     add("pass:workspace.paused", "workspace.paused", world={"workspace": {"billing_pause_causes": ["abuse"]}})
     add("pass:workspace.deleted", "workspace.deleted", world={"workspace": {"deleted": True}})
     add("pass:workspace.federated", "workspace.federated",

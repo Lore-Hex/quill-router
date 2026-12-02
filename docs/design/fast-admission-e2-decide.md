@@ -480,6 +480,12 @@ evaluator's exclusions, with every key cap, window, `budget_strict`,
 [`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md) a
 `budget_strict` key with no limit at all, behind
 `fastpath_pilot_strict_keys`.
+[`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md) brings in
+a key with a lifetime cap that is not strict, while it is far from its cap,
+behind `fastpath_pilot_soft_caps`; its passes near the cap, beside the
+node's own recent answers or on a doubtful read are `key_cap.near`,
+`key_cap.busy`, `key_cap.untracked`, `key_cap.unread`, `key_cap.rows`,
+`key_cap.config_drift` and `key_cap.overflow`.
 
 ## 4. Edge policy publication
 

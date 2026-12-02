@@ -74,7 +74,7 @@ func TestTheDecideLineReadsBackAsItsCounts(t *testing.T) {
 		!maps.Equal(got.ByName["passed_enabled"], want.PassedEnabled) ||
 		!maps.Equal(got.ByName["passed_unknown"], want.PassedUnknown) ||
 		!maps.Equal(got.ByName["cache_miss"], want.CacheMiss) || !maps.Equal(got.ByName["cache_wait"], want.CacheWait) ||
-		len(got.ByName) != 11 {
+		!maps.Equal(got.ByName["caps"], want.Caps) || len(got.ByName) != 12 {
 		t.Fatalf("read back %+v, counted %+v", got, want)
 	}
 	// The two insert passes are of the case's workspace, which the switch
