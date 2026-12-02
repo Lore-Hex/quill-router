@@ -392,36 +392,3 @@ def test_closed_gate_reissued_wallet_challenge_preserves_displayed_prompt() -> N
     assert second_id == first_id
     assert accepted.status_code == 200, accepted.text
     assert STORE.find_user_by_wallet(account.address).id == existing.id
-
-
-def test_global_gate_blocks_inviting_an_unknown_email_without_partial_writes() -> None:
-    existing = STORE.ensure_user("existing@example.com", email="existing@example.com")
-    client = _client()
-    owner = STORE.ensure_user("owner@example.com", email="owner@example.com")
-    workspace = STORE.list_workspaces_for_user(owner.id)[0]
-
-    response = client.post(
-        f"/v1/workspaces/{workspace.id}/members/add",
-        headers={"x-trustedrouter-user": "owner@example.com"},
-        json={"emails": ["existing@example.com", "unknown@example.com"]},
-    )
-
-    assert response.status_code == 403
-    assert STORE.find_user_by_email("unknown@example.com") is None
-    assert not STORE.user_is_member(existing.id, workspace.id)
-
-
-def test_global_gate_allows_inviting_an_existing_account() -> None:
-    existing = STORE.ensure_user("existing@example.com", email="existing@example.com")
-    client = _client()
-    owner = STORE.ensure_user("owner@example.com", email="owner@example.com")
-    workspace = STORE.list_workspaces_for_user(owner.id)[0]
-
-    response = client.post(
-        f"/v1/workspaces/{workspace.id}/members/add",
-        headers={"x-trustedrouter-user": "owner@example.com"},
-        json={"emails": ["existing@example.com"]},
-    )
-
-    assert response.status_code == 200, response.text
-    assert STORE.user_is_member(existing.id, workspace.id)

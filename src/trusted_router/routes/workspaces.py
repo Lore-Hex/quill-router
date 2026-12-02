@@ -6,15 +6,10 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
-from trusted_router.auth import ManagementPrincipal, Principal, SettingsDep
+from trusted_router.auth import ManagementPrincipal, Principal
 from trusted_router.errors import api_error
 from trusted_router.routes.helpers import json_body
 from trusted_router.serialization import member_shape, workspace_shape
-from trusted_router.signup_gate import (
-    is_disposable_email,
-    require_new_account_creation,
-    require_non_disposable_email,
-)
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
 
@@ -106,71 +101,6 @@ def register_workspace_routes(router: APIRouter) -> None:
         return {"data": {"deleted": True, "id": id}}
 
     @router.post(
-        "/workspaces/{id}/members/add",
-        summary="Add workspace members",
-        description="Add members by email to a managed workspace. Requires a signed-in owner or admin; management API keys cannot add members. Supports member or admin roles and at most 100 identifiers.",
-        openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {'schema': {'type': 'object', 'properties': {'emails': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}}, 'members': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}, 'description': 'Alias for emails.'}, 'role': {'type': 'string', 'enum': ['member', 'admin'], 'default': 'member'}}}}}}},
-    )
-    async def add_workspace_members(
-        id: str,  # noqa: A002
-        request: Request,
-        principal: ManagementPrincipal,
-        settings: SettingsDep,
-    ) -> dict[str, Any]:
-        _require_user_for_membership(principal)
-        body = await json_body(request)
-        emails = body.get("emails") or body.get("members") or []
-        if not isinstance(emails, list):
-            raise api_error(400, "emails must be a list", ErrorType.BAD_REQUEST)
-        normalized_emails = _bounded_unique_member_identifiers(
-            emails,
-            field_name="emails",
-            normalize_case=True,
-        )
-        raw_role = body.get("role") or "member"
-        if not isinstance(raw_role, str) or raw_role not in {"member", "admin"}:
-            raise api_error(
-                400,
-                "role must be member or admin",
-                ErrorType.BAD_REQUEST,
-            )
-
-        def add_members() -> dict[str, Any]:
-            # Store reads and writes: worker thread, not the event loop.
-            _require_managed_workspace(id, principal)
-            # Re-adding the owner's address with another role would overwrite
-            # the owner membership and lock the owner out of their workspace.
-            owner_ids = _owner_user_ids(id)
-            for email in normalized_emails:
-                user = STORE.find_user_by_email(email)
-                if user is not None and user.id in owner_ids:
-                    raise api_error(
-                        400,
-                        "The workspace owner's membership cannot be changed",
-                        ErrorType.BAD_REQUEST,
-                    )
-            # add_members intentionally creates a user record for an unknown email.
-            # Preflight the whole batch so a closed gate cannot partially add the
-            # existing members before discovering a new-account invite later.
-            if not settings.new_signups_enabled and any(
-                STORE.find_user_by_email(email) is None for email in normalized_emails
-            ):
-                require_new_account_creation(settings)
-            # An invite creates an account for an unknown address, and that
-            # address can then sign in as a returning user.
-            for email in normalized_emails:
-                if is_disposable_email(email) and STORE.find_user_by_email(email) is None:
-                    require_non_disposable_email(email)
-            members = STORE.add_members(
-                id,
-                normalized_emails,
-                role=raw_role,
-            )
-            return {"data": [member_shape(m) for m in members]}
-
-        return await run_in_threadpool(add_members)
-
-    @router.post(
         "/workspaces/{id}/members/remove",
         summary="Remove workspace members",
         description="Remove members by user ID from a managed workspace. Requires a signed-in owner or admin; management API keys cannot remove members. Supports at most 100 identifiers.",
@@ -245,15 +175,14 @@ def _workspace_name(value: object) -> str:
 def _require_user_for_membership(principal: Principal) -> None:
     """Membership changes need a signed-in person, not a management key.
 
-    A management key is a workspace credential. Letting it add members would
-    let anyone holding a leaked key grant a mailbox they control lasting
-    dashboard access that survives revoking the key.
+    A management key is a workspace credential; anyone holding a leaked key
+    should not be able to change who belongs to the workspace.
     """
     if principal.user is None:
         raise api_error(
             403,
             "Membership changes require a signed-in workspace owner or admin; "
-            "management API keys cannot add or remove members",
+            "management API keys cannot remove members",
             ErrorType.FORBIDDEN,
         )
 
