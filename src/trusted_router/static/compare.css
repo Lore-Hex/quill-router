@@ -73,7 +73,7 @@
 .compare-cta-note { margin: 0; color: var(--tr-color-text-primary); font-size: 16px; font-weight: 500; line-height: 1.5; }
 
 /* Sections */
-.compare-section { padding: 0 0 40px; }
+.compare-section { padding: 0 0 56px; }
 .compare-section h2 { margin: 0 0 10px; color: var(--tr-color-text-primary); font-size: clamp(26px, 3vw, 32px); line-height: 1.15; }
 .public-wrap .compare-section > p { margin: 0 0 20px; color: var(--tr-color-text-primary); font-size: 18px; font-weight: 450; line-height: 1.6; }
 .compare-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
