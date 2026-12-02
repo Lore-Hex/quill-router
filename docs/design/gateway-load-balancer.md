@@ -1,7 +1,9 @@
 # A load balancer and autoscaling for the GCP gateways
 
 Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
-proven on 2026-12-02. Steps 2 to 5 are planned here and not built.
+proven on 2026-12-02. Step 2's first item, the balancer writing the PROXY
+line, is in that file too; the gateway release that reads the line is not out
+yet. Steps 3 to 5 are planned here and not built.
 
 ## Why
 
@@ -85,7 +87,8 @@ the control plane, as they already do for a caller who tries each gateway's
 address in turn). And during a rollout the balancer can hand a caller a new VM
 before the rollout's gates have passed it. Both are accepted for the dark
 stage. Neither is acceptable for customers, which is why no name points here
-before step 2 and, for the second, step 3.
+before step 2 and, for the second, step 3. Between items 1 and 2 of step 2
+the path serves no one at all, by design: see there.
 
 **Switching it off.** Empty `local.gateway_groups` in `infra/gateway_lb.tf`
 (`= {}`): the backend service keeps no backend, an in-place update that CI
@@ -129,11 +132,21 @@ version, which asked for either order:
   `proxy_header` must not go back to `NONE` while a release that reads lines
   serves.
 
+  **Where this stands.** Item 1 is done: `infra/gateway_lb.tf` sets
+  `PROXY_V1`, and `tests/test_gateway_lb_terraform.py` pins it. Items 2 and 3
+  follow with the gateway release (Lore-Hex/quill-cloud-proxy#977, not merged
+  as this is written). That release brings a deploy check with it: before it
+  rolls, it reads the project's live target TCP proxies and refuses unless
+  each one that has backends is set to write the line. The check reads the
+  setting, not whether the setting has spread; watching the dark path fail
+  for several minutes, below, is what covers that.
+
 What the gateway change and its rollout have to hold to:
 
 - **Exactly one line.** The gateway consumes one line and then expects TLS.
-  The balancer does not strip a line the caller sends after its own, so a
-  parser that accepted a second line would believe the caller's.
+  Assume the balancer passes on, untouched, a line the caller sends after
+  the balancer's own: Google's documentation does not say it strips one. A
+  parser that accepted a second line would then believe the caller's.
 - **`PROXY UNKNOWN`.** The balancer sends it when it does not know the
   caller's address. The gateway then charges the peer, as it does today.
 - **Every path, not this one header.** Once a release reads lines, any other
@@ -141,7 +154,10 @@ What the gateway change and its rollout have to hold to:
   line reopens the hole: a second proxy on this backend service, or a second
   balancer over the same groups. `tests/test_gateway_lb_terraform.py` keeps
   this file the only place that reaches the groups, the backend service or
-  the proxy.
+  the proxy, among this root's top-level `infra/*.tf` files. That is all it
+  can see: a module, another Terraform root or a resource made by hand is
+  outside it, which is why the gateway release's deploy check reads the live
+  proxies.
 - **The switch takes time to spread.** After `PROXY_V1` is applied, the dark
   path has to be seen failing, repeatedly and for several minutes, before the
   first gateway that reads lines serves.
