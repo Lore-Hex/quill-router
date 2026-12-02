@@ -4,9 +4,6 @@
 {% import "public/_compare_kit.html" as kit %}
 {% from "_free_tokens.html" import free_tokens_line %}
 {% set signup_note = free_tokens_line() if free_to_start else hero_pitch %}
-{# The hero has no button: the header's orange Start building is the page's
-   sign-up button. #}
-{% set nav_signup_cta = true %}
 {% block head_extra %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}"><link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 
 {% block hero %}

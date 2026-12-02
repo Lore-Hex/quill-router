@@ -85,11 +85,10 @@ for (const { viewport, firstRow } of [
   });
 }
 
-// Comparison pages have no hero button: the header's orange Start building is
-// the page's sign-up button. Phones show the short Practical read, laptops the
-// full sentence.
+// Comparison pages have no hero button, and the header keeps Sign in. Phones
+// show the short Practical read, laptops the full sentence.
 for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1440, height: 900 }]) {
-  test(`comparison header Start building opens sign-up at ${viewport.width}px`, async ({ page }) => {
+  test(`comparison hero reads at ${viewport.width}px`, async ({ page }) => {
     await page.setViewportSize(viewport);
     await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
     await page.goto("/compare/models/moonshotai/kimi-k3/vs/z-ai/glm-5.3");
@@ -100,14 +99,7 @@ for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }
     await expect(hero.locator(".compare-verdict-short")).toBeVisible({ visible: phone });
     await expect(hero.locator(".compare-verdict-full")).toBeVisible({ visible: !phone });
     await expect(hero.locator(".compare-verdict-full")).toHaveText(/One API key runs both\.$/);
-
-    const cta = page.locator(".trnav [data-catalog-cta]");
-    await expect(cta).toHaveText("Start building");
-    await expect(cta).toBeVisible();
-    await cta.click();
-    const dialog = page.locator("#signinModal");
-    await expect(dialog).toBeVisible();
-    await expect(dialog).toHaveAttribute("data-mode", "signup");
+    await expect(page.locator(".trnav .signin")).toHaveText("Sign in");
   });
 }
 

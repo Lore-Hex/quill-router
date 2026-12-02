@@ -2042,7 +2042,7 @@
 
 /* Model comparison pages: a shorter hero. The Band is half height and the
    bottom padding (which holds the Band) is tighter, so the table starts
-   sooner. The hero has no button; the header carries Start building. */
+   sooner. The hero has no button; the closing band carries Start building. */
 :root[data-brand="nyte"] main > .compare-hero {
   /* Copy starts at the same left edge as the table below, not centred. */
   align-content: stretch;
@@ -2146,20 +2146,6 @@
 }
 
 :root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .signin.button.button-primary:hover {
-  background: var(--nyte-cream);
-  color: var(--nyte-ink);
-}
-
-/* Comparison pages move the orange button from the hero to the header, so
-   the header's Start building stays Orange. */
-:root[data-brand="nyte"] .trnav .signin.nav-signup.button.button-primary {
-  border-color: var(--nyte-orange);
-  background: var(--nyte-orange);
-  color: var(--nyte-ink);
-}
-
-:root[data-brand="nyte"] .trnav .signin.nav-signup.button.button-primary:hover {
-  border-color: var(--nyte-cream);
   background: var(--nyte-cream);
   color: var(--nyte-ink);
 }

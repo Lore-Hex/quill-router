@@ -157,12 +157,11 @@ def test_comparison_page_label_follows_both_models(client: TestClient) -> None:
     )
     both = client.get(f"/compare/models/{funded}/vs/{second}", follow_redirects=True)
     assert both.status_code == 200
-    # The hero has no button; the header's Start building is the page's
-    # one sign-up button, and the closing band names the free tokens.
+    # The hero has no button; the closing band carries Start building and
+    # names the free tokens.
     hero = _compare_hero(both.text)
     assert "data-catalog-cta" not in hero
     assert NO_CARD not in hero
-    assert both.text.count("data-catalog-cta") == 1
     assert NO_CARD in _compare_band(both.text)
 
     # A pair with a bring-your-own-key model makes no credit claim.
