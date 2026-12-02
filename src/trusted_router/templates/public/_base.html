@@ -122,7 +122,7 @@
     {# The page's one sign-up: the comparison pages' closing band, titled with
        the page's short header line (or its title when it has none). #}
     {% import "public/_compare_kit.html" as kit with context %}
-    {{ kit.closing_band(page_header_short_line(guide_url) or heading, free_tokens_line()) }}
+    {{ kit.closing_band(page_header_short_line(guide_url) or heading, free_tokens_line(), description) }}
     {% endif %}
   </main>
   {% block footer %}{% include "public/_footer.html" %}{% endblock %}
