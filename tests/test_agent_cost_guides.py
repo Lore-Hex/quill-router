@@ -36,7 +36,7 @@ from trusted_router.routes.inference import _validate_chat_messages
 from trusted_router.routing import _requested_model_ids, provider_route_preferences
 from trusted_router.schemas import CreateKeyRequest, GatewayAuthorizeRequest
 
-PAGES = ("/docs/opencode", "/llm-gateway-pricing", "/docs/opencode-deepseek", "/docs/cut-llm-api-costs")
+PAGES = ("/docs/opencode", "/llm-gateway-pricing", "/docs/opencode-deepseek", "/docs/cut-llm-api-costs", "/docs/deepseek-harness")
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY_FEE_SCOPE = (
     "These amounts compare gateway fees on fully spent credits; taxes, payment processing "
@@ -51,7 +51,7 @@ def test_guide_contexts_rebuild_only_when_revision_changes(
     revision = (1, "first")
     monkeypatch.setattr(guides.provider_lifecycle, "provider_catalog_revision", lambda: revision)
     caches = [guides._gateway_cost_context]
-    if path in (PAGES[0], PAGES[2]):
+    if path in (PAGES[0], PAGES[2], PAGES[4]):
         caches.append(guides._opencode_context)
     for cache in caches:
         assert cache.cache_info().misses == 0
@@ -119,6 +119,9 @@ def test_guide_contexts_expire_between_lifecycle_revisions(
                 assert any(DEEPSEEK_MODEL in config["model"] for config in configs) is not expired
             if path == PAGES[1]:
                 assert bool(soup.select(f'tr[data-model="{small_id}"]')) is not expired
+            if path == PAGES[4]:
+                assert bool(soup.select(f'tr[data-model="{DEEPSEEK_MODEL}"]')) is not expired
+                assert bool(soup.select('pre[data-example="curl"]')) is not expired
             if path != PAGES[0]:
                 assert bool(soup.select("[data-route-count]")) is not expired
         for cache in (guides._opencode_context, guides._gateway_cost_context):
@@ -141,7 +144,9 @@ def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> No
     assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
     for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert path in client.get(index).text
-    if path != "/docs/claude-code":
+    if path == "/docs/deepseek-harness":
+        assert soup.find("time", datetime="2026-12-01")
+    elif path != "/docs/claude-code":
         assert soup.find("time", datetime="2026-11-24")
     graphs = [json.loads(script.string) for script in soup.select('script[type="application/ld+json"]')]
     faqs = [node for graph in graphs for node in graph["@graph"] if node["@type"] == "FAQPage"]
@@ -168,6 +173,29 @@ def _validate_chat(body: dict[str, Any]) -> None:
     provider_route_preferences(body)
     for model_id in [body["model"], *body.get("models", [])]:
         assert model_id in guides.MODELS
+
+
+def test_deepseek_harness_examples_match_catalog(client: TestClient) -> None:
+    import yaml
+
+    soup = BeautifulSoup(client.get("/docs/deepseek-harness").text, "html.parser")
+    catalog = {model["id"]: model for model in client.get("/v1/models").json()["data"]}
+    row = soup.select_one(f'tr[data-model="{DEEPSEEK_MODEL}"]')
+    assert row is not None
+    context = re.search(r"with ([\d,]+) context tokens", row.get_text())
+    assert context and int(context.group(1).replace(",", "")) == catalog[DEEPSEEK_MODEL]["context_length"]
+    for alias in soup.select("tr[data-alias]"):
+        assert alias["data-alias"] in catalog
+    patch = yaml.safe_load(soup.select_one('pre[data-example="cordis-patch"]').get_text())
+    provider = patch[0]["config"]["providers"]["trustedrouter"]
+    assert patch[0]["id"] == "llm-pi-ai" and provider["api"] == "openai-completions"
+    assert provider["baseURL"] == "https://api.trustedrouter.com/v1"
+    for model in provider["models"]:
+        assert model["id"] in catalog
+    curl = soup.select_one('pre[data-example="curl"]').get_text()
+    body = json.loads(curl.split("-d '", 1)[1].rsplit("'", 1)[0])
+    assert body["model"] == DEEPSEEK_MODEL
+    _validate_chat(body)
 
 
 @pytest.mark.parametrize("path", [PAGES[0], PAGES[2]])

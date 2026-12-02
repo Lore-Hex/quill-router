@@ -118,6 +118,7 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/opencode", "opencode_docs"),
                           ("/docs/claude-code", "claude_code_docs"),
                           ("/docs/opencode-deepseek", "opencode_deepseek_docs"),
+                          ("/docs/deepseek-harness", "deepseek_harness_docs"),
                           ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
                           ("/llm-gateway-pricing", "llm_gateway_pricing"),
                           ("/api/docs", "legacy_api_reference"),
