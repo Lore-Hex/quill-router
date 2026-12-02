@@ -394,9 +394,9 @@ moves a tag.
   correctly.
 
 #977's own image was built before the build job had that step and carries no
-tag. No image is tagged by hand, so the first tagged image is the first
-release after step 3's gateway change, and the setting can be turned on only
-after a second such release has rolled every region.
+tag. No image is tagged by hand, so the first tagged image is the one
+released from step 3's gateway change itself, and the setting can be turned
+on only after one more release has rolled every region.
 
 ### Named port
 
@@ -477,7 +477,8 @@ Before `mixed`, also:
   applied: the backend service's description reads back with the marker, and
   the workflow that changes the setting can authenticate.
 - Every region's two newest instance templates carry tagged images (step 3,
-  "The image floor"): two releases after step 3's gateway change.
+  "The image floor"): the release of step 3's gateway change and one more
+  after it.
 - No deploy run from before step 3 is queued. Such a run cannot roll while the
   setting is on, and must not be re-run.
 - The list under "Not verified" in step 3 is measured or seen. For the settle
