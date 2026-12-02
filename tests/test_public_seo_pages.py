@@ -1579,18 +1579,89 @@ def test_model_comparison_surfaces_distinct_measured_route_metrics(
 
 
 def test_comparison_verdict_wording_matches_the_numbers() -> None:
-    from trusted_router.dashboard import _compare_dollars, _compare_tokens, _price_phrase
+    from trusted_router.dashboard import (
+        _compare_dollars,
+        _compare_tokens,
+        _price_phrase,
+        _short_price_phrase,
+    )
 
     assert _price_phrase(1.1) is None  # under 25% stays out of the verdict
     assert _price_phrase(1.5) == "costs less"  # not "about half as much"
     assert _price_phrase(2.0) == "costs about half as much"
     assert _price_phrase(3.13) == "costs about a third as much"
     assert _price_phrase(12.0) == "costs under a tenth as much"
+    # The phone verdict keeps the same cut-offs with shorter words.
+    assert _short_price_phrase(1.1) is None
+    assert _short_price_phrase(1.5) == "is cheaper"
+    assert _short_price_phrase(2.0) == "is 2× cheaper"
+    assert _short_price_phrase(3.13) == "is 3× cheaper"
+    assert _short_price_phrase(9.6) == "is 10× cheaper"
+    assert _short_price_phrase(12.0) == "is over 10× cheaper"
     assert _compare_tokens(163_840) == "164K"
     assert _compare_tokens(999_600) == "1M"
     assert _compare_tokens(1_048_576) == "1.05M"
     assert _compare_dollars(675_200) == "$0.68"
     assert _compare_dollars(10) == "$0.00001"
+
+
+@pytest.mark.parametrize("kimi_sooner", [True, False])
+def test_comparison_hero_short_verdict_flips_with_the_full_one(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    kimi_sooner: bool,
+) -> None:
+    from bs4 import BeautifulSoup
+
+    from trusted_router import dashboard
+
+    fast, slow = 120, 480
+
+    def measured(model_id: str, **_kwargs: object) -> list[dict[str, object]]:
+        kimi = model_id == "moonshotai/kimi-k2.6"
+        return [{
+            "provider": "together" if kimi else "zai",
+            "sample_count": 9,
+            "p50_ttft_ms": fast if kimi == kimi_sooner else slow,
+            "uptime": 1.0,
+        }]
+
+    monkeypatch.setattr(dashboard, "measured_for_model", measured)
+    _serve_glm_51(monkeypatch)
+    response = client.get("/compare/models/moonshotai/kimi-k2.6/vs/z-ai/glm-5.1")
+    assert response.status_code == 200
+    hero = BeautifulSoup(response.text, "html.parser").select_one(".compare-hero")
+    assert hero is not None
+    full = hero.select_one(".compare-verdict-full").get_text()
+    short = hero.select_one(".compare-verdict-short").get_text()
+
+    def sentence_with(text: str, phrase: str) -> str:
+        return next(part for part in text.split(". ") if phrase in part)
+
+    winner = "Kimi K2.6" if kimi_sooner else "GLM 5.1"
+    assert sentence_with(full, "starts answering sooner").startswith(winner)
+    assert sentence_with(short, "answers sooner").startswith(winner)
+    assert "starts answering" not in short
+    assert full.endswith("One API key runs both.")
+    assert "One API key" not in short
+
+
+def test_comparison_hero_has_no_button_and_header_keeps_sign_in(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bs4 import BeautifulSoup
+
+    _serve_glm_51(monkeypatch)
+    response = client.get("/compare/models/moonshotai/kimi-k2.6/vs/z-ai/glm-5.1")
+    assert response.status_code == 200
+    page = BeautifulSoup(response.text, "html.parser")
+    hero = page.select_one(".compare-hero")
+    assert hero is not None
+    assert hero.select("button, .compare-cta-note") == []
+    # The header keeps the site-wide Sign in.
+    header_button = page.select_one(".trnav .signin")
+    assert header_button is not None
+    assert header_button.get_text(strip=True) == "Sign in"
 
 
 def test_comparison_table_tints_each_rows_better_value(

@@ -7450,6 +7450,19 @@ def _price_phrase(ratio: float) -> str | None:
     return "costs less"
 
 
+def _short_price_phrase(ratio: float) -> str | None:
+    """_price_phrase for the phone verdict: the same cut-offs, shorter words."""
+    phrase = _price_phrase(ratio)
+    if phrase is None:
+        return None
+    share = int(ratio + 0.5)
+    if share > 10:
+        return "is over 10× cheaper"
+    if phrase == "costs less":
+        return "is cheaper"
+    return f"is {share}× cheaper"
+
+
 def _join_phrases(phrases: Sequence[str]) -> str:
     if len(phrases) == 1:
         return phrases[0]
@@ -7612,38 +7625,50 @@ def _comparison_board(
             ),
         )
 
-    # Hero verdict: what each model is better at, in plain words.
+    # Hero verdict: what each model is better at, in plain words. Phones show
+    # a short form built from the same wins, so the two always agree.
     phrases: tuple[list[str], list[str]] = ([], [])
+    short_phrases: tuple[list[str], list[str]] = ([], [])
     best_for: tuple[list[str], list[str]] = ([], [])
     for side in (0, 1):
         other = 1 - side
         if "price" in wins[side]:
-            phrase = _price_phrase(totals[other] / max(totals[side], 1))
+            price_ratio = totals[other] / max(totals[side], 1)
+            phrase = _price_phrase(price_ratio)
             if phrase:
                 phrases[side].append(phrase)
+                short_phrases[side].append(cast(str, _short_price_phrase(price_ratio)))
                 best_for[side].append("low cost")
         if "context" in wins[side]:
             ratio = cast(int, contexts[side]) / max(cast(int, contexts[other]), 1)
             # Round down, and leave small differences out of the verdict.
             times = int(ratio)
             if ratio >= 1.25:
-                phrases[side].append(
-                    f"reads {_NUMBER_WORDS[times]} times more context" if times in _NUMBER_WORDS else "reads more context"
-                )
+                if times in _NUMBER_WORDS:
+                    phrases[side].append(f"reads {_NUMBER_WORDS[times]} times more context")
+                    short_phrases[side].append(f"has {times}× the context")
+                else:
+                    phrases[side].append("reads more context")
+                    short_phrases[side].append("has more context")
                 best_for[side].append("long documents")
         if "ttft" in wins[side]:
             phrases[side].append("starts answering sooner")
+            short_phrases[side].append("answers sooner")
         if "throughput" in wins[side]:
             phrases[side].append("generates faster")
+            short_phrases[side].append("generates faster")
         # "Speed" only when the other model wins neither speed row.
         speed_rows = {"ttft", "throughput"}
         if speed_rows & set(wins[side]) and not speed_rows & set(wins[other]):
             best_for[side].append("speed")
-    sentences = [
-        f"{_hero_model_name(model)} {_join_phrases(found)}."
-        for model, found in zip(models, phrases, strict=True)
-        if found
-    ]
+    sentences, short_sentences = (
+        [
+            f"{_hero_model_name(model)} {_join_phrases(found)}."
+            for model, found in zip(models, found_phrases, strict=True)
+            if found
+        ]
+        for found_phrases in (phrases, short_phrases)
+    )
     if any(best_for):
         # A summary row under the prices: what each model is the better pick for.
         rows.insert(
@@ -7658,6 +7683,7 @@ def _comparison_board(
     return {
         "rows": rows,
         "verdict": (" ".join(sentences) + " One API key runs both.") if sentences else "",
+        "verdict_short": " ".join(short_sentences),
     }
 
 

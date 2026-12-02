@@ -51,8 +51,14 @@
   color: var(--tr-color-text-primary);
 }
 .public-wrap .compare-hero .compare-lead strong { font-weight: 650; }
+/* Practical read: the full sentence, or its short form on phones. */
+.compare-verdict-short { display: none; }
+
+@media (max-width: 700px) {
+  .compare-verdict-full { display: none; }
+  .compare-verdict-short { display: inline; }
+}
 .public-wrap .compare-hero .compare-lead {
-  max-width: 34em;
   margin: 0;
   color: var(--tr-color-text-primary);
   font-size: clamp(18px, 2vw, 21px);
@@ -61,18 +67,21 @@
 }
 
 
-.compare-cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
-.compare-band .compare-cta { flex-direction: column; align-items: flex-start; }
-.compare-cta .btn.primary { min-height: 52px; padding-inline: 26px; font-size: 17px; font-weight: 650; }
-.compare-cta-note { margin: 0; color: var(--tr-color-text-primary); font-size: 16px; font-weight: 500; line-height: 1.5; }
+/* The page's one sign-up button, centred in the closing band. */
+.compare-cta { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.compare-cta .btn.primary { min-height: 60px; padding: 0 48px; font-size: 19px; font-weight: 650; justify-content: center; }
+.compare-cta-note { margin: 0; color: var(--tr-color-text-primary); font-size: 15px; font-weight: 500; line-height: 1.5; }
 
 /* Sections */
-.compare-section { padding: 0 0 72px; }
+.compare-section { padding: 0 0 56px; }
 .compare-section h2 { margin: 0 0 10px; color: var(--tr-color-text-primary); font-size: clamp(26px, 3vw, 32px); line-height: 1.15; }
 .public-wrap .compare-section > p { margin: 0 0 20px; color: var(--tr-color-text-primary); font-size: 18px; font-weight: 450; line-height: 1.6; }
 .compare-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; margin-bottom: 16px; }
 .compare-section-head h2 { margin: 0; }
 .compare-note { margin: 16px 0 0; color: var(--tr-color-text-secondary); font-size: 15px; line-height: 1.55; }
+/* The note closes its section, so it adds no space of its own: every gap
+   between sections is the section padding alone. */
+.public-wrap .compare-section > .compare-note { margin-bottom: 0; }
 
 
 /* Two-item comparison table. Same shape as pattern A in the shared table
@@ -216,7 +225,9 @@
   font-size: 13px;
   font-weight: 550;
 }
-.compare-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+/* One link per line: a column often fits two or three of them, so a
+   wrapped row would leave one hanging. */
+.compare-links { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .compare-table .compare-item { text-decoration: none; }
 
 
@@ -274,19 +285,20 @@
 }
 .compare-chip:hover,
 .compare-chip:focus-visible { border-color: var(--tr-color-line-strong); background: var(--tr-color-surface-hover); }
-/* Closing band */
+/* Closing band: a centred sign-off, its own box, with one large button. */
 .compare-band {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
+  align-items: center;
   gap: 16px;
-  padding: 44px 48px;
+  padding: 56px 32px;
   border-radius: var(--tr-square, 16px);
   background: var(--compare-win-bg);
+  text-align: center;
 }
 .compare-band h2 { margin: 0; color: var(--tr-color-text-primary); font-size: clamp(26px, 3.4vw, 36px); line-height: 1.15; }
 .compare-band .compare-cta-note { color: var(--tr-color-text-on-photo); }
-.public-wrap .compare-band .compare-band-lead { max-width: 36em; margin: 0; color: var(--tr-color-text-primary); font-size: 17px; line-height: 1.55; }
+.public-wrap .compare-band .compare-band-lead { max-width: 36em; margin: 0 auto; color: var(--tr-color-text-primary); font-size: 17px; line-height: 1.55; }
 
 
 @media (max-width: 640px) {
@@ -296,10 +308,11 @@
   .compare-logos img { width: 40px; height: 40px; border-radius: var(--tr-square, 10px); }
   .compare-logos img + img { margin-left: -10px; }
   .compare-hero h1 { font-stretch: 112%; }
-  .compare-cta { align-items: stretch; }
-  .compare-cta .btn.primary { width: 100%; justify-content: center; }
-  .compare-cta-note { width: 100%; text-align: center; }
-  .compare-section { padding-bottom: 44px; }
+  .compare-cta { align-self: stretch; align-items: stretch; }
+  /* Phones: heading, button and free-tokens line only. */
+  .compare-band .compare-band-lead { display: none; }
+  /* Phones have short screens: tighter gaps between sections. */
+  .compare-section { padding-bottom: 24px; }
   .public-wrap .compare-section > p { font-size: 16px; }
   .compare-faq summary { font-size: 16px; padding: 14px 0; }
   .compare-faq details p { font-size: 15px; }

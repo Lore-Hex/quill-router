@@ -134,8 +134,14 @@ def test_model_page_agent_prompt_names_the_model(client: TestClient) -> None:
 
 
 def _compare_hero(html: str) -> str:
-    match = re.search(r'<section class="compare-hero">.*?</section>', html, re.S)
+    match = re.search(r'<section class="compare-hero"[^>]*>.*?</section>', html, re.S)
     assert match, "comparison hero missing"
+    return match.group(0)
+
+
+def _compare_band(html: str) -> str:
+    match = re.search(r'<section class="compare-band">.*?</section>', html, re.S)
+    assert match, "comparison closing band missing"
     return match.group(0)
 
 
@@ -151,18 +157,19 @@ def test_comparison_page_label_follows_both_models(client: TestClient) -> None:
     )
     both = client.get(f"/compare/models/{funded}/vs/{second}", follow_redirects=True)
     assert both.status_code == 200
+    # The hero has no button; the closing band carries Start building and
+    # names the free tokens.
     hero = _compare_hero(both.text)
-    assert NO_CARD in hero
-    assert CTA in hero
-    assert hero.count("data-catalog-cta") == 1
+    assert "data-catalog-cta" not in hero
+    assert NO_CARD not in hero
+    assert NO_CARD in _compare_band(both.text)
 
     # A pair with a bring-your-own-key model makes no credit claim.
     mixed = client.get(f"/compare/models/{funded}/vs/{byok}", follow_redirects=True)
     assert mixed.status_code == 200
-    hero = _compare_hero(mixed.text)
-    assert NO_CARD not in hero
-    assert "Try both on us." not in hero
-    assert "runs on your own provider key" in hero
+    assert NO_CARD not in mixed.text
+    assert "Try both on us." not in mixed.text
+    assert "runs on your own provider key" in _compare_band(mixed.text)
 
 
 def test_provider_page_is_free_to_start_when_it_has_credits_routes(client: TestClient) -> None:
