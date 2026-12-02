@@ -430,6 +430,10 @@ unseen, each of which step 4 needs:
 
 - how long a capacity change takes to stop new connections (the 90 s settle
   time is a guess), and that open connections continue;
+- how the API reports a backend at capacity 0. The tooling takes a capacity
+  it cannot read as unknown and fails closed: if the field were left out at
+  0, a drain would not read back, the drain flag would fail, and no rollout
+  could start while the setting is on. The measurement above shows it;
 - that `get-health` and the backend service read the way the reconciler's
   account sees them in production;
 - attestation through the balancer for each derived name, with the exporter
