@@ -208,12 +208,28 @@ def test_the_balancer_writes_the_proxy_line() -> None:
     # Google's proxy ranges (step 2 of the design note). It must not go back
     # to NONE while such a release serves: a gateway that reads lines would
     # then take a caller's own first bytes for the balancer's, and the caller
-    # could name any address. The gateway repository's deploy checks the live
-    # setting before it rolls a release; this pins the source it is applied
-    # from. Exactly one setting, so a second, commented or conditional one
-    # cannot hide behind the first.
+    # could name any address. The gateway release brings a deploy check of
+    # the live setting (Lore-Hex/quill-cloud-proxy#977); this pins the source
+    # that setting is applied from. Exactly one setting in the block, so a
+    # second or conditional one cannot hide behind the first.
     proxy = resource(source(), "google_compute_target_tcp_proxy", "gateway")
     assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["PROXY_V1"]
+    # And nothing that keeps the written setting from being the applied one:
+    # uncommented() strips # lines only, so a block comment around the line
+    # would still match above while Terraform applied the default, NONE; and
+    # an ignored change would leave whatever production holds.
+    raw = GATEWAY_LB.read_text(encoding="utf-8")
+    assert "/*" not in raw and "*/" not in raw
+    assert "ignore_changes" not in source()
+
+
+def test_the_health_check_carries_no_proxy_line() -> None:
+    # A health check has a proxy_header of its own, separate from the proxy's.
+    # The liveness port answers plain HTTP and does not read a PROXY line, so
+    # a probe that began with one would fail, every backend would go
+    # unhealthy, and the balancer would have nowhere to send.
+    check = resource(source(), "google_compute_health_check", "gateway")
+    assert "proxy_header" not in check
 
 
 def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:

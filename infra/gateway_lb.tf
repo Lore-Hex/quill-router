@@ -41,16 +41,17 @@
 # THE ADDRESS IS PUBLIC
 #
 # Dark means unpublished, not unreachable. Whoever connects to the address
-# with an API server name is served by a gateway, as they are today on any
-# gateway's own public address. Two things differ on this path until step 2:
-# the gateway counts failed sign-ins against Google's proxy addresses, so
-# callers here share buckets with each other, and one caller's failures are
-# spread over many proxy addresses, which loosens the limit for that caller
-# (the extra key checks reach the control plane, as they do today for a
-# caller who tries each gateway's address in turn); and during a rollout the
-# balancer can hand a caller a new instance before the rollout's gates have
-# passed it. That is accepted for the dark stage and is why no name may point
-# here before step 2.
+# with an API server name reaches a gateway, as they do today on any
+# gateway's own public address. Since the proxy below writes a PROXY line, a
+# gateway from before the release that reads one closes such a connection, so
+# the path serves no one until that release (step 2 of the design note).
+# The line is there because, without it, the gateway counts failed sign-ins
+# against Google's proxy addresses and callers here share buckets with each
+# other. One thing still differs from a gateway's own address once the path
+# serves again: during a rollout the balancer can hand a caller a new
+# instance before the rollout's gates have passed it. That is accepted for
+# the dark stage and is why no name may point here before steps 2 and 3 are
+# done.
 #
 # SWITCHING IT OFF, AND CHANGING THE GROUPS
 #
@@ -213,6 +214,8 @@ resource "google_compute_backend_service" "gateway" {
 }
 
 resource "google_compute_target_tcp_proxy" "gateway" {
+  # The provider cannot change the description below in place: rewording it
+  # plans a replacement of the proxy, which the apply's plan guard refuses.
   project         = local.gcp_project_id
   name            = "tr-gateway-tcp-proxy"
   description     = "TCP proxy of the gateway load balancer; carries TLS through untouched"
@@ -225,9 +228,10 @@ resource "google_compute_target_tcp_proxy" "gateway" {
   # never takes a caller's own first bytes for the balancer's. A gateway from
   # before that release reads the line as a bad TLS record and closes, which
   # only this unpublished path sees. Never back to NONE while a release that
-  # reads lines serves: a caller could then name any address. The gateway
-  # repository's deploy refuses to roll such a release unless the live proxy
-  # says PROXY_V1.
+  # reads lines serves: a caller could then name any address. That release
+  # brings a deploy check with it (Lore-Hex/quill-cloud-proxy#977): before it
+  # rolls, it reads this project's live target TCP proxies and refuses unless
+  # each one that has backends is set to PROXY_V1.
   proxy_header = "PROXY_V1"
 }
 
@@ -245,4 +249,8 @@ resource "google_compute_global_forwarding_rule" "gateway_tls" {
 output "gateway_lb_address" {
   description = "The gateway load balancer's address (dark until the cutover)."
   value       = google_compute_global_address.gateway.address
+  # Kept out of the apply's log, which is public. The address is no secret
+  # (anyone who connects to it reaches a gateway), but nothing should
+  # advertise it before the cutover. Read it with `terraform output -raw`.
+  sensitive = true
 }
