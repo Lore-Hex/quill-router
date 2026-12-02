@@ -38,13 +38,14 @@
   <link rel="stylesheet" href="/static/charter.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/site-chrome.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/content-layout.css?v={{ static_version|default('local') }}">
+  {% if guide_page %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}">{% endif %}
   {% block head_extra %}{% endblock %}
   {% if json_ld_blob %}<script type="application/ld+json" nonce="{{ csp_nonce() }}">{{ json_ld_blob|safe }}</script>{% endif %}
 {% if brand_theme() == "nyte" %}<script src="/static/nyte-page.js?v={{ static_version|default('local') }}"></script><link rel="stylesheet" href="/static/nyte-theme.css?v={{ static_version|default('local') }}">{% endif %}</head>
 <body {% block body_attributes %}{% endblock %}>
   {% include "public/_nav.html" %}
   {% block promotion %}{% endblock %}
-  <main id="main" class="wrap public-wrap">
+  <main id="main" class="wrap public-wrap{% if guide_page %} guide-page{% endif %}">
     {% block hero %}
     {% if hero_pitch is defined and hero_pitch %}
     {# Catalog pages (model, comparison, provider): the label and sentence come
@@ -75,7 +76,7 @@
     {# A long title shows a shorter one on phones (CSS reads data-short); the
        h1 text itself is always the full title. #}
     {% set short_title = page_header_short_title(header_url) %}
-    <section class="public-hero marketing-hero page-header" data-title-size="{{ page_header_title_size(heading) }}" data-phone-title-size="{{ page_header_title_size(short_title or heading, true) }}">
+    <section class="public-hero marketing-hero page-header{% if guide_page %} guide-header{% endif %}" data-title-size="{{ page_header_title_size(heading) }}" data-phone-title-size="{{ page_header_title_size(short_title or heading, true) }}">
       <div class="page-header-copy">
         <div class="page-header-title">{{ page_header_icon(header_url) }}<h1{% if short_title %} data-short="{{ short_title }}"{% endif %}><span class="title-full">{{ heading }}</span></h1></div>
         {% if short_line %}
@@ -83,12 +84,15 @@
         {% else %}
         <p class="lead">{{ description }}</p>
         {% endif %}
+        {# Guide pages have no header buttons: their sign-up is the closing band. #}
+        {% if not guide_page %}
         <div class="hero-actions">
           <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
           <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
         </div>
+        {% endif %}
         {# Legal, careers and error pages empty this block: no offer line there. #}
-        {% block hero_free_note %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endblock %}
+        {% block hero_free_note %}{% if not guide_page %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}{% endblock %}
       </div>
     </section>
     {% endif %}
@@ -114,6 +118,12 @@
     </section>
     {% endif %}
     {% endblock %}
+    {% if guide_page %}
+    {# The page's one sign-up: the comparison pages' closing band, titled with
+       the page's short header line (or its title when it has none). #}
+    {% import "public/_compare_kit.html" as kit with context %}
+    {{ kit.closing_band(page_header_short_line(guide_url) or heading, free_tokens_line()) }}
+    {% endif %}
   </main>
   {% block footer %}{% include "public/_footer.html" %}{% endblock %}
   {% include "public/_signin.html" %}

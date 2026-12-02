@@ -2040,6 +2040,100 @@
   }
 }
 
+/* Guide pages (templates/public/seo_*.html, except /openrouter-alternative):
+   the comparison pages' shorter header with no buttons, the first block
+   unboxed, every body button as a plain link, and one sign-up in the closing
+   band (_compare_kit.closing_band, styled by compare.css). */
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+  padding-bottom: 64px;
+}
+
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+  height: 48px;
+  background-size: 100% 60px;
+}
+
+:root main.guide-page > .guide-header + .marketing-split > .marketing-copy,
+:root main.guide-page > .guide-header + .panel + .marketing-split > .marketing-copy {
+  padding: 0 32px 0 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+}
+
+/* A note before the first block reads as an aside: a rule, not a box. */
+:root main.guide-page > .guide-header + .panel {
+  padding: 0 0 0 16px;
+  border: 0;
+  border-left: 3px solid var(--nyte-ink, currentColor);
+  background: none;
+  box-shadow: none;
+}
+
+/* Buttons in the body read as links, one row per group. The closing band
+   keeps the page's only orange button. */
+:root main.guide-page > :not(.compare-band, .public-hero) .btn {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  font: inherit;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) .btn:hover {
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  background: none;
+  text-decoration-thickness: 2px;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) :is(p, div):has(> .btn):not(:has(> :not(.btn))) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 28px;
+}
+
+/* The band spans the guide's content column (compare.css caps it at the
+   comparison pages' 880px reading column). */
+:root main.guide-page > .compare-band {
+  max-width: none;
+  margin-top: 48px;
+}
+
+/* Whatever section comes before the band, the gap above it is the same. */
+:root main.guide-page > :has(+ .compare-band) {
+  margin-bottom: 0;
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+    padding-bottom: 40px;
+  }
+
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+    height: 32px;
+    background-size: 100% 40px;
+  }
+
+  :root main.guide-page > .guide-header + .marketing-split > .marketing-copy,
+  :root main.guide-page > .guide-header + .panel + .marketing-split > .marketing-copy {
+    padding: 0;
+  }
+  :root main.guide-page > .compare-band {
+    margin-top: 32px;
+  }
+}
+
 /* Model comparison pages: a shorter hero. The Band is half height and the
    bottom padding (which holds the Band) is tighter, so the table starts
    sooner. The hero has no button; the closing band carries Start building. */
