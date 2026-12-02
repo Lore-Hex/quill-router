@@ -185,6 +185,16 @@ locals {
     "trustedrouter-tencentcloud-pricing-api-credential",
   ]
 
+  # The entries of ci_prices_secret_ids that are not direct-provider keys.
+  # Every other entry must be in direct_provider_secret_ids
+  # (infra/direct_provider_secrets.tf), the list the enclave and the deploy
+  # identity are granted from, so a provider key cannot reach the price
+  # refresh and miss the enclave.
+  ci_prices_non_provider_secret_ids = [
+    "trustedrouter-tr-api-key-for-self-heal",
+    "trustedrouter-tencentcloud-pricing-api-credential",
+  ]
+
   # The secrets the workflow runs `gcloud secrets describe` on before reading
   # them, which takes secretmanager.secrets.get as well.
   ci_prices_described_secret_ids = [
@@ -333,6 +343,13 @@ resource "google_secret_manager_secret_iam_member" "ci_prices_secret" {
 
   # The Tencent pricing credential's container is created in this config.
   depends_on = [google_secret_manager_secret.tencentcloud_pricing_api_credential]
+
+  lifecycle {
+    precondition {
+      condition     = contains(local.direct_provider_secret_ids, each.key) || contains(local.ci_prices_non_provider_secret_ids, each.key)
+      error_message = "A provider key in ci_prices_secret_ids is missing from direct_provider_secret_ids (infra/direct_provider_secrets.tf)."
+    }
+  }
 }
 
 resource "google_secret_manager_secret_iam_member" "ci_prices_described_secret" {

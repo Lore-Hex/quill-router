@@ -187,7 +187,7 @@
       "cached_input_token_price_per_m": 60000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 524288,
+          "max_prompt_tokens": 512000,
           "input_token_price_per_m": 300000,
           "output_token_price_per_m": 1200000,
           "cached_input_token_price_per_m": 60000
