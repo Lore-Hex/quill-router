@@ -2307,12 +2307,6 @@
       "supported_efforts": [],
       "default_effort": null
     },
-    "openai/o3-mini:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
     "openai/o3-pro": {
       "mandatory": true,
       "default_enabled": false,
@@ -2320,12 +2314,6 @@
       "default_effort": null
     },
     "openai/o3:batch": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "openai/o4-mini:batch": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],

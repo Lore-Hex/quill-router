@@ -155,13 +155,11 @@
       },
       "input_token_price_per_m": 350000,
       "output_token_price_per_m": 2750000,
-      "cached_input_token_price_per_m": 80000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-01T07:10:16Z"
+      "cached_input_token_price_per_m": 80000
     }
   ],
   "source": "https://inference.muna.ai/integrations/trustedrouter/catalog",
-  "generated_at": "2026-12-02T06:28:27Z",
+  "generated_at": "2026-12-02T08:28:47Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3
 }

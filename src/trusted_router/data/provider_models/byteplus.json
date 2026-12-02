@@ -1405,9 +1405,7 @@
       "status": 1,
       "id": "bytedance/glm-5-4-261123",
       "upstream_id": "glm-5-4-261123",
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
-      "unresolved_since": "2026-12-02",
+      "routable": true,
       "context_length": 1048576,
       "max_output_tokens": 131072,
       "supported_features": [
@@ -1418,11 +1416,30 @@
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "dola-seed-audio-1-5",
+      "title": "dola-seed-audio-1-5-261128",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dola-seed-audio-1-5-261128",
+      "upstream_id": "dola-seed-audio-1-5-261128",
+      "routable": false,
+      "routable_reason": "unsupported-api"
     }
   ],
   "source": "https://ark.ap-southeast.bytepluses.com/api/v3/models",
   "pricing_source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
-  "generated_at": "2026-12-02T06:28:27Z",
+  "generated_at": "2026-12-02T08:28:47Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 63
+  "model_count": 64
 }

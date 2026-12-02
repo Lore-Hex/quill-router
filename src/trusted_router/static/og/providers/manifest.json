@@ -127,10 +127,10 @@
   },
   "byteplus": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "BytePlus ModelArk",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "byteplus"
   },
@@ -595,10 +595,10 @@
   },
   "nebius": {
     "card_version": 2,
-    "model_count": 24,
+    "model_count": 25,
     "name": "Nebius Token Factory",
     "privacy": "Zero retention",
-    "route_count": 46,
+    "route_count": 48,
     "route_mode": "Prepaid + BYOK",
     "slug": "nebius"
   },
@@ -721,10 +721,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 4,
+    "route_count": 2,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
