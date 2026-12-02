@@ -759,6 +759,113 @@ Before the setting moves from `shadow` to `enforce` (§6 of the design): 20,000
 member is pinned on both nodes. The gate was taken early on 2026-11-30
 (design §6), and the setting is `enforce`.
 
+## 8. Keys with a lifetime cap
+
+A key with a lifetime cap that is not `budget_strict` is gated by the setting
+`fastpath_pilot_soft_caps`, which the edge policy carries
+(`docs/design/fast-admission-e2-soft-caps.md` §5).
+
+**Off** (the member absent). Every capped key passes `key.key_cap` as
+before, and its `tr_key_limit` rows are never read. Its decisions are the
+ones of before. Two things do change on a node that runs this release, under
+every setting, because a capped key is now in the cache's cohort:
+
+- the cache reads and keeps warm the credit rows of the key's workspace: at
+  most one strong read every 5 s for each such workspace on each node, while
+  the key was used in the last minute;
+- on a node with the read-through wait on (`-edge-decide-cache-wait`,
+  100 ms where it is set), a capped key's request that finds the workspace's
+  credit entry cold waits for one more strong read before it passes. If that
+  wait times out it passes as `cache.key`, not `key.key_cap`.
+
+**Shadow.** The edge still passes the key as `key.key_cap`. The shadow
+composes its answer, reads the key's rows off the request path (at most five
+checks a second a node, a bucket of their own) and compares.
+
+**Enforce.** The edge reads the rows for each request (request tag
+`fastpath-read-key-cap`) and answers, with no key hold, when every row has
+room for ten of the request's holds and for what this node answered on the
+key in the last five minutes on top. Otherwise Python answers, and the pass
+says why:
+
+| Pass | Meaning |
+|---|---|
+| `key_cap.near` | under ten holds of room: near the cap, or past it |
+| `key_cap.busy` | ten holds of room, but not beside this node's own answers of the last five minutes, which may not have settled |
+| `key_cap.untracked` | the node cannot say what it answered on the key lately: it started within the last five minutes, or its table of pending sums is full. The rows are not read. Expect it on every capped key for five minutes after an edge restart or deploy |
+| `key_cap.unread` | the read failed or ran past 300 ms |
+| `key_cap.rows` | rows missing, or not as Python's writers leave them |
+| `key_cap.config_drift` | the cap changed since the edge read the key |
+| `key_cap.overflow` | a sum left int64 |
+
+A strict key with a cap passes `key.key_cap` under every setting.
+
+The cap is not exact for a key the edge answers (design §4.5). One edge
+process's answers that have not settled never exceed the room it read under
+the cap when it last answered. Processes do not see each other, so a burst
+can pass the cap by at most the largest room a process reads while the
+burst lasts, once for each edge process. That room can be more than was
+left when the burst began (Python's holds being refunded widen it), and is
+never more than what is unspent under the cap. A request that runs longer
+than five minutes, or whose charge is booked later than that (the drain
+after an outage, a reaped stream's last snapshot), is outside that bound.
+After an overshoot the key reads no room, the edge passes it, and Python
+answers the 402.
+
+The shadow line's `soft_cap` map counts the classes of these keys'
+decisions and its `caps` map the checks. `fastpathwatch edge` gives
+`soft_cap_compared`, `soft_cap_agree_full`,
+`soft_cap_would_admit_python_refused`, `soft_cap_race`,
+`soft_cap_race_unconfirmed`, `soft_cap_near`, `soft_cap_would_pass`,
+`soft_cap_unchecked`, `soft_cap_reads`, `soft_cap_admits`,
+`soft_cap_near_python_refused`, `soft_cap_near_python_refused_keys` and
+`soft_cap_unread`.
+
+When Go would admit and Python refuses the cap, the shadow reads the key's
+rows once more. `cap_race` means the room Go read is gone: counted, not
+paged. `would_admit_python_refused` (the rows still hold the request) and
+`cap_race_unconfirmed` (no re-read, rows that are no longer the cap's, or a
+reading the shadow does not know; the `caps` map's
+`race.unconfirmed.<why>` says which) both page.
+
+Each of the three writes one line to the node's log, which is where a race
+is read:
+
+```text
+fastpath edge decide shadow cap race: class=... key=<first 8 characters of the key hash> hold=... room=... need=... reread_most=... reread_pooled=... why=...
+```
+
+`hold` is the request's estimate, `room` and `need` Go's first read, and
+`reread_most` and `reread_pooled` the largest row room and the rows' rooms
+together on the re-read (`none` where it gave no rooms). A confirmed race
+shows both below the hold. A page carries the same figures. A node writes
+at most 20 such lines a period.
+
+Before the setting moves from `shadow` to `enforce` (§6 of the design), over
+one span:
+
+- 20,000 `soft_cap_admits`, with zero `soft_cap_would_admit_python_refused`
+  and zero `soft_cap_race_unconfirmed`. An admit counts only where Python's
+  own cap check answered the request: a 200 it authorized afresh, or a 402
+  that names the cap;
+- at least 100 `soft_cap_near_python_refused` across at least 10 keys
+  (`soft_cap_near_python_refused_keys`): Python's cap refusals seen on
+  requests the shadow checked. Without them the zero above proves nothing,
+  and one spent key retried would reach 100 alone;
+- every `soft_cap_race` read, from its line above. It does not reset the
+  count;
+- `soft_cap_unread` under 0.1% of `soft_cap_reads`, and the reads' p99 under
+  50 ms.
+
+The gate cannot see the overshoot: under `shadow` Python holds every
+request. Its admit count is also more than `enforce` will answer, which
+passes `key_cap.busy` and `key_cap.untracked` besides.
+
+The setting moves in `rollout.sh`, a Python deploy, and from `off` only once
+the edge release that reads the member is pinned on every node: a node on an
+earlier release refuses a policy that carries it and passes everything
+(`cache.policy`).
+
 ## The way back, fastest first
 
 As §9 and decision 17 give it. Each step leaves the ones after it
@@ -781,6 +888,10 @@ untouched, and what the edge admitted settles through Python as before.
    **Strict keys only**, every workspace: `fastpath_pilot_strict_keys` back
    to `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
    every strict key `key.budget_strict` within the policy's 60 s life (§7).
+   **Capped keys only**, every workspace: `fastpath_pilot_soft_caps` back to
+   `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
+   every capped key `key.key_cap` within the policy's 60 s life, before any
+   read (§8). What it already answered settles through Python as before.
    Under the wildcard, `decide off WORKSPACE` writes an own off row,
    which wins over it; `decide status WORKSPACE` exits 0 with `via` `own`.
    Never `decide delete` an off row to undo a step under an on wildcard:

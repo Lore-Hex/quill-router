@@ -532,6 +532,27 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 	}
 }
 
+// edgeDecide is the configuration of the edge's decide shadow and of its
+// decide path, each only with its flag, over the node's store: the store is
+// the reader of everything either reads, the cap check's rows among them
+// (docs/design/fast-admission-e2-soft-caps.md section 4.3). Without that
+// reader the decide path passes every capped key (key_cap.unread) and the
+// shadow checks none, so TestTheDecidePathAndItsShadowReadCapsFromTheStore
+// holds it.
+func edgeDecide(cfg EdgeConfig, cache *gwstate.Cache, s *store.Store,
+	edgeAlert func(kind, subject, what string)) (decideShadow *edge.DecideShadowConfig, decide *edge.DecideConfig) {
+	if cfg.DecideShadow {
+		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
+		decideShadow.Caps = s
+	}
+	if cfg.Decide {
+		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
+		decide.CacheWait = cfg.DecideCacheWait
+		decide.Caps = s
+	}
+	return decideShadow, decide
+}
+
 // edge starts the edge's server: the enclave's control-plane calls, checked
 // and passed to Python with the edge's verdict (edge.Edge). It reads boots
 // from the store and nothing else of the node's; it stops as the node's
@@ -569,8 +590,6 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	}
 	// The key and workspace cache and its reads exist only with the decide
 	// shadow or the decide path on; the two share it.
-	var decideShadow *edge.DecideShadowConfig
-	var decide *edge.DecideConfig
 	var cache *gwstate.Cache
 	if cfg.Edge.DecideShadow || cfg.Edge.Decide {
 		if cache, err = gwstate.NewCache(gwstate.CacheConfig{Reader: s}); err != nil {
@@ -582,13 +601,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// as the auditor's are, each kind with a policy of its own
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
-	if cfg.Edge.DecideShadow {
-		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
-	}
-	if cfg.Edge.Decide {
-		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
-		decide.CacheWait = cfg.Edge.DecideCacheWait
-	}
+	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
 	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,

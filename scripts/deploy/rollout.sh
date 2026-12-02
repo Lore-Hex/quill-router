@@ -802,6 +802,13 @@ ENV_VARS=(
   # 6's gate before its count (section 6 records it). A literal, so no revision
   # inherits it; off is the way back.
   "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"
+  # Whether the Go edge answers a key with a lifetime cap that is not
+  # budget_strict while it is far from the cap
+  # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
+  # enforce. Off until the edge release that reads the member is pinned on
+  # every node; shadow until section 6's gate passes. A literal, so no
+  # revision inherits it; off is the way back.
+  "TR_FASTPATH_PILOT_SOFT_CAPS=off"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the

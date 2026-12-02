@@ -528,3 +528,148 @@ func TestAStrictKeysRowIsReadWithItAndGatesIt(t *testing.T) {
 		}
 	}
 }
+
+// capFactsCase is a facts case of key_cap_vectors_v1.json
+// (docs/design/fast-admission-e2-soft-caps.md section 7): an api_key body,
+// whether Python's route takes a key hold for it, and what ParseKey must
+// read (go): its Cap, "uncapped", "key_limit" or key_shape:<field>.
+type capFactsCase struct {
+	Name   string `json:"name"`
+	Body   string `json:"body"`
+	Python struct {
+		Error   *string `json:"error"`
+		Capped  bool    `json:"capped"`
+		Strict  bool    `json:"strict"`
+		KeyHold bool    `json:"key_hold"`
+		Shards  int     `json:"shards"`
+	} `json:"python"`
+	Go json.RawMessage `json:"go"`
+}
+
+// TestTheKeyCapFactsAreTheVectors: on every facts case ParseKey reads what
+// the vectors say Go reads (the edge's rule). Where it reads a Cap, Python's
+// route reserves on the key for that body, the key is not strict, and the
+// two read one shard count; the key is in the cohort, and its pilot reason
+// is still key_limit, so gateway_key_vectors_v1.json is unchanged. Where it
+// does not, a body with a lifetime limit set stays out as key_limit, as
+// before the soft-cap rule.
+func TestTheKeyCapFactsAreTheVectors(t *testing.T) {
+	text, err := os.ReadFile(filepath.Join("..", "..", "testdata", "key_cap_vectors_v1.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v struct {
+		Facts []capFactsCase `json:"facts"`
+	}
+	if err := json.Unmarshal(text, &v); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	caps, limits, uncapped, shapes := 0, 0, 0, 0
+	for _, c := range v.Facts {
+		k := ParseKey(c.Body)
+		var want string
+		if json.Unmarshal(c.Go, &want) == nil {
+			switch {
+			case want == "uncapped":
+				uncapped++
+				if k.Cap != nil || k.Reason == ReasonKeyLimit {
+					t.Errorf("%s: Go reads cap %+v (%q), want none", c.Name, k.Cap, k.Reason)
+				}
+			case k.Eligible || k.Cap != nil || k.Reason != want:
+				t.Errorf("%s: Go %q (eligible %v, cap %+v), want %q", c.Name, k.Reason, k.Eligible, k.Cap, want)
+			case want == ReasonKeyLimit:
+				limits++
+			default:
+				shapes++
+			}
+			continue
+		}
+		var w struct {
+			Limit   int64 `json:"limit"`
+			Shards  int   `json:"shards"`
+			Windows bool  `json:"windows"`
+		}
+		if err := json.Unmarshal(c.Go, &w); err != nil {
+			t.Fatalf("%s: %v", c.Name, err)
+		}
+		caps++
+		if !k.Eligible || k.Cap == nil || *k.Cap != (KeyCap{Limit: w.Limit, Shards: w.Shards}) ||
+			(k.Windows != nil) != w.Windows || k.Shards != w.Shards || k.StrictLimitless {
+			t.Errorf("%s: Go %q cap %+v windows %v, want %+v", c.Name, k.Reason, k.Cap, k.Windows != nil, w)
+			continue
+		}
+		if c.Python.Error != nil || !c.Python.Capped || c.Python.Strict || !c.Python.KeyHold ||
+			c.Python.Shards != w.Shards {
+			t.Errorf("%s: Go reads a cap where Python reads %+v", c.Name, c.Python)
+		}
+		if ok, reason := k.PilotAt(now); ok || reason != ReasonKeyLimit {
+			t.Errorf("%s: PilotAt %v %q, want key_limit", c.Name, ok, reason)
+		}
+		if ok, reason := k.At(now); !ok || reason != "" {
+			t.Errorf("%s: At %v %q", c.Name, ok, reason)
+		}
+	}
+	if caps < 8 || limits < 8 || uncapped < 3 || shapes < 2 {
+		t.Fatalf("the cases: %d caps, %d key_limit, %d uncapped, %d shapes", caps, limits, uncapped, shapes)
+	}
+}
+
+// TestACappedKeyIsInTheCohortOnlyAsTheSoftCapRuleReadsIt
+// (docs/design/fast-admission-e2-soft-caps.md section 4.2): a key with a
+// lifetime cap is eligible with its Cap, and its windows beside it, only
+// when the limit is a JSON integer from 0, the key is not strict and its
+// windows are ones Go reads; else it is key_limit, as every capped key was.
+// Its pilot reason is key_limit either way, an expiry or a disabled flag
+// still first.
+func TestACappedKeyIsInTheCohortOnlyAsTheSoftCapRuleReadsIt(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	body := func(extra string) string {
+		return `{"hash":"kh_synthetic","salt":"s","secret_hash":"x","lookup_hash":"lh_synthetic","name":"n",` +
+			`"label":"l","workspace_id":"ws_synthetic","creator_user_id":"u"` + extra + `}`
+	}
+	for _, v := range []struct {
+		name, extra string
+		cap         *KeyCap
+		windows     bool
+		reason      string
+		pilot       string
+	}{
+		{"a cap", `,"limit_microdollars":9`, &KeyCap{Limit: 9, Shards: 1}, false, "", ReasonKeyLimit},
+		{"a zero cap", `,"limit_microdollars":0`, &KeyCap{Limit: 0, Shards: 1}, false, "", ReasonKeyLimit},
+		{"four shards", `,"limit_microdollars":9,"usage_shard_count":4`, &KeyCap{Limit: 9, Shards: 4}, false, "",
+			ReasonKeyLimit},
+		{"a cap and a window", `,"limit_microdollars":9,"limit_daily_microdollars":5`, &KeyCap{Limit: 9, Shards: 1},
+			true, "", ReasonKeyLimit},
+		{"a cap and an alert-only window", `,"limit_microdollars":9,"limit_weekly_microdollars":5,` +
+			`"budget_alert_only":true`, &KeyCap{Limit: 9, Shards: 1}, true, "", ReasonKeyLimit},
+		{"alert-only, no window", `,"limit_microdollars":9,"budget_alert_only":"yes"`, &KeyCap{Limit: 9, Shards: 1},
+			false, "", ReasonKeyLimit},
+		{"expired", `,"limit_microdollars":9,"expires_at":"2026-01-01T00:00:00Z"`, &KeyCap{Limit: 9, Shards: 1},
+			false, "", ReasonKeyExpired},
+		{"strict", `,"limit_microdollars":9,"budget_strict":true`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"strict, a window too", `,"limit_microdollars":9,"budget_strict":true,"limit_daily_microdollars":5`, nil,
+			false, ReasonKeyLimit, ReasonKeyLimit},
+		{"a float cap", `,"limit_microdollars":9.0`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"a string cap", `,"limit_microdollars":"9"`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"a negative cap", `,"limit_microdollars":-1`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"a cap past int64", `,"limit_microdollars":9223372036854775808`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"a float window", `,"limit_microdollars":9,"limit_daily_microdollars":5.5`, nil, false, ReasonKeyLimit,
+			ReasonKeyLimit},
+		{"a window and a string flag", `,"limit_microdollars":9,"limit_daily_microdollars":5,` +
+			`"budget_alert_only":"yes"`, nil, false, ReasonKeyLimit, ReasonKeyLimit},
+		{"disabled", `,"limit_microdollars":9,"disabled":true`, nil, false, ReasonKeyDisabled, ReasonKeyDisabled},
+		{"an app's key", `,"limit_microdollars":9,"app_id":"app"`, nil, false, ReasonKeyApp, ReasonKeyApp},
+		{"no cap", `,"limit_microdollars":null`, nil, false, "", ""},
+	} {
+		k := ParseKey(body(v.extra))
+		if (k.Cap == nil) != (v.cap == nil) || (k.Cap != nil && *k.Cap != *v.cap) || k.Reason != v.reason ||
+			(k.Windows != nil) != v.windows || k.Eligible != (v.reason == "") {
+			t.Errorf("%s: eligible %v %q cap %+v windows %v, want %q %+v %v", v.name, k.Eligible, k.Reason, k.Cap,
+				k.Windows != nil, v.reason, v.cap, v.windows)
+		}
+		if ok, reason := k.PilotAt(now); ok != (v.pilot == "") || reason != v.pilot {
+			t.Errorf("%s: PilotAt %v %q, want %q", v.name, ok, reason, v.pilot)
+		}
+	}
+}

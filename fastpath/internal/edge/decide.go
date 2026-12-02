@@ -58,7 +58,17 @@ const (
 	PassKeyScope     = "key.scope"
 	PassKeyFederated = "key.federated"
 	PassKeyApp       = "key.app"
-	PassKeyCap       = "key.key_cap"
+	// PassKeyCap is a key with a lifetime cap: a budget_strict one, or one
+	// whose cap or windows Go does not read exactly, under every mode; and
+	// any other (gwstate's Cap) under the edge policy's
+	// fastpath_pilot_soft_caps off or shadow, whatever gate after the key's
+	// facts passes it, as before the mode existed. Under enforce such a key
+	// goes on, and the cap check after the decision passes it with a
+	// key_cap.* reason of its own when it is near its cap, when the node's
+	// own recent answers on it leave too little room or cannot be counted,
+	// or when its rows are in doubt (keycap.PassNear and the rest;
+	// docs/design/fast-admission-e2-soft-caps.md sections 4.4 and 5).
+	PassKeyCap = "key.key_cap"
 	// PassKeyWindow and PassKeyWindowAlert are the edge policy's
 	// fastpath_pilot_key_windows as a decision gate
 	// (docs/design/fast-admission-e2-key-windows.md section 4.7): a key whose
@@ -359,6 +369,23 @@ type Decision struct {
 	// (its strict map), the gate of fastpath_pilot_strict_keys
 	// (docs/design/fast-admission-e2-strict-keys.md section 6).
 	StrictLimitless bool
+	// Cap is the cap check a key with a lifetime cap needs before the edge
+	// may admit (docs/design/fast-admission-e2-soft-caps.md section 4.3): nil
+	// for a key with none. Its rows are read for each request, and the edge
+	// admits only with room on each for ten of the request's holds and what
+	// the process answered on the key lately (section 4.5); the shadow
+	// counts such a decision's classes apart (its soft_cap map), the gate
+	// of fastpath_pilot_soft_caps (section 6).
+	Cap *CapCheck
+}
+
+// CapCheck is what the edge checks a capped key against: the cached cap,
+// which the rows' limits must add up to, and the key's tr_key_limit shard
+// count. The hold checked is the Decision's estimate (Python's key hold is
+// the estimate, never the reservation).
+type CapCheck struct {
+	Limit  int64
+	Shards int
 }
 
 // WindowCheck is what the edge checks an enforcing windowed key against: the
@@ -397,7 +424,9 @@ func (d *Decision) Restage(authorizationID, reservationID, idempotencyKey string
 // decide; DecideGate is then the decision gate's reason ("" for on; for a
 // windowed key the policy's mode does not cover, PassKeyWindow or
 // PassKeyWindowAlert; for a limitless strict key under the policy's
-// fastpath_pilot_strict_keys shadow, PassKeyBudgetStrict; else the decide
+// fastpath_pilot_strict_keys shadow, PassKeyBudgetStrict; for a capped key
+// under the policy's fastpath_pilot_soft_caps shadow, PassKeyCap, before
+// its windows' gate; else the decide
 // row's PassDecideOff or
 // PassCacheDecide; else, for a workspace the switch copy does not enable,
 // PassWorkspaceNotEnabled; else, for an async-v1 request while the
@@ -489,6 +518,13 @@ func Decide(in DecideInputs) Decided {
 	// the decision gate, so the shadow compares the answer the edge does
 	// not give (docs/design/fast-admission-e2-strict-keys.md section 5).
 	var strictGate string
+	// capGate is PassKeyCap for a key with a lifetime cap (gwstate's Cap)
+	// under the policy's fastpath_pilot_soft_caps shadow, once the key's
+	// facts are read: the reason any later gate passes with, its windows'
+	// included (the cap comes first in the key's fact order), and the
+	// decision gate, so the shadow checks and compares the answer the edge
+	// does not give (docs/design/fast-admission-e2-soft-caps.md section 5).
+	var capGate string
 	// darkStream is a stream the policy does not let the edge decide (no
 	// fastpath_edge_streams, docs/design/fast-admission-streams.md section
 	// 8.4): it passes as body.stream, as it did at the request cohort before
@@ -501,6 +537,9 @@ func Decide(in DecideInputs) Decided {
 		}
 		if strictGate != "" {
 			reason = strictGate
+		}
+		if capGate != "" {
+			reason = capGate
 		}
 		if darkStream {
 			reason = gwauth.ReasonStream
@@ -589,6 +628,21 @@ func Decide(in DecideInputs) Decided {
 		return pass(admission)
 	}
 	eligible, reason := key.At(at)
+	if eligible && key.Cap != nil {
+		// The cap's place in the key's fact order, before its windows:
+		// under the policy's fastpath_pilot_soft_caps off, or any mode Go
+		// does not know, today's pass with today's reason, composed for no
+		// shadow. Under shadow every later pass reads the same; under
+		// enforce the key goes on as an uncapped one, its cap check after
+		// the decision (Decision.Cap).
+		switch policy.SoftCapsMode() {
+		case routingsnapshot.SoftCapsEnforce:
+		case routingsnapshot.SoftCapsShadow:
+			capGate = PassKeyCap
+		default:
+			return pass(PassKeyCap)
+		}
+	}
 	if w := key.Windows; w != nil && (eligible || reason == gwstate.ReasonKeyBudgetStrict) {
 		windowGate = keyWindowsGate(policy.KeyWindowsMode(), *w)
 	}
@@ -773,10 +827,16 @@ func Decide(in DecideInputs) Decided {
 		// authorize never checks its windows.
 		decision.Windows = &WindowCheck{Limits: w.Limits, Shards: w.Shards}
 	}
+	if c := key.Cap; c != nil {
+		// Composed as an uncapped key's: no key hold, the same rows and 200.
+		// The check is the decide path's, and the shadow's, after this.
+		decision.Cap = &CapCheck{Limit: c.Limit, Shards: c.Shards}
+	}
 	out.shadowOnly = decision
 	// The decision gates, in order: hosted decide without permission,
 	// a stream without fastpath_edge_streams, the policy's mode for a
-	// windowed key, the decide row, the switch copy, and async-v1's edge_decide.
+	// capped key, for a windowed key and for a limitless strict key, the
+	// decide row, the switch copy, and async-v1's edge_decide.
 	switch {
 	case res.HostedDecide && !policy.HostedDecide():
 		// Composed for the shadow even with an older policy; only this
@@ -787,6 +847,8 @@ func Decide(in DecideInputs) Decided {
 		// whose decide row is on (docs/design/fast-admission-streams.md
 		// section 8.4).
 		out.DecideGate = gwauth.ReasonStream
+	case capGate != "":
+		out.DecideGate = capGate
 	case windowGate != "":
 		out.DecideGate = windowGate
 	case strictGate != "":
