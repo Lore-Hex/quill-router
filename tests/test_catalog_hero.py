@@ -134,7 +134,7 @@ def test_model_page_agent_prompt_names_the_model(client: TestClient) -> None:
 
 
 def _compare_hero(html: str) -> str:
-    match = re.search(r'<section class="compare-hero">.*?</section>', html, re.S)
+    match = re.search(r'<section class="compare-hero"[^>]*>.*?</section>', html, re.S)
     assert match, "comparison hero missing"
     return match.group(0)
 
