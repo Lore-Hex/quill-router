@@ -145,12 +145,15 @@ resource "google_compute_backend_service" "gateway" {
   # first.
   timeout_sec = 3600
 
-  # When an instance leaves its group (a rollout replacing it, or a scale-in),
-  # connections already on it get this long to finish before the instance is
-  # deleted; new connections go elsewhere at once. Ten minutes covers all but
-  # the longest streams; the removal then waits no longer than a rollout's own
-  # readiness hold.
-  connection_draining_timeout_sec = 600
+  # Zero while the balancer is dark, on purpose. Once a group is a backend,
+  # the group waits this long before it deletes ANY instance it removes, the
+  # old instances of a gateway rollout included, whether or not a connection
+  # is open. The rollout's waits (deploy-enclave-gcp.yml and
+  # tools/roll-secondary-region.sh in quill-cloud-proxy) are budgeted for
+  # today's deletions; ten minutes more per replaced instance would run them
+  # past their timeouts and into a rollback. Raising this is step 3 of the
+  # design note and ships with those budgets.
+  connection_draining_timeout_sec = 0
 
   dynamic "backend" {
     for_each = data.google_compute_region_instance_group.gateway

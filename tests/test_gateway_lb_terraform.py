@@ -109,6 +109,16 @@ def test_no_proxy_line_until_the_gateway_reads_one() -> None:
     assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["NONE"]
 
 
+def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:
+    # A group that is a backend waits out this time before deleting any
+    # instance, a rollout's old instances included. The gateway rollout's
+    # stable waits (quill-cloud-proxy) have no room for it; raising it is step
+    # 3 of the design note and ships with those waits. Change this test in the
+    # pull request that raises it, and name the change that made the room.
+    backend = resource(source(), "google_compute_backend_service", "gateway")
+    assert re.findall(r"^\s*connection_draining_timeout_sec\s*=\s*(\d+)$", backend, re.MULTILINE) == ["0"]
+
+
 def test_the_address_cannot_be_released_by_a_plan() -> None:
     address = resource(source(), "google_compute_global_address", "gateway")
     assert re.search(r"^\s*prevent_destroy\s*=\s*true$", address, re.MULTILINE)

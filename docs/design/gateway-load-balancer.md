@@ -47,6 +47,11 @@ service over the four groups, health-checked on the gateways' liveness port
 stop). A firewall rule admits Google's health checker ranges to 8081 and
 nothing else. No DNS name points at the address.
 
+Connection draining is 0 for now. A group that is a backend waits out the
+draining time before it deletes any instance it removes, a rollout's old
+instances included, and the gateway rollout's waits have no room for that
+yet. Step 3 raises it together with those waits.
+
 One thing is set outside Terraform: each group's named port `tls:443`, which
 the backend service resolves. The provider has no resource for a regional
 group's named ports unless it owns the group, and the groups belong to the
@@ -93,6 +98,9 @@ together:
   gates. The equivalent drain is the region's backend at capacity 0: no new
   connections, existing ones finish. The tooling sets it before a roll and
   restores it after the gates, and Terraform ignores that field.
+- **Draining.** The rollout's stable waits gain room for the balancer's
+  connection draining, and the backend service's draining time goes from 0 to
+  ten minutes in the same change.
 - **Autoscaler awareness.** The tooling suspends a group's autoscaler for a
   roll, never resizes an autoscaled group, and the stockout tool detaches it
   first (the decisions in #432, redone on today's tooling).
