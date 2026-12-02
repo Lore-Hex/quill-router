@@ -136,10 +136,19 @@ function clickSection(element) {
         return "body";
     return null;
 }
+// Copy buttons come from several components: each has a data-*copy* attribute, the
+// copy-code action, or a label starting "Copy". The label is read here, never sent.
+function isCopyControl(element) {
+    if (element.closest('[data-action="copy-code"]'))
+        return true;
+    if (element.getAttributeNames().some((name) => name.startsWith("data-") && name.includes("copy")))
+        return true;
+    return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
+}
 function clickDetails(element) {
     if (element.closest('[data-action="open-signin"]'))
         return { kind: "sign_in" };
-    if (element.closest('[data-action="copy-code"], [data-copy], .copy-btn, .copy-button'))
+    if (isCopyControl(element))
         return { kind: "copy" };
     if (element.tagName === "SUMMARY")
         return { kind: "expand" };

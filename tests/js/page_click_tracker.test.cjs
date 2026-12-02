@@ -8,9 +8,12 @@ const dashboard = fs.readFileSync(path.join(root, 'src/trusted_router/static/das
 const tracker = dashboard.slice(dashboard.indexOf('const CLICKABLE'), dashboard.indexOf('function trackEngagedLanding()'));
 
 // A fake element sits inside the selectors it lists; closest() answers from that list.
-function element(inside, {tag = 'BUTTON', href} = {}) {
+function element(inside, {tag = 'BUTTON', href, label = null, text = '', attributes = []} = {}) {
  const node = href === undefined ? {} : new Anchor(href);
  node.tagName = tag;
+ node.textContent = text;
+ node.getAttribute = name => name === 'aria-label' ? label : null;
+ node.getAttributeNames = () => [...attributes, ...(label === null ? [] : ['aria-label'])];
  node.closest = selector => selector.split(',').some(part => inside.includes(part.trim())) ? node : null;
  return node;
 }
@@ -47,12 +50,19 @@ test('header sign-in, same-site links and outside links send labels and destinat
 
 test('copy buttons, FAQ toggles and mail links get a kind without any address', () => {
  const {sent, click} = setup();
+ click(element(['button', 'main'], {label: 'Copy code'}));
+ click(element(['button', 'main'], {text: ' Copy prompt '}));
+ click(element(['button', 'main'], {label: 'JSON', attributes: ['data-copy-prompt-target']}));
  click(element(['button', 'main', '[data-action="copy-code"]']));
+ click(element(['button', 'main'], {text: 'Company', attributes: ['data-tab']}));
  click(element(['summary', 'main'], {tag: 'SUMMARY'}));
  click(element([CLICKABLE, 'main'], {tag: 'A', href: 'mailto:sales@example.com'}));
  assert.deepEqual(sent.map(({click}) => click), [
-  {section: 'body', kind: 'copy'}, {section: 'body', kind: 'expand'}, {section: 'body', kind: 'outside_link'},
+  {section: 'body', kind: 'copy'}, {section: 'body', kind: 'copy'}, {section: 'body', kind: 'copy'},
+  {section: 'body', kind: 'copy'}, {section: 'body', kind: 'button'},
+  {section: 'body', kind: 'expand'}, {section: 'body', kind: 'outside_link'},
  ]);
+ assert.ok(sent.every(body => !JSON.stringify(body).includes('Copy')));
 });
 
 test('dialogs, plain text and clicks past the per-page cap send nothing', () => {

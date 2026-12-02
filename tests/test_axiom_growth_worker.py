@@ -727,7 +727,17 @@ def test_every_public_page_route_has_a_page_label(client):
              and route.response_class is HTMLResponse and 'GET' in route.methods}
     pages |= {'/notes', '/notes/a-note'}  # notes routes return their own response type
     unlabelled = sorted(p for p in pages if m.safe_path(re.sub(r'\{[^}]+\}', 'x', p)) == '(unclassified)')
-    assert not unlabelled, 'Add these pages to PUBLIC_LANDINGS or SEO_GUIDES in scripts/axiom_growth/model.py'
+    assert not unlabelled, 'Add these pages to PUBLIC_LANDINGS in scripts/axiom_growth/model.py'
+
+
+def test_click_labels_match_what_the_app_accepts():
+    from typing import get_args
+
+    from trusted_router.routes.acquisition import PageClickDetails
+
+    fields = PageClickDetails.model_fields
+    assert m.CLICK_SECTIONS == set(get_args(fields['section'].annotation))
+    assert m.CLICK_KINDS == set(get_args(fields['kind'].annotation))
 
 
 def test_every_guide_and_comparison_page_is_classified():
@@ -735,8 +745,6 @@ def test_every_guide_and_comparison_page_is_classified():
     from trusted_router.dashboard import PUBLIC_PAGES
 
     guides = {'/' + slug for slug, page in PUBLIC_PAGES.items() if page.template.startswith('public/seo_')}
-    assert guides <= m.SEO_GUIDES
-    assert not m.SEO_GUIDES & m.PUBLIC_LANDINGS
     for path in guides:
         assert m.safe_path(path) == path
     for comparison in COMPETITOR_COMPARISONS:

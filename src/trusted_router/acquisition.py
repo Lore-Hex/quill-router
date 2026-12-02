@@ -632,19 +632,17 @@ PAGE_SCOPED_BROWSER_EVENTS = frozenset({
     "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
     "page.clicked",
 })
-# Signed-in and auth paths can carry IDs; a click toward them keeps the first segment only.
-_PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth", "/v1", "/api")
+# Signed-in and sign-in paths can carry IDs; a click toward them keeps the first segment only.
+_PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth")
 
 
-def _click_log_fields(click: dict[str, object]) -> dict[str, object]:
-    fields: dict[str, object] = {"click_section": click.get("section", ""), "click_kind": click.get("kind", "")}
-    path = click.get("destination_path")
-    if isinstance(path, str):
+def _click_log_fields(click: dict[str, str]) -> dict[str, str]:
+    fields = {"click_section": click["section"], "click_kind": click["kind"]}
+    if path := click.get("destination_path"):
         prefix = next((p for p in _PRIVATE_DESTINATION_PREFIXES if path == p or path.startswith(p + "/")), None)
         fields["destination_path"] = prefix or path
-    host = click.get("destination_host")
-    if isinstance(host, str):
-        fields["destination_host"] = host.lower()
+    if host := click.get("destination_host"):
+        fields["destination_host"] = host
     return fields
 
 
@@ -654,10 +652,10 @@ def log_browser_funnel_event(
     failure_reason: str | None = None, finish_reason: str | None = None,
     requester_domain: str = "",
     catalog: dict[str, object] | None = None,
-    click: dict[str, object] | None = None,
+    click: dict[str, str] | None = None,
 ) -> None:
     _log_attributed_event(request, event, {
-        **(_click_log_fields(click) if click is not None and event == "page.clicked" else {}),
+        **(_click_log_fields(click) if click else {}),
         **({"requester_domain": requester_domain} if requester_domain and
            event in {"enterprise_brief_delivered", "enterprise_security_pack_delivered"} else {}),
         **({"page_path": "/models", **{f"catalog_{key}": value for key, value in (catalog or {}).items()}}

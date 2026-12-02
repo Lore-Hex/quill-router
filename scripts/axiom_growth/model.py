@@ -360,7 +360,7 @@ def safe_path(value, exchange=False):
     if exchange and EXCHANGE_PATH_RE.fullmatch(path):
         # Exchange pages are static files we publish; a new page counts under its own slug.
         return path
-    if path in PUBLIC_LANDINGS or path in SEO_GUIDES:
+    if path in PUBLIC_LANDINGS:
         return path
     if path.startswith('/compare/models/'):
         # Model-vs-model pages; /compare/* below is then competitor pages only.
@@ -376,6 +376,8 @@ def safe_path(value, exchange=False):
     return '(unclassified)'
 
 
+# Every public page is our own fixed slug, so exact paths keep cardinality bounded.
+# A test fails when a new page route is missing here.
 PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'manage-reservation',
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
@@ -391,11 +393,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
-))
-
-# Search-guide pages (templates/public/seo_*.html). Each is our own fixed slug, so
-# exact paths keep cardinality bounded. A test fails when a new guide is missing here.
-SEO_GUIDES = frozenset(('/' + p) for p in (
+    # Search guides (templates/public/seo_*.html), one name each.
     'abliterated-deepseek', 'anonymous-llm-api', 'aws-bedrock-alternative', 'azure-openai-alternative',
     'best-llm-router', 'china-ai-models', 'chinese-ai-models-us-hosted', 'claude-api-privacy',
     'cline-api-provider', 'confidential-computing-llm', 'deepseek-api-privacy', 'eu-ai-act-llm-compliance',

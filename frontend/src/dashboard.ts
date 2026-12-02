@@ -148,7 +148,7 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
 // Shared click tracker for every page that loads this script. It sends fixed
 // labels only: where on the page (section), what kind of control, and for a
 // link the destination path (same site) or host (elsewhere). Never link text,
-// queries, fragments or anything typed. The server maps paths to page names.
+// queries, fragments or anything typed. The Axiom export maps paths to page names.
 type ClickSection = "site_menu" | "header" | "body" | "footer";
 type ClickKind = "sign_in" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
 interface ClickDetails {
@@ -172,9 +172,17 @@ function clickSection(element: Element): ClickSection | null {
   return null;
 }
 
+// Copy buttons come from several components: each has a data-*copy* attribute, the
+// copy-code action, or a label starting "Copy". The label is read here, never sent.
+function isCopyControl(element: HTMLElement): boolean {
+  if (element.closest('[data-action="copy-code"]')) return true;
+  if (element.getAttributeNames().some((name) => name.startsWith("data-") && name.includes("copy"))) return true;
+  return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
+}
+
 function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
   if (element.closest('[data-action="open-signin"]')) return { kind: "sign_in" };
-  if (element.closest('[data-action="copy-code"], [data-copy], .copy-btn, .copy-button')) return { kind: "copy" };
+  if (isCopyControl(element)) return { kind: "copy" };
   if (element.tagName === "SUMMARY") return { kind: "expand" };
   if (!(element instanceof HTMLAnchorElement)) return { kind: "button" };
   let url: URL;

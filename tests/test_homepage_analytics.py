@@ -178,6 +178,7 @@ def test_page_clicks_log_labels_and_export_page_names(
         ({"section": "body", "kind": "link", "destination_path": "/models/z-ai/glm-5.3"}, {"destination_path": "/models/*"}),
         ({"section": "footer", "kind": "link", "destination_path": "/console/workspaces/ws_123"},
          {"destination_path": "(account flow)"}),
+        ({"section": "body", "kind": "link", "destination_path": "/api/reference"}, {"destination_path": "/api/reference"}),
         ({"section": "site_menu", "kind": "outside_link", "destination_host": "GitHub.com"},
          {"destination_host": "github.com"}),
     ]
