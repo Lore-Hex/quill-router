@@ -73,10 +73,12 @@ class LoopStallDiagnostics:
 
     The pulse thread takes the samples. Each time it wakes it reads the newest
     tick, so a loop that has already recovered is not sampled, and it wakes
-    when a threshold falls due. It writes the header and every thread's stack
-    while holding the GIL. No signal handler is installed and no signal is
-    sent. One sampler runs per process: a second one finishes unstarted and
-    cannot affect the first.
+    when a threshold falls due. It reads every thread's stack in one hold of
+    the GIL; the header line before it is an ordinary write. Both go to a
+    descriptor that does not block, which the sampler refuses to start
+    without: a dump waiting on a full pipe would hold every Python thread.
+    No signal handler is installed and no signal is sent. One sampler runs
+    per process: a second one finishes unstarted and cannot affect the first.
     """
 
     def __init__(

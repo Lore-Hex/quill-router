@@ -1176,6 +1176,32 @@ def test_stop_before_bootstrap_does_not_allocate_or_register(
     assert diagnostics._process is None
 
 
+def test_sampler_does_not_start_on_a_descriptor_that_blocks(tmp_path: Path) -> None:
+    # A sample holds the GIL while it writes every thread's stack. Into a
+    # blocking descriptor on a full pipe that write would wait, and every
+    # Python thread with it, so the sampler must refuse such a descriptor:
+    # no helper, no sampling thread, the failure counted.
+    from trusted_router import stall_dump
+
+    failures = stall_dump.DIAGNOSTIC_FAILURES
+    fd = os.open(tmp_path / "dump", os.O_WRONLY | os.O_CREAT, 0o600)
+    assert os.get_blocking(fd)
+    diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
+    try:
+        assert diagnostics._finished.wait(5)
+        assert not diagnostics._ready.is_set()
+        assert diagnostics._process is None
+        assert diagnostics._thread is None
+        assert stall_dump.DIAGNOSTIC_FAILURES == failures + 1
+    finally:
+        # If the guard ever goes, the sampler this started must not outlive
+        # the test: it would keep the process's one sampler claim and write
+        # stacks into whatever file next gets this descriptor's number.
+        diagnostics.stop()
+        diagnostics._finished.wait(5)
+        os.close(fd)
+
+
 def test_failed_second_sampler_cannot_stop_live_owner(tmp_path: Path) -> None:
     code = r'''
 import os
@@ -1285,8 +1311,8 @@ def test_stall_samples_cannot_crash_a_process_whose_threads_are_running(tmp_path
     # The failure this guards: a sample taken just as a stall ended, with other
     # threads running Python, ended the process with SIGSEGV. Each thread here
     # recurses past one 16 KiB frame-stack chunk, so it keeps freeing the memory
-    # a reader without the GIL would be walking. Several hundred samples, every
-    # one a stall past both thresholds.
+    # a reader without the GIL would be walking. Dozens of samples in two
+    # seconds, every one a stall past both thresholds.
     code = r'''
 import os
 import sys
