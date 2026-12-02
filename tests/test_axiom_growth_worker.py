@@ -451,13 +451,13 @@ def test_dashboards_use_live_cohort_age_and_source_watermark():
         assert doc['dashboard']['owner'] == 'X-AXIOM-EVERYONE'
 
 
-@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY', 'PAGES_QUERY'])
+@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY', 'PAGES_QUERY', 'CLICKS_QUERY'])
 def test_console_panels_reuse_the_filtered_event_snapshot(name):
     from scripts.axiom_growth import dashboards as d
     query = getattr(d, name)
     assert query.startswith(d.EVENTS)  # one dedupe, one filter chain, shared with every event panel
     assert d.FILTER in d.EVENTS and d.EVENTS.index('arg_max(exported_at') < d.EVENTS.index(d.FILTER)
-    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action', 'page_path'):
+    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action', 'page_path', 'click_kind', 'destination_path'):
         assert column in d.EVENTS[:d.EVENTS.index(d.FILTER)]
 
 

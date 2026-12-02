@@ -165,3 +165,46 @@ def test_browser_event_names_are_accepted_and_exported() -> None:
     assert sent <= accepted, sent - accepted
     exported = {name.removeprefix("acquisition.") for name in model.BROWSER_EVENTS}
     assert accepted <= exported, accepted - exported
+
+
+def test_page_clicks_log_labels_and_export_page_names(
+    client: TestClient, caplog: pytest.LogCaptureFixture,
+) -> None:
+    client.get("/compare/openrouter?utm_source=click-test")
+    caplog.set_level(logging.INFO, logger="trusted_router.acquisition")
+    headers = {"referer": "http://testserver/compare/models/a/vs/b?q=private", "user-agent": IPHONE}
+    clicks = [
+        ({"section": "header", "kind": "sign_in"}, {}),
+        ({"section": "body", "kind": "link", "destination_path": "/models/z-ai/glm-5.3"}, {"destination_path": "/models/*"}),
+        ({"section": "footer", "kind": "link", "destination_path": "/console/workspaces/ws_123"},
+         {"destination_path": "(account flow)"}),
+        ({"section": "site_menu", "kind": "outside_link", "destination_host": "GitHub.com"},
+         {"destination_host": "github.com"}),
+    ]
+    for click, expected in clicks:
+        caplog.clear()
+        response = client.post("/analytics/events", json={"event": "page.clicked", "click": click}, headers=headers)
+        assert response.status_code == 204
+        record = next(r for r in caplog.records if r.getMessage() == "acquisition.page.clicked")
+        assert record.page_path == "/compare/models/a/vs/b"
+        assert "ws_123" not in caplog.text
+        cloud_row = json.loads(_ApplicationConsoleFormatter().format(record))
+        exported = model.project_event({**cloud_row, "_time": "2026-12-01T12:00:00Z"}, source="cloud_logging")
+        assert exported["page_path"] == "/compare/models/*"
+        assert exported["device_category"] == "mobile"
+        assert (exported["click_section"], exported["click_kind"]) == (click["section"], click["kind"])
+        for field, value in expected.items():
+            assert exported[field] == value
+
+
+@pytest.mark.parametrize("body", [
+    {"event": "page.clicked"},
+    {"event": "landing_viewed", "click": {"section": "body", "kind": "button"}},
+    {"event": "page.clicked", "click": {"section": "sidebar", "kind": "button"}},
+    {"event": "page.clicked", "click": {"section": "body", "kind": "button", "destination_path": "/pricing"}},
+    {"event": "page.clicked", "click": {"section": "body", "kind": "link", "destination_path": "/x?email=a@b.c"}},
+    {"event": "page.clicked", "click": {"section": "body", "kind": "outside_link", "destination_host": "a.b/c"}},
+    {"event": "page.clicked", "click": {"section": "body", "kind": "link", "label": "Start building"}},
+])
+def test_page_click_requests_reject_anything_but_fixed_labels(client: TestClient, body: dict[str, object]) -> None:
+    assert client.post("/analytics/events", json=body).status_code == 400

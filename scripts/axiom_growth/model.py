@@ -45,7 +45,7 @@ BROWSER_EVENTS = frozenset(
         "models.filter_changed", "models.sort_changed", "models.model_clicked",
         "models.provider_clicked", "models.comparison_expanded",
         "landing_viewed", "landing_engaged", "sign_in_opened",
-        "signin_mode_switched", "signup_mode_switched",
+        "signin_mode_switched", "signup_mode_switched", "page.clicked",
         "onboarding_call_started", "onboarding_call_succeeded", "onboarding_call_failed",
         "experiment_exposed",
         "social_rewards_exposed", "social_reward_clicked",
@@ -86,8 +86,11 @@ FIRST_FIELDS = ("first_utm_source", "first_utm_medium", "first_utm_campaign", "f
 EVIDENCE_FIELDS = ("customer_domain", "customer_domain_verified", "customer_domain_basis",
                    "domain_observed_at", "first_referrer_domain", "first_purchase_at",
                    "identity_link_status", "payment_method", "first_touch_basis")
+CLICK_FIELDS = ("click_section", "click_kind", "destination_path")
+CLICK_SECTIONS = frozenset({"site_menu", "header", "body", "footer"})
+CLICK_KINDS = frozenset({"sign_in", "link", "outside_link", "same_page", "copy", "expand", "button"})
 CATALOG_FIELDS = ("catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort")
-FIELDS = (*CATALOG_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
+FIELDS = (*CATALOG_FIELDS, *CLICK_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
           "market", "exchange_market", "exchange_visitor_fingerprint", "page_path", "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade", "device_category", "reward_placement", "reward_action", "observation_id",
           *DIMENSIONS, *ATTEMPT_FIELDS, *IDENTITY_FIELDS, *FIRST_FIELDS, *EVIDENCE_FIELDS)
 MAX_ROWS = 20_000
@@ -216,6 +219,13 @@ def project_event(
         output["page_path"] = safe_path(row.get("page_path"))
     if row.get("device_category") in DEVICE_CATEGORIES:
         output["device_category"] = row["device_category"]
+    if event == "acquisition.page.clicked":
+        output["click_section"] = row["click_section"] if row.get("click_section") in CLICK_SECTIONS else "(unknown)"
+        output["click_kind"] = row["click_kind"] if row.get("click_kind") in CLICK_KINDS else "(unknown)"
+        if row.get("destination_path"):
+            output["destination_path"] = safe_path(row["destination_path"])
+        if row.get("destination_host"):
+            output["destination_host"] = domain(row["destination_host"])
     if event.startswith("acquisition.models."):
         output["page_path"] = "/models"
         for field in CATALOG_FIELDS:
@@ -313,6 +323,7 @@ def project_event(
 DEVICE_CATEGORIES = frozenset({"desktop", "mobile", "tablet", "unknown"})
 PAGE_SCOPED_EVENTS = frozenset(f"acquisition.{name}" for name in (
     "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+    "page.clicked",
 ))
 HASH = re.compile(r'[a-f0-9]{64}\Z')
 
@@ -360,7 +371,7 @@ def safe_path(value, exchange=False):
     for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
-    if path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
+    if path in {'/auth', '/console'} or path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
         return '(account flow)'
     return '(unclassified)'
 

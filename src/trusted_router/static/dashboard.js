@@ -118,6 +118,67 @@ function trackFunnelEvent(event) {
         /* measurement is best-effort and must never interrupt sign-in */
     });
 }
+const CLICKABLE = "a[href], button, summary, [role='button']";
+// Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
+const MAX_TRACKED_CLICKS = 30;
+let trackedClicks = 0;
+function clickSection(element) {
+    // Pop-ups (the sign-in dialog) report through their own events.
+    if (element.closest("dialog"))
+        return null;
+    if (element.closest(".trnav"))
+        return "site_menu";
+    if (element.closest(".site-footer"))
+        return "footer";
+    if (element.closest(".public-hero, .compare-hero, main > section:first-of-type"))
+        return "header";
+    if (element.closest("main"))
+        return "body";
+    return null;
+}
+function clickDetails(element) {
+    if (element.closest('[data-action="open-signin"]'))
+        return { kind: "sign_in" };
+    if (element.closest('[data-action="copy-code"], [data-copy], .copy-btn, .copy-button'))
+        return { kind: "copy" };
+    if (element.tagName === "SUMMARY")
+        return { kind: "expand" };
+    if (!(element instanceof HTMLAnchorElement))
+        return { kind: "button" };
+    let url;
+    try {
+        url = new URL(element.href, location.href);
+    }
+    catch {
+        return { kind: "link" };
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:")
+        return { kind: "outside_link" };
+    if (url.origin !== location.origin)
+        return { kind: "outside_link", destination_host: url.hostname };
+    if (url.pathname === location.pathname && url.hash)
+        return { kind: "same_page" };
+    return { kind: "link", destination_path: url.pathname };
+}
+function trackPageClick(target) {
+    const element = target.closest(CLICKABLE);
+    if (!element || trackedClicks >= MAX_TRACKED_CLICKS)
+        return;
+    const section = clickSection(element);
+    if (!section)
+        return;
+    trackedClicks += 1;
+    const click = { section, ...clickDetails(element) };
+    void fetch("/analytics/events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event: "page.clicked", click }),
+        credentials: "same-origin",
+        keepalive: true,
+    }).catch(() => {
+        /* measurement is best-effort and must never interrupt navigation */
+    });
+}
 function trackEngagedLanding() {
     // Every page load counts once as "viewed"; "engaged" follows after 1.5 s on
     // a visible page. Bounce rate = 1 - engaged / viewed.
@@ -328,6 +389,7 @@ function init() {
         const target = event.target;
         if (!target)
             return;
+        trackPageClick(target);
         const opener = target.closest('[data-action="open-signin"]');
         if (opener) {
             event.preventDefault();
