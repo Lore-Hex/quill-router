@@ -30,6 +30,7 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {
+    "ergo": ("amazon/ergo", "Amazon Ergo"),
     NATIVE_ID: (MODEL_ID, DISPLAY_NAME),
     "glm-5-3-flash": ("z-ai/glm-5.3-flash", "GLM-5.3 Flash"),
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
@@ -60,7 +61,7 @@ _USD_PER_M_UNIT_PHRASES = (
 _UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
 _PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
 _PRICE_CELL = "{price}"
-# Reviewed 2026-11-19: the visible text of the section that holds the price
+# Reviewed 2026-12-01: the visible text of the section that holds the price
 # table (section#prices), whitespace-normalized, with each price cell's value
 # replaced by {price}. Its lead and caption state USD per one million tokens.
 # Any other text change in that section (a unit, footnote, qualifier, new row
@@ -78,6 +79,7 @@ _REVIEWED_PRICING_SECTION = " ".join((
         for model in (
             "DeepSeek V4.1 Flash",
             "DeepSeek V4.1 Flash Uncensored",
+            "Amazon Ergo",
             "Inkling 2 Small",
             "GLM-5.3 Flash",
             "GLM 5.3",

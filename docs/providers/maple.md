@@ -196,3 +196,12 @@ checks, verify billing/cache/capability behavior with bounded canaries, and
 complete the normal full CI, trust and guarded deployment gates. Kimi and
 shared Tinfoil/Continuum routes must not inherit the dedicated uncensored
 worker's Confidential qualification. Refreshing prices cannot clear these holds.
+
+### Amazon Ergo (2026-12-01)
+
+For `amazon/ergo` (native `ergo`),
+Maple's [reviewable adapter](https://github.com/MaplePrivacyLabs/Maple/blob/693d4a20e2d516140a6de2d2194822b86a90b7f9/services/opensecret/src/maple_inference.rs)
+pins i03 to [inference-ergo v0.2.0](https://github.com/MaplePrivacyLabs/inference-ergo/releases/tag/v0.2.0).
+Catalog discovery records its advertised 1,048,576-token context, text-only
+inputs and USD/M rates (1.00 input, 0.10 cached input, 3.00 output). This
+does not establish that the measured TR gateway can serve or verify it.
