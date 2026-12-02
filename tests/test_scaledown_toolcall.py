@@ -8,6 +8,7 @@ import pytest
 from scripts.pricing.providers import scaledown_toolcall as tool
 from scripts.pricing.refresh import (
     PROVIDER_SLUGS,
+    _held_route,
     _index_provider_prices,
     _write_provider_manifests,
 )
@@ -57,7 +58,7 @@ def test_canary_rejects_wrong_results(mutation):
 def test_refresh_holds_only_the_reviewed_model(tmp_path, monkeypatch, failure):
     assert "scaledown_toolcall" in PROVIDER_SLUGS
     monkeypatch.setenv("SCALEDOWN_API_KEY", "test-only")
-    monkeypatch.setattr(tool, "MANIFEST_PATH", tmp_path / "scaledown-toolcall.json")
+    monkeypatch.setattr(tool, "MANIFEST_PATH", tmp_path / "scaledown_toolcall.json")
     source = tool.RATE
     monkeypatch.setattr(tool, "REVIEWED_OVERVIEW", hashlib.sha256(source.encode()).hexdigest())
     monkeypatch.setattr(tool, "fetch_html", lambda url: source)
@@ -96,7 +97,7 @@ def manifests(tmp_path, monkeypatch):
     now = datetime.now(UTC)
     row = {**tool.row(), "model_type": "chat", "routable": True,
            "input_token_price_per_m": 50_000, "output_token_price_per_m": 0}
-    companion = tmp_path / "scaledown-toolcall.json"
+    companion = tmp_path / "scaledown_toolcall.json"
     raw = {"provider": "scaledown", "generated_at": now.isoformat(), "models": [row]}
     companion.write_text(json.dumps(raw))
     legacy = {**raw, "generated_at": (now - timedelta(days=90)).isoformat(),
@@ -161,6 +162,25 @@ def test_each_feed_can_only_hold_its_own_models(manifests):
     path.write_text(json.dumps({**raw, "models": [{**row, "routable": False},
                                                   {**row, "id": "scaledown/classify", "routable": False}]}))
     assert ingest._provider_manifest_dark_model_ids()["scaledown"] == {"scaledown/extract", tool.MODEL}
+
+
+def test_price_spike_auditor_checks_companion_without_accepting_other_skus(tmp_path):
+    from scripts.check_price_spike import _load_provider_manifests
+
+    row = {**tool.row(), "input_token_price_per_m": 50_000, "output_token_price_per_m": 0}
+    path = tmp_path / "scaledown_toolcall.json"
+    path.write_text(json.dumps({"provider": "scaledown", "models": [row]}))
+    assert _load_provider_manifests(tmp_path)["scaledown/toolcall [scaledown:scaledown:toolcall]"]["completion"] == "0"
+    path.write_text(json.dumps({"provider": "scaledown", "models": [{**row, "upstream_id": "classify"}]}))
+    with pytest.raises(ValueError, match="exactly the native"):
+        _load_provider_manifests(tmp_path)
+
+
+def test_toolcall_price_hold_does_not_hold_legacy_or_vice_versa():
+    endpoint = {"tr_provider_slug": "scaledown", "tag": "scaledown", "model_id": "toolcall"}
+    assert _held_route({"id": tool.MODEL}, endpoint, {"scaledown_toolcall": []}) is not None
+    assert _held_route({"id": tool.MODEL}, endpoint, {"scaledown": []}) is None
+    assert _held_route({"id": "scaledown/extract"}, endpoint, {"scaledown_toolcall": []}) is None
 
 
 @pytest.mark.parametrize("output", [1, 128, 500])

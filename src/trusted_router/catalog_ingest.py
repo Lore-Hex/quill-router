@@ -227,7 +227,7 @@ _TOOLCALL = "scaledown/toolcall"
 
 def _scaledown_toolcall_manifest() -> dict[str, Any]:
     """Toolcall is a separate product with its own origin, canary and price clock."""
-    path = _PROVIDER_MODELS_DIR / "scaledown-toolcall.json"
+    path = _PROVIDER_MODELS_DIR / "scaledown_toolcall.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1207,7 +1207,7 @@ def _supplemental_provider_models_and_endpoints(
         "pearl",
         "confidential-ai",
         "scaledown",
-        "scaledown-toolcall",
+        "scaledown_toolcall",
         "stepfun",
         "relace",
         "recraft",
@@ -1259,13 +1259,13 @@ def _supplemental_provider_models_and_endpoints(
         "fal",
         "meta",
     ):
-        provider_slug = "scaledown" if feed == "scaledown-toolcall" else feed
+        provider_slug = "scaledown" if feed == "scaledown_toolcall" else feed
         if held_decisions_only and provider_slug not in {"decisionmodelsio", "decisionmodelsio-eu"}:
             continue
         path = _PROVIDER_MODELS_DIR / f"{feed}.json"
         if not path.exists() or provider_slug not in PROVIDERS:
             continue
-        raw = _scaledown_toolcall_manifest() if feed == "scaledown-toolcall" else json.loads(path.read_text(encoding="utf-8"))
+        raw = _scaledown_toolcall_manifest() if feed == "scaledown_toolcall" else json.loads(path.read_text(encoding="utf-8"))
         raw_models = raw.get("models")
         if not isinstance(raw_models, list):
             continue
@@ -1296,7 +1296,7 @@ def _supplemental_provider_models_and_endpoints(
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
                 continue
-            if model_id == _TOOLCALL and feed != "scaledown-toolcall":
+            if model_id == _TOOLCALL and feed != "scaledown_toolcall":
                 continue
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
@@ -1899,7 +1899,7 @@ def _provider_manifest_dark_model_ids() -> dict[str, frozenset[str]]:
         rows = raw.get("models")
         if not isinstance(provider_slug, str) or not isinstance(rows, list):
             continue
-        if path.stem == "scaledown-toolcall":
+        if path.stem == "scaledown_toolcall":
             if provider_slug != "scaledown":
                 continue
             rows = [row for row in rows if isinstance(row, dict) and row.get("id") == _TOOLCALL]
