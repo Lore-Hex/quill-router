@@ -13,12 +13,12 @@ from trusted_router.auth import SettingsDep
 from trusted_router.model_regions import country_label
 from trusted_router.routes.console._shared import ConsoleDep, render
 from trusted_router.routes.console.social_rewards import _same_origin
+from trusted_router.routes.workspaces import MAX_WORKSPACE_NAME
 from trusted_router.services.notify import send_verification_code
 from trusted_router.storage import STORE
 from trusted_router.verification_gates import missing_phone_verification_requirements
 from trusted_router.workspace_origin_policy import COUNTRIES, POLICIES
 
-MAX_WORKSPACE_NAME = 120
 WESTERN_COUNTRY_NAMES = tuple(sorted(country_label(code) for code in COUNTRIES["western"]))
 
 

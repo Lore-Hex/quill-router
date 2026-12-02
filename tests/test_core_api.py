@@ -1640,3 +1640,87 @@ def test_workspaces_and_members(client: TestClient, user_headers: dict[str, str]
     assert delete.status_code == 200
     assert delete.json()["data"] == {"deleted": True, "id": workspace_id}
     assert client.get(f"/v1/workspaces/{workspace_id}", headers=user_headers).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "name",
+    [{"a": 1}, 123, ["x"], True, "   ", "x" * 121, "bad\nname", "bad\x00name"],
+)
+def test_workspace_api_rejects_invalid_names(
+    client: TestClient, user_headers: dict[str, str], name: object
+) -> None:
+    create = client.post("/v1/workspaces", headers=user_headers, json={"name": name})
+    assert create.status_code == 400, create.text
+
+    ok = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"})
+    workspace_id = ok.json()["data"]["id"]
+    rename = client.patch(
+        f"/v1/workspaces/{workspace_id}",
+        headers={**user_headers, "x-trustedrouter-workspace": workspace_id},
+        json={"name": name},
+    )
+    assert rename.status_code == 400, rename.text
+    assert client.get(
+        f"/v1/workspaces/{workspace_id}", headers=user_headers
+    ).json()["data"]["name"] == "Org"
+
+
+def test_workspace_api_name_defaults_and_trims(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    for body in ({}, {"name": None}, {"name": ""}):
+        create = client.post("/v1/workspaces", headers=user_headers, json=body)
+        assert create.status_code == 201, create.text
+        assert create.json()["data"]["name"] == "Workspace"
+    trimmed = client.post("/v1/workspaces", headers=user_headers, json={"name": "  Org  "})
+    assert trimmed.json()["data"]["name"] == "Org"
+    exact = client.post("/v1/workspaces", headers=user_headers, json={"name": "x" * 120})
+    assert exact.status_code == 201
+
+
+def test_admin_cannot_demote_or_remove_workspace_owner(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    create = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"})
+    workspace_id = create.json()["data"]["id"]
+    owner_scope = {**user_headers, "x-trustedrouter-workspace": workspace_id}
+    add = client.post(
+        f"/v1/workspaces/{workspace_id}/members/add",
+        headers=owner_scope,
+        json={"emails": ["bob@example.com"], "role": "admin"},
+    )
+    assert add.status_code == 200
+    admin_scope = {"x-trustedrouter-user": "bob@example.com", "x-trustedrouter-workspace": workspace_id}
+    owner = STORE.find_user_by_email("alice@example.com")
+    assert owner is not None
+
+    demote = client.post(
+        f"/v1/workspaces/{workspace_id}/members/add",
+        headers=admin_scope,
+        json={"emails": ["ALICE@example.com"], "role": "member"},
+    )
+    assert demote.status_code == 400, demote.text
+    for identifier in (owner.id, "alice@example.com"):
+        remove = client.post(
+            f"/v1/workspaces/{workspace_id}/members/remove",
+            headers=admin_scope,
+            json={"user_ids": [identifier]},
+        )
+        assert remove.status_code == 400, remove.text
+    assert STORE.user_can_manage(owner.id, workspace_id)
+    roles = {m.user_id: m.role for m in STORE.list_members(workspace_id)}
+    assert roles[owner.id] == "owner"
+
+    # Ordinary member management by the admin still works.
+    added = client.post(
+        f"/v1/workspaces/{workspace_id}/members/add",
+        headers=admin_scope,
+        json={"emails": ["carol@example.com"]},
+    )
+    assert added.status_code == 200
+    removed = client.post(
+        f"/v1/workspaces/{workspace_id}/members/remove",
+        headers=admin_scope,
+        json={"user_ids": ["carol@example.com"]},
+    )
+    assert removed.status_code == 200

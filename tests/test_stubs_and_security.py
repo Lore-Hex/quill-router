@@ -242,8 +242,8 @@ def test_workspace_member_mutations_deduplicate_before_store(
         headers=headers,
         json={
             "emails": [
-                " Alice@Example.com ",
-                "alice@example.com",
+                " Carol@Example.com ",
+                "carol@example.com",
                 "BOB@example.com",
             ]
         },
@@ -255,7 +255,7 @@ def test_workspace_member_mutations_deduplicate_before_store(
     )
 
     assert add_response.status_code == 200
-    assert added == ["alice@example.com", "bob@example.com"]
+    assert added == ["carol@example.com", "bob@example.com"]
     assert remove_response.status_code == 200
     assert removed == ["User-1", "User-2"]
     assert remove_response.json()["data"]["removed"] == 2
@@ -1544,3 +1544,44 @@ def test_in_memory_rate_limit_cleanup_keeps_different_window_lengths_independent
     assert long_first.allowed is True
     assert short_next_window.allowed is True
     assert long_same_window.allowed is False
+
+
+def test_management_keys_cannot_add_or_remove_members(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    seeded = client.post(
+        f"/v1/workspaces/{org['id']}/members/add",
+        headers=org_headers,
+        json={"emails": ["bob@example.com"]},
+    )
+    assert seeded.status_code == 200
+    management_key = client.post(
+        "/v1/keys",
+        headers=org_headers,
+        json={"name": "org management", "management": True},
+    ).json()["key"]
+    management_headers = {"authorization": f"Bearer {management_key}"}
+
+    for role in ("admin", "member"):
+        add = client.post(
+            f"/v1/workspaces/{org['id']}/members/add",
+            headers=management_headers,
+            json={"emails": ["mallory@example.com"], "role": role},
+        )
+        assert add.status_code == 403, add.text
+        assert add.json()["error"]["type"] == "forbidden"
+    assert STORE.find_user_by_email("mallory@example.com") is None
+
+    remove = client.post(
+        f"/v1/workspaces/{org['id']}/members/remove",
+        headers=management_headers,
+        json={"user_ids": ["bob@example.com"]},
+    )
+    assert remove.status_code == 403, remove.text
+    bob = STORE.find_user_by_email("bob@example.com")
+    assert bob is not None and STORE.user_is_member(bob.id, org["id"])
+
+    # The key still reads its own workspace.
+    assert client.get(f"/v1/workspaces/{org['id']}", headers=management_headers).status_code == 200
