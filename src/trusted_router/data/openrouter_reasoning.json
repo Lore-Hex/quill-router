@@ -577,6 +577,17 @@
       ],
       "default_effort": "high"
     },
+    "deepseek/deepseek-v4.1-flash-1017:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "deepseek/deepseek-v4.1-flash:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -3078,6 +3089,16 @@
       "default_effort": "max"
     },
     "z-ai/glm-5.3-flash:batch": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "z-ai/glm-5.3-flash:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [
