@@ -53,6 +53,7 @@
 .public-wrap .compare-hero .compare-lead strong { font-weight: 650; }
 /* Practical read: the full sentence, or its short form on phones. */
 .compare-verdict-short { display: none; }
+
 @media (max-width: 700px) {
   .compare-verdict-full { display: none; }
   .compare-verdict-short { display: inline; }
