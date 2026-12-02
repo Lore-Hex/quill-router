@@ -1186,14 +1186,19 @@ def test_sampler_does_not_start_on_a_descriptor_that_blocks(tmp_path: Path) -> N
     failures = stall_dump.DIAGNOSTIC_FAILURES
     fd = os.open(tmp_path / "dump", os.O_WRONLY | os.O_CREAT, 0o600)
     assert os.get_blocking(fd)
+    diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
     try:
-        diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
         assert diagnostics._finished.wait(5)
         assert not diagnostics._ready.is_set()
         assert diagnostics._process is None
         assert diagnostics._thread is None
         assert stall_dump.DIAGNOSTIC_FAILURES == failures + 1
     finally:
+        # If the guard ever goes, the sampler this started must not outlive
+        # the test: it would keep the process's one sampler claim and write
+        # stacks into whatever file next gets this descriptor's number.
+        diagnostics.stop()
+        diagnostics._finished.wait(5)
         os.close(fd)
 
 

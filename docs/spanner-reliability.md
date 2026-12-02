@@ -144,10 +144,11 @@ policy:
   the frame each thread is waiting in is the cause, and it belongs in the
   follow-up. An exit with no stacks points at the log pipe. Where the
   process cannot open that descriptor it uses stderr itself. If stderr
-  blocks, as it normally does, the exit timer still writes to it, but the
-  early samples below are not taken (a sample must never wait on a full pipe
-  while it holds every Python thread) and nothing is logged about either
-  fact: a diagnostic never writes to a descriptor that blocks. A
+  blocks, as it normally does, the exit timer still writes to it, and can
+  then wait behind a full pipe. The early samples below are not taken (a
+  sample must never wait on a full pipe while it holds every Python thread)
+  and nothing is logged about either fact: the note of a failed diagnostic
+  is never written to a descriptor that blocks. A
   `serve.stall_diagnostics_unavailable` line marks a diagnostic that failed
   where there was a descriptor safe to say so on.
   Earlier, at 5 and at 15 seconds without a tick, the process writes a
