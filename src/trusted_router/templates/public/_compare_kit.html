@@ -1,13 +1,5 @@
-{# Shared pieces of the /compare pages: the sign-up button with its note, the
-   question list, the sideways chip row and the closing band. #}
-
-{# Comparison heroes have no button; this one sits lower on the page. #}
-{% macro signup(note) -%}
-<div class="compare-cta">
-  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
-  {% if note %}<p class="compare-cta-note">{{ note }}</p>{% endif %}
-</div>
-{%- endmacro %}
+{# Shared pieces of the /compare pages: the question list, the sideways chip
+   row and the closing band. #}
 
 {% macro questions(items, open_first=true) -%}
 <section class="compare-section" aria-labelledby="compare-questions-heading">
@@ -44,7 +36,11 @@
 <section class="compare-band">
   <h2>{{ title }}</h2>
   {% if lead %}<p class="compare-band-lead">{{ lead }}</p>{% endif %}
-  {{ signup(note) }}
+  {# The page's one sign-up button: comparison heroes have none. #}
+  <div class="compare-cta">
+    <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+    {% if note %}<p class="compare-cta-note">{{ note }}</p>{% endif %}
+  </div>
 </section>
 {%- endmacro %}
 

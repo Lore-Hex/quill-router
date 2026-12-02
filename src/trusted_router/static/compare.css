@@ -58,7 +58,6 @@
   .compare-verdict-short { display: inline; }
 }
 .public-wrap .compare-hero .compare-lead {
-  max-width: 34em;
   margin: 0;
   color: var(--tr-color-text-primary);
   font-size: clamp(18px, 2vw, 21px);
@@ -67,10 +66,10 @@
 }
 
 
-.compare-cta { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; }
-.compare-band .compare-cta { flex-direction: column; align-items: flex-start; }
-.compare-cta .btn.primary { min-height: 52px; padding-inline: 26px; font-size: 17px; font-weight: 650; }
-.compare-cta-note { margin: 0; color: var(--tr-color-text-primary); font-size: 16px; font-weight: 500; line-height: 1.5; }
+/* The page's one sign-up button, centred in the closing band. */
+.compare-cta { display: flex; flex-direction: column; align-items: center; gap: 10px; }
+.compare-cta .btn.primary { min-height: 60px; padding: 0 48px; font-size: 19px; font-weight: 650; justify-content: center; }
+.compare-cta-note { margin: 0; color: var(--tr-color-text-primary); font-size: 15px; font-weight: 500; line-height: 1.5; }
 
 /* Sections */
 .compare-section { padding: 0 0 56px; }
@@ -225,7 +224,9 @@
   font-size: 13px;
   font-weight: 550;
 }
-.compare-links { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+/* One link per line: a column often fits two or three of them, so a
+   wrapped row would leave one hanging. */
+.compare-links { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .compare-table .compare-item { text-decoration: none; }
 
 
@@ -295,9 +296,7 @@
   text-align: center;
 }
 .compare-band h2 { margin: 0; color: var(--tr-color-text-primary); font-size: clamp(26px, 3.4vw, 36px); line-height: 1.15; }
-.compare-band .compare-cta { flex-direction: column; align-items: center; gap: 10px; }
-.compare-band .compare-cta .btn.primary { min-height: 60px; padding: 0 48px; font-size: 19px; justify-content: center; }
-.compare-band .compare-cta-note { color: var(--tr-color-text-on-photo); font-size: 15px; }
+.compare-band .compare-cta-note { color: var(--tr-color-text-on-photo); }
 .public-wrap .compare-band .compare-band-lead { max-width: 36em; margin: 0 auto; color: var(--tr-color-text-primary); font-size: 17px; line-height: 1.55; }
 
 
@@ -308,16 +307,11 @@
   .compare-logos img { width: 40px; height: 40px; border-radius: var(--tr-square, 10px); }
   .compare-logos img + img { margin-left: -10px; }
   .compare-hero h1 { font-stretch: 112%; }
-  .compare-cta { align-items: stretch; }
-  .compare-band .compare-cta { align-self: stretch; }
+  .compare-cta { align-self: stretch; align-items: stretch; }
   /* Phones: heading, button and free-tokens line only. */
   .compare-band .compare-band-lead { display: none; }
-  .compare-cta .btn.primary { width: 100%; justify-content: center; }
-  .compare-cta-note { width: 100%; text-align: center; }
   /* Phones have short screens: tighter gaps between sections. */
   .compare-section { padding-bottom: 24px; }
-  /* Overview, Pricing, Providers do not fit one line in a column: one per line. */
-  .compare-links { flex-direction: column; gap: 6px; }
   .public-wrap .compare-section > p { font-size: 16px; }
   .compare-faq summary { font-size: 16px; padding: 14px 0; }
   .compare-faq details p { font-size: 15px; }

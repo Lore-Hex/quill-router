@@ -2059,7 +2059,6 @@
    up with the table below. */
 :root[data-brand="nyte"] main > .compare-hero > * {
   width: 100%;
-  max-width: none;
 }
 
 /* Long model names step the title down (data-title-size, set from its
