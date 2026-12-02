@@ -1077,13 +1077,18 @@ def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
         provider = raw.get("provider")
         if not isinstance(provider, str) or not provider:
             raise ValueError(f"provider manifest has no provider slug: {path}")
-        if provider != path.stem:
+        toolcall_feed = path.name == "scaledown_toolcall.json"
+        if provider != ("scaledown" if toolcall_feed else path.stem):
             raise ValueError(
                 f"provider manifest slug {provider!r} does not match {path.name}"
             )
         rows = raw.get("models")
         if not isinstance(rows, list):
             raise ValueError(f"provider manifest has no models list: {path}")
+        if toolcall_feed and not (len(rows) == 1 and isinstance(rows[0], dict)
+                                  and rows[0].get("id") == "scaledown/toolcall"
+                                  and rows[0].get("upstream_id") == "toolcall"):
+            raise ValueError(f"{path}: expected exactly the native ScaleDown Toolcall row")
 
         scale = _manifest_scale(raw, path)
 

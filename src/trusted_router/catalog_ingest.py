@@ -222,6 +222,30 @@ def _has_token_prices(raw_model: dict[str, Any]) -> bool:
 # freezing unrelated catalog updates. The hourly authenticated discovery
 # advances the deadline automatically.
 _EXPIRING_PROVIDER_MANIFEST_SLUGS = EXPIRING_PROVIDER_MANIFEST_SLUGS
+_TOOLCALL = "scaledown/toolcall"
+
+
+def _scaledown_toolcall_manifest() -> dict[str, Any]:
+    """Toolcall is a separate product with its own origin, canary and price clock."""
+    path = _PROVIDER_MODELS_DIR / "scaledown_toolcall.json"
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    rows = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        return {}
+    row = rows[0]
+    if not (
+        raw.get("provider") == "scaledown" and _provider_manifest_price_scale(raw) == 1
+        and row.get("id") == _TOOLCALL and row.get("upstream_id") == "toolcall"
+        and row.get("model_type") == "chat" and row.get("endpoints") == ["chat/completions"]
+        and row.get("routable") is True and row.get("input_token_price_per_m") == 50_000
+        and provider_manifest_price_profile_is_valid(row)
+        and not {"fixed_request_price_microdollars", "fixed_output_price_microdollars"} & row.keys()
+    ):
+        return {}
+    return raw
 
 
 def provider_manifest_deadlines() -> dict[str, datetime]:
@@ -259,6 +283,11 @@ def provider_manifest_model_deadlines() -> dict[tuple[str, str], datetime]:
             continue  # The provider deadline already fails every route closed.
         for model_id, deadline in provider_manifest_row_pricing_deadlines(provider_slug, raw).items():
             deadlines[(provider_slug, model_id)] = deadline
+    companion = _scaledown_toolcall_manifest()
+    if companion:
+        deadlines[("scaledown", _TOOLCALL)] = (
+            _provider_manifest_valid_until("scaledown", companion) or _EXPIRED_PROVIDER_MANIFEST
+        )
     return deadlines
 
 
@@ -280,6 +309,8 @@ def _apply_provider_manifest_expiry(
     def deadline_for(endpoint: ModelEndpoint) -> datetime:
         deadline = deadlines[endpoint.provider]
         model_deadline = model_deadlines.get((endpoint.provider, endpoint.model_id))
+        if (endpoint.provider, endpoint.model_id) == ("scaledown", _TOOLCALL):
+            return model_deadline or _EXPIRED_PROVIDER_MANIFEST
         return deadline if model_deadline is None else min(deadline, model_deadline)
 
     return {
@@ -374,6 +405,8 @@ def _authoritative_provider_model_ids(
             provider_slug, str(spec["id"]), str(spec.get("upstream_id") or spec["id"]), at=at,
         )
     }
+    if provider_slug == "scaledown" and _scaledown_toolcall_manifest():
+        allowed.add(_TOOLCALL)
     path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -392,6 +425,8 @@ def _authoritative_provider_model_ids(
             continue
         model_id = row.get("id")
         if not isinstance(model_id, str) or not model_id:
+            continue
+        if provider_slug == "scaledown" and model_id == _TOOLCALL:
             continue
         upstream_id = str(row.get("upstream_id") or model_id)
         if provider_model_operator_held(provider_slug, model_id, upstream_id):
@@ -920,6 +955,8 @@ def _ingested_models_and_endpoints(
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
                 continue
+            if model_id == _TOOLCALL:
+                continue
             upstream_id = str(raw_ep.get("model_id") or model_id)
             if _is_provider_deprecated_model(slug, model_id, upstream_id, at=at):
                 continue
@@ -1126,7 +1163,7 @@ def _supplemental_provider_models_and_endpoints(
     """
     models: dict[str, Model] = {}
     endpoints: dict[str, ModelEndpoint] = {}
-    for provider_slug in (
+    for feed in (
         "abliterate",
         "abliteration",
         "decisionmodelsio",
@@ -1170,6 +1207,7 @@ def _supplemental_provider_models_and_endpoints(
         "pearl",
         "confidential-ai",
         "scaledown",
+        "scaledown_toolcall",
         "stepfun",
         "relace",
         "recraft",
@@ -1221,12 +1259,13 @@ def _supplemental_provider_models_and_endpoints(
         "fal",
         "meta",
     ):
+        provider_slug = "scaledown" if feed == "scaledown_toolcall" else feed
         if held_decisions_only and provider_slug not in {"decisionmodelsio", "decisionmodelsio-eu"}:
             continue
-        path = _PROVIDER_MODELS_DIR / f"{provider_slug}.json"
+        path = _PROVIDER_MODELS_DIR / f"{feed}.json"
         if not path.exists() or provider_slug not in PROVIDERS:
             continue
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = _scaledown_toolcall_manifest() if feed == "scaledown_toolcall" else json.loads(path.read_text(encoding="utf-8"))
         raw_models = raw.get("models")
         if not isinstance(raw_models, list):
             continue
@@ -1256,6 +1295,8 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             model_id = raw_model.get("id")
             if not isinstance(model_id, str) or not model_id:
+                continue
+            if model_id == _TOOLCALL and feed != "scaledown_toolcall":
                 continue
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
@@ -1858,7 +1899,13 @@ def _provider_manifest_dark_model_ids() -> dict[str, frozenset[str]]:
         rows = raw.get("models")
         if not isinstance(provider_slug, str) or not isinstance(rows, list):
             continue
-        dark[provider_slug] = frozenset(
+        if path.stem == "scaledown_toolcall":
+            if provider_slug != "scaledown":
+                continue
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") == _TOOLCALL]
+        elif provider_slug == "scaledown":
+            rows = [row for row in rows if isinstance(row, dict) and row.get("id") != _TOOLCALL]
+        dark[provider_slug] = dark.get(provider_slug, frozenset()) | frozenset(
             row["id"]
             for row in rows
             if isinstance(row, dict)

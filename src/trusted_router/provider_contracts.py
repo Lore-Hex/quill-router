@@ -213,12 +213,14 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
     ("scaledown", f"scaledown/{task}")
-    for task in ("compress", "summarize", "extract", "classify")
+    # Input-only refers to pricing: Toolcall still reports generated tokens.
+    for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
 INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
+        ("scaledown", "scaledown/toolcall"),
         # Match the public Fugu price used by other router marketplaces while
         # preserving Sakana's exact first-party cost in its manifest.
         ("sakana", SAKANA_FUGU_MODEL_ID),
@@ -272,6 +274,8 @@ NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", 
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    # Publish only after the normal QCP #968 rollout completes on these fleets.
+    ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},

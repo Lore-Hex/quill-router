@@ -190,6 +190,7 @@ PROVIDER_SLUGS = [
     "nscale",
     "confidential_ai",
     "scaledown",
+    "scaledown_toolcall",
     "perplexity",
     "krea",
     "fal",
@@ -320,10 +321,13 @@ def _spiking_results(
         return {}
     hold: dict[str, list[str]] = {}
     for provider, routes in spiking.items():
-        slug = _result_slug_for_provider(provider) if provider else None
-        result = results.get(slug) if slug else None
-        if result is not None and slug not in held and not result.source.startswith("stale_"):
-            hold.setdefault(slug, []).extend(routes)
+        if provider is None:
+            continue
+        for route in routes:
+            slug = _result_slug_for_provider(provider, route.partition(" [")[0])
+            result = results.get(slug)
+            if result is not None and slug not in held and not result.source.startswith("stale_"):
+                hold.setdefault(slug, []).append(route)
     return hold
 
 
@@ -332,7 +336,7 @@ def _held_route(model: dict[str, Any], endpoint: Any, held: dict[str, list[str]]
     if not isinstance(endpoint, dict):
         return None
     provider = endpoint.get("tr_provider_slug")
-    if not isinstance(provider, str) or _result_slug_for_provider(provider) not in held:
+    if not isinstance(provider, str) or _result_slug_for_provider(provider, model.get("id")) not in held:
         return None
     return f"{model.get('id')} [{provider}:{endpoint.get('tag') or ''}:{endpoint.get('model_id')}]"
 
@@ -386,7 +390,7 @@ def _published_disabled_held_routes(
             raw = json.loads((baseline / PROVIDER_MANIFEST_DIR.name / Path(manifest).name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (slug,))
+        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (getattr(_import_provider(slug), "MANIFEST_PROVIDER", slug),))
         rows = raw.get("models") if isinstance(raw, dict) and raw.get("provider") in provider_slugs else None
         if isinstance(rows, list):
             disabled_models[slug] = {
@@ -403,7 +407,7 @@ def _published_disabled_held_routes(
             if route is None:
                 continue
             provider = endpoint["tr_provider_slug"]
-            if model["id"] in disabled_models.get(_result_slug_for_provider(provider), set()) or provider_model_retired(
+            if model["id"] in disabled_models.get(_result_slug_for_provider(provider, model["id"]), set()) or provider_model_retired(
                 provider, model["id"], endpoint.get("model_id")
             ):
                 disabled_routes.add(route)
@@ -575,7 +579,9 @@ def _hold_inexact_snapshot_models(
     return held_models
 
 
-def _result_slug_for_provider(provider_slug: str) -> str:
+def _result_slug_for_provider(provider_slug: str, model_id: str | None = None) -> str:
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return "scaledown_toolcall"
     return next(
         (
             result_slug
@@ -857,14 +863,15 @@ def _manifest_held_routes() -> dict[str, frozenset[str]]:
     """
     held: dict[str, set[str]] = {}
     for slug in PROVIDER_SLUGS:
-        manifest = getattr(_import_provider(slug), "MANIFEST_PATH", None)
+        module = _import_provider(slug)
+        manifest = getattr(module, "MANIFEST_PATH", None)
         if manifest is None:
             continue
         try:
             raw = json.loads(Path(manifest).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (slug,))
+        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (getattr(module, "MANIFEST_PROVIDER", slug),))
         if not isinstance(raw, dict) or raw.get("provider") not in provider_slugs:
             continue
         rows = raw.get("models")
