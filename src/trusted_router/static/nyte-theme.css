@@ -2055,6 +2055,25 @@
   background-size: 100% 60px;
 }
 
+/* Title and Practical read use the table's full width, so both edges line
+   up with the table below. */
+:root[data-brand="nyte"] main > .compare-hero > * {
+  width: 100%;
+  max-width: none;
+}
+
+/* Long model names step the title down (data-title-size, set from its
+   length in page_headers.py) instead of stacking up three lines. */
+@media (min-width: 761px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="l"] h1 { font-size: 48px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="xl"] h1 { font-size: 40px; }
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="l"] h1 { font-size: 30px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="xl"] h1 { font-size: 26px; }
+}
+
 @media (max-width: 700px) {
   :root[data-brand="nyte"] main > .compare-hero {
     padding-top: 24px;
