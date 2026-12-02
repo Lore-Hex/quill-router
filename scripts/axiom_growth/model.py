@@ -45,7 +45,7 @@ BROWSER_EVENTS = frozenset(
         "models.filter_changed", "models.sort_changed", "models.model_clicked",
         "models.provider_clicked", "models.comparison_expanded",
         "landing_viewed", "landing_engaged", "sign_in_opened",
-        "signin_mode_switched", "signup_mode_switched",
+        "signin_mode_switched", "signup_mode_switched", "page.clicked",
         "onboarding_call_started", "onboarding_call_succeeded", "onboarding_call_failed",
         "experiment_exposed",
         "social_rewards_exposed", "social_reward_clicked",
@@ -86,8 +86,11 @@ FIRST_FIELDS = ("first_utm_source", "first_utm_medium", "first_utm_campaign", "f
 EVIDENCE_FIELDS = ("customer_domain", "customer_domain_verified", "customer_domain_basis",
                    "domain_observed_at", "first_referrer_domain", "first_purchase_at",
                    "identity_link_status", "payment_method", "first_touch_basis")
+CLICK_FIELDS = ("click_section", "click_kind", "destination_path")
+CLICK_SECTIONS = frozenset({"site_menu", "header", "body", "footer"})
+CLICK_KINDS = frozenset({"sign_in", "link", "outside_link", "same_page", "copy", "expand", "button"})
 CATALOG_FIELDS = ("catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort")
-FIELDS = (*CATALOG_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
+FIELDS = (*CATALOG_FIELDS, *CLICK_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
           "market", "exchange_market", "exchange_visitor_fingerprint", "page_path", "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade", "device_category", "reward_placement", "reward_action", "observation_id",
           *DIMENSIONS, *ATTEMPT_FIELDS, *IDENTITY_FIELDS, *FIRST_FIELDS, *EVIDENCE_FIELDS)
 MAX_ROWS = 20_000
@@ -212,8 +215,17 @@ def project_event(
     if row.get("signup_path"):
         # The page a sign-up started on; present on signup_completed rows only.
         output["signup_path"] = safe_path(row["signup_path"])
-    if event in {"acquisition.landing_viewed", "acquisition.landing_engaged"}:
+    if event in PAGE_SCOPED_EVENTS:
         output["page_path"] = safe_path(row.get("page_path"))
+    if row.get("device_category") in DEVICE_CATEGORIES:
+        output["device_category"] = row["device_category"]
+    if event == "acquisition.page.clicked":
+        output["click_section"] = row["click_section"] if row.get("click_section") in CLICK_SECTIONS else "(unknown)"
+        output["click_kind"] = row["click_kind"] if row.get("click_kind") in CLICK_KINDS else "(unknown)"
+        if row.get("destination_path"):
+            output["destination_path"] = safe_path(row["destination_path"])
+        if row.get("destination_host"):
+            output["destination_host"] = domain(row["destination_host"])
     if event.startswith("acquisition.models."):
         output["page_path"] = "/models"
         for field in CATALOG_FIELDS:
@@ -229,8 +241,6 @@ def project_event(
         market = row.get("market") if row.get("market") in EXCHANGE_MARKETS else EXCHANGE_MARKETS_BY_DOMAIN.get(str(output["site_domain"]), "")
         output["market"] = market
         output["exchange_market"] = market
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
     if event.startswith("acquisition.nyte."):
         for field in ("cta", "position", "form", "unit", "underlying_kind", "grade"):
             output[field] = safe_label(row.get(field))
@@ -296,8 +306,6 @@ def project_event(
     if event in {"acquisition.console_api_keys_viewed", "acquisition.social_rewards_invitation_viewed",
                  "acquisition.social_rewards_opened", "acquisition.social_reward_clicked",
                  "acquisition.social_reward_claimed"}:
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
         if event == "acquisition.console_api_keys_viewed":
             output["page_path"] = "/console/api-keys"
         if row.get("reward_placement") in {"api_key_setup", "first_request_success", "credits", "console_fallback"}:
@@ -312,6 +320,11 @@ def project_event(
     return output
 
 
+DEVICE_CATEGORIES = frozenset({"desktop", "mobile", "tablet", "unknown"})
+PAGE_SCOPED_EVENTS = frozenset(f"acquisition.{name}" for name in (
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+    "page.clicked",
+))
 HASH = re.compile(r'[a-f0-9]{64}\Z')
 
 
@@ -349,27 +362,48 @@ def safe_path(value, exchange=False):
         return path
     if path in PUBLIC_LANDINGS:
         return path
+    if path.startswith('/compare/models/'):
+        # Model-vs-model pages; /compare/* below is then competitor pages only.
+        return '/compare/models/*'
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
-    for family in ('models', 'providers', 'blog', 'docs', 'compare', 'benchmarks', 'rankings'):
+    for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
-    if path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
+    if path in {'/auth', '/console'} or path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
         return '(account flow)'
     return '(unclassified)'
 
 
+# Every public page is our own fixed slug, so exact paths keep cardinality bounded.
+# A test fails when a new page route is missing here.
 PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'manage-reservation',
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
     '', 'pricing', 'models', 'providers', 'leaderboard', 'blog', 'docs', 'trust', 'status',
     'choose', 'marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
-    'openrouter-alternative', 'compare', 'eu', 'token-exchange', 'green-tokens',
-    'private-llm-api', 'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
+    'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens',
+    'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
-    'latest-model-apis', 'hipaa-llm-api', 'llm-zero-data-retention', 'claude-api-privacy',
+    'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'api/reference', 'fusion', 'synth',
+    'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
+    'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
+    'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
+    'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
+    'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
+    # Search guides (templates/public/seo_*.html), one name each.
+    'abliterated-deepseek', 'anonymous-llm-api', 'aws-bedrock-alternative', 'azure-openai-alternative',
+    'best-llm-router', 'china-ai-models', 'chinese-ai-models-us-hosted', 'claude-api-privacy',
+    'cline-api-provider', 'confidential-computing-llm', 'deepseek-api-privacy', 'eu-ai-act-llm-compliance',
+    'eu-ai-models', 'free-llm-api', 'gdpr-compliant-llm-api', 'gemini-flash-alternative', 'glm-5-api',
+    'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
+    'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
+    'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
+    'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
+    'tinfoil-alternative', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',
 ))
 
 

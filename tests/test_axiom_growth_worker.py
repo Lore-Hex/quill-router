@@ -451,13 +451,13 @@ def test_dashboards_use_live_cohort_age_and_source_watermark():
         assert doc['dashboard']['owner'] == 'X-AXIOM-EVERYONE'
 
 
-@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY'])
+@pytest.mark.parametrize('name', ['DEVICE_QUERY', 'REWARDS_QUERY', 'REWARD_ACTIONS_QUERY', 'INTERNAL_QUERY', 'PAGES_QUERY', 'CLICKS_QUERY'])
 def test_console_panels_reuse_the_filtered_event_snapshot(name):
     from scripts.axiom_growth import dashboards as d
     query = getattr(d, name)
     assert query.startswith(d.EVENTS)  # one dedupe, one filter chain, shared with every event panel
     assert d.FILTER in d.EVENTS and d.EVENTS.index('arg_max(exported_at') < d.EVENTS.index(d.FILTER)
-    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action'):
+    for column in ('account_fingerprint', 'workspace_fingerprint', 'device_category', 'reward_action', 'page_path', 'click_kind', 'destination_path'):
         assert column in d.EVENTS[:d.EVENTS.index(d.FILTER)]
 
 
@@ -708,6 +708,47 @@ def test_journey_preserves_frozen_touch_domain_purchase_and_experiment():
 def test_paths_are_normalized_and_cardinality_bounded(raw, expected):
     assert m.safe_path(raw) == expected
     assert m.safe_path(expected) == expected
+
+
+@pytest.mark.parametrize('raw, expected', [
+    ('/compare/models/openai/gpt-5.5/vs/z-ai/glm-5.3', '/compare/models/*'),
+    ('/compare/models', '/compare/models'), ('/compare/openrouter?ref=x', '/compare/*'),
+    ('/deepseek-api-privacy', '/deepseek-api-privacy'), ('/Free-LLM-API/', '/free-llm-api'),
+])
+def test_model_comparisons_are_apart_from_competitor_pages_and_guides_are_named(raw, expected):
+    assert m.safe_path(raw) == expected
+
+
+def test_every_public_page_route_has_a_page_label(client):
+    from fastapi.responses import HTMLResponse
+    from fastapi.routing import APIRoute
+
+    pages = {route.path for route in client.app.routes if isinstance(route, APIRoute)
+             and route.response_class is HTMLResponse and 'GET' in route.methods}
+    pages |= {'/notes', '/notes/a-note'}  # notes routes return their own response type
+    unlabelled = sorted(p for p in pages if m.safe_path(re.sub(r'\{[^}]+\}', 'x', p)) == '(unclassified)')
+    assert not unlabelled, 'Add these pages to PUBLIC_LANDINGS in scripts/axiom_growth/model.py'
+
+
+def test_click_labels_match_what_the_app_accepts():
+    from typing import get_args
+
+    from trusted_router.routes.acquisition import PageClickDetails
+
+    fields = PageClickDetails.model_fields
+    assert m.CLICK_SECTIONS == set(get_args(fields['section'].annotation))
+    assert m.CLICK_KINDS == set(get_args(fields['kind'].annotation))
+
+
+def test_every_guide_and_comparison_page_is_classified():
+    from trusted_router.competitor_comparisons import COMPETITOR_COMPARISONS
+    from trusted_router.dashboard import PUBLIC_PAGES
+
+    guides = {'/' + slug for slug, page in PUBLIC_PAGES.items() if page.template.startswith('public/seo_')}
+    for path in guides:
+        assert m.safe_path(path) == path
+    for comparison in COMPETITOR_COMPARISONS:
+        assert m.safe_path(comparison.href) == '/compare/*'
 
 
 @pytest.mark.parametrize('raw, expected', [
