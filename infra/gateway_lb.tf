@@ -1,0 +1,201 @@
+# A load balancer in front of the GCP gateway fleet, built dark: it has its
+# own address, and no DNS name points at it. Clients still reach the gateways
+# through the per-instance A records quill-cloud-proxy's reconciler publishes.
+# This file exists so the path can be proven against the serving fleet before
+# anything is moved onto it (docs/design/gateway-load-balancer.md).
+#
+# WHY A PROXY AND NOT A PASSTHROUGH BALANCER
+#
+# The gateways are Confidential Space VMs on the hardened image. A passthrough
+# Network Load Balancer delivers packets still addressed to the balancer's own
+# address, and a VM accepts those only once Google's guest agent has installed
+# a local route for that address. The hardened image disables the guest agent
+# (google/go-tpm-tools, launcher/image/preload.sh,
+# configure_systemd_units_for_hardened), so every probe and every client
+# packet is dropped in the guest. That is what the 2026-06 passthrough trials
+# saw as "the health check never passes on an enclave, on any port", and why
+# instances on the debug image, which keeps the agent, passed.
+#
+# A proxy Network Load Balancer ends the client's TCP connection at Google's
+# edge and opens its own to the instance's primary internal address, as do its
+# health checks. The guest sees an ordinary connection to its own address,
+# which is what it already serves. The proxy carries TCP only: TLS still ends
+# inside the measured workload, the certificate a client sees is still the one
+# the attestation binds, and nothing here holds a key.
+#
+# WHAT THE BACKENDS ARE
+#
+# The four regional managed instance groups quill-cloud-proxy's deploy tooling
+# creates and rolls (tools/gcp-enclave-migs.txt there). They are looked up, not
+# managed: the measured release and the groups' size stay with that tooling.
+# A group must carry the named port below; the deploy tooling sets it, and a
+# group without it shows here as a backend whose instances never turn healthy.
+#
+# The firewall: quill-allow-public-tls already admits 443 from everywhere,
+# which includes Google's proxy ranges, so client traffic needs no new rule.
+# The health check's port does: see google_compute_firewall.gateway_health.
+
+locals {
+  gateway_tls_port      = 443
+  gateway_tls_port_name = "tls"
+  # The gateway's plaintext liveness listener (QUILL_HEALTH_PORT in the
+  # measured image, which also EXPOSEs it).
+  gateway_health_port = 8081
+  # The network tag every gateway template carries (deploy-gcp-mig.sh).
+  gateway_network_tag = "quill-enclave"
+
+  # Keyed as the deploy tooling's short region names.
+  gateway_groups = {
+    us      = { name = "quill-enclave-mig-us", region = "us-central1" }
+    uswest1 = { name = "quill-enclave-mig-uswest1", region = "us-west1" }
+    useast4 = { name = "quill-enclave-mig-useast4", region = "us-east4" }
+    eu      = { name = "quill-enclave-mig-eu", region = "europe-west4" }
+  }
+}
+
+# Fails the plan, instead of creating a backend that names nothing, if a group
+# has been renamed or removed.
+data "google_compute_region_instance_group" "gateway" {
+  for_each = local.gateway_groups
+
+  project = local.gcp_project_id
+  name    = each.value.name
+  region  = each.value.region
+}
+
+resource "google_compute_global_address" "gateway" {
+  project      = local.gcp_project_id
+  name         = "tr-gateway-lb"
+  description  = "The gateway load balancer's address. No DNS name points here until the cutover in docs/design/gateway-load-balancer.md."
+  address_type = "EXTERNAL"
+  ip_version   = "IPV4"
+
+  lifecycle {
+    # Once a DNS name points here, releasing the address is an outage that
+    # lasts as long as the record's cached lifetime.
+    prevent_destroy = true
+  }
+}
+
+# The gateways' liveness port, from Google's health checkers only. The
+# listener answers every path with 200 "ok", or 503 "draining" once the
+# workload has been told to stop; it reads nothing from the request and
+# returns nothing else, which is why it may be plaintext. No client can reach
+# it: only the checker ranges are admitted, and local.google_lb_ranges
+# (fastpath_edge_backend.tf) are not routable from the Internet.
+resource "google_compute_firewall" "gateway_health" {
+  project     = local.gcp_project_id
+  name        = "tr-gateway-lb-health"
+  network     = "default"
+  description = "The gateways' liveness port, from Google's load balancer health checker ranges only"
+  direction   = "INGRESS"
+
+  allow {
+    protocol = "tcp"
+    ports    = [tostring(local.gateway_health_port)]
+  }
+
+  source_ranges = local.google_lb_ranges
+  target_tags   = [local.gateway_network_tag]
+}
+
+# The workload's own answer on its liveness port: it starts answering after
+# its start has finished, just before it accepts on 443, and turns to 503 the
+# moment it is told to stop, so the balancer stops handing it new connections
+# while it finishes the ones it has.
+#
+# It says the workload is up and accepting, and nothing more. A probe of 443
+# itself could say no more than that either: a probe cannot send the server
+# name the gateway's certificate selection requires, so a TLS or HTTPS check
+# fails against a healthy gateway. What an instance IS (its image digest, its
+# certificate binding) is established by attestation, by the client and by
+# the rollout's gates, not by this check.
+resource "google_compute_health_check" "gateway" {
+  project             = local.gcp_project_id
+  name                = "tr-gateway-liveness"
+  description         = "The gateway workload's liveness answer (200 serving, 503 draining), from the load balancer's probers"
+  check_interval_sec  = 5
+  timeout_sec         = 5
+  healthy_threshold   = 2
+  unhealthy_threshold = 2
+
+  http_health_check {
+    port         = local.gateway_health_port
+    request_path = "/"
+  }
+
+  log_config {
+    enable = true
+  }
+}
+
+resource "google_compute_backend_service" "gateway" {
+  project               = local.gcp_project_id
+  name                  = "tr-gateway-backend"
+  description           = "The GCP gateway fleet behind the gateway load balancer (TCP; TLS ends in the workload)"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  protocol              = "TCP"
+  port_name             = local.gateway_tls_port_name
+  health_checks         = [google_compute_health_check.gateway.id]
+
+  # For a TCP proxy this is an idle timeout, not a request deadline: a
+  # connection with no bytes either way for this long is closed. An hour, so
+  # the gateway's own timeouts stay the ones a client meets: a request waiting
+  # on a slow model, or a pooled connection between requests, is not cut here
+  # first.
+  timeout_sec = 3600
+
+  # When an instance leaves its group (a rollout replacing it, or a scale-in),
+  # connections already on it get this long to finish before the instance is
+  # deleted; new connections go elsewhere at once. Ten minutes covers all but
+  # the longest streams; the removal then waits no longer than a rollout's own
+  # readiness hold.
+  connection_draining_timeout_sec = 600
+
+  dynamic "backend" {
+    for_each = data.google_compute_region_instance_group.gateway
+    content {
+      group = backend.value.self_link
+      # A region takes connections until its instances' CPU passes this
+      # share; past it, new connections spill to the next nearest region
+      # instead of piling onto a saturated one.
+      balancing_mode  = "UTILIZATION"
+      max_utilization = 0.8
+    }
+  }
+
+  log_config {
+    enable      = true
+    sample_rate = 1.0
+  }
+}
+
+resource "google_compute_target_tcp_proxy" "gateway" {
+  project         = local.gcp_project_id
+  name            = "tr-gateway-tcp-proxy"
+  description     = "TCP proxy of the gateway load balancer; carries TLS through untouched"
+  backend_service = google_compute_backend_service.gateway.id
+  # No PROXY protocol header yet: today's gateway does not parse one, and a
+  # header ahead of the ClientHello would break every handshake. It has to be
+  # PROXY_V1 before client traffic is moved here, with a gateway release that
+  # reads it: the gateway limits failed sign-ins by the caller's address, and
+  # without the header every caller arrives from one of Google's proxy
+  # addresses and shares a bucket (docs/design/gateway-load-balancer.md).
+  proxy_header = "NONE"
+}
+
+resource "google_compute_global_forwarding_rule" "gateway_tls" {
+  project               = local.gcp_project_id
+  name                  = "tr-gateway-tls"
+  description           = "The gateway load balancer's listener: TCP 443 to the gateway fleet"
+  load_balancing_scheme = "EXTERNAL_MANAGED"
+  ip_protocol           = "TCP"
+  ip_address            = google_compute_global_address.gateway.id
+  port_range            = tostring(local.gateway_tls_port)
+  target                = google_compute_target_tcp_proxy.gateway.id
+}
+
+output "gateway_lb_address" {
+  description = "The gateway load balancer's address (dark until the cutover)."
+  value       = google_compute_global_address.gateway.address
+}
