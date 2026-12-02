@@ -16,7 +16,13 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_ERGO_NATIVE_ID,
+    MAPLE_MODEL_ID,
+    MAPLE_NATIVE_ID,
+    maple_gateway_regions,
+)
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -30,7 +36,7 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {
-    "ergo": ("amazon/ergo", "Amazon Ergo"),
+    MAPLE_ERGO_NATIVE_ID: (MAPLE_ERGO_MODEL_ID, "Amazon Ergo"),
     NATIVE_ID: (MODEL_ID, DISPLAY_NAME),
     "glm-5-3-flash": ("z-ai/glm-5.3-flash", "GLM-5.3 Flash"),
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
@@ -260,7 +266,7 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
             }
             # Vendor capabilities are not proof of TR's encrypted adapter or
             # downstream privacy. Existing qualified scope remains text-only.
-            if native == NATIVE_ID:
+            if native in {NATIVE_ID, MAPLE_ERGO_NATIVE_ID} and maple_gateway_regions(canonical):
                 row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
                 row.pop("routable_reason")
                 if not row["routable"]:
