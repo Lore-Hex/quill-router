@@ -30,14 +30,15 @@
         "example_input": "{\n  \"model\": \"scaledown/toolcall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Select the label blue.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"select_label\",\n        \"description\": \"Select a label\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"label\": {\n              \"type\": \"string\",\n              \"enum\": [\n                \"blue\"\n              ]\n            }\n          },\n          \"required\": [\n            \"label\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\"\n}",
         "example_output": "{\"type\": \"function\", \"function\": {\"name\": \"select_label\", \"arguments\": \"{\\\"label\\\": \\\"blue\\\"}\"}}"
       },
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 50000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "routable_reason": "provider-canary-failed"
     }
   ],
   "source": "https://api.scaledown.ai/v1/chat/completions",
   "pricing_source": "https://docs.scaledown.ai/api-reference/toolcall-overview.md",
-  "generated_at": "2026-12-02T16:28:27Z",
+  "generated_at": "2026-12-02T20:09:55Z",
   "price_scale": "microdollars_per_million",
   "model_count": 1
 }
