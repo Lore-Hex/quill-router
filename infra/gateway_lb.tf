@@ -217,13 +217,18 @@ resource "google_compute_target_tcp_proxy" "gateway" {
   name            = "tr-gateway-tcp-proxy"
   description     = "TCP proxy of the gateway load balancer; carries TLS through untouched"
   backend_service = google_compute_backend_service.gateway.id
-  # No PROXY protocol header yet: today's gateway does not parse one, and a
-  # header ahead of the ClientHello would break every handshake. It has to be
-  # PROXY_V1 before client traffic is moved here, with a gateway release that
-  # reads it: the gateway limits failed sign-ins by the caller's address, and
-  # without the header every caller arrives from one of Google's proxy
-  # addresses and shares a bucket (docs/design/gateway-load-balancer.md).
-  proxy_header = "NONE"
+  # The balancer writes a PROXY protocol v1 line ahead of the ClientHello, so
+  # a gateway can limit failed sign-ins by the caller's address instead of one
+  # of Google's proxy addresses, which every caller here would share. The
+  # order is fixed (docs/design/gateway-load-balancer.md, step 2): this is on
+  # BEFORE the first gateway release that reads a line serves, so a gateway
+  # never takes a caller's own first bytes for the balancer's. A gateway from
+  # before that release reads the line as a bad TLS record and closes, which
+  # only this unpublished path sees. Never back to NONE while a release that
+  # reads lines serves: a caller could then name any address. The gateway
+  # repository's deploy refuses to roll such a release unless the live proxy
+  # says PROXY_V1.
+  proxy_header = "PROXY_V1"
 }
 
 resource "google_compute_global_forwarding_rule" "gateway_tls" {

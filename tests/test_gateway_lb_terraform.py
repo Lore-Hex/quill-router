@@ -4,7 +4,7 @@ infra/gateway_lb.tf puts a proxy Network Load Balancer in front of the GCP
 gateways (docs/design/gateway-load-balancer.md). These are the properties a
 later edit must not lose without saying so: TLS ends in the measured workload,
 the liveness port is reachable by Google's health checkers only, and the
-balancer sends no PROXY line until a gateway release reads one.
+balancer writes the PROXY line a gateway release requires from it.
 """
 
 from __future__ import annotations
@@ -70,12 +70,16 @@ def group_entries(text: str) -> list[str]:
 # The gateway groups by name, this file's map and lookup, and the backend
 # service and proxy themselves: a second proxy on the same backend service
 # would be a second path to the gateways with its own PROXY header setting.
+# The last two are the resources' names in GCP: a second proxy can reach the
+# backend service by its URL as a plain string, with no Terraform reference.
 GROUP_REFERENCES = (
     "quill-enclave-mig",
     "gateway_groups",
     "google_compute_region_instance_group.gateway",
     "google_compute_backend_service.gateway",
     "google_compute_target_tcp_proxy.gateway",
+    "tr-gateway-backend",
+    "tr-gateway-tcp-proxy",
 )
 
 
@@ -198,16 +202,18 @@ def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
     assert others_naming_the_groups(files) == set()
 
 
-def test_no_proxy_line_until_the_gateway_reads_one() -> None:
-    # A PROXY line ahead of the ClientHello breaks every handshake against a
-    # gateway that does not parse it, so switching it on takes the dark path
-    # down until the gateway release that requires the line serves. That is
-    # the intended order (step 2 of the design note): the balancer writes the
-    # line BEFORE any gateway reads one, so a gateway never takes a caller's
-    # own bytes for it. Change this test in the pull request that switches it
-    # on, and never back to NONE while a release that reads lines serves.
+def test_the_balancer_writes_the_proxy_line() -> None:
+    # The balancer's PROXY line is the first thing on every proxied
+    # connection, and the gateway release that follows requires it from
+    # Google's proxy ranges (step 2 of the design note). It must not go back
+    # to NONE while such a release serves: a gateway that reads lines would
+    # then take a caller's own first bytes for the balancer's, and the caller
+    # could name any address. The gateway repository's deploy checks the live
+    # setting before it rolls a release; this pins the source it is applied
+    # from. Exactly one setting, so a second, commented or conditional one
+    # cannot hide behind the first.
     proxy = resource(source(), "google_compute_target_tcp_proxy", "gateway")
-    assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["NONE"]
+    assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["PROXY_V1"]
 
 
 def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:
@@ -257,10 +263,20 @@ def test_the_checks_find_what_they_guard_against() -> None:
             "by_name.tf": '  group = "regions/us-west1/instanceGroups/quill-enclave-mig-uswest1"\n',
             "second_proxy.tf": "  backend_service = google_compute_backend_service.gateway.id\n",
             "second_listener.tf": "  target = google_compute_target_tcp_proxy.gateway.id\n",
+            "second_proxy_by_url.tf": '  backend_service = "projects/p/global/backendServices/tr-gateway-backend"\n',
+            "second_listener_by_url.tf": '  target = "projects/p/global/targetTcpProxies/tr-gateway-tcp-proxy"\n',
             "in_a_comment.tf": "# quill-enclave-mig-us is described in gateway_lb.tf\n",
             "unrelated.tf": 'resource "google_compute_firewall" "y" {\n}\n',
         }
-    ) == {"by_lookup.tf", "by_map.tf", "by_name.tf", "second_listener.tf", "second_proxy.tf"}
+    ) == {
+        "by_lookup.tf",
+        "by_map.tf",
+        "by_name.tf",
+        "second_listener.tf",
+        "second_listener_by_url.tf",
+        "second_proxy.tf",
+        "second_proxy_by_url.tf",
+    }
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'
