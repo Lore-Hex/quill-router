@@ -108,7 +108,7 @@ def register_workspace_routes(router: APIRouter) -> None:
     @router.post(
         "/workspaces/{id}/members/add",
         summary="Add workspace members",
-        description="Add members by email to a managed workspace. Supports member or admin roles and at most 100 identifiers.",
+        description="Add members by email to a managed workspace. Requires a signed-in owner or admin; management API keys cannot add members. Supports member or admin roles and at most 100 identifiers.",
         openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {'schema': {'type': 'object', 'properties': {'emails': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}}, 'members': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}, 'description': 'Alias for emails.'}, 'role': {'type': 'string', 'enum': ['member', 'admin'], 'default': 'member'}}}}}}},
     )
     async def add_workspace_members(
@@ -117,6 +117,7 @@ def register_workspace_routes(router: APIRouter) -> None:
         principal: ManagementPrincipal,
         settings: SettingsDep,
     ) -> dict[str, Any]:
+        _require_user_for_membership(principal)
         body = await json_body(request)
         emails = body.get("emails") or body.get("members") or []
         if not isinstance(emails, list):
@@ -172,7 +173,7 @@ def register_workspace_routes(router: APIRouter) -> None:
     @router.post(
         "/workspaces/{id}/members/remove",
         summary="Remove workspace members",
-        description="Remove members by user ID from a managed workspace. Supports at most 100 identifiers.",
+        description="Remove members by user ID from a managed workspace. Requires a signed-in owner or admin; management API keys cannot remove members. Supports at most 100 identifiers.",
         openapi_extra={'requestBody': {'required': True, 'content': {'application/json': {'schema': {'type': 'object', 'properties': {'user_ids': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}}, 'members': {'type': 'array', 'maxItems': 100, 'items': {'type': 'string'}, 'description': 'Alias for user_ids.'}}}}}}},
     )
     async def remove_workspace_members(
@@ -180,6 +181,7 @@ def register_workspace_routes(router: APIRouter) -> None:
         request: Request,
         principal: ManagementPrincipal,
     ) -> dict[str, Any]:
+        _require_user_for_membership(principal)
         body = await json_body(request)
         user_ids = body.get("user_ids") or body.get("members") or []
         if not isinstance(user_ids, list):
@@ -238,6 +240,22 @@ def _workspace_name(value: object) -> str:
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
         raise api_error(400, "name must not contain control characters", ErrorType.BAD_REQUEST)
     return cleaned
+
+
+def _require_user_for_membership(principal: Principal) -> None:
+    """Membership changes need a signed-in person, not a management key.
+
+    A management key is a workspace credential. Letting it add members would
+    let anyone holding a leaked key grant a mailbox they control lasting
+    dashboard access that survives revoking the key.
+    """
+    if principal.user is None:
+        raise api_error(
+            403,
+            "Membership changes require a signed-in workspace owner or admin; "
+            "management API keys cannot add or remove members",
+            ErrorType.FORBIDDEN,
+        )
 
 
 def _owner_user_ids(workspace_id: str) -> set[str]:
