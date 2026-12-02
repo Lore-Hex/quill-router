@@ -5,7 +5,7 @@
 # rollout refuses to start unless each named secret grants that account
 # roles/secretmanager.secretAccessor (tools/verify-gcp-runtime-secret-access.py).
 # These grants used to be added by hand, one per new provider, so a provider
-# whose grant was forgotten blocked every GCP deploy at the preflight.
+# missing its binding blocked every GCP deploy at the preflight.
 #
 # direct_provider_secret_ids is the one list of those keys. Both readers below
 # iterate it, and the hourly price refresh's provider keys
@@ -19,14 +19,14 @@
 # provider credential (prompts, device keys, the internal gateway token, the
 # ACME account key). A new provider key is added here in the same change that
 # adds it to the enclave, after scripts/deploy/secrets.sh creates the secret:
-# a grant on a missing secret fails the apply. Named by the enclave but not yet
+# a binding on a missing secret fails the apply. Named by the enclave but not yet
 # created, so left out until they exist:
 #   trustedrouter-baidu-api-key, trustedrouter-darkbloom-api-key,
 #   trustedrouter-fal-standby-api-key, trustedrouter-huggingface-api-key,
 #   trustedrouter-minimax-standby-api-key, trustedrouter-riverflow-api-key,
 #   trustedrouter-vultr-api-key
 #
-# Every grant is google_secret_manager_secret_iam_member, which adds one member
+# Every binding is google_secret_manager_secret_iam_member, which adds one member
 # and leaves the secret's other readers alone. Grants that already exist by
 # hand are adopted without an import: creating an existing member is a no-op.
 
