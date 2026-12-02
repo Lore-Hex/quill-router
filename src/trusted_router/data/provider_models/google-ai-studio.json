@@ -1107,6 +1107,8 @@
       "status": 1,
       "id": "google/gemini-4-argon",
       "upstream_id": "gemini-4-argon",
+      "retirement_at": "2026-12-15T00:00:00Z",
+      "replacement_model_id": "google/gemini-4-carbon",
       "context_length": 1048576,
       "max_output_tokens": 32768,
       "routable": true,

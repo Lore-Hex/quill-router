@@ -183,7 +183,8 @@ def test_known_reseller_routes_are_absent(endpoint_id: str) -> None:
 
 
 @pytest.mark.parametrize("endpoint_id", [
-    "google/gemini-4-argon@google-ai-studio/byok",
+    # Argon's AI Studio route retires 2026-12-15 (redirected to Carbon).
+    "google/gemini-4-carbon@google-ai-studio/byok",
     "google/gemini-3.8-flash@google-vertex/prepaid",
     "openai/gpt-5.5@openai/prepaid",
     "anthropic/claude-opus-5@anthropic/prepaid",
