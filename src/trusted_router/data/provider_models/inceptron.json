@@ -92,9 +92,9 @@
         "top_logprobs",
         "top_p"
       ],
-      "input_token_price_per_m": 647400,
+      "input_token_price_per_m": 663000,
       "output_token_price_per_m": 3330000,
-      "cached_input_token_price_per_m": 150000
+      "cached_input_token_price_per_m": 160000
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -319,7 +319,7 @@
       "routable": true,
       "input_token_price_per_m": 160000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 40000
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -369,6 +369,6 @@
       "cached_input_token_price_per_m": 6000
     }
   ],
-  "generated_at": "2026-12-02T10:28:52Z",
+  "generated_at": "2026-12-02T12:28:19Z",
   "model_count": 8
 }
