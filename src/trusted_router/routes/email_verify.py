@@ -16,9 +16,11 @@ from trusted_router.billing_policy import WALLET_EMAIL_ATTACH_PATH
 from trusted_router.errors import api_error
 from trusted_router.request_limits import fingerprint_subject, rate_limit_headers
 from trusted_router.services.email import (
+    EmailAddressRejected,
     build_email_in_use_notice,
     build_verification_email,
     get_email_service,
+    sendable_address,
 )
 from trusted_router.signup_gate import is_disposable_email
 from trusted_router.storage import STORE, AuthSession, User
@@ -89,13 +91,10 @@ def register_email_verify_routes(router: APIRouter) -> None:
         email_normalized = email.strip().lower()
         if (
             not _eligible_address(session, user, email_normalized)
-            or not _plausible_email(email_normalized)
+            or sendable_address(email_normalized) is None
             or is_disposable_email(email_normalized)
         ):
-            return HTMLResponse(
-                _form_page(session=session, user=user, error="Enter a valid, non-disposable email address."),
-                status_code=400,
-            )
+            return _invalid_address_page(session, user)
         # Counted before the ownership check, so a taken address costs the
         # same send as a free one and the cap cannot tell them apart.
         if not STORE.hit_rate_limit(
@@ -144,7 +143,11 @@ def register_email_verify_routes(router: APIRouter) -> None:
                 acquisition_medium=touch.get("utm_medium"),
                 acquisition_campaign=touch.get("utm_campaign"),
             )
-        if not get_email_service(settings).send(message):
+        try:
+            sent = get_email_service(settings).send(message)
+        except EmailAddressRejected:
+            return _invalid_address_page(session, user)
+        if not sent:
             return HTMLResponse(
                 _form_page(
                     session=session, user=user,
@@ -182,7 +185,7 @@ def register_email_verify_routes(router: APIRouter) -> None:
         consumed = (
             STORE.consume_verification_token(challenge, purpose=_code_purpose(session, email_normalized, code))
             if _eligible_address(session, user, email_normalized)
-            and _plausible_email(email_normalized) and not is_disposable_email(email_normalized)
+            and sendable_address(email_normalized) is not None and not is_disposable_email(email_normalized)
             and len(code) == 8 and code.isascii() and code.isdecimal() else None
         )
         if consumed is None or consumed.user_id != user.id:
@@ -273,16 +276,10 @@ def _code_purpose(session: AuthSession, email: str, code: str) -> str:
     return f"email_verify_code:{digest}"
 
 
-def _plausible_email(email: str) -> bool:
-    local, sep, domain = email.partition("@")
-    return bool(
-        sep
-        and local
-        and "." in domain
-        and "@" not in domain
-        and not domain.startswith(".")
-        and not domain.endswith(".")
-        and not any(ch.isspace() for ch in email)
+def _invalid_address_page(session: AuthSession, user: User) -> HTMLResponse:
+    return HTMLResponse(
+        _form_page(session=session, user=user, error="Enter a valid, non-disposable email address."),
+        status_code=400,
     )
 
 

@@ -18,6 +18,9 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from botocore.exceptions import ClientError
+from email_validator import EmailNotValidError, validate_email
+
 from trusted_router.config import Settings
 from trusted_router.storage import STORE
 
@@ -25,6 +28,43 @@ log = logging.getLogger(__name__)
 
 SenderProfile = Literal["default", "alerts", "notices"]
 _SES_TAG_VALUE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+# RFC 5321 path limits. Anything SES or a mail header could read as a
+# display name, a second address, a comment, or a new header line is refused.
+_MAX_ADDRESS_LENGTH = 254
+_MAX_LOCAL_PART_LENGTH = 64
+_ADDRESS_SPECIALS = frozenset('<>,;:"()[]\\')
+
+
+class EmailAddressRejected(Exception):
+    """SES refused the recipient address (InvalidParameterValue)."""
+
+
+def sendable_address(value: str) -> str | None:
+    """The lowercase bare addr-spec in ``value``, or None if it is not exactly one.
+
+    Rejects display names, angle brackets, address lists, quoted local parts,
+    comments, domain literals, whitespace, control characters and non-ASCII,
+    so the result is safe to pass as a single SES destination.
+    """
+    if not value or len(value) > _MAX_ADDRESS_LENGTH or not value.isascii():
+        return None
+    if any(ch in _ADDRESS_SPECIALS or ch.isspace() or not ch.isprintable() for ch in value):
+        return None
+    local, _, _ = value.rpartition("@")
+    if len(local) > _MAX_LOCAL_PART_LENGTH:
+        return None
+    try:
+        validate_email(
+            value,
+            check_deliverability=False,
+            allow_smtputf8=False,
+            allow_display_name=False,
+            allow_quoted_local=False,
+            allow_domain_literal=False,
+        )
+    except EmailNotValidError:
+        return None
+    return value.lower()
 
 
 @dataclass(frozen=True)
@@ -122,7 +162,22 @@ class EmailService:
         # config set so local dev with a half-set-up SES doesn't 400.
         if configuration_set:
             kwargs["ConfigurationSetName"] = configuration_set
-        response = self._client.send_email(**kwargs)
+        try:
+            response = self._client.send_email(**kwargs)
+        except ClientError as exc:
+            error = exc.response.get("Error", {})
+            if error.get("Code") != "InvalidParameterValue":
+                raise
+            # A caller-supplied address SES will not parse is bad input, not
+            # an outage: warn (no Sentry event) and let the route answer 4xx.
+            log.warning(
+                "email_send.address_rejected recipient=%s class=%s profile=%s ses_message=%s",
+                _recipient_fingerprint(message.to),
+                message.mail_class,
+                message.sender_profile,
+                str(error.get("Message", ""))[:200],
+            )
+            raise EmailAddressRejected from None
         message_id = response.get("MessageId") if isinstance(response, dict) else None
         log.info(
             "email_send.accepted recipient=%s class=%s profile=%s message_id=%s",
