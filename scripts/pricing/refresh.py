@@ -177,6 +177,7 @@ PROVIDER_SLUGS = [
     "hixtube",
     "muna",
     "negbeta",
+    "lyber",
     "coralbricks",
     "boundless",
     "zro",

@@ -2144,6 +2144,16 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
+    "lyber": Provider(
+        slug="lyber", name="Lyber", supports_prepaid=True, supports_byok=False,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Direct Lyber chat. Serving operators and cache retention vary by model; "
+            "TrustedRouter does not qualify these routes as ZDR or Confidential."
+        ),
+        provider_policy_url="https://www.lyber.ai/privacy/",
+    ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
@@ -2560,6 +2570,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
         "coralbricks",
         "boundless",
         "zro",

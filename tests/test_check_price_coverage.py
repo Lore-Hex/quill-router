@@ -96,10 +96,13 @@ _NEW_AUTOMATIC_FEED_ALIASES = {
     "grok-4.6",
     "mistral-small-2603",
 }
-_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES
+_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES | {"lyber/hy4-abliterated"}
 
 
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
+    if url == "https://api.lyber.ai/v1/models":
+        assert _env_names == ("LYBER_API_KEY",)
+        return {"data": [{"id": "hy4-abliterated"}]}
     if "api.abliteration.ai" in url:
         return {"data": [{"id": "abliterated-model"}]}
     if "bedrock-mantle.us-east-1.api.aws" in url:
@@ -1098,6 +1101,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert "zai: model discovery matched catalog (2 docs model(s)) ✓" in info
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
 
 
 def test_provider_model_discovery_warns_on_unpublished_manifest_model() -> None:
