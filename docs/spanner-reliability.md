@@ -145,6 +145,15 @@ policy:
   follow-up. An exit with no stacks points at the log pipe, and a
   `serve.stall_dump_blocking` warning at startup means the descriptor fell
   back to stderr itself.
+  Earlier, at 5 and at 15 seconds without a tick, the process writes a
+  `serve.loop_stall_sample` line and every thread's stack, and keeps running.
+  It takes those stacks while holding the GIL, because a sample taken from a
+  signal handler, without the GIL, once ended the process it was observing.
+  A sample line with `python_progress=stalled` and no stacks under it comes
+  from a helper process: native code was holding the GIL, no Python thread
+  could run, and the stacks could not be read safely. `main_wait` on that
+  line is the kernel wait of the main thread; the stacks follow when Python
+  runs again or when the 30-second exit fires.
 - Successful billing calls taking at least 10 seconds are counted. More than
   two per minute for three consecutive minutes opens one incident.
 - The general Spanner contention policy has three independent gates: more than
