@@ -229,7 +229,7 @@ def parse_prices(html: str) -> dict[str, ModelPrice]:
             prices[name] = ModelPrice(tiers=[low])
         elif [e[0] for e in entries] == ["Input length (0, 512k]", "Input length 512k+"] and all(e[1] == "-" for e in entries):
             low, high = (entry[2] for entry in entries)
-            prices[name] = ModelPrice(tiers=[PriceTier(512 * 1024, low.prompt_micro_per_m, low.completion_micro_per_m, low.prompt_cached_micro_per_m), high])
+            prices[name] = ModelPrice(tiers=[PriceTier(512 * tencent_cloud_api.PRICE_TIER_K, low.prompt_micro_per_m, low.completion_micro_per_m, low.prompt_cached_micro_per_m), high])
         else:
             raise ValueError(f"tencent: unsupported pricing condition for {name}")
     if "hy4" in grouped:

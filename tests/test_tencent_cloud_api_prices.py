@@ -12,6 +12,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice, PriceTier
 from scripts.pricing.providers import _direct_openai, tencent, tencent_cloud_api
+from trusted_router.pricing import _provider_manifest_price_tiers, select_price_tier
 
 FIXTURES = Path(__file__).parent / "fixtures/pricing"
 MANIFEST = Path(__file__).parents[1] / "src/trusted_router/data/provider_models/tencent.json"
@@ -71,7 +72,21 @@ def test_api_prices_match_the_last_known_good_documentation_prices() -> None:
         assert price == committed[native_id], native_id
     # Scheduled DeepSeek carries the off-peak rate; peak must be exactly 2x.
     assert prices["deepseek-v4.1-flash"].tiers == [PriceTier(None, 150_000, 600_000, 3_000)]
-    assert prices["minimax-m3"].tiers[0].max_prompt_tokens == 512 * 1024
+    assert prices["minimax-m3"].tiers[0].max_prompt_tokens == 512_000
+
+
+def test_billing_tier_units_are_decimal_not_model_context_units() -> None:
+    assert tencent_cloud_api._tier_bounds("Input length (512K, 1M]") == [512_000, 1_000_000]
+    assert tencent_cloud_api.tokens("512K") == tencent._tokens("512K") == 524_288
+
+
+def test_manifest_selects_new_tier_only_above_decimal_cutoff() -> None:
+    raw = next(row for row in json.loads(MANIFEST.read_text())["models"] if row["upstream_id"] == "minimax-m3")
+    tiers = _provider_manifest_price_tiers(raw, 300_000, 1_200_000, 60_000, apply_markup=False)
+    for length, expected in [(511_999, 0), (512_000, 0), (512_001, 1), (524_288, 1)]:
+        rate = select_price_tier(tiers, length)
+        assert rate is tiers[expected]
+        assert rate.prompt_price_microdollars_per_million_tokens == [300_000, 600_000][expected]
 
 
 def test_api_skips_domestic_vendor_direct_offline_and_unbillable_shapes() -> None:
