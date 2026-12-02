@@ -6,7 +6,7 @@ Astorias API as a fallback from the dedicated endpoint.
 
 ## Discovery and direct tests
 
-Run `python -m scripts.qualify_astorias_catalog` with the test credential
+Run `python -m scripts.qualify_astorias_catalog` with the partner credential
 provided via the process environment. The check validates the dedicated
 partner catalog against the provider contract. It prints model IDs, not
 credentials, partner rates, response content, or verification records. It
@@ -16,15 +16,22 @@ On December 1 the dedicated catalog passed for GLM 5.3 Flash, GLM 5.3 Flash
 Abliterated and Kimi K3.1 Pro Abliterated. One synthetic GLM Flash JSON call
 and one SSE call returned the exact model and expected visible output, with
 integer token usage, request IDs and normal completion. The SSE call ended
-with `[DONE]`. These were calls to Astorias, not through TrustedRouter.
-The other two models and advanced capabilities were not inference-tested.
+with `[DONE]`. These tests used the onboarding credential.
+
+On December 2 the production credential was staged in GCP Secret Manager.
+It authenticated to the dedicated Contract 2.1 catalog for all three models.
+One synthetic JSON request and one SSE request to the dedicated endpoint
+both returned HTTP 200 for `z-ai/glm-5.3-flash`, with the expected output,
+request IDs, normal completion and consistent token counts. SSE ended with
+`[DONE]`. Neither test went through TrustedRouter or verified customer billing
+or Confidential eligibility. The other models and advanced capabilities have
+not been inference-tested.
 
 ## Evidence needed to launch
 
-1. Create a production credential in the TrustedRouter partner organization,
-   store it in the approved secret manager and verify its billing and scope.
-   The onboarding credential is test-only. Do not commit partner rates or
-   publish charges until the production catalog and retail billing agree.
+1. Reconcile production account billing and model scope with the partner
+   catalog and TrustedRouter retail billing. A successful inference request
+   does not verify charges. Do not commit partner rates.
 2. Obtain a documented challenge/report API or reference verifier and the
    independently approved workload release, measurements and model weights.
    Verify fresh CPU and GPU evidence for the exact serving release and model
