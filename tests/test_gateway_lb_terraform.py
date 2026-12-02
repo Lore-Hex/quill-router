@@ -3,8 +3,10 @@
 infra/gateway_lb.tf puts a proxy Network Load Balancer in front of the GCP
 gateways (docs/design/gateway-load-balancer.md). These are the properties a
 later edit must not lose without saying so: TLS ends in the measured workload,
-the liveness port is reachable by Google's health checkers only, and the
-balancer writes the PROXY line a gateway release requires from it.
+the liveness port is reachable by Google's health checkers only, the balancer
+writes the PROXY line a gateway release requires from it, and the backend set
+is left to the gateway rollout, which drains a region by its backend's
+capacity.
 """
 
 from __future__ import annotations
@@ -22,6 +24,12 @@ GATEWAY_GROUPS = {
     "quill-enclave-mig-useast4": "us-east4",
     "quill-enclave-mig-eu": "europe-west4",
 }
+
+# quill-cloud-proxy tools/gcp_gateway_balancer.py, CAPACITY_OWNER_MARKER. The
+# gateway tooling reads the live backend service's description for it before
+# it turns the reconciler's balancer setting on or publishes the balancer's
+# address: it is how that tooling knows Terraform leaves the backends alone.
+CAPACITY_OWNER_MARKER = "[gateway-rollout-owns-capacity]"
 
 
 def uncommented(text: str) -> str:
@@ -57,11 +65,10 @@ def declared(text: str) -> list[str]:
 def group_entries(text: str) -> list[str]:
     """The entries of local.gateway_groups, one per line as terraform fmt writes them.
 
-    An empty map is the documented way to switch the balancer off, so `{}` on
-    one line is a map with no entries, not a parse failure.
+    An empty map (`{}` on one line) is not read: it was the off switch while
+    Terraform owned the backend set, and it would now read as "off" while
+    every live backend stayed.
     """
-    if re.search(r"^  gateway_groups = \{\}$", text, re.MULTILINE):
-        return []
     match = re.search(r"^  gateway_groups = \{\n(.*?)^  \}", text, re.MULTILINE | re.DOTALL)
     assert match is not None, "local.gateway_groups is not a map literal"
     return [line.strip() for line in match.group(1).splitlines() if line.strip()]
@@ -90,6 +97,34 @@ def others_naming_the_groups(files: dict[str, str]) -> set[str]:
         for name, text in files.items()
         if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in GROUP_REFERENCES)
     }
+
+
+def ignored(text: str) -> dict[str, list[str]]:
+    """What each resource in the file tells Terraform to ignore, as written on one line."""
+    found: dict[str, list[str]] = {}
+    for kind, name in re.findall(r'^resource "([^"]+)" "([^"]+)" \{', text, re.MULTILINE):
+        entries = re.findall(r"^\s*ignore_changes\s*=\s*(.+)$", resource(text, kind, name), re.MULTILINE)
+        if entries:
+            found[f"{kind}.{name}"] = entries
+    return found
+
+
+def capacity_owner(text: str) -> tuple[bool, bool]:
+    """(the backend service's description carries the marker, it ignores exactly its backend set)."""
+    backend = resource(text, "google_compute_backend_service", "gateway")
+    descriptions = re.findall(r'^\s*description\s*=\s*"([^"]*)"$', backend, re.MULTILINE)
+    assert len(descriptions) == 1, descriptions
+    return (
+        descriptions[0].endswith(" " + CAPACITY_OWNER_MARKER) and text.count(CAPACITY_OWNER_MARKER) == 1,
+        ignored(text) == {"google_compute_backend_service.gateway": ["[backend]"]} and text.count("ignore_changes") == 1,
+    )
+
+
+def backend_check(text: str) -> str:
+    """The body of the check that compares the live backends with the map."""
+    match = re.search(r'^check "gateway_backends_are_the_gateway_groups" \{\n(.*?)^\}', text, re.MULTILINE | re.DOTALL)
+    assert match is not None, "the check on the live backends is not declared"
+    return match.group(1)
 
 
 def health_sources(text: str) -> str:
@@ -172,11 +207,12 @@ def test_the_backends_are_the_gateway_fleet() -> None:
         for entry in entries
     ]
     assert all(parsed), entries
-    # Every gateway group, or none: the empty map is the off switch
-    # (docs/design/gateway-load-balancer.md), and nothing in between is.
+    # Every gateway group. The map is what the backend service is created
+    # with and what the check below compares the live backends to; it is no
+    # longer a switch (docs/design/gateway-load-balancer.md).
     groups = {m.group(1): m.group(2) for m in parsed if m}
     assert len(entries) == len(groups)
-    assert groups in (GATEWAY_GROUPS, {})
+    assert groups == GATEWAY_GROUPS
     lookup = re.search(
         r'^data "google_compute_region_instance_group" "gateway" \{\n(.*?)^\}', text, re.MULTILINE | re.DOTALL
     )
@@ -189,6 +225,47 @@ def test_the_backends_are_the_gateway_fleet() -> None:
     # out beside the generated ones.
     assert len(re.findall(r'^\s*dynamic "backend" \{$', backend, re.MULTILINE)) == 1
     assert not re.search(r"^\s*backend \{$", backend, re.MULTILINE)
+
+
+def test_terraform_leaves_the_backend_set_to_the_rollout() -> None:
+    # The gateway rollout drains a region by setting its backend's capacity
+    # to 0, and restores it after the region's gates. An apply of this root
+    # in between must not put the capacity back: balancer traffic would go to
+    # instances no gate has passed. Capacity is one field of an element of a
+    # set, which Terraform cannot ignore by itself, so the backend service
+    # ignores its whole backend set, and only that: an ignore of anything
+    # else here, or on any other resource of the file, would leave whatever
+    # production holds.
+    text = source()
+    assert ignored(text) == {"google_compute_backend_service.gateway": ["[backend]"]}
+    # One ignore in the file, on one line: a second, or a list spread over
+    # lines that the reader above would see only the first bracket of.
+    assert text.count("ignore_changes") == 1
+    assert len(re.findall(r"^\s*lifecycle \{$", resource(text, "google_compute_backend_service", "gateway"), re.M)) == 1
+
+
+def test_the_marker_says_what_the_lifecycle_does() -> None:
+    # The gateway tooling cannot read this file at run time. It reads the
+    # live backend service's description, and takes the marker to mean that
+    # the lifecycle rule above has been applied. So the two go together: the
+    # marker without the rule would tell the tooling a drain is safe from an
+    # apply when it is not, and the rule without the marker keeps the
+    # reconciler's setting off for no reason anyone could find.
+    assert capacity_owner(source()) == (True, True)
+
+
+def test_a_plan_says_when_the_live_backends_are_not_the_map() -> None:
+    # With the backend set ignored, Terraform no longer corrects a backend
+    # added or removed by hand, or a map edit that nobody carried out. The
+    # check block warns on every plan while the two differ. It reads the
+    # resource (refreshed, so live) and not a second lookup, and it compares
+    # membership only: capacity is the rollout's.
+    check = backend_check(source())
+    assert len(re.findall(r"^\s*assert \{$", check, re.MULTILINE)) == 1
+    assert "for backend in google_compute_backend_service.gateway.backend : " in check
+    assert "for group in values(local.gateway_groups) : " in check
+    assert not re.search(r"^\s*data ", check, re.MULTILINE)
+    assert "capacity_scaler" not in check
 
 
 def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
@@ -220,8 +297,8 @@ def test_the_balancer_writes_the_proxy_line() -> None:
     # would still match above while Terraform applied the default, NONE: the
     # file's configuration has no block comment (a # comment may still name a
     # glob). And the proxy ignores no change, which would leave whatever
-    # production holds; other resources in the file may, as step 3 of the
-    # note plans for the backend service's capacity.
+    # production holds; the one ignore in the file is the backend service's
+    # backend set (test_terraform_leaves_the_backend_set_to_the_rollout).
     assert "/*" not in text and "*/" not in text
     assert "ignore_changes" not in proxy
 
@@ -251,9 +328,11 @@ def test_nothing_overrides_these_files() -> None:
 def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:
     # A group that is a backend waits out this time before deleting any
     # instance, a rollout's old instances included. The gateway rollout's
-    # stable waits (quill-cloud-proxy) have no room for it; raising it is step
-    # 3 of the design note and ships with those waits. Change this test in the
-    # pull request that raises it, and name the change that made the room.
+    # stable waits (quill-cloud-proxy) have no room for it: the rollout job's
+    # modelled worst case is 354.5 of its 355 minutes. Raising it belongs to
+    # step 5 of the design note, which has the plan and what must be proven
+    # first. Change this test in the pull request that raises it, and name
+    # the gateway change that made the room.
     backend = resource(source(), "google_compute_backend_service", "gateway")
     assert re.findall(r"^\s*connection_draining_timeout_sec\s*=\s*(\d+)$", backend, re.MULTILINE) == ["0"]
 
@@ -285,7 +364,13 @@ def test_the_checks_find_what_they_guard_against() -> None:
         'eu    = { name = "quill-enclave-mig-eu", region = "europe-west4" }',
         'other = { name = "some-other-group", region = "us-central1" }',
     ]
-    assert group_entries("locals {\n  gateway_groups = {}\n}\n") == []
+    # The empty map is refused, not read as "no groups".
+    try:
+        group_entries("locals {\n  gateway_groups = {}\n}\n")
+    except AssertionError as refused:
+        assert "not a map literal" in str(refused)
+    else:
+        raise AssertionError("an empty gateway_groups map was read as a state of the balancer")
     second = 'resource "google_compute_region_backend_service" "x" {\n  for_each = %s\n}\n'
     assert others_naming_the_groups(
         {
@@ -312,3 +397,24 @@ def test_the_checks_find_what_they_guard_against() -> None:
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'
+    # The ignore: widened, moved to everything, spread over lines, added to
+    # the proxy, or gone. And the marker without the rule, or the rule
+    # without the marker.
+    rule = "    ignore_changes = [backend]\n"
+    assert text.count(rule) == 1
+    for other in (
+        "    ignore_changes = [backend, connection_draining_timeout_sec]\n",
+        "    ignore_changes = all\n",
+        "    ignore_changes = [\n      backend,\n      health_checks,\n    ]\n",
+    ):
+        assert ignored(text.replace(rule, other)) != {"google_compute_backend_service.gateway": ["[backend]"]}
+        assert capacity_owner(text.replace(rule, other)) == (True, False)
+    on_the_proxy = text.replace(
+        '  proxy_header = "PROXY_V1"\n', '  proxy_header = "PROXY_V1"\n\n  lifecycle {\n    ignore_changes = [proxy_header]\n  }\n'
+    )
+    assert on_the_proxy != text
+    assert ignored(on_the_proxy)["google_compute_target_tcp_proxy.gateway"] == ["[proxy_header]"]
+    assert capacity_owner(on_the_proxy) == (True, False)
+    assert capacity_owner(text.replace(rule, "")) == (True, False)
+    assert capacity_owner(text.replace(" " + CAPACITY_OWNER_MARKER, "")) == (False, True)
+    assert capacity_owner(text + f'\nlocals {{\n  second = "x {CAPACITY_OWNER_MARKER}"\n}}\n') == (False, True)
