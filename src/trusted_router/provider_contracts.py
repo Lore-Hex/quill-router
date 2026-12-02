@@ -20,7 +20,9 @@ MAPLE_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
 # Separate release and worker; never inherit DeepSeek's qualified regions.
-MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset()
+MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
 
 
 def maple_gateway_regions(model_id: str) -> frozenset[str]:

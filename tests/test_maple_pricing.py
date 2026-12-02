@@ -529,14 +529,20 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
 
 
 @pytest.mark.parametrize("uncached,cached,output", [(36, 0, 4), (81, 12_288, 19), (0, 1_000_000, 100_000)])
-def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output):
+@pytest.mark.parametrize("model,native,tariff", [
+    (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
+    ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
+])
+def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output, model, native, tariff):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars
     from trusted_router.catalog import MODEL_ENDPOINTS
 
-    endpoint, = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    assert endpoint.model_id == maple.MODEL_ID and endpoint.upstream_id == maple.NATIVE_ID
+    maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
+    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
+    endpoint, = [row for row in maple_rows if row.model_id == model]
+    assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-                   for count, rate in zip((uncached, cached, output), (685_750, 137_150, 1_529_750), strict=True))
+                   for count, rate in zip((uncached, cached, output), tariff, strict=True))
     assert endpoint_cost_microdollars(endpoint, uncached, output, cache_read_tokens=cached) == expected
 
 

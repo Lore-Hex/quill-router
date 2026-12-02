@@ -90,6 +90,7 @@ def _model_provider_privacy_override(
             return ModelProviderPrivacyOverride(
                 privacy_tier=PRIVACY_TIER_CONFIDENTIAL,
                 stores_content=False, provider_zero_data_retention=True,
+                provider_confidential_compute=True, provider_e2ee=True,
                 provider_policy="Managed API requests use Maple Transport V2. The measured gateway "
                 "accepts only the reproduced Maple front that pins the dedicated Ergo worker. "
                 "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
