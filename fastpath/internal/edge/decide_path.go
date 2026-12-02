@@ -503,6 +503,11 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	// The Spanner calls the 200 counts: the insert, its read-back, and a
 	// capped key's cap read or an enforcing windowed key's window read.
 	var rpcs int64
+	// A capped key's estimate in the process's pending sum (cappending.go),
+	// and whether it stays there: decided by the insert's outcome below,
+	// never by how this function ends.
+	var charge capCharge
+	capKept := false
 	if d.Cap != nil {
 		// A key with a lifetime cap is admitted only on its cap check
 		// (docs/design/fast-admission-e2-soft-caps.md sections 4.3 to 4.5):
@@ -514,15 +519,17 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		// a check that does not admit passes, with key_cap.unread when it
 		// names none. Nothing has been admitted, so nothing is refunded, and
 		// nothing is written to the key's rows, now or on an admit.
-		c, charge := dp.capCheck(detached, d, at, budget)
+		var c capRead
+		c, charge = dp.capCheck(detached, d, at, budget)
 		// The estimate is in the process's pending sum for the key from the
-		// check on. It stays when the edge answers the request (the 200, or
-		// the 503 of an insert whose outcome is not known) and is given
-		// back when the request passes after all: Python then holds it on
-		// the key's row.
+		// check on. It is given back when the request passes with no row of
+		// ours written: Python then holds it on the key's row. Once the
+		// insert may have written the row it stays, whatever follows (the
+		// 200, the 503 of an outcome not known, or a failure after the
+		// insert), since Python will settle that row with no key hold.
 		defer func() {
-			if !answered {
-				dp.capPending.release(charge)
+			if !capKept {
+				dp.capPending.release(&charge)
 			}
 		}()
 		rpcs++
@@ -563,7 +570,12 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		return pass(PassCompose)
 	}
 	insertStarted := time.Now()
+	// From here the row may exist, so a capped key's charge stays, also if
+	// the insert does not return; it is given back only on the insert's own
+	// word that no row of ours was written (the scope taken, or failed).
+	capKept = true
 	outcome, code := dp.cfg.Rows.InsertLeasedAuthorization(detached, composed.Authorization, composed.Reservation)
+	capKept = outcome == store.Inserted || outcome == store.Landed || outcome == store.Unknown
 	committed := time.Now()
 	dp.count(func(t *decideTally) { t.insertCall.add(committed.Sub(insertStarted)) })
 	if outcome == store.Inserted || outcome == store.Landed {

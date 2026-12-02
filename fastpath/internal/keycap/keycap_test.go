@@ -222,9 +222,26 @@ func TestRefusesIsPythonsRefusalOnEveryRowAndPooled(t *testing.T) {
 		{"the room below int64", 1, 1, []Row{row(0, 1, math.MaxInt64, 0, math.MaxInt64, true)}, 6, PassOverflow},
 		{"a negative hold", 1000, 1, []Row{row(0, 1000, 1000, 0, 0, true)}, -1, PassRows},
 	} {
-		refuses, why := Refuses(v.limit, v.shards, v.rows, v.hold)
-		if why != v.why || refuses != (v.why == "") {
-			t.Errorf("%s: refuses %v why %q, want %q", v.name, refuses, why, v.why)
+		got := Refuses(v.limit, v.shards, v.rows, v.hold)
+		if got.Why != v.why || got.Refuses != (v.why == "") {
+			t.Errorf("%s: %+v, want why %q", v.name, got, v.why)
 		}
+		// The rooms are given exactly where the rows are the cap's: when it
+		// refuses, or when the rows still hold the hold.
+		if got.Measured != (v.why == "" || v.why == RefusesRoom) || (!got.Measured && (got.Most != 0 || got.Pooled != 0)) {
+			t.Errorf("%s: measured %v with rooms %d and %d", v.name, got.Measured, got.Most, got.Pooled)
+		}
+	}
+	// The rooms a reader of a race is given: the largest row's and all
+	// together.
+	if got := Refuses(1000, 2, two(-100, 105), 6); got.Most != 105 || got.Pooled != 5 || got.Refuses {
+		t.Errorf("the rooms of rows past their share: %+v", got)
+	}
+	if got := Refuses(1000, 2, two(2, 3), 6); got.Most != 3 || got.Pooled != 5 || !got.Refuses {
+		t.Errorf("the rooms of rows that refuse: %+v", got)
+	}
+	// A reading nobody made refuses nothing.
+	if (Refusal{}).Refuses {
+		t.Error("the zero reading refuses")
 	}
 }

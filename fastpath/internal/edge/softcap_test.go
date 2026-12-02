@@ -596,6 +596,34 @@ func TestTheCapCheckIsAgainstTheEstimate(t *testing.T) {
 			t.Errorf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
 		}
 	}
+	// The pending sum is in estimates too (section 4.5): what the first
+	// answer leaves pending is its estimate, and the second request needs
+	// ten of its own estimates beside it. With room for eleven estimates
+	// less one microdollar the first is answered and the second is busy. A
+	// charge of the reservation, or a second check of ten reservations,
+	// would leave room and answer it.
+	h := newDecideEdge(t, f, base, nil)
+	seasonCaps(h)
+	mode := routingsnapshot.SoftCapsEnforce
+	h.policy.FastpathPilotSoftCaps = &mode
+	h.edge.decider.cfg.Mint = Mint{}
+	room := 11*dec.Estimate - 1
+	h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+		return []keycap.Row{capRow(0, limit, limit-room)}, nil
+	}}
+	if rec := h.send(t, base); rec.Code != http.StatusOK {
+		t.Fatalf("the first of two against eleven estimates: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
+	}
+	if got, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash); got != dec.Estimate {
+		t.Errorf("pending after the first answer %d, want the estimate %d (the reservation is %d)", got, dec.Estimate,
+			dec.Reservation)
+	}
+	rec := h.send(t, base)
+	admits, _, _ := h.admitter.seen()
+	if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
+		t.Errorf("the second against eleven estimates less one: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
+			h.edge.DecideCounts().Passed)
+	}
 }
 
 // TestACapAndWindowsAreCheckedOnOneRead (section 4.3): a key with a
@@ -915,6 +943,13 @@ func TestTheSoftCapGoldensThroughTheShadow(t *testing.T) {
 		if len(alerts) != 0 {
 			t.Errorf("%s: alerts %q", g.name, alerts)
 		}
+		// The gate's floor counts the key of a request Go passed as near
+		// and Python refused for the cap, and no other.
+		floor := map[bool]int{true: 1, false: 0}[g.verdict == keycap.PassNear && s == nil]
+		if got.SoftCapNearRefusedKeys != floor || got.Caps["near.cap_refused"] != floor {
+			t.Errorf("%s: %d keys and %d comparisons counted for the floor, want %d", g.name, got.SoftCapNearRefusedKeys,
+				got.Caps["near.cap_refused"], floor)
+		}
 	}
 }
 
@@ -967,11 +1002,17 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 	admit := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: 500_000, Need: 26_400}}
 	near := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: 9_000, Need: 26_400, Pass: keycap.PassNear}}
 	unread := &capRead{made: true, verdict: keycap.Verdict{Pass: keycap.PassUnread}}
+	rowsInDoubt := &capRead{made: true, verdict: keycap.Verdict{Pass: keycap.PassRows}}
 	capped := pyAnswer{status: http.StatusPaymentRequired,
 		body: errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")}
 	credits := pyAnswer{status: http.StatusPaymentRequired,
 		body: errorBody(http.StatusPaymentRequired, "insufficient_credits", "Insufficient credits")}
 	ok := pyAnswer{status: http.StatusOK, body: goAnswer(t, shadow, shadowIn)}
+	unavailable := pyAnswer{status: http.StatusServiceUnavailable,
+		body: errorBody(http.StatusServiceUnavailable, "service_unavailable", "Persistent storage is temporarily unavailable; retry.")}
+	busyKey := pyAnswer{status: http.StatusTooManyRequests,
+		body: errorBody(http.StatusTooManyRequests, inFlightRefusal, inFlightMessage)}
+	replay := pyAnswer{status: http.StatusOK, body: []byte(`{"data":{"idempotent_replay":true}}`)}
 	for _, v := range []struct {
 		name    string
 		d       Decided
@@ -991,13 +1032,20 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 		{"admit, an unread 402", shadow, pyAnswer{status: http.StatusPaymentRequired, why: "bound"}, admit,
 			ClassWouldAdmit + ".402.unread", true},
 		{"admit, no answer from Python", shadow, pyAnswer{why: "wait"}, admit, ClassUnread + ".wait", true},
+		// Answers that never reached Python's cap check say nothing of it.
+		{"admit, a 503", shadow, unavailable, admit, ClassPythonError + ".503", true},
+		{"admit, the in-flight gate's 429", shadow, busyKey, admit, ClassInFlightUnchecked + "." + inFlightNotDecided, true},
+		{"admit, an idempotent replay", shadow, replay, admit, ClassPythonAnsweredGoPassed + ".insert.scope_taken", true},
+		{"admit, a 200 not read", shadow, pyAnswer{status: http.StatusOK, why: "bound"}, admit, ClassUnread + ".bound", true},
+		// Python's cap refusal beside a pass of Go's that is not near: the
+		// floor counts none of them.
+		{"rows in doubt, Python refused the cap", shadow, capped, rowsInDoubt, ClassGoPassed + "." + keycap.PassRows, true},
+		{"unread, Python refused the cap", shadow, capped, unread, ClassGoPassed + "." + keycap.PassUnread, true},
 		{"no read, Python refused the cap", shadow, capped, nil, ClassCapUnchecked + ".402." + capRefusal, true},
 		{"no read, an unread 402", shadow, pyAnswer{status: http.StatusPaymentRequired, why: "bound"}, nil,
 			ClassWouldAdmit + ".402.unread", true},
 		{"no read, Python refused credit", shadow, credits, nil, ClassWouldAdmit + ".402.insufficient_credits", true},
-		{"a 503", shadow, pyAnswer{status: http.StatusServiceUnavailable,
-			body: errorBody(http.StatusServiceUnavailable, "service_unavailable", "Persistent storage is temporarily unavailable; retry.")},
-			near, ClassPythonError + ".503", true},
+		{"a 503", shadow, unavailable, near, ClassPythonError + ".503", true},
 		{"not capped, Python refused a cap", plain, capped, nil, ClassWouldAdmit + ".402." + capRefusal, false},
 		{"not capped, a verdict nobody made", plain, ok, near, ClassAgreeFull, false},
 	} {
@@ -1007,9 +1055,14 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 				v.softCap)
 		}
 		// Only Python's cap refusal of a check that admits is a race
-		// candidate.
-		if r.capRace != (v.name == "admit, Python refused the cap") {
-			t.Errorf("%s: cap race candidate %v", v.name, r.capRace)
+		// candidate, and only its refusal of a check that passed as near
+		// feeds the floor.
+		if (r.capRace != nil) != (v.name == "admit, Python refused the cap") {
+			t.Errorf("%s: cap race candidate %+v", v.name, r.capRace)
+		}
+		if r.nearCapRefused != (v.name == "near, Python refused the cap") ||
+			r.nearCapRefused != slices.Contains(r.caps, "near.cap_refused") {
+			t.Errorf("%s: counted for the floor %v, caps %v", v.name, r.nearCapRefused, r.caps)
 		}
 		sh.record("d", r)
 	}
@@ -1018,9 +1071,11 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 	sh.mu.Unlock()
 	want := map[string]int{ClassAgreeFull: 2, ClassPythonAnsweredGoPassed + "." + keycap.PassNear: 1,
 		ClassPythonAnsweredGoPassed + "." + keycap.PassUnread: 1, ClassGoPassed + "." + keycap.PassNear: 2,
+		ClassGoPassed + "." + keycap.PassRows: 1, ClassGoPassed + "." + keycap.PassUnread: 1,
 		ClassCapRaceUnconfirmed + ".402." + capRefusal: 1, ClassWouldAdmit + ".402.insufficient_credits": 2,
-		ClassWouldAdmit + ".402.unread": 2, ClassUnread + ".wait": 1,
-		ClassCapUnchecked + ".402." + capRefusal: 1, ClassPythonError + ".503": 1}
+		ClassWouldAdmit + ".402.unread": 2, ClassUnread + ".wait": 1, ClassUnread + ".bound": 1,
+		ClassInFlightUnchecked + "." + inFlightNotDecided: 1, ClassPythonAnsweredGoPassed + ".insert.scope_taken": 1,
+		ClassCapUnchecked + ".402." + capRefusal: 1, ClassPythonError + ".503": 2}
 	if len(counted) != len(want) {
 		t.Fatalf("the soft_cap counts %v, want %v", counted, want)
 	}
@@ -1029,15 +1084,19 @@ func TestTheShadowCountsACappedKeysComparisonsApart(t *testing.T) {
 			t.Errorf("soft_cap %s: %d, want %d (%v)", class, counted[class], n, counted)
 		}
 	}
-	if caps["read.made"] != 10 || caps["read.none"] != 4 || caps["verdict.admit"] != 5 ||
-		caps["verdict."+keycap.PassNear] != 4 || caps["verdict."+keycap.PassUnread] != 1 {
+	if caps["read.made"] != 16 || caps["read.none"] != 4 || caps["verdict.admit"] != 9 ||
+		caps["verdict."+keycap.PassNear] != 4 || caps["verdict."+keycap.PassUnread] != 2 ||
+		caps["verdict."+keycap.PassRows] != 1 {
 		t.Errorf("the caps counts %v", caps)
 	}
-	// The gate's floors: four checks that admit had an answer of Python's
-	// (its 200, its two refusals and the 402 not read; not the one that
-	// never came), and one near check met Python's cap refusal (not the
-	// credit refusal, the 200 or the 503 beside it).
-	if caps["admit.answered"] != 4 || caps["near.cap_refused"] != 1 {
+	// The gate's floors. Two of the nine checks that admit were answered by
+	// Python's own cap check: the 200 it authorized afresh and the 402 that
+	// names the cap. Its credit refusal, the 402 and the 200 not read, the
+	// answer that never came, the 503, the in-flight gate's 429 and the
+	// replay never reached that check. And one check met Python's cap
+	// refusal as near: not the near beside a credit refusal, a 200 or a
+	// 503, and not the cap refusal beside rows in doubt or an unread check.
+	if caps["admit.answered"] != 2 || caps["near.cap_refused"] != 1 {
 		t.Errorf("the gate's counts: %v", caps)
 	}
 	// A check whose cap admits and whose window does not is no admit: Go
@@ -1189,6 +1248,11 @@ func TestTheShadowReadsACappedKeysRowsOnceForBothChecks(t *testing.T) {
 // still take the hold refute it (the would-admit). No re-read (no reader,
 // the limiter, a failed or late read) and rows that are not the cached
 // cap's leave it unconfirmed, a class of its own, and paged.
+//
+// Each candidate leaves one line to read, whatever became of it: its class,
+// the key hash's first characters, the hold, the room and the need of Go's
+// first read, the re-read's largest row room and pooled room (none where
+// its rows gave no rooms), and why. A page carries the same.
 func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 	const limit = int64(10_000_000)
 	failed := errors.New("synthetic re-read failure")
@@ -1291,8 +1355,13 @@ func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 		}
 		caps := &fakeCaps{read: v.reread(dec.Estimate)}
 		raised := &alerts{}
+		var raceLines []string
 		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
-			Caps: caps, ReadsPerSecond: 1e9, Alert: raised.raise}, func(string, ...any) {}, time.Now, time.Minute)
+			Caps: caps, ReadsPerSecond: 1e9, Alert: raised.raise}, func(format string, args ...any) {
+			if strings.HasPrefix(format, "fastpath edge decide shadow cap race: ") {
+				raceLines = append(raceLines, fmt.Sprintf(format, args...))
+			}
+		}, time.Now, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1300,7 +1369,7 @@ func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 			sh.cfg.ReadsPerSecond, sh.capRaceLimiter.tokens = 1e-9, 0
 		}
 		r := sh.safeCompareCapped(d, capped, nil, admit, "")
-		if !r.capRace || r.class != ClassCapRaceUnconfirmed+".402."+capRefusal {
+		if r.capRace == nil || r.class != ClassCapRaceUnconfirmed+".402."+capRefusal {
 			t.Fatalf("%s: no race candidate: %s", v.name, r.class)
 		}
 		before := time.Now()
@@ -1319,10 +1388,10 @@ func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 				t.Errorf("%s: a re-read of %s ending %s", v.name, call.keyHash, call.deadline)
 			}
 		}
-		sh.record("d", r)
-		pages := len(raised.taken()[AlertWouldAdmit])
-		if want := map[bool]int{true: 0, false: 1}[v.class == ClassCapRace]; pages != want {
-			t.Errorf("%s: %d pages, want %d", v.name, pages, want)
+		sh.record("digest-1", r)
+		paged := raised.taken()[AlertWouldAdmit]
+		if want := map[bool]int{true: 0, false: 1}[v.class == ClassCapRace]; len(paged) != want {
+			t.Errorf("%s: %d pages, want %d", v.name, len(paged), want)
 		}
 		sh.mu.Lock()
 		counted, caps2 := sh.totals.softCap[r.class], sh.totals.caps[v.count]
@@ -1330,7 +1399,45 @@ func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 		if counted != 1 || caps2 != 1 {
 			t.Errorf("%s: soft_cap counts the class %d times, caps %s %d times", v.name, counted, v.count, caps2)
 		}
+		// The candidate's line: what Go read first, what the re-read found,
+		// and why. A confirmed race is "confirmed.no_room", a refuted one
+		// "refuted.room", an unconfirmed one its reason.
+		why := strings.TrimPrefix(v.count, "race.")
+		switch why {
+		case "confirmed":
+			why += ".no_room"
+		case "refuted":
+			why += ".room"
+		}
+		rooms := "reread_most=none reread_pooled=none"
+		if got := keycap.Refuses(limit, v.shards, rereadRows(t, v.reread(dec.Estimate)), dec.Estimate); got.Measured &&
+			v.reads == 1 {
+			rooms = fmt.Sprintf("reread_most=%d reread_pooled=%d", got.Most, got.Pooled)
+		}
+		if strings.HasPrefix(why, "confirmed") || strings.HasPrefix(why, "refuted") {
+			if rooms == "reread_most=none reread_pooled=none" {
+				t.Errorf("%s: a settled race with no rooms to show", v.name)
+			}
+		}
+		line := fmt.Sprintf("fastpath edge decide shadow cap race: class=%s key=%s hold=%d room=%d need=%d %s why=%s digest-1",
+			r.class, dec.KeyHash[:keyHashPrefixLen], dec.Estimate, admit.verdict.Room, admit.verdict.Need, rooms, why)
+		if len(raceLines) != 1 || raceLines[0] != line {
+			t.Errorf("%s: the race's line\n got %q\nwant %q", v.name, raceLines, line)
+		}
+		if len(dec.KeyHash) <= keyHashPrefixLen || (len(raceLines) == 1 && strings.Contains(raceLines[0], dec.KeyHash)) {
+			t.Errorf("%s: the line carries the key's whole hash", v.name)
+		}
+		// The page says what the line says of the re-read, beside the first
+		// read's room and need.
+		for _, page := range paged {
+			if !strings.Contains(page, " "+rooms+" why="+why) ||
+				!strings.Contains(page, fmt.Sprintf(" room=%d need=%d", admit.verdict.Room, admit.verdict.Need)) {
+				t.Errorf("%s: the page %q lacks the re-read (%s why=%s)", v.name, page, rooms, why)
+			}
+		}
 	}
+	// Three of those lines, word for word: a confirmed race, a refuted one
+	// and an unconfirmed one (TestACapRacesLineIsWhatAReaderNeeds).
 	// With no reader there is no re-read either; and a comparison that is no
 	// candidate is left as it is.
 	d, _ := softCapDecided(t, routingsnapshot.SoftCapsShadow)
@@ -1349,8 +1456,266 @@ func TestOnlyAReReadWithNoRoomConfirmsACapRace(t *testing.T) {
 		body: errorBody(http.StatusPaymentRequired, "insufficient_credits", "Insufficient credits")}
 	r = sh.safeCompareCapped(d, credits, nil, admit, "")
 	was := r.class
-	if sh.confirmCapRace(d.ForShadow(), &r); r.capRace || r.class != was {
+	if sh.confirmCapRace(d.ForShadow(), &r); r.capRace != nil || r.class != was {
 		t.Errorf("a credit refusal was re-read as a cap race: %s", r.class)
+	}
+}
+
+// rereadRows are the rows a test's re-read answers, nil when it fails.
+func rereadRows(t *testing.T, read func(context.Context) ([]keycap.Row, error)) []keycap.Row {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rows, err := read(ctx)
+	if err != nil {
+		return nil
+	}
+	return rows
+}
+
+// TestACapRacesLineIsWhatAReaderNeeds (section 6): the gate asks that every
+// cap race is read, so each candidate writes one line, the confirmed race
+// too, which pages nobody. Here the three outcomes word for word, with the
+// figures a reader checks: the hold against the first read's room and need,
+// and against the re-read's largest row room and the rows' rooms together.
+func TestACapRacesLineIsWhatAReaderNeeds(t *testing.T) {
+	const limit = int64(10_000_000)
+	d, _ := softCapDecided(t, routingsnapshot.SoftCapsShadow)
+	dec := d.ForShadow()
+	hold := dec.Estimate
+	key := dec.KeyHash[:keyHashPrefixLen]
+	capped := pyAnswer{status: http.StatusPaymentRequired,
+		body: errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")}
+	failed := errors.New("synthetic re-read failure")
+	for _, v := range []struct {
+		name   string
+		reread func(context.Context) ([]keycap.Row, error)
+		line   string
+		pages  bool
+	}{
+		{"confirmed", func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit, limit-hold+1)}, nil
+		}, fmt.Sprintf("fastpath edge decide shadow cap race: class=cap_race.402.key_limit_exceeded key=%s hold=%d "+
+			"room=10000000 need=%d reread_most=%d reread_pooled=%d why=confirmed.no_room snapshot=s policy=p", key, hold,
+			10*hold, hold-1, hold-1), false},
+		{"refuted", func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit, limit-hold)}, nil
+		}, fmt.Sprintf("fastpath edge decide shadow cap race: class=would_admit_python_refused.402.key_limit_exceeded "+
+			"key=%s hold=%d room=10000000 need=%d reread_most=%d reread_pooled=%d why=refuted.room snapshot=s policy=p",
+			key, hold, 10*hold, hold, hold), true},
+		{"unconfirmed, the re-read failed", func(context.Context) ([]keycap.Row, error) { return nil, failed },
+			fmt.Sprintf("fastpath edge decide shadow cap race: class=cap_race_unconfirmed.402.key_limit_exceeded key=%s "+
+				"hold=%d room=10000000 need=%d reread_most=none reread_pooled=none why=unconfirmed.unread snapshot=s policy=p",
+				key, hold, 10*hold), true},
+		{"unconfirmed, the cap was lowered", func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit/2, limit/2)}, nil
+		}, fmt.Sprintf("fastpath edge decide shadow cap race: class=cap_race_unconfirmed.402.key_limit_exceeded key=%s "+
+			"hold=%d room=10000000 need=%d reread_most=none reread_pooled=none why=unconfirmed.drift snapshot=s policy=p",
+			key, hold, 10*hold), true},
+	} {
+		var lines []string
+		raised := &alerts{}
+		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+			Caps: &fakeCaps{read: v.reread}, ReadsPerSecond: 1e9, Alert: raised.raise},
+			func(format string, args ...any) {
+				if strings.Contains(format, "cap race") {
+					lines = append(lines, fmt.Sprintf(format, args...))
+				}
+			}, time.Now, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		admit := &capRead{made: true, verdict: keycap.Check(limit, 1, []keycap.Row{capRow(0, limit, 0)}, hold, 0)}
+		r := sh.safeCompareCapped(d, capped, nil, admit, "")
+		sh.confirmCapRace(dec, &r)
+		sh.record("snapshot=s policy=p", r)
+		if len(lines) != 1 || lines[0] != v.line {
+			t.Errorf("%s:\n got %q\nwant %q", v.name, lines, v.line)
+		}
+		paged := raised.taken()[AlertWouldAdmit]
+		if (len(paged) == 1) != v.pages {
+			t.Errorf("%s: pages %q", v.name, paged)
+		}
+		// The page ends as the line does, from the re-read's rooms on.
+		tail := v.line[strings.Index(v.line, " reread_most="):strings.Index(v.line, " snapshot=")]
+		for _, page := range paged {
+			if !strings.HasSuffix(page, tail) {
+				t.Errorf("%s: the page %q does not end %q", v.name, page, tail)
+			}
+		}
+	}
+	// The lines are bounded a period, as the window races' are: past the
+	// bound the counts still carry each race.
+	sh, lines := raceLineShadow(t)
+	admit := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: limit, Need: 10 * hold}}
+	for i := 0; i < maxDifferLogs+5; i++ {
+		sh.record("d", sh.safeCompareCapped(d, capped, nil, admit, ""))
+	}
+	if len(*lines) != maxDifferLogs || !strings.HasSuffix((*lines)[0], " reread_most=none reread_pooled=none why=unsettled d") {
+		t.Fatalf("%d lines in a period, want %d: %q", len(*lines), maxDifferLogs, (*lines)[:1])
+	}
+	sh.flush()
+	sh.record("d", sh.safeCompareCapped(d, capped, nil, admit, ""))
+	if len(*lines) != maxDifferLogs+1 {
+		t.Fatalf("%d lines after the period turned, want one more", len(*lines))
+	}
+}
+
+// raceLineShadow is a shadow with no cap reader whose cap race lines the
+// test reads.
+func raceLineShadow(t *testing.T) (*fullShadow, *[]string) {
+	t.Helper()
+	var lines []string
+	sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+		Alert: func(string, string, string) {}}, func(format string, args ...any) {
+		if strings.Contains(format, "cap race") {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}
+	}, time.Now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sh, &lines
+}
+
+// TestAReReadingTheShadowDoesNotKnowConfirmsNoRace (section 6): a cap race
+// is confirmed only by a reading that says, of rows it measured, that
+// Python's reserve refuses the hold. A reason the shadow does not list, no
+// reason at all, and a refusal with no rows measured confirm nothing: each
+// is unconfirmed (other), its own class, and pages. The confirmed case is
+// never what an empty or unknown reason comes to.
+func TestAReReadingTheShadowDoesNotKnowConfirmsNoRace(t *testing.T) {
+	for _, v := range []struct {
+		name    string
+		reading keycap.Refusal
+		outcome string
+		why     string
+	}{
+		{"a reason not listed", keycap.Refusal{Why: "key_cap.a_reason_added_later"}, capRaceUnconfirmed, "other"},
+		{"a reason not listed, rows measured", keycap.Refusal{Why: "key_cap.a_reason_added_later", Measured: true},
+			capRaceUnconfirmed, "other"},
+		{"no reason at all", keycap.Refusal{}, capRaceUnconfirmed, "other"},
+		{"no reason, rows measured", keycap.Refusal{Measured: true, Most: -5, Pooled: -5}, capRaceUnconfirmed, "other"},
+		{"a refusal with no rows measured", keycap.Refusal{Refuses: true}, capRaceUnconfirmed, "other"},
+		{"a refusal that names a reason", keycap.Refusal{Refuses: true, Measured: true, Why: keycap.RefusesRoom},
+			capRaceUnconfirmed, "other"},
+		{"room on rows not measured", keycap.Refusal{Why: keycap.RefusesRoom}, capRaceUnconfirmed, "other"},
+		{"rows in doubt", keycap.Refusal{Why: keycap.PassRows}, capRaceUnconfirmed, "rows"},
+		{"drift", keycap.Refusal{Why: keycap.PassConfigDrift}, capRaceUnconfirmed, "drift"},
+		{"an overflow", keycap.Refusal{Why: keycap.PassOverflow}, capRaceUnconfirmed, "overflow"},
+		// The two readings that do settle a candidate.
+		{"refuses, on rows measured", keycap.Refusal{Refuses: true, Measured: true, Most: -5, Pooled: -5},
+			capRaceConfirmed, "no_room"},
+		{"room, on rows measured", keycap.Refusal{Measured: true, Why: keycap.RefusesRoom, Most: 9, Pooled: 9},
+			capRaceRefuted, "room"},
+	} {
+		if outcome, why := capRaceOutcome(v.reading); outcome != v.outcome || why != v.why {
+			t.Errorf("%s: %s %s, want %s %s", v.name, outcome, why, v.outcome, v.why)
+		}
+		// Through the shadow: its class, its count and its page.
+		d, _ := softCapDecided(t, routingsnapshot.SoftCapsShadow)
+		raised := &alerts{}
+		sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+			Caps:           &fakeCaps{read: func(context.Context) ([]keycap.Row, error) { return nil, nil }},
+			ReadsPerSecond: 1e9, Alert: raised.raise}, func(string, ...any) {}, time.Now, time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh.capRefuses = func(int64, int, []keycap.Row, int64) keycap.Refusal { return v.reading }
+		capped := pyAnswer{status: http.StatusPaymentRequired,
+			body: errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")}
+		admit := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: 1_000_000, Need: 10}}
+		r := sh.safeCompareCapped(d, capped, nil, admit, "")
+		sh.confirmCapRace(d.ForShadow(), &r)
+		sh.record("d", r)
+		class := map[string]string{capRaceConfirmed: ClassCapRace, capRaceRefuted: ClassWouldAdmit,
+			capRaceUnconfirmed: ClassCapRaceUnconfirmed}[v.outcome] + ".402." + capRefusal
+		count := "race." + v.outcome
+		if v.outcome == capRaceUnconfirmed {
+			count += "." + v.why
+		}
+		pages := len(raised.taken()[AlertWouldAdmit])
+		if r.class != class || !slices.Contains(r.caps, count) || (pages == 1) != (v.outcome != capRaceConfirmed) {
+			t.Errorf("%s: class %s, caps %v, %d pages; want %s and %s", v.name, r.class, r.caps, pages, class, count)
+		}
+	}
+	// The shadow New builds reads the rows with keycap.Refuses itself.
+	sh, _ := raceLineShadow(t)
+	rows := []keycap.Row{capRow(0, 1000, 1000)}
+	if got := sh.capRefuses(1000, 1, rows, 1); got != keycap.Refuses(1000, 1, rows, 1) || !got.Refuses {
+		t.Fatalf("the shadow's reading of spent rows: %+v", got)
+	}
+}
+
+// TestTheFloorCountsTheKeysOfPythonsCapRefusals (section 6): the gate's
+// floor asks for Python's cap refusals on several keys, since one spent key
+// retried would meet any count alone. The shadow keeps the distinct lookup
+// hashes of the comparisons counted near.cap_refused, bounded and since it
+// started as distinct_keys is, and logs their number only, never a key.
+func TestTheFloorCountsTheKeysOfPythonsCapRefusals(t *testing.T) {
+	var lines []string
+	sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{}, Rows: &fakeRows{},
+		Alert: func(string, string, string) {}}, func(format string, args ...any) {
+		if strings.HasPrefix(format, "fastpath edge decide shadow: dropped=") {
+			lines = append(lines, fmt.Sprintf(format, args...))
+		}
+	}, time.Now, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, in := softCapDecided(t, routingsnapshot.SoftCapsShadow)
+	near := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: 9, Need: 10, Pass: keycap.PassNear}}
+	admit := &capRead{made: true, verdict: keycap.Verdict{Decided: true, Room: 1000, Need: 10}}
+	rowsInDoubt := &capRead{made: true, verdict: keycap.Verdict{Pass: keycap.PassRows}}
+	capped := pyAnswer{status: http.StatusPaymentRequired,
+		body: errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")}
+	credits := pyAnswer{status: http.StatusPaymentRequired,
+		body: errorBody(http.StatusPaymentRequired, "insufficient_credits", "Insufficient credits")}
+	ok := pyAnswer{status: http.StatusOK, body: goAnswer(t, d, in)}
+	seen := func(key string, a pyAnswer, c *capRead) {
+		r := sh.safeCompareCapped(d, a, nil, c, "")
+		r.key = key
+		sh.record("d", r)
+	}
+	// One key refused five times is one key; a second key makes two.
+	for i := 0; i < 5; i++ {
+		seen("lookup-hash-of-key-one", capped, near)
+	}
+	seen("lookup-hash-of-key-two", capped, near)
+	// None of these is a cap refusal Go passed as near, whatever its key.
+	seen("lookup-hash-of-key-three", credits, near)
+	seen("lookup-hash-of-key-four", ok, near)
+	seen("lookup-hash-of-key-five", capped, admit)
+	seen("lookup-hash-of-key-six", capped, rowsInDoubt)
+	seen("lookup-hash-of-key-seven", capped, nil)
+	// A comparison with no key to name counts for none.
+	seen("", capped, near)
+	counts := (&Edge{full: sh}).DecideShadowCounts()
+	if counts.SoftCapNearRefusedKeys != 2 || counts.Caps["near.cap_refused"] != 7 {
+		t.Fatalf("%d keys over %d comparisons, want 2 over 7", counts.SoftCapNearRefusedKeys, counts.Caps["near.cap_refused"])
+	}
+	sh.flush()
+	if len(lines) != 1 || !strings.HasSuffix(lines[0], " soft_cap_near_refused_keys=2") ||
+		strings.Contains(lines[0], "lookup-hash") {
+		t.Fatalf("the counts line: %q", lines)
+	}
+	l, parsed, err := ParseCountsLine(lines[0])
+	if err != nil || !parsed || l.Counts["soft_cap_near_refused_keys"] != 2 {
+		t.Fatalf("read back %+v %v %v", l, parsed, err)
+	}
+	// The set is the node's since it started, not a period's: after the
+	// flush the two keys are still counted, and a third adds one.
+	seen("lookup-hash-of-key-eight", capped, near)
+	seen("lookup-hash-of-key-one", capped, near)
+	if got := (&Edge{full: sh}).DecideShadowCounts().SoftCapNearRefusedKeys; got != 3 {
+		t.Fatalf("%d keys after the period turned, want 3", got)
+	}
+	// And bounded.
+	for i := 0; i < maxDistinctKeys+10; i++ {
+		seen(fmt.Sprintf("lookup-hash-%d", i), capped, near)
+	}
+	if got := (&Edge{full: sh}).DecideShadowCounts().SoftCapNearRefusedKeys; got != maxDistinctKeys {
+		t.Fatalf("%d keys, want the bound %d", got, maxDistinctKeys)
 	}
 }
 

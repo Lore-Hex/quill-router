@@ -167,20 +167,25 @@ type i2 struct {
 	// one would have been seen), SoftCapNearPythonRefused the checks that
 	// passed as key_cap.near where Python answered the cap's 402
 	// (near.cap_refused, the gate's floor: Python's cap refusals seen on
-	// checked requests) and SoftCapUnread the reads that failed or ran
+	// checked requests), SoftCapNearPythonRefusedKeys the distinct keys
+	// among those (soft_cap_near_refused_keys: a node's figure since its
+	// set began, taken as distinct_keys is, the largest of a set begun at
+	// or after the span's start and never a sum, so the floor is not one
+	// spent key retried) and SoftCapUnread the reads that failed or ran
 	// late.
-	SoftCapCompared          int64 `json:"soft_cap_compared"`
-	SoftCapAgreeFull         int64 `json:"soft_cap_agree_full"`
-	SoftCapWouldAdmit        int64 `json:"soft_cap_would_admit_python_refused"`
-	SoftCapRace              int64 `json:"soft_cap_race"`
-	SoftCapRaceUnconfirmed   int64 `json:"soft_cap_race_unconfirmed"`
-	SoftCapNear              int64 `json:"soft_cap_near"`
-	SoftCapWouldPass         int64 `json:"soft_cap_would_pass"`
-	SoftCapUnchecked         int64 `json:"soft_cap_unchecked"`
-	SoftCapReads             int64 `json:"soft_cap_reads"`
-	SoftCapAdmits            int64 `json:"soft_cap_admits"`
-	SoftCapNearPythonRefused int64 `json:"soft_cap_near_python_refused"`
-	SoftCapUnread            int64 `json:"soft_cap_unread"`
+	SoftCapCompared              int64 `json:"soft_cap_compared"`
+	SoftCapAgreeFull             int64 `json:"soft_cap_agree_full"`
+	SoftCapWouldAdmit            int64 `json:"soft_cap_would_admit_python_refused"`
+	SoftCapRace                  int64 `json:"soft_cap_race"`
+	SoftCapRaceUnconfirmed       int64 `json:"soft_cap_race_unconfirmed"`
+	SoftCapNear                  int64 `json:"soft_cap_near"`
+	SoftCapWouldPass             int64 `json:"soft_cap_would_pass"`
+	SoftCapUnchecked             int64 `json:"soft_cap_unchecked"`
+	SoftCapReads                 int64 `json:"soft_cap_reads"`
+	SoftCapAdmits                int64 `json:"soft_cap_admits"`
+	SoftCapNearPythonRefused     int64 `json:"soft_cap_near_python_refused"`
+	SoftCapNearPythonRefusedKeys int64 `json:"soft_cap_near_python_refused_keys"`
+	SoftCapUnread                int64 `json:"soft_cap_unread"`
 }
 
 // i3 are the I3 gate's figures (docs/design/fast-admission-e2-g15-async.md
@@ -224,8 +229,10 @@ type edgeReport struct {
 
 	seen map[string]bool
 	// distinctKeys is the largest distinct_keys taken, distinctExcluded
-	// the lines whose figure was not (i2's DistinctKeys).
+	// the lines whose figure was not (i2's DistinctKeys). capRefusedKeys is
+	// the largest soft_cap_near_refused_keys, taken from the same lines.
 	distinctKeys, distinctExcluded int64
+	capRefusedKeys                 int64
 }
 
 // add counts one entry's line; a count line that does not read fails the
@@ -263,7 +270,13 @@ func (r *edgeReport) add(e logEntry) error {
 // the period's to sum and this is not: the node's figure since its set
 // began (distinct_keys_since), taken as the span's when it is the largest
 // of a set begun at or after the span's start, else counted excluded.
+//
+// soft_cap_near_refused_keys is a figure of the same kind, on the same line
+// and since the same instant: it is taken out and kept on the same terms,
+// never summed.
 func (r *edgeReport) distinct(l edge.CountsLine) {
+	refused := l.Counts["soft_cap_near_refused_keys"]
+	delete(l.Counts, "soft_cap_near_refused_keys")
 	keys, ok := l.Counts["distinct_keys"]
 	if !ok {
 		return
@@ -276,6 +289,7 @@ func (r *edgeReport) distinct(l edge.CountsLine) {
 		return
 	}
 	r.distinctKeys = max(r.distinctKeys, keys)
+	r.capRefusedKeys = max(r.capRefusedKeys, refused)
 }
 
 // gates fills the I2 figures from the sums.
@@ -369,6 +383,7 @@ func (r *edgeReport) gates() {
 	g.SoftCapReads, g.SoftCapAdmits, g.SoftCapUnread = caps["read.made"], caps["admit.answered"],
 		caps["verdict."+keycap.PassUnread]
 	g.SoftCapNearPythonRefused = caps["near.cap_refused"]
+	g.SoftCapNearPythonRefusedKeys = r.capRefusedKeys
 	r.I2 = g
 	r.I3 = r.asyncGates(g.Followed)
 }

@@ -910,10 +910,11 @@ charges nothing more.
     ([`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md)).
     That gives up the exact cap for that class. Each node counts what it
     answered on the key in the last five minutes on top of the ten holds, so
-    one node's unsettled answers never exceed the room that was left, and a
-    burst on every node at once can pass the cap by at most that room once
-    for each node (that note's §4.5). A request near the cap, and every
-    strict key with a cap, stays synchronous.
+    one edge process's unsettled answers never exceed the room it read when
+    it last answered, and a burst can pass the cap by at most the largest
+    room a process reads while it lasts, once for each edge process (that
+    note's §4.5). A request near the cap, and every strict key with a cap,
+    stays synchronous.
 - **Uncapped keys:**
   - The auditor books usage per key to `tr_key_limit`, with the lease's other
     bookings. It advances the key's window counters too, as `release_key`

@@ -248,6 +248,22 @@ const (
 	RefusesRoom = "room"
 )
 
+// Refusal is Refuses' reading of a key's rows for a hold.
+type Refusal struct {
+	// Refuses: Python's reserve refuses the hold on these rows however it
+	// tries. It is never the zero value's answer: only rows read as the
+	// cap's, whole and current, with no room for the hold, set it.
+	Refuses bool
+	// Why is "" when it refuses, else RefusesRoom, or the Pass reason of a
+	// row set that is not the cap's, whole and current.
+	Why string
+	// Measured: the rows are the cap's, whole and current. Most is then the
+	// largest row's room and Pooled the rows' rooms together (int64's least
+	// where their sum is below it).
+	Measured     bool
+	Most, Pooled int64
+}
+
 // Refuses reports whether Python's reserve refuses hold on these rows
 // however it tries, for the shadow's confirmation of a cap race (section
 // 6): the rows are the cap's, whole and current (as Check reads them), and
@@ -255,18 +271,20 @@ const (
 // hold. Those are Python's own two tests: its reserve takes a hold from any
 // one row that has the room, and its repair of a key with several rows moves
 // shares when the pooled room covers the hold
-// (storage_gcp_key_escrow.rebalance_key_limit_headroom). why is "" when it
-// refuses, else a Pass reason of the row set or RefusesRoom.
-func Refuses(limit int64, shards int, rows []Row, hold int64) (refuses bool, why string) {
+// (storage_gcp_key_escrow.rebalance_key_limit_headroom).
+func Refuses(limit int64, shards int, rows []Row, hold int64) Refusal {
 	if hold < 0 {
-		return false, PassRows
+		return Refusal{Why: PassRows}
 	}
 	room, reason := measure(limit, shards, rows)
-	switch {
-	case reason != "":
-		return false, reason
-	case room.most >= hold || room.pooled >= hold:
-		return false, RefusesRoom
+	if reason != "" {
+		return Refusal{Why: reason}
 	}
-	return true, ""
+	out := Refusal{Measured: true, Most: room.most, Pooled: room.pooled}
+	if room.most >= hold || room.pooled >= hold {
+		out.Why = RefusesRoom
+		return out
+	}
+	out.Refuses = true
+	return out
 }

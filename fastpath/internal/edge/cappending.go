@@ -19,8 +19,10 @@ import (
 // the request is checked, in the same hold of the lock as the check, so two
 // requests of a key on one node never both count the room the other takes;
 // it is given back when the edge passes the request after all, and stays
-// when the edge answers it (a 200, or the 503 of an insert whose outcome is
-// not known). A settle never takes it out: it ages out, CapPendingWindow
+// once the request's row may exist: from the insert on, unless the insert
+// says it wrote none (a 200, the 503 of an insert whose outcome is not
+// known, and a request that failed after its insert). A settle never takes
+// it out: it ages out, CapPendingWindow
 // after it was charged, so for a while a settled request counts both in the
 // key's usage and here, which only passes more to Python.
 //
@@ -195,20 +197,24 @@ func (p *capPending) admit(key string, hold int64, check func(pending int64) boo
 
 // release gives a charge back: the edge passed the request after all, so
 // Python answers it, with its own hold on the key's row. A charge whose
-// bucket has left the window is gone already.
-func (p *capPending) release(c capCharge) {
-	if c.at == 0 {
+// bucket has left the window is gone already. The charge is cleared as it
+// is given back, so a second release of it takes nothing more out of the
+// sum: what is left there is other requests' charges.
+func (p *capPending) release(c *capCharge) {
+	if c == nil || c.at == 0 {
 		return
 	}
+	given := *c
+	*c = capCharge{}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	s := p.keys[c.key]
+	s := p.keys[given.key]
 	if s == nil {
 		return
 	}
-	slot := (c.at - 1) % int64(len(s.at))
-	if s.at[slot] == c.at {
-		s.sum[slot] = max(0, s.sum[slot]-c.amount)
+	slot := (given.at - 1) % int64(len(s.at))
+	if s.at[slot] == given.at {
+		s.sum[slot] = max(0, s.sum[slot]-given.amount)
 	}
 }
 

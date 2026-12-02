@@ -255,12 +255,16 @@ holds.
 - **Charged at the check.** The estimate is added in one hold of the sums'
   lock with the check itself, so two requests of a key on one node never
   both count room the other takes.
-- **Kept when the edge answers**: a 200, or the 503 of an insert whose
-  outcome is not known (the row may have landed).
-- **Given back when the edge passes the request after the check** (the
+- **Kept once the request's row may exist.** That is decided by the insert,
+  not by how the handler ends: from the insert on the charge stays, unless
+  the insert itself says it wrote no row. So it stays for a 200, for the
+  503 of an insert whose outcome is not known, and for a handler that fails
+  after its insert landed (`TestAChargeIsKeptOnceTheRowMayExist`).
+- **Given back when the edge passes the request with no row written** (the
   owner refuses, the insert's scope is taken or it fails). Python then
   answers and holds the estimate on the key's row, where the next read sees
-  it.
+  it. A charge is given back once: a second give-back of it takes nothing
+  from the sum.
 - **Never taken out by a settle.** It ages out, between 5 minutes and
   5 minutes 30 seconds after it was charged (the window is kept in ten
   buckets). Until then a settled request counts twice, in the key's usage
@@ -297,14 +301,22 @@ against room for exactly ten holds gets one answer from the node, and
 against room for twenty, eleven
 (`TestABurstOnACappedKeyIsAnsweredOnlyToTheRoom`).
 
-*The fleet.* Each node bounds its own answers and no more. Nodes do not see
-each other, so each of n nodes can fill the same room. Python's own
-admissions are exact against the rows, but the rows do not carry edge
-requests in flight, so Python can fill that room too. A burst that reaches
-every node at once can therefore pass the cap by at most n times the room
-that was left when it began, where n is the number of nodes answering for
-the key at that moment. The less room, the less overshoot. A key with under
-ten holds of room is not answered by any node.
+*The fleet.* Each edge process bounds its own answers and no more.
+Processes do not see each other, so each of n can fill the room it reads.
+Python's own admissions are exact against the rows, but the rows do not
+carry edge requests in flight, so Python can fill that room too.
+
+The room is not fixed while a burst lasts. It grows when holds of Python's
+are refunded, or settle below their estimate. Take a cap of 100 with
+nothing used and 90 held by Python: the room is 10. The holds are refunded
+and the room is 100. One process then answers up to 91 while Python fills
+the 100.
+
+So a burst can pass the cap by at most n times the largest room a process
+reads while the burst lasts, where n is the number of edge processes
+answering for the key. That room is never more than what is unspent under
+the cap. It is not bounded by the room that was left when the burst began.
+A key with under ten holds of room is not answered by any process.
 
 *Afterwards.* Once the answered requests settle, every node reads the key
 under ten holds and passes it (`key_cap.near`), and Python answers the 402
@@ -323,6 +335,11 @@ from the first request past the cap.
   minutes to finish. `TestAnswersAgeOutOfACappedKeysPendingSum` shows it:
   with nothing settling, the second request is passed for five minutes and
   then answered.
+- **A request that ended in time and was booked later than the window.**
+  The estimate leaves the sum five minutes after the answer whether or not
+  the charge is on the key by then. Two bookings can come later: a settle
+  the drain makes after an outage, and a reaped stream's last snapshot,
+  which is booked at the hold's end of life.
 
 **What the workspace's leases bound, and what they do not.** Each request
 the edge answers holds its reservation in one of the workspace's leases, and
@@ -469,12 +486,26 @@ The comparison is classed:
   - **`would_admit_python_refused`**, which pages, when the rows still take
     the hold: Python refused what the rows hold;
   - **`cap_race_unconfirmed`**, which pages as a would-admit does, for
-    anything else: no re-read (the limiter, a failed or late read), or rows
-    that are no longer the cached cap's (shards, drift, an overflow). The
-    `caps` map says which (`race.unconfirmed.<why>`).
+    anything else: no re-read (the limiter, a failed or late read), rows
+    that are no longer the cached cap's (shards, drift, an overflow), or a
+    reading of the rows the shadow does not know (`other`). The `caps` map
+    says which (`race.unconfirmed.<why>`). Confirmed is a reading of its
+    own, never what an empty or unlisted reason comes to
+    (`TestAReReadingTheShadowDoesNotKnowConfirmsNoRace`).
 
-  The critical line carries the room and the need Go read
-  (`TestOnlyAReReadWithNoRoomConfirmsACapRace`).
+  Every candidate writes one line to the edge's log, the confirmed race
+  too, which pages nobody:
+
+  ```text
+  fastpath edge decide shadow cap race: class=<class> key=<first 8 characters of the key hash> hold=<estimate> room=<first read> need=<first read> reread_most=<largest row room> reread_pooled=<rows together> why=<outcome>.<why> <snapshot and policy>
+  ```
+
+  `reread_most` and `reread_pooled` are `none` where the re-read gave no
+  rooms. `why` is `confirmed.no_room`, `refuted.room` or
+  `unconfirmed.<why>`. A node writes at most 20 such lines a period; past
+  that the counts still carry each race. The page for a refuted or an
+  unconfirmed race carries the same figures beside the first read's room
+  and need (`TestACapRacesLineIsWhatAReaderNeeds`).
 - **Go would admit, Python refused anything else:**
   `would_admit_python_refused`, which pages, as for every key.
 - **Go would pass** (any `key_cap.*` reason): Python's 200 is
@@ -502,8 +533,9 @@ under `enforce`. `fastpathwatch edge` reads them as:
 | `soft_cap_would_pass` | `soft_cap`: every `*.key_cap.*` |
 | `soft_cap_unchecked` | `soft_cap`: `cap_unchecked.*` |
 | `soft_cap_reads`, `soft_cap_unread` | `caps`: `read.made`, `verdict.key_cap.unread` |
-| `soft_cap_admits` | `caps`: `admit.answered`, the checks that admit whose answer from Python arrived. A check whose answer never came could not have shown a refusal, and is not counted |
-| `soft_cap_near_python_refused` | `caps`: `near.cap_refused`, the checks that passed as `key_cap.near` where Python answered the cap's 402 |
+| `soft_cap_admits` | `caps`: `admit.answered`, the checks that admit whose request Python's own cap check answered: a 200 it authorized afresh, or a 402 that names the cap. A 5xx, a 429, a credit refusal, an answer not read and an idempotent replay never reached that check, and are not counted |
+| `soft_cap_near_python_refused` | `caps`: `near.cap_refused`, the checks that passed as `key_cap.near`, and no other reason, where Python answered the cap's 402 |
+| `soft_cap_near_python_refused_keys` | the shadow's dropped line: `soft_cap_near_refused_keys`, the distinct keys among those comparisons. It is a node's figure since its shadow started, at most 1,000, taken as `distinct_keys` is: the largest of a set begun at or after the span's start, never a sum. Only the number is logged |
 
 **The gate** is a count gate, as in e2-key-windows §8.3 and e2-strict-keys
 §6. `shadow` moves to `enforce` when, over the same span:
@@ -511,11 +543,14 @@ under `enforce`. `fastpathwatch edge` reads them as:
 - 20,000 `soft_cap_admits`, with zero
   `soft_cap_would_admit_python_refused` and zero
   `soft_cap_race_unconfirmed`;
-- at least 100 `soft_cap_near_python_refused`. Zero would-admits says
-  nothing unless Python's cap refusals were seen on requests the shadow
-  checked, and Go passed them;
-- every `soft_cap_race` is read. A confirmed race is counted and does not
-  reset the gate;
+- at least 100 `soft_cap_near_python_refused`, across at least 10 keys
+  (`soft_cap_near_python_refused_keys`). Zero would-admits says nothing
+  unless Python's cap refusals were seen on requests the shadow checked,
+  and Go passed them; and one spent key retried would meet the count alone
+  in seconds;
+- every `soft_cap_race` is read, from its line in the edge's log
+  (`fastpath edge decide shadow cap race:`, above). A confirmed race is
+  counted and does not reset the gate;
 - every `differ` among `soft_cap_compared` is explained by a field the
   capped key does not cause;
 - `soft_cap_unread` is under 0.1% of `soft_cap_reads`, and the reads'
@@ -613,10 +648,11 @@ e2-decide §9's levers.
 ## 11. Residual differences
 
 1. **The cap is no longer exact** for a key the edge answers. §4.5 gives the
-   bound: one node's unsettled answers never exceed the room that was left,
-   and a burst on every node at once can pass the cap by at most that room
-   once for each node.
-2. **A request that runs past the pending window** is outside that bound
+   bound: one process's unsettled answers never exceed the room it read
+   when it last answered, and a burst can pass the cap by at most the
+   largest room a process reads while it lasts, once for each edge process.
+2. **A request that runs past the pending window, or is booked later than
+   it,** is outside that bound
    (§4.5). One window for every request is the choice here. A longer window
    for streams alone would close most of that gap at the cost of passing
    more of a streaming key's traffic; it is left for the operator to decide

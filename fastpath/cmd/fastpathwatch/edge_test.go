@@ -562,6 +562,40 @@ func TestTheEdgeReportTakesTheLargestDistinctKeys(t *testing.T) {
 			t.Errorf("%s was summed: %v", name, r.DecideShadow.Counts)
 		}
 	}
+	// The soft caps' floor counts keys the same way
+	// (docs/design/fast-admission-e2-soft-caps.md section 6):
+	// soft_cap_near_refused_keys is the node's figure since the same
+	// instant, so the report's is the largest of a set begun at or after
+	// the span's start, never a sum, and a larger one from an older set or
+	// a line with no start is not taken.
+	refused := func(id, node string, keys int, since string) logEntry {
+		return logEntry{id, node, `2026/10/24 12:00:00 fastpath edge decide shadow: dropped=1 evictions=0 distinct_keys=40` +
+			since + ` cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0 ` +
+			`soft_cap_near_refused_keys=` + strconv.Itoa(keys)}
+	}
+	d, _ = edgeDeps([]logEntry{
+		refused("1", "tr-fastpath-5", 7, at(spanStart)), refused("2", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("3", "tr-fastpath-5", 9, at(spanStart)), refused("4", "tr-fastpath-6", 12, at(spanStart+600)),
+		refused("5", "tr-fastpath-7", 300, at(spanStart-1)), refused("6", "tr-fastpath-8", 400, ""),
+		// A line from before the figure: none to take.
+		line("7", "tr-fastpath-5", 40, at(spanStart)),
+	}, nil)
+	out.Reset()
+	if code, err := run(context.Background(), []string{"edge", "-project", "p", "-since", "2026-10-24T11:00:00Z"}, &out,
+		d); code != 0 || err != nil {
+		t.Fatalf("%d %v", code, err)
+	}
+	r = edgeReport{}
+	if err := json.Unmarshal(out.Bytes(), &r); err != nil {
+		t.Fatalf("%v: %s", err, out.Bytes())
+	}
+	if r.I2.SoftCapNearPythonRefusedKeys != 12 || r.I2.DistinctKeys != 40 || r.I2.DistinctKeysExcludedLines != 2 {
+		t.Fatalf("soft_cap_near_python_refused_keys %d (distinct_keys %d, %d lines excluded), want 12: %s",
+			r.I2.SoftCapNearPythonRefusedKeys, r.I2.DistinctKeys, r.I2.DistinctKeysExcludedLines, out.Bytes())
+	}
+	if _, summed := r.DecideShadow.Counts["soft_cap_near_refused_keys"]; summed || r.DecideShadow.Counts["dropped"] != 7 {
+		t.Errorf("soft_cap_near_refused_keys was summed, or the period's counts were not: %v", r.DecideShadow.Counts)
+	}
 	// Every set begun before the span: the bar cannot be read, and says so.
 	d, _ = edgeDeps([]logEntry{line("1", "tr-fastpath-5", 400, at(spanStart-3600))}, nil)
 	out.Reset()

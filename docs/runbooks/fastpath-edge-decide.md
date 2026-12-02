@@ -800,12 +800,17 @@ says why:
 
 A strict key with a cap passes `key.key_cap` under every setting.
 
-The cap is not exact for a key the edge answers (design §4.5). One node's
-answers that have not settled never exceed the room that was left under the
-cap. Nodes do not see each other, so a burst that reaches every node at once
-can pass the cap by at most that room once for each node. A request that
-runs longer than five minutes is outside that bound. After an overshoot the
-key reads no room, the edge passes it, and Python answers the 402.
+The cap is not exact for a key the edge answers (design §4.5). One edge
+process's answers that have not settled never exceed the room it read under
+the cap when it last answered. Processes do not see each other, so a burst
+can pass the cap by at most the largest room a process reads while the
+burst lasts, once for each edge process. That room can be more than was
+left when the burst began (Python's holds being refunded widen it), and is
+never more than what is unspent under the cap. A request that runs longer
+than five minutes, or whose charge is booked later than that (the drain
+after an outage, a reaped stream's last snapshot), is outside that bound.
+After an overshoot the key reads no room, the edge passes it, and Python
+answers the 402.
 
 The shadow line's `soft_cap` map counts the classes of these keys'
 decisions and its `caps` map the checks. `fastpathwatch edge` gives
@@ -813,23 +818,42 @@ decisions and its `caps` map the checks. `fastpathwatch edge` gives
 `soft_cap_would_admit_python_refused`, `soft_cap_race`,
 `soft_cap_race_unconfirmed`, `soft_cap_near`, `soft_cap_would_pass`,
 `soft_cap_unchecked`, `soft_cap_reads`, `soft_cap_admits`,
-`soft_cap_near_python_refused` and `soft_cap_unread`.
+`soft_cap_near_python_refused`, `soft_cap_near_python_refused_keys` and
+`soft_cap_unread`.
 
 When Go would admit and Python refuses the cap, the shadow reads the key's
 rows once more. `cap_race` means the room Go read is gone: counted, not
-paged, and each one is read. `would_admit_python_refused` (the rows still
-hold the request) and `cap_race_unconfirmed` (no re-read, or rows that are
-no longer the cap's; the `caps` map's `race.unconfirmed.<why>` says which)
-both page, with the room and the need Go read on the line.
+paged. `would_admit_python_refused` (the rows still hold the request) and
+`cap_race_unconfirmed` (no re-read, rows that are no longer the cap's, or a
+reading the shadow does not know; the `caps` map's
+`race.unconfirmed.<why>` says which) both page.
+
+Each of the three writes one line to the node's log, which is where a race
+is read:
+
+```text
+fastpath edge decide shadow cap race: class=... key=<first 8 characters of the key hash> hold=... room=... need=... reread_most=... reread_pooled=... why=...
+```
+
+`hold` is the request's estimate, `room` and `need` Go's first read, and
+`reread_most` and `reread_pooled` the largest row room and the rows' rooms
+together on the re-read (`none` where it gave no rooms). A confirmed race
+shows both below the hold. A page carries the same figures. A node writes
+at most 20 such lines a period.
 
 Before the setting moves from `shadow` to `enforce` (§6 of the design), over
 one span:
 
 - 20,000 `soft_cap_admits`, with zero `soft_cap_would_admit_python_refused`
-  and zero `soft_cap_race_unconfirmed`;
-- at least 100 `soft_cap_near_python_refused`: Python's cap refusals seen on
-  requests the shadow checked. Without them the zero above proves nothing;
-- every `soft_cap_race` read. It does not reset the count;
+  and zero `soft_cap_race_unconfirmed`. An admit counts only where Python's
+  own cap check answered the request: a 200 it authorized afresh, or a 402
+  that names the cap;
+- at least 100 `soft_cap_near_python_refused` across at least 10 keys
+  (`soft_cap_near_python_refused_keys`): Python's cap refusals seen on
+  requests the shadow checked. Without them the zero above proves nothing,
+  and one spent key retried would reach 100 alone;
+- every `soft_cap_race` read, from its line above. It does not reset the
+  count;
 - `soft_cap_unread` under 0.1% of `soft_cap_reads`, and the reads' p99 under
   50 ms.
 

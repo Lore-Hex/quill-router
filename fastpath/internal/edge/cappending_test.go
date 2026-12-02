@@ -104,10 +104,17 @@ func TestThePendingSumIsWhatTheProcessAnsweredOnTheKey(t *testing.T) {
 		t.Fatalf("a zero hold charged %+v, %d keys", c, p.size())
 	}
 	// A charge given back, and no charge given back.
-	p.release(first)
-	p.release(capCharge{})
+	p.release(&first)
+	p.release(&capCharge{})
+	p.release(nil)
+	if got, _ := pendingOf(p, "a"); got != 250 || first != (capCharge{}) {
+		t.Fatalf("after the release %d, want 250; the charge given back is %+v", got, first)
+	}
+	// Given back a second time, it takes nothing more: the 250 left in the
+	// same bucket is another request's.
+	p.release(&first)
 	if got, _ := pendingOf(p, "a"); got != 250 {
-		t.Fatalf("after the release %d, want 250", got)
+		t.Fatalf("after a second release of one charge %d, want 250", got)
 	}
 }
 
@@ -142,14 +149,65 @@ func TestAChargeAgesOutAfterTheWindow(t *testing.T) {
 	old, _ := p.admit("k", 100, yes)
 	clock.add(CapPendingWindow + capBucket)
 	fresh, _ := p.admit("k", 40, yes)
-	p.release(old)
-	if got, _ := pendingOf(p, "k"); got != 40 || fresh.at == old.at {
+	if fresh.at == old.at {
+		t.Fatalf("two charges a window apart share a bucket: %+v %+v", old, fresh)
+	}
+	p.release(&old)
+	if got, _ := pendingOf(p, "k"); got != 40 {
 		t.Fatalf("after a late release %d, want 40", got)
 	}
 	// Sums aged out are swept: the table does not grow with keys seen once.
 	clock.add(3 * CapPendingWindow)
 	if pendingOf(p, "other"); p.size() != 0 {
 		t.Fatalf("%d keys kept after their sums aged out", p.size())
+	}
+}
+
+// TestAKeyAnsweredForLongerThanTheWindowIsStillCounted: a key that keeps a
+// sum for longer than the window comes back to the slot of a bucket it
+// charged before (the slots are one more than the window's buckets). That
+// slot's old charge is out of the window by then, so the slot starts again
+// from the new charge alone: the sum is the charges still in the window,
+// neither the old charge added in nor the new one lost with it.
+func TestAKeyAnsweredForLongerThanTheWindowIsStillCounted(t *testing.T) {
+	p, clock := seasonedPending(8)
+	slots := time.Duration(capPendingBuckets + 1)
+	first, _ := p.admit("k", 100, yes) // bucket k
+	clock.add(5 * capBucket)
+	p.admit("k", 20, yes) // bucket k+5
+	if got, _ := pendingOf(p, "k"); got != 120 {
+		t.Fatalf("after two charges %d, want 120", got)
+	}
+	clock.add(slots*capBucket - 5*capBucket)
+	third, tracked := p.admit("k", 3, yes) // bucket k+11: the first charge's slot
+	if !tracked || third.amount != 3 || third.at == first.at ||
+		(third.at-1)%int64(capPendingBuckets+1) != (first.at-1)%int64(capPendingBuckets+1) {
+		t.Fatalf("the third charge %+v beside the first %+v: want another bucket in the same slot", third, first)
+	}
+	// The first has aged out; the second and the third are counted.
+	if got, _ := pendingOf(p, "k"); got != 23 {
+		t.Fatalf("after eleven buckets %d, want the 20 and the 3", got)
+	}
+	// The old charge given back now takes nothing from the slot's new one.
+	p.release(&first)
+	if got, _ := pendingOf(p, "k"); got != 23 {
+		t.Fatalf("after the aged charge was given back %d, want 23", got)
+	}
+	// And the new one is given back from the reused slot.
+	p.release(&third)
+	if got, _ := pendingOf(p, "k"); got != 20 {
+		t.Fatalf("after the third was given back %d, want 20", got)
+	}
+	// The key goes on: charges every bucket for three windows are each
+	// counted for the window and no longer.
+	p, clock = seasonedPending(8)
+	for i := 0; i < 3*capPendingBuckets; i++ {
+		p.admit("k", 1, yes)
+		want := int64(min(i+1, capPendingBuckets+1))
+		if got, _ := pendingOf(p, "k"); got != want {
+			t.Fatalf("after %d charges a bucket apart %d, want %d", i+1, got, want)
+		}
+		clock.add(capBucket)
 	}
 }
 
@@ -513,6 +571,68 @@ func TestAPassedRequestGivesItsEstimateBack(t *testing.T) {
 		if !v.kept && rec.Code != http.StatusOK {
 			t.Errorf("%s: the next request: %d, passed %v; want answered", v.name, rec.Code,
 				h.edge.DecideCounts().Passed)
+		}
+	}
+}
+
+// failingWriter is a response writer that fails as the answer is written.
+type failingWriter struct{ header http.Header }
+
+func (w *failingWriter) Header() http.Header       { return w.header }
+func (w *failingWriter) Write([]byte) (int, error) { panic("synthetic failure writing the answer") }
+func (w *failingWriter) WriteHeader(int)           { panic("synthetic failure writing the answer") }
+
+// TestAChargeIsKeptOnceTheRowMayExist: whether a capped key's estimate
+// stays in the pending sum follows the insert, not how the request's
+// handler ends. A handler that fails after its insert landed (here, writing
+// the answer) leaves a row Python will settle with no key hold, so the
+// charge stays; so does one that fails inside the insert, whose row may
+// exist. One that fails before the insert wrote nothing, and gives it back.
+func TestAChargeIsKeptOnceTheRowMayExist(t *testing.T) {
+	const limit = int64(10_000_000)
+	const hold = int64(2640)
+	for _, v := range []struct {
+		name    string
+		arrange func(h *decideEdge) http.ResponseWriter
+		rows    int
+		kept    bool
+	}{
+		{"the answer's write fails after the insert landed", func(*decideEdge) http.ResponseWriter {
+			return &failingWriter{header: http.Header{}}
+		}, 1, true},
+		{"the insert itself fails midway", func(h *decideEdge) http.ResponseWriter {
+			h.rows.insert = func(context.Context) store.InsertOutcome { panic("synthetic failure in the insert") }
+			return httptest.NewRecorder()
+		}, 1, true},
+		{"the owner fails before any insert", func(h *decideEdge) http.ResponseWriter {
+			h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+				panic("synthetic failure asking the owner")
+			}
+			return httptest.NewRecorder()
+		}, 0, false},
+	} {
+		h, c, _ := softCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, routingsnapshot.SoftCapsEnforce,
+			func(context.Context) ([]keycap.Row, error) {
+				return []keycap.Row{capRow(0, limit, limit-10*hold)}, nil
+			})
+		h.edge.decider.cfg.Mint = Mint{}
+		w := v.arrange(h)
+		failed := func() (failed any) {
+			defer func() { failed = recover() }()
+			h.edge.ServeHTTP(w, request(c, context.Background()))
+			return nil
+		}()
+		h.edge.decider.refunds.Wait()
+		h.edge.decider.mixPending.Wait()
+		if failed == nil {
+			t.Fatalf("%s: the handler did not fail", v.name)
+		}
+		if got := len(h.rows.inserted()); got != v.rows {
+			t.Fatalf("%s: %d inserts, want %d", v.name, got, v.rows)
+		}
+		sum, _ := pendingOf(h.edge.decider.capPending, c.Facts.Key.Hash)
+		if want := map[bool]int64{true: hold, false: 0}[v.kept]; sum != want {
+			t.Errorf("%s: the key's pending sum %d, want %d", v.name, sum, want)
 		}
 	}
 }

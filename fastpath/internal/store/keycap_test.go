@@ -113,11 +113,12 @@ func TestReadKeyCapReadsTheKeysRows(t *testing.T) {
 	}
 	// Python's own reserve still takes a hold of 1000 from row 1 and of
 	// 4250 from row 0; nothing larger from either, 5250 from both together.
-	if refuses, why := keycap.Refuses(10_000, 2, rows, 5250); refuses || why != keycap.RefusesRoom {
-		t.Errorf("a hold the rows cover together: %v %q", refuses, why)
+	if got := keycap.Refuses(10_000, 2, rows, 5250); got.Refuses || got.Why != keycap.RefusesRoom {
+		t.Errorf("a hold the rows cover together: %+v", got)
 	}
-	if refuses, why := keycap.Refuses(10_000, 2, rows, 5251); !refuses || why != "" {
-		t.Errorf("a hold past the rows together: %v %q", refuses, why)
+	if got := keycap.Refuses(10_000, 2, rows, 5251); !got.Refuses || got.Why != "" || got.Most != 4250 ||
+		got.Pooled != 5250 {
+		t.Errorf("a hold past the rows together: %+v", got)
 	}
 	// An edge that holds one shard for a key that now has two reads both.
 	if v := keycap.Check(10_000, 1, rows, 1, 0); v.Pass != keycap.PassRows {
