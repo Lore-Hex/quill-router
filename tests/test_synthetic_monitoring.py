@@ -4693,8 +4693,8 @@ def test_configuration_alert_is_fingerprinted_and_carries_sanitized_message(
     ])
     assert len(captured) == 2
     message, kwargs = captured[0]
-    assert "lightning refused TR's account for m (6 consecutive HTTP 401/403)" in message
-    assert "exhausted plan allowance" in message
+    assert "lightning rejected TR-managed requests for m (6 consecutive HTTP 401/403 responses)" in message
+    assert "billing or model access" in message
     assert message.endswith("; latest: invalid api key sk-***")
     assert secret not in message
     assert kwargs["fingerprint"] == ["route-configuration", "lightning", "m"]
@@ -4797,9 +4797,30 @@ def test_account_refusal_alerts_within_minutes_on_real_credits_traffic() -> None
     )
     assert len(flags) == 1
     assert flags[0].kind == "configuration"
-    assert flags[0].newest_error_type == "provider_auth_config"
+    assert flags[0].newest_error_type == "provider_error"
     assert flags[0].failures == 3
     assert flags[0].account_refusal
+
+
+def test_organic_403_burst_pages_without_inventing_an_account_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.synthetic import alerts
+
+    route = ("abliteration", "abliteration/abliterated-model-large-v2")
+    samples = [
+        dataclasses.replace(_refusal_sample(i, i / 60), provider=route[0], model=route[1], error_message=None)
+        for i in range(20)
+    ]
+    flags = evaluate_account_refusals(_RouteHealthStore(samples), routes=[route])  # type: ignore[arg-type]
+    assert len(flags) == 1
+    assert (flags[0].newest_error_status, flags[0].newest_error_type) == (403, "provider_error")
+    captured: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(alerts, "ops_alert", lambda msg, **kw: captured.append((msg, kw)))
+    report_route_health(flags)
+    (message, kwargs), = captured
+    assert "20 consecutive HTTP 401/403 responses; latest HTTP 403" in message
+    assert "request-specific policy rejection" in message
+    assert "refused TR's account" not in message
+    assert kwargs["fingerprint"] == ["route-configuration", *route]
 
 
 @pytest.mark.parametrize("samples", [

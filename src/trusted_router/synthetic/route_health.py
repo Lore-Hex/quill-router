@@ -650,7 +650,7 @@ def _account_refusal_flag(
     now: dt.datetime,
     cutoff: dt.datetime,
 ) -> RouteHealthFlag | None:
-    """A fresh streak of the provider refusing TR's managed account."""
+    """A fresh streak of 401/403 responses on TR-managed requests, not a diagnosis."""
     # The rule's own window, whatever the caller's: the organic read covers
     # only this long, so older probe evidence must not bridge an organic
     # recovery the read never returned.
@@ -685,7 +685,8 @@ def _account_refusal_flag(
         return None
     return RouteHealthFlag(
         provider=provider, model=model, samples=len(streak), failures=len(streak),
-        failure_rate=1.0, newest_error_type="provider_auth_config",
+        failure_rate=1.0, newest_error_type=streak[0][1].error_type,
+        newest_error_status=streak[0][1].error_status,
         newest_error_message=_alert_error_message(streak[0][1].error_message),
         kind="configuration", account_refusal=True,
     )
@@ -864,13 +865,14 @@ def report_route_health(
 
             latest = _alert_error_message(flag.newest_error_message)
             if flag.account_refusal:
-                # Name the account, not our configuration: the provider refused
-                # TR's own key, and the fix is on the provider's side.
+                # A provider can also return 403 for a single request's policy.
+                # Keep paging; status alone does not diagnose a broken account.
+                newest = f"; latest HTTP {flag.newest_error_status}" if flag.newest_error_status else ""
                 summary = (
-                    f"route-configuration: {flag.provider} refused TR's account for "
-                    f"{flag.model} ({flag.failures} consecutive HTTP 401/403): check the "
-                    "provider account for a revoked key, an exhausted plan allowance or "
-                    "billing, or withdrawn model access"
+                    f"route-configuration: {flag.provider} rejected TR-managed requests for "
+                    f"{flag.model} ({flag.failures} consecutive HTTP 401/403 responses{newest}): "
+                    "check the upstream error code for key, billing or model access errors "
+                    "versus a request-specific policy rejection"
                 )
             else:
                 summary = (
