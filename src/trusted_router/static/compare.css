@@ -307,6 +307,8 @@
   .compare-hero h1 { font-stretch: 112%; }
   .compare-cta { align-items: stretch; }
   .compare-band .compare-cta { align-self: stretch; }
+  /* Phones: heading, button and free-tokens line only. */
+  .compare-band .compare-band-lead { display: none; }
   .compare-cta .btn.primary { width: 100%; justify-content: center; }
   .compare-cta-note { width: 100%; text-align: center; }
   .compare-section { padding-bottom: 44px; }
