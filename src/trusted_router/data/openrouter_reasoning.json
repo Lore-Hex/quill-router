@@ -3139,6 +3139,16 @@
       ],
       "default_effort": "max"
     },
+    "z-ai/glm-5.4": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "z-ai/glm-5v-turbo": {
       "mandatory": false,
       "default_enabled": true,

@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-02T04:28:31Z",
+  "generated_at": "2026-12-02T06:28:27Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 24,
+  "model_count": 25,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -734,6 +734,35 @@
       "input_token_price_per_m": 250000,
       "output_token_price_per_m": 1070000,
       "cached_input_token_price_per_m": 25000
+    },
+    {
+      "display_name": "Amazon-FMR/Ergo",
+      "title": "Amazon-FMR/Ergo-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon-fmr/ergo",
+      "upstream_id": "Amazon-FMR/Ergo-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 950000,
+      "output_token_price_per_m": 2950000,
+      "cached_input_token_price_per_m": 95000
     }
   ]
 }
