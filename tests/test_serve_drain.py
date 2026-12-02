@@ -719,7 +719,10 @@ worker._exit_stalled_worker()
 def test_early_stall_samples_survive_loop_and_gil_blocks(tmp_path: Path, block: str) -> None:
     # This reproduces diagnostic blind spots, NOT the unproven Spanner incident.
     # PyDLL deliberately retains the GIL in a sleeping native worker; a Python
-    # sampler thread cannot take a stack sample in that case. No sockets needed.
+    # sampler thread cannot take a stack sample in that case, and reading the
+    # stacks without the GIL is the walk that can fault. The outside helper
+    # reports that stall on its own; the stacks follow once Python runs again.
+    # No sockets needed.
     code = r'''
 import asyncio
 import ctypes
@@ -742,9 +745,13 @@ time.sleep(0.1)
 if sys.argv[2] == 'gil':
     def native_worker():
         ctypes.PyDLL(None).sleep(2)
-    worker = threading.Thread(target=native_worker)
-    worker.start()
-    worker.join()
+    def blocked_main():
+        # start() may itself not return until the worker frees the GIL.
+        worker = threading.Thread(target=native_worker)
+        worker.start()
+        worker.join()
+        time.sleep(0.4)  # The loop is still blocked once the GIL is free.
+    blocked_main()
 elif sys.argv[2] == 'rearm':
     original = serve.faulthandler.dump_traceback_later
     def blocked_rearm(*args, **kwargs):
@@ -769,13 +776,23 @@ os.close(fd)
     assert process.returncode == 0, process.stderr
     logs = dump.read_text()
     samples = [line for line in logs.splitlines() if "serve.loop_stall_sample " in line]
-    assert len(samples) == 2, logs
+    # Both thresholds are reported while the block lasts, in either case.
+    assert len(samples) == (3 if block == "gil" else 2), logs
     assert "threshold_seconds=0.3" in samples[0]
     assert "threshold_seconds=0.8" in samples[1]
     progress = "stalled" if block == "gil" else "running"
-    assert all(f"python_progress={progress}" in line for line in samples), logs
-    frame = {"loop": "blocked_loop", "gil": "native_worker", "rearm": "blocked_rearm"}[block]
-    assert f"in {frame}" in logs, logs
+    assert all(f"python_progress={progress}" in line for line in samples[:2]), logs
+    if block == "gil":
+        # No stack is read while native code holds the GIL: that read is what
+        # ended a serving process. One sample with stacks follows the release.
+        held, _, released = logs.partition(samples[2])
+        assert "most recent call first" not in held, logs
+        assert "threshold_seconds=0.8" in samples[2], logs
+        assert "python_progress=running" in samples[2], logs
+        assert "in blocked_main" in released, logs
+    else:
+        frame = {"loop": "blocked_loop", "rearm": "blocked_rearm"}[block]
+        assert f"in {frame}" in logs, logs
     if block == "rearm":
         assert all("loop_phase=rearm" in line for line in samples), logs
     assert "Timeout (" not in logs  # Early samples did not replace/fire the exit timer.
@@ -1159,31 +1176,160 @@ def test_stop_before_bootstrap_does_not_allocate_or_register(
     assert diagnostics._process is None
 
 
-def test_failed_second_sampler_cannot_unregister_live_owner(tmp_path: Path) -> None:
+def test_failed_second_sampler_cannot_stop_live_owner(tmp_path: Path) -> None:
     code = r'''
 import os
-import signal
 import sys
+import time
+from trusted_router import stall_dump
 from trusted_router.stall_dump import LoopStallDiagnostics
+stall_dump.SAMPLE_SECONDS = (0.3, 0.8)
+stall_dump.PULSE_SECONDS = 0.05
 fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
 owner = LoopStallDiagnostics(fd, 30)
 assert owner._ready.wait(2)
 other = LoopStallDiagnostics(fd, 30)
 assert other._finished.wait(2)
 assert other._process is None
-os.kill(os.getpid(), signal.SIGUSR2)  # Would terminate if failure removed owner's handler.
+assert other._thread is None
+owner.beat()
+time.sleep(0.5)  # No sample here if the failure had ended the owner's sampling.
 owner.stop()
 assert owner._finished.wait(3)
 assert owner._process.poll() is not None
 os.close(fd)
 '''
     dump = tmp_path / "owner-dump"
-    result = subprocess.run(  # noqa: S603 - fixed signal ownership probe
+    result = subprocess.run(  # noqa: S603 - fixed sampler ownership probe
         [sys.executable, "-c", code, str(dump)], cwd=ROOT,
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == 0, result.stderr
-    assert "Current thread" in dump.read_text()
+    logs = dump.read_text()
+    assert "serve.loop_stall_sample threshold_seconds=0.3 " in logs, logs
+    assert "Current thread" in logs
+
+
+def test_stall_sampler_installs_no_signal_handler(tmp_path: Path) -> None:
+    # faulthandler's own signal handler reads every thread's frames without the
+    # GIL, which can fault while those threads run. A sampler that registered
+    # one would also take the signal away from the handler installed here.
+    code = r'''
+import os
+import signal
+import sys
+import time
+from trusted_router import stall_dump
+received = []
+for signum in (signal.SIGUSR1, signal.SIGUSR2):
+    signal.signal(signum, lambda signum, frame: received.append(signum))
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
+diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
+assert diagnostics._ready.wait(2)
+for signum in (signal.SIGUSR1, signal.SIGUSR2):
+    os.kill(os.getpid(), signum)
+deadline = time.monotonic() + 2
+while len(received) < 2 and time.monotonic() < deadline:
+    time.sleep(0.01)
+diagnostics.stop()
+assert diagnostics._finished.wait(3)
+os.close(fd)
+assert sorted(received) == sorted([signal.SIGUSR1, signal.SIGUSR2]), received
+'''
+    dump = tmp_path / "signal-dump"
+    result = subprocess.run(  # noqa: S603 - fixed signal disposition probe
+        [sys.executable, "-c", code, str(dump)], cwd=ROOT,
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "most recent call first" not in dump.read_text()
+
+
+def test_loop_that_recovered_between_pulses_is_not_sampled(tmp_path: Path) -> None:
+    # The sample that ended a process was taken just after its loop recovered:
+    # the sampler judged the stall by the tick of its last pulse, up to one
+    # pulse old. Here ticks are never more than 0.2 s apart, the first
+    # threshold is 0.6 s, and pulses are 2 s apart.
+    code = r'''
+import os
+import sys
+import time
+from trusted_router import stall_dump
+stall_dump.SAMPLE_SECONDS = (0.6, 1.2)
+stall_dump.PULSE_SECONDS = 2.0
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK, 0o600)
+diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
+end = time.monotonic() + 3
+while time.monotonic() < end:  # Ticking from the start, as a serving loop does.
+    diagnostics.beat()
+    time.sleep(0.2)
+# The sampler was running throughout, and had every chance to sample.
+assert diagnostics._ready.is_set()
+assert diagnostics._thread.is_alive() and diagnostics._process.poll() is None
+diagnostics.stop()
+assert diagnostics._finished.wait(5)
+os.close(fd)
+'''
+    dump = tmp_path / "recovered-dump"
+    result = subprocess.run(  # noqa: S603 - fixed isolated diagnostic scenario
+        [sys.executable, "-c", code, str(dump)], cwd=ROOT,
+        capture_output=True, text=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr
+    logs = dump.read_text()
+    assert "serve.loop_stall_sample" not in logs, logs
+    assert "most recent call first" not in logs, logs
+
+
+def test_stall_samples_cannot_crash_a_process_whose_threads_are_running(tmp_path: Path) -> None:
+    # The failure this guards: a sample taken just as a stall ended, with other
+    # threads running Python, ended the process with SIGSEGV. Each thread here
+    # recurses past one 16 KiB frame-stack chunk, so it keeps freeing the memory
+    # a reader without the GIL would be walking. Several hundred samples, every
+    # one a stall past both thresholds.
+    code = r'''
+import os
+import sys
+import threading
+import time
+from trusted_router import stall_dump
+stall_dump.SAMPLE_SECONDS = (0.005, 0.01)
+stall_dump.PULSE_SECONDS = 0.002
+sys.setswitchinterval(0.0005)
+fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NONBLOCK, 0o600)
+def recurse(depth):
+    a = 1
+    b = 2
+    c = 3
+    if depth > 0:
+        return recurse(depth - 1)
+    return a + b + c
+def busy():
+    while True:
+        recurse(150)
+for _ in range(3):
+    threading.Thread(target=busy, daemon=True).start()
+diagnostics = stall_dump.LoopStallDiagnostics(fd, 30)
+assert diagnostics._ready.wait(5)
+end = time.monotonic() + 2
+while time.monotonic() < end:
+    diagnostics.beat()
+    time.sleep(0.02)
+diagnostics.stop()
+assert diagnostics._finished.wait(5)
+os.close(fd)
+'''
+    dump = tmp_path / "stress-stacks.log"
+    process = subprocess.run(  # noqa: S603 - fixed isolated stress scenario
+        [sys.executable, "-c", code, str(dump)], cwd=ROOT,
+        capture_output=True, text=True, timeout=30,
+    )
+    died = signal.Signals(-process.returncode).name if process.returncode < 0 else ""
+    assert process.returncode == 0, f"sampled process ended: {died or process.returncode} {process.stderr}"
+    logs = dump.read_text(errors="replace")
+    # Not vacuous: stacks were written many times, and the busy threads are in them.
+    assert logs.count("Current thread") >= 10, logs[-2000:]
+    assert "in recurse" in logs
 
 
 # Run the application and the probe clock in DIFFERENT OS processes. An
