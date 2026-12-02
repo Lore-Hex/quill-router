@@ -19,7 +19,11 @@ certificates with their DNS authorizations and `_acme-challenge` records
 (`control_lb_certificates.tf`), plus the deploy account's Certificate Manager
 role that lets this root manage them, and the Cloud Armor security policies of
 the global HTTPS load balancer and the Lightning funding site
-(`cloud_armor.tf`).
+(`cloud_armor.tf`), and the GCP gateway fleet's load balancer
+(`gateway_lb.tf`: an address, a TCP listener and proxy, a backend service over
+the four gateway groups, its health check and the firewall rule for the
+gateways' liveness port). That balancer is dark: no DNS name points at it; see
+`docs/design/gateway-load-balancer.md`.
 
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
@@ -32,6 +36,9 @@ The following remain outside Terraform:
   re-authentication.
 - App Runner, ECR, DSQL, and the enclave NLBs. They are deploy-owned or
   data-plane resources.
+- The GCP gateway groups themselves, their instance templates and their named
+  port `tls:443`. quill-cloud-proxy's deploy tooling owns the groups;
+  `gateway_lb.tf` only looks them up.
 - The dead IAM user and access keys formerly used by the deleted `TR_AWS_*`
   secrets. Key-based CI authentication is retired and must not be recreated.
 
