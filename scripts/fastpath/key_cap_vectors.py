@@ -81,7 +81,7 @@ AUTHORIZE = ROOT / "src" / "trusted_router" / "storage_gcp_authorize.py"
 # keycap.Factor: the edge answers only when the room is this many holds.
 FACTOR = 10
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
-KEY_HASH = "kh_synthetic_cap_0001"
+SYNTHETIC_HASH = "kh_synthetic_cap_0001"
 
 # The rule for a capped key, as the source states it today.
 PINNED_SOURCE = {
@@ -157,7 +157,7 @@ def _scratch_table(row: dict[str, Any] | None) -> sqlite3.Connection:
     if row is not None:
         connection.execute(
             f"INSERT INTO {KEY_LIMIT_TABLE} VALUES ({', '.join('?' for _ in COLUMNS)})",  # noqa: S608
-            (KEY_HASH, *(row[column] for column in COLUMNS[1:])),
+            (SYNTHETIC_HASH, *(row[column] for column in COLUMNS[1:])),
         )
     return connection
 
@@ -221,7 +221,7 @@ def _python(limit: Any, shards: int, rows: list[dict[str, Any]], hold: int) -> d
 
     def answers(amount: int) -> list[str]:
         return [
-            reserve_key(_RowTransaction(by_shard.get(shard)), PARAM_TYPES, KEY_HASH, amount, is_byok=False,
+            reserve_key(_RowTransaction(by_shard.get(shard)), PARAM_TYPES, SYNTHETIC_HASH, amount, is_byok=False,
                         shard=shard)
             for shard in range(max(shards, 0))
         ]
@@ -411,7 +411,7 @@ class Raw(str):
 
 def _facts_key() -> ApiKey:
     return ApiKey(
-        hash=KEY_HASH, salt="salt-synthetic",
+        hash=SYNTHETIC_HASH, salt="salt-synthetic",
         secret_hash="secret-hash-synthetic",  # noqa: S106 - synthetic test vector, no credential
         lookup_hash="lh_synthetic_cap_0001", name="synthetic key", label="synthetic-cap-0001",
         workspace_id="ws_synthetic_0001", creator_user_id="user_synthetic_0001",
@@ -561,7 +561,7 @@ def vectors() -> dict[str, Any]:
         "Python's rule for a capped key changed: update the vectors, fastpath/internal/keycap and "
         f"docs/design/fast-admission-e2-soft-caps.md with it: {rule}"
     )
-    statement, _params, _types = reserve_key_statement(PARAM_TYPES, KEY_HASH, 1, is_byok=False, exclusive=False)
+    statement, _params, _types = reserve_key_statement(PARAM_TYPES, SYNTHETIC_HASH, 1, is_byok=False, exclusive=False)
     return {
         "generator": "scripts/fastpath/key_cap_vectors.py",
         "factor": FACTOR,

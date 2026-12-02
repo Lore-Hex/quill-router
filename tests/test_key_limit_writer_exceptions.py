@@ -736,9 +736,9 @@ def test_the_key_cap_vectors_scratch_table_is_in_memory_sqlite(monkeypatch: pyte
     monkeypatch.setattr(vectors._RowTransaction, "_run", run)
     transaction = vectors._RowTransaction(row)
     reserve = vectors.reserve_key
-    assert reserve(transaction, vectors.PARAM_TYPES, vectors.KEY_HASH, 85, is_byok=False, shard=0) == "accepted"
-    assert reserve(transaction, vectors.PARAM_TYPES, vectors.KEY_HASH, 86, is_byok=False, shard=0) == "insufficient"
-    assert reserve(vectors._RowTransaction(None), vectors.PARAM_TYPES, vectors.KEY_HASH, 1, is_byok=False,
+    assert reserve(transaction, vectors.PARAM_TYPES, vectors.SYNTHETIC_HASH, 85, is_byok=False, shard=0) == "accepted"
+    assert reserve(transaction, vectors.PARAM_TYPES, vectors.SYNTHETIC_HASH, 86, is_byok=False, shard=0) == "insufficient"
+    assert reserve(vectors._RowTransaction(None), vectors.PARAM_TYPES, vectors.SYNTHETIC_HASH, 1, is_byok=False,
                    shard=0) == "missing"
     assert len(statements) == 5 and all(names_table(sql) for sql in statements)
     assert sorted(len(written_columns(sql)) for sql in statements) == [0, 0, 1, 1, 1]
