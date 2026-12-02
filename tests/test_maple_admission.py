@@ -68,6 +68,7 @@ def test_control_plane_alias_does_not_admit_unqualified_fleet(monkeypatch, regio
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", qualified)
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "BEDROCK_RUNTIME_GATEWAY_REGIONS", qualified)
     monkeypatch.delenv("TR_SERVING_REGION", raising=False)
     monkeypatch.setenv("TR_PRIMARY_REGION", region)
@@ -122,18 +123,20 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 @pytest.mark.parametrize("origin,admitted", [
     (None, False), ("", False), ("unknown-region", False), ("southamerica-east1", False),
     ("eu-west-1", True), ("eu-west-3", True), ("uaenorth", True), ("australiaeast", True),
-    ("us-central1", True), ("aws-eu-west-3", True), ("azure-uaenorth", True),
+    ("us-central1", True), ("us-west1", True), ("us-east4", True), ("europe-west4", True),
+    ("aws-eu-west-3", True), ("azure-uaenorth", True),
 ])
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
-def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted, privacy):
+@pytest.mark.parametrize("model,native", [(MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo")])
+def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted, privacy, model, native):
     from fastapi import HTTPException
 
     from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
     from trusted_router.config import Settings
 
     request = CandidateRequest(
-        route_type="chat.completions", route_model_id=MAPLE_MODEL_ID,
-        routing_body={"model": MAPLE_MODEL_ID, "provider": {
+        route_type="chat.completions", route_model_id=model,
+        routing_body={"model": model, "provider": {
             "only": ["maple"], "allow_fallbacks": False, "min_privacy": privacy,
         }},
         body_region=origin,
@@ -148,12 +151,14 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted
     resolved = resolve_candidates(
         plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC),
     )
+    if model == "amazon/ergo":
+        admitted = origin in {"us-central1", "us-east4", "europe-west4", "us-west1"}
     assert bool(resolved.candidates) is admitted
     if admitted:
         assert len(resolved.candidates) == 1
         endpoint = resolved.candidates[0][1]
         assert (endpoint.provider, endpoint.upstream_id, endpoint.usage_type) == (
-            "maple", MAPLE_NATIVE_ID, "Credits",
+            "maple", native, "Credits",
         )
 
 

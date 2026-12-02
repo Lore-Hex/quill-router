@@ -291,10 +291,9 @@
       "id": "amazon/ergo",
       "upstream_id": "ergo",
       "context_length": 1048576,
-      "supports_tools": true,
-      "supports_reasoning": true,
-      "routable": false,
-      "routable_reason": "attested-enclave-qualification-pending",
+      "supports_tools": false,
+      "supports_reasoning": false,
+      "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 100000
@@ -302,7 +301,7 @@
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-02T16:28:27Z",
+  "generated_at": "2026-12-02T18:54:18Z",
   "price_scale": "microdollars_per_million",
   "model_count": 12
 }

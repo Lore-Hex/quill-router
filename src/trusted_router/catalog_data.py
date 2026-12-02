@@ -2531,11 +2531,11 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "The managed uncensored DeepSeek route uses Maple Transport V2 from "
-            "inside TrustedRouter's measured enclave. Each request verifies a "
-            "Nitro image against the gateway's production measurement policy. "
-            "The qualified route enforces the reviewed dedicated GPU worker "
-            "and immutable model weights. Unexpected measurements fail closed; "
+            "On qualified gateways, the managed uncensored DeepSeek and Amazon Ergo "
+            "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
+            "Each request verifies the Maple front against that model's measurement "
+            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
             "Account and billing metadata are separate from prompt/response content. "
