@@ -273,11 +273,36 @@
       "input_token_price_per_m": 450000,
       "output_token_price_per_m": 1500000,
       "cached_input_token_price_per_m": 50000
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "ergo",
+      "context_length": 1048576,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "routable": false,
+      "routable_reason": "attested-enclave-qualification-pending",
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 100000
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-02T00:36:40Z",
+  "generated_at": "2026-12-02T03:04:01Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 11
+  "model_count": 12
 }
