@@ -89,6 +89,8 @@ MISTRAL_LARGE_2512_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 MISTRAL_VOXTRAL_MINI_2602_RETIREMENT_AT = datetime(2027, 4, 30, 0, 0, tzinfo=UTC)
 # AI Studio redirects gemini-2.5-flash to 3.5 Flash-Lite on 1 Dec 2026 (date only).
 GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+# AI Studio redirects gemini-4-argon to gemini-4-carbon on 15 Dec 2026 (date only).
+GOOGLE_AI_STUDIO_GEMINI_4_ARGON_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
 # Lyceum redirects kimi-k2.7-code to kimi-k3 from 4 Nov 2026 (date only).
 LYCEUM_KIMI_K27_CODE_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # Friendli drops GLM-5.1 from its Model APIs at 00:00 UTC on 20 Nov 2026.
@@ -119,6 +121,9 @@ DEEPINFRA_GRANITE_42_8B_RETIREMENT_AT = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
 # notices arrived 2026-11-30 21:45 and 21:54 UTC, about two hours before the
 # cutover; the redirect makes 00:00 UTC the cutover, not a later refusal.
 DEEPINFRA_SAO10K_RETIREMENT_AT = datetime(2026, 12, 1, 0, 0, tzinfo=UTC)
+# DeepInfra deprecates microsoft/phi-4 on 31 Dec 2026 (date only, so 00:00
+# UTC) and then redirects it to google/gemma-4-26B-A4B-it under the old id.
+DEEPINFRA_PHI_4_RETIREMENT_AT = datetime(2026, 12, 31, 0, 0, tzinfo=UTC)
 # Boundless's November 24 notices stop serving 18 models on Thursday 26 Nov
 # 2026 at 23:59 UTC (the first named eight; the follow-up lists all 18).
 BOUNDLESS_NOV_26_RETIREMENT_AT = datetime(2026, 11, 26, 23, 59, tzinfo=UTC)
@@ -1473,6 +1478,21 @@ _RETIREMENTS = (
         effective_at=GOOGLE_AI_STUDIO_GEMINI_25_FLASH_RETIREMENT_AT,
         replacement_model_ids=("google/gemini-3.5-flash-lite",),
     ),
+    # AI Studio's December 1 notice deprecates gemini-4-argon on 15 December
+    # 2026 (date only, so 00:00 UTC). After that it is no longer a standalone
+    # model in the Gemini API or AI Studio: requests to the old id redirect to
+    # gemini-4-carbon and bill at Carbon rates, so a TR route claiming Argon
+    # would serve Carbon. Retire the old identity and quote the redirect
+    # target. Vertex's model versions page still lists gemini-4-argon with
+    # retirement "October 13, 2027 or later", so Vertex keeps serving, as do
+    # Atlas Cloud, GMI and ZRO.
+    _Retirement(
+        provider="google-ai-studio",
+        model_ids=frozenset({"google/gemini-4-argon"}),
+        upstream_ids=frozenset({"gemini-4-argon"}),
+        effective_at=GOOGLE_AI_STUDIO_GEMINI_4_ARGON_RETIREMENT_AT,
+        replacement_model_ids=("google/gemini-4-carbon",),
+    ),
     # Lyceum's November 3 notice answers moonshotai/kimi-k2.7-code with
     # moonshotai/kimi-k3 (at K3 prices) from 4 November 2026. Retire the old
     # identity rather than silently substitute weights and pricing.
@@ -1699,6 +1719,20 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"Sao10K/L3-8B-Lunaris-v1-Turbo"}),
         effective_at=DEEPINFRA_SAO10K_RETIREMENT_AT,
         replacement_model_ids=("meta-llama/meta-llama-3.1-8b-instruct-turbo",),
+    ),
+    # DeepInfra's December 1 notice: "Model microsoft/phi-4 is being
+    # deprecated on 2026-12-31" (date only, so 00:00 UTC). Inference keeps
+    # answering under the old id but is redirected to
+    # google/gemma-4-26B-A4B-it, so a TR route claiming Phi-4 would serve and
+    # bill Gemma 4. Retire DeepInfra's routes at the cutover instead of
+    # accepting the substitution and quote the redirect target's DeepInfra
+    # route as the replacement. No other provider serves microsoft/phi-4.
+    _Retirement(
+        provider="deepinfra",
+        model_ids=frozenset({"microsoft/phi-4"}),
+        upstream_ids=frozenset({"microsoft/phi-4"}),
+        effective_at=DEEPINFRA_PHI_4_RETIREMENT_AT,
+        replacement_model_ids=("google/gemma-4-26b-a4b-it",),
     ),
     # Boundless's November 24 notices: these 18 models stop serving on
     # Thursday 26 November 2026 at 23:59 UTC. The first notice named eight;

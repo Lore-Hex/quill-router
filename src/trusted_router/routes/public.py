@@ -1475,6 +1475,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def opencode_deepseek_docs() -> str:
         return public_page_html(settings, "docs/opencode-deepseek")
 
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")

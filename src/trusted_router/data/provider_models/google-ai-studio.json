@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Google AI Studio chat and image models that are available from the Gemini API before the OpenRouter snapshot catches up. Verified against Google Gemini /v1beta/models and direct countTokens/generateContent smoke.",
   "provider": "google-ai-studio",
   "source": "https://generativelanguage.googleapis.com/v1beta/models",
-  "generated_at": "2026-11-30T22:28:43Z",
+  "generated_at": "2026-12-02T00:36:40Z",
   "model_count": 47,
   "models": [
     {
@@ -1086,9 +1086,9 @@
       "routable": true,
       "canary_status_code": 200,
       "canary_verified_at": "2026-11-10T16:44:15Z",
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "Gemini 4 Argon",
@@ -1107,12 +1107,14 @@
       "status": 1,
       "id": "google/gemini-4-argon",
       "upstream_id": "gemini-4-argon",
+      "retirement_at": "2026-12-15T00:00:00Z",
+      "replacement_model_id": "google/gemini-4-carbon",
       "context_length": 1048576,
       "max_output_tokens": 32768,
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "Gemini Omni 1.2 Flash",

@@ -50,6 +50,10 @@ class Case:
 
 
 _CASES = [
+    Case("google-ai-studio", "google/gemini-4-argon", "gemini-4-argon",
+         datetime(2026, 12, 15, tzinfo=UTC), "google/gemini-4-carbon"),
+    Case("deepinfra", "microsoft/phi-4", "microsoft/phi-4",
+         datetime(2026, 12, 31, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
     Case("deepinfra", "sao10k/l3.1-70b-euryale-v2.2", "Sao10K/L3.1-70B-Euryale-v2.2",
          datetime(2026, 12, 1, tzinfo=UTC), "meta-llama/llama-3.3-70b-instruct-turbo"),
     Case("deepinfra", "sao10k/l3-8b-lunaris-v1-turbo", "Sao10K/L3-8B-Lunaris-v1-Turbo",

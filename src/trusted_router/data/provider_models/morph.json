@@ -4,6 +4,48 @@
   "price_scale": "microdollars_per_million",
   "models": [
     {
+      "display_name": "Amazon Ergo",
+      "title": "Amazon Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "morph-ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_parameters": [
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "stop",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "logprobs",
+        "top_logprobs",
+        "prompt_logprobs",
+        "tools",
+        "tool_choice",
+        "reasoning",
+        "include_reasoning",
+        "reasoning_effort"
+      ],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
+    },
+    {
       "display_name": "morph-dsv4flash",
       "title": "morph-dsv4flash",
       "model_type": "chat",
@@ -186,6 +228,6 @@
       "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-12-01T20:28:37Z",
-  "model_count": 9
+  "generated_at": "2026-12-02T00:36:40Z",
+  "model_count": 10
 }

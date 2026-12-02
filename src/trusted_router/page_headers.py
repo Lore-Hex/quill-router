@@ -118,6 +118,7 @@ SHORT_LINES: dict[str, str] = {
     "docs/opencode": "Connect a key, choose a model, and check the bill.",
     "llm-gateway-pricing": "Compare fees and reproduce a monthly bill.",
     "docs/opencode-deepseek": "Three routes, with keys and model selectors.",
+    "docs/deepseek-harness": "One custom provider, then pick a model or privacy pool.",
     "docs/cut-llm-api-costs": "Change the model, measure the saving.",
     "abliterated-deepseek": "Abliterated DeepSeek for cyberdefense via Maple's Confidential API.",
     "about": "The company, its legal identity, and checkable trust evidence.",
