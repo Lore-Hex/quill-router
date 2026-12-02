@@ -2053,21 +2053,117 @@
   background-size: 100% 60px;
 }
 
-:root main.guide-page > .guide-header + .marketing-split > .marketing-copy,
-:root main.guide-page > .guide-header + .panel + .marketing-split > .marketing-copy {
-  padding: 0 32px 0 0;
+/* Body sections: rules, not boxes. Every section sits on the page ground
+   at the column's left edge, with one 1.5px rule and the same gap between
+   sections. Tables keep their row rules; code panels stay Ink. */
+:root main.guide-page {
+  row-gap: 0;
+}
+
+:root main.guide-page > section:not(.public-hero, .compare-band) {
+  margin-top: 48px;
+  padding: 48px 0 0;
+  border: 0;
+  border-top: 1.5px solid var(--nyte-stone, #DEDAD0);
+  background: none;
+  box-shadow: none;
+}
+
+:root main.guide-page > .guide-header + section {
+  padding-top: 0;
+  border-top: 0;
+}
+
+:root main.guide-page > section .marketing-copy,
+:root main.guide-page > .quote-feature > div,
+:root main.guide-page > .panel > .panel-head,
+:root main.guide-page > .panel > .panel-body {
+  padding: 0;
   border: 0;
   background: none;
   box-shadow: none;
 }
 
-/* A note before the first block reads as an aside: a rule, not a box. */
-:root main.guide-page > .guide-header + .panel {
-  padding: 0 0 0 16px;
+:root main.guide-page > section > .marketing-copy {
+  padding-right: 32px;
+}
+
+:root main.guide-page > .panel > .panel-head {
+  margin-bottom: 20px;
+}
+
+/* Three-up cards: columns with a gap, no dividers. */
+:root main.guide-page > .marketing-grid {
+  gap: 40px;
+}
+
+:root main.guide-page > .marketing-grid > .marketing-card {
+  padding: 0;
   border: 0;
-  border-left: 3px solid var(--nyte-ink, currentColor);
   background: none;
   box-shadow: none;
+}
+
+/* Comparison tables: a heavier rule under the head, row rules, no frame. */
+:root main.guide-page > .compare-matrix .matrix-row > * {
+  background: none;
+}
+
+:root main.guide-page > .compare-matrix .matrix-row > :first-child {
+  padding-left: 0;
+}
+
+:root main.guide-page > .compare-matrix .matrix-head {
+  border-bottom: 2.5px solid var(--nyte-ink, currentColor);
+}
+
+/* Link lists: rows over rules instead of boxes inside a box. */
+:root main.guide-page .link-list li {
+  margin: 0;
+  padding: 16px 0;
+  border: 0;
+  border-bottom: 1.5px solid var(--nyte-stone, #DEDAD0);
+  background: none;
+  box-shadow: none;
+}
+
+/* Labels start on the column edge, like the text under them. */
+:root main.guide-page .eyebrow,
+:root main.guide-page .card-label {
+  padding-left: 0;
+}
+
+/* Tables and the catalog evidence: no white fill or head tint. Heads sit
+   over a 2.5px Ink rule; rows and cells keep their light rules. */
+:root main.guide-page .matrix-head,
+:root main.guide-page .seo-evidence-table-wrap,
+:root main.guide-page .seo-evidence-table-wrap th,
+:root main.guide-page .seo-evidence-stats > *,
+:root main.guide-page .seo-provider-strip > * {
+  background: none;
+}
+
+:root main.guide-page .seo-evidence-table-wrap th {
+  border-bottom: 2.5px solid var(--nyte-ink, currentColor);
+}
+
+:root main.guide-page .link-list li:first-child {
+  border-top: 0;
+}
+
+:root main.guide-page .link-list li:last-child {
+  border-bottom: 0;
+}
+
+/* Section heads with a note beside them line up at the top. */
+:root main.guide-page .seo-evidence-head {
+  align-items: start;
+}
+
+/* The free-tokens line lives in the closing band, under the page's only
+   orange button. The old notes beside body buttons repeat it. */
+:root main.guide-page > :not(.compare-band) .microcopy {
+  display: none;
 }
 
 /* Buttons in the body read as links, one row per group. The closing band
@@ -2125,9 +2221,21 @@
     background-size: 100% 40px;
   }
 
-  :root main.guide-page > .guide-header + .marketing-split > .marketing-copy,
-  :root main.guide-page > .guide-header + .panel + .marketing-split > .marketing-copy {
-    padding: 0;
+  :root main.guide-page > section:not(.public-hero, .compare-band) {
+    margin-top: 32px;
+    padding-top: 32px;
+  }
+
+  :root main.guide-page > .guide-header + section {
+    padding-top: 0;
+  }
+
+  :root main.guide-page > section > .marketing-copy {
+    padding-right: 0;
+  }
+
+  :root main.guide-page > .marketing-grid {
+    gap: 28px;
   }
   :root main.guide-page > .compare-band {
     margin-top: 32px;
