@@ -67,6 +67,18 @@ def group_entries(text: str) -> list[str]:
     return [line.strip() for line in match.group(1).splitlines() if line.strip()]
 
 
+GROUP_REFERENCES = ("quill-enclave-mig", "gateway_groups", "google_compute_region_instance_group.gateway")
+
+
+def others_naming_the_groups(files: dict[str, str]) -> set[str]:
+    """Files other than gateway_lb.tf that name the gateway groups, the map or the lookup."""
+    return {
+        name
+        for name, text in files.items()
+        if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in GROUP_REFERENCES)
+    }
+
+
 def health_sources(text: str) -> str:
     rule = resource(text, "google_compute_firewall", "gateway_health")
     match = re.search(r"^\s*source_ranges\s*=\s*(.+)$", rule, re.MULTILINE)
@@ -169,20 +181,22 @@ def test_the_backends_are_the_gateway_fleet() -> None:
 def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
     # A second backend service over the same groups, in any file, would bring
     # its own draining time, and the longest of a group's backend services is
-    # the one a rollout waits out. The groups are named here and nowhere else.
-    others = {
-        path.name
-        for path in sorted((ROOT / "infra").glob("*.tf"))
-        if path != GATEWAY_LB and "quill-enclave-mig" in uncommented(path.read_text(encoding="utf-8"))
-    }
-    assert others == set()
+    # the one a rollout waits out. The groups are named here and nowhere else:
+    # not by name, and not through this file's map or its lookup, which is how
+    # a second balancer over the same groups would naturally be written.
+    assert others_naming_the_groups(
+        {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
+    ) == set()
 
 
 def test_no_proxy_line_until_the_gateway_reads_one() -> None:
     # A PROXY line ahead of the ClientHello breaks every handshake against a
-    # gateway that does not parse it. Changing this value is step 2 of the
-    # design note and ships with the gateway release that reads the line;
-    # change this test in the same pull request, and say which release.
+    # gateway that does not parse it, so switching it on takes the dark path
+    # down until the gateway release that requires the line serves. That is
+    # the intended order (step 2 of the design note): the balancer writes the
+    # line BEFORE any gateway reads one, so a gateway never takes a caller's
+    # own bytes for it. Change this test in the pull request that switches it
+    # on, and never back to NONE while a release that reads lines serves.
     proxy = resource(source(), "google_compute_target_tcp_proxy", "gateway")
     assert re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE) == ["NONE"]
 
@@ -225,6 +239,17 @@ def test_the_checks_find_what_they_guard_against() -> None:
         'other = { name = "some-other-group", region = "us-central1" }',
     ]
     assert group_entries("locals {\n  gateway_groups = {}\n}\n") == []
+    second = 'resource "google_compute_region_backend_service" "x" {\n  for_each = %s\n}\n'
+    assert others_naming_the_groups(
+        {
+            "gateway_lb.tf": text,
+            "by_lookup.tf": second % "data.google_compute_region_instance_group.gateway",
+            "by_map.tf": second % "local.gateway_groups",
+            "by_name.tf": '  group = "regions/us-west1/instanceGroups/quill-enclave-mig-uswest1"\n',
+            "in_a_comment.tf": "# quill-enclave-mig-us is described in gateway_lb.tf\n",
+            "unrelated.tf": 'resource "google_compute_firewall" "y" {\n}\n',
+        }
+    ) == {"by_lookup.tf", "by_map.tf", "by_name.tf"}
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'

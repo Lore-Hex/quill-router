@@ -1,7 +1,7 @@
 # A load balancer and autoscaling for the GCP gateways
 
-Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`. Steps 2 to 5
-are planned here and not built.
+Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
+proven on 2026-12-02. Steps 2 to 5 are planned here and not built.
 
 ## Why
 
@@ -65,6 +65,16 @@ reports healthy, and a client that connects to the balancer's address with the
 API name (`--connect-ip` in `tools/verify-attestation.py`) gets a verified
 attestation and a served request.
 
+Proven on 2026-12-02 against the serving fleet. All eight gateways report
+healthy on the liveness check, the check that never passed in 2026-06. The
+verifier passed every binding through the balancer's address: the image
+digest, the live certificate, the TLS exporter channel binding (the direct
+evidence that TLS ends in the workload and not at the proxy), the caller's
+nonce and the debug status. An unauthenticated request got the gateway's own
+401. For its first few minutes the new listener accepted TCP and closed
+before the handshake while the backends already reported healthy; that is the
+balancer starting, not a fault.
+
 **Dark means unpublished, not unreachable.** The address is public, and
 whoever connects to it with an API server name is served, as they are today
 on any gateway's own public address. Until step 2, two things differ on this
@@ -95,12 +105,31 @@ address of the socket's peer, and refuses every sign-in from an address whose
 bucket is empty. Behind a proxy the peer is one of Google's proxy addresses,
 shared by many callers, so one caller with a bad key would lock out others.
 
-The gateway has to read the PROXY protocol v1 line the balancer can prepend,
-and only from a peer inside Google's proxy ranges: a caller on the Internet
-cannot use those source addresses, and a direct caller sends no such line. It
-has to accept a proxied connection with or without the line, so that the
-gateway release and the balancer's `proxy_header = "PROXY_V1"` switch can ship
-in either order. This is a change to the measured image.
+The gateway has to read the PROXY protocol v1 line the balancer can prepend.
+Two rules make that safe, and the second fixes an error in this note's first
+version, which asked for either order:
+
+- **Only from the balancer.** A line is read only from a peer inside Google's
+  proxy ranges. A caller on the Internet cannot use those source addresses,
+  and a direct caller's bytes are never read for a line.
+- **Required from the balancer, and the balancer writes first.** A gateway
+  that reads lines must never serve a proxied connection without one. While a
+  gateway reads lines and the balancer does not write them, the first bytes
+  of a proxied connection are the caller's own, and a caller could write a
+  line naming any address: its own choice of bucket, or someone else's to
+  empty. So the order is fixed:
+  1. `proxy_header = "PROXY_V1"` on the balancer, while it is dark. From then
+     on the balancer's line is the first thing on every proxied connection.
+     Today's gateways read it as a bad TLS record and close, so the dark path
+     stops working until the next step. Nothing depends on it.
+  2. The gateway release that requires the line from a proxy peer, and closes
+     a proxied connection that does not start with one.
+  3. The proof of step 1 again, now with callers' own addresses.
+
+  `proxy_header` must not go back to `NONE` while a release that reads lines
+  serves.
+
+This is a change to the measured image.
 
 ## Step 3: the deploy tooling and the reconciler
 
