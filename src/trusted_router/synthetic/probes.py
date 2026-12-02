@@ -1998,6 +1998,9 @@ def rotation_candidates(*, include_input_only: bool = True) -> dict[str, list[st
             continue
         if endpoint.usage_type != "Credits":
             continue
+        if (endpoint.provider, endpoint.model_id) == ("scaledown", "scaledown/toolcall"):
+            # This probe streams text. Toolcall needs functions and cannot stream.
+            continue
         if (
             not include_input_only
             and (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS

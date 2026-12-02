@@ -190,6 +190,7 @@ PROVIDER_SLUGS = [
     "nscale",
     "confidential_ai",
     "scaledown",
+    "scaledown_toolcall",
     "perplexity",
     "krea",
     "fal",
@@ -857,14 +858,15 @@ def _manifest_held_routes() -> dict[str, frozenset[str]]:
     """
     held: dict[str, set[str]] = {}
     for slug in PROVIDER_SLUGS:
-        manifest = getattr(_import_provider(slug), "MANIFEST_PATH", None)
+        module = _import_provider(slug)
+        manifest = getattr(module, "MANIFEST_PATH", None)
         if manifest is None:
             continue
         try:
             raw = json.loads(Path(manifest).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (slug,))
+        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (getattr(module, "MANIFEST_PROVIDER", slug),))
         if not isinstance(raw, dict) or raw.get("provider") not in provider_slugs:
             continue
         rows = raw.get("models")

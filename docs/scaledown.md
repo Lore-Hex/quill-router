@@ -59,3 +59,30 @@ hardware attestation or enclave-bound encrypted transport for this provider.
 The provider logo is vendored unchanged from
 `https://scaledown.ai/logo_actual.png`, the official homepage's favicon and
 social-image asset, retrieved 2026-09-09.
+
+## Toolcall
+
+`scaledown/toolcall` is separate from the four tasks above. It selects one of
+the functions you supply and returns arguments; your application executes it.
+Use non-streaming Chat Completions with text messages and function tools. The
+Credits price is **$0.05 per million input tokens and $0 for output**, with no
+per-call fee. Unlike the four tasks, Toolcall reports the provider's actual
+completion tokens, even though those tokens are free.
+
+```json
+{
+  "model": "scaledown/toolcall",
+  "provider": {"only": ["scaledown"], "allow_fallbacks": false},
+  "stream": false,
+  "messages": [{"role": "user", "content": "Select blue."}],
+  "tools": [{"type": "function", "function": {"name": "select_label",
+    "parameters": {"type": "object", "properties": {"label": {"type": "string"}},
+      "required": ["label"]}}}],
+  "tool_choice": "required"
+}
+```
+
+BYOK and parallel tool calls are not supported. Region eligibility is limited
+to the GCP gateway. The catalog refresh checks the
+[Toolcall API rate](https://docs.scaledown.ai/api-reference/toolcall-overview)
+and sends a tool-shaped canary independently of the legacy tasks.
