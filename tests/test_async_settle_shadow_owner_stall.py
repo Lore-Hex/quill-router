@@ -225,7 +225,9 @@ def publisher_idle(svc):
 
 
 def checkpoint(db):
-    return sum(row.version for (kind, _), row in db.rows.items() if kind == COUNTER_KIND)
+    # The publisher and observer can commit from other threads during this poll.
+    with db._commit_lock:
+        return sum(row.version for (kind, _), row in db.rows.items() if kind == COUNTER_KIND)
 
 
 @pytest.mark.parametrize('stage', ['claim', 'publication'])
