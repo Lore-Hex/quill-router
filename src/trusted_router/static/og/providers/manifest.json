@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -901,10 +901,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 19,
+    "model_count": 20,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 33,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

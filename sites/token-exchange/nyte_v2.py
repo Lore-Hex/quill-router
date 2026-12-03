@@ -523,6 +523,8 @@ def render_nyte(
         content = (SOURCE / body).read_text().replace("{{index_panel}}", index_panel())
     if page == "not-found":
         content = content.replace("{{band_ink}}", band_svg("band-ink.svg"))
+    if page == "proofofgeography":
+        content = content.replace("{{band_lime}}", band_svg("band-lime.svg"))
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))

@@ -358,7 +358,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     }
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
-                if (provider, model) in {
+                if provider == "lyber" or (provider, model) in {
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Baseten System One decisions (#2388): the adapter ships
@@ -561,6 +561,14 @@ def test_native_decision_origin_contract_is_byte_identical(
     serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
     case = {"model": "cloudflare/clef-flash", "route_type": "decide", "region": region}
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
+
+
+@pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
+def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
+    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
+    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
 def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog, tmp_path) -> None:
