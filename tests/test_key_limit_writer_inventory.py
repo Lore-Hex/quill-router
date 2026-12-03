@@ -257,6 +257,8 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.sql", "src/trusted_router/storage_postgres.py", "PostgresStore._release_key_hold_tx"): _COUNTER_DML,
     ("key_limit.sql", "src/trusted_router/storage_postgres.py",
      "PostgresStore.finalize_gateway_authorization.finalize"): _COUNTER_DML,
+    ("key_limit.sql", "src/trusted_router/storage_postgres.py",
+     "PostgresStore.finalize_gateway_authorization.finalize.book_external_usage"): _COUNTER_DML,
     ("key_limit.sql", "src/trusted_router/storage_postgres.py", "PostgresStore.reserve_key_limit.reserve"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('src/trusted_router/storage_postgres.py', 'PostgresStore.reserve_key_limit.reserve')]
     ),

@@ -305,6 +305,7 @@ var declared = map[string]field{
 	"route_failures":            {kind: kindStrList, optional: true},
 	"route_type":                {kind: kindStr, optional: true},
 	"inference_receipt":         {kind: kindBool, dflt: false},
+	"rampart_applied":           {kind: kindBool},
 	"additional_cost_reservation_microdollars": {kind: kindInt, dflt: json.Number("0"), bounded: true, min: 0,
 		max: 100_000_000},
 	"invocation_nonce": {kind: kindStr, optional: true, max: 64},
