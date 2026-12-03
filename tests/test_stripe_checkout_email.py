@@ -184,3 +184,47 @@ def test_oauth_fund_maps_stripe_email_rejection_to_400(client: TestClient) -> No
         )
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+
+
+def _payment_method_setup(client: TestClient, email: str) -> Any:
+    return client.post(
+        "/v1/billing/payment-methods/setup",
+        headers={"x-trustedrouter-user": email},
+    )
+
+
+@pytest.mark.parametrize("email", INVALID_ADDRESSES)
+def test_payment_method_setup_refuses_invalid_email_before_stripe(monkeypatch, email):
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(stripe.Customer, "create", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(stripe.checkout.Session, "create", lambda **kw: calls.append(kw))
+    with TestClient(_stripe_app()) as client:
+        response = _payment_method_setup(client, email)
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    ("param", "code"),
+    [("email", None), (None, "email_invalid"), (None, None)],
+)
+def test_payment_method_setup_maps_stripe_email_rejection_to_400(monkeypatch, param, code):
+    def create_customer(**kwargs: Any) -> Any:
+        raise stripe.InvalidRequestError("Invalid email address: buyer@example.com", param, code=code)
+
+    monkeypatch.setattr(stripe.Customer, "create", create_customer)
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        response = _payment_method_setup(client, "buyer@example.com")
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+
+
+def test_payment_method_setup_keeps_unrelated_customer_errors_as_500(monkeypatch):
+    def create_customer(**kwargs: Any) -> Any:
+        raise stripe.InvalidRequestError("No such tax rate", "tax_rate")
+
+    monkeypatch.setattr(stripe.Customer, "create", create_customer)
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        response = _payment_method_setup(client, "buyer@example.com")
+    assert response.status_code == 500, response.text
