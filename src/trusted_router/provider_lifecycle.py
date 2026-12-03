@@ -293,6 +293,15 @@ TENCENT_HY4_PROMOTION_END_AT = datetime(2027, 1, 1, tzinfo=_BEIJING_TIME).astime
 TENCENT_HY4_LIST_PRICE = ProviderPrice(834_000, 2_501_000, 42_000)
 TENCENT_HY4_PROMOTION_PRICE = ProviderPrice(417_000, 1_250_500, 21_000)
 
+# Midnight Pacific on December 1 and January 1 (both PST). The reviewed
+# Toolcall manifest keeps its list rate; only authorizations in this window change.
+SCALEDOWN_TOOLCALL_PROMOTION_START_AT = datetime(2026, 12, 1, 8, tzinfo=UTC)
+SCALEDOWN_TOOLCALL_PROMOTION_END_AT = datetime(2027, 1, 1, 8, tzinfo=UTC)
+
+
+def _toolcall_promotion(at: datetime) -> bool:
+    return SCALEDOWN_TOOLCALL_PROMOTION_START_AT <= at < SCALEDOWN_TOOLCALL_PROMOTION_END_AT
+
 
 def _tencent_period(at: datetime) -> str:
     local = at.astimezone(_BEIJING_TIME)
@@ -2715,6 +2724,15 @@ def provider_pricing_schedule(
     """Public timing metadata for a provider's variable token pricing."""
     effective_at = _effective_time(at)
 
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return {
+            "kind": "limited_time_discount", "timezone": "America/Los_Angeles",
+            "starts_at": SCALEDOWN_TOOLCALL_PROMOTION_START_AT.isoformat().replace("+00:00", "Z"),
+            "ends_at": SCALEDOWN_TOOLCALL_PROMOTION_END_AT.isoformat().replace("+00:00", "Z"),
+            "current_period": "promotion" if _toolcall_promotion(effective_at) else "list",
+            "discount_percent": 80, "rate_locked_at": "authorization",
+        }
+
     if provider_slug == "tencent" and model_id == "tencent/hy4":
         return {
             "kind": "limited_time_discount", "timezone": "Asia/Shanghai",
@@ -2829,6 +2847,8 @@ def provider_price_microdollars(
     early and makes the exact advertised transition deterministic.
     """
     effective_at = _effective_time(at)
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":
         return (
             TENCENT_HY4_PROMOTION_PRICE

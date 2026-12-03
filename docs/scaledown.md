@@ -65,8 +65,12 @@ social-image asset, retrieved 2026-09-09.
 `scaledown/toolcall` is separate from the four tasks above. It selects one of
 the functions you supply and returns arguments; your application executes it.
 Use non-streaming Chat Completions with text messages and function tools. The
-Credits price is **$0.05 per million input tokens and $0 for output**, with no
-per-call fee. Unlike the four tasks, Toolcall reports the provider's actual
+Credits price during [ScaleDown's December 2026 promotion](https://scaledown.ai/pricing/)
+is **$0.01 per million input tokens**, TrustedRouter's minimum token rate.
+At **12:00 a.m. Pacific on January 1, 2027** (08:00 UTC), the normal
+**$0.05 per million input tokens** resumes. The input rate is locked at
+authorization. **Output is free in both periods**, with no added per-call fee.
+Unlike the four tasks, Toolcall reports the provider's actual
 completion tokens, even though those tokens are free.
 
 ```json
