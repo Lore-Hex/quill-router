@@ -23,7 +23,13 @@ the global HTTPS load balancer and the Lightning funding site
 (`gateway_lb.tf`: an address, a TCP listener and proxy, a backend service over
 the four gateway groups, its health check and the firewall rule for the
 gateways' liveness port). That balancer is dark: no DNS name points at it; see
-`docs/design/gateway-load-balancer.md`.
+`docs/design/gateway-load-balancer.md`. It also owns the SES sending
+subdomains `notices.trustedrouter.com` (`ses_notices.tf`) and
+`auth.trustedrouter.com` and `account.trustedrouter.com` (`ses_auth.tf`):
+their identities, configuration sets with feedback and reputation
+destinations, and DKIM, MAIL FROM and DMARC records. The send-only IAM user's
+permission to send from them is operator-managed (see
+`docs/runbooks/ses-notices.md`).
 
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
