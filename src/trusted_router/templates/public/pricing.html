@@ -9,7 +9,7 @@
     <h1>{{ heading }}</h1>
     <p class="lead">{{ description }}</p>
     <div class="hero-actions">
-      <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+      <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
       <a class="btn" href="https://trust.trustedrouter.com">Verify gateway <span aria-hidden="true">→</span></a>
     </div>
     <p class="hero-free-note">{{ free_tokens_line() }}</p>
@@ -62,9 +62,14 @@
     <li>Metadata-only billing records — no prompt or output bodies stored</li>
     <li>Card, ACH bank, PayPal, and stablecoin checkout for prepaid credits</li>
   </ul>
-  <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
+  <button class="btn primary button button-primary" type="button" data-action="open-signin" data-signin-mode="signup">Get an API key</button>
 </section>
 
+<section class="pricing-section" id="api-comparison" aria-labelledby="api-comparison-title">
+  <h2 id="api-comparison-title">LLM API pricing comparison</h2>
+  <p>Compare real prices for any two models on the <a href="/compare/models">model comparison page</a>.</p>
+  <p>A cheap model that needs three tries can cost more than one that gets it right the first time. Test cheaper models with the <a href="/best-llm-for-coding">coding guide</a>.</p>
+</section>
 {% set minimum_charges_collapsed = true %}
 {% include "public/_minimum_charges.html" %}
 

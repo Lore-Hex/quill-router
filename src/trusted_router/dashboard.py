@@ -205,6 +205,12 @@ _MODEL_DISCOVERY_PRIORITY_INDEX = {
     model_id: index for index, model_id in enumerate(MODEL_DISCOVERY_PRIORITY)
 }
 SEO_CORE_PATHS: tuple[str, ...] = (
+    "/claude-vs-chatgpt",
+    "/gpt-vs-gemini",
+    "/gemini-vs-claude",
+    "/best-llm-for-coding",
+    "/coding-agent-api-keys",
+
     "/abliterated-deepseek",
     "/azure-openai-alternative",
     "/deepseek-api-privacy",
@@ -1438,6 +1444,81 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
+    "claude-vs-chatgpt": PublicPage(
+        template="public/seo_claude_vs_chatgpt.html",
+        title="Claude vs ChatGPT: Writing, Coding and API Choice",
+        description="Compare Claude and ChatGPT with a customer email, a coding task and a side-by-side checklist. Find the app or API model that fits your work.",
+        faq_items=(
+            (
+                "Is ChatGPT the same thing as GPT?",
+                "No. ChatGPT is an application; GPT models are also available through APIs. App tools, subscriptions and API features should be compared separately.",
+            ),
+            (
+                "Which is better for writing, Claude or ChatGPT?",
+                "Test the same brief and source material, then compare factual fidelity, tone and editing time. The better choice depends on your task, model version and workflow.",
+            ),
+        ),
+    ),
+    "gpt-vs-gemini": PublicPage(
+        template="public/seo_gpt_vs_gemini.html",
+        title="GPT vs Gemini for Everyday Use and API Work",
+        description="Compare GPT and Gemini for everyday work with a meeting recap, a document check and a multimodal task. See how app features and API costs affect your choice.",
+        faq_items=(
+            (
+                "Is GPT or Gemini better for everyday use?",
+                "Choose using your recurring tasks and the app features available in your plan. For API use, compare exact model versions and routes with a fixed task set.",
+            ),
+            (
+                "Does a Gemini or ChatGPT subscription cover TrustedRouter?",
+                "No. TrustedRouter API usage is billed from TrustedRouter credits, separately from any app subscription.",
+            ),
+        ),
+    ),
+    "gemini-vs-claude": PublicPage(
+        template="public/seo_gemini_vs_claude.html",
+        title="Gemini vs Claude: Compare Models for Your Workflow",
+        description="Compare Gemini and Claude for recordings, documents and code. Check native input support, try a transcript exercise and compare current API routes.",
+        faq_items=(
+            (
+                "Which has the biggest context window, Gemini or Claude?",
+                "Compare the context length on each model's page in the TrustedRouter catalog. Your prompt, the reply and any tool output all share that space.",
+            ),
+            (
+                "Can I compare Gemini, Claude and GPT together?",
+                "Yes. Use the same task set and separate scores for quality, latency, cost and route privacy rather than combining incompatible benchmark claims.",
+            ),
+        ),
+    ),
+    "best-llm-for-coding": PublicPage(
+        template="public/seo_best_llm_for_coding.html",
+        title="Best LLM for Coding: Compare Claude, GPT, DeepSeek and Kimi",
+        description="Find the best LLM for your coding workflow. Compare Claude, GPT, DeepSeek and Kimi on working patches, test results, review time and cost per accepted fix.",
+        faq_items=(
+            (
+                "What is the best AI model for coding right now?",
+                "It depends on your code. Give two or three models, such as Claude, GPT and DeepSeek, the same real bug, and keep the one whose fixes you use most often for the least money. One TrustedRouter key lets you switch between them without opening new accounts.",
+            ),
+            (
+                "Is the cheapest coding model always cheaper to use?",
+                "No. Extra attempts, long tool histories and human repair time can outweigh a low token price. Measure cost per accepted result.",
+            ),
+        ),
+    ),
+    "coding-agent-api-keys": PublicPage(
+        template="public/seo_coding_agent_api_keys.html",
+        title="Codex and Cursor API Keys: Model Gateway Setup",
+        description="Set up Codex and Cursor API keys, configure a Responses gateway for Codex and check which Cursor features use your provider key. Includes a first tool-call test.",
+        faq_items=(
+            (
+                "Does a ChatGPT subscription automatically pay for gateway usage?",
+                "No. TrustedRouter requests are billed from TrustedRouter credits, separately from a ChatGPT plan.",
+            ),
+            (
+                "Will a Cursor API key replace Tab completion?",
+                "Cursor documents custom API keys for chat models. Tab completion continues to use its built-in models; check current feature support for your version.",
+            ),
+        ),
+    ),
     "compare/openrouter": PublicPage(
         template="public/compare_openrouter.html",
         title="TrustedRouter Compared With OpenRouter",
@@ -1548,6 +1629,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "price per million. The guide works an example of 50 requests at current prices for the cheapest "
              "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
              "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
+            ("Can Claude Code use DeepSeek, GLM or Kimi through TrustedRouter?",
+             "Claude Code runs Claude models: set ANTHROPIC_MODEL to a listed Claude ID. For DeepSeek, GLM "
+             "or Kimi in a coding agent, connect OpenCode with the same TrustedRouter key."),
         ),
     ),
     "docs/opencode": PublicPage(
@@ -3509,6 +3593,7 @@ def public_page_html(
         extra_context=(
             (opencode_context() | gateway_cost_context())
             if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
+            else opencode_context() if page_key == "coding-agent-api-keys"
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
