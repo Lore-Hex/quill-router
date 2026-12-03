@@ -3224,6 +3224,17 @@
       ],
       "default_effort": "high"
     },
+    "~deepseek/deepseek-flash-latest:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "~deepseek/deepseek-pro-latest": {
       "mandatory": false,
       "default_enabled": false,
@@ -3383,7 +3394,7 @@
       ],
       "default_effort": "medium"
     },
-    "~recursive/flint-latest": {
+    "~recursive/flint-latest:free": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
@@ -3401,6 +3412,16 @@
       "default_effort": "high"
     },
     "~z-ai/glm-flash-latest": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-flash-latest:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [
