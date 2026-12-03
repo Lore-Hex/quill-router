@@ -11,8 +11,9 @@ Two layers. Before Stripe is called, a stored email that is not one bare
 addr-spec (the SES verification route's validator) is left out, so Stripe
 Checkout asks the payer for an address, exactly as it does for an account with
 no email. A usable address is sent unchanged, including one at a disposable
-domain: Stripe accepts it and Radar scores it. Then, as a backstop, Stripe's
-own refusal of the email we sent is mapped to 400. Every other ``InvalidRequestError`` keeps
+domain: where Stripe accepts it, Radar scores it, and where Stripe refuses it,
+the backstop below answers 400. That backstop maps Stripe's own refusal of the
+email we sent to 400. Every other ``InvalidRequestError`` keeps
 raising, so customer, currency, URL and configuration errors still surface as
 500s instead of being blamed on the user.
 
@@ -267,6 +268,8 @@ def test_checkout_configuration_errors_still_500(stripe_http, message, param, co
     ("Invalid email address: <x>", "payment_intent_data[receipt_email]", None),
     # Matches only as a prefix, never mid-message.
     ("Cannot use an invalid email address here", None, None),
+    # The refusal message with some other code and no param is not ours.
+    ("Invalid email address: <x>", None, "parameter_invalid_string"),
 ])
 def test_checkout_errors_that_are_not_our_email_refused_still_500(stripe_http, message, param, code):
     stripe_http.responses["/v1/checkout/sessions"] = (400, stripe_error_body(message, param, code))
