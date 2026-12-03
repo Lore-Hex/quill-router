@@ -12,7 +12,10 @@ How this hangs together:
 5. From then on, each bounce/complaint arrives as a `Notification` whose
    `Message` is the JSON SES feedback envelope. We parse the recipient
    email out and call `STORE.block_email_sending(...)` so the EmailService
-   skips future sends to that address.
+   skips future sends to that address. A permanent bounce of mail the
+   verification route sent also locks out the account that asked for it,
+   and bounces of verification codes feed the send breaker
+   (services/verification_send_guard.py).
 
 Signature verification is mandatory (see `sns_verify.py`). So is the topic:
 a signed message is acted on only when its TopicArn is in
@@ -35,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
+from trusted_router.services import verification_send_guard as send_guard
 from trusted_router.sns_verify import SnsVerificationError, verify_sns_message
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
@@ -166,6 +170,9 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             blocked_count = 0
         else:
             _log_feedback(kind, feedback, blocked_count)
+            # Counted once per delivered message, after the replay claim, so
+            # an SNS redelivery never counts a bounce twice.
+            await run_in_threadpool(_count_verification_bounce, kind, feedback, settings)
         return JSONResponse(
             {
                 "data": {
@@ -210,6 +217,12 @@ def _apply_feedback(
             recipients = []
         else:
             feedback_id = bounce.get("feedbackId") or _mail_message_id(feedback)
+            # A bounce SES calls Permanent, and not one SES raised itself for
+            # an address already on its suppression list (nothing was sent).
+            permanent = bool(
+                bounce_type and bounce_type.lower() == "permanent"
+                and bounce.get("bounceSubType") != send_guard.SUPPRESSED_BOUNCE_SUBTYPE
+            )
             for recipient in recipients:
                 email = recipient.get("emailAddress") if isinstance(recipient, dict) else None
                 if isinstance(email, str) and email:
@@ -221,6 +234,11 @@ def _apply_feedback(
                         **tags,
                     )
                     blocked_count += 1
+                    if permanent:
+                        # A verification send that bounced: its requester
+                        # gets no more codes for a day. Idempotent, and before
+                        # the replay claim, so a failed write is retried.
+                        send_guard.lock_out_requester(email, tags["mail_class"])
     elif kind in {"Complaint", "complaint"}:
         raw_complaint = feedback.get("complaint")
         complaint = raw_complaint if isinstance(raw_complaint, dict) else {}
@@ -240,6 +258,24 @@ def _apply_feedback(
     if emit_log:
         _log_feedback(kind, feedback, blocked_count)
     return blocked_count
+
+
+def _count_verification_bounce(kind: str, feedback: dict[str, Any], settings: Settings) -> None:
+    """Feed a permanent bounce of a verification code to the send breaker."""
+    if kind not in {"Bounce", "bounce"}:
+        return
+    raw_bounce = feedback.get("bounce")
+    bounce = raw_bounce if isinstance(raw_bounce, dict) else {}
+    if str(bounce.get("bounceType") or "").lower() != "permanent":
+        return
+    if bounce.get("bounceSubType") == send_guard.SUPPRESSED_BOUNCE_SUBTYPE:
+        return
+    if _mail_tags(feedback)["mail_class"] != send_guard.BREAKER_MAIL_CLASS:
+        return
+    try:
+        send_guard.count_verification_bounce(settings)
+    except Exception as exc:  # noqa: BLE001 - the feedback itself is already applied
+        log.warning("email_verify.breaker_count_failed error=%s", type(exc).__name__)
 
 
 def _log_feedback(kind: str, feedback: dict[str, Any], blocked_count: int) -> None:

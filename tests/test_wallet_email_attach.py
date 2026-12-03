@@ -368,11 +368,14 @@ def test_recipient_quota_spans_different_wallet_accounts(
     wallet_client: tuple[TestClient, User], mailbox: WalletMailbox,
 ) -> None:
     client, _ = wallet_client
-    for digit in "123456":
+    for network, digit in enumerate("123456"):
         user = STORE.create_wallet_user("0x" + digit * 40)
         raw, _ = STORE.create_auth_session(user_id=user.id, provider="metamask",
                                           label=user.wallet_address or "", ttl_seconds=3600, state="active")
-        client.cookies.clear()
+        # Each account from its own network: six accounts behind one client
+        # address would meet the per-client send cap first
+        # (tests/test_verification_send_guard.py), not the recipient quota.
+        client = TestClient(client.app, client=(f"198.18.{network}.1", 50000))
         client.cookies.set("tr_session", raw)
         response = client.post("/auth/wallet/email", data={"email": "Recipient@Example.com", "csrf_token": _csrf(client)})
         assert response.status_code == 200 and 'name="challenge"' in response.text

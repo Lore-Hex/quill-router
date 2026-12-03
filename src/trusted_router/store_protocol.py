@@ -1238,7 +1238,23 @@ class Store(Protocol):
         subject: str,
         limit: int,
         window_seconds: int,
+        now: datetime | None = ...,
     ) -> RateLimitHit: ...
+    # A short-lived value under (namespace, subject): one keyed write, one
+    # keyed read, gone once ttl_seconds pass. It lives beside the rate-limit
+    # counters, so Spanner's rate_limit retention removes it a day after.
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: datetime | None = ...,
+    ) -> None: ...
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: datetime | None = ...,
+    ) -> str | None: ...
 
 
 @runtime_checkable

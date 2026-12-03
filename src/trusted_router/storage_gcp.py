@@ -7306,6 +7306,24 @@ class SpannerStore(OperationalAnalyticsReads):
             now=now,
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        self.rate_limit_store.put_marker(
+            namespace=namespace, subject=subject, value=value, ttl_seconds=ttl_seconds, now=now,
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
     # Wallet/verification/email-block delegations. The actual logic lives in
     # storage_gcp_wallet_challenges / _verification_tokens / _email_blocks
     # so this module stays focused on the core ledger. Mirrors InMemoryStore.

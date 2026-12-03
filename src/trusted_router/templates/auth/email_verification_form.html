@@ -6,7 +6,9 @@
 <form method="post" action="/auth/verify-email/request">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <label for="verification-email">Email address</label>
-  <input type="email" id="verification-email" name="email" value="{{ email }}" required {% if not wallet %}readonly{% endif %} autocomplete="email">
+  <input type="email" id="verification-email" name="email" value="{{ email }}" required {% if not wallet %}readonly{% endif %} autocomplete="email">{% if turnstile_site_key %}
+  <div class="cf-turnstile" data-sitekey="{{ turnstile_site_key }}" data-action="{{ turnstile_action }}"></div>{% endif %}
   <button class="btn" type="submit">Send verification code</button>
-</form>
+</form>{% if turnstile_site_key %}
+<script src="{{ turnstile_script }}" async defer nonce="{{ csp_nonce() }}"></script>{% endif %}
 {% endblock %}

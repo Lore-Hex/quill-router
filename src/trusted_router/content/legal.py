@@ -38,6 +38,12 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "policy_url": "https://www.cloudflare.com/trust-hub/",
     },
     {
+        "name": "Cloudflare Turnstile",
+        "purpose": "Human check on the email verification form for wallet sign-ins, when it is switched on.",
+        "data_access": "Browser connection data and device signals the widget collects while the form is open. TrustedRouter's own check sends Cloudflare only the one-time token, never the visitor's IP address or email address. No API prompts or outputs.",
+        "policy_url": "https://www.cloudflare.com/privacypolicy/",
+    },
+    {
         "name": "Stripe",
         "purpose": "Card payments, stablecoin checkout, customer records, saved payment methods, invoices, and billing webhooks.",
         "data_access": "Billing identity and payment metadata. No prompt/output content.",
