@@ -1,4 +1,4 @@
-{"aliases":{"minimax/minimax-m3-1-flash":"minimax/minimax-m3.1-flash","z-ai/glm-5.3-flash-uncensored":"z-ai/glm-5-3-flash-uncensored"},"generator":"scripts/fastpath/model_alias_vectors.py",
+{"aliases":{"amazon-fmr/ergo":"amazon/ergo","minimax/minimax-m3-1-flash":"minimax/minimax-m3.1-flash","z-ai/glm-5.3-flash-uncensored":"z-ai/glm-5-3-flash-uncensored"},"generator":"scripts/fastpath/model_alias_vectors.py",
  "cases": [
   {"canonical":"","id":""},
   {"canonical":"/","id":"/"},
@@ -110,7 +110,7 @@
   {"canonical":"alibaba/wan-2.7:floor","id":"alibaba/wan-2.7:floor"},
   {"canonical":"alibaba/wan-2.7:free","id":"alibaba/wan-2.7:free"},
   {"canonical":"alibaba/wan-2.7:nitro","id":"alibaba/wan-2.7:nitro"},
-  {"canonical":"amazon-fmr/ergo","id":"amazon-fmr/ergo"},
+  {"canonical":"amazon/ergo","id":"amazon-fmr/ergo"},
   {"canonical":"amazon-fmr/ergo:floor","id":"amazon-fmr/ergo:floor"},
   {"canonical":"amazon-fmr/ergo:free","id":"amazon-fmr/ergo:free"},
   {"canonical":"amazon-fmr/ergo:nitro","id":"amazon-fmr/ergo:nitro"},

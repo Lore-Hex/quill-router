@@ -303,7 +303,7 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
     ) == (450_000, 50_000, 1_500_000)
 
 
-def test_qualifying_ergo_promotes_only_text_chat_and_does_not_release_other_workers(monkeypatch):
+def test_qualifying_ergo_promotes_text_and_tools_only_on_its_own_worker(monkeypatch):
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset({"us-central1"}))
@@ -311,7 +311,9 @@ def test_qualifying_ergo_promotes_only_text_chat_and_does_not_release_other_work
     assert {model for model, row in rows.items() if row["routable"]} == {maple.MODEL_ID, "amazon/ergo"}
     ergo = rows["amazon/ergo"]
     assert ergo["upstream_id"] == "ergo" and ergo["endpoints"] == ["chat/completions"]
-    assert ergo["input_modalities"] == ["text"] and not ergo["supports_tools"] and not ergo["supports_reasoning"]
+    assert ergo["input_modalities"] == ["text"] and ergo["supports_tools"] and not ergo["supports_reasoning"]
+    assert ergo["supported_parameters"] == ["tools", "tool_choice"]
+    assert not rows[maple.MODEL_ID]["supports_tools"]
 
 
 INKLING_PRICE = ModelPrice(450_000, 1_500_000, prompt_cached_micro_per_m=50_000)

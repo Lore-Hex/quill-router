@@ -5,11 +5,13 @@ from collections.abc import Iterable
 from typing import Any
 
 _OPENROUTER_MODEL_ID_ALIASES = {
+    "amazon-fmr/ergo": "amazon/ergo",
     # Published from Mistral's native catalog before OpenRouter listed it.
     "mistralai/mistral-large-4-0": "mistralai/mistral-large-4",
 }
 
 _ROUTER_MODEL_ID_ALIASES = {
+    "amazon-fmr/ergo": "amazon/ergo",
     "minimax/minimax-m3-1-flash": "minimax/minimax-m3.1-flash",
     "z-ai/glm-5.3-flash-uncensored": "z-ai/glm-5-3-flash-uncensored",
 }
