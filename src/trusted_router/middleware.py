@@ -454,8 +454,14 @@ CSP_SCRIPT_ORIGINS = (
 )
 
 
-def content_security_policy(nonce: str) -> str:
+def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) -> str:
     """Build the policy for one request.
+
+    ``extra_origins`` join script-src and frame-src for one response only. A
+    route that renders a third-party widget sets this header itself (the
+    middleware below only fills it in when absent), so the origin is allowed
+    on that page and nowhere else; the Turnstile check on the email form is
+    the one such page (services/turnstile.py).
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline
@@ -467,17 +473,18 @@ def content_security_policy(nonce: str) -> str:
     change with no security payoff next to script-src, so it is not bundled
     here. Said plainly rather than left looking like an oversight.
     """
+    extra = "".join(f" {origin}" for origin in extra_origins)
     return "; ".join(
         (
             "default-src 'self'",
-            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS),
+            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS) + extra,
             "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: https:",
             "font-src 'self' data:",
             "connect-src 'self' https://api.trustedrouter.com "
             "https://trust.trustedrouter.com https://status.trustedrouter.com",
             "frame-src 'self' https://checkoutshopper-live.cdn.adyen.com "
-            "https://checkoutshopper-test.cdn.adyen.com",
+            "https://checkoutshopper-test.cdn.adyen.com" + extra,
             "frame-ancestors 'self'",
             "base-uri 'self'",
             "form-action 'self'",

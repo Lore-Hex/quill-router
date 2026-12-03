@@ -227,6 +227,22 @@ def fresh_routing_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def offline_mail_domains() -> Iterator[None]:
+    """No test asks real DNS whether a domain takes mail: every domain has an
+    MX record, and the cache starts empty. Tests of the check itself install
+    their own lookup (tests/test_mail_domain.py)."""
+    from trusted_router.services import mail_domain
+
+    mail_domain.set_mail_domain_checker(
+        mail_domain.MailDomainChecker(
+            lambda _name, rdtype, _timeout: ("10 mx.mail.test.",) if rdtype == "MX" else (),
+        )
+    )
+    yield
+    mail_domain.set_mail_domain_checker(None)
+
+
+@pytest.fixture(autouse=True)
 def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pre-credit every workspace created during a test with starter credit.
 

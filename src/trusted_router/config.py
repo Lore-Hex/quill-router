@@ -317,6 +317,7 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "twilio_account_sid": frozenset({"control"}),
     "twilio_auth_token": frozenset({"control"}),
     "twilio_api_key_secret": frozenset({"control"}),
+    "turnstile_secret_key": frozenset({"control"}),
     "aws_access_key_id": frozenset({"control", "actions"}),
     "aws_secret_access_key": frozenset({"control", "actions"}),
     "synthetic_monitor_api_key": frozenset({"internal", "observer"}),
@@ -961,6 +962,38 @@ class Settings(BaseSettings):
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
     # Falls back to ses_from_email when unset so the lead never silently drops.
     partner_inquiry_email: str | None = None
+    # Email verification sends (routes/email_verify.py and
+    # services/verification_send_guard.py). Every send leaves from the one SES
+    # account, so hard bounces from codes sent to made-up addresses count
+    # against receipts and alerts too.
+    # The service's own mail and product domains, comma-separated. No customer
+    # verifies an address at one of them or at a subdomain of one (support,
+    # alerts and notices mail all lives under them), so a code is never sent
+    # there. Addresses listed in the allowlist below (operator test accounts)
+    # are the only exception.
+    email_verify_own_domains: str = (
+        "trustedrouter.com,quillrouter.com,nytokenexchange.com,allyrouter.com,uptimerouter.com"
+    )
+    email_verify_own_domain_allowlist: str = ""
+    # Code sends per hour per client address and per client network (IPv4 /24,
+    # IPv6 /48). Counted only when the surface knows the client address
+    # (rate_limit_client_ip_mode=edge_header, or the peer in local/test).
+    email_verify_sends_per_ip_per_hour: int = Field(default=5, ge=1)
+    email_verify_sends_per_network_per_hour: int = Field(default=20, ge=1)
+    # Code sends per clock hour across the whole service. Organic volume is a
+    # handful a day, so this only binds during abuse.
+    email_verify_sends_per_hour: int = Field(default=60, ge=1)
+    # Permanent bounces of verification codes in one clock hour that pause
+    # sends for an hour to accounts with no sign of payment or verification.
+    email_verify_bounce_breaker_threshold: int = Field(default=5, ge=1)
+    # Cloudflare Turnstile human check before a wallet session can make the
+    # service send a verification code (services/turnstile.py). Off until a
+    # widget exists. "enforce" needs both keys, or these settings refuse to
+    # load: a missing key never quietly lets requests through. The site key
+    # is public (it is in the page); the secret comes from Secret Manager.
+    turnstile_mode: Literal["off", "enforce"] = "off"
+    turnstile_site_key: str = ""
+    turnstile_secret_key: str | None = Field(default=None, repr=False)
     # Durable post-signup activation reminders. Zero keeps the in-process
     # worker disabled in local/test environments. Production runs one bounded
     # pass per minute; an atomic milestone claim prevents duplicate sends when
@@ -1755,6 +1788,18 @@ class Settings(BaseSettings):
         if mode not in {"off", "observe", "act"}:
             raise ValueError("TR_REMEDIATOR_MODE must be one of: off, observe, act")
         return mode
+
+    @model_validator(mode="after")
+    def turnstile_enforce_has_keys(self) -> Settings:
+        # Refuse to start rather than serve a check that cannot pass or,
+        # worse, one that is skipped because a key is missing.
+        if self.turnstile_mode == "enforce" and not (
+            self.turnstile_site_key.strip() and (self.turnstile_secret_key or "").strip()
+        ):
+            raise ValueError(
+                "TR_TURNSTILE_MODE=enforce requires TR_TURNSTILE_SITE_KEY and TR_TURNSTILE_SECRET_KEY"
+            )
+        return self
 
     @model_validator(mode="after")
     def drain_budget_within_lease(self) -> Settings:

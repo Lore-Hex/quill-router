@@ -210,6 +210,7 @@ from trusted_router.storage_postgres_group_buy import PostgresBedrockGroupBuy
 from trusted_router.storage_postgres_operational_analytics_outbox import (
     PostgresOperationalAnalyticsOutbox,
 )
+from trusted_router.storage_rate_limits import marker_entity_id, marker_row, marker_value
 from trusted_router.storage_video_jobs import (
     VIDEO_CONTENT_RETENTION_SECONDS,
     VIDEO_SUBMISSION_TIMEOUT_SECONDS,
@@ -8372,6 +8373,28 @@ class PostgresStore(OperationalAnalyticsReads):
             reset_at=reset_at.isoformat().replace("+00:00", "Z"),
             retry_after_seconds=max(reset_epoch - epoch, 1),
         )
+
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        # One keyed upsert per subject, overwritten in place like the counters.
+        row = marker_row(value, ttl_seconds, now or utcnow())
+        entity_id = marker_entity_id(namespace, subject)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(conn, "rate_limit", entity_id, row),
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        row = self._read_entity("rate_limit", marker_entity_id(namespace, subject), dict)
+        return marker_value(row, now or utcnow())
 
 
 def _dataclass_from_json(raw: Any, cls: type[T]) -> T:

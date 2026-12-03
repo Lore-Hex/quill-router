@@ -13,8 +13,12 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from trusted_router.acquisition import request_attribution
 from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep, set_session_cookie
 from trusted_router.billing_policy import WALLET_EMAIL_ATTACH_PATH
+from trusted_router.config import Settings
 from trusted_router.errors import api_error
+from trusted_router.middleware import content_security_policy, current_csp_nonce
 from trusted_router.request_limits import fingerprint_subject, rate_limit_headers
+from trusted_router.services import turnstile
+from trusted_router.services import verification_send_guard as send_guard
 from trusted_router.services.email import (
     EmailAddressRejected,
     build_email_in_use_notice,
@@ -64,14 +68,14 @@ def _eligible_address(session: AuthSession, user: User, email: str) -> bool:
 
 def register_email_verify_routes(router: APIRouter) -> None:
     @router.get(VERIFY_PATH)
-    def verify_email(request: Request, token: str | None = None) -> Response:
+    def verify_email(request: Request, settings: SettingsDep, token: str | None = None) -> Response:
         if token is not None:
             return _retired_link()
-        return _start_form(*_require_session(request))
+        return _start_form(*_require_session(request), settings)
 
     @router.get(WALLET_EMAIL_ATTACH_PATH, dependencies=[Depends(_wallet_only)])
-    def wallet_email_form(account: AccountDep) -> Response:
-        return _start_form(*account)
+    def wallet_email_form(account: AccountDep, settings: SettingsDep) -> Response:
+        return _start_form(*account, settings)
 
     @router.post(VERIFY_PATH + "/request")
     @router.post(WALLET_EMAIL_ATTACH_PATH, dependencies=[Depends(_wallet_only)])
@@ -79,13 +83,25 @@ def register_email_verify_routes(router: APIRouter) -> None:
         request: Request, account: AccountDep, settings: SettingsDep,
         email: str = Form(..., min_length=3, max_length=320),
         csrf_token: str = Form("", max_length=128),
+        turnstile_token: str = Form("", alias=turnstile.RESPONSE_FIELD, max_length=4096),
     ) -> Response:
         session, user = account
         if not _valid_attach_csrf(session, csrf_token):
-            return HTMLResponse(
-                _form_page(session=session, user=user, error="This form expired. Try again."),
-                status_code=403,
-            )
+            return _form_response(session, user, settings, error="This form expired. Try again.", status_code=403)
+        # Before any address check, count or send: a failed check costs
+        # nothing and says nothing about the address.
+        if turnstile.challenged(settings, session):
+            verdict = turnstile.verify(turnstile_token, settings)
+            if verdict is turnstile.Verdict.UNAVAILABLE:
+                return _form_response(
+                    session, user, settings,
+                    error="We could not run the human check. Try again in a minute.", status_code=503,
+                )
+            if verdict is not turnstile.Verdict.PASSED:
+                return _form_response(
+                    session, user, settings,
+                    error="Complete the human check, then send the code again.", status_code=403,
+                )
         if _has_verified_email(user):
             return _already_verified_response(session)
         email_normalized = email.strip().lower()
@@ -94,20 +110,32 @@ def register_email_verify_routes(router: APIRouter) -> None:
             or sendable_address(email_normalized) is None
             or is_disposable_email(email_normalized)
         ):
-            return _invalid_address_page(session, user)
+            return _invalid_address_page(session, user, settings)
+        # The service's own domains, and domains that cannot receive mail,
+        # get the same page as any other unusable address, counting nothing.
+        refusal = send_guard.address_refusal(email_normalized, settings)
+        if refusal is not None:
+            send_guard.log_refusal(refusal)
+            return _invalid_address_page(session, user, settings)
+        now = send_guard.current_time()
+        source = send_guard.client_source(request, settings)
+        # A bounce lockout or the open breaker answers like any spent cap.
+        refusal = send_guard.account_refusal(session, user, source, now)
+        if refusal is not None:
+            send_guard.log_refusal(refusal)
+            return _too_many_sends_page(session, user, settings)
         # Counted before the ownership check, so a taken address costs the
-        # same send as a free one and the cap cannot tell them apart.
+        # same send as a free one and the cap cannot tell them apart. The
+        # per-client, per-network and service-wide caps below are too.
         if not STORE.hit_rate_limit(
             namespace="email_verify_send_user", subject=fingerprint_subject(user.id),
             limit=_SENDS_PER_HOUR, window_seconds=3600,
         ).allowed:
-            return HTMLResponse(
-                _form_page(
-                    session=session, user=user,
-                    error="Too many verification emails. Try again in an hour.",
-                ),
-                status_code=429,
-            )
+            return _too_many_sends_page(session, user, settings)
+        refusal = send_guard.budget_refusal(source, settings, now)
+        if refusal is not None:
+            send_guard.log_refusal(refusal)
+            return _too_many_sends_page(session, user, settings)
 
         # Recent requests by other accounts must not be visible to the requester.
         destination = STORE.hit_rate_limit(
@@ -146,15 +174,15 @@ def register_email_verify_routes(router: APIRouter) -> None:
         try:
             sent = get_email_service(settings).send(message)
         except EmailAddressRejected:
-            return _invalid_address_page(session, user)
+            return _invalid_address_page(session, user, settings)
         if not sent:
-            return HTMLResponse(
-                _form_page(
-                    session=session, user=user,
-                    error="We could not send a verification email. Try again later.",
-                ),
-                status_code=503,
+            return _form_response(
+                session, user, settings,
+                error="We could not send a verification email. Try again later.", status_code=503,
             )
+        # Both the code and the in-use notice: a permanent bounce of either
+        # locks out whoever asked (routes/ses_notifications.py).
+        send_guard.record_send(email_normalized, user.id, source, now)
         return _code_form(session, email_normalized, challenge)
 
     @router.get(WALLET_EMAIL_VERIFY_PATH)
@@ -172,7 +200,7 @@ def register_email_verify_routes(router: APIRouter) -> None:
     ) -> Response:
         session, user = account
         if not _valid_attach_csrf(session, csrf_token):
-            return HTMLResponse(_form_page(session=session, user=user, error="This form expired. Try again."), status_code=403)
+            return _form_response(session, user, settings, error="This form expired. Try again.", status_code=403)
         email_normalized = email.strip().lower()
         quota = STORE.hit_rate_limit(
             namespace="email_verify_attempt", subject=fingerprint_subject(user.id),
@@ -233,10 +261,12 @@ def _retired_link() -> HTMLResponse:
     )
 
 
-def _start_form(session: AuthSession, user: User) -> Response:
+def _start_form(session: AuthSession, user: User, settings: Settings) -> Response:
     if _has_verified_email(user):
         return _already_verified_response(session)
-    return HTMLResponse(_form_page(session=session, user=user, error=None), headers={"Cache-Control": "no-store"})
+    response = _form_response(session, user, settings)
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 def _has_verified_email(user: User) -> bool:
@@ -276,22 +306,44 @@ def _code_purpose(session: AuthSession, email: str, code: str) -> str:
     return f"email_verify_code:{digest}"
 
 
-def _invalid_address_page(session: AuthSession, user: User) -> HTMLResponse:
-    return HTMLResponse(
-        _form_page(session=session, user=user, error="Enter a valid, non-disposable email address."),
-        status_code=400,
+def _invalid_address_page(session: AuthSession, user: User, settings: Settings) -> HTMLResponse:
+    return _form_response(
+        session, user, settings, error="Enter a valid, non-disposable email address.", status_code=400,
     )
 
 
-def _form_page(*, session: AuthSession, user: User, error: str | None) -> str:
-    return render_template(
+def _too_many_sends_page(session: AuthSession, user: User, settings: Settings) -> HTMLResponse:
+    # One page for every send cap, lockout and the breaker alike.
+    return _form_response(
+        session, user, settings, error="Too many verification emails. Try again in an hour.", status_code=429,
+    )
+
+
+def _form_response(
+    session: AuthSession, user: User, settings: Settings,
+    *, error: str | None = None, status_code: int = 200,
+) -> HTMLResponse:
+    """The request form. For a session the human check applies to, it carries
+    the Turnstile widget, and this response alone allows its origin in the
+    content security policy."""
+    widget = turnstile.challenged(settings, session)
+    page = render_template(
         "auth/email_verification_form.html",
         page_title="Verify your email",
         wallet=session.label if session.provider == "metamask" else None,
         email=user.email or "",
         csrf_token=_attach_csrf_token(session),
         error=error,
+        turnstile_site_key=settings.turnstile_site_key if widget else "",
+        turnstile_action=turnstile.ACTION,
+        turnstile_script=turnstile.SCRIPT_URL,
     )
+    response = HTMLResponse(page, status_code=status_code)
+    if widget:
+        response.headers["Content-Security-Policy-Report-Only"] = content_security_policy(
+            current_csp_nonce(), extra_origins=(turnstile.ORIGIN,),
+        )
+    return response
 
 
 def _conflict_page(message: str) -> str:

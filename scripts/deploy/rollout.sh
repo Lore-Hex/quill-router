@@ -238,6 +238,11 @@ add_secret_env_if_exists "TR_VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 add_secret_env_if_exists \
   "TR_VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile secret for the wallet email-verification human check.
+# Bound through the optional helper, so a deploy never fails on it; read
+# through the runtime account's project-level secret accessor role, and
+# unused while TR_TURNSTILE_MODE below is off.
+add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"
 add_secret_env_if_exists "TR_TWILIO_ACCOUNT_SID" "trustedrouter-twilio-account-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SID" "trustedrouter-twilio-api-key-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SECRET" "trustedrouter-twilio-api-key-secret"
@@ -585,6 +590,13 @@ ENV_VARS=(
   # holds still settle, because settle does not read this flag.
   "TR_USER_MODELS_DISPATCH_ENABLED=false"
   "TR_VERIFF_BASE_URL=https://stationapi.veriff.com"
+  # Turnstile human check on wallet email-verification requests. The widget
+  # (managed mode) and its secret, trustedrouter-turnstile-secret, exist; the
+  # site key is public. Off until a real wallet sign-up has been tried by
+  # hand on this deploy; turning it on is this one line set to enforce.
+  # Enforce without both keys refuses to start.
+  "TR_TURNSTILE_MODE=off"
+  "TR_TURNSTILE_SITE_KEY=0x4AAAAAAGdYmybjI4WSNJeh"
   "TR_TELNYX_FROM_NUMBER=+17869471547"
   "TR_TELNYX_TEXML_ACCOUNT_ID=1eea716a-02e0-4d4f-96fa-36d1f556edca"
   "TR_TELNYX_TEXML_APPLICATION_ID=3026758434193146987"
