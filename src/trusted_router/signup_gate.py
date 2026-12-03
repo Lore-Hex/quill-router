@@ -55,6 +55,8 @@ LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     "burnermail.io",
     "mailtemp.net",
     "spamgourmet.com",
+    "spamgourmet.net",
+    "spamgourmet.org",
     # Alias forwarders the same campaign probed. They mint unlimited
     # addresses on demand, so they are treated as disposable too: new
     # accounts, verification codes and PayPal top-ups refuse them. Each
@@ -67,6 +69,10 @@ LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     "simplelogin.fr",
     "aleeas.com",
     "slmail.me",
+    "silomails.com",
+    "8alias.com",
+    "8shield.net",
+    "dralias.com",
     "33mail.com",
 })
 

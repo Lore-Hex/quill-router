@@ -98,6 +98,12 @@ def test_vendored_list_loads_and_carries_local_additions() -> None:
     ("alias@simplelogin.co", True),
     ("alias@aleeas.com", True),
     ("alias@slmail.me", True),
+    ("alias@dralias.com", True),
+    ("alias@spamgourmet.org", True),
+    ("alias@simplelogin.com", True),
+    ("x@temp-mail.io", True),
+    ("x@tempmail.dev", True),
+    ("x@fakermail.com", True),
     ("alias@user.33mail.com", True),
     # Forwarders the campaign did not use are not listed.
     ("alias@mozmail.com", False),
