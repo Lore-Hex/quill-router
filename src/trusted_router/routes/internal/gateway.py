@@ -3197,7 +3197,7 @@ def _authorization_endpoint_candidates(
         ):
             privacy_excluded = True
             continue
-        model = MODELS.get(endpoint.model_id)
+        model = _model_for_authorized_endpoint(endpoint)
         if model is None:
             continue
         if not endpoint_supports_input_modalities(endpoint, input_modalities):
@@ -4503,7 +4503,7 @@ def _settle_gateway_authorization(
     model = (
         user_model_pair[0]
         if user_model_pair is not None
-        else MODELS.get(selected_endpoint.model_id)
+        else _model_for_authorized_endpoint(selected_endpoint)
     )
     if model is None:
         raise api_error(500, "Authorized model is no longer configured", ErrorType.INTERNAL_ERROR)
@@ -6448,6 +6448,20 @@ def _select_authorized_endpoint(
     return default_endpoint_for_model(model) if model is not None else None
 
 
+_PRE_RENAME_ERGO_ENDPOINTS = {
+    f"amazon-fmr/ergo@{suffix}": f"amazon/ergo@{suffix}"
+    for suffix in ("chutes/prepaid", "chutes/byok", "io-net/prepaid")
+}
+
+
+def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
+    # Keep the original receipt identity on an existing hold, without adding
+    # the old model to the catalog or minting new holds under retired IDs.
+    if endpoint.id in _PRE_RENAME_ERGO_ENDPOINTS and (model := MODELS.get("amazon/ergo")):
+        return replace(model, id=endpoint.model_id)
+    return MODELS.get(endpoint.model_id)
+
+
 def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     endpoint = endpoint_for_id(endpoint_id)
     if endpoint is not None:
@@ -6465,6 +6479,10 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     ) or CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.get(endpoint_id)
     if held_endpoint is not None:
         return held_endpoint
+
+    if canonical := _PRE_RENAME_ERGO_ENDPOINTS.get(endpoint_id):
+        route = endpoint_for_id(canonical)
+        return replace(route, id=endpoint_id, model_id="amazon-fmr/ergo") if route is not None else None
 
     model_id, separator, usage_suffix = endpoint_id.partition("@gemini/")
     if not separator or usage_suffix not in {"prepaid", "byok"}:

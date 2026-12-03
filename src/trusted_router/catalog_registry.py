@@ -1816,6 +1816,10 @@ for _video_model_id in frozenset(_VIDEO_MODELS) - _routed_model_ids:
         )
 _settle_deepseek_v4_pro_0423_leaf(_DEEPSEEK_V4_PRO_0423_HOST_WINDOWS)
 
+# Stock Ergo's public name must not depend on which native manifest was read first.
+if "amazon/ergo" in MODELS:
+    MODELS["amazon/ergo"] = replace(MODELS["amazon/ergo"], name="Amazon Ergo")
+
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
 apply_gateway_admission_holds(MODELS, MODEL_ENDPOINTS)

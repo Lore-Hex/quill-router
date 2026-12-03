@@ -265,12 +265,16 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
                 "routable_reason": "attested-enclave-qualification-pending",
             }
             # Vendor capabilities are not proof of TR's encrypted adapter or
-            # downstream privacy. Existing qualified scope remains text-only.
+            # downstream privacy. Advertise only the measured adapter's scope.
             if native in {NATIVE_ID, MAPLE_ERGO_NATIVE_ID} and maple_gateway_regions(canonical):
                 row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
                 row.pop("routable_reason")
                 if not row["routable"]:
                     row["routable_reason"] = "attested-enclave-rollout-pending"
+                if native == MAPLE_ERGO_NATIVE_ID:
+                    tools = values.get("tool calls")
+                    row["supports_tools"] = bool(row["routable"] and tools and tools.get_text(strip=True) == "Yes")
+                    row["supported_parameters"] = ["tools", "tool_choice"] if row["supports_tools"] else []
             else:
                 flags: dict[str, bool] = {}
                 for field in ("thinking", "image input", "tool calls"):

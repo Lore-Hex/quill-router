@@ -203,5 +203,17 @@ For `amazon/ergo` (native `ergo`),
 Maple's [reviewable adapter](https://github.com/MaplePrivacyLabs/Maple/blob/693d4a20e2d516140a6de2d2194822b86a90b7f9/services/opensecret/src/maple_inference.rs)
 pins i03 to [inference-ergo v0.2.0](https://github.com/MaplePrivacyLabs/inference-ergo/releases/tag/v0.2.0).
 Catalog discovery records its advertised 1,048,576-token context, text-only
-inputs and USD/M rates (1.00 input, 0.10 cached input, 3.00 output). This
-does not establish that the measured TR gateway can serve or verify it.
+inputs and USD/M rates (1.00 input, 0.10 cached input, 3.00 output).
+
+Ergo's managed Transport V2 route is qualified separately from DeepSeek.
+The pinned i03 worker can select a function automatically and accept its
+result on a subsequent turn. For a named function it can return a call ID
+and complete arguments with a native finish reason of `stop`. The gateway
+must expose this as `tool_calls` only after validating the call and completing
+the authenticated stream. Deploy that adapter to the admitted Ergo regions
+before publishing `tools` and `tool_choice`. This is not qualification for
+parallel tool calls, images, BYOK, or other Maple models.
+
+`amazon/ergo` is the canonical stock model across providers. The legacy
+`amazon-fmr/ergo` request ID resolves to it; the corresponding model page
+redirects. This alias does not include Lyber's abliterated checkpoint.

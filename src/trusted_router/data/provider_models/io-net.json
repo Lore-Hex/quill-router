@@ -1229,7 +1229,7 @@
         "chat/completions"
       ],
       "status": 1,
-      "id": "amazon-fmr/ergo",
+      "id": "amazon/ergo",
       "upstream_id": "Amazon-FMR/Ergo",
       "context_length": 1048576,
       "max_output_tokens": 131072,
