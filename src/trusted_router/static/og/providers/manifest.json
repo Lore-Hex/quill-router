@@ -892,10 +892,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 14,
+    "model_count": 19,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 28,
+    "route_count": 33,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },

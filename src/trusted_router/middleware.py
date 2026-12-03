@@ -416,10 +416,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # was exercised. Report-only lets real traffic prove those paths
             # before a blocked script can break a money path. Flip this to
             # "content-security-policy" once the violation reports are clean.
-            response.headers.setdefault(
-                "content-security-policy-report-only",
-                content_security_policy(nonce),
-            )
+            for header in CSP_HEADER_NAMES:
+                response.headers.setdefault(header, content_security_policy(nonce))
         return response
 
     # Registered last, therefore outermost in Starlette. It never rejects or
@@ -446,6 +444,12 @@ def current_csp_nonce() -> str:
     return _CSP_NONCE.get()
 
 
+#: The header(s) every HTML response carries the policy in: report-only for
+#: now (see security_headers_middleware). A route that extends the policy for
+#: one page writes the same names, read from here at request time, so moving
+#: to an enforcing header cannot leave such a page without its origins.
+CSP_HEADER_NAMES: tuple[str, ...] = ("content-security-policy-report-only",)
+
 #: The policy the site would have to satisfy before CSP can be enforced.
 #: Chat libraries are served from 'self'. The credits page also uses Adyen.
 CSP_SCRIPT_ORIGINS = (
@@ -454,8 +458,14 @@ CSP_SCRIPT_ORIGINS = (
 )
 
 
-def content_security_policy(nonce: str) -> str:
+def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) -> str:
     """Build the policy for one request.
+
+    ``extra_origins`` join script-src and frame-src for one response only. A
+    route that renders a third-party widget sets this header itself (the
+    middleware below only fills it in when absent), so the origin is allowed
+    on that page and nowhere else; the Turnstile check on the email form is
+    the one such page (services/turnstile.py).
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline
@@ -467,17 +477,18 @@ def content_security_policy(nonce: str) -> str:
     change with no security payoff next to script-src, so it is not bundled
     here. Said plainly rather than left looking like an oversight.
     """
+    extra = "".join(f" {origin}" for origin in extra_origins)
     return "; ".join(
         (
             "default-src 'self'",
-            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS),
+            f"script-src 'self' 'nonce-{nonce}' " + " ".join(CSP_SCRIPT_ORIGINS) + extra,
             "style-src 'self' 'unsafe-inline'",
             "img-src 'self' data: https:",
             "font-src 'self' data:",
             "connect-src 'self' https://api.trustedrouter.com "
             "https://trust.trustedrouter.com https://status.trustedrouter.com",
             "frame-src 'self' https://checkoutshopper-live.cdn.adyen.com "
-            "https://checkoutshopper-test.cdn.adyen.com",
+            "https://checkoutshopper-test.cdn.adyen.com" + extra,
             "frame-ancestors 'self'",
             "base-uri 'self'",
             "form-action 'self'",

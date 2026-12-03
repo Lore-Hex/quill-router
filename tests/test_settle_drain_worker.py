@@ -192,6 +192,16 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(support_route) == int(console_support)
     if console_support:
         routes.remove(support_route)
+    # Adding members by email is now a 501 stub on the same path and method.
+    # Map exactly that stub back to the frozen handler name on control surfaces.
+    for prefix in ("", "/v1"):
+        path = f"{prefix}/workspaces/{{id}}/members/add"
+        stub = [path, ["POST"], "_add_current_openrouter_stubs.<locals>.stub"]
+        assert routes.count(stub) == int(management_key)
+        if management_key:
+            routes.remove(stub)
+            routes.append([path, ["POST"], "register_workspace_routes.<locals>.add_workspace_members"])
+    routes.sort()
     # Account for exactly the two request-tag reads of the Observability page,
     # only on console surfaces and absent everywhere else.
     for path, handler in (("/console/activity/tags.json", "console_activity_tags"),

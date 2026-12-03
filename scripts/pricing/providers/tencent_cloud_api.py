@@ -239,13 +239,17 @@ def model_price(model: Mapping[str, Any], *, scheduled: bool) -> ModelPrice | No
 
 def parse_model_list(
     models: list[dict[str, Any]], *, scheduled_ids: frozenset[str], excluded_ids: frozenset[str] = frozenset(),
+    pre_offline_ids: frozenset[str] = frozenset(),
 ) -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
     """Map native IDs (and their aliases) to model specs and USD prices."""
     specs: dict[str, dict[str, Any]] = {}
     prices: dict[str, ModelPrice] = {}
     for model in models:
         model_id = model.get("ModelId")
-        if not isinstance(model_id, str) or model.get("Status") != "online" or not _international(model):
+        if not isinstance(model_id, str) or not _international(model):
+            continue
+        status = model.get("Status")
+        if status != "online" and not (status == "pre-offline" and model_id in pre_offline_ids):
             continue
         names = f"{model.get('ModelName', '')} {model.get('DisplayName', '')}".casefold()
         # Vendor-direct aliases can have different prices and weights from
@@ -262,8 +266,12 @@ def parse_model_list(
             "max_output_tokens": tokens(spec.get("MaxOutputToken")),
             "model_type": model.get("ModelType"),
         }
-        price = model_price(model, scheduled=any(native_id in scheduled_ids for native_id in native_ids))
+        scheduled = model_id in scheduled_ids
+        price = model_price(model, scheduled=scheduled)
         for native_id in native_ids:
+            # Neither a price schedule nor a retirement exception transfers to aliases.
+            if (scheduled and native_id not in scheduled_ids) or (status == "pre-offline" and native_id != model_id):
+                continue
             specs[native_id] = row
             if price is not None:
                 prices[native_id] = price

@@ -34,7 +34,8 @@ def _envelope(**overrides: Any) -> dict[str, Any]:
     base = {
         "Type": "Notification",
         "MessageId": "msg-1",
-        "TopicArn": "arn:aws:sns:us-east-1:123:ses-feedback",
+        # The default allowlisted topic (settings.ses_feedback_topic_arns).
+        "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
         "Message": json.dumps({"notificationType": "Bounce"}),
         "Timestamp": "2026-05-02T00:00:00Z",
         "SignatureVersion": "1",
