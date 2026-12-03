@@ -95,9 +95,10 @@ _ACCOUNT_FUNDING_TYPES = frozenset(
     }
 )
 # What public surfaces (the leaderboard, /route-health/unserved.json) show for
-# a failure of TrustedRouter's own provider account. The internal funding
-# types would tell the world one of TR's provider accounts ran dry; stored
-# samples, alerts and operator logs keep them.
+# a failure of TrustedRouter's own provider account. A funding type describes
+# that account, not the provider's service, so public surfaces show this
+# neutral label instead; stored samples, alerts and operator logs keep the
+# internal type.
 PUBLIC_ACCOUNT_FAILURE_LABEL = "trustedrouter_account_config"
 _ACCOUNT_QUOTA_MARKERS = (
     "account quota",

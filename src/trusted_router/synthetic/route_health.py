@@ -33,8 +33,9 @@ _DEGRADATION_WINDOW_HOURS = 24
 DEGRADATION_DIGEST_HOUR_UTC = 14
 _CONFIGURATION_ERROR_TYPES = frozenset({
     "provider_auth_config", "unsupported_route", "probe_config_error",
-    # TR's own provider account is out of funds (probes._provider_funding_error_type):
-    # a recharge fixes it, so it pages as configuration, not availability.
+    # The route's upstream account is out of funds or quota
+    # (probes._provider_funding_error_type): a recharge or a higher quota
+    # fixes it, so it pages as configuration, not availability.
     PROVIDER_FUNDING_ERROR_TYPE,
 })
 # A provider refusing OUR managed account (HTTP 401/403 on Credits traffic):
@@ -526,14 +527,28 @@ def _configuration_flag(
         ),
         key=lambda pair: pair[0], reverse=True,
     )
-    streak = []
+    streak: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
     for pair in recent:
         sample = pair[1]
-        if sample.status not in {"unsupported", "error"} or (
-            sample.error_type not in _CONFIGURATION_ERROR_TYPES
+        if sample.status in {"unsupported", "error"} and (
+            sample.error_type in _CONFIGURATION_ERROR_TYPES
         ):
-            break
-        streak.append(pair)
+            streak.append(pair)
+            continue
+        if (
+            streak
+            and streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE
+            and sample.status == "error"
+            and _is_transient_failure(sample)
+        ):
+            # A timeout or a plain 429/5xx says nothing about the account.
+            # Inside a streak whose newest answer is out-of-funds it neither
+            # counts nor ends the streak; otherwise the availability rule,
+            # which counts every failure, would page this streak as an outage
+            # (and so would older provider_error 503s that predate funding
+            # classification). A success or any other failure still ends it.
+            continue
+        break
     if not _configuration_streak_qualifies(streak, now, min_samples):
         return None
     # The same streak as the previous sweep saw it: a success breaks a streak
@@ -751,6 +766,13 @@ def _availability_flag(
         and now - streak[0][0] <= dt.timedelta(hours=6)
         and streak[0][0] - streak[-1][0] >= dt.timedelta(minutes=30)
     ):
+        if streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE:
+            # The newest answer is the provider's out-of-funds answer, and the
+            # configured-route rule above has too few of them to page yet; it
+            # pages once it has enough. A recharge, not an outage: never page
+            # availability. Only the newest failure decides, so one old
+            # funding answer inside a real outage never silences it.
+            return None
         measured, errors, kind = streak, streak, "availability"
     else:
         # Hourly route probes cannot meet the sample floor in a two-hour window.
@@ -880,16 +902,19 @@ def report_route_health(
                 )
             else:
                 if flag.newest_error_type == PROVIDER_FUNDING_ERROR_TYPE:
-                    # The gateway recognized the provider's out-of-funds answer
-                    # (an HTTP 402, or funding wording such as Z.ai's 429 code
-                    # 1113) on TR's own account. The diagnosis is the action;
-                    # the provider's words never reach the alert.
+                    # The provider answered TR's own account with an HTTP 402
+                    # or funding wording on another 4xx (probes.
+                    # _provider_funding_error_type). That wording includes
+                    # quota phrases ("exceeded your current quota") some
+                    # providers also use for plan limits, so the alert names
+                    # both causes. The provider's words never reach it.
                     latest = None
                     summary = (
                         f"route-configuration: TR's account at {flag.provider} is out of "
-                        f"balance; recharge it ({flag.model} failed {flag.failures} consecutive "
-                        "configured-route probes over at least 30 minutes with the provider's "
-                        f"out-of-funds answer, {PROVIDER_FUNDING_ERROR_TYPE})"
+                        f"funds or quota; recharge it or raise its quota ({flag.model}: "
+                        f"{flag.failures} configured-route probes over at least 30 minutes got "
+                        "the provider's out-of-funds or quota answer and none succeeded, "
+                        f"{PROVIDER_FUNDING_ERROR_TYPE})"
                     )
                 else:
                     summary = (
