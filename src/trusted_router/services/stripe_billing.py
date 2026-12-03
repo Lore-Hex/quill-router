@@ -60,6 +60,17 @@ def _is_email_rejection(
     return (exc.user_message or "").lower().startswith("invalid email address")
 
 
+def _raise_if_email_rejected(
+    exc: stripe.InvalidRequestError, sent_args: dict[str, Any], email_param: str
+) -> None:
+    """Answer Stripe's refusal of the account email as a 400, without the address.
+
+    Returns for every other InvalidRequestError; the caller re-raises those.
+    """
+    if _is_email_rejection(exc, sent_args, email_param):
+        raise api_error(400, INVALID_CHECKOUT_EMAIL_MESSAGE, ErrorType.BAD_REQUEST) from exc
+
+
 def create_checkout_session(
     *,
     body: CheckoutRequest,
@@ -151,8 +162,7 @@ def create_checkout_session(
                 raise api_error(
                     400, f"Stripe could not accept this amount. {amount_message}", ErrorType.BAD_REQUEST
                 ) from exc
-            if _is_email_rejection(exc, session_args, "customer_email"):
-                raise api_error(400, INVALID_CHECKOUT_EMAIL_MESSAGE, ErrorType.BAD_REQUEST) from exc
+            _raise_if_email_rejected(exc, session_args, "customer_email")
             raise
         mode = (
             "stripe_stablecoin"
@@ -228,12 +238,7 @@ def create_payment_method_session(
             try:
                 customer = stripe.Customer.create(**customer_args)
             except stripe.InvalidRequestError as exc:
-                # Same narrow mapping as checkout: only Stripe's refusal of
-                # the email we sent is the account's problem.
-                if _is_email_rejection(exc, customer_args, "email"):
-                    raise api_error(
-                        400, INVALID_CHECKOUT_EMAIL_MESSAGE, ErrorType.BAD_REQUEST
-                    ) from exc
+                _raise_if_email_rejected(exc, customer_args, "email")
                 raise
             checkout_customer_id = str(customer["id"])
         session_args: dict[str, Any] = {

@@ -1,5 +1,12 @@
 """Stripe calls must never turn a bad account email into a 500.
 
+Every Stripe call that carries a user email goes through two service
+functions: ``create_checkout_session`` (``customer_email``; reached from
+``/v1/billing/checkout``, ``/auth/fund`` and ``/console/credits/checkout``) and
+``create_payment_method_session`` (``stripe.Customer.create`` with ``email``;
+reached from ``/v1/billing/payment-methods/setup`` and
+``/console/credits/payment-methods/add``). Each route has its own tests below.
+
 Two layers. Before Stripe is called, a stored email that is not one bare
 addr-spec (the SES verification route's validator) or is at a disposable
 domain (the sign-up gate's list) is left out, so Stripe Checkout asks the payer
@@ -346,3 +353,83 @@ def test_oauth_fund_configuration_error_still_500(test_settings: Settings, strip
     ) as client:
         response = _fund(client, "buyer@example.com")
     assert response.status_code == 500, response.text
+
+
+# Console forms: POST /console/credits/checkout and /console/credits/payment-methods/add
+
+
+def _console_post(path: str, email: str, data: dict[str, str] | None = None) -> Any:
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        _signed_in(client, email)
+        return client.post(path, data=data or {}, follow_redirects=False)
+
+
+def _console_checkout(email: str) -> Any:
+    return _console_post(
+        "/console/credits/checkout", email, {"amount": "25", "payment_method": "card"}
+    )
+
+
+def _console_add_card(email: str) -> Any:
+    return _console_post("/console/credits/payment-methods/add", email)
+
+
+def test_console_checkout_sends_a_usable_email_unchanged(stripe_http) -> None:
+    response = _console_checkout("buyer+console@example.com")
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    sent = stripe_http.sent("/v1/checkout/sessions")
+    assert sent["customer_email"] == ["buyer+console@example.com"]
+
+
+@pytest.mark.parametrize("email", ["<buyer@example.com>", DISPOSABLE_ADDRESSES[0]])
+def test_console_checkout_leaves_out_an_unusable_email(stripe_http, email) -> None:
+    response = _console_checkout(email)
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    assert "customer_email" not in stripe_http.sent("/v1/checkout/sessions")
+
+
+def test_console_checkout_maps_stripe_email_rejection_to_400(stripe_http) -> None:
+    address = "buyer@example.com"
+    stripe_http.responses["/v1/checkout/sessions"] = (
+        400, email_rejection(address, "customer_email"),
+    )
+    _assert_clean_email_refusal(_console_checkout(address), address)
+
+
+def test_console_checkout_configuration_error_still_500(stripe_http) -> None:
+    stripe_http.responses["/v1/checkout/sessions"] = (
+        400, stripe_error_body("No such customer: 'cus_gone'", "customer", "resource_missing"),
+    )
+    assert _console_checkout("buyer@example.com").status_code == 500
+
+
+def test_console_add_card_sends_a_usable_email_unchanged(stripe_http) -> None:
+    response = _console_add_card("buyer+addcard@example.com")
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    assert stripe_http.sent("/v1/customers")["email"] == ["buyer+addcard@example.com"]
+
+
+@pytest.mark.parametrize("email", ["<buyer@example.com>", DISPOSABLE_ADDRESSES[0]])
+def test_console_add_card_leaves_out_an_unusable_email(stripe_http, email) -> None:
+    response = _console_add_card(email)
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    assert "email" not in stripe_http.sent("/v1/customers")
+
+
+def test_console_add_card_stripe_email_rejection_is_handled(stripe_http) -> None:
+    """The console form turns the 400 into its existing payment-method notice."""
+    stripe_http.responses["/v1/customers"] = (400, email_rejection("buyer@example.com", "email"))
+    response = _console_add_card("buyer@example.com")
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == "/console/credits?error=payment_method_unavailable"
+
+
+def test_console_add_card_configuration_error_still_500(stripe_http) -> None:
+    stripe_http.responses["/v1/customers"] = (
+        400, stripe_error_body("Invalid string", "metadata[workspace_id]", None),
+    )
+    assert _console_add_card("buyer@example.com").status_code == 500
