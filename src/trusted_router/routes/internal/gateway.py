@@ -3006,8 +3006,6 @@ def _gateway_authorize_body(body: GatewayAuthorizeRequest) -> tuple[dict[str, An
     if not body.inference_receipt:
         # Keep pre-receipt idempotency fingerprints stable for ordinary calls.
         body_dict.pop("inference_receipt", None)
-    if not body.rampart_applied:
-        body_dict.pop("rampart_applied", None)
     try:
         if body.tags is not None:
             body_dict["tags"] = validate_tags(body.tags)

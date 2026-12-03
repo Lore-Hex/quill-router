@@ -938,7 +938,7 @@ class GatewayAuthorization:
     # Total TrustedRouter fee, not an additive surcharge. Zero means standard
     # catalog pricing. Signed receipts currently freeze 1,200 (12%).
     receipt_fee_basis_points: int = 0
-    rampart_fee_basis_points: int = field(default=0, metadata={"omit_default": True})
+    rampart_fee_basis_points: int | None = None
     custom_model_id: str | None = None
     custom_model_revision: int | None = None
     custom_model_markup_basis_points: int = 0

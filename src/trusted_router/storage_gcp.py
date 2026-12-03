@@ -6057,7 +6057,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
-                rampart_fee_basis_points=rampart_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points or None,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,

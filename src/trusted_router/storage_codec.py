@@ -29,8 +29,6 @@ def json_body(value: Any) -> str:
             field_value = data.get(field.name, _SENTINEL)
             if field_value is None and field.default is None:
                 data.pop(field.name)
-            elif field.metadata.get("omit_default") and field_value == field.default:
-                data.pop(field.name)
             elif field_value == [] and field.default_factory is list:
                 data.pop(field.name)
             elif field_value == {} and field.default_factory is dict:
