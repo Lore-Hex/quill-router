@@ -253,6 +253,30 @@ jobs:
             echo "0G key not provisioned; private routes remain dark."
           fi
 
+      - name: Pull optional Tencent Cloud API pricing credential
+        # Tencent's international documentation answers automated fetches with
+        # a bot challenge, so TokenHub prices come from the signed Tencent Cloud
+        # API (tokenhub DescribeModelList) once this read-only CAM credential is
+        # provisioned. Without a version, tencent.py keeps the documentation path.
+        run: |
+          set -euo pipefail
+          secret=trustedrouter-tencentcloud-pricing-api-credential
+          if ! gcloud secrets describe "${secret}" --project=quill-cloud-proxy >/dev/null 2>&1; then
+            echo "Tencent Cloud API credential not provisioned; Tencent prices use the documentation path."
+            exit 0
+          fi
+          if ! CRED=$(gcloud secrets versions access latest \
+            --secret="${secret}" --project=quill-cloud-proxy 2>/dev/null); then
+            echo "Tencent Cloud API credential has no readable version; Tencent prices use the documentation path."
+            exit 0
+          fi
+          SECRET_ID=$(jq -er '.SecretId' <<<"${CRED}")
+          SECRET_KEY=$(jq -er '.SecretKey' <<<"${CRED}")
+          echo "::add-mask::${SECRET_ID}"
+          echo "::add-mask::${SECRET_KEY}"
+          echo "TENCENTCLOUD_SECRET_ID=${SECRET_ID}" >> "$GITHUB_ENV"
+          echo "TENCENTCLOUD_SECRET_KEY=${SECRET_KEY}" >> "$GITHUB_ENV"
+
       - name: Load provider quarantine
         # A provider whose fresh data failed a snapshot's exact-SHA CI is
         # quarantined (scripts/pricing/quarantine.py, the "Quarantine

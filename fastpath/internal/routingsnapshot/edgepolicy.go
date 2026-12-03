@@ -38,6 +38,7 @@ var (
 // missing one (async_settle, its admission_workspaces and
 // admission_excluded_workspaces, edge_tickets, edge_ticket_workspaces,
 // edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
+// fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
 // fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
 // fastpath_stream_ceiling and fastpath_edge_hosted_decide alone may be absent),
 // a float, a duplicate key,
@@ -82,6 +83,16 @@ type EdgePolicy struct {
 	// the only form of it: the publisher leaves the member out rather than
 	// write "off", and parse_edge_policy refuses "off" as this does.
 	FastpathPilotStrictKeys *string `json:"fastpath_pilot_strict_keys,omitempty"`
+	// FastpathPilotSoftCaps is optional: settings.fastpath_pilot_soft_caps,
+	// whether the edge decides a key with a lifetime cap that is not
+	// budget_strict while it is far from the cap (SoftCapsMode;
+	// docs/design/fast-admission-e2-soft-caps.md section 5): "shadow"
+	// (composed, checked and compared, never answered) or "enforce". Absent
+	// is off, the only form of it: the publisher leaves the member out rather
+	// than write "off", and parse_edge_policy refuses "off" as this does. Go
+	// ships first: the setting that publishes it moves only once every node
+	// reads it, as a node from before refuses the whole policy.
+	FastpathPilotSoftCaps *string `json:"fastpath_pilot_soft_caps,omitempty"`
 	// FastpathEdgeStreams is optional: true when the control plane's
 	// fastpath_edge_streams, fastpath_pilot_streams and
 	// reap_snapshot_booking_enabled are all on, the edge's own switch for
@@ -200,6 +211,28 @@ func (p *EdgePolicy) StrictKeysMode() string {
 		return StrictKeysOff
 	}
 	return *p.FastpathPilotStrictKeys
+}
+
+// The modes of fastpath_pilot_soft_caps (SoftCapsMode): off, the member
+// absent, passes every key with a lifetime cap as before; shadow composes
+// and checks such a key's request for the shadow to compare and passes it;
+// enforce answers it when the room under the cap is at least ten of its
+// holds (keycap.Factor), with what the answering node answered on the key
+// lately on top, and passes it otherwise. A budget_strict key with a cap is
+// never decided. Only shadow and enforce are written.
+const (
+	SoftCapsOff     = "off"
+	SoftCapsShadow  = "shadow"
+	SoftCapsEnforce = "enforce"
+)
+
+// SoftCapsMode is the policy's fastpath_pilot_soft_caps, SoftCapsOff when
+// the publisher does not carry it.
+func (p *EdgePolicy) SoftCapsMode() string {
+	if p.FastpathPilotSoftCaps == nil {
+		return SoftCapsOff
+	}
+	return *p.FastpathPilotSoftCaps
 }
 
 // AsyncSettle is the policy's async_settle object, four booleans the
@@ -511,6 +544,9 @@ func (p *EdgePolicy) validate() error {
 	}
 	if m := p.FastpathPilotStrictKeys; m != nil && *m != StrictKeysShadow && *m != StrictKeysEnforce {
 		return errors.New("fastpath_pilot_strict_keys")
+	}
+	if m := p.FastpathPilotSoftCaps; m != nil && *m != SoftCapsShadow && *m != SoftCapsEnforce {
+		return errors.New("fastpath_pilot_soft_caps")
 	}
 	if s := p.FastpathEdgeHostedDecide; s != nil && !*s {
 		return errors.New("fastpath_edge_hosted_decide is absent when off, never false")

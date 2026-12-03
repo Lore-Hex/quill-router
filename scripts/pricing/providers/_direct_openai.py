@@ -74,6 +74,7 @@ class DirectOpenAIProviderSpec:
     canary_expected_content: str | None = None
     canary_require_usage: bool = False
     canary_require_message: bool = False
+    canary_require_model_match: bool = False
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
     canary_prompt: str = "Reply PONG"
@@ -250,6 +251,7 @@ class DirectOpenAIProvider:
                 expected_content=self.spec.canary_expected_content,
                 require_usage=self.spec.canary_require_usage,
                 require_message=self.spec.canary_require_message,
+                **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
                 endpoint_path=self.spec.canary_endpoint_path,
                 extra_body=self.spec.canary_extra_body,
                 prompt=self.spec.canary_prompt,
@@ -284,7 +286,7 @@ class DirectOpenAIProvider:
         self._fetched = True
         return result
 
-    def write_provider_manifest(self, result: ProviderPricingResult) -> list[str]:
+    def write_provider_manifest(self, result: ProviderPricingResult, *, pricing_source_url: str | None = None) -> list[str]:
         if not self._fetched:
             raise RuntimeError(f"{self.spec.slug}: fetch must succeed before writing manifest")
         return write_discovered_chat_manifest(
@@ -292,7 +294,7 @@ class DirectOpenAIProvider:
             manifest_path=self.manifest_path,
             discovered_rows=self.discovered_rows,
             source_url=self.spec.catalog_url or f"{self.spec.base_url.rstrip('/')}/models",
-            pricing_source_url=self.spec.pricing_source_url,
+            pricing_source_url=pricing_source_url or self.spec.pricing_source_url,
             operator_hold_reasons=self._operator_holds(result.prices),
             confirmed_disabled_ids=self.spec.confirmed_disabled_model_ids,
         )

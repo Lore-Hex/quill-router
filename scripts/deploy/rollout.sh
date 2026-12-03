@@ -238,6 +238,11 @@ add_secret_env_if_exists "TR_VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 add_secret_env_if_exists \
   "TR_VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile secret for the wallet email-verification human check.
+# Bound through the optional helper, so a deploy never fails on it; read
+# through the runtime account's project-level secret accessor role, and
+# unused while TR_TURNSTILE_MODE below is off.
+add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"
 add_secret_env_if_exists "TR_TWILIO_ACCOUNT_SID" "trustedrouter-twilio-account-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SID" "trustedrouter-twilio-api-key-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SECRET" "trustedrouter-twilio-api-key-secret"
@@ -585,6 +590,13 @@ ENV_VARS=(
   # holds still settle, because settle does not read this flag.
   "TR_USER_MODELS_DISPATCH_ENABLED=false"
   "TR_VERIFF_BASE_URL=https://stationapi.veriff.com"
+  # Turnstile human check on wallet email-verification requests. The widget
+  # (managed mode) and its secret, trustedrouter-turnstile-secret, exist; the
+  # site key is public. Off until a real wallet sign-up has been tried by
+  # hand on this deploy; turning it on is this one line set to enforce.
+  # Enforce without both keys refuses to start.
+  "TR_TURNSTILE_MODE=off"
+  "TR_TURNSTILE_SITE_KEY=0x4AAAAAAGdYmybjI4WSNJeh"
   "TR_TELNYX_FROM_NUMBER=+17869471547"
   "TR_TELNYX_TEXML_ACCOUNT_ID=1eea716a-02e0-4d4f-96fa-36d1f556edca"
   "TR_TELNYX_TEXML_APPLICATION_ID=3026758434193146987"
@@ -619,8 +631,16 @@ ENV_VARS=(
   "TR_GITHUB_OAUTH_REDIRECT_URL=https://trustedrouter.com/github_oauth_callback"
   "TR_SIWE_DOMAIN=trustedrouter.com"
   "TR_AWS_REGION=us-east-1" # SES region only; hosted compute is GCP-only.
-  "TR_SES_FROM_EMAIL=noreply@trustedrouter.com"
+  # Each sender profile sends from its own authenticated subdomain
+  # (infra/ses_auth.tf, infra/ses_notices.tf), never the bare domain. Account
+  # and form mail carries a Reply-To of TR_SUPPORT_EMAIL; verification codes
+  # and address-in-use notices send from auth, apart from everything else.
+  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
   "TR_SES_FROM_NAME=TrustedRouter"
+  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
   "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
   "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
   "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
@@ -653,8 +673,7 @@ ENV_VARS=(
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
   # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret); without it the handler falls back to TR_SES_FROM_EMAIL, which
-  # is send-only and effectively a black hole.
+  # secret); without it the handler falls back to the enterprise inbox.
   "TR_PARTNER_INQUIRY_EMAIL=joseph@jperla.com"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
@@ -802,6 +821,13 @@ ENV_VARS=(
   # 6's gate before its count (section 6 records it). A literal, so no revision
   # inherits it; off is the way back.
   "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"
+  # Whether the Go edge answers a key with a lifetime cap that is not
+  # budget_strict while it is far from the cap
+  # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
+  # enforce. Off until the edge release that reads the member is pinned on
+  # every node; shadow until section 6's gate passes. A literal, so no
+  # revision inherits it; off is the way back.
+  "TR_FASTPATH_PILOT_SOFT_CAPS=off"
   # Streams on the lease (docs/design/fast-admission-streams.md section
   # 5.4): the pilot's switch, which moves only once increment 2b is pinned on
   # every owner and front door (docs/runbooks/fastpath-streams.md), and the

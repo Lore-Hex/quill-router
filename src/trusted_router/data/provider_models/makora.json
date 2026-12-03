@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-02T08:28:47Z",
+  "generated_at": "2026-12-03T11:41:51Z",
   "price_scale": "microdollars_per_million",
   "model_count": 23,
   "models": [
@@ -483,9 +483,9 @@
         "seed",
         "max_tokens"
       ],
-      "input_token_price_per_m": 1000000,
+      "input_token_price_per_m": 900000,
       "output_token_price_per_m": 18000000,
-      "cached_input_token_price_per_m": 500000
+      "cached_input_token_price_per_m": 600000
     },
     {
       "id": "z-ai/glm-5.3-flash",

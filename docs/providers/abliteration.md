@@ -39,3 +39,11 @@ requires a separate provider agreement and is not enabled here.
 
 Deployment order: provision cloud-local secrets, deploy the companion gateway
 integration through CI/attestation gates, then publish active catalog routes.
+
+For a burst of HTTP 403s, check the upstream error code before rotating a key
+or holding a model. Abliteration [documents](https://abliteration.ai/docs/vision)
+`policy_violation` as a request-level 403. A generic 403 is not proof of either
+a policy decision or a revoked key. Compare a benign streamed request pinned to
+the same provider, model and region, with fallbacks disabled. If it succeeds,
+use the failing request's UTC time and provider request ID (when available) to
+check the provider's decision log. Do not collect or replay customer prompts.

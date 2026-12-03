@@ -1,3 +1,6 @@
+import json
+
+import httpx
 import pytest
 
 from scripts.pricing.openai_catalog import openai_model_price
@@ -7,8 +10,9 @@ MODEL = "deepseek-v4.1-flash-1017-abliterated"
 
 
 def model():
-    return {"id": MODEL, "owned_by": "lyber", "context_length": 1000,
-            "lyber": {"ready": True, "max_output_tokens": 200},
+    return {"id": MODEL, "object": "model", "owned_by": "lyber", "context_length": 1000,
+            "lyber": {"ready": True, "max_output_tokens": 200, "offering": "hosted",
+                      "hf_repo": "lyber-ai/deepseek-uncensored", "modified_weights": True},
             "billing": {"currency": "USDC", "price_version": "example-1",
                         "billing_policy": "inference-net-usage-v1",
                         "input_micro_usdc_per_million_tokens": 290000,
@@ -47,8 +51,8 @@ def test_absent_cache_rate_does_not_invent_a_discount():
     assert price and price.tiers[0].prompt_cached_micro_per_m is None
 
 
-def test_unreviewed_or_unready_models_never_enter_discovery():
-    for native in ("kimi-k31-pro-abliterated", "hy4-flash-abliterated", "new-variant"):
+def test_unqualified_or_unready_models_never_enter_discovery():
+    for native in ("kimi-k31-pro-abliterated", "auto", "other/model-abliterated", "new-variant"):
         assert lyber.canonical_model_id(native) is None
         assert not lyber.normalize_rows([{**model(), "id": native}])
     row = model()
@@ -56,6 +60,27 @@ def test_unreviewed_or_unready_models_never_enter_discovery():
     assert lyber.normalize_rows([row]) == []
     with pytest.raises(ValueError):
         lyber.normalize_rows([model(), model()])
+    row = model()
+    row["lyber"]["hf_repo"] = "Other/Kimi-uncensored"
+    assert not lyber.normalize_rows([row])
+
+
+@pytest.mark.parametrize("native", ["ergo-abliterated", "next-generation-abliterated"])
+def test_discovers_new_ready_checkpoint_under_reviewed_billing_contract(native):
+    row = {**model(), "id": native}
+    row["lyber"].update(offering="self_hosted", hf_repo="lyber-ai/" + native)
+    row["billing"].update(billing_policy="self-hosted-cache-v1",
+                          input_micro_usdc_per_million_tokens=1100000,
+                          cached_input_micro_usdc_per_million_tokens=330000,
+                          output_micro_usdc_per_million_tokens=3330000)
+    normalized, = lyber.normalize_rows([row])
+    assert lyber.canonical_model_id(normalized["id"]) == "lyber/" + native
+    price = openai_model_price(normalized)
+    assert price and (price.prompt_micro_per_m, price.tiers[0].prompt_cached_micro_per_m,
+                      price.completion_micro_per_m) == (1100000, 330000, 3330000)
+    row["lyber"]["offering"] = "hosted"
+    with pytest.raises(ValueError, match="billing contract"):
+        lyber.normalize_rows([row])
 
 
 def test_catalog_is_managed_only_and_never_promises_zdr():
@@ -69,4 +94,33 @@ def test_catalog_is_managed_only_and_never_promises_zdr():
     assert not provider.provider_e2ee and "lyber_api_key" in SENSITIVE_STRING_FRAGMENTS
     routes = [ep for ep in MODEL_ENDPOINTS.values() if ep.provider == "lyber"]
     assert routes and all(ep.usage_type == "Credits" for ep in routes)
-    assert all(ep.model_id in lyber.CATALOG.spec.reviewed_unpriced_model_ids for ep in routes)
+    assert all(ep.upstream_id and ep.model_id == lyber.canonical_model_id(ep.upstream_id) for ep in routes)
+
+
+@pytest.mark.parametrize("exact", [True, False])
+def test_refresh_admits_only_the_requested_checkpoint(tmp_path, monkeypatch, exact):
+    from scripts.pricing.providers import _direct_openai as direct
+
+    native = "fresh-checkpoint-abliterated"
+    adapter = direct.DirectOpenAIProvider(lyber.CATALOG.spec, manifest_path=tmp_path / "lyber.json")
+    rows = [{**model(), "id": native}, {**model(), "id": "kimi-k31-pro-abliterated"}]
+    monkeypatch.setenv("LYBER_API_KEY", "test-credential")
+    monkeypatch.setattr(direct, "fetch_json", lambda *a, **kw: {"data": rows})
+    calls = []
+
+    def respond(url, *, headers, json, timeout):
+        calls.append(json["model"])
+        assert url == "https://api.lyber.ai/v1/chat/completions"
+        return httpx.Response(200, json={
+            "model": native if exact else "stock-checkpoint", "choices": [{"message": {"content": "PONG"}}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9},
+        })
+
+    monkeypatch.setattr(httpx, "post", respond)
+    adapter.write_provider_manifest(adapter.fetch())
+    entry, = json.loads(adapter.manifest_path.read_text())["models"]
+    assert calls == [native]
+    assert (entry["id"], entry["upstream_id"]) == ("lyber/" + native, native)
+    assert entry["routable"] is exact
+    if not exact:
+        assert entry["routable_reason"] == "provider-canary-failed"

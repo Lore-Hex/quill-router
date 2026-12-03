@@ -35,7 +35,7 @@ def test_tencent_uses_singapore_usd_not_cheaper_guangzhou_prices() -> None:
     assert prices["mimo-v2.6-pro"].tiers[0].prompt_cached_micro_per_m == 3_600
     assert prices["hy3"].prompt_micro_per_m == 132_000
     tiers = prices["minimax-m3"].tiers
-    assert [t.max_prompt_tokens for t in tiers] == [524_288, None]
+    assert [t.max_prompt_tokens for t in tiers] == [512_000, None]
     assert [t.completion_micro_per_m for t in tiers] == [1_200_000, 2_400_000]
     assert prices["deepseek-v4.1-flash"].prompt_micro_per_m == 150_000
     assert all("vendor direct" not in key for key in prices)

@@ -1,0 +1,645 @@
+# A load balancer and autoscaling for the GCP gateways
+
+Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
+proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
+gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
+3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
+the change that carries this revision of the note. The reconciler's setting
+is `off`: no name points at the balancer, and nothing a client sees has
+changed. Steps 4 and 5 are planned here and not built; each section lists
+what has to be true first.
+
+## Why
+
+The GCP gateways are four regional groups of two Confidential Space VMs.
+Clients reach them through DNS: quill-cloud-proxy's reconciler attests each
+VM and publishes the VMs' own addresses under the API names. That has three
+limits the fleet has outgrown:
+
+- **No scale-in, and slow rollouts.** DNS cannot stop sending a VM new
+  connections while it finishes the ones it has. Removing a VM cuts its
+  requests, so the groups are a fixed size, and a rollout takes a whole region
+  out of DNS and waits out the record's lifetime before it replaces anything.
+- **No overflow.** A client keeps the address it resolved. A saturated region
+  cannot hand new connections to a region with room.
+- **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
+  could only scale out, for the first reason.
+
+## Why the 2026-06 trials failed, and why this one is different
+
+Those trials used passthrough Network Load Balancers, and the health check
+never passed against a gateway on any port, while plain VMs passed. The cause
+was not recorded then. It is this: a passthrough balancer delivers packets
+still addressed to the balancer's address, and a VM accepts them only after
+Google's guest agent installs a local route for that address. The hardened
+Confidential Space image disables the guest agent
+(`configure_systemd_units_for_hardened` in google/go-tpm-tools,
+`launcher/image/preload.sh`). The probes, and any client traffic, were dropped
+in the guest. The debug image keeps the agent, which is consistent with the
+one group that passed then: it predated the fleet's move to the hardened
+image.
+
+A proxy Network Load Balancer does not need the agent. It ends the client's
+TCP connection at Google's edge and opens its own connection to the VM's
+primary internal address; its health checks go to that address too. The proxy
+carries TCP only. TLS still ends inside the measured workload, the certificate
+is still the one the attestation binds, and the balancer holds no key. What
+Google's proxy can see is what the network path sees today.
+
+## Step 1: the balancer, dark
+
+One global address, a TCP listener on 443, a TCP proxy, and one backend
+service over the four groups, health-checked on the gateways' liveness port
+(8081: `200 ok` while serving, `503 draining` once the workload is told to
+stop). A firewall rule admits Google's health checker ranges to 8081 and
+nothing else. No DNS name points at the address.
+
+Connection draining is 0. A group that is a backend waits out the draining
+time before it deletes any instance it removes, a rollout's old instances
+included, and the gateway rollout's waits have no room for that. This note
+planned to raise it in step 3. It stays 0 until step 5, which has the reason
+and the plan ("Draining" there).
+
+One thing is set outside Terraform: each group's named port `tls:443`, which
+the backend service resolves. The provider has no resource for a regional
+group's named ports unless it owns the group, and the groups belong to the
+gateway's deploy tooling. It was set once by hand
+(`gcloud compute instance-groups set-named-ports <group> --region <region>
+--named-ports tls:443`). From step 3 the gateway's deploy script keeps it.
+
+Proof that the path works, before anything depends on it: every backend
+reports healthy, and a client that connects to the balancer's address with the
+API name (`--connect-ip` in `tools/verify-attestation.py`) gets a verified
+attestation and a served request.
+
+Proven on 2026-12-02 against the serving fleet. All eight gateways report
+healthy on the liveness check, the check that never passed in 2026-06. The
+verifier passed every binding through the balancer's address: the image
+digest, the live certificate, the TLS exporter channel binding (the direct
+evidence that TLS ends in the workload and not at the proxy), the caller's
+nonce and the debug status. An unauthenticated request got the gateway's own
+401. For its first few minutes the new listener accepted TCP and closed
+before the handshake while the backends already reported healthy; that is the
+balancer starting, not a fault.
+
+**Dark means unpublished, not unreachable.** The address is public, and
+whoever connects to it with an API server name is served, as they are today
+on any gateway's own public address. Until step 2, two things differ on this
+path. Failed sign-ins are counted against Google's proxy addresses: callers
+here share buckets, and one caller's failures are spread over many proxy
+addresses, which loosens the limit for that caller (the extra key checks reach
+the control plane, as they already do for a caller who tries each gateway's
+address in turn). And during a rollout the balancer can hand a caller a new VM
+before the rollout's gates have passed it. Both are accepted for the dark
+stage. Neither is acceptable for customers, which is why no name points here
+before step 2 and, for the second, step 3. Between items 1 and 2 of step 2
+the path serves no one at all, by design: see there.
+
+**Switching it off.** For clients the switch is the reconciler's setting
+(step 3): `off` publishes the VMs' own addresses within one pass and one
+record lifetime, and needs nothing from this repository. The balancer stays up
+either way.
+
+Emptying `local.gateway_groups` in `infra/gateway_lb.tf` used to detach every
+backend. From step 3 it does nothing to what is live: Terraform ignores the
+backend set (step 3, "Terraform and the backends"), and the file's tests no
+longer accept the empty map. Taking the balancer itself out of service is an
+operator's `gcloud compute backend-services remove-backend` for each group.
+Reverting the file plans deletions, which the apply's plan guard refuses, and
+that blocks every later apply of the root; deleting the resources is an
+operator's plan. Before a gateway group is deleted or renamed, remove its
+backend by hand and then take it out of the map: GCP will not delete a group a
+backend service names, and the root's plan fails on a group it cannot find.
+The gateway repository's runbooks said the fleet has no balancer and must
+never get one; step 3's gateway change corrects them to the real state, and
+none of them says a client is served through the balancer.
+
+## Step 2: the gateway learns the caller's address
+
+**This blocks any client traffic.** The gateway limits failed sign-ins by the
+address of the socket's peer, and refuses every sign-in from an address whose
+bucket is empty. Behind a proxy the peer is one of Google's proxy addresses,
+shared by many callers, so one caller with a bad key would lock out others.
+
+The gateway has to read the PROXY protocol v1 line the balancer can prepend.
+Two rules make that safe, and the second fixes an error in this note's first
+version, which asked for either order:
+
+- **Only from the balancer.** A line is read only from a peer inside Google's
+  proxy ranges. A caller on the Internet cannot use those source addresses,
+  and a direct caller's bytes are never read for a line.
+- **Required from the balancer, and the balancer writes first.** A gateway
+  that reads lines must never serve a proxied connection without one. While a
+  gateway reads lines and the balancer does not write them, the first bytes
+  of a proxied connection are the caller's own, and a caller could write a
+  line naming any address: its own choice of bucket, or someone else's to
+  empty. So the order is fixed:
+  1. `proxy_header = "PROXY_V1"` on the balancer, while it is dark. From then
+     on the balancer's line is the first thing on every proxied connection.
+     Today's gateways read it as a bad TLS record and close, so the dark path
+     stops working until the next step. Nothing depends on it.
+  2. The gateway release that requires the line from a proxy peer, and closes
+     a proxied connection that does not start with one.
+  3. The proof of step 1 again, now with callers' own addresses.
+
+  `proxy_header` must not go back to `NONE` while a release that reads lines
+  serves.
+
+  **Where this stands.** Item 1 is done: `infra/gateway_lb.tf` sets
+  `PROXY_V1`, and `tests/test_gateway_lb_terraform.py` pins it. Item 2 is the
+  gateway change Lore-Hex/quill-cloud-proxy#977, merged on 2026-12-02; item 3
+  is not recorded here yet. That release brings a deploy check with it:
+  before it rolls, it reads the project's live target TCP proxies and refuses
+  unless each one that has backends is set to write the line. The check reads
+  the setting, not whether the setting has spread; watching the dark path
+  fail for several minutes, below, is what covers that.
+
+What the gateway change and its rollout have to hold to:
+
+- **Exactly one line.** The gateway consumes one line and then expects TLS.
+  Assume the balancer passes on, untouched, a line the caller sends after
+  the balancer's own: Google's documentation does not say it strips one. A
+  parser that accepted a second line would then believe the caller's.
+- **`PROXY UNKNOWN`.** The balancer sends it when it does not know the
+  caller's address. The gateway then charges the peer, as it does today.
+- **Every path, not this one header.** Once a release reads lines, any other
+  route from Google's proxy ranges to a gateway's 443 that does not write the
+  line reopens the hole: a second proxy on this backend service, or a second
+  balancer over the same groups. `tests/test_gateway_lb_terraform.py` keeps
+  this file the only place that reaches the groups, the backend service or
+  the proxy, among this root's top-level `infra/*.tf` files. That is all it
+  can see: a module, another Terraform root or a resource made by hand is
+  outside it, which is why the gateway release's deploy check reads the live
+  proxies.
+- **The switch takes time to spread.** After `PROXY_V1` is applied, the dark
+  path has to be seen failing, repeatedly and for several minutes, before the
+  first gateway that reads lines serves.
+- **Rollback after the cutover.** A region rolled back to an image from before
+  this change closes every connection from the balancer while its liveness
+  check stays healthy, so the balancer keeps sending to it. That is harmless
+  while dark. The cutover (step 4) waits until the image a rollback would
+  restore also reads the line; step 3 ("The image floor") is how the tooling
+  tells such an image from an older one, and what keeps an older one out of
+  the balancer.
+
+This is a change to the measured image.
+
+## Step 3: the deploy tooling and the reconciler
+
+Built. The gateway's part is Lore-Hex/quill-cloud-proxy#981: one change,
+because each piece of it triggers a fleet rollout. This repository's part is
+the lifecycle rule and the marker on the backend service, the two alert
+policies in `infra/gateway_balancer_alerts.tf`, and the admission of the
+workflow that changes the setting (`infra/gcp_wif.tf`). The operator's
+runbook is `docs/runbooks/gateway-balancer.md` in the gateway repository.
+This section says what was built and where it differs from what this note
+planned.
+
+### The setting
+
+Three values. `off` is what the fleet did before: the API names resolve to
+the attested VMs' own addresses. `mixed` publishes the balancer's address
+beside them, so about one client in N+1 takes the balancer: a canary with no
+routing policy. `only` publishes the balancer's address alone. It applies to
+the canonical name and the names derived from it. The per-region names keep
+VM addresses in every setting: the rollout's gates and the regional monitors
+need them.
+
+It is not a repository variable. It lives in the record that already carries
+the rollout's drains, the TXT record `_rollout-drain.<api host>`: `off` is the
+payload that record always had, byte for byte, and a missing record is `off`;
+`mixed` and `only` are a new payload version that carries the mode. Three
+writers publish these names (the scheduled job, the five-minute workflow and a
+rollout), and a rollout runs for hours. A variable would have to be equal in
+all three at the same moment, and writers that disagree rewrite the records
+against each other on every pass. One record, read by every pass together
+with the drains, cannot disagree with itself, and it gives one thing more:
+code from before step 3 refuses the new payload version. An older reconciler
+image then writes no record at all, and a deploy run from before step 3 stops
+before its first drain. So while the balancer is published, nothing that does
+not know about it writes DNS or rolls a region. This note did not say that
+old writers have to be kept out; they do.
+
+With `off`, every record, every rollout step and every gate is what it was.
+The gateway change proves it against the code before it: the reconciler from
+before the change runs beside the new one over the same scenarios and has to
+produce the same commands, log and exit code; the rollout scripts' command
+logs have to equal captures from the commit before, apart from a named list
+of read-only calls; and the suites that pinned the old behaviour pass. Two
+existing test files are edited, and only these: the hint string that
+`tools/tests/test-enclave-rollout-drains.sh` expects (the hint now names the
+host and zone), and the list of files `tools/check_a2_mutations.py` copies
+(one module added). What `off` does add: those read-only calls in a roll (a
+group's named ports, whether it has an autoscaler, the drain record), a tag on
+each released image, and a standing probe of the balancer's path in the
+five-minute DNS workflow.
+
+Changing it: an operator-dispatched workflow in the deploy's concurrency
+group, so it never runs beside a rollout. The reconciler refuses, and leaves
+the setting as it was, unless no rollout drain is set, the backend service
+carries the marker (below), every region's two newest instance templates
+carry an image that reads the PROXY line, and GEO routing is off. It then
+brings every backend's capacity in line with the drain set, requires the
+balancer to be publishable at that moment, writes the setting, makes one
+pass, and waits for the scheduled job to report the new setting; a failure
+after the write, or a cancelled run, sets `off` again. The way back needs
+none of that: `off` is never refused, takes no lease, and can be written from
+any checkout by anyone who can write the zone.
+
+`only` cannot be set by anything in step 3. The workflow refuses it before it
+authenticates, and the reconciler's flag refuses it unless an override is
+passed that the workflow never passes. The logic for `only` is built and
+tested; lifting the refusal is a reviewed change in step 4, after what is
+listed there.
+
+### What a pass checks before it publishes the balancer's address
+
+All of it, on every pass. If any of it fails, the pass publishes the VMs' own
+addresses under the guards it always had, which is exactly the `off` output.
+The log calls that "withdrawn".
+
+1. GEO routing is off. The combination is refused, not designed.
+2. The address reads back by its resource name. Every target TCP proxy in the
+   project writes the PROXY line (the check #977 brought), and the balancer's
+   own fronts its backend service. The backend service carries the marker.
+3. Every backend is a gateway group of the inventory, and a region that is
+   drained, pending or excluded is at capacity 0.
+4. Every instance the balancer lists (`get-health`) behind a backend with
+   capacity above 0 was attested by its own address in this pass, on an image
+   that reads the PROXY line. At least two of them are healthy.
+5. A plain TLS handshake through the address completes, and one that follows
+   a PROXY line of the probe's own does not (below).
+
+And for each name: every instance of item 4 qualified for that name by the
+probe the reconciler always made, and attestation through the balancer's
+address passes for that name, with the TLS exporter binding required. That is
+the binding that shows TLS ends in the workload and not at the proxy.
+
+So the balancer's address is published only when every instance it can send
+to has passed the checks a VM's own address gets, in the same pass, and the
+path through the balancer has passed them too. `get-health` is used for
+membership only; it is liveness and says nothing of what an instance is.
+
+The minimum-size guards. The reconciler's own is unchanged: item 4 already
+requires two healthy, attested instances behind the address. The Route 53
+copy for the backup domains accepts a single address only when it equals the
+balancer's, read by resource name at that moment; any other single address is
+refused as before.
+
+This note left open what the reconciler does with a VM that fails attestation
+once the record is the balancer's. It withdraws: item 4 fails, and that pass
+publishes the attested VMs without the failing one. The line names the
+instance. The remedy is an operator drain of its region, after which the
+balancer is publishable on the others, or deleting the instance. The
+reconciler does not change capacity itself. Its account can read Compute and
+write DNS; a loop that takes regions in and out of the balancer is a larger
+grant than that.
+
+A withdrawal does not fail the pass, so it does not fail a rollout's
+reconcile step either: a VM elsewhere that stops attesting does not fail a
+rollout today. Two findings do fail it: the caller's line being taken (below),
+and a drained region that is still a balancer target.
+
+No hysteresis. A read of the balancer's state that fails after its retries
+means the balancer was not verified in that pass, so it is not published in
+that pass. A flaky read therefore moves the names to VM addresses for a pass
+and back.
+
+Below the floor. With fewer than two attested VMs a pass has always refused
+to shrink the canonical record: it leaves the last-good record and fails,
+before it reaches the canonical writes. With the setting on, that last-good
+record can hold the balancer's address with nothing verified behind it, so
+such a pass first rewrites the canonical record and its mirror without the
+balancer's address, keeping the VM addresses that were there, and then fails
+as before. Two cases are left open, one for each later setting: step 4 lists
+both.
+
+### The caller's line ("B7")
+
+A gateway believes the PROXY line on a connection from the balancer because
+the balancer writes its own line first. The probe connects through the
+balancer, sends a line of its own with documentation addresses, and then
+starts a TLS handshake. With the balancer's line in front, the gateway reads
+the probe's as a bad TLS record and closes. If that handshake completes, the
+caller's bytes were taken for the balancer's. A control handshake without the
+line has to complete in the same run, or "refused" could mean "down".
+
+- In every pass while the setting is on. A completed handshake writes
+  `reconcile: EMERGENCY ...`, withdraws the balancer from every name and
+  exits non-zero, which also stops a rollout at its next reconcile step.
+  `infra/gateway_balancer_alerts.tf` pages on that line from the scheduled
+  job.
+- In every setting, `off` included, from the five-minute DNS workflow. There
+  a finding fails the step with a generic message and files nothing: that
+  repository's logs and issues are public.
+
+While the setting is `off` the scheduled job does not probe, so nothing pages:
+the failing workflow step is the only signal in the dark stage.
+
+### Drains
+
+A rollout drained a region by removing it from DNS, then verified the new VMs
+by address before DNS admitted them. Behind the balancer a new VM takes
+traffic as soon as its liveness port answers, before those gates. The
+equivalent drain is the region's backend at capacity 0: no new connections,
+open ones finish.
+
+The existing drain flag does it, because every place in the tooling that
+means "take this region out" already calls that flag. With the setting on:
+
+- Set: capacity 0, read back, wait a settle time (90 s, a guess until it is
+  measured), then read the record again and record the drain in it. The
+  second read matters: the wait is long enough for an operator to set `off`
+  or another drain, and a write from the first read would undo either.
+- Clear: clear the drain, then capacity 1, but only if every running instance
+  of the region attests on an image that reads the PROXY line, and only if
+  the record, read again after that check, does not show the region drained
+  again. Otherwise the region stays at capacity 0, with a warning that says
+  why.
+
+The order is chosen so that an interruption leaves "capacity 0, not marked
+drained" (less capacity) and never "marked drained, still a target". The
+deploy script refuses to roll a region whose backend is above capacity 0
+while the setting is on. With `off` the flags do what they did.
+
+### Terraform and the backends
+
+This note said "Terraform ignores that field". It cannot. A backend service's
+`backend` is a set, and `ignore_changes` cannot name one attribute inside a
+set's element. So `google_compute_backend_service.gateway` ignores the whole
+backend set, and that has costs:
+
+- CI no longer applies a change to membership, balancing mode or utilization.
+  Adding or removing a backend is an operator's `gcloud` step, followed by
+  the edit of `local.gateway_groups`. A `check` block compares the live
+  backends with the map and warns on every plan while they differ.
+- The old off switch (the empty map) does nothing. The switch is the
+  setting.
+
+The gateway tooling cannot read this repository at run time, so it cannot see
+whether that rule is applied. The backend service's description carries a
+marker, `[gateway-rollout-owns-capacity]`, which the reconciler requires
+before it turns the setting on and on every pass that would publish the
+balancer. Without the rule, an apply of this root during a roll would put a
+drained region's capacity back to 1. `tests/test_gateway_lb_terraform.py`
+keeps the marker and the rule together.
+
+An apply that races a drain cannot silently undo it: with the rule it plans
+no backend change, and an update of another field carries the fingerprint of
+the state it read, so it fails if the rollout changed capacity in between.
+The second half is inferred from the provider's source and the API's
+documentation, not observed.
+
+Two applies get round the rule, and both are made by hand. An apply of
+`infra/` from a checkout older than this change knows neither the rule nor
+the marker: in one update it takes the marker off and sends the backends as
+that checkout writes them, every capacity back at 1. And a replacement of the
+backend service, which only an operator's own plan can carry out, creates it
+again from the map with every backend at capacity 1. CI does neither: it
+applies this root from main only, and its plan guard refuses a replacement.
+The way to avoid both is never to apply `infra/` locally.
+
+The check block cannot fail a plan. A backend that is not a regional instance
+group, such as a zonal group or a network endpoint group added by hand, is a
+difference like any other: the check warns, and every other change of the
+root still applies.
+
+### The image floor
+
+Step 2 says the cutover waits until the image a rollback would restore reads
+the PROXY line. Nothing could tell such an image from an older one. Now the
+deploy's build job tags a released image `gcp-proxy-line-<commit>` when its
+commit descends from #977's merge commit, from the real history, and never
+moves a tag.
+
+- The reconciler counts an image as reading the line only if it carries such
+  a tag (item 4 above).
+- The setting cannot be turned on while a rollback would restore an untagged
+  image: every region's two newest instance templates must carry tagged
+  images.
+- The clear never restores capacity to a region on an untagged image. A
+  rollback to one, by the recovery script or by hand, leaves that region out
+  of the balancer and served by VM address, where an older image serves
+  correctly.
+
+#977's own image was built before the build job had that step and carries no
+tag. No image is tagged by hand, so the first tagged image is the one
+released from step 3's gateway change itself, and the setting can be turned
+on only after one more release has rolled every region.
+
+### Named port
+
+`deploy-gcp-mig.sh` gives a new group `tls:443` and reads it back; gives it
+to an existing group that lacks it, keeping the group's other named ports;
+and refuses, before any change, to roll a group whose `tls` is another port
+or whose ports it cannot read. With today's groups that is one read and no
+change.
+
+### Autoscaler awareness
+
+The decisions of #432, redone on today's tooling, ahead of step 5 so that a
+group can be given an autoscaler at all. The tooling suspends a group's
+autoscaler before the region is drained and resumes it after the region is
+promoted, recovered or cleaned up; the deploy script never resizes an
+autoscaled group, and sizes the surge so that a grown group still rolls in
+two holds per zone; the stockout workflow detaches the autoscaler first, and
+its tool refuses a group that still has one. On a group with no autoscaler,
+which is all of them, each of these is one read and the same commands as
+before, in the same order.
+
+### Not built: draining
+
+The balancer's connection draining stays 0, and the rollout's hold and waits
+are untouched. Step 5 has the analysis.
+
+### Not verified
+
+Nothing in step 3 was run against production. What is still unmeasured or
+unseen, each of which step 4 needs:
+
+- how long a capacity change takes to stop new connections (the 90 s settle
+  time is a guess), and that open connections continue;
+- how the API reports a backend at capacity 0. The tooling takes a capacity
+  it cannot read as unknown and fails closed: if the field were left out at
+  0, a drain would not read back, the drain flag would fail, and no rollout
+  could start while the setting is on. The measurement above shows it;
+- that `get-health` and the backend service read the way the reconciler's
+  account sees them in production;
+- attestation through the balancer for each derived name, with the exporter
+  binding;
+- a certificate renewal (TLS-ALPN-01) for a canonical name while it resolves
+  to the balancer;
+- the update of a backend's capacity failing on a stale fingerprint, and
+  Terraform's doing the same;
+- the page for the EMERGENCY line arriving.
+
+## Step 4: cutover
+
+`mixed`, watch, then `only`. The way back at every point is the reconciler's
+setting: `off` republishes the VM addresses within one pass and one record
+lifetime. The balancer stays up either way.
+
+Two things that step 3 did not build are prerequisites of this step. Under
+`mixed` the VM addresses stay beside the balancer's, so each costs less there
+than under `only`. Whether `mixed` may begin before they are done is to be
+decided when this step starts; this note does not decide it. The tooling
+refuses `only` outright, and gives the first of these and the receipt keys
+(below) as its reasons.
+
+- **A way to test a region through the balancer before it takes balancer
+  traffic.** One global backend service cannot be steered to one region, and
+  the path that carries the PROXY line cannot be exercised from outside
+  Google's ranges. So no rollout gate tests a region on that path: the gates
+  verify each VM by its own address, and the first region whose capacity is
+  restored is the canary for a release on the balancer's path. Under `mixed`
+  that canary carries a share of traffic; under `only` it would carry all of
+  a region's. A dark listener per region would give the gates a path to
+  test; it touches the "one balancer" tests in this repository.
+- **Liveness answers before a VM can attest.** A new VM answers its liveness
+  port before its attestation endpoint is ready. In a rollout that is
+  harmless, because new VMs appear only in a region at capacity 0. A VM that
+  a group replaces by itself in a serving region takes balancer traffic at
+  once, and item 4 of the pass fails until it attests, which withdraws the
+  balancer for those minutes: every name moves to VM addresses and back.
+  Either liveness comes to mean "can attest", or item 4 gets an allowance for
+  an instance's first minutes.
+
+Before `mixed`, also:
+
+- Both step 3 changes are merged, the gateway's has rolled, and this root is
+  applied: the backend service's description reads back with the marker, and
+  the workflow that changes the setting can authenticate.
+- Every region's two newest instance templates carry tagged images (step 3,
+  "The image floor"): the release of step 3's gateway change and one more
+  after it.
+- No deploy run from before step 3 is queued. Such a run cannot roll while the
+  setting is on, and must not be re-run.
+- The list under "Not verified" in step 3 is measured or seen. For the settle
+  time: with the setting `off` and no rollout running, an operator sets one
+  backend to capacity 0 by hand and samples handshakes through the balancer
+  with that region's own server name, which only that region's VMs accept,
+  until they stop; then restores it. For the page: one synthetic log entry.
+  The standing probe has reported no finding for days.
+- The decision on connection logs (below).
+- **The backup domains below the floor.** The Route 53 copy runs after a pass
+  that succeeds. A pass below the floor fails, so the backup names keep their
+  last copy, the balancer's address included, while the canonical record
+  loses it. The copy has to follow that withdrawal before the setting is
+  turned on.
+
+Before `only`, also. Nothing in step 3 can set it, and lifting that refusal
+is a reviewed change:
+
+- **The floor.** Below the floor a record that also holds VM addresses loses
+  the balancer's address (step 3). Under `only` the record is the balancer's
+  address alone, nothing attested can take its place, and the pass leaves it
+  as it is. Whether that is right, or what should be published instead, has
+  to be decided before `only` can be set.
+
+- **Receipt keys.** The control plane's collector resolves the canonical name
+  and fetches one receipt key per address. With the balancer's address alone
+  it would see one VM per run. It needs another way to enumerate the VMs; the
+  per-region names would do. `mixed` is not affected.
+- **The backup domains.** They copy the canonical record, so under `only`
+  they hold the one address too. Keeping them on VM addresses would leave a
+  path that does not depend on the balancer. They follow the canonical name
+  as built; the choice is open.
+
+## Step 5: autoscaling
+
+One autoscaler per group, in Terraform: 2 to 8 VMs, 60% CPU, a 480 s
+initialization period, at most one VM removed per 10 minutes. Scale-out only
+until `only`; then scale-in too, since the balancer drains a VM before the
+group deletes it (10 minutes, then the workload's own 90 s). TDX VMs cannot be
+reserved, so a scale-out can meet a zone with none to give; the balancer
+overflows to other regions meanwhile.
+
+What has to be settled first:
+
+- **Draining.** Below.
+- **Who owns an autoscaler's mode.** The tooling does, since step 3: it
+  suspends for a roll and resumes to scale-out only, or to on when the
+  setting is `only`. Terraform must then ignore the mode
+  (`autoscaling_policy[0].mode`; a list, so that can be written).
+- **Scale-in and the per-region names.** A VM the group is deleting is still
+  listed by its region's name until a pass drops it. The reconciler has to
+  leave out instances a group is deleting.
+- **Scale-out and the pass.** The second prerequisite of step 4: every
+  scale-out adds a VM that answers liveness before it can attest, and each
+  would withdraw the balancer for minutes.
+- **The stockout tool detaches the autoscaler.** Terraform recreates it on
+  its next apply; the run says so.
+
+### Draining
+
+Until scale-in, nothing needs it. Every VM the tooling deletes is in a region
+whose backend is already at capacity 0, because a rollout drains first.
+Scale-in is the first deletion with no drain before it.
+
+Raising it the way this note planned does not fit. The plan was to keep the
+rollout's readiness hold, set draining to 600 s and add ten minutes to every
+stable wait. Per replaced VM the cost becomes 760 + 600 + up to 60 s, and a
+pair of VMs in one zone goes from 25 to 47 minutes. Growing the primary's
+stable wait, the secondaries' forward deadline and both recoveries by 20
+minutes takes the rollout job's modelled worst case from 354.5 minutes to
+434.5, against the job's limit of 355 and GitHub's of 360.
+
+The plan instead: the draining wait takes the place of the readiness hold.
+The hold (600 s) exists so that an old VM outlives its replacement's boot by
+ten minutes. With draining D on a group, the group itself keeps the old VM for
+D seconds after it decides to delete it. So the deploy script would set the
+hold to max(0, 600 - D), where D is read live at each region's roll: the
+longest draining time of any backend service that names the group, 0 if
+none. D = 0 is today's argument. D = 600 is no hold and the same timeline,
+plus up to 60 s per deletion. D above 600 refuses the roll before any drain.
+No workflow timeout changes. The stockout tool's 900 s wait after a delete
+becomes 900 + D.
+
+It rests on one behaviour that is inferred and has to be proven first: during
+the draining wait the old VM stays running and keeps answering on its own
+address, so the per-region names and the reconciler see it as they do today.
+Google documents that the deletion is delayed and the instance terminated
+afterwards; it does not say in so many words that direct connections go on.
+The proof: with draining raised, the stockout workflow's add-then-remove on
+one region, which that workflow has already drained; time the delete, and
+confirm the VM answers its attestation endpoint on its own address
+throughout. If the inference were false, a region's own name would point at
+dead VMs for the minutes their replacements need to attest, in a region
+already out of canonical traffic, and the way back is draining 0 here.
+
+The alternative keeps the hold, grows the waits by 20 minutes each and moves
+two regions into a second job with its own budget and finalizer. Every
+release is then up to about 50 minutes longer.
+
+Whichever is chosen: no apply of this root may change draining while a
+gateway rollout runs, in either direction, because a region's hold is
+computed when its roll begins. Nothing enforces that.
+
+## Costs and limits
+
+- The balancer bills a listener and each gigabyte through the proxy. API
+  traffic is small in bytes, so this is minor next to the VMs it fronts.
+- The backend service logs every connection while dark, and a log line
+  carries the caller's address. Keeping, sampling or stopping that once
+  customers' connections arrive is a cutover decision, for privacy first.
+- The idle timeout is one hour. The gateway closes idle connections first
+  (60 s), and sends a keep-alive every 15 s on a stream.
+- A gateway that accepts connections but is otherwise broken stays in the
+  balancer: the check is liveness. The reconciler keeps attesting every VM,
+  and when one fails, the pass stops publishing the balancer's address
+  (step 3).
+
+## Decisions for the operator
+
+- Step 2 needs a gateway release, with the per-image grants a release needs.
+- Whether the balancer logs customers' connections (their addresses) after
+  the cutover, and at what sample rate.
+- When the gateway's public trust page says that an API name may resolve to
+  a load balancer that relays TCP and holds no key. Step 3 leaves that text
+  as it is: it is a public statement of how clients are served, and it is
+  true while the setting is `off`.
+- Whether the backup domains stay on VM addresses under `only`.
+- Whether the per-region names stay on VM addresses for good or get regional
+  balancers later.
+- Machine size. #432 doubled it to c3-standard-8; this plan keeps
+  c3-standard-4 and lets the group grow instead.

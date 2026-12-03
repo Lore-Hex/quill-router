@@ -2040,6 +2040,51 @@
   }
 }
 
+/* Model comparison pages: a shorter hero. The Band is half height and the
+   bottom padding (which holds the Band) is tighter, so the table starts
+   sooner. The hero has no button; the closing band carries Start building. */
+:root[data-brand="nyte"] main > .compare-hero {
+  /* Copy starts at the same left edge as the table below, not centred. */
+  align-content: stretch;
+  padding-top: 28px;
+  padding-bottom: 80px;
+}
+
+:root[data-brand="nyte"] main > .compare-hero::after {
+  height: 48px;
+  background-size: 100% 60px;
+}
+
+/* Title and Practical read use the table's full width, so both edges line
+   up with the table below. */
+:root[data-brand="nyte"] main > .compare-hero > * {
+  width: 100%;
+}
+
+/* Long model names step the title down (data-title-size, set from its
+   length in page_headers.py) instead of stacking up three lines. */
+@media (min-width: 761px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="l"] h1 { font-size: 48px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-title-size="xl"] h1 { font-size: 40px; }
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="l"] h1 { font-size: 30px; }
+  :root[data-brand="nyte"] main > .compare-hero[data-phone-title-size="xl"] h1 { font-size: 26px; }
+}
+
+@media (max-width: 700px) {
+  :root[data-brand="nyte"] main > .compare-hero {
+    padding-top: 24px;
+    padding-bottom: 40px;
+  }
+
+  :root[data-brand="nyte"] main > .compare-hero::after {
+    height: 32px;
+    background-size: 100% 40px;
+  }
+}
+
 /* The model page sets its colour names on its wrapper; the Ink hero
    re-points them at the dark values. */
 :root[data-brand="nyte"] .model-detail-page .md-hero {

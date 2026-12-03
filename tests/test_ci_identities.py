@@ -23,6 +23,7 @@ from tests.test_spanner_schema_audit_workflow import _gcp_wif_identities
 ROOT = Path(__file__).resolve().parents[1]
 GCP_WIF = ROOT / "infra/gcp_wif.tf"
 CI_IDENTITIES = ROOT / "infra/ci_identities.tf"
+DIRECT_PROVIDER_SECRETS = ROOT / "infra/direct_provider_secrets.tf"
 GATEWAY_ROLLOUT_ROLE = ROOT / "infra/aws_gateway_rollout_role.tf"
 REFRESH_WORKFLOW = ROOT / ".github/workflows/refresh-prices.yml"
 # The attribute condition with every list of workflow refs emptied. Apart from
@@ -240,6 +241,56 @@ def test_prices_secret_list_matches_the_workflow() -> None:
     identities = CI_IDENTITIES.read_text()
     assert "for_each = toset(local.ci_prices_secret_ids)" in identities
     assert "for_each = toset(local.ci_prices_described_secret_ids)" in identities
+
+
+def test_direct_provider_secret_list_is_well_formed() -> None:
+    secrets = wif_tiers.string_lists(DIRECT_PROVIDER_SECRETS)["direct_provider_secret_ids"]
+    assert secrets == sorted(set(secrets)), "direct_provider_secret_ids must be sorted and free of duplicates"
+    assert all(re.fullmatch(r"(trustedrouter|quill)-[a-z0-9-]+", secret) for secret in secrets), secrets
+    # The enclave's rollout preflight failed on this key when its grant was
+    # forgotten (it was added to the enclave by hand, without one).
+    assert "trustedrouter-lyber-api-key" in secrets
+    # Provider credentials only: no prompt, device key, gateway token or ACME key.
+    assert not [secret for secret in secrets if re.search(r"prompt|device-keys|internal-gateway|acme", secret)]
+
+
+def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
+    """quill-workload and tr-deploy are granted every provider key by one
+    resource iterating one list, so neither can lack a key the other has."""
+    text = DIRECT_PROVIDER_SECRETS.read_text()
+    resources = re.findall(r'^resource "(\w+)" "(\w+)"', text, re.MULTILINE)
+    assert resources == [("google_secret_manager_secret_iam_member", "direct_provider_secret_reader")]
+    readers = re.search(r"^  direct_provider_secret_readers = \{\n(.*?)^  \}$", text, re.MULTILINE | re.DOTALL)
+    assert readers is not None
+    assert dict(re.findall(r"^\s*(\w+)\s*=\s*(.+)$", readers[1], re.MULTILINE)) == {
+        "enclave_workload": 'local.secret_readers["enclave_workload"]',
+        "deploy": 'local.secret_readers["deploy"]',
+    }
+    block = _resource_blocks(DIRECT_PROVIDER_SECRETS, "google_secret_manager_secret_iam_member")["direct_provider_secret_reader"]
+    assert (
+        "for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :" in block
+    )
+    assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']
+    assert re.findall(r"^  secret_id\s*=\s*(.+)$", block, re.MULTILINE) == ["each.value.secret_id"]
+    # Additive only: an authoritative binding or policy would drop the other
+    # readers of the same secret.
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"_iam_(binding|policy)\b|google_project_", code)
+
+
+def test_prices_provider_keys_come_from_the_one_provider_list() -> None:
+    lists = wif_tiers.string_lists(CI_IDENTITIES)
+    prices, non_provider = lists["ci_prices_secret_ids"], lists["ci_prices_non_provider_secret_ids"]
+    providers = wif_tiers.string_lists(DIRECT_PROVIDER_SECRETS)["direct_provider_secret_ids"]
+    assert set(non_provider) <= set(prices)
+    missing = sorted(set(prices) - set(non_provider) - set(providers))
+    assert not missing, f"refresh-prices reads provider keys the enclave is not granted: {missing}"
+    # The same rule is a precondition, so a plan fails before CI's tests run.
+    block = _resource_blocks(CI_IDENTITIES, "google_secret_manager_secret_iam_member")["ci_prices_secret"]
+    assert (
+        "condition     = contains(local.direct_provider_secret_ids, each.key) "
+        "|| contains(local.ci_prices_non_provider_secret_ids, each.key)" in block
+    )
 
 
 def test_probe_project_role_reads_configuration_only() -> None:

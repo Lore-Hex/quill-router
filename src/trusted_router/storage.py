@@ -3869,6 +3869,24 @@ class InMemoryStore:
             now=now,
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        self.rate_limit_store.put_marker(
+            namespace=namespace, subject=subject, value=value, ttl_seconds=ttl_seconds, now=now,
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
     # ── Wallet challenges + verification tokens ────────────────────────
     # These delegate to composed feature stores. See
     # storage_wallet_challenges.py and storage_verification_tokens.py.

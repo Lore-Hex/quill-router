@@ -142,9 +142,25 @@ policy:
   non-blocking descriptor of its own, so a backed-up stderr loses the stacks
   rather than holding the exit. Read the stacks from the instance's stderr:
   the frame each thread is waiting in is the cause, and it belongs in the
-  follow-up. An exit with no stacks points at the log pipe, and a
-  `serve.stall_dump_blocking` warning at startup means the descriptor fell
-  back to stderr itself.
+  follow-up. An exit with no stacks points at the log pipe. Where the
+  process cannot open that descriptor it uses stderr itself. If stderr
+  blocks, as it normally does, the exit timer still writes to it, and can
+  then wait behind a full pipe. The early samples below are not taken (a
+  sample must never wait on a full pipe while it holds every Python thread)
+  and nothing is logged about either fact: the note of a failed diagnostic
+  is never written to a descriptor that blocks. A
+  `serve.stall_diagnostics_unavailable` line marks a diagnostic that failed
+  where there was a descriptor safe to say so on.
+  Earlier, at 5 and at 15 seconds without a tick, the process writes a
+  `serve.loop_stall_sample` line and every thread's stack, and keeps running.
+  It takes those stacks while holding the GIL, because a sample taken from a
+  signal handler, without the GIL, once ended the process it was observing.
+  A sample line with `python_progress=stalled` and no stacks under it comes
+  from a helper process: native code was holding the GIL, no Python thread
+  could run, and the stacks could not be read safely. `main_wait` on that
+  line is the kernel wait of the main thread; the stacks follow if the loop
+  is still stalled when Python runs again, and in any case when the 30-second
+  exit fires.
 - Successful billing calls taking at least 10 seconds are counted. More than
   two per minute for three consecutive minutes opens one incident.
 - The general Spanner contention policy has three independent gates: more than

@@ -5,6 +5,26 @@ from nyte_v2 import index_panel, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_proof_of_geography_ad_destination(self):
+        from html.parser import HTMLParser
+
+        class Elements(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                tags.setdefault(tag, []).append(dict(attrs))
+
+        tags = {}
+        Elements().feed(render_nyte("proofofgeography"))
+        url = "https://nytex.com/proofofgeography"
+        self.assertIn({"rel": "canonical", "href": url}, tags["link"])
+        self.assertIn({"property": "og:url", "content": url}, tags["meta"])
+        frame, = tags["iframe"]
+        self.assertEqual(frame["src"], "https://proofofgeography.com/")
+        self.assertEqual(frame["referrerpolicy"], "no-referrer")
+        self.assertTrue(frame["title"])
+        links = {a.get("href") for a in tags["a"]}
+        self.assertIn(frame["src"], links)
+        self.assertIn(frame["src"] + "paper.pdf", links)
+
     def test_evidence_script_is_scoped_to_nyte_release(self):
         import tempfile
         from pathlib import Path

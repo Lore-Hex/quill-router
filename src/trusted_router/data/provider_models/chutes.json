@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-02T08:28:47Z",
+  "generated_at": "2026-12-03T15:04:16Z",
   "price_scale": "microdollars_per_million",
   "model_count": 25,
   "models": [
@@ -760,9 +760,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 950000,
-      "output_token_price_per_m": 2950000,
-      "cached_input_token_price_per_m": 95000
+      "input_token_price_per_m": 850000,
+      "output_token_price_per_m": 2650000,
+      "cached_input_token_price_per_m": 85000
     }
   ]
 }

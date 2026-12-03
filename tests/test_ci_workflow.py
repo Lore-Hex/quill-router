@@ -185,6 +185,20 @@ def test_ci_shards_record_durations_using_existing_split_weights() -> None:
         assert upload["uses"] == "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02"
         assert upload["with"]["path"] == path
         assert upload["with"]["retention-days"] == 7
+        if job_name in ("test", "test-heavy"):
+            # The weights are advisory. An artifact-service timeout on this
+            # upload must not fail the shard or skip the coverage stash that
+            # follows it (a skipped stash fails the coverage job and so the
+            # release, though every test passed). Bounded, like the failure
+            # record's upload.
+            assert upload["continue-on-error"] is True
+            assert upload["timeout-minutes"] == 5
+            stash = next(i for i, step in enumerate(steps) if step.get("name") == "Stash this shard's coverage")
+            assert stash > steps.index(upload)
+        else:
+            # test-post-cutover is mirrored by the on-demand workflow, whose
+            # jobs carry no continue-on-error at all (see the mirror test).
+            assert "continue-on-error" not in upload
 
 
 def test_default_oracle_uses_its_own_weights() -> None:

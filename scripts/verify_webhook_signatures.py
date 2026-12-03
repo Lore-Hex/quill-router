@@ -172,7 +172,11 @@ CASES: tuple[WebhookCase, ...] = (
         body={
             "Type": "Notification",
             "MessageId": "tr-signature-check",
-            "TopicArn": "arn:aws:sns:us-east-1:000000000000:tr-signature-check",
+            # An allowlisted topic (settings.ses_feedback_topic_arns), so a
+            # signature check that failed open is reported as ACCEPTED rather
+            # than hidden behind the topic refusal. The message kind is
+            # unknown to the handler, so even an accepted probe changes nothing.
+            "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
             "Message": json.dumps({"notificationType": "TR_SIGNATURE_CHECK"}),
             "Timestamp": "2026-01-01T00:00:00.000Z",
             "SignatureVersion": "1",

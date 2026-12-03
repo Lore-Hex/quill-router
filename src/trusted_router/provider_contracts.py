@@ -2,6 +2,9 @@
 
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
+MAPLE_ERGO_MODEL_ID = "amazon/ergo"
+MAPLE_ERGO_NATIVE_ID = "ergo"
+MAPLE_NATIVE_IDS = {MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID}
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
@@ -16,6 +19,22 @@ MAPLE_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# Separate release and worker; never inherit DeepSeek's qualified regions.
+MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
+
+
+def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == MAPLE_MODEL_ID:
+        return MAPLE_GATEWAY_REGIONS
+    if model_id == MAPLE_ERGO_MODEL_ID:
+        return MAPLE_ERGO_GATEWAY_REGIONS
+    return frozenset()
+
+
+def maple_managed_endpoint(model_id: str, native_id: str | None, usage_type: str) -> bool:
+    return native_id is not None and MAPLE_NATIVE_IDS.get(model_id) == native_id and usage_type == "Credits"
 
 # AWS BootstrapData.Region and Azure QUILL_AZURE_REGION carry native names.
 # These are alternate wire names for reviewed fleets, not additional locations.
@@ -271,6 +290,10 @@ BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europ
 # attestation and would return 502. Remove when AWS/Azure gateways run
 # quill-cloud-proxy >= 4a17b292 (QCP #755).
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# Lyber requires both the new gateway adapter and a cloud-local credential.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
+    "lyber": frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
@@ -427,13 +450,15 @@ def provider_model_available_from_gateway_region(
     gateway_region: str,
 ) -> bool:
     if provider_slug == "maple":
-        return model_id == MAPLE_MODEL_ID and gateway_region in qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS)
+        return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in (
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
             else BEDROCK_GATEWAY_REGIONS
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((provider_slug, model_id))
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

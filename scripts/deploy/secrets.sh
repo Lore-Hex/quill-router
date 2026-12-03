@@ -179,6 +179,12 @@ ensure_secret_from_env_file "VERIFF_API_KEY" "trustedrouter-veriff-api-key"
 ensure_secret_from_env_file \
   "VERIFF_SHARED_SECRET_KEY" \
   "trustedrouter-veriff-shared-secret-key"
+# Cloudflare Turnstile widget secret (wallet email-verification human check).
+# The runtime reads it through the project-level accessor role; no grant.
+ensure_secret_from_env_file \
+  "TURNSTILE_SECRET_KEY" \
+  "trustedrouter-turnstile-secret" \
+  "TR_TURNSTILE_SECRET_KEY"
 ensure_secret_from_env_file "THINKING_MACHINES_API_KEY" "trustedrouter-thinking-machines-api-key" "TINKER_API_KEY"
 ensure_secret_from_env_file "WAFER_API_KEY" "trustedrouter-wafer-api-key"
 ensure_secret_from_env_file "CRUSOE_API_KEY" "trustedrouter-crusoe-api-key"

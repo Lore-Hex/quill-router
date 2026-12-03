@@ -2543,11 +2543,11 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "The managed uncensored DeepSeek route uses Maple Transport V2 from "
-            "inside TrustedRouter's measured enclave. Each request verifies a "
-            "Nitro image against the gateway's production measurement policy. "
-            "The qualified route enforces the reviewed dedicated GPU worker "
-            "and immutable model weights. Unexpected measurements fail closed; "
+            "On qualified gateways, the managed uncensored DeepSeek and Amazon Ergo "
+            "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
+            "Each request verifies the Maple front against that model's measurement "
+            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
             "Account and billing metadata are separate from prompt/response content. "
@@ -4730,6 +4730,21 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "Gemma. Cerebras Systems Inc. is itself a US company with principal "
             "executive offices in Sunnyvale, California, which is recorded as "
             "the cerebras PROVIDER jurisdiction, not as a model origin."
+        ),
+    ),
+    "coralbricks": ModelOrigin(
+        country=None,
+        lab_name="Coral Bricks (serving namespace)",
+        source_url="https://www.coralbricks.ai/models",
+        note=(
+            "Not a creator prefix: the coralbricks ingest namespaces Coral "
+            "Bricks' unqualified upstream ids under its own slug. Checked "
+            "coralbricks.ai and its models page on 2026-12-03: the ids are "
+            "Value, Standard and Fast serving tiers of DeepSeek V4.1 Flash "
+            "and a Value tier of Amazon Ergo 1.0, and Coral Bricks claims no "
+            "training or fine-tuning of them. Origin varies per model and is "
+            "read from those labs' rows. Coral Bricks AI Inc.'s US home is "
+            "the coralbricks PROVIDER jurisdiction, not a model origin."
         ),
     ),
     **{

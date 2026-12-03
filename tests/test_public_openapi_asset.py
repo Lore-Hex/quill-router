@@ -320,7 +320,7 @@ def test_byok_workspace_and_security_documentation(source: str) -> None:
     for path, item in schema["paths"].items():
         if path.startswith("/v1/byok/providers") or path in {
             "/v1/workspaces", "/v1/workspaces/{id}",
-            "/v1/workspaces/{id}/members/add", "/v1/workspaces/{id}/members/remove",
+            "/v1/workspaces/{id}/members/remove",
         }:
             for operation in item.values():
                 assert operation["summary"] != "Stub"

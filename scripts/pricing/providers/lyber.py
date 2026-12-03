@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -12,13 +13,9 @@ URL = "https://api.lyber.ai/v1/models"
 SLUG = "lyber"
 MANIFEST_STALE_FALLBACK = True
 MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/lyber.json"
-# Do not expose Kimi on a new identity without the organization/verification gate.
-# New models must be qualified independently, not inferred from a similar name.
-_POLICIES = {
-    "deepseek-v4.1-flash-1017-abliterated": "inference-net-usage-v1",
-    "hy4-abliterated": "inference-net-usage-v1",
-    "inkling-2-mini-abliterated": "self-hosted-cache-v1",
-    "ling-3.1-flash-abliterated": "inference-net-usage-v1",
+_OFFERING_POLICIES = {
+    "hosted": "inference-net-usage-v1",
+    "self_hosted": "self-hosted-cache-v1",
 }
 _RATES = {
     "input_micro_usdc_per_million_tokens": "prompt",
@@ -28,7 +25,10 @@ _RATES = {
 
 
 def canonical_model_id(native_id: str) -> str | None:
-    return f"lyber/{native_id}" if native_id in _POLICIES else None
+    # No aliases or foreign namespaces. Kimi requires a verified organization.
+    if "kimi" in native_id or not re.fullmatch(r"[a-z0-9]+(?:[.-][a-z0-9]+)*-abliterated", native_id):
+        return None
+    return f"lyber/{native_id}"
 
 
 def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -36,7 +36,7 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[str] = set()
     for row in rows:
         model = row.get("id")
-        if not isinstance(model, str) or model not in _POLICIES:
+        if not isinstance(model, str) or canonical_model_id(model) is None:
             continue
         if model in seen or row.get("owned_by") != "lyber":
             raise ValueError("lyber: ambiguous model identity")
@@ -46,9 +46,15 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             raise ValueError("lyber: missing readiness")
         if not meta["ready"]:
             continue
+        repo = meta.get("hf_repo")
+        if (row.get("object") != "model" or meta.get("modified_weights") is not True
+                or not isinstance(repo, str) or not repo.strip() or "kimi" in repo.casefold()):
+            continue
+        offering = meta.get("offering")
+        policy = _OFFERING_POLICIES.get(offering) if isinstance(offering, str) else None
         billing = row.get("billing")
-        if (not isinstance(billing, dict) or billing.get("currency") != "USDC"
-                or billing.get("billing_policy") != _POLICIES[model]
+        if (not policy or not isinstance(billing, dict) or billing.get("currency") != "USDC"
+                or billing.get("billing_policy") != policy
                 or not isinstance(billing.get("price_version"), str) or not billing["price_version"].strip()
                 or billing.keys() - (_RATES.keys() | {"currency", "billing_policy", "price_version", "reservation_preview_url"})):
             raise ValueError("lyber: unrecognized billing contract")
@@ -75,9 +81,8 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 CATALOG = DirectOpenAIProvider(DirectOpenAIProviderSpec(
     slug="lyber", base_url="https://api.lyber.ai/v1", api_key_env="LYBER_API_KEY",
     explicit_model_map={}, model_id_resolver=canonical_model_id, normalize_rows=normalize_rows,
-    reviewed_unpriced_model_ids=frozenset(f"lyber/{model}" for model in _POLICIES),
-    canary_max_tokens=96, canary_expected_content="PONG", canary_require_usage=True,
-    canary_require_message=True,
+    canary_max_tokens=256, canary_prompt="Reply with only PONG.", canary_expected_content="PONG",
+    canary_require_usage=True, canary_require_message=True, canary_require_model_match=True,
 ), manifest_path=MANIFEST_PATH)
 UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 fetch = CATALOG.fetch

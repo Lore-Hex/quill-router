@@ -3,6 +3,15 @@
 The four `TR Growth` Axiom dashboards read `trustedrouter-marketing`. They are
 separate from the continuously shipped operational `trusted-router-logs` dataset.
 
+Run `python -m scripts.axiom_growth.dashboards --validate` before `--publish`.
+The one-million-row input limit applies to each chart source and to the merged
+acquisition snapshots. Acquisition rows are split by a stable hash of the
+event ID, so later exports of an event stay in the same partition. Each
+partition selects the latest export per original grouping key. Visitor counts,
+filters, rankings and rates run on the union, not on per-partition totals.
+If a named input hits the limit, repartition that input; do not increase the
+limit, sample records or silently shorten the reporting period.
+
 ## September 16 Incident
 
 The dashboards were backed by a September 11 manual snapshot. Their five-minute

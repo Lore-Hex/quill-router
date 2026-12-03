@@ -19,7 +19,22 @@ certificates with their DNS authorizations and `_acme-challenge` records
 (`control_lb_certificates.tf`), plus the deploy account's Certificate Manager
 role that lets this root manage them, and the Cloud Armor security policies of
 the global HTTPS load balancer and the Lightning funding site
-(`cloud_armor.tf`).
+(`cloud_armor.tf`), and the GCP gateway fleet's load balancer
+(`gateway_lb.tf`: an address, a TCP listener and proxy, a backend service over
+the four gateway groups, its health check and the firewall rule for the
+gateways' liveness port). That balancer is dark: no DNS name points at it; see
+`docs/design/gateway-load-balancer.md`. Terraform creates the backend service
+with the four groups and then ignores its backend set: which groups are
+backends, and each one's capacity, are the gateway rollout's and the
+operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
+gateway's DNS reconciler says about the balancer.
+
+This root also owns the SES sending subdomains `notices.trustedrouter.com`
+(`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
+(`ses_auth.tf`): their identities, configuration sets with feedback and
+reputation destinations, and DKIM, MAIL FROM and DMARC records. The send-only
+IAM user's permission to send from them is operator-managed (see
+`docs/runbooks/ses-notices.md`).
 
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
@@ -32,6 +47,13 @@ The following remain outside Terraform:
   re-authentication.
 - App Runner, ECR, DSQL, and the enclave NLBs. They are deploy-owned or
   data-plane resources.
+- The GCP gateway groups themselves, their instance templates and their named
+  port `tls:443`. quill-cloud-proxy's deploy tooling owns the groups;
+  `gateway_lb.tf` only looks them up.
+- The gateway load balancer's backends after their creation: membership and
+  capacity. A gateway rollout drains a region by its backend's capacity, so
+  an apply must not put it back. A `check` block in `gateway_lb.tf` warns
+  while the live backends are not the groups of its map.
 - The dead IAM user and access keys formerly used by the deleted `TR_AWS_*`
   secrets. Key-based CI authentication is retired and must not be recreated.
 

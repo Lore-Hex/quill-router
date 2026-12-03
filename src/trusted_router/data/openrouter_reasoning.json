@@ -577,6 +577,17 @@
       ],
       "default_effort": "high"
     },
+    "deepseek/deepseek-v4.1-flash-1017:tee": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "deepseek/deepseek-v4.1-flash:batch": {
       "mandatory": false,
       "default_enabled": true,
@@ -2333,6 +2344,20 @@
       ],
       "default_effort": "high"
     },
+    "particle-ai/particle-1:free": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "perceptron/perceptron-mk1": {
       "mandatory": false,
       "default_enabled": false,
@@ -2601,7 +2626,7 @@
       ],
       "default_effort": "xhigh"
     },
-    "recursive/flint-v1.0:free": {
+    "recursive/flint-v1.1:free": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
@@ -2697,16 +2722,6 @@
         "low"
       ],
       "default_effort": "max"
-    },
-    "stepfun/step-5-preview": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low"
-      ],
-      "default_effort": "medium"
     },
     "tencent/hy3": {
       "mandatory": false,
@@ -2815,20 +2830,6 @@
       "default_effort": null
     },
     "upstage/solar-mini-4-5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "max",
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "medium"
-    },
-    "upstage/solar-mini4": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [
@@ -3087,6 +3088,16 @@
       ],
       "default_effort": "max"
     },
+    "z-ai/glm-5.3-flash:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
     "z-ai/glm-5.3-flashx": {
       "mandatory": true,
       "default_enabled": true,
@@ -3193,6 +3204,17 @@
       "default_effort": "high"
     },
     "~deepseek/deepseek-flash-latest": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
+    "~deepseek/deepseek-flash-latest:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -3362,6 +3384,12 @@
       ],
       "default_effort": "medium"
     },
+    "~recursive/flint-latest:free": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "~x-ai/grok-latest": {
       "mandatory": true,
       "default_enabled": true,
@@ -3374,6 +3402,16 @@
       "default_effort": "high"
     },
     "~z-ai/glm-flash-latest": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "high",
+        "low"
+      ],
+      "default_effort": "max"
+    },
+    "~z-ai/glm-flash-latest:tee": {
       "mandatory": true,
       "default_enabled": true,
       "supported_efforts": [

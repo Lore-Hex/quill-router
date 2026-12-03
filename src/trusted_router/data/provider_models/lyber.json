@@ -78,7 +78,8 @@
       "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
-      "cached_input_token_price_per_m": 29000
+      "cached_input_token_price_per_m": 29000,
+      "missing_since": "2026-12-03"
     },
     {
       "display_name": "Ling 3.1 Flash",
@@ -105,10 +106,36 @@
       "input_token_price_per_m": 290000,
       "output_token_price_per_m": 990000,
       "cached_input_token_price_per_m": 29000
+    },
+    {
+      "display_name": "Ergo Abliterated",
+      "title": "ergo-abliterated",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "lyber/ergo-abliterated",
+      "upstream_id": "ergo-abliterated",
+      "context_length": 1048576,
+      "max_output_tokens": 524288,
+      "supported_sampling_parameters": [
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1100000,
+      "output_token_price_per_m": 3330000,
+      "cached_input_token_price_per_m": 330000
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-02T10:02:20Z",
+  "generated_at": "2026-12-03T16:49:18Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 4
+  "model_count": 5
 }
