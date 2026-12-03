@@ -115,6 +115,25 @@ def _epoch_at(entry: Any, t: int) -> Any:
     return [epoch for epoch in entry.epochs if epoch.starts_at <= t][-1]
 
 
+def _price_probe_times(start: int, end: int, step: int) -> list[int]:
+    # A relative sampling grid can miss a short tail after a UTC price boundary.
+    hours = range((start // 3_600 + 1) * 3_600, end, 3_600)
+    edges = {hour + delta for hour in hours for delta in (-1, 0, 1)}
+    return sorted(t for t in {*range(start, end, step), end - 1, *edges} if start <= t < end)
+
+
+@pytest.mark.parametrize("offset", [1, 350, 899, 3_599])
+@pytest.mark.parametrize("step", [900, 1_800])
+def test_price_probes_cover_partial_final_hour(offset: int, step: int) -> None:
+    start = int(datetime(2026, 11, 9, 19, tzinfo=UTC).timestamp()) + offset
+    end = start + 6 * 3_600
+    peak = int(datetime(2026, 11, 10, 1, tzinfo=UTC).timestamp())
+    probes = _price_probe_times(start, end, step)
+    assert probes[0] == start and probes[-1] == end - 1
+    assert peak - 1 in probes and peak in probes
+    assert all(start <= t < end for t in probes)
+
+
 def test_the_snapshot_lists_the_catalog_in_catalog_order(live) -> None:
     snapshot, inputs = live
     assert [e.id for e in snapshot.endpoints] == [e.id for e in inputs.endpoints]
@@ -123,12 +142,26 @@ def test_the_snapshot_lists_the_catalog_in_catalog_order(live) -> None:
     assert [p.slug for p in snapshot.providers] == sorted(catalog_data.PROVIDERS)
 
 
+def test_live_inputs_exclude_rerank_and_compiler_also_filters_it(live, settings) -> None:
+    snapshot, inputs = live
+    rerank_models = tuple(model for model in catalog_registry.MODELS.values() if model.supports_rerank)
+    assert rerank_models
+    rerank_ids = {model.id for model in rerank_models}
+    rerank_endpoints = tuple(endpoint for endpoint in catalog_registry.MODEL_ENDPOINTS.values()
+                             if endpoint.model_id in rerank_ids)
+    assert rerank_endpoints
+    assert not any(model.supports_rerank for model in inputs.models)
+    assert not any(endpoint.model_id in rerank_ids for endpoint in inputs.endpoints)
+    unfiltered = replace(inputs, models=(*inputs.models, *rerank_models),
+                         endpoints=(*inputs.endpoints, *rerank_endpoints))
+    assert canonical_snapshot_bytes(_compile(settings, unfiltered)) == canonical_snapshot_bytes(snapshot)
+
+
 def test_every_epoch_price_is_the_effective_endpoint_price_at_that_instant(live) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}
-    hours = range(snapshot.compiled_at, snapshot.not_after, EPOCH_SECONDS)
-    coarse = sorted({*hours, *(h + 1_800 for h in hours), snapshot.not_after - 1})
-    fine = range(snapshot.compiled_at, snapshot.not_after, 900)
+    coarse = _price_probe_times(snapshot.compiled_at, snapshot.not_after, 1_800)
+    fine = _price_probe_times(snapshot.compiled_at, snapshot.not_after, 900)
     scheduled = changing = 0
     for entry in snapshot.endpoints:
         endpoint = raw[entry.id]
@@ -412,13 +445,15 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
         endpoint = raw[entry.id]
         rule = entry.gateway_regions
         assert rule.requires_explicit_origin == (
-            endpoint.provider in {"amazon-bedrock", "maple"}
+            endpoint.provider in {"amazon-bedrock", "maple", "lyber"}
             or (endpoint.provider, endpoint.model_id) in {
+                ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
                 ("baseten", "decision-models/baseten-elephant-9b-latest"),
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
+                ("near-ai", "z-ai/glm-5.3-flash"),
             }
         )
         for region in sorted(regions):
@@ -451,6 +486,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
     pipeline = inspect.getsource(authorize_candidates.resolve_candidates)
     assert " ".join('''request.body_region or (
         "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
+        or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
         or (candidate_endpoint.provider, candidate_endpoint.model_id)
         in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
     )'''.split()) in " ".join(pipeline.split())
@@ -475,14 +511,16 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
         rule = entry.gateway_regions
         for body_region in (None, "", "europe-west4", "us-east4", "unknown-region"):
             checked = _gateway_region(settings, rule, body_region)
-            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple"} or (
+            explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber"} or (
                 endpoint.provider, endpoint.model_id
             ) in {
+                ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
                 ("baseten", "decision-models/baseten-elephant-9b-latest"),
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
+                ("near-ai", "z-ai/glm-5.3-flash"),
             }
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
@@ -963,6 +1001,9 @@ ALLOWED_FIELDS = frozenset({
     "ranking", "ranking.measured_from_us", "ranking.measured_through_us",
     "ranking.unknown_rank", "ranking.default", "ranking.latency", "ranking.throughput",
     "ranking.prepaid_min_rank", "ranking.model_provider_preference",
+    "ranking.model_workload", "ranking.model_workload.version",
+    "ranking.model_workload.measured_from_us", "ranking.model_workload.measured_through_us",
+    "ranking.model_workload.workloads",
     "fees", "fees.standard_markup_bps", "fees.signed_receipt_total_fee_bps",
     "fees.receipt_rounding", "fees.token_rounding",
 })
@@ -973,6 +1014,7 @@ DATA_KEYED = frozenset({
     "ranking.latency", "ranking.throughput", "ranking.prepaid_min_rank",
     "ranking.model_provider_preference", "aliases.privacy_tiers",
     "parameters.capability_required", "parameters.aliases",
+    "ranking.model_workload.workloads",
 })
 SECRET_SHAPED = re.compile(
     r"secret|encrypt|password|credential|hidden|destination|webhook|api_key|key_hint|"
@@ -1008,7 +1050,10 @@ def _walk(value: Any, path: str, out: list[tuple[str, Any]]) -> None:
     if isinstance(value, dict):
         for key, item in value.items():
             if path in DATA_KEYED:
-                assert re.fullmatch(r"[A-Za-z0-9_./:@+\-]+", key), (path, key)
+                pattern = (r"[A-Za-z0-9_./:@+\-]+(?:\|[0-3]\|[0-3])?"
+                           if path == "ranking.model_workload.workloads"
+                           else r"[A-Za-z0-9_./:@+\-]+")
+                assert re.fullmatch(pattern, key), (path, key)
                 _walk(item, path, out)
             else:
                 child = f"{path}.{key}" if path else key

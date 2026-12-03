@@ -30,6 +30,7 @@ from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
 from trusted_router.config import Settings, get_settings, in_v2_cohort
 from trusted_router.dashboard import public_not_found_html, public_not_found_markdown
+from trusted_router.domains import request_hostname, trust_host_signin_origin
 from trusted_router.errors import error_response
 from trusted_router.gateway_timing import gateway_error_timing_fields
 from trusted_router.markdown_negotiation import (
@@ -74,6 +75,7 @@ from trusted_router.routes.identity_verify import register_identity_verify_route
 from trusted_router.routes.inference import register_inference_routes
 from trusted_router.routes.internal import (
     register_control_internal_routes,
+    register_edge_async_ticket_routes,
     register_edge_policy_routes,
     register_external_webhook_routes,
     register_gateway_internal_routes,
@@ -81,6 +83,10 @@ from trusted_router.routes.internal import (
     register_observer_internal_routes,
     register_operator_internal_routes,
     register_routing_snapshot_routes,
+)
+from trusted_router.routes.internal.gateway import (
+    register_fal_primary_402_route,
+    register_managed_key_funding_routes,
 )
 from trusted_router.routes.keys import register_key_routes
 from trusted_router.routes.mcp import register_mcp_routes
@@ -92,7 +98,11 @@ from trusted_router.routes.oauth_authorized_apps import register_oauth_authorize
 from trusted_router.routes.oauth_keys import register_oauth_key_routes
 from trusted_router.routes.payouts import register_payout_routes
 from trusted_router.routes.provider_portal import register_provider_portal_routes
-from trusted_router.routes.public import register_public_action_routes, register_public_routes
+from trusted_router.routes.public import (
+    register_control_plane_evidence,
+    register_public_action_routes,
+    register_public_routes,
+)
 from trusted_router.routes.ses_notifications import register_ses_notification_routes
 from trusted_router.routes.settlements import register_settlement_routes
 from trusted_router.routes.signup import register_signup_routes
@@ -134,12 +144,16 @@ _ACQUISITION_CLOUD_FIELDS = (
     "first_creative_id",
     "landing_path",
     "page_path",
+    "catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort",
     "device_category",
     "reward_action",
     "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade",
+    "click_section", "click_kind", "destination_path",
     "reward_placement",
     "observation_id",
     "site_domain",
+    "requester_domain",
+    "website_client_ip",
     "experiment_id",
     "experiment_cell_id",
     "has_gclid",
@@ -189,6 +203,51 @@ class _ApplicationConsoleFormatter(logging.Formatter):
                     payload[field] = value
             return json.dumps(payload, separators=(",", ":"), sort_keys=True)
         return super().format(record)
+
+
+# create_app includes the API router twice: at "/" and under this prefix.
+_API_VERSION_PREFIX = "/v1"
+
+
+def matched_route_template(scope: Any) -> str | None:
+    """The template of the route that served a request, with every prefix.
+
+    Logged instead of the concrete path, which can carry a key hash. FastAPI
+    0.141 stopped copying an included router's routes under the include
+    prefix: ``scope["route"]`` is now the router's own route, so a request to
+    ``/v1/internal/gateway/authorize`` reports ``/internal/gateway/authorize``,
+    the same as the unprefixed route. Earlier versions reported the prefixed
+    copy. The ``/v1`` prefix is restored when the route matches only with it
+    removed, so one request logs one template on either layout, and a route
+    whose own template already accepts the full path is left alone.
+    """
+    route = scope.get("route")
+    own = getattr(route, "path", None)
+    if not isinstance(own, str) or not own:
+        return None
+    # Routes under a mounted sub-app carry the mount in root_path.
+    root_path = scope.get("root_path") or ""
+    path = scope.get("path")
+    path_regex = getattr(route, "path_regex", None)
+    if isinstance(path, str) and path_regex is not None:
+        routed = _route_path(path, root_path)
+        if (
+            routed.startswith(_API_VERSION_PREFIX + "/")
+            and path_regex.match(routed) is None
+            and path_regex.match(routed[len(_API_VERSION_PREFIX) :]) is not None
+        ):
+            return f"{root_path}{_API_VERSION_PREFIX}{own}"
+    return f"{root_path}{own}"
+
+
+def _route_path(path: str, root_path: str) -> str:
+    """The path the router matched: Starlette's rule, which strips root_path
+    only when it ends at a segment boundary of the concrete path."""
+    if not root_path or not path.startswith(root_path):
+        return path
+    if path == root_path:
+        return ""
+    return path[len(root_path) :] if path[len(root_path)] == "/" else path
 
 
 def _configure_application_logging() -> None:
@@ -634,7 +693,11 @@ def create_app(
             headers = dict(exc.headers or {})
             headers["vary"] = "Accept"
             return HTMLResponse(
-                public_not_found_html(settings, request.scope["path"]),
+                public_not_found_html(
+                    settings,
+                    request.scope["path"],
+                    signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
+                ),
                 status_code=404,
                 headers=headers,
             )
@@ -677,10 +740,7 @@ def create_app(
         # prompt, or body must never reach a log line. That is also why this
         # logs the matched ROUTE TEMPLATE and not the concrete path: several
         # routes carry a key or lookup hash as a path segment.
-        template = getattr(request.scope.get("route"), "path", None)
-        if template:
-            # Routes under a mounted sub-app carry the mount in root_path.
-            template = f"{request.scope.get('root_path') or ''}{template}"
+        template = matched_route_template(request.scope)
         workspace_id = getattr(request.state, "billing_workspace_id", None)
         try:
             workspace_id = str(UUID(workspace_id)) if isinstance(workspace_id, str) else "unknown"
@@ -748,6 +808,8 @@ def create_app(
 
     if surface in {"combined", "public", "observer"}:
         register_public_routes(app, settings)
+    elif surface == "control":
+        register_control_plane_evidence(app, settings)
     if surface in {"combined", "public"}:
         register_bedrock_group_buy_public_routes(app, settings)
         register_advisor_mcp_routes(app, settings)
@@ -943,10 +1005,27 @@ def _make_api_router(settings: Settings, surface: str) -> APIRouter:
         register_observer_internal_routes(router)
     if surface in {"combined", "internal"} and settings.operator_token:
         register_operator_internal_routes(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.internal_gateway_token
+        and settings.fal_primary_402_enabled
+        and settings.managed_key_generations.get("fal")
+    ):
+        register_fal_primary_402_route(router)
+    if (
+        surface in {"combined", "internal"}
+        and settings.managed_key_generations.get("minimax")
+        and settings.managed_key_receipt_public_key
+        and settings.managed_key_receipt_audience
+        and settings.managed_key_funding_token
+    ):
+        register_managed_key_funding_routes(router)
     if surface in {"combined", "internal"} and settings.routing_snapshot_publish_enabled:
         register_routing_snapshot_routes(router)
     if surface in {"combined", "internal"} and settings.edge_policy_publish_enabled:
         register_edge_policy_routes(router)
+    if surface in {"combined", "internal"} and settings.fastpath_edge_async_tickets_enabled:
+        register_edge_async_ticket_routes(router)
     return router
 
 

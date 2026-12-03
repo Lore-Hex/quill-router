@@ -19,10 +19,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import httpx
 import pytest
+from bs4 import BeautifulSoup
 from eth_account import Account
 from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
+from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes.console.activity import _USAGE_CACHE
@@ -199,6 +201,61 @@ def test_oauth_invalid_code_is_client_error_without_session(
     assert len(httpx_mock.get_requests()) == 1
 
 
+@pytest.mark.parametrize(
+    ("slug", "failing_url", "exc"),
+    [("google", "token", httpx.ReadTimeout("timed out")),
+     ("google", "user", httpx.ConnectTimeout("timed out")),
+     ("github", "token", httpx.ConnectError("refused")),
+     ("github", "user", httpx.RemoteProtocolError("dropped"))],
+)
+def test_oauth_provider_unreachable_is_retryable_without_session(
+    request: pytest.FixtureRequest, httpx_mock: Any, monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, slug: str, failing_url: str, exc: Exception,
+) -> None:
+    """QUILL-ROUTER-GB: a provider timeout was an unhandled 500."""
+    from trusted_router.oauth_provider import OAUTH_PROVIDERS
+
+    client = request.getfixturevalue(f"{slug}_client")
+    state = _begin_oauth(client, slug)
+    def no_signup(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("Unreachable provider reached account creation")
+    monkeypatch.setattr(InMemoryStore, "signup", no_signup)
+    token_url = OAUTH_PROVIDERS[slug].token_url
+    user_url = {"google": "https://openidconnect.googleapis.com/v1/userinfo",
+                "github": "https://api.github.com/user"}[slug]
+    if failing_url == "token":
+        httpx_mock.add_exception(exc, method="POST", url=token_url)
+    else:
+        httpx_mock.add_response(method="POST", url=token_url, json={"access_token": "provider-token"})
+        httpx_mock.add_exception(exc, method="GET", url=user_url)
+
+    from trusted_router.errors import ExpectedHTTPException
+    from trusted_router.routes import oauth as oauth_routes
+
+    raised: list[Exception] = []
+    real_expected = oauth_routes.expected_api_error
+    def recording_expected(*args: Any, **kwargs: Any) -> Exception:
+        raised.append(real_expected(*args, **kwargs))
+        return raised[-1]
+    monkeypatch.setattr(oauth_routes, "expected_api_error", recording_expected)
+
+    with caplog.at_level(logging.WARNING, logger="trusted_router.routes.oauth"):
+        response = client.get(f"/{slug}_oauth_callback", params={"code": "spent-code", "state": state},
+                              follow_redirects=False)
+
+    assert response.status_code == 503
+    # The warning is the outage signal; the 503 is not a Sentry error (QUILL-ROUTER-H3).
+    assert len(raised) == 1 and isinstance(raised[0], ExpectedHTTPException)
+    assert response.json()["error"]["message"] == f"{slug.title()} did not respond; please sign in again"
+    assert response.json()["error"]["type"] == "service_unavailable"
+    assert "tr_session=" not in response.headers.get("set-cookie", "")
+    assert "spent-code" not in response.text
+    assert "provider-token" not in response.text
+    logged = [r.getMessage() for r in caplog.records if r.name == "trusted_router.routes.oauth"]
+    assert logged == [f"oauth provider unreachable provider={slug} error_class={type(exc).__name__}"]
+    assert "spent-code" not in caplog.text and "provider-token" not in caplog.text
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("slug", "status", "error"),
@@ -263,7 +320,7 @@ async def test_google_callback_creates_session_for_new_user(google_client: TestC
     assert user is not None
     assert user.email_verified is True
     workspace = STORE.list_workspaces_for_user(user.id)[0]
-    assert live_credit_summary(workspace.id)["total_credits"] == 300_000
+    assert live_credit_summary(workspace.id)["total_credits"] == 30_000
 
 
 @pytest.mark.parametrize("provider", ["google", "github"])
@@ -590,8 +647,8 @@ async def test_github_callback_creates_session(github_client: TestClient) -> Non
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("email", "account_age_days", "expected_credit"), [
-    ("gh@example.com", 400, 300_000),
-    ("gh@example.com", 31, 300_000),
+    ("gh@example.com", 400, 30_000),
+    ("gh@example.com", 31, 30_000),
     ("gh@example.com", 29, 0),
     ("gh@example.com", 0, 0),
     ("gh@example.com", None, 0),
@@ -803,7 +860,16 @@ def test_wallet_email_page_requires_pending_metamask_session(
     assert response.json()["error"]["type"] == "unauthorized"
 
 
-def test_wallet_email_submit_rejects_duplicate_account_email(client: TestClient) -> None:
+def _wallet_email_csrf(client: TestClient) -> str:
+    form = client.get("/auth/wallet/email")
+    assert form.status_code == 200, form.text
+    match = re.search(r'name="csrf_token" value="([^"]+)"', form.text)
+    assert match is not None
+    return match.group(1)
+
+
+def test_wallet_email_submit_does_not_attach_or_reveal_a_taken_email(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("trusted_router.routes.email_verify.get_email_service", lambda _: WalletMailbox())
     STORE.ensure_user("taken@example.com")
     user = STORE.create_wallet_user("0x" + "7" * 40)
     raw_token, _ = STORE.create_auth_session(
@@ -815,16 +881,22 @@ def test_wallet_email_submit_rejects_duplicate_account_email(client: TestClient)
     )
     client.cookies.set("tr_session", raw_token)
 
-    response = client.post("/auth/wallet/email", data={"email": "Taken@Example.com"})
+    response = client.post(
+        "/auth/wallet/email",
+        data={"email": "Taken@Example.com", "csrf_token": _wallet_email_csrf(client)},
+    )
 
-    assert response.status_code == 409
-    assert "already has an account" in response.text
+    assert response.status_code == 200
+    assert "already has an account" not in response.text
+    assert 'action="/auth/verify-email"' in response.text
     assert STORE.get_user(user.id).email is None
 
 
-def test_wallet_email_submit_returns_dev_verify_link_and_does_not_preverify(
-    client: TestClient,
+def test_wallet_email_code_upgrades_only_the_pending_session(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    mailbox = WalletMailbox()
+    monkeypatch.setattr("trusted_router.routes.email_verify.get_email_service", lambda _: mailbox)
     user = STORE.create_wallet_user("0x" + "8" * 40)
     raw_token, session = STORE.create_auth_session(
         user_id=user.id,
@@ -835,21 +907,21 @@ def test_wallet_email_submit_returns_dev_verify_link_and_does_not_preverify(
     )
     client.cookies.set("tr_session", raw_token)
 
-    response = client.post("/auth/wallet/email", data={"email": "Wallet.User@Example.com"})
+    response = client.post(
+        "/auth/wallet/email",
+        data={"email": "Wallet.User@Example.com", "csrf_token": _wallet_email_csrf(client)},
+    )
 
     assert response.status_code == 200
-    assert "Email delivery is not configured" in response.text
+    fields = mailbox.confirmation(response.text)
     updated = STORE.get_user(user.id)
-    assert updated is not None
-    assert updated.email == "wallet.user@example.com"
-    assert updated.email_verified is False
-    token_match = re.search(r"/auth/verify-email\?token=([^\"<]+)", response.text)
-    assert token_match is not None
-
-    verify = client.get(f"/auth/verify-email?token={token_match.group(1)}", follow_redirects=False)
-
+    assert updated.email is None and not updated.email_verified
+    verify = client.post("/auth/wallet/email/verify", data=fields, follow_redirects=False)
     assert verify.status_code == 302
-    assert STORE.get_user(user.id).email_verified is True
+    assert verify.headers["location"] == "/console/welcome?first=1"
+    refreshed = STORE.get_user(user.id)
+    assert refreshed.email == "wallet.user@example.com"
+    assert refreshed.email_verified is True
     assert STORE.get_auth_session_by_raw(raw_token).state == "active"
     assert session.hash
 
@@ -857,39 +929,64 @@ def test_wallet_email_submit_returns_dev_verify_link_and_does_not_preverify(
 # ── Email verification ──────────────────────────────────────────────────────
 
 
-def test_email_verify_invalid_token_404s(client: TestClient) -> None:
-    resp = client.get("/auth/verify-email?token=not-a-real-token", follow_redirects=False)
-    assert resp.status_code == 400
-    assert "expired" in resp.text
+@pytest.mark.parametrize("prefix", ["", "/v1"])
+def test_legacy_signup_link_never_verifies_or_upgrades_session(client: TestClient, prefix: str) -> None:
+    user = STORE.ensure_user("legacy@example.com", email="legacy@example.com", email_verified=False)
+    raw, _ = STORE.create_auth_session(user_id=user.id, provider="email", label="legacy@example.com",
+                                       ttl_seconds=3600, state="pending_email")
+    client.cookies.set("tr_session", raw)
+    token, _ = STORE.create_verification_token(user_id=user.id, purpose="signup", ttl_seconds=3600)
+    result = client.get(prefix + "/auth/verify-email", params={"token": token}, follow_redirects=False)
+    assert result.status_code == 410 and token not in result.text
+    assert not STORE.get_user(user.id).email_verified
+    assert STORE.get_auth_session_by_raw(raw).state == "pending_email"
+    assert STORE.consume_verification_token(token, purpose="signup") is not None
 
 
-def test_email_verify_marks_user_and_upgrades_session() -> None:
-    """End-to-end: create user → make a pending session → mint token →
-    visit URL → assert state flips to active and email_verified=True."""
-    settings = Settings(environment="local")
-    app = create_app(settings, init_observability=False)
-    with TestClient(app) as client:
-        user = STORE.create_wallet_user("0x" + "9" * 40)
-        STORE.set_user_email(user.id, "wallet-user@example.com")
-        raw_token, _ = STORE.create_auth_session(
-            user_id=user.id,
-            provider="metamask",
-            label="0x" + "9" * 40,
-            ttl_seconds=3600,
-            state="pending_email",
-        )
-        client.cookies.set("tr_session", raw_token)
-        verify_token, _ = STORE.create_verification_token(
-            user_id=user.id, purpose="signup", ttl_seconds=3600
-        )
-        resp = client.get(f"/auth/verify-email?token={verify_token}", follow_redirects=False)
-    assert resp.status_code == 302
-    assert resp.headers["location"] == "/console/welcome?first=1"
-    refreshed = STORE.get_user(user.id)
-    assert refreshed is not None and refreshed.email_verified is True
+def test_signed_in_non_wallet_verifies_only_address_on_file(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    mailbox = WalletMailbox()
+    monkeypatch.setattr("trusted_router.routes.email_verify.get_email_service", lambda _: mailbox)
+    user = STORE.ensure_user("existing@example.com", email="existing@example.com", email_verified=False)
+    raw, _ = STORE.create_auth_session(user_id=user.id, provider="email", label="existing@example.com",
+                                       ttl_seconds=3600, state="active")
+    assert client.get("/auth/verify-email").status_code == 401
+    client.cookies.set("tr_session", raw)
+    assert 'href="/auth/verify-email"' in client.get("/console/account/preferences").text
+    form = client.get("/auth/verify-email")
+    assert form.status_code == 200 and 'value="existing@example.com"' in form.text
+    csrf = re.search(r'name="csrf_token" value="([^"]+)"', form.text)
+    assert csrf is not None
+    request_path = "/auth/verify-email/request"
+    assert client.post(request_path, data={"email": user.email, "csrf_token": "wrong"}).status_code == 403
+    assert client.post(request_path, data={"email": "other@example.com", "csrf_token": csrf[1]}).status_code == 400
+    assert not mailbox.sent
+    issued = client.post(request_path, data={"email": user.email, "csrf_token": csrf[1]})
+    assert issued.status_code == 200
+    fields = mailbox.confirmation(issued.text)
+    assert not STORE.get_user(user.id).email_verified
+    client.cookies.clear()
+    assert client.post("/auth/verify-email", data=fields).status_code == 401
+    other_raw, _ = STORE.create_auth_session(user_id=user.id, provider="email", label="existing@example.com",
+                                             ttl_seconds=3600, state="active")
+    client.cookies.set("tr_session", other_raw)
+    other_form = client.get("/auth/verify-email")
+    other_csrf = re.search(r'name="csrf_token" value="([^"]+)"', other_form.text)
+    assert other_csrf is not None and other_csrf[1] != fields["csrf_token"]
+    assert client.post("/auth/verify-email", data={**fields, "csrf_token": other_csrf[1]}).status_code == 400
+    assert not STORE.get_user(user.id).email_verified
+    client.cookies.set("tr_session", raw)
+    assert client.post("/auth/verify-email", data={**fields, "csrf_token": ""}).status_code == 403
+    assert client.post("/auth/verify-email", data={**fields, "email": "other@example.com"}).status_code == 400
+    assert client.post("/auth/verify-email", data=fields, follow_redirects=False).status_code == 303
+    assert STORE.get_user(user.id).email == "existing@example.com" and STORE.get_user(user.id).email_verified
+    assert client.post("/auth/verify-email", data=fields).status_code == 400
 
 
 # ── Console pages ───────────────────────────────────────────────────────────
+
+
+# Console key mutations require a same-origin POST, as a browser sends.
+_SAME_ORIGIN = {"Origin": "http://testserver"}
 
 
 @pytest.fixture
@@ -1077,23 +1174,38 @@ def test_console_welcome_reveals_raw_key_from_pending_reveal_cookie(
         "the raw API key must appear in the direct reveal and the visible "
         "Claude Code / Codex message"
     )
-    assert 'data-copy-secret="welcome-api-key"' in resp.text
-    assert 'data-copy-template-target="welcome-agent-message"' in resp.text
-    assert 'data-secret-source="welcome-api-key"' in resp.text
-    assert 'id="welcome-agent-message" data-copy-lines' in resp.text
-    agent_message = re.search(r'<pre id="welcome-agent-message".*?</pre>', resp.text, re.DOTALL)
+    page = BeautifulSoup(resp.text, "html.parser")
+    assert page.select_one("code#welcome-api-key").get_text(strip=True) == fake_raw_key
+    assert page.select_one('button[data-copy-secret="welcome-api-key"][aria-label="Copy API key"]')
+    assert page.select_one(
+        'button[data-copy-template-target="welcome-agent-message"][data-secret-source="welcome-api-key"]'
+    )
+    agent_message = page.select_one("pre#welcome-agent-message[data-copy-lines]")
     assert agent_message is not None
-    assert fake_raw_key in agent_message.group(0)
-    assert "YOUR_TRUSTEDROUTER_API_KEY" not in agent_message.group(0)
+    assert fake_raw_key in agent_message.get_text()
+    assert "YOUR_TRUSTEDROUTER_API_KEY" not in agent_message.get_text()
     assert resp.text.index('id="welcome-agent-message"') < resp.text.index('id="welcome-api-key"')
-    assert "Run my first API request" in resp.text
-    assert 'data-endpoint="/chat-proxy/v1/chat/completions"' in resp.text
-    assert "Claude Code, Codex" in resp.text
-    assert "Python" in resp.text
-    assert "JavaScript" in resp.text
-    assert "curl" in resp.text
-    assert "https://trust.trustedrouter.com" in resp.text
-    assert "already been displayed" not in resp.text
+    # The page marks the reveal as one time only, and shows no "already
+    # displayed" fallback while the key is on screen.
+    assert page.select_one(".activation-key-panel [data-one-time-reveal]")
+    assert not page.select_one("[data-key-already-revealed]")
+    # The live first call goes through the session-scoped chat proxy.
+    flow = page.select_one("[data-first-call-flow]")
+    assert flow is not None
+    assert flow["data-endpoint"] == "https://api.trustedrouter.com/v1/chat/completions"
+    assert flow["data-key-source"] == "welcome-api-key"
+    assert page.select_one('button[data-action="run-first-call"]')
+    # Each setup tab controls a panel whose copy button inserts this key, and
+    # every snippet targets the configured API base URL.
+    tabs = page.select('[role="tab"][data-setup-tab]')
+    assert tabs
+    api_base_url = client.app.state.settings.api_base_url
+    for tab in tabs:
+        panel = page.select_one(f'[data-setup-panel]#{tab["aria-controls"]}')
+        assert panel is not None, tab["aria-controls"]
+        assert panel.select_one('button[data-secret-source="welcome-api-key"]')
+        assert api_base_url in panel.select_one("pre").get_text()
+    assert page.select_one('a[href="https://trust.trustedrouter.com"]')
     # One-shot: cookie must be cleared on the response so a refresh
     # doesn't re-reveal the key.
     set_cookie = resp.headers.get("set-cookie", "")
@@ -1107,7 +1219,7 @@ def test_console_welcome_reveals_raw_key_from_pending_reveal_cookie(
     ), f"expected tr_pending_reveal cookie to be cleared; got {set_cookie!r}"
     refreshed = client.get("/console/welcome?first=1")
     assert fake_raw_key not in refreshed.text
-    assert "already been displayed" in refreshed.text
+    assert BeautifulSoup(refreshed.text, "html.parser").select_one("[data-key-already-revealed]")
     assert "data-rewards-key-card" not in resp.text
 
 
@@ -1136,7 +1248,7 @@ def test_console_welcome_without_first_query_does_not_read_pending_reveal(
     # later legitimate `?first=1` request to consume.
     assert fake_raw_key not in resp.text
     assert 'id="welcome-agent-message"' not in resp.text
-    assert "already been displayed" in resp.text
+    assert "data-key-already-revealed" in resp.text
     # Cookie not cleared — the response should NOT include a delete-cookie
     # header for tr_pending_reveal.
     set_cookie = resp.headers.get("set-cookie", "")
@@ -1152,6 +1264,7 @@ def test_console_create_api_key_form_repeats_raw_key_in_agent_message(
     resp = client.post(
         "/console/api-keys",
         data={"name": "console-created", "limit": "0.000001"},
+        headers=_SAME_ORIGIN,
     )
 
     assert resp.status_code == 200
@@ -1159,19 +1272,19 @@ def test_console_create_api_key_form_repeats_raw_key_in_agent_message(
     assert "console-created" in resp.text
     match = re.search(r"sk-tr-v1-[A-Za-z0-9_-]+", resp.text)
     assert match is not None
+    # Shown twice on this one response (the key itself and the agent
+    # message), with the one-time warning, and never again.
     assert resp.text.count(match.group(0)) == 2
-    assert 'id="created-api-key"' in resp.text
-    assert 'aria-label="Copy API key"' in resp.text
-    agent_message = re.search(r'<div class="agent-message" id="created-agent-message".*?</div>', resp.text, re.DOTALL)
+    page = BeautifulSoup(resp.text, "html.parser")
+    assert page.select_one("code#created-api-key").get_text(strip=True) == match.group(0)
+    assert page.select_one('button[data-copy-secret="created-api-key"][aria-label="Copy API key"]')
+    assert page.select_one("[data-one-time-reveal]")
+    agent_message = page.select_one("#created-agent-message[data-copy-lines]")
     assert agent_message is not None
-    assert match.group(0) in agent_message.group(0)
-    assert "YOUR_TRUSTEDROUTER_API_KEY" not in agent_message.group(0)
+    assert match.group(0) in agent_message.get_text()
+    assert "YOUR_TRUSTEDROUTER_API_KEY" not in agent_message.get_text()
     assert resp.text.index('id="created-agent-message"') < resp.text.index('id="created-api-key"')
-    assert "stream the answer into this chat as it arrives" not in resp.text
-    assert "Keep this agent's model" not in resp.text
-    assert "Use it in memory for this request" not in resp.text
-    assert "stream=true" not in resp.text
-    assert "Copied to clipboard." not in resp.text
+    assert match.group(0) not in client.get("/console/api-keys").text
     workspace_id = next(iter(STORE.workspaces))
     keys = STORE.list_keys(workspace_id)
     assert len(keys) == 1
@@ -1192,12 +1305,14 @@ def test_console_welcome_without_credits_routes_to_funding(
     assert response.status_code == 200
     assert fake_raw_key in response.text
     assert 'data-copy-secret="welcome-api-key"' in response.text
-    assert "Add credits before the live check" in response.text
+    page = BeautifulSoup(response.text, "html.parser")
+    # With no spendable balance the live check is replaced by a route to
+    # funding; the key is still revealed so it is not lost.
+    assert page.select_one('.activation-credit-needed a[href="/console/credits"]')
     assert 'class="console-balance is-empty"' in response.text
     assert "data-rewards-key-card" not in response.text
     assert "data-key-onboarding" not in response.text
     assert "key-list-panel" not in response.text
-    assert 'href="/console/credits"' in response.text
     assert 'data-action="run-first-call"' not in response.text
 
 
@@ -1208,6 +1323,7 @@ def test_console_create_api_key_uses_decimal_money_and_rejects_invalid_limit(
     precise = client.post(
         "/console/api-keys",
         data={"name": "precise-limit", "limit": "25.123456"},
+        headers=_SAME_ORIGIN,
     )
 
     assert precise.status_code == 200
@@ -1219,6 +1335,7 @@ def test_console_create_api_key_uses_decimal_money_and_rejects_invalid_limit(
     invalid = client.post(
         "/console/api-keys",
         data={"name": "bad-limit", "limit": "not-a-number"},
+        headers=_SAME_ORIGIN,
         follow_redirects=False,
     )
 
@@ -1234,6 +1351,7 @@ def test_console_api_key_budget_can_be_edited_and_cleared(
     created = client.post(
         "/console/api-keys",
         data={"name": "editable-budget", "limit": "1"},
+        headers=_SAME_ORIGIN,
     )
     assert created.status_code == 200
     workspace_id = next(iter(STORE.workspaces))
@@ -1247,6 +1365,7 @@ def test_console_api_key_budget_can_be_edited_and_cleared(
     updated = client.post(
         f"/console/api-keys/{key.hash}/limit",
         data={"limit": "25.123456"},
+        headers=_SAME_ORIGIN,
         follow_redirects=False,
     )
     assert updated.status_code == 303
@@ -1262,6 +1381,7 @@ def test_console_api_key_budget_can_be_edited_and_cleared(
     cleared = client.post(
         f"/console/api-keys/{key.hash}/limit",
         data={"limit": ""},
+        headers=_SAME_ORIGIN,
         follow_redirects=False,
     )
     assert cleared.status_code == 303
@@ -1287,6 +1407,7 @@ def test_console_api_key_budget_rejects_invalid_and_wrong_workspace_keys(
     invalid = client.post(
         f"/console/api-keys/{key.hash}/limit",
         data={"limit": "not-a-number"},
+        headers=_SAME_ORIGIN,
         follow_redirects=False,
     )
     assert invalid.status_code == 303
@@ -1305,6 +1426,7 @@ def test_console_api_key_budget_rejects_invalid_and_wrong_workspace_keys(
     blocked = client.post(
         f"/console/api-keys/{other_key.hash}/limit",
         data={"limit": "99"},
+        headers=_SAME_ORIGIN,
         follow_redirects=False,
     )
     assert blocked.status_code == 404
@@ -1362,6 +1484,7 @@ def test_console_workspace_selector_persists_session_workspace(
     created = client.post(
         "/console/api-keys",
         data={"name": "org-key", "limit": ""},
+        headers=_SAME_ORIGIN,
     )
     assert created.status_code == 200
     assert [key.name for key in STORE.list_keys(org.id)] == ["org-key"]
@@ -1491,8 +1614,8 @@ def test_console_routing_credits_settings_and_preferences_show_operational_contr
     assert "api-europe-west4.quillrouter.com" in routing.text
 
     assert credits.status_code == 200
-    assert '<option value="auto">Card</option>' in credits.text
-    assert '<option value="stablecoin">USDC</option>' in credits.text
+    assert '<option value="auto">Card, instant</option>' in credits.text
+    assert '<option value="stablecoin">USDC, usually within minutes</option>' in credits.text
     assert "Payment methods" in credits.text
     assert "Add a card" in credits.text
     assert "Auto refill" in credits.text
@@ -1555,11 +1678,15 @@ def test_console_checkout_exposes_and_enforces_paypal_minimum(
     console_session: tuple[TestClient, str],
 ) -> None:
     client, _ = console_session
+    # A new workspace the PayPal guard admits: verified phone, one card top-up.
+    user = STORE.ensure_user("alice@example.com")
+    user.phone_verified = True
+    assert STORE.add_lifetime_topup(user.id, 10_000_000, f"card-topup-{user.id}")
     page = client.get("/console/credits")
 
     assert page.status_code == 200
     assert 'data-paypal-minimum="20"' in page.text
-    assert '<option value="paypal">PayPal</option>' in page.text
+    assert '<option value="paypal">PayPal, usually instant</option>' in page.text
 
     too_small = client.post(
         "/console/credits/checkout",
@@ -1681,7 +1808,7 @@ def test_console_add_payment_method_mock_saves_method(
     page = client.get("/console/credits")
     details = client.get("/console/credits/stripe-details")
     assert "data-checkout-change" in page.text
-    assert '<option value="card">Another card</option>' in page.text
+    assert '<option value="card">Another card, instant</option>' in page.text
     assert "Manage in Stripe" in page.text
     assert "Test ····" in details.text
     assert "Remove" in page.text

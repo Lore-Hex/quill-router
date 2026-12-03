@@ -1,5 +1,6 @@
 <!doctype html>
-<html lang="en" class="js-off">
+{% from "_free_tokens.html" import free_tokens_line %}
+<html lang="en" class="js-off"{% if brand_theme() == "nyte" %} data-brand="nyte"{% endif %}>
 <head>
   {% set meta_title = title if preserve_title|default(false) else title|seo_title %}
   {% set meta_description = description|seo_meta_description %}
@@ -16,19 +17,20 @@
   <meta property="og:title" content="{{ meta_title }}">
   <meta property="og:description" content="{{ meta_description }}">
   <meta property="og:url" content="{{ site_url }}">
-  <meta property="og:image" content="{{ og_image|default('https://trustedrouter.com/og.png') }}">
+  <meta property="og:image" content="{{ og_image|default('https://trustedrouter.com/og.png')|brand_og }}">
   <meta property="og:image:type" content="image/png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
-  <meta property="og:image:alt" content="{{ og_image_alt|default('TrustedRouter, end-to-end encrypted AI routing') }}">
+  <meta property="og:image:alt" content="{{ og_image_alt|default('TrustedRouter, end-to-end encrypted AI routing')|brand_og_alt(og_image|default('https://trustedrouter.com/og.png')) }}">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:site" content="@TrustedRouter">
   <meta name="twitter:title" content="{{ meta_title }}">
   <meta name="twitter:description" content="{{ meta_description }}">
-  <meta name="twitter:image" content="{{ og_image|default('https://trustedrouter.com/og.png') }}">
-  <meta name="twitter:image:alt" content="{{ og_image_alt|default('TrustedRouter, end-to-end encrypted AI routing') }}">
+  <meta name="twitter:image" content="{{ og_image|default('https://trustedrouter.com/og.png')|brand_og }}">
+  <meta name="twitter:image:alt" content="{{ og_image_alt|default('TrustedRouter, end-to-end encrypted AI routing')|brand_og_alt(og_image|default('https://trustedrouter.com/og.png')) }}">
   <link rel="alternate" type="text/plain" href="/docs/llms.txt" title="TrustedRouter LLM docs">
   <link rel="alternate" type="text/plain" href="/docs/llms-full.txt" title="TrustedRouter full LLM context">
+  <link rel="service-desc" type="application/json" href="https://trustedrouter.com/openapi.json" title="TrustedRouter OpenAPI specification">
   <link rel="preload" href="/static/homepage/archivo.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/static/tokens.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/brand.css?v={{ static_version|default('local') }}">
@@ -36,12 +38,14 @@
   <link rel="stylesheet" href="/static/charter.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/site-chrome.css?v={{ static_version|default('local') }}">
   <link rel="stylesheet" href="/static/content-layout.css?v={{ static_version|default('local') }}">
+  {% if guide_page %}<link rel="stylesheet" href="/static/compare.css?v={{ static_version|default('local') }}">{% endif %}
   {% block head_extra %}{% endblock %}
   {% if json_ld_blob %}<script type="application/ld+json" nonce="{{ csp_nonce() }}">{{ json_ld_blob|safe }}</script>{% endif %}
-</head>
+{% if brand_theme() == "nyte" %}<script src="/static/nyte-page.js?v={{ static_version|default('local') }}"></script><link rel="stylesheet" href="/static/nyte-theme.css?v={{ static_version|default('local') }}">{% endif %}</head>
 <body {% block body_attributes %}{% endblock %}>
   {% include "public/_nav.html" %}
-  <main id="main" class="wrap public-wrap">
+  {% block promotion %}{% endblock %}
+  <main id="main" class="wrap public-wrap{% if guide_page %} guide-page{% endif %}">
     {% block hero %}
     {% if hero_pitch is defined and hero_pitch %}
     {# Catalog pages (model, comparison, provider): the label and sentence come
@@ -50,35 +54,56 @@
        <button>, which keeps the served page free of links to a redirecting console URL. #}
     <section class="public-hero catalog-hero">
       <div>
-        <div class="kicker">{{ hero_label }}</div>
+        {# A page with the starter credit names it under the button, as every
+           other sign-up hero does; the kicker stays for "Bring your own key". #}
+        {% if not free_hero %}<div class="kicker">{{ hero_label }}</div>{% endif %}
         <h1>{{ heading }}</h1>
         <p class="lead">{{ hero_pitch }}</p>
         <div class="hero-actions">
-          <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup" data-catalog-cta>Create key</button>
+          <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup" data-catalog-cta>Start building</button>
         </div>
+        {% if free_hero %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}
       </div>
     </section>
     {% else %}
-    <section class="public-hero marketing-hero">
-      <div>
-        <div class="kicker">OpenAI compatible API · Attested · Public status</div>
-        <h1>{{ heading }}</h1>
+    {# Inner pages: a short header as tall as its text. Brand-kit icon by page
+       family, the page sentence (phones show the shorter one when the page has
+       it; the full sentence stays in the page), the two hero buttons, then the
+       top two rows of the Band. page_headers.py holds the icons and short lines. #}
+    {% set header_url = canonical_url|default(site_url, true) %}
+    {% set short_line %}{% block header_short scoped %}{{ page_header_short_line(header_url) or "" }}{% endblock %}{% endset %}
+    {% set short_line = short_line|trim %}
+    {# A long title shows a shorter one on phones (CSS reads data-short); the
+       h1 text itself is always the full title. #}
+    {% set short_title = page_header_short_title(header_url) %}
+    <section class="public-hero marketing-hero page-header{% if guide_page %} guide-header{% endif %}" data-title-size="{{ page_header_title_size(heading) }}" data-phone-title-size="{{ page_header_title_size(short_title or heading, true) }}">
+      <div class="page-header-copy">
+        <div class="page-header-title">{{ page_header_icon(header_url) }}<h1{% if short_title %} data-short="{{ short_title }}"{% endif %}><span class="title-full">{{ heading }}</span></h1></div>
+        {% if short_line %}
+        <p class="lead"><span class="lead-full">{{ description }}</span><span class="lead-short">{{ short_line }}</span></p>
+        {% else %}
         <p class="lead">{{ description }}</p>
+        {% endif %}
+        {# Guide pages have no header buttons: their sign-up is the closing band. #}
+        {% if not guide_page %}
         <div class="hero-actions">
-          <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Create key</button>
-          <a class="btn" href="https://trust.trustedrouter.com">Verify gateway <span aria-hidden="true">→</span></a>
+          <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
+          <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
         </div>
-      </div>
-      <div class="public-hero-metrics" aria-label="TrustedRouter quick facts">
-        <div><strong>One</strong><span>base URL to migrate</span></div>
-        <div><strong>100s</strong><span>of models and routes</span></div>
-        <div><strong>0</strong><span>prompt or output logs. Always.</span></div>
+        {% endif %}
+        {# Legal, careers and error pages empty this block: no offer line there. #}
+        {% block hero_free_note %}{% if not guide_page %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}{% endblock %}
       </div>
     </section>
     {% endif %}
     {% endblock %}
     {% block body %}{% endblock %}
+    {% set guide_url = canonical_url|default(site_url, true) %}
+    {% if guide_url.split('/', 3)[-1] in ['deepseek-api-privacy', 'openrouter-alternative', 'best-llm-router', 'docs/agent-setup', 'us-ai-models', 'abliterated-deepseek', 'blog/private-deepseek-api-evaluation-checklist', 'blog/choosing-an-llm-api-for-agents', 'blog/the-ai-models-that-go-silent-on-china'] %}
+    {% include "public/_ai_guide_links.html" %}
+    {% endif %}
     {% if catalog_evidence %}{% include "public/_catalog_evidence.html" %}{% endif %}
+    {% block faq %}
     {% if faq_items %}
     <section class="panel faq-panel" aria-label="Frequently asked questions">
       <div class="panel-head"><h2>Questions</h2></div>
@@ -91,6 +116,13 @@
         {% endfor %}
       </div>
     </section>
+    {% endif %}
+    {% endblock %}
+    {% if guide_page %}
+    {# The page's one sign-up: the comparison pages' closing band, titled with
+       the page's short header line (or its title when it has none). #}
+    {% import "public/_compare_kit.html" as kit with context %}
+    {{ kit.closing_band(page_header_short_line(guide_url) or heading, free_tokens_line(), description) }}
     {% endif %}
   </main>
   {% block footer %}{% include "public/_footer.html" %}{% endblock %}

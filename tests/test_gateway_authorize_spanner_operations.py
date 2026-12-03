@@ -92,6 +92,42 @@ def fixed_operation_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(MODEL_ENDPOINTS, endpoint.id, endpoint)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_rampart_byok_typed_wallet_receipt_and_external_usage(fixed_operation_catalog, mixed):
+    from fastapi.testclient import TestClient
+
+    from trusted_router.main import create_app
+    from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+
+    store, database, key = _seed_typed_gateway_store(
+        generation_records_enabled=True, operational_analytics_outbox_enabled=True,
+    )
+    store.upsert_byok_provider(
+        workspace_id=key.workspace_id, provider="anthropic",
+        secret_ref="fixture/provider", key_hint="fixture",  # noqa: S106 - fixture reference
+    )
+    settings = Settings(environment="test", settle_outbox_enabled=True, operational_analytics_outbox_enabled=True)
+    client = TestClient(create_app(settings, configure_store_arg=False, init_observability=False))
+    body = _lookup_body(key).model_dump(exclude_none=True)
+    body.update(rampart_applied=True, route_type="chat.completions", provider={} if mixed else {"usage": "byok"})
+    response = client.post("/internal/gateway/authorize", json=body)
+    assert response.status_code == 200, response.text
+    auth = response.json()["data"]
+    selected = next(e for e in auth["route_candidates"] if e["usage_type"] == "BYOK")
+    payload = {"authorization_id": auth["authorization_id"], "selected_endpoint": selected["endpoint_id"],
+               "actual_input_tokens": 100, "actual_output_tokens": 100}
+    for _ in range(2):
+        terminal = client.post("/internal/gateway/settle", json=payload)
+        assert terminal.status_code == 200, terminal.text
+    credit = database.typed[CREDIT_BALANCE_TABLE][(key.workspace_id, 0)]
+    counter = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    assert (credit["total_usage"], credit["reserved"]) == (32, 0)
+    assert (counter["usage"], counter["byok_usage"], counter["reserved"]) == (32, 600, 0)
+    reservation = database.reservations[auth["credit_reservation_id"]]
+    assert (reservation["settled_usage_type"], reservation["actual_micro"]) == ("Credits", 32)
+    assert store.get_gateway_authorization(auth["authorization_id"]).finalized_usage_type == "BYOK"
+
+
 def test_typed_authorize_route_does_not_call_legacy_idempotency_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -418,7 +454,9 @@ def spanner_operations(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, 
             if getattr(self, "_in_batch", False) or getattr(self, "_in_returning", False):
                 return original(self, sql, **kwargs)
             count_rpc()
-            operations.append(("T1 DML" if sql.startswith("UPDATE") else label,
+            # A returning reserve arrives through execute_sql, hinted or not.
+            statement = sql.removeprefix("@{LOCK_SCANNED_RANGES=EXCLUSIVE} ")
+            operations.append(("T1 DML" if statement.startswith("UPDATE") else label,
                                " ".join(sql.split()), copy.deepcopy(kwargs.get("params", {}))))
             return original(self, sql, **kwargs)
 
@@ -520,7 +558,9 @@ def test_warm_lookup_authorize_exact_sequence_and_contents(
     reservation = operations[-3][2]
     assert operations[1][2] == {"scope": reservation["idempotency_scope"]}
     assert operations[2] == ("T1 DML",
-        "UPDATE tr_credit_balance SET reserved = reserved + @est "  # noqa: S608 - fixed clauses
+        # Both reserves lock exclusively from the scan (no shared-lock upgrade).
+        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} "  # noqa: S608 - fixed clauses
+        "UPDATE tr_credit_balance SET reserved = reserved + @est "
         "WHERE workspace_id=@ws AND shard=@shard "
         "AND (total_credits - total_usage - reserved) >= @est "
         # A row marked in debt refuses (fast-admission design section 4.7).
@@ -528,6 +568,7 @@ def test_warm_lookup_authorize_exact_sequence_and_contents(
         + (" AND COALESCE(ARRAY_LENGTH(billing_pause_causes), 0) = 0" if armed else ""),
         {"est": reservation["credit_reserved_micro"], "ws": key.workspace_id, "shard": 0})
     assert operations[-4] == ("T1 DML",
+        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} "
         "UPDATE tr_key_limit SET reserved = reserved + @est "
         "WHERE key_hash=@kh AND shard=@shard AND limit_micro IS NOT NULL "
         "AND (@is_byok = FALSE OR include_byok = TRUE) "
@@ -588,7 +629,7 @@ def test_warm_skip_key_authorize_hold_time_sequence(
     assert spanner_operations[1][1].startswith("SELECT reservation_id")
     batch = spanner_operations[2][2]["statements"]
     assert len(batch) == 3
-    assert batch[0][0].startswith("UPDATE tr_credit_balance")
+    assert batch[0][0].startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_credit_balance")
     assert ("COALESCE(ARRAY_LENGTH(billing_pause_causes), 0) = 0" in batch[0][0]) is armed
     assert batch[1][0].startswith("INSERT INTO tr_reservation")
     assert batch[2][0] == _INSERT_GATEWAY_AUTHORIZATION_SQL
@@ -984,6 +1025,9 @@ def test_folded_pause_gateway_error_bytes_and_rollback(
         if not funded:
             row["total_credits"] = 0
         before = _state(database)
+        # Seeding commits (key creation is a read-write transaction); the
+        # refused authorize commits nothing.
+        commits_before = database.commits
         monkeypatch.setattr(storage_gcp_authorize, "authorize_atomic", implementation)
         with pytest.raises(HTTPException) as raised:
             gateway._authorize_gateway_sync(_request(), _lookup_body(key), Settings(environment="test"))
@@ -991,7 +1035,7 @@ def test_folded_pause_gateway_error_bytes_and_rollback(
         errors.append((error.status_code, json.dumps(error.detail, separators=(",", ":")).encode(), error.headers))
         assert _state(database) == before
         assert database.rollback_calls >= 1
-        assert database.commits == 0
+        assert database.commits == commits_before
     assert errors[0] == errors[1]
     if funded:
         assert errors[1][0] == 403

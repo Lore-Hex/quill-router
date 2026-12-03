@@ -6,7 +6,9 @@ import copy
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+from unittest.mock import Mock
 
 import pytest
 from fastapi import FastAPI
@@ -40,19 +42,22 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
     @app.get("/live")
     async def live():
         return {"live": True}
-    entered = threading.Event()
+    # The holder keeps logging's lock until the probe has its answer (or a
+    # generous cap passes). Ordering, not wall time, is the assertion: a
+    # listener that waited on logging setup could only answer after release.
+    entered, answered, released = threading.Event(), threading.Event(), threading.Event()
     def hold():
         logging._acquireLock()
         try:
             entered.set()
-            time.sleep(.4)
+            answered.wait(10)
         finally:
+            released.set()
             logging._releaseLock()
     holder = threading.Thread(target=hold)
     holder.start()
     assert entered.wait(1)
     async def probe():
-        started = time.monotonic()
         await asyncio.sleep(.02)
         messages = []
         async def receive():
@@ -64,14 +69,17 @@ async def test_logging_setup_does_not_hold_listener(monkeypatch):
             "query_string": b"", "headers": [], "server": ("test", 80),
             "client": ("test", 1), "root_path": ""}, receive, send)
         assert messages[0]["status"] == 200
-        return time.monotonic() - started
+        held = not released.is_set()
+        answered.set()
+        return held
     task = asyncio.create_task(probe())
     h.listener_started(app)
     try:
-        assert await task < .2
+        assert await task, "the listener answered only after logging's lock was released"
         await startup.task
         assert not startup.admission.ready
     finally:
+        answered.set()
         holder.join(1)
         # A timed-out setup retains its one worker slot until the lock is free.
         for _ in range(200):
@@ -108,21 +116,34 @@ def test_unprepared_output_drops_without_setup(monkeypatch):
 
 
 @pytest.mark.parametrize("busy", ["mutex", "full"])
-def test_output_queue_never_waits(busy):
+def test_output_queue_never_waits(monkeypatch, busy):
     queue = records.OutputQueue(1)
     emitter = records.Emitter(queue.put_nowait)
     if busy == "full":
         queue.put_nowait(b"earlier")
     else:
         queue.mutex.acquire()
-    try:
-        started = time.monotonic()
-        assert emitter.emit(dict(kind="a3_traffic_ready", boot="boot", at_us=1)) is None
-        assert time.monotonic() - started < .1
-        assert emitter.dropped == 1
-    finally:
-        if busy == "mutex":
-            queue.mutex.release()
+    mutex = queue.mutex
+
+    def try_acquire(blocking=True, timeout=-1):
+        if blocking or timeout != -1:
+            pytest.fail("emit requested a blocking or timed mutex acquisition")
+        return mutex.acquire(False)
+
+    monkeypatch.setattr(queue, "mutex", Mock(wraps=mutex, acquire=try_acquire))
+    monkeypatch.setattr(queue.not_full, "wait", lambda *a, **kw: pytest.fail("emit waited for space"))
+    # The queue stays unavailable until emit returns. The timeout is only a
+    # deadlock watchdog; cleanup unblocks even a regressed, blocking writer.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            result = pool.submit(emitter.emit, dict(kind="a3_traffic_ready", boot="boot", at_us=1))
+            assert result.result(timeout=30) is None
+            assert emitter.dropped == 1
+        finally:
+            if busy == "mutex":
+                mutex.release()
+            else:
+                assert queue.get_nowait() == b"earlier"
 
 
 @pytest.mark.parametrize("ready", [False, True])

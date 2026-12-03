@@ -90,7 +90,6 @@ def test_a_maker_without_its_own_provider_entry_is_named_without_one(
         ("cerebras/fixture-model", "cerebras"),
         ("fal/fixture-model", "fal"),
         ("phala/fixture-model", "phala"),
-        ("stealth/fixture-model", "openrouter"),
     ],
 )
 def test_a_host_namespace_names_no_publisher(model_id: str, default_route: str) -> None:
@@ -189,18 +188,20 @@ def test_the_model_page_names_the_maker(client: TestClient) -> None:
     for model_id, shown in SHOWN_PUBLISHER.items():
         soup = _soup(client, f"/models/{model_id}")
 
-        header = soup.find("th", string="Publisher")
+        header = soup.find("dt", string="Publisher")
         assert header is not None, model_id
-        row = header.find_next_sibling("td")
+        row = header.find_next_sibling("dd")
         assert isinstance(row, Tag), model_id
         assert _shown(row) == shown, model_id
 
-        chip = soup.select_one(".panel-head .provider-chip")
-        if model_id == HOST_NAMESPACE:
-            assert chip is None, model_id
+        # The hero logo links to the maker's own provider page, and only a
+        # maker with its own provider entry gets one.
+        logo = soup.select_one(".md-publisher-logo")
+        if shown[1] is None:
+            assert logo is None, model_id
         else:
-            assert chip is not None, model_id
-            assert _shown(chip) == shown, model_id
+            assert logo is not None, model_id
+            assert logo.get("href") == shown[1], model_id
 
         for page in (soup, _soup(client, f"/models/{model_id}/pricing")):
             assert _json_ld(page)["Service"].get("brand") == BRAND[model_id], model_id
@@ -215,10 +216,10 @@ def test_the_comparison_page_names_each_maker(client: TestClient) -> None:
         soup = _soup(client, f"/compare/models/{left}/vs/{right}")
         row = next(
             row
-            for row in soup.select(".matrix-row")
-            if row.span and row.span.get_text() == "Publisher"
+            for row in soup.select(".compare-table tbody tr")
+            if row.th and row.th.get_text() == "Publisher"
         )
-        cells = row.find_all("span", recursive=False)[1:]
+        cells = row.find_all("td", recursive=False)
         assert [_shown(cell) for cell in cells] == [
             SHOWN_PUBLISHER[left],
             SHOWN_PUBLISHER[right],

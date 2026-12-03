@@ -22,7 +22,15 @@ the members' other spellings, refused by both readers, with all-mode rows
 (docs/design/fast-admission-widening.md section 9, PR 5): the same
 combinations with the explicit fast-path set empty and every async pilot
 workspace outside the overlap list on the exclude list, as the settings
-require, and the all-mode golden files (sections 6.3 and 11, PR 3) to
+require, each with and without a reserved list (section 9.1: with the async
+pilot set empty, every workspace is admitted but the reserved list's),
+every combination again with the edge's leased-answer switch on
+(fastpath_edge_async_leased: edge_leased and overlap_workspaces, with
+Python's async_settle_admits_request(ws, leased=True) per probe, which Go's
+AsyncSettle.AdmitsLeased must give; docs/design/fast-admission-e2-g15-async.md,
+"Leased answers"), and those members' other spellings, each refused by both
+readers for that member, and
+the all-mode golden files (sections 6.3 and 11, PR 3) to
 fastpath/testdata/edge_policy_all_v1.{body,manifest}.json: the publisher's
 body from the golden settings in all mode (fastpath_pilot_all and
 fastpath_pilot_exclude, the explicit list emptied), signed alike, and the
@@ -31,7 +39,9 @@ optional fastpath_stream_ceiling member's vectors
 fastpath/testdata/edge_policy_stream_ceiling_v1.json: the publisher's body
 with the setting off and on, and the member's other spellings, each with
 whether both readers accept it and what the member says. Workspace
-ids, digests and the monitor key are synthetic.
+ids, digests and the monitor key are synthetic. Edge-ticket member cases
+are written to fastpath/testdata/edge_policy_tickets_v1.json, with expected
+Tickets coverage and refused spellings for both readers.
 tests/test_edge_policy_publish.py fails when the files are not what this
 script writes now.
 
@@ -74,9 +84,11 @@ from trusted_router.services.routing_snapshot_publisher import plane_of  # noqa:
 OUTPUT_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_v1.body.json"
 OUTPUT_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_v1.manifest.json"
 OUTPUT_STREAMS = ROOT / "fastpath" / "testdata" / "edge_policy_streams_v1.json"
+OUTPUT_TICKETS = ROOT / "fastpath" / "testdata" / "edge_policy_tickets_v1.json"
 OUTPUT_ADMISSION = ROOT / "fastpath" / "testdata" / "edge_policy_admission_v1.json"
 OUTPUT_ALL_BODY = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.body.json"
 OUTPUT_ALL_MANIFEST = ROOT / "fastpath" / "testdata" / "edge_policy_all_v1.manifest.json"
+OUTPUT_HOSTED = ROOT / "fastpath/testdata/edge_policy_hosted_decide_v1.json"
 OUTPUT_STREAM_CEILING = ROOT / "fastpath" / "testdata" / "edge_policy_stream_ceiling_v1.json"
 GENERATOR = "scripts/fastpath/edge_policy_vectors.py"
 
@@ -137,9 +149,18 @@ def fixture_settings(**overrides: object) -> Settings:
         async_settle_enabled=False,
         async_settle_protection=False,
         fastpath_edge_decide_async=False,
-        # Off, as deployed: the body carries no fastpath_pilot_key_windows,
-        # the member Go nodes accept only from e2-key-windows increment 2.
+        fastpath_edge_async_ticket_workspaces="",
+        # Off in these vectors (production enforces since 2026-11-28): the
+        # body carries no fastpath_pilot_key_windows, the member Go nodes
+        # accept only from e2-key-windows increment 2.
         fastpath_pilot_key_windows="off",
+        # Off in these vectors (production enforces since 2026-11-30): the
+        # body carries no fastpath_pilot_strict_keys, the member Go nodes
+        # accept only from e2-strict-keys' edge release.
+        fastpath_pilot_strict_keys="off",
+        # Off, as deployed: the body carries no fastpath_pilot_soft_caps, the
+        # member Go nodes accept only from e2-soft-caps' edge release.
+        fastpath_pilot_soft_caps="off",
     )
     values.update(overrides)
     return Settings(_env_file=None, **values)  # type: ignore[call-arg, arg-type]
@@ -236,6 +257,26 @@ def render_stream_ceiling() -> str:
     return json.dumps({"generator": GENERATOR, "cases": stream_ceiling_cases()}, indent=1, sort_keys=True) + "\n"
 
 
+def render_hosted() -> str:
+    cases = []
+    for edge in ("off", "shadow", "on"):
+        for decide in (False, True):
+            settings = fixture_settings().model_copy(update={
+                "fastpath_edge_hosted_decide": edge, "async_settle_decide_route": decide})
+            body = canonical_edge_policy_bytes(policy(settings)).decode("ascii")
+            if edge == "off" and body != render_body().decode("ascii"):
+                raise AssertionError("the dormant policy changed")
+            cases.append({"name": f"publisher:{edge}:{decide}", "body": body, "accept": True,
+                          "mode": edge, "python_decide": decide,
+                          "hosted": edge == "on", "decide": edge != "off" and decide})
+    enabled = cases[-1]["body"]
+    for member in ("fastpath_edge_hosted_decide", "decide_route"):
+        for name, spelling in STREAMS_REFUSED:
+            cases.append({"name": f"refused:{member}:{name}", "accept": False,
+                          "body": enabled.replace(f'"{member}":true', f'"{member}":{spelling}')})
+    return json.dumps({"generator": GENERATOR, "cases": cases}, indent=1, sort_keys=True) + "\n"
+
+
 # Async admission per workspace (docs/design/fast-admission-e2-g15-async.md
 # sections 4.1 and 4.5): the settings Python's admission reads, the fast-path
 # set among them. Two fast-path workspaces, one async-only workspace, one in
@@ -245,6 +286,15 @@ ADMISSION_PROBES = ("ws-synthetic-async-a", "ws-synthetic-neither", "ws-syntheti
 ADMISSION_PILOTS = ("", "ws-synthetic-async-a", "ws-synthetic-async-a,ws-synthetic-pilot-1",
                     "ws-synthetic-pilot-1,ws-synthetic-pilot-2")
 ADMISSION_OVERLAPS = ("", "ws-synthetic-pilot-1")
+# All mode's reserved lists (docs/design/fast-admission-widening.md section
+# 9.1): with a named async pilot set, none or one workspace outside it; with
+# the pilot set empty, also a list of two, given unsorted.
+ADMISSION_RESERVED = ("", "ws-synthetic-neither")
+ADMISSION_RESERVED_NO_PILOTS = (*ADMISSION_RESERVED, "ws-synthetic-pilot-2,ws-synthetic-neither")
+# The deployed shape (section 9.1, "The deployed pins"): the pilot set empty,
+# a reserved list, and a workspace on the fast path's exclude list, which
+# async admission then covers like any other.
+ADMISSION_EXCLUDE_NO_PILOTS = "ws-synthetic-async-a"
 # The members' spellings the publisher never writes, each refused by both
 # readers, spliced into the async_settle object of the all-workspaces body
 # (admission on, no pilot set, no fast-path set), and one into the
@@ -261,16 +311,88 @@ ADMISSION_OFF_REFUSED = ("excluded_admission_off", '"admission_excluded_workspac
 
 
 def admission_settings(admission: bool, pilots: str, overlap: str, fastpath: str,
-                       exclude: str | None = None) -> Settings:
+                       exclude: str | None = None, reserved: str = "", leased: bool = False) -> Settings:
     """The admission settings; with ``exclude`` set, all mode (the explicit
-    fast-path set then empty, and the typed Spanner store it requires)."""
+    fast-path set then empty, and the typed Spanner store it requires), and
+    ``reserved`` its reserved list; ``leased`` the edge's leased-answer
+    switch (fastpath_edge_async_leased)."""
     pilot_all = {} if exclude is None else dict(
-        fastpath_pilot_all=True, fastpath_pilot_exclude=exclude, storage_backend="spanner-clickhouse")
+        fastpath_pilot_all=True, fastpath_pilot_exclude=exclude, storage_backend="spanner-clickhouse",
+        async_settle_fastpath_reserved_workspaces=reserved)
     return fixture_settings(
         async_settle_enabled=admission, async_settle_protection=admission,
         async_settle_pilot_workspaces=pilots, async_settle_fastpath_overlap_workspaces=overlap,
-        fastpath_pilot_workspaces=fastpath, **pilot_all,
+        fastpath_pilot_workspaces=fastpath, fastpath_edge_async_leased=leased, **pilot_all,
     )
+
+
+def admission_case(name: str, settings_record: dict[str, object], settings: Settings) -> dict[str, object]:
+    """One publisher case: the body, Python's admission answer per probe
+    (async_settle_admission_enabled and async_settle_pilot_allows), and,
+    with the leased-answer switch on, Python's answer per probe for a
+    request the pilot leased (async_settle_admits_request with leased=True,
+    which snapshot_projection reads): whether its answer carries a ticket.
+    With the switch off the policy does not say, and admits_leased is null."""
+    on = settings.async_settle_admission_enabled
+    leased = settings.fastpath_edge_async_leased
+    return {
+        "name": name + (":leased" if leased else ""),
+        "settings": {**settings_record, "leased": leased},
+        "body": canonical_edge_policy_bytes(policy(settings)).decode("ascii"),
+        "accept": True,
+        "admits": {ws: on and settings.async_settle_pilot_allows(ws) for ws in ADMISSION_PROBES},
+        "admits_leased": ({ws: on and settings.async_settle_admits_request(ws, leased=True)
+                           for ws in ADMISSION_PROBES} if leased else None),
+    }
+
+
+# The leased-answer members' spellings the publisher never writes
+# (docs/design/fast-admission-e2-g15-async.md, "Leased answers"), each
+# refused by both readers for that member: changes to the async_settle
+# object of the body with admission and the switch on and one overlap
+# workspace (ws-synthetic-pilot-1, the fast-path set empty), re-encoded
+# canonically so neither reader refuses the body for its encoding.
+LEASED_REFUSED: dict[str, dict[str, object]] = {
+    "leased_false": {"edge_leased": False},
+    "leased_null": {"edge_leased": None},
+    "leased_integer": {"edge_leased": 1},
+    "leased_string": {"edge_leased": "true"},
+    "leased_admission_off": {"admission_enabled": False, "overlap_workspaces": None},
+    "overlap_without_leased": {"edge_leased": None},
+    "overlap_null": {"overlap_workspaces": None},
+    "overlap_empty": {"overlap_workspaces": []},
+    "overlap_unsorted": {"overlap_workspaces": ["ws-synthetic-pilot-2", "ws-synthetic-pilot-1"]},
+    "overlap_duplicate": {"overlap_workspaces": ["ws-synthetic-pilot-1", "ws-synthetic-pilot-1"]},
+    "overlap_thirty_three": {"overlap_workspaces": [f"ws-synthetic-{i:02}" for i in range(33)]},
+    "overlap_bad_id": {"overlap_workspaces": ["ws synthetic"]},
+    "overlap_string": {"overlap_workspaces": "ws-synthetic-pilot-1"},
+    "overlap_outside_admission_workspaces": {"admission_workspaces": ["ws-synthetic-async-a"]},
+    "overlap_excluded": {"admission_excluded_workspaces": ["ws-synthetic-pilot-1"]},
+}
+# The member each refusal is about: both readers' errors name it.
+LEASED_REFUSED_MEMBER = {name: "edge_leased" if name.startswith("leased_") else "overlap_workspaces"
+                         for name in LEASED_REFUSED}
+
+
+def leased_refused_cases() -> list[dict[str, object]]:
+    base = json.loads(canonical_edge_policy_bytes(policy(admission_settings(
+        True, "", "ws-synthetic-pilot-1", "", leased=True))))
+    if base["async_settle"].get("overlap_workspaces") != ["ws-synthetic-pilot-1"]:
+        raise AssertionError("the leased refusals' base body does not carry its overlap workspace")
+    cases: list[dict[str, object]] = []
+    for name, changes in LEASED_REFUSED.items():
+        async_settle = dict(base["async_settle"])
+        for member, value in changes.items():
+            # None removes a member the change leaves out; a null spelling is
+            # written as the value None under a member that stays.
+            if value is None and not name.endswith("_null"):
+                async_settle.pop(member, None)
+            else:
+                async_settle[member] = value
+        body = json.dumps({**base, "async_settle": async_settle}, sort_keys=True, separators=(",", ":"))
+        cases.append({"name": f"refused:{name}", "settings": None, "body": body, "accept": False,
+                      "admits": None, "admits_leased": None, "refused_member": LEASED_REFUSED_MEMBER[name]})
+    return cases
 
 
 def all_mode_exclude(pilots: str, overlap: str) -> str:
@@ -279,11 +401,19 @@ def all_mode_exclude(pilots: str, overlap: str) -> str:
     return ",".join(sorted({ws for ws in pilots.split(",") if ws} - {ws for ws in overlap.split(",") if ws}))
 
 
-def admission_all_mode_combinations() -> list[tuple[bool, str, str]]:
-    """(admission, pilots, overlap) for the all-mode rows: every combination
-    but admission on with no async pilot set, which the settings refuse."""
-    return [(admission, pilots, overlap) for admission in (False, True) for pilots in ADMISSION_PILOTS
-            for overlap in ADMISSION_OVERLAPS if not (admission and not pilots)]
+def admission_all_mode_combinations() -> list[tuple[bool, str, str, str, str]]:
+    """(admission, pilots, overlap, exclude, reserved) for the all-mode rows:
+    every combination with the exclude list the settings require, the empty
+    async pilot set with admission on among them (section 9.1: every
+    workspace admitted but the reserved list); then the empty pilot set
+    beside a reserved list and an exclude list the settings do not require,
+    which is the deployed shape."""
+    required = [(admission, pilots, overlap, all_mode_exclude(pilots, overlap), reserved)
+                for admission in (False, True) for pilots in ADMISSION_PILOTS for overlap in ADMISSION_OVERLAPS
+                for reserved in (ADMISSION_RESERVED if pilots else ADMISSION_RESERVED_NO_PILOTS)]
+    deployed = [(admission, "", overlap, ADMISSION_EXCLUDE_NO_PILOTS, ADMISSION_RESERVED[1])
+                for admission in (False, True) for overlap in ADMISSION_OVERLAPS]
+    return required + deployed
 
 
 def _spliced(settings: Settings, members: str) -> str:
@@ -302,44 +432,87 @@ def admission_cases() -> list[dict[str, object]]:
     which snapshot_projection and the settlement handler read); then the
     members spelled every way the publisher never writes, refused."""
     cases: list[dict[str, object]] = []
+    # Each combination twice: with the edge's leased-answer switch off (the
+    # body as before the switch existed) and on (edge_leased and
+    # overlap_workspaces, with admission on).
     for admission in (False, True):
         for pilots in ADMISSION_PILOTS:
             for overlap in ADMISSION_OVERLAPS:
                 for fastpath in ("", ADMISSION_FASTPATH):
-                    settings = admission_settings(admission, pilots, overlap, fastpath)
-                    admits = {ws: settings.async_settle_admission_enabled and settings.async_settle_pilot_allows(ws)
-                              for ws in ADMISSION_PROBES}
-                    cases.append({
-                        "name": f"publisher:admission={str(admission).lower()}:pilots={pilots or '-'}"
-                                f":overlap={overlap or '-'}:fastpath={'set' if fastpath else '-'}",
-                        "settings": {"admission": admission, "pilots": pilots, "overlap": overlap,
-                                     "fastpath": fastpath},
-                        "body": canonical_edge_policy_bytes(policy(settings)).decode("ascii"),
-                        "accept": True, "admits": admits,
-                    })
+                    for leased in (False, True):
+                        cases.append(admission_case(
+                            f"publisher:admission={str(admission).lower()}:pilots={pilots or '-'}"
+                            f":overlap={overlap or '-'}:fastpath={'set' if fastpath else '-'}",
+                            {"admission": admission, "pilots": pilots, "overlap": overlap, "fastpath": fastpath},
+                            admission_settings(admission, pilots, overlap, fastpath, leased=leased)))
     # All mode: ws-synthetic-neither stands for a workspace the enabler turns
-    # on (covered, on no list), which async admission must leave out.
-    for admission, pilots, overlap in admission_all_mode_combinations():
-        exclude = all_mode_exclude(pilots, overlap)
-        settings = admission_settings(admission, pilots, overlap, "", exclude)
-        admits = {ws: settings.async_settle_admission_enabled and settings.async_settle_pilot_allows(ws)
-                  for ws in ADMISSION_PROBES}
-        cases.append({
-            "name": f"publisher:all:admission={str(admission).lower()}:pilots={pilots or '-'}"
-                    f":overlap={overlap or '-'}:exclude={exclude or '-'}",
-            "settings": {"admission": admission, "pilots": pilots, "overlap": overlap, "fastpath": "",
-                         "exclude": exclude},
-            "body": canonical_edge_policy_bytes(policy(settings)).decode("ascii"),
-            "accept": True, "admits": admits,
-        })
+    # on (covered, on no list). A named async pilot set leaves it out; an
+    # empty one admits it unless the reserved list names it, and admits a
+    # workspace on the exclude list too. With the leased-answer switch on, a
+    # leased request of an admitted workspace is ticketed only on the
+    # overlap list (widening section 9.1).
+    for admission, pilots, overlap, exclude, reserved in admission_all_mode_combinations():
+        for leased in (False, True):
+            cases.append(admission_case(
+                f"publisher:all:admission={str(admission).lower()}:pilots={pilots or '-'}"
+                f":overlap={overlap or '-'}:exclude={exclude or '-'}:reserved={reserved or '-'}",
+                {"admission": admission, "pilots": pilots, "overlap": overlap, "fastpath": "",
+                 "exclude": exclude, "reserved": reserved},
+                admission_settings(admission, pilots, overlap, "", exclude, reserved, leased=leased)))
     on = admission_settings(True, "", "", "")
     for name, members in ADMISSION_REFUSED:
         cases.append({"name": f"refused:{name}", "settings": None, "body": _spliced(on, members),
-                      "accept": False, "admits": None})
+                      "accept": False, "admits": None, "admits_leased": None, "refused_member": None})
     name, members = ADMISSION_OFF_REFUSED
     cases.append({"name": f"refused:{name}", "settings": None,
-                  "body": _spliced(admission_settings(False, "", "", ""), members), "accept": False, "admits": None})
+                  "body": _spliced(admission_settings(False, "", "", ""), members), "accept": False, "admits": None,
+                  "admits_leased": None, "refused_member": None})
+    return cases + leased_refused_cases()
+
+
+def ticket_cases() -> list[dict[str, object]]:
+    """Optional ticket members, with the settings' own answer per workspace."""
+    cases: list[dict[str, object]] = []
+    probes = ["ws_test_1", "ws_test_2", "ws_test_3"]
+    for admission in (False, True):
+        for switch in ("", "*", "ws_test_2,ws_test_1", ",".join(f"ws_test_{i:02}" for i in range(32))):
+            for pilots, excluded in (("", ""), ("ws_test_1", ""), ("", "ws_test_1")):
+                cfg = fixture_settings(
+                    async_settle_enabled=admission, async_settle_protection=admission,
+                    fastpath_pilot_workspaces=excluded, async_settle_pilot_workspaces=pilots,
+                    fastpath_edge_async_ticket_workspaces=switch,
+                )
+                cases.append({
+                    "name": f"publisher:{admission}:{switch}:{pilots}:{excluded}",
+                    "body": canonical_edge_policy_bytes(policy(cfg)).decode(), "accept": True,
+                    "tickets": {ws: cfg.fastpath_edge_async_ticket_allows(ws) for ws in probes},
+                })
+    base = json.loads(canonical_edge_policy_bytes(policy(fixture_settings(
+        async_settle_enabled=True, async_settle_protection=True, fastpath_pilot_workspaces="",
+    ))))
+    refused: dict[str, dict[str, object]] = {
+        "false": {"edge_tickets": False}, "null": {"edge_tickets": None},
+        "integer": {"edge_tickets": 1}, "string": {"edge_tickets": "true"},
+        "admission_off": {"edge_tickets": True, "admission_enabled": False},
+        "without_tickets": {"edge_ticket_workspaces": ["ws_test_1"]},
+    }
+    for name, value in {
+        "null": None, "empty": [], "unsorted": ["ws_test_2", "ws_test_1"],
+        "duplicate": ["ws_test_1", "ws_test_1"],
+        "thirty_three": [f"ws_test_{i:02}" for i in range(33)],
+        "bad_id": ["ws test"], "long_id": ["w" * 65], "empty_id": [""],
+        "wrong_type": [1], "string": "ws_test_1",
+    }.items():
+        refused[f"workspaces_{name}"] = {"edge_tickets": True, "edge_ticket_workspaces": value}
+    for name, members in refused.items():
+        body = {**base, "async_settle": {**base["async_settle"], **members}}
+        cases.append({"name": f"refused:{name}", "body": json.dumps(body, sort_keys=True, separators=(",", ":")),
+                      "accept": False, "tickets": None})
     return cases
+
+
+def render_tickets() -> str:
+    return json.dumps({"generator": GENERATOR, "cases": ticket_cases()}, indent=1, sort_keys=True) + "\n"
 
 
 def render_admission() -> str:
@@ -394,14 +567,16 @@ def _manifest(body: bytes) -> str:
 
 
 if __name__ == "__main__":
+    OUTPUT_HOSTED.write_text(render_hosted())
     OUTPUT_BODY.write_bytes(render_body())
     OUTPUT_MANIFEST.write_text(render_manifest())
     OUTPUT_STREAMS.write_text(render_streams())
     OUTPUT_ADMISSION.write_text(render_admission())
+    OUTPUT_TICKETS.write_text(render_tickets())
     OUTPUT_ALL_BODY.write_bytes(render_all_body())
     OUTPUT_ALL_MANIFEST.write_text(render_all_manifest())
     OUTPUT_STREAM_CEILING.write_text(render_stream_ceiling())
     print(f"wrote {OUTPUT_BODY.relative_to(ROOT)}, {OUTPUT_MANIFEST.relative_to(ROOT)}, "
           f"{OUTPUT_STREAMS.relative_to(ROOT)}, {OUTPUT_ADMISSION.relative_to(ROOT)}, "
           f"{OUTPUT_ALL_BODY.relative_to(ROOT)}, {OUTPUT_ALL_MANIFEST.relative_to(ROOT)} and "
-          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}")
+          f"{OUTPUT_STREAM_CEILING.relative_to(ROOT)}, {OUTPUT_TICKETS.relative_to(ROOT)}")

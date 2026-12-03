@@ -59,6 +59,17 @@ that sent the event. `landing_path` remains the original campaign landing;
 `signup_path` is the page where sign-up started. Missing page referrers and
 historical events without `page_path` export as `(unknown)`, never as the
 campaign landing. Page paths use the exporter's existing privacy filters.
+Sign-in opens and mode switches carry `page_path` too, and every browser event
+carries `device_category` (desktop, mobile, tablet or unknown, from the user
+agent; the user agent itself is never kept).
+
+`acquisition.page.clicked` comes from one shared click tracker in
+`frontend/src/dashboard.ts` on every page that loads it. It records only fixed
+labels: `click_section` (site_menu, header, body, footer), `click_kind`
+(sign_in, link, outside_link, same_page, copy, expand, button), and for links
+`destination_path` (exported as a page name) or `destination_host`. Never link
+text, queries or fragments. Clicks inside dialogs are skipped, and one page view
+sends at most 30 clicks.
 
 `public.page_view` is a server-request metric and is deliberately labeled
 `measurement_tier=server_request`. Paid-landing reports should use
@@ -159,32 +170,16 @@ remains integer microdollars until the final display conversion.
 
 For Google reports, the command distinguishes a UTM-labeled visit from a real
 Google Ads click. It counts only visits carrying `gclid`, `gbraid`, or `wbraid`
-as eligible for server-side conversion delivery. The report holds scale when
-those identifiers are absent, a click-backed signup was not durably encrypted,
-native spend is unavailable, or paid traffic has spend but no settled purchase
-in the window. Click persistence is reported separately from click capture so
-KMS permission regressions cannot silently empty the conversion outbox.
-
-Native spend uses Google's aggregate reporting API. Configure the report with:
-
-```text
-TR_GOOGLE_ADS_REPORTING_CUSTOMER_ID=<Google Ads customer ID>
-TR_GOOGLE_ADS_REPORTING_LOGIN_CUSTOMER_ID=<manager ID, when applicable>
-TR_GOOGLE_ADS_DEVELOPER_TOKEN=<Google Ads API developer token>
-TR_GOOGLE_ADS_REPORTING_TIME_ZONE=America/Los_Angeles
-```
-
-The reporting identity needs read access to the Google Ads customer. The API
-returns campaign name, impressions, clicks, and `cost_micros`; TrustedRouter
-does not request search text, user identifiers, or audience data. Spend and
-revenue remain integer microdollars. Use `--google-ads-spend required` in a
-decision report so missing credentials or permissions fail closed.
+as eligible for server-side conversion delivery. Click persistence is reported
+separately from click capture so missing identifiers and KMS permission issues
+remain visible. The funnel uses first-party events only: it does not query Google
+Ads for campaign data or spend. It reports spend, CAC, and ROAS as unavailable,
+not zero, and does not recommend increasing Google ad spend.
 
 Landing engagements from the isolated public service are written as native
 Cloud Logging JSON with an explicit metadata allowlist. The report merges those
 rows with conversion events from Axiom. The public service receives no Axiom
-credential, and Google Ads reporting remains read-only: no TrustedRouter user,
-signup, activation, or purchase data is uploaded to Google.
+credential.
 
 One `utm_content` value is one measurable creative cell. Multiple headlines
 inside one responsive search ad share that cell, so create separately tagged
@@ -202,3 +197,29 @@ Optimize bidding toward activated users and credited purchases after each
 action is verified as recording and has enough weekly volume to avoid unstable
 conclusions. First-party attribution remains the source of truth for funnel and
 revenue reporting.
+
+## AI referral reporting
+
+Run `uv run python scripts/marketing_funnel_report.py --ai-only --days 28`
+(or add `--format json`) for first-touch AI acquisition cohorts by source and
+landing page, with signups, API activation, purchases and retention. The default
+seven-day conversion lag excludes the newest acquisition days. Use
+`--cohort-lag-days 0` for recent traffic, with incomplete conversion outcomes.
+The AI-only view disables Google Ads spend queries.
+
+Exact known source tags/referrer hosts identify ChatGPT, Claude, Perplexity,
+Gemini and Copilot; JSON rows and new attribution events include
+`ai_referral_platform`. Historical rows with those source signals are classified
+at report time. An explicit campaign tag takes precedence over the referrer.
+Returning AI referrals update last touch without changing original acquisition.
+First-touch cohort reports therefore do not count AI-assisted return visits as
+new AI acquisitions. Known AI fetch agents are excluded from visitor attribution,
+and GPC/DNT behavior is unchanged.
+
+These are observed referral and conversion metrics, **not citation counts**.
+Missing referrers remain unattributed; source tags are signals, not verified
+platform identities. Google AI impressions remain a separate Search Console
+metric. Neither this report nor crawler requests reveal the full set of private
+ChatGPT or Claude answers. Measuring answer citations requires a separately
+labelled, repeatable prompt sample with dated answers, source URLs and model/search
+settings; API samples must not be presented as consumer-chat coverage.

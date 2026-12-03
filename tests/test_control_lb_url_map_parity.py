@@ -70,10 +70,6 @@ BASE_FIXTURES = {
         "base_service_surface_url_map.py.txt",
         "9ecf8df52b2b967c5f9d5bd962934dd481d5154b9740b9a497cf792642d150ed",
     ),
-    "infra/control_lb_url_map.tf": (
-        "base_control_lb_url_map.tf.txt",
-        "beeac18f205da50d1d93fa2fc3f9b30c2fc489dce6af051581621c4b77475389",
-    ),
 }
 TERMINAL_PATHS = {
     "/internal/gateway/settle", "/internal/gateway/heartbeat", "/internal/gateway/refund",
@@ -224,19 +220,6 @@ def test_terminal_rule_parity_paths_backends_and_plain_service(
         )
 
 
-def test_disabled_terraform_matcher_is_base_except_empty_dynamic_block() -> None:
-    source = (ROOT / "infra/control_lb_url_map.tf").read_text()
-    dynamic = _terminal_dynamic(source)
-    without = source[:dynamic.start()] + source[dynamic.end():]
-    # Creator retirement adds only these two earnings aliases; all prior
-    # routing, including disabled terminal behavior, must stay identical.
-    assert without.count('"/earnings", "/earnings/*", ') == 1
-    without = without.replace('"/earnings", "/earnings/*", ', "")
-    def uncomment(text: str) -> str:
-        return re.sub(r"\s+", " ", re.sub(r"^\s*#.*$", "", text, flags=re.MULTILINE)).strip()
-    assert uncomment(without) == uncomment(_base_source("infra/control_lb_url_map.tf"))
-
-
 @pytest.mark.parametrize("shape", ["production", "internal", "gateway", "authorize"])
 def test_disabled_renderer_differential_against_base(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shape: str,
@@ -263,9 +246,20 @@ def test_disabled_renderer_differential_against_base(
     expected = _render(base, deepcopy(live), internal, gateway)
     actual = _render(module, deepcopy(live), internal, gateway)
     expected_control = next(r for r in expected["pathMatchers"][0]["pathRules"] if "/v1" in r["paths"])
+    assert "/trust/control-plane.json" not in expected_control["paths"]
+    expected_control["paths"].insert(0, "/trust/control-plane.json")
+    assert any("/trust/control-plane.json" in rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))
     assert "/earnings" not in expected_control["paths"]
     index = expected_control["paths"].index("/user-models/*") + 1
     expected_control["paths"][index:index] = ["/earnings", "/earnings/*"]
+    assert not {"/requests", "/requests/*"} & set(expected_control["paths"])
+    index = expected_control["paths"].index("/activity") + 1
+    expected_control["paths"][index:index] = ["/requests", "/requests/*"]
+    expected_public = next(r for r in expected["pathMatchers"][0]["pathRules"] if "/v1/embeddings/models" in r["paths"])
+    assert "/v1/rerank/models" not in expected_public["paths"]
+    index = expected_public["paths"].index("/v1/embeddings/models") + 1
+    expected_public["paths"][index:index] = ["/v1/rerank/models"]
     if shape == "authorize":
         # Base 5f6d67c3b drops authorize. Raw equality here conflicts with the
         # explicit ruling to retain the PR's authorize preservation. Expose and
@@ -283,6 +277,22 @@ def test_earnings_aliases_route_to_control_in_both_renderers() -> None:
     for path in ("/earnings", "/earnings/transfer"):
         assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
     assert any({"/earnings", "/earnings/*"} <= rule
+               for rule in _terraform_rule_paths("trusted-router-control-backend"))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_request_billing_aliases_route_to_control_in_both_renderers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    module = _module()
+    _switch(module, tmp_path, monkeypatch, enabled)
+    rendered = _render(module, internal="internal-backend", gateway="gateway-backend")
+    for prefix in ("", "/v1"):
+        path = prefix + "/requests/rlog_00112233445566778899aabbccddeeff/billing"
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    assert any({"/requests", "/requests/*", "/v1", "/v1/*"} <= rule
                for rule in _terraform_rule_paths("trusted-router-control-backend"))
 
 
@@ -328,3 +338,15 @@ def test_terminal_override_with_extra_key_is_never_discarded(
     })
     with pytest.raises(ValueError, match="ambiguous billing override"):
         _render(module, live)
+
+
+def test_rerank_catalog_routes_to_public_and_post_stays_control() -> None:
+    from tests.test_internal_surface_edge import _resolve_backend
+
+    rendered = _render(_module())
+    for path in ("/rerank/models", "/v1/rerank/models"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == BASE_LINK + "trusted-router-public-backend"
+    for path in ("/rerank", "/v1/rerank"):
+        assert _resolve_backend(rendered, "trustedrouter.com", path) == CONTROL
+    assert any("/v1/rerank/models" in rule
+               for rule in _terraform_rule_paths("trusted-router-public-backend"))

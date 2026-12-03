@@ -20,9 +20,11 @@ jobs:
   configure:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # gateway_reliability.sh can wait up to five minutes for a new counter
+    # (its NEW_COUNTER_RETRIES budget) on top of its ordinary run.
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require explicit confirmation
         env:
           CONFIRMATION: ${{ inputs.confirmation }}
@@ -32,11 +34,11 @@ jobs:
             exit 2
           fi
       - name: Authenticate to GCP
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           install_components: beta
       - name: Reconcile gateway reliability alerts

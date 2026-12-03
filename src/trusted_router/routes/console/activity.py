@@ -17,7 +17,11 @@ from trusted_router.auth import SettingsDep
 from trusted_router.client_reliability import availability
 from trusted_router.config import Settings
 from trusted_router.money import format_money_precise
-from trusted_router.operational_analytics import OperationalAnalyticsClient
+from trusted_router.operational_analytics import (
+    OperationalAnalyticsClient,
+    is_analytics_unavailable,
+    log_analytics_unavailable,
+)
 from trusted_router.routes.console._shared import ConsoleDep, render
 from trusted_router.storage import STORE
 from trusted_router.storage_operational_analytics import analytics_surrogate
@@ -112,16 +116,6 @@ def _percent(numerator: int, denominator: int) -> float | None:
     return round(numerator / denominator * 100, 2) if denominator else None
 
 
-def _median(values: list[int]) -> int | None:
-    if not values:
-        return None
-    ordered = sorted(values)
-    middle = len(ordered) // 2
-    if len(ordered) % 2:
-        return ordered[middle]
-    return (ordered[middle - 1] + ordered[middle]) // 2
-
-
 def _top_errors(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     grouped: dict[tuple[str | None, int | None], int] = {}
     for row in rows:
@@ -150,18 +144,23 @@ def _client_reliability_data(
         window_minutes=window_minutes,
     )
     failures = client.client_events_recent(tenant_id, since=since, limit=50)
-    generations = client.activity_generations(
-        tenant_id=tenant_id,
-        start_at=since.isoformat().replace("+00:00", "Z"),
-        limit=5001,
-    )
-    truncated = len(generations) > 5000
-    generations = generations[:5000]
-    elapsed = [
-        generation.elapsed_milliseconds
-        for generation in generations
-        if generation.elapsed_milliseconds is not None
-    ]
+    # The median is computed in ClickHouse over every generation of the range.
+    # The newest 5,000 rows, which this used to read, are under an hour of a
+    # busy workspace's 24 hours.
+    elapsed: dict[str, int | None] | None
+    try:
+        elapsed = client.activity_elapsed_summary(
+            tenant_id=tenant_id,
+            start_at=since.isoformat().replace("+00:00", "Z"),
+        )
+    except Exception as exc:
+        # The client telemetry read above is still the answer. The panel
+        # shows it and says the server figure is unavailable.
+        if is_analytics_unavailable(exc):
+            log_analytics_unavailable(log, "console_client_reliability_server_elapsed", exc)
+        else:
+            log.exception("console_client_reliability_server_elapsed_failed")
+        elapsed = None
     requests = int(summary.get("requests") or 0)
     successes = int(summary.get("successes") or 0)
     tr_fault = int(summary.get("tr_fault") or 0)
@@ -182,26 +181,42 @@ def _client_reliability_data(
             ),
         }
     )
+    meta: dict[str, Any] = {
+        "scanned": int((elapsed or {}).get("generations") or 0) + len(failures),
+        # Kept for readers of the shape. Always false: the whole range is read.
+        "truncated": False,
+        "freshness_seconds": 0,
+    }
+    if elapsed is None:
+        # Present only when the read failed: an absent median then means
+        # "could not be read", not "no timed requests".
+        meta["server_elapsed"] = "unavailable"
     return {
         "data": {
             "range": range_,
             "summary": rendered_summary,
-            "server_p50_elapsed_ms": _median(elapsed),
+            "server_p50_elapsed_ms": elapsed["median_ms"] if elapsed else None,
             "top_errors": _top_errors(failures),
             "recent_failures": failures,
         },
-        "meta": {
-            "scanned": len(generations) + len(failures),
-            "truncated": truncated,
-            "freshness_seconds": 0,
-        },
+        "meta": meta,
     }
 
 
 def register(app: FastAPI) -> None:
     @app.get("/console/activity")
     def console_activity(ctx: ConsoleDep, settings: SettingsDep) -> Response:
-        events = STORE.activity_events(ctx.workspace.id, limit=50)
+        activity_unavailable = False
+        try:
+            events = STORE.activity_events(ctx.workspace.id, limit=50)
+        except Exception as exc:
+            if not is_analytics_unavailable(exc):
+                raise
+            # The page shell, nav and usage panel still render; the table
+            # says the data is unavailable rather than "no activity yet".
+            log_analytics_unavailable(log, "console_activity", exc)
+            events = []
+            activity_unavailable = True
         for event in events:
             event["cost_display"] = format_money_precise(int(event.get("cost_microdollars") or 0))
         return HTMLResponse(render(
@@ -212,6 +227,7 @@ def register(app: FastAPI) -> None:
             page_title="Observability",
             page_subtitle="Per-request metadata, no prompt content.",
             activity=events,
+            activity_unavailable=activity_unavailable,
         ))
 
     @app.get("/console/activity/usage.json")
@@ -234,20 +250,39 @@ def register(app: FastAPI) -> None:
         cached = _USAGE_CACHE.get(cache_key, now=now)
         if cached is not None:
             return cached
-        result = STORE.usage_series(
-            ctx.workspace.id,
-            window_minutes=window_minutes,
-            granularity=granularity,
-            api_key_hash=api_key_hash,
-            by_model=by_model,
-        )
+        try:
+            result = STORE.usage_series(
+                ctx.workspace.id,
+                window_minutes=window_minutes,
+                granularity=granularity,
+                api_key_hash=api_key_hash,
+                by_model=by_model,
+            )
+            # Only the empty state shows the most recent request ("No usage
+            # in the last hour. Most recent request: ..."), so a range with
+            # usage in it skips the lookup.
+            latest = (
+                []
+                if result.get("buckets")
+                else STORE.activity_events(
+                    ctx.workspace.id,
+                    api_key_hash=api_key_hash,
+                    limit=1,
+                )
+            )
+        except Exception as exc:
+            if not is_analytics_unavailable(exc):
+                raise
+            # The panel already renders "Couldn't load usage right now." on
+            # any non-2xx; a retryable 503 is the honest answer. Not cached.
+            log_analytics_unavailable(log, "console_activity_usage", exc)
+            raise HTTPException(
+                status_code=503,
+                detail="Usage data is temporarily unavailable; retry shortly.",
+                headers={"Retry-After": "30"},
+            ) from exc
         result = dict(result)
         result["range"] = range_
-        latest = STORE.activity_events(
-            ctx.workspace.id,
-            api_key_hash=api_key_hash,
-            limit=1,
-        )
         result["latest_activity_at"] = latest[0].get("created_at") if latest else None
         # A shared cache (Redis) is deferred; this per-worker TTL covers
         # occasional console reads and protects ClickHouse from refresh bursts.
@@ -272,6 +307,7 @@ def register(app: FastAPI) -> None:
         if cached is not None:
             return cached
         client = _operational_analytics_client(settings)
+        result: dict[str, Any]
         if client is None:
             result = {"data": None, "meta": {"reason": "unavailable"}}
         else:
@@ -285,9 +321,13 @@ def register(app: FastAPI) -> None:
             except Exception:
                 log.exception("console_client_reliability_read_failed")
                 result = {"data": None, "meta": {"reason": "unavailable"}}
-        _CLIENT_RELIABILITY_CACHE.put(
-            cache_key,
-            result,
-            expires_at=now + _CLIENT_RELIABILITY_CACHE_TTL_SECONDS,
-        )
+        # A result without its server median answers this request only.
+        # Cached, it would keep showing the gap for a minute after the read
+        # recovers.
+        if result["meta"].get("server_elapsed") != "unavailable":
+            _CLIENT_RELIABILITY_CACHE.put(
+                cache_key,
+                result,
+                expires_at=now + _CLIENT_RELIABILITY_CACHE_TTL_SECONDS,
+            )
         return result

@@ -41,21 +41,22 @@ jobs:
       GATEWAY_ENABLED: ${{ inputs.gateway_attempts }}
       OWNERS_ENABLED: ${{ inputs.billing_owners }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Require confirmation and green CI for this exact commit
         run: |
           set -euo pipefail
           test "$CONFIRMATION" = APPLY
+          # A push or dispatch run only: a pull_request run checks a merge commit.
           result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml \
-            --commit "$GITHUB_SHA" --json status,conclusion --jq '.[0]')
+            --commit "$GITHUB_SHA" --json status,conclusion,event --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
           test "$(jq -r .status <<< "$result")" = completed
           test "$(jq -r .conclusion <<< "$result")" = success
-      - uses: google-github-actions/auth@v3
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
-      - uses: astral-sh/setup-uv@v7
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Preserve the existing worker configuration and exact source filter
         run: |
           set -euo pipefail
@@ -101,7 +102,7 @@ jobs:
           case "$GATEWAY_ENABLED" in true|false) new_gateway="$GATEWAY_ENABLED" ;; keep) ;; *) exit 1 ;; esac
           case "$OWNERS_ENABLED" in true|false) new_owners="$OWNERS_ENABLED" ;; keep) ;; *) exit 1 ;; esac
           gcloud run jobs update "$JOB" --project "$PROJECT" --region "$REGION" \
-            --image "$GROWTH_IMAGE" --memory 1Gi \
+            --image "$GROWTH_IMAGE" --memory 2Gi \
             --update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$new_gateway,GROWTH_BILLING_OWNERS_ENABLED=$new_owners"
           if ! gcloud run jobs execute "$JOB" --project "$PROJECT" --region "$REGION" --wait; then
             gcloud run jobs update "$JOB" --project "$PROJECT" --region "$REGION" \
@@ -109,5 +110,5 @@ jobs:
               --update-env-vars "GROWTH_GATEWAY_ATTEMPTS_ENABLED=$old_gateway,GROWTH_BILLING_OWNERS_ENABLED=$old_owners"
             exit 1
           fi
-          printf 'Deployed %s\nExport job memory: 1Gi (was %s).\nGateway collector: %s (was %s). Billing-owner view: %s (was %s).\nVerify live Axiom feed statuses and two scheduled cycles before declaring completion.\n' \
+          printf 'Deployed %s\nExport job memory: 2Gi (was %s).\nGateway collector: %s (was %s). Billing-owner view: %s (was %s).\nVerify live Axiom feed statuses and two scheduled cycles before declaring completion.\n' \
             "$GROWTH_IMAGE" "$old_memory" "$new_gateway" "$old_gateway" "$new_owners" "$old_owners" >> "$GITHUB_STEP_SUMMARY"

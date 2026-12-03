@@ -10,9 +10,11 @@ the refusals (status, body and headers), the stored authorization and the
 log lines must be identical, except for the explicitly checked reservation
 guidance and diagnostic added in #1926, and the idempotency-key-source
 observation line added in E4 R1 (exactly once, with its exact text, on every
-request that resolved its idempotency key; never otherwise), and the
+request that resolved its idempotency key; never otherwise), the
 authorize affinity measurement line (exactly once, with its exact text, on
-every 200; never otherwise). The frozen leg's
+every 200; never otherwise), and the typed store's X-TR-Credit-Refusal-Read
+on its insufficient_credits 402 (the only header, held to the reserve
+call's hold; never on the memory store's). The frozen leg's
 chat candidate hook applies an independent specification of the subsequently approved model
 and host context limits. Its provider hook independently requires an explicit upgraded origin
 for the new native adapters, without changing the frozen file. Reservation
@@ -37,7 +39,7 @@ import secrets
 import sys
 import types
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -47,13 +49,20 @@ from fastapi import HTTPException
 from pydantic import ValidationError
 from starlette.requests import Request
 
+from tests.lifecycle_clock import CATALOG_CLOCK
+from tests.pinned_manifests import serve_committed_route
 from tests.test_gateway_authorize_spanner_operations import _seed_typed_gateway_store
 from trusted_router.catalog import META_MODEL_IDS, MODELS, NAMED_DECISION_MODEL_PROVIDERS
 from trusted_router.catalog_data import PRIVATE_PROXY_MODEL_TARGETS
 from trusted_router.config import Settings
+from trusted_router.credit_refusal_read import CREDIT_REFUSAL_READ_HEADER
 from trusted_router.errors import api_error
 from trusted_router.routes.internal import gateway
-from trusted_router.routing import RoutingCandidates
+from trusted_router.routing import (
+    NormalizedRoutingInputs,
+    RoutingCandidates,
+    normalize_routing_inputs,
+)
 from trusted_router.routing_state import RoutingState
 from trusted_router.schemas import GatewayAuthorizeRequest
 from trusted_router.storage import InMemoryStore, configure_store
@@ -62,7 +71,12 @@ from trusted_router.web_fetch import FETCH_ROUTE_TYPE
 FROZEN = Path(__file__).parent / "fakes" / "authorize_candidates_main_gateway.py.txt"
 FROZEN_SHA256 = "58df13a794c5b22f7aa02daa89168f0bcb688b1db56119d5bfaeade9c89ca0ec"
 FROZEN_NAME = "tests_frozen_authorize_candidates_main_gateway"
-INSTANT = real_dt.datetime(2026, 10, 21, 9, 30, 15, 123456, tzinfo=real_dt.UTC)
+# Both legs run at the lifecycle clock's instant (tests/lifecycle_clock.py):
+# authorization prices lock at authorization time, which in production is the
+# lifecycle clock's now. A fixed date apart from it priced GPT-5.6 Sol's Fast
+# tier in the promotion on one leg and Standard on the other once the clock
+# was past 2026-12-01 (the 2026-11-27 08:24Z price refresh, post-cutover).
+INSTANT = CATALOG_CLOCK.astimezone(real_dt.UTC)
 DURATIONS = frozenset({"key_lookup_ms", "routing_ms", "store_ms", "post_commit_ms", "total_ms"})
 GATEWAY_LOGGERS = ("trusted_router.routes.internal.gateway", FROZEN_NAME)
 
@@ -255,6 +269,12 @@ def _reference_decide_refusal(exc: HTTPException, body: GatewayAuthorizeRequest)
     return api_error(exc.status_code, text, exc.detail["error"]["type"])
 
 
+# X-TR-Credit-Refusal-Read as the route writes it; group 1 is the hold.
+CREDIT_READ_FORM = re.compile(
+    r"read=[a-z_]+(?: read_at=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z)? hold=(\d+) rows=\d+ sum=-?\d+ most=-?\d+"
+)
+
+
 def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
          monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> str:
     _deterministic_ids(monkeypatch)
@@ -308,7 +328,16 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_chat(*args: Any, **kwargs: Any) -> Any:
                 try:
-                    candidates = old_chat(*args, **kwargs)
+                    # The approved workload contract supplies the gateway's
+                    # own estimates, independently of resolve_candidates.
+                    normalized = args[0] if isinstance(args[0], NormalizedRoutingInputs) else normalize_routing_inputs(
+                        args[0], args[1] if len(args) > 1 else None,
+                    )
+                    normalized = replace(normalized, preferences=replace(
+                        normalized.preferences, estimated_input_tokens=body.estimated_input_tokens,
+                        estimated_output_tokens=body.output_estimate,
+                    ))
+                    candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
                     raise _reference_decide_refusal(exc, body) from None
                 return _reference_context_candidates(candidates, body)
@@ -318,13 +347,18 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
+                    if model == "amazon/ergo":
+                        # Managed Ergo (#3101): its own reviewed Maple front and
+                        # dedicated worker, qualified on the four GCP gateway
+                        # regions only; it never inherits DeepSeek's regions.
+                        return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
                     }
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
-                if (provider, model) in {
+                if provider == "lyber" or (provider, model) in {
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Baseten System One decisions (#2388): the adapter ships
@@ -332,6 +366,9 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("baseten", "decision-models/baseten-elephant-9b-latest"),
                     ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                     ("baseten", "decision-models/baseten-joey-2b-latest"),
+                    # NEAR AI's attestation re-pin (QCP #755) is live only on
+                    # the GCP fleet.
+                    ("near-ai", "z-ai/glm-5.3-flash"),
                 }:
                     return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                 return old_available(provider, model, region)
@@ -413,6 +450,18 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
         assert outcome["logs"].count(diagnostic) == 1
         outcome["logs"].remove(diagnostic)
         error["message"] = "Insufficient credits"
+        # The typed store names the read of the credit rows its refusal
+        # stands on, for the edge's decide shadow (credit_refusal_read.py):
+        # the one header, held to the reserve call's own hold. The memory
+        # store reads no snapshot and names none.
+        headers = dict(outcome["headers"] or {})
+        read = headers.pop(CREDIT_REFUSAL_READ_HEADER, None)
+        if backend == "typed":
+            match = CREDIT_READ_FORM.fullmatch(read or "")
+            assert match and int(match.group(1)) == quote["estimate"], read
+        else:
+            assert read is None, read
+        outcome["headers"] = headers or None
     text = json.dumps(outcome, sort_keys=True, default=str)
     # The store's own clock and random key material differ per seeding.
     for volatile in (key.hash, key.lookup_hash, key.workspace_id):
@@ -505,14 +554,27 @@ def test_the_typed_store_matrix_is_byte_identical(monkeypatch: pytest.MonkeyPatc
     ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
 ])
 def test_native_decision_origin_contract_is_byte_identical(
-    backend, region, expected, monkeypatch, caplog,
+    backend, region, expected, monkeypatch, caplog, tmp_path,
 ) -> None:
+    # The decision route is Regolo's committed row, whether or not the hourly
+    # refresh has it down this hour.
+    serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
     case = {"model": "cloudflare/clef-flash", "route_type": "decide", "region": region}
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
 
 
-def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog) -> None:
+@pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
+def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
+    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
+    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
+def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog, tmp_path) -> None:
     from trusted_router import authorize_candidates
+
+    serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
 
     monkeypatch.setattr(authorize_candidates, "EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL", {})
     case = {"model": "cloudflare/clef-flash", "route_type": "decide"}

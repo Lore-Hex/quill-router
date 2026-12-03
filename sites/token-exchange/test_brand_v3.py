@@ -18,6 +18,13 @@ class BrandV3Tests(unittest.TestCase):
             self.assertIn(SHEET, render_nyte("reserved-terms"))
             self.assertNotIn(SHEET, render_nyte("home"))
 
+    def test_v3_pages_opt_out_of_automatic_dark_mode(self):
+        meta = '<meta name="color-scheme" content="only light">'
+        with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": ""}), mock.patch.object(nyte_v2, "BRAND_V3_PAGES", set()):
+            self.assertNotIn(meta, render_nyte("home"))
+        with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": "1"}):
+            self.assertIn(meta, render_nyte("home"))
+
     def test_favicon_and_share_image_follow_the_switch(self):
         with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": ""}), mock.patch.object(nyte_v2, "BRAND_V3_PAGES", set()):
             page = render_nyte("home")
@@ -39,8 +46,12 @@ class BrandV3Tests(unittest.TestCase):
             self.assertIn(hook, page)
         self.assertEqual(page.count('data-open="deck"'), 2)
         # Press quotes name the publication with its logo, as on the live page.
-        for logo in ('the-information', 'axios', 'semafor'):
+        for logo in ('the-information', 'semafor'):
             self.assertIn(f'/assets/nyte-v2/press/{logo}-light.png', page)
+        # The newest story leads the press row, and every story links to its article.
+        self.assertIn('/assets/nyte-v2/press/venturebeat.svg', page)
+        for url in ('https://venturebeat.com/', 'https://www.theinformation.com/', 'https://www.bloomberg.com/', 'https://semafor.com/'):
+            self.assertIn(f'href="{url}', page)
         # analytics.js names CTA positions from these classes (hero: class starting "hero", close: .closing).
         self.assertIn('<section class="hero-home v3-hero">', page)
         self.assertIn('<section class="v3-cta closing">', page)
@@ -59,7 +70,8 @@ class BrandV3Tests(unittest.TestCase):
                      'data-live-caption', 'data-uptime-label="Uptime, last 24 hours"', 'data-live-checked', 'data-live-prices', 'data-price-layout="table"',
                      'data-live-price-unit', 'id="start"', 'id="place-faq"', 'data-place', 'data-us-only', 'data-open="deck"'):
             self.assertIn(hook, page)
-        self.assertEqual(page.count('href="/confidential#start">Start building</a>'), 3)
+        # Header, the phone menu's bottom button, and the page's own quick start link.
+        self.assertEqual(page.count('href="/confidential#start">Start building</a>'), 4)
         self.assertIn('<p class="ev-intro">See for yourself what’s running, and whether it’s up.</p>', page)
         self.assertIn('<h3>What’s running</h3>', page)
         self.assertEqual(page.count('data-live-checked'), 1)
@@ -109,7 +121,14 @@ class BrandV3Tests(unittest.TestCase):
             self.assertNotRegex(markup, r'class="hero|class="[^"]*\b(hero|closing|closing-copy|close-photo|cw-download)\b')
 
     def test_listed_pages_exist(self):
-        self.assertLessEqual(nyte_v2.BRAND_V3_PAGES, set(PAGES))
+        self.assertLessEqual(nyte_v2.OLD_BRAND_PAGES, set(PAGES))
+
+    def test_new_pages_get_v3_by_default(self):
+        self.assertEqual(nyte_v2.BRAND_V3_PAGES, set(PAGES) - nyte_v2.OLD_BRAND_PAGES)
+        for page in ("home", "api", "cowork", "buy", "sup", "providers", "accelerator", "index", "reserved-terms", "manage"):
+            self.assertIn(page, nyte_v2.BRAND_V3_PAGES)
+        self.assertNotIn("media-kit", nyte_v2.BRAND_V3_PAGES)
+        self.assertNotIn("deck", nyte_v2.BRAND_V3_PAGES)
 
     def test_preview_loads_it_last(self):
         with mock.patch.dict(os.environ, {"NYTE_BRAND_V3_PREVIEW": "1"}):

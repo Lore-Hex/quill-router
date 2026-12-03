@@ -40,14 +40,17 @@ type ComposeInput struct {
 	IdempotencyFingerprint string // §7
 	IdempotencyScope       string // workspace#key_hash#sha256(idempotency key)
 
-	WorkspaceID string
-	KeyHash     string
-	KeyTags     []ComposeTag // the key's stored tags, stored order
+	WorkspaceID  string
+	KeyHash      string
+	KeyOwnerID   string
+	OpenAISafety bool
+	KeyTags      []ComposeTag // the key's stored tags, stored order
 
 	// From Request.
 	RequestedModel       string       // body.model, stripped
 	RequestTags          []ComposeTag // body.tags, body order
 	InvocationNonce      *string      // nil when the body sends none
+	GatewayRequestID     *string      // body.gateway_request_id; nil when the body sends none
 	EstimatedInputTokens int64        // 1 when omitted
 	OutputEstimate       int64        // max_tokens, max_completion_tokens, max_output_tokens, else 512
 
@@ -100,6 +103,10 @@ type Composed struct {
 	// inserted, tags in merge order (inserted) and in sorted order (after
 	// a read-back, §6).
 	inserted, readBack []byte
+	async              Async
+	// nonce is the body's invocation_nonce (nil when it sent none), which
+	// an eligible ticket's 200 carries (WithTicket).
+	nonce *string
 }
 
 // Timing is §6 item 15, in that key order.

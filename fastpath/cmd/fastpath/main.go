@@ -27,6 +27,7 @@ import (
 	"cloud.google.com/go/pubsub/v2"
 	"cloud.google.com/go/spanner"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/service"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -69,6 +70,9 @@ func run() error {
 	flag.DurationVar(&cfg.Store.Skew, "skew", cfg.Store.Skew, "the skew allowance for nodes' clocks")
 	flag.DurationVar(&cfg.Store.PublishDeadline, "publish-deadline", cfg.Store.PublishDeadline,
 		"the owner's deadline for a publish")
+	flag.DurationVar(&cfg.SettleHedge, "settle-hedge", cfg.SettleHedge,
+		"how long a settle log publish call may go unanswered before its batch is sent again beside it, "+
+			"within the publish deadline; 0 sends each batch once")
 	flag.DurationVar(&cfg.Store.MaxLife, "max-life", cfg.Store.MaxLife, "a hold's longest life")
 	flag.DurationVar(&cfg.Store.Grace, "grace", cfg.Store.Grace, "the reaper's grace")
 	moneyFlags(flag.CommandLine, &cfg.Store)
@@ -83,6 +87,10 @@ func run() error {
 	flag.DurationVar(&cfg.Owner.StreamReap.AfterHeartbeat, "stream-reap-after-heartbeat",
 		cfg.Owner.StreamReap.AfterHeartbeat,
 		"a stream's hold is reaped no sooner than its last accepted heartbeat plus this (the control plane's renewal)")
+	flag.Var(&cfg.Owner.StarvedLeases, "starved-leases",
+		"what an owner does with a shard's leases when a request none has room for meets a top-up the store refused "+
+			"for the floor or the allowance (docs/design/billing-503-reduction-2026-11.md): off, log (the default, "+
+			"shadow), or close, which stops them admitting so their next checkpoint returns their free room")
 	flag.DurationVar(&cfg.HandOff, "hand-off", cfg.HandOff,
 		"how long a stopping node's owner has to hand its leases off; 0 hands none off")
 	flag.DurationVar(&cfg.ClockOffset, "clock-offset", cfg.ClockOffset,
@@ -119,12 +127,20 @@ func run() error {
 		"answer the authorizes the edge decides itself: admit through the node's front door, insert the rows and "+
 			"answer (docs/design/fast-admission-e2-decide.md section 1), for the workspaces the decide table names; "+
 			"needs -edge-snapshot-url and -edge-policy-url; every other request still passes to Python")
+	flag.DurationVar(&cfg.Edge.DecideCacheWait, "edge-decide-cache-wait", 0,
+		"how long the decide path waits for the strong read of a key or credit entry its cache holds cold or stale "+
+			"before it passes the request as cache.key (docs/design/fast-admission-e2-decide.md decision 2), at most "+
+			"250ms; needs -edge-decide; 0 waits for none")
 	flag.BoolVar(&cfg.FleetAudit, "fleet-audit", false,
 		"audit every workspace the switch names, an hour a pass, while this node owns the ring key fleet-audit "+
 			"(docs/design/fast-admission-widening.md section 7); needs -roles admission; off audits nothing")
 	debugAddress := flag.String("debug-address", service.DebugAddress,
 		"where the goroutine dump is served, GET /debug/goroutines (docs/runbooks/fastpath-alerts.md): a loopback IP address "+
 			"and port only; empty serves none")
+	flag.DurationVar(&edge.DefaultAsyncTicketTimeout, "async-ticket-timeout", 250*time.Millisecond,
+		"the deadline for Python's sign-only ticket call")
+	flag.DurationVar(&edge.DefaultAsyncTicketGrace, "async-ticket-grace", 40*time.Millisecond,
+		"the maximum wait for a ticket after a durable commit, within the decide budget")
 	flag.Parse()
 
 	if err := parsed(flag.Args(), cfg); err != nil {
@@ -241,8 +257,14 @@ func run() error {
 func moneyFlags(fs *flag.FlagSet, cfg *store.Config) {
 	fs.Var(service.Money{P: &cfg.RequiredTier}, "required-tier", "the trust tier leases need, 0 to 3")
 	fs.Var(service.Money{P: &cfg.Allowance}, "allowance",
-		"a workspace's most exposure in leases, across its regions and shards, in microdollars: at least the "+
-			"owner's largest top-up, at most 1 << 50")
+		"a tier-3 workspace's most exposure in leases, across its regions and shards, in microdollars: at least "+
+			"the owner's largest top-up, at most 1 << 50")
+	fs.Var(service.Money{P: &cfg.AllowanceTier2}, "allowance-tier2",
+		"a tier-2 workspace's most exposure in leases, in microdollars: 0, no lease, or at least the owner's "+
+			"largest top-up, at most -allowance")
+	fs.Var(service.Money{P: &cfg.AllowanceTier1}, "allowance-tier1",
+		"a tier-1 workspace's most exposure in leases, in microdollars: 0, no lease, or at least the owner's "+
+			"largest top-up, at most -allowance-tier2")
 	fs.Var(service.Money{P: &cfg.Floor}, "floor",
 		"the headroom a grant leaves the workspace outside leases, in microdollars: 0, or 1000000 to 1 << 50")
 }

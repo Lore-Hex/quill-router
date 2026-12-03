@@ -5,36 +5,39 @@
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek API privacy</span>
     <h2>DeepSeek V4 on attested infrastructure. With Confidential privacy, your prompts never reach the model vendor.</h2>
-    <p>The worry behind "is the DeepSeek API safe" is specific. api.deepseek.com runs on the vendor's own infrastructure, several US states have restricted it on government devices, and a January 2025 incident exposed plaintext chat logs. The V4 weights themselves are MIT-licensed. The risk lives in where the endpoint runs.</p>
-    <p>TrustedRouter serves deepseek-v4-pro and deepseek-v4-flash through a hardware-attested confidential-compute gateway, and DeepSeek's own API is one of the routes. {{ vendor_exclusion_claim }} {{ content_handling_claim }} Zero-Data-Retention routes are available, and each route's privacy tier is listed on the models page. Migration is one line: change base_url, keep your OpenAI SDK.</p>
+    <p><strong>Is the DeepSeek API private?</strong> TrustedRouter never logs prompt or output content. Set <code>provider.min_privacy</code> to <code>confidential</code> to run DeepSeek on an eligible third-party confidential-compute host. If no eligible route is available, TrustedRouter returns an error and keeps your privacy requirement in force.</p>
+    <p>Zero data retention (ZDR) limits routing to providers with an explicit zero-retention policy. Confidential adds verified provider compute and end-to-end encryption. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
+    <p>Keep your OpenAI SDK. Set the TrustedRouter base URL and API key, then choose a DeepSeek model and privacy level for your request.</p>
     <p><a class="btn primary" href="/pricing">See DeepSeek pricing</a> <a class="btn" href="/security">Check the attestation</a></p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Same SDK, new base_url</span><span>Python</span></div>
-    <pre><code>from openai import OpenAI
+    <div class="code-head"><span>Require Confidential DeepSeek routing</span><span>Python</span></div>
+    <pre><code>import os
+from openai import OpenAI
 
 client = OpenAI(
     base_url="{{ api_base_url }}",
-    api_key=TR_KEY,
+    api_key=os.environ["TRUSTEDROUTER_API_KEY"],
 )
 
 r = client.chat.completions.create(
-    model="deepseek-v4-pro",  # or deepseek-v4-flash
+    model="deepseek/deepseek-v4-flash-0731",
     messages=[{"role": "user", "content": "Summarize this contract."}],
+    extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
   </div>
 </section>
 <section class="marketing-grid three">
   <div class="marketing-card"><span class="card-label">Hosting</span><h3>Confidential skips the vendor</h3><p>Confidential requests run only on third-party confidential-compute hosts, never on DeepSeek's own API. Standard routing can include it. EU-focused routing is available through the <a href="/eu">EU gateway</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Proof</span><h3>Attestation you can run</h3><p>The gateway source is open and the image digest is published. One curl with a nonce returns a JWT signed by the CPU vendor's root key, bound to the live TLS session. Details at <a href="/security">/security</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routes add contractual guarantees; TEE routes keep prompts sealed even from the hosting provider. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
+  <div class="marketing-card"><span class="card-label">Proof</span><h3>Attestation you can run</h3><p>Inspect the gateway source and published image digest, then follow the verification steps to check the deployed gateway. Details at <a href="/security">/security</a>.</p></div>
+  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routing requires an explicit provider ZDR posture. Confidential routing adds verified provider compute and end-to-end encryption. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
 </section>
 <section class="marketing-split" aria-label="DeepSeek zero data retention setup">
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek zero data retention</span>
     <h2>Make downstream retention a hard routing rule.</h2>
-    <p>{{ content_handling_claim }} For ordinary real-time DeepSeek requests, set <span class="mono">provider.min_privacy</span> to <span class="mono">zdr</span> to consider only providers with a recorded zero-data-retention posture.</p>
-    <p>The filter fails closed. If no eligible DeepSeek endpoint is available, the router returns an error instead of silently sending the request to a weaker privacy tier.</p>
+    <p>To require ZDR for a real-time DeepSeek request, set <code>provider.min_privacy</code> to <code>"zdr"</code>. TrustedRouter will consider only providers with a recorded zero-retention policy.</p>
+    <p>For verified provider compute and end-to-end encryption alongside explicit ZDR, choose <span class="mono">confidential</span>. Both settings enforce the privacy level you select: if no eligible DeepSeek endpoint is available, the request fails rather than lowering that requirement.</p>
   </div>
   <div class="copy-terminal">
     <div class="code-head"><span>Require ZDR</span><span>JSON</span></div>
@@ -47,17 +50,17 @@ r = client.chat.completions.create(
 }</code></pre>
   </div>
 </section>
-<section class="compare-matrix" aria-label="api.deepseek.com vs TrustedRouter">
+<section class="compare-matrix compare-matrix-pair" aria-label="api.deepseek.com vs TrustedRouter">
   <div class="matrix-row matrix-head"><span></span><strong>api.deepseek.com</strong><strong>TrustedRouter</strong></div>
-  <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash, plus 220+ routes across 30+ providers</span></div>
-  <div class="matrix-row"><span>Pricing</span><span>Vendor list prices, hard to beat</span><span>Thin markup over provider list prices; see <a href="/pricing">/pricing</a></span></div>
+  <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash; see the live model catalog</span></div>
+  <div class="matrix-row"><span>Pricing</span><span>Vendor list prices</span><span>Compare current route prices at <a href="/pricing">/pricing</a></span></div>
   <div class="matrix-row"><span>Where prompts go</span><span>The vendor's own infrastructure</span><span>An attested gateway; Confidential requests never reach the vendor</span></div>
-  <div class="matrix-row"><span>Retention proof</span><span>Privacy policy and terms</span><span>Hardware attestation, checkable live, bound to the TLS session</span></div>
-  <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across providers</span></div>
+  <div class="matrix-row"><span>Privacy evidence</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Confidential adds verified provider compute</span></div>
+  <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across eligible providers within your privacy requirements</span></div>
 </section>
 <section class="quote-feature">
   <div><span class="eyebrow">Verify, don't trust</span><h2>Run the attestation check yourself.</h2></div>
-  <div><p>Other US hosts also serve DeepSeek outside China with zero-retention policies, and that is a real improvement over first-party routing. They still ask you to take the policy on faith. TrustedRouter's gateway proves it: run <code>curl "{{ api_base_url|replace('/v1', '') }}/attestation?nonce=$NONCE"</code> and check the returned JWT against the published image digest. Your compliance team gets evidence, plus the <a href="/legal/dpa">DPA</a>, <a href="/legal/subprocessors">subprocessor list</a>, and <a href="/legal/soc2-readiness">SOC 2 readiness</a> documentation to assess it with.</p>
-  <p>Hosting is the control point for Chinese open-weights generally. In our testing, the same GLM weights answered 60 of 60 sensitive questions through TrustedRouter's enclave versus 30 of 60 via the vendor-hosted API; the filtering is host-applied, not in the weights. One anonymized proof point: a document-processing company scaled from zero to over a billion tokens per week through the attested gateway within three weeks of onboarding. Use the <a href="/models?query=deepseek">live model catalog</a> for current DeepSeek model IDs, try one in the <a href="/chat">playground</a>, compare current latency on the <a href="/llm-provider-latency-benchmarks">live leaderboard</a>, and inspect stable history in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p></div>
+  <div><p>Check the gateway attestation to verify the software handling your request. The selected provider’s retention policy tells you how that provider handles content. For a compliance review, pair this evidence with the <a href="/legal/dpa">DPA</a>, <a href="/legal/subprocessors">subprocessor list</a>, and <a href="/legal/soc2-readiness">SOC 2 readiness</a> documentation.</p>
+  <p>Use the <a href="/models?query=deepseek">live model catalog</a> for current DeepSeek model IDs, try one in the <a href="/chat">playground</a>, compare current latency on the <a href="/llm-provider-latency-benchmarks">live leaderboard</a>, and inspect stable history in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p></div>
 </section>
 {% endblock %}

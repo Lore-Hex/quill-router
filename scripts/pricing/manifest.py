@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,8 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
 )
 from trusted_router.provider_manifest_policy import (
+    UNSERVED_ROUTE_HELD_AT_FIELD,
+    UNSERVED_ROUTE_HOLD_REASON,
     request_billed_speech_price_is_valid,
     request_billed_transcription_price_is_valid,
 )
@@ -70,6 +73,7 @@ def write_embedding_provider_manifest(
     *,
     manifest_path: Path,
     required_model_ids: frozenset[str],
+    rerank_model_ids: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Update input-only embedding prices in a provider manifest.
 
@@ -82,16 +86,34 @@ def write_embedding_provider_manifest(
     if not isinstance(rows, list):
         raise RuntimeError(f"{result.slug} manifest has no models list")
 
+    existing_ids = {row.get("id") for row in rows if isinstance(row, dict)}
+    for model_id in sorted(rerank_model_ids - existing_ids):
+        rows.append({
+            "id": model_id,
+            "upstream_id": model_id.split("/", 1)[1],
+            "display_name": model_id.split("/", 1)[1],
+            "model_type": "rerank",
+            "endpoints": ["rerank"],
+            "input_modalities": ["text"],
+            "output_modalities": ["scores"],
+        })
     updated: list[str] = []
     for row in rows:
-        if not isinstance(row, dict) or row.get("model_type") != "embedding":
+        if not isinstance(row, dict) or row.get("model_type") not in {"embedding", "rerank"}:
             continue
         model_id = row.get("id")
         if not isinstance(model_id, str):
             continue
         price = result.prices.get(model_id)
         if price is None:
+            if row.get("model_type") == "rerank":
+                row["routable"] = False
+                row["routable_reason"] = "price-unavailable"
             continue
+        if row.get("model_type") == "rerank" and (
+            price.prompt_micro_per_m <= 0 or price.tiers[0].prompt_cached_micro_per_m is not None
+        ):
+            raise RuntimeError(f"{result.slug} rerank price for {model_id} must be positive and uncached")
         if len(price.tiers) != 1 or price.completion_micro_per_m != 0:
             raise RuntimeError(
                 f"{result.slug} embedding price for {model_id} must be single-tier and input-only"
@@ -140,12 +162,13 @@ def write_discovered_embedding_manifest(
                 f"{result.slug} embedding price for {model_id} must be single-tier and input-only"
             )
         row = dict(source)
+        rerank = source.get("model_type") == "rerank"
         row.update(
             {
                 "id": model_id,
-                "model_type": "embedding",
-                "endpoints": ["embeddings"],
-                "output_modalities": ["embeddings"],
+                "model_type": "rerank" if rerank else "embedding",
+                "endpoints": ["rerank"] if rerank else ["embeddings"],
+                "output_modalities": ["scores"] if rerank else ["embeddings"],
             }
         )
         normalized[model_id] = row
@@ -167,6 +190,8 @@ def write_discovered_chat_manifest(
     pricing_source_url: str | None = None,
     operator_hold_reasons: dict[str, str] | None = None,
     confirmed_disabled_ids: Collection[str] = (),
+    hold_tier_removal: bool = False,
+    prepare_rows: Callable[[list[Any]], None] | None = None,
 ) -> list[str]:
     """Rebuild a chat-provider manifest from a fresh provider catalog.
 
@@ -225,6 +250,32 @@ def write_discovered_chat_manifest(
             row.pop("unresolved_since", None)
 
         price = result.prices.get(model_id)
+        previous_tiers = existing.get("price_tiers") if existing is not None else None
+        # Providers whose prices are read from a web page opt in: a page
+        # redesign can make the parser see one price where there are two, and
+        # the first tier alone under-bills every long prompt. A provider API
+        # that stops reporting a tier is taken at its word, and so is a route
+        # coming back after being delisted, whose old prices may be stale.
+        if (hold_tier_removal and existing is not None
+                and isinstance(previous_tiers, list) and len(previous_tiers) >= 2
+                and price is not None and len(price.tiers) == 1
+                and existing.get("routable_reason") != "delisted-upstream"):
+            # Retain every price field, including absence of a cached headline.
+            # Discovery/canary state and final operator holds still apply.
+            for field in ("input_token_price_per_m", "output_token_price_per_m",
+                          "cached_input_token_price_per_m", "price_tiers"):
+                if field in existing:
+                    row[field] = existing[field]
+                else:
+                    row.pop(field, None)
+            note = (
+                f"kept tiered prices for {model_id}: new parse returned a single price; "
+                "if the tiers are really gone, remove price_tiers from the manifest by hand"
+            )
+            result.notes.append(note)
+            result.price_holds[model_id] = note
+            present_rows[model_id] = row
+            continue
         if price is not None:
             if row.get("routable_reason") == "price-unavailable":
                 row.pop("routable", None)
@@ -278,6 +329,8 @@ def write_discovered_chat_manifest(
         priced_ids=set(result.prices) | request_priced_ids,
         source=result.source,
     )
+    if prepare_rows is not None:
+        prepare_rows(rebuilt)
     # Discovery and tombstone recovery never have authority to clear an
     # operator safety hold. Apply these at the final manifest boundary so a
     # delist/relist cycle cannot accidentally publish a held route.
@@ -367,7 +420,14 @@ def models_requiring_canary(
     *,
     failure_reason: str = "provider-canary-failed",
 ) -> frozenset[str]:
-    """Recheck new, failed, and returning delisted routes before activation."""
+    """Recheck new, failed, returning delisted, and newly priced routes.
+
+    A row listed while unpriced ("awaiting-price") has never passed a canary.
+    When a price first appears it must pass one before it becomes routable:
+    google/gemini-omni-1.1-flash went live on a parser price alone and failed
+    every request, because the model is served only by the Interactions API
+    (Sentry QUILL-ROUTER-GG).
+    """
 
     if not manifest_path.exists():
         return frozenset(discovered_model_ids)
@@ -385,8 +445,55 @@ def models_requiring_canary(
         model_id
         for model_id in discovered_model_ids
         if model_id not in existing
-        or existing[model_id].get("routable_reason") in {failure_reason, "delisted-upstream"}
+        or existing[model_id].get("routable_reason")
+        in {failure_reason, "delisted-upstream", "awaiting-price"}
     )
+
+
+def routable_models_to_recheck(
+    manifest_path: Path,
+    candidate_model_ids: Collection[str],
+    *,
+    limit: int,
+    now: datetime | None = None,
+) -> frozenset[str]:
+    """Pick up to ``limit`` currently routable rows to canary again this run.
+
+    ``models_requiring_canary`` never rechecks a route that already passed,
+    so a route that passes once stays routable until an operator acts. A
+    provider whose live routes are flaky opts in by also canarying this set;
+    a failure then holds the route with the ordinary canary-failed reason and
+    the next passing canary lifts it. When more routes are live than
+    ``limit``, the window rotates each hour over a stable hash order, so every
+    live route is rechecked within ``ceil(live / limit)`` hourly refreshes.
+    """
+
+    if limit <= 0 or not manifest_path.exists():
+        return frozenset()
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, TypeError, ValueError):
+        return frozenset()
+    rows = raw.get("models") if isinstance(raw, dict) else None
+    if not isinstance(rows, list):
+        return frozenset()
+    candidates = set(candidate_model_ids)
+    live = sorted(
+        {
+            model_id
+            for row in rows
+            if isinstance(row, dict)
+            and isinstance((model_id := row.get("id")), str)
+            and model_id in candidates
+            and row.get("routable", True) is not False
+        },
+        key=lambda model_id: (hashlib.sha256(model_id.encode("utf-8")).digest(), model_id),
+    )
+    if len(live) <= limit:
+        return frozenset(live)
+    hour = int((now or datetime.now(UTC)).timestamp() // 3600)
+    start = (hour * limit) % len(live)
+    return frozenset((live + live)[start : start + limit])
 
 
 def apply_canary_results(
@@ -454,12 +561,23 @@ def set_manifest_model_canary_states(
     healthy_model_ids: Collection[str],
     failure_reason: str = "provider-canary-failed",
 ) -> None:
-    """Apply authenticated canary state per model without disturbing holds."""
+    """Apply authenticated canary state per model without disturbing holds.
+
+    The one hold a failed canary replaces is the unserved-route hold
+    (``provider-route-unserved``). The refresh places that hold from
+    configured-route probe evidence and lifts it on a timer, so if it stayed,
+    the route would be published routable at expiry although the newest
+    authenticated canary of that model failed. ``failure_reason`` is lifted
+    only by a passing canary of the same model, so the replacement never makes
+    a route more routable. A passing canary does not lift an unserved-route
+    hold: that hold is the unserved step's to lift, as in the shared writer.
+    """
 
     checked = set(checked_model_ids)
     healthy = set(healthy_model_ids)
     if not healthy <= checked:
         raise ValueError("healthy model ids must be a subset of checked model ids")
+    superseded = {failure_reason, UNSERVED_ROUTE_HOLD_REASON}
 
     raw = json.loads(manifest_path.read_text(encoding="utf-8"))
     rows = raw.get("models")
@@ -468,19 +586,17 @@ def set_manifest_model_canary_states(
     for row in rows:
         if not isinstance(row, dict) or row.get("id") not in checked:
             continue
+        existing_reason = row.get("routable_reason")
         if row["id"] in healthy:
-            if row.get("routable_reason") == failure_reason:
+            if existing_reason == failure_reason:
                 row.pop("routable", None)
                 row.pop("routable_reason", None)
             continue
-        existing_reason = row.get("routable_reason")
-        if row.get("routable") is False and existing_reason not in {
-            None,
-            failure_reason,
-        }:
+        if row.get("routable") is False and existing_reason not in {None, *superseded}:
             continue
         row["routable"] = False
         row["routable_reason"] = failure_reason
+        row.pop(UNSERVED_ROUTE_HELD_AT_FIELD, None)
     manifest_path.write_text(
         json.dumps(raw, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",

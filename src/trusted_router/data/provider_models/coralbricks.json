@@ -91,10 +91,69 @@
       "input_token_price_per_m": 190000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 8000
+    },
+    {
+      "display_name": "deepseek-v4.1-flash-value",
+      "title": "deepseek-v4.1-flash-value",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/deepseek-v4.1-flash-value",
+      "upstream_id": "deepseek-v4.1-flash-value",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 5000,
+      "output_token_price_per_m": 570000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "amazon-ergo-1.0-value",
+      "title": "amazon-ergo-1.0-value",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "coralbricks/amazon-ergo-1.0-value",
+      "upstream_id": "amazon-ergo-1.0-value",
+      "context_length": 1048576,
+      "supported_features": [
+        "streaming",
+        "prompt_caching",
+        "tools",
+        "reasoning",
+        "reasoning-effort"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 600000,
+      "output_token_price_per_m": 1800000,
+      "cached_input_token_price_per_m": 18000
     }
   ],
   "source": "https://inference.coralbricks.ai/v1/models",
-  "generated_at": "2026-11-08T21:24:35Z",
+  "generated_at": "2026-12-03T21:28:28Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3
+  "model_count": 5
 }

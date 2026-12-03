@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import copy
+import dataclasses
 import json
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from fastapi import HTTPException
@@ -24,8 +26,10 @@ from tests.test_settle_outbox_drain import (
 )
 from trusted_router import billing_snapshot as billing
 from trusted_router.async_settle_ticket import verify_lookup_ticket, verify_ticket
+from trusted_router.errors import ExpectedHTTPException
 from trusted_router.routes.settlements import status
 from trusted_router.services import async_settle_handler as handler
+from trusted_router.services import async_settle_memory as memory
 from trusted_router.services.async_settle import snapshot_projection
 from trusted_router.services.settle_outbox_worker import drain_pass
 from trusted_router.storage import InMemoryStore, configure_store
@@ -503,6 +507,44 @@ def test_expired_snapshot_sync_fallback_without_pending_acceptance(env):
     assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
 
 
+@pytest.mark.parametrize('finalizer', ['snapshot_settle', 'drain'])
+def test_the_frozen_apply_carries_its_retention_stamps_ahead_of_the_counter_tail(
+    env: tuple[Any, Any, Any, Any], monkeypatch: pytest.MonkeyPatch, finalizer: str,
+) -> None:
+    """Both callers of the frozen apply: the stamps ride in the batch with the
+    counter tail, ahead of the credit lock, and nothing follows the tail in
+    that transaction before its commit (tests/test_settle_fence_retention_fold.py)."""
+    from tests.settle_release_lock_trace import LOCK
+    from tests.settle_retention_fold_trace import AUTHORIZATION_STAMP, RESERVATION_STAMP
+
+    body, auth, key = prepare(env)
+    if finalizer == 'drain':
+        assert call(env, body).status_code == 202
+    batches: list[tuple[Any, list[str]]] = []
+    original = _FakeTransaction.batch_update
+
+    def batch(tx: Any, statements: Any, **kwargs: Any) -> Any:
+        batches.append((tx, [statement[0] for statement in statements]))
+        return original(tx, statements, **kwargs)
+
+    monkeypatch.setattr(_FakeTransaction, 'batch_update', batch)
+    if finalizer == 'drain':
+        assert _drain_async()['outcomes'] == {'settled_now': 1}
+    else:
+        assert call(env, body, synchronous=True).status_code == 200
+    folded = [(tx, sqls) for tx, sqls in batches if any(sql.startswith(LOCK) for sql in sqls)]
+    assert len(folded) == 1
+    tx, sqls = folded[0]
+    lock = next(index for index, sql in enumerate(sqls) if sql.startswith(LOCK))
+    assert sqls[lock - 2].startswith(AUTHORIZATION_STAMP) and sqls[lock - 1].startswith(RESERVATION_STAMP)
+    assert [sqls for other, sqls in batches if other is tx] == [sqls]
+    assert _typed_credit(env[1], 'ws-v1')['total_usage'] == 2 and _typed_key(env[1], key.hash)['usage'] == 2
+    # Retention is armed either way: by the stamps for the snapshot settle,
+    # which has no intent, and by the drain's done-mark after its apply.
+    assert env[1].reservations[auth.credit_reservation_id]['terminal_at'] is not None
+    assert env[1].gateway_authorizations[auth.id]['terminal_at'] is not None
+
+
 @pytest.mark.parametrize('winner', ['reaper', 'sync'])
 @pytest.mark.parametrize('first_commit', ['enqueue', 'terminal'])
 def test_concurrent_enqueue_vs_terminal(env, winner, first_commit, monkeypatch):
@@ -683,6 +725,7 @@ def test_literal_status_and_timestamps(env, monkeypatch, kind):
 
 
 @pytest.mark.parametrize('denial,reason', [('cap', 'cap_exceeded'), ('tier', 'not_eligible'),
+                                         ('tier1_cap', 'cap_exceeded'),
                                          ('read', 'admission_stale'), ('stale', 'admission_stale')])
 def test_admission_reason_matrix(env, denial, reason):
     from trusted_router.services.async_settle import Admission, DrainHealth
@@ -691,7 +734,9 @@ def test_admission_reason_matrix(env, denial, reason):
     if denial == 'cap':
         cache.entries['ws-v1'] = (10, Admission(100_000_001, 2))
     elif denial == 'tier':
-        cache.entries['ws-v1'] = (10, Admission(0, 1))
+        cache.entries['ws-v1'] = (10, Admission(0, 0))
+    elif denial == 'tier1_cap':
+        cache.entries['ws-v1'] = (10, Admission(100_001, 1))
     elif denial == 'read':
         cache.entries['ws-v1'] = (10, None)
     else:
@@ -728,6 +773,36 @@ def test_sync_fallback_does_not_impersonate_worker_lease(env):
     row = outbox.get(auth.id, 'settle')
     assert row.lease_owner == claimed.lease_owner and row.status == 'pending'
     assert outbox.mark(auth.id, 'settle', done=True, lease_owner=claimed.lease_owner) == 'done'
+
+
+def test_sync_undecided_leased_intent_is_retryable_and_writes_no_row(env, monkeypatch, caplog):
+    # The shape of a sync settle whose fast-path terminal the front door
+    # answered `failed`: the frozen apply is undecided, nothing is durable
+    # (the sync path enqueues no row), so the answer is the retryable 503 and
+    # no log line may claim the intent was parked for the drain.
+    from trusted_router.services import settle_outbox_apply as apply_mod
+
+    body, auth, _ = prepare(env)
+    real_apply = apply_mod.apply_frozen_settle
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle',
+                        lambda row: apply_mod.ApplyOutcome.PARK_LEASED_UNDECIDED)
+    caplog.set_level('WARNING', logger='trusted_router.services')
+    with pytest.raises(HTTPException) as raised:
+        call(env, body, synchronous=True)
+    assert raised.value.status_code == 503
+    assert raised.value.headers == {'Retry-After': '1'}
+    assert isinstance(raised.value, ExpectedHTTPException)
+    assert not env[1].settle_outbox
+    messages = [r.getMessage() for r in caplog.records]
+    assert 'async_settle.unavailable reason=finish_unconfirmed' in messages
+    assert not any('parked undecided leased intent' in m for m in messages)
+    assert any(m.startswith('settle outbox did not park undecided leased intent: ')
+               and f'authorization_id={auth.id} ' in m for m in messages)
+    # The caller's retry of the same identity decides it, once.
+    monkeypatch.setattr(apply_mod, 'apply_frozen_settle', real_apply)
+    assert call(env, body, synchronous=True).status_code == 200
+    assert env[1].reservations[auth.credit_reservation_id]['actual_micro'] == 2
+    assert not env[1].settle_outbox
 
 
 @pytest.fixture(scope='module')
@@ -916,6 +991,55 @@ def test_commit_handoff_boundary(env, monkeypatch, elapsed):
             call(env, body)
         assert exc.value.status_code == 503
     assert list(env[1].settle_outbox) == [(auth.id, 'settle')]
+
+
+@pytest.mark.parametrize('mode', ['outbox', 'memory'])
+@pytest.mark.parametrize('elapsed', [1.999, 2.0])
+def test_handle_post_check_boundary(env, monkeypatch, mode, elapsed):
+    # handle() answers 503 once the request's 2 s budget, counted from the
+    # route's `started`, is spent, even after _handle has its answer and the
+    # intent is accepted. The handler enters 0.3 s after `started`. The clock
+    # moves again in response(), which builds the accept answer in both
+    # handoff modes, after every other budget check. So no other budget check
+    # reads the moved clock (memory mode's timing.save_total also reads it,
+    # for timing only).
+    body, auth, _ = prepare(env)
+    if mode == 'memory':
+        env[3].async_settle_handoff_mode = 'memory'
+        writer = memory.MemoryHandoff(clock=lambda: 10.0)
+        writer.thread = SimpleNamespace(ident=None, is_alive=lambda: True)
+        env[2].memory = writer
+    clock = [10.3]
+    monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    answer = handler.response
+    calls = []
+
+    def late(row, **kwargs):
+        calls.append((row.authorization_id, kwargs))
+        clock[0] = 10 + elapsed
+        return answer(row, **kwargs)
+
+    monkeypatch.setattr(handler, 'response', late)
+    raw = json.dumps(body).encode()
+
+    def run():
+        return handler.handle(raw, kind='settle', runtime=env[2], settings=env[3], started=10.0)
+
+    if elapsed < 2:
+        assert run().status_code == 202
+    else:
+        with pytest.raises(HTTPException) as exc:
+            run()
+        assert exc.value.status_code == 503
+        assert exc.value.headers == {'Retry-After': '1'}
+        # Raised by the post-check itself, not translated from a store error.
+        assert exc.value.__cause__ is None and exc.value.__context__ is None
+    assert calls == [(auth.id, {})]
+    if mode == 'memory':
+        assert list(writer.index) == [(auth.id, 'settle')]
+        assert not env[1].settle_outbox
+    else:
+        assert list(env[1].settle_outbox) == [(auth.id, 'settle')]
 
 
 def test_lookup_ticket_rejects_other_audience(env):
@@ -1112,10 +1236,10 @@ def test_a_leased_authorization_in_both_pilots_settles_through_the_async_path(en
     assert shape_b['async_eligible'] is False
 
 
-def _fastpath_all_mode(cfg, *, pilots, overlap, exclude):
+def _fastpath_all_mode(cfg, *, pilots, overlap, exclude, reserved=''):
     """The fast path's all mode (docs/design/fast-admission-widening.md
-    section 9) on the env's settings, checked by the settings' own
-    validator: the explicit list empty, the exclude list and the async
+    sections 9 and 9.1) on the env's settings, checked by the settings' own
+    validators: the explicit list empty, the exclude list and the async
     lists given."""
     cfg.async_settle_pilot_workspaces = pilots
     cfg.parse_pilot_workspaces()
@@ -1126,6 +1250,8 @@ def _fastpath_all_mode(cfg, *, pilots, overlap, exclude):
     cfg.fastpath_pilot_exclude = exclude
     cfg.parse_fastpath_pilot()
     cfg.storage_backend = 'spanner-clickhouse'
+    cfg.async_settle_fastpath_reserved_workspaces = reserved
+    cfg.parse_fastpath_reserved_workspaces()
     cfg.validate_fastpath_pilot_all()
 
 
@@ -1156,6 +1282,83 @@ def test_the_async_admission_table_in_all_mode(env, pilots, overlap, exclude, ad
     assert bool(db.settle_outbox) is admitted
     if not admitted:
         assert json.loads(result.body)['data']['reason'] == 'not_eligible'
+
+
+@pytest.mark.parametrize('overlap,exclude,reserved,admitted', [
+    # Every workspace: one the fast path covers, on no list.
+    ('', '', '', True),
+    # One the fast path's exclude list names (a probe).
+    ('', 'ws-v1', '', True),
+    # The overlap workspace, with another workspace reserved.
+    ('ws-v1', '', 'ws-other', True),
+    # A reserved workspace stays outside: no ticket, its settle refused.
+    ('', '', 'ws-v1', False),
+], ids=['covered', 'excluded', 'overlap', 'reserved'])
+def test_the_async_admission_table_in_all_mode_with_no_pilot_set(env, overlap, exclude, reserved, admitted):
+    """Section 9.1: all mode with the async pilot set empty admits every
+    workspace but the reserved list's. The authorize's projection carries a
+    ticket (shape C) exactly when admitted, and a settle carrying a ticket
+    issued before is accepted (202) or answered not_eligible (200) alike."""
+    store, db, rt, cfg = env
+    body, auth, _key = prepare(env)  # Ticket issued before all mode turned on.
+    _fastpath_all_mode(cfg, pilots='', overlap=overlap, exclude=exclude, reserved=reserved)
+    snapshot = billing.parse_snapshot(json.dumps(WIRE['billing_snapshot']))
+    projection = snapshot_projection(authorization=auth, snapshot=snapshot, requested=billing.Eligibility(),
+                                     runtime=rt, settings=cfg, now=NOW)
+    assert projection['async_eligible'] is admitted
+    assert ('settlement_ticket' in projection) is admitted
+    result = call(env, body)
+    assert result.status_code == (202 if admitted else 200)
+    assert bool(db.settle_outbox) is admitted
+    if not admitted:
+        assert json.loads(result.body)['data']['reason'] == 'not_eligible'
+
+
+def test_a_leased_authorization_takes_no_ticket_with_every_workspace_admitted(env, monkeypatch):
+    """Section 9.1's rule of the request: with every workspace admitted, an
+    authorization the pilot leased outside the overlap list gets the
+    admission-off answer (shape B, no ticket), so the enclave settles it
+    synchronously through the lease, while an authorization of the same
+    workspace the pilot did not lease is ticketed. A ticket a leased
+    authorization does hold (issued while its workspace was on the overlap
+    list) is still honoured: the settle is accepted on the ticket's claims
+    and the drain finishes it through the lease, once."""
+    from tests.test_fastpath_frontdoor import _Door, _transport
+    from trusted_router.routes.internal import gateway
+    from trusted_router.services import fastpath_frontdoor as fd
+
+    store, db, rt, cfg = env
+    _fastpath_all_mode(cfg, pilots='', overlap='ws-v1', exclude='')
+    body, auth, _key = prepare(env, authorize=LEASED)
+    assert auth.fastpath_envelope == 'sealed-overlap' and body['settlement_ticket']
+    _fastpath_all_mode(cfg, pilots='', overlap='', exclude='')
+    snapshot = billing.parse_snapshot(json.dumps(WIRE['billing_snapshot']))
+
+    def answer(authorization):
+        return snapshot_projection(authorization=authorization, snapshot=snapshot,
+                                   requested=billing.Eligibility(), runtime=rt, settings=cfg, now=NOW)
+
+    leased = answer(auth)
+    assert list(leased) == ['async_eligible', 'billing_snapshot', 'billing_snapshot_hash']
+    assert leased['async_eligible'] is False
+    cfg.async_settle_enabled = False
+    assert json.dumps(answer(auth)) == json.dumps(leased)
+    cfg.async_settle_enabled = True
+    unleased = answer(dataclasses.replace(auth, fastpath_envelope=None))
+    assert unleased['async_eligible'] is True and unleased['settlement_ticket']
+
+    charge = body['terminal']['charge_micro']
+    door = _Door({'/v1/settle': {'Status': 'won', 'Kind': 'settle', 'Charge': charge, 'Outcome': '',
+                                 'Cost': 0, 'CostKnown': False}})
+    client = fd.FrontDoorClient(lambda _budget: ('10.0.0.1:8080',), timeout_seconds=1.5, clock=lambda: 0.0,
+                                transport=_transport({'10.0.0.1:8080': door}))
+    monkeypatch.setattr(gateway, '_fastpath_client', client)
+    assert call(env, body).status_code == 202
+    assert door.seen == []
+    assert _drain_async()['outcomes'] == {'settled_now': 1}
+    ((path, sent),) = door.seen
+    assert path == '/v1/settle' and sent['Envelope'] == 'sealed-overlap' and sent['Charge'] == charge
+    assert store.get_gateway_authorization(auth.id).finalization_outcome == 'settled'
 
 
 def test_a_leased_authorization_of_the_overlap_workspace_is_ticketed_in_all_mode(env):

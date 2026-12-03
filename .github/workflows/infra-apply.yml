@@ -21,7 +21,7 @@ on:
     inputs:
       operation:
         type: choice
-        options: [terraform, status, configure-retention, recover]
+        options: [terraform, status, configure-retention, recover, lanes, upgrade-journal, downgrade-journal]
         default: terraform
         required: true
       cloud:
@@ -54,9 +54,9 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: hashicorp/setup-terraform@v4
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Check Terraform formatting
         run: terraform -chdir=infra fmt -check
@@ -74,34 +74,43 @@ jobs:
       contents: read
       id-token: write
     steps:
-      # Keep the repository below the workspace root. The GCP auth action
-      # writes gha-creds-* into that root, so src/ remains a clean work tree.
-      - uses: actions/checkout@v7
+      # Keep the repository below the workspace root, so src/ remains a clean
+      # work tree. (gcp-auth writes its credential file to RUNNER_TEMP.)
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: src
 
       - name: Authenticate to AWS via GitHub OIDC
-        uses: aws-actions/configure-aws-credentials@v6
+        uses: Lore-Hex/quill-router/.github/actions/aws-credentials@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           role-to-assume: arn:aws:iam::330422590279:role/tr-router-github-deploy
           aws-region: eu-west-3
 
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
-      - uses: hashicorp/setup-terraform@v4
+      - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Plan static infrastructure
         run: terraform -chdir=src/infra init && terraform -chdir=src/infra plan -out=tfplan
 
       - name: Apply reviewed plan
-        run: terraform -chdir=src/infra apply tfplan
+        shell: bash
+        env:
+          NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
+        run: |
+          set -euo pipefail
+          terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+          if [[ "$NYTE_404_ONLY" == true ]]; then
+            terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
+          fi
+          terraform -chdir=src/infra apply tfplan
 
   release-coordinator:
     if: ${{ github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation != 'terraform' }}
@@ -112,12 +121,12 @@ jobs:
       actions: read
       id-token: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: google-github-actions/auth@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Inspect or reconcile only the deployment journal
         env:
           GH_TOKEN: ${{ github.token }}
@@ -137,5 +146,13 @@ jobs:
             recover)
               [ "$CONFIRMATION" = APPLY ] || exit 1
               python3 scripts/deploy/cloud_rollout.py recover --cloud "$CLOUD" --operation "$OPERATION_ID" ;;
+            lanes)
+              python3 scripts/deploy/cloud_rollout.py lanes --cloud "$CLOUD" ;;
+            upgrade-journal|downgrade-journal)
+              # Schema v3 cut-over (docs/design/component-leases-v3.md). Refused
+              # unless the journal is empty; run only after every client that
+              # can still run reads v3.
+              [ "$CONFIRMATION" = APPLY ] || exit 1
+              python3 scripts/deploy/cloud_rollout.py "${OPERATION%-journal}" ;;
             *) exit 1 ;;
           esac

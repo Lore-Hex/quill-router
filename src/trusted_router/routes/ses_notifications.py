@@ -12,9 +12,15 @@ How this hangs together:
 5. From then on, each bounce/complaint arrives as a `Notification` whose
    `Message` is the JSON SES feedback envelope. We parse the recipient
    email out and call `STORE.block_email_sending(...)` so the EmailService
-   skips future sends to that address.
+   skips future sends to that address. A permanent bounce of mail the
+   verification route sent also locks out the account that asked for it,
+   and bounces of verification codes feed the send breaker
+   (services/verification_send_guard.py).
 
-Signature verification is mandatory — see `sns_verify.py`.
+Signature verification is mandatory (see `sns_verify.py`). So is the topic:
+a signed message is acted on only when its TopicArn is in
+`settings.ses_feedback_topic_arns`, because any AWS account can subscribe
+this endpoint to a topic of its own and publish signed fake feedback.
 """
 
 from __future__ import annotations
@@ -32,10 +38,7 @@ from starlette.concurrency import run_in_threadpool
 
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
-from trusted_router.services.ses_suppression import (
-    SesSuppressionService,
-    SesSuppressionSyncError,
-)
+from trusted_router.services import verification_send_guard as send_guard
 from trusted_router.sns_verify import SnsVerificationError, verify_sns_message
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
@@ -47,7 +50,7 @@ _SNS_CONFIRM_SLOTS = threading.BoundedSemaphore(_SNS_CONFIRM_MAX_CONCURRENT)
 
 
 def register_ses_notification_routes(router: APIRouter, settings: Settings) -> None:
-    account_suppression = SesSuppressionService(settings)
+    allowed_topics = settings.ses_feedback_topic_arn_set
 
     @router.post("/internal/ses/notifications")
     async def ses_notification(request: Request) -> JSONResponse:
@@ -56,6 +59,11 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             envelope: dict[str, Any] = json.loads(raw.decode("utf-8"))
         except ValueError as exc:
             raise api_error(400, "invalid JSON", ErrorType.BAD_REQUEST) from exc
+        if not isinstance(envelope, dict):
+            # Valid JSON that is not an object (a bare number, list or string)
+            # is not an SNS envelope. Reject it here: every later step,
+            # including the signature-failure log line, reads it as a mapping.
+            raise api_error(400, "SNS envelope must be a JSON object", ErrorType.BAD_REQUEST)
 
         try:
             # Verification may fetch/cache an AWS signing certificate. It is
@@ -82,9 +90,22 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             )
             raise api_error(403, "SNS signature verification failed", ErrorType.FORBIDDEN) from exc
 
+        msg_type = envelope.get("Type")
+        # A valid signature proves only that AWS sent the message: any AWS
+        # account can create a topic, subscribe this endpoint and publish
+        # signed fake feedback. Act only on our own topics, and never confirm
+        # a subscription to anyone else's. Checked after the signature, so the
+        # TopicArn is the one AWS signed. The line names the type (one of
+        # three after verification) and never the attacker-chosen topic.
+        if envelope.get("TopicArn") not in allowed_topics:
+            log.warning(
+                "ses_notification.topic_refused reason=topic_not_allowed type=%s", msg_type,
+                extra={"event": "ses_notification.topic_refused"},
+            )
+            raise api_error(403, "SNS topic is not allowed", ErrorType.FORBIDDEN)
+
         message_id = str(envelope.get("MessageId") or "")
 
-        msg_type = envelope.get("Type")
         if msg_type == "SubscriptionConfirmation":
             subscribe_url = envelope.get("SubscribeURL")
             if not isinstance(subscribe_url, str):
@@ -122,30 +143,25 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             feedback: dict[str, Any] = json.loads(feedback_raw)
         except json.JSONDecodeError:
             return JSONResponse({"data": {"ignored": True, "reason": "Message is not JSON"}})
+        if not isinstance(feedback, dict):
+            return JSONResponse({"data": {"ignored": True, "reason": "Message is not a JSON object"}})
 
         kind = str(feedback.get("notificationType") or feedback.get("eventType") or "")
         # Apply the suppression first so a transient storage failure leaves the
         # SNS message retryable. The message-id claim only controls reporting:
         # suppression writes are idempotent, while duplicate SNS deliveries
         # must not inflate bounce/complaint counts.
-        try:
-            # Suppression sync and the replay check both talk to the Store;
-            # keep them off the event loop (the bounded-verification contract)
-            # while preserving the account-suppression failure mapping.
-            blocked_count = await run_in_threadpool(
-                _apply_feedback,
-                kind,
-                feedback,
-                account_suppression,
-                emit_log=False,
-            )
-        except SesSuppressionSyncError as exc:
-            log.error("ses_notification.account_suppression_sync_failed")
-            raise api_error(
-                503,
-                "SES suppression synchronization failed",
-                ErrorType.INTERNAL_ERROR,
-            ) from exc
+        # The suppression write and the replay check both talk to the Store;
+        # keep them off the event loop (the bounded-verification contract).
+        # SES itself adds bounced and complaining recipients to the account
+        # suppression list (account and configuration-set SuppressedReasons
+        # are BOUNCE and COMPLAINT), so nothing is mirrored there from here.
+        blocked_count = await run_in_threadpool(
+            _apply_feedback,
+            kind,
+            feedback,
+            emit_log=False,
+        )
         replayed = bool(
             message_id
             and not await run_in_threadpool(STORE.record_sns_message_once, message_id)
@@ -154,6 +170,9 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             blocked_count = 0
         else:
             _log_feedback(kind, feedback, blocked_count)
+            # Counted once per delivered message, after the replay claim, so
+            # an SNS redelivery never counts a bounce twice.
+            await run_in_threadpool(_count_verification_bounce, kind, feedback, settings)
         return JSONResponse(
             {
                 "data": {
@@ -173,7 +192,6 @@ def _confirm_subscription(url: str) -> None:
 def _apply_feedback(
     kind: str,
     feedback: dict[str, Any],
-    account_suppression: SesSuppressionService,
     *,
     emit_log: bool = True,
 ) -> int:
@@ -199,6 +217,12 @@ def _apply_feedback(
             recipients = []
         else:
             feedback_id = bounce.get("feedbackId") or _mail_message_id(feedback)
+            # A bounce SES calls Permanent, and not one SES raised itself for
+            # an address already on its suppression list (nothing was sent).
+            permanent = bool(
+                bounce_type and bounce_type.lower() == "permanent"
+                and bounce.get("bounceSubType") != send_guard.SUPPRESSED_BOUNCE_SUBTYPE
+            )
             for recipient in recipients:
                 email = recipient.get("emailAddress") if isinstance(recipient, dict) else None
                 if isinstance(email, str) and email:
@@ -209,8 +233,12 @@ def _apply_feedback(
                         feedback_id=str(feedback_id) if feedback_id else None,
                         **tags,
                     )
-                    account_suppression.suppress(email, "BOUNCE")
                     blocked_count += 1
+                    if permanent:
+                        # A verification send that bounced: its requester
+                        # gets no more codes for a day. Idempotent, and before
+                        # the replay claim, so a failed write is retried.
+                        send_guard.lock_out_requester(email, tags["mail_class"])
     elif kind in {"Complaint", "complaint"}:
         raw_complaint = feedback.get("complaint")
         complaint = raw_complaint if isinstance(raw_complaint, dict) else {}
@@ -226,11 +254,28 @@ def _apply_feedback(
                     feedback_id=str(feedback_id) if feedback_id else None,
                     **tags,
                 )
-                account_suppression.suppress(email, "COMPLAINT")
                 blocked_count += 1
     if emit_log:
         _log_feedback(kind, feedback, blocked_count)
     return blocked_count
+
+
+def _count_verification_bounce(kind: str, feedback: dict[str, Any], settings: Settings) -> None:
+    """Feed a permanent bounce of a verification code to the send breaker."""
+    if kind not in {"Bounce", "bounce"}:
+        return
+    raw_bounce = feedback.get("bounce")
+    bounce = raw_bounce if isinstance(raw_bounce, dict) else {}
+    if str(bounce.get("bounceType") or "").lower() != "permanent":
+        return
+    if bounce.get("bounceSubType") == send_guard.SUPPRESSED_BOUNCE_SUBTYPE:
+        return
+    if _mail_tags(feedback)["mail_class"] != send_guard.BREAKER_MAIL_CLASS:
+        return
+    try:
+        send_guard.count_verification_bounce(settings)
+    except Exception as exc:  # noqa: BLE001 - the feedback itself is already applied
+        log.warning("email_verify.breaker_count_failed error=%s", type(exc).__name__)
 
 
 def _log_feedback(kind: str, feedback: dict[str, Any], blocked_count: int) -> None:

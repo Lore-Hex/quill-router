@@ -27,6 +27,11 @@ signed-webhook and browser-key control exceptions. Both unprefixed and `/v1`
 API forms are tested against the actual FastAPI route inventory. This preserves
 the `https://trustedrouter.com(/v1)` URL measured into attested gateway images.
 
+The support page itself is public and cacheable. Signed-in browsers submit to
+`POST /console/support/inquiry` on control, which reads the verified email from
+the session's account. Guest submissions use the anonymous actions endpoint.
+On both paths the submitted contact email is the reply address, not proof of identity.
+
 Cloud Run default service URLs are not an alternate route: each service uses
 `internal-and-cloud-load-balancing` ingress. The load balancer is still
 Internet-facing, so internal paths continue to require the internal gateway or
@@ -50,6 +55,15 @@ The rollout also sets the non-secret
 render the control-owned login links without copying either OAuth client secret
 into the public process; a deployed public process rejects an omitted flag and
 control rejects any supplied value that disagrees with its credentials.
+
+Wallet (MetaMask) sign-in and sign-up run only on the canonical GCP site. The
+`/auth/wallet/*` endpoints are registered on `control` and `combined` only, and
+the GCP load balancer routes them for the public pages on the same origin. An
+`observer` (the AWS and Azure planes) has no wallet endpoint, so its MetaMask
+button is a link to `https://<TR_TRUSTED_DOMAIN>/?reason=signin`, which opens
+the sign-in dialog there. A public process with no control service behind it
+sets `TR_WALLET_LOGIN_AVAILABLE=false` for the same link (the Azure public
+canary does); left unset, a public process keeps the button.
 The public `/openapi.json` is a deterministic, pre-serialized build asset made
 from a credential-free combined route inventory, with all `/internal/*` RPCs
 and unreachable components removed. Its drift test runs the generator in an
@@ -88,7 +102,22 @@ delegated signup), first-time wallet accounts, and workspace invites that would
 create an unknown user. Returning OAuth, wallet, session, and API-key users
 continue to sign in and operate normally.
 
-Use the checked operator command; do not edit a Cloud Run service by hand:
+First-time wallet accounts have a second switch, `TR_WALLET_SIGNUP_ENABLED`,
+which is off unless set. A wallet signature costs nothing and needs no mailbox,
+so it is the cheapest account to create in bulk. With the switch off, an
+unknown wallet is refused before a challenge is stored and again at verify;
+wallets that already have an account still sign in. Both switches must be on
+for a wallet to create an account. The GCP issuer rollout opts into wallet
+registration when the wallet flag is absent and preserves an explicit brake.
+New wallets receive zero starter credit. Before creating a challenge for a new
+wallet, each process caps writes at 30 per minute (6 per trusted source when
+available). Only a valid, unexpired signature for the issuing domain can spend
+the nonce. New accounts share a fleet cap of 12 per ten-minute window, plus
+three per hour per trusted source where available. Existing wallets do not
+use either enrollment quota. Quota-store failures do not admit new accounts.
+
+For `TR_NEW_SIGNUPS_ENABLED`, use the checked operator command; do not edit a
+Cloud Run service by hand:
 
 ```bash
 bash scripts/deploy/set_new_signups.sh disable

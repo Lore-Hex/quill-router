@@ -8,6 +8,7 @@ import os
 import random
 import sys
 import time
+import urllib.parse
 import uuid
 from dataclasses import asdict
 from pathlib import Path
@@ -518,6 +519,10 @@ async def _post_route_health(
         flagged = payload.get("data", {}).get("flagged") if isinstance(payload, dict) else None
         if not isinstance(flagged, list):
             raise ValueError("route-health response did not contain a flagged list")
+        if payload["data"].get("evaluated") is False:
+            reason = payload["data"].get("reason") or "unknown"
+            print(f"route-health not evaluated: {reason}", file=sys.stderr)
+            return
         print(f"route-health flagged: {len(flagged)}")
     except Exception as exc:
         print(f"route-health check failed: {exc}", file=sys.stderr)
@@ -532,10 +537,28 @@ async def _post_route_health_if_due(
 ) -> None:
     # Fingerprinting groups emissions into one Sentry issue per route. Hourly
     # re-emission (~24/day/route) keeps the signal fresh without burning quota.
+    #
+    # `now` must be when the invocation STARTED, not when this post happens.
+    # The job is scheduled every three minutes; its probes and ingest take
+    # 1.5-2.5 minutes, so the top-of-hour run posts anywhere from minute 1 to
+    # minute 2. Reading the clock here skipped the full sweep whenever that
+    # run finished after minute 2 (about one hour in eight), and the scoped
+    # pass that ran instead printed the same "route-health flagged: 0" line.
     every_pass = os.environ.get("TR_SYNTHETIC_ROUTE_HEALTH_EVERY_PASS") == "1"
     if not every_pass and (now or dt.datetime.now(dt.UTC)).minute >= 2:
+        # Between full sweeps, run only the account-refusal rule: a provider
+        # refusing TR's account should page within minutes, not at the hour.
+        await _post_route_health(
+            client, url=_with_query(url, scope="account_refusals"), internal_token=internal_token,
+        )
         return
     await _post_route_health(client, url=url, internal_token=internal_token)
+
+
+def _with_query(url: str, **params: str) -> str:
+    parts = urllib.parse.urlsplit(url)
+    query = urllib.parse.parse_qsl(parts.query) + list(params.items())
+    return urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
 
 
 async def _post_remediator(
@@ -563,7 +586,22 @@ async def _post_remediator(
                 return True
         response.raise_for_status()
         payload = response.json()
-        decisions = payload.get("data", {}).get("decisions") if isinstance(payload, dict) else None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if (
+            response.status_code == 202
+            and isinstance(data, dict)
+            and data.get("deadline_exceeded") is True
+        ):
+            # The pass outlived its request deadline. The control plane logs
+            # it, and escalates repeated overruns itself; one is expected.
+            print(
+                "remediator deadline exceeded: "
+                f"worker={data.get('worker')} "
+                f"elapsed_seconds={data.get('elapsed_seconds')} "
+                f"consecutive={data.get('consecutive_overruns')}"
+            )
+            return True
+        decisions = data.get("decisions") if isinstance(data, dict) else None
         if not isinstance(decisions, int):
             raise ValueError("remediator response did not contain a decision count")
         print(f"remediator decisions: {decisions}")
@@ -640,6 +678,9 @@ async def run_shadow_probe(*, once: bool = False, no_ingest: bool = False,
 
 
 async def run(*, expect_stage_d: bool = False) -> int:
+    # Taken before any probe runs: whether this invocation owes the hourly
+    # full route-health sweep depends on when the scheduler started it.
+    invocation_started_at = dt.datetime.now(dt.UTC)
     settings = get_settings()
     monitor_region = (
         os.environ.get("TR_SYNTHETIC_MONITOR_REGION")
@@ -938,6 +979,7 @@ async def run(*, expect_stage_d: bool = False) -> int:
                     client,
                     url=route_health_url,
                     internal_token=observer_token,
+                    now=invocation_started_at,
                 )
     if remediator_task is not None:
         ok = (await remediator_task) and ok

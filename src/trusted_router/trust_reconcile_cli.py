@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.storage import create_store
 from trusted_router.storage_trust_reconciliation import trust_reconciliation_repository
@@ -202,4 +203,4 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    run_job(main)

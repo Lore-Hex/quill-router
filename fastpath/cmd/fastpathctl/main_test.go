@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +87,10 @@ func TestTheCommandRefusesWhatItCannotDo(t *testing.T) {
 		{"-database", "d", "-required-tier", "-1", "ready", "ws"}, {"-database", "d", "ready", "ws", "-floor", "-1"},
 		{"-database", "d", "ready", "ws", "-floor", "1125899906842625"}, {"-database", "d", "ready", "ws", "-nope"},
 		{"-database", "d", "-floor", "20", "status", "ws"}, {"-database", "d", "ready", "ws", "-floor", "020000000"},
-		{"-database", "d", "ready", "ws", "-required-tier", "0x3"}} {
+		{"-database", "d", "ready", "ws", "-required-tier", "0x3"},
+		{"-database", "d", "ready", "ws", "-allowance-tier2", "1000"},
+		{"-database", "d", "ready", "ws", "-allowance-tier1", "10000000"},
+		{"-database", "d", "ready", "ws", "-allowance-tier2", "-1"}} {
 		if code, err := run(context.Background(), args, &bytes.Buffer{}, never); code != 2 || err == nil {
 			t.Errorf("%q: exit %d, %v", args, code, err)
 		}
@@ -294,8 +298,15 @@ func TestDecideDeleteRemovesARow(t *testing.T) {
 		got["region"] != "us-central1" || got["at"] == nil {
 		t.Fatalf("decide delete: exit %d, %v", code, got)
 	}
-	if code, got := do("decide", "status", ws); code != 0 || got["found"] != false || len(got["rows"].([]any)) != 1 {
+	if code, got := do("decide", "status", ws, "-region", "us-central1"); code != 0 || got["found"] != false ||
+		len(got["rows"].([]any)) != 1 {
 		t.Fatalf("the deleted row's status: exit %d, %v", code, got)
+	}
+	// Without -region, status reads every region: the other region's on row
+	// still decides.
+	if code, got := do("decide", "status", ws); code != 3 || got["region"] != "europe-west4" ||
+		got["regions"].(map[string]any)["us-central1"] != false || got["regions"].(map[string]any)["europe-west4"] != true {
+		t.Fatalf("the whole status after the delete: exit %d, %v", code, got)
 	}
 	if code, got := do("decide", "status", ws, "-region", "europe-west4"); code != 3 || got["found"] != true {
 		t.Fatalf("the other region's row: exit %d, %v", code, got)
@@ -801,8 +812,9 @@ func TestAuditHoldsEachShardAndSumsExactly(t *testing.T) {
 // TestReadySaysWhetherAGrantCouldReachTheWorkspace: ready asks the grant's
 // own check with the money settings given, read only, and exits 0 when a
 // grant could reach the workspace and 3 with the refusal when one would be
-// refused: not enabled; a shard at tier 2 under -required-tier 3 but not
-// under today's tier 1; the override's tier 3 (the effective tier Python
+// refused: not enabled; a shard at tier 2 under today's tier 1 with no
+// tier-2 allowance, and ready once -allowance-tier2 gives it one, but not
+// under -required-tier 3 whatever its allowance; the override's tier 3 (the effective tier Python
 // writes on every shard) passing; headroom at the floor refused and above it
 // passing. The settings go before the command or after the workspace.
 func TestReadySaysWhetherAGrantCouldReachTheWorkspace(t *testing.T) {
@@ -849,14 +861,26 @@ func TestReadySaysWhetherAGrantCouldReachTheWorkspace(t *testing.T) {
 		t.Fatalf("a workspace never enabled: exit %d, %v", code, got)
 	}
 	ws := seed(100_000_000, 2)
-	if code, got := ready("ready", ws); code != 0 || got["ready"] != true || got["refused"] != "" ||
-		got["required_tier"] != float64(1) || got["floor"] != float64(0) {
-		t.Fatalf("tier 2 at today's settings: exit %d, %v", code, got)
+	if code, got := ready("ready", ws); code != notDone || got["ready"] != false ||
+		got["refused"] != string(store.RefusedTierAllowance) || got["required_tier"] != float64(1) ||
+		got["floor"] != float64(0) || got["allowance_tier2"] != float64(0) || got["allowance_tier1"] != float64(0) {
+		t.Fatalf("tier 2 at today's settings, no tier-2 allowance: exit %d, %v", code, got)
+	}
+	for _, args := range [][]string{
+		{"ready", ws, "-allowance-tier2", "100000000"},
+		{"-allowance-tier2", "100000000", "ready", ws},
+		{"ready", ws, "-allowance-tier2", "100000000", "-allowance-tier1", "25000000"},
+	} {
+		if code, got := ready(args...); code != 0 || got["ready"] != true || got["refused"] != "" ||
+			got["allowance_tier2"] != float64(100_000_000) {
+			t.Fatalf("%q, tier 2 with an allowance: exit %d, %v", args, code, got)
+		}
 	}
 	for _, args := range [][]string{
 		{"ready", ws, "-required-tier", "3", "-floor", "20000000"},
 		{"-required-tier", "3", "-floor", "20000000", "ready", ws},
 		{"-floor", "20000000", "ready", ws, "-required-tier", "3"},
+		{"ready", ws, "-required-tier", "3", "-floor", "20000000", "-allowance-tier2", "100000000"},
 	} {
 		if code, got := ready(args...); code != notDone || got["ready"] != false ||
 			got["refused"] != string(store.RefusedTier) || got["required_tier"] != float64(3) ||
@@ -928,14 +952,104 @@ func TestTheWildcardCommandsRefuseWhatTheyCannotDo(t *testing.T) {
 		{"decide-restore", "-at", ""}, {"decide-restore", "-at", "yesterday"}, {"decide-restore", "-at", "1792368000"},
 		{"decide-restore", "-at", "2026-11-06T00:00:00Z", "more"}, {"-at", "2026-11-06T00:00:00Z", "decide-off-all"},
 		{"decide", "delete", "ws", "-at", "2026-11-06T00:00:00Z"}, {"decide-restore", "-at", "0001-01-01T00:00:00Z"},
-		// The wildcard row names only gcp/us-central1 (widening section 4(c)).
-		{"decide", "wildcard", "on", "-region", "europe-west4"}, {"decide", "wildcard", "off", "-region", "us-east4"},
+		// The wildcard row names only gcp in us-central1, us-east4,
+		// europe-west4 and us-west1 (widening section 4(c)).
+		{"decide", "wildcard", "on", "-region", "us-east1"}, {"decide", "wildcard", "off", "-region", "southamerica-east1"},
+		{"decide", "wildcard", "on", "-region", "US-EAST4"}, {"decide", "wildcard", "on", "-region", ""},
 		{"-cloud", "aws", "decide", "wildcard", "on"}, {"decide", "wildcard", "on", "-cloud", "azure"},
 	} {
 		if code, err := run(context.Background(), append([]string{"-database", "d"}, args...), &bytes.Buffer{},
 			never); code != 2 || err == nil {
 			t.Errorf("%q: exit %d, %v", args, code, err)
 		}
+	}
+}
+
+// TestTheWildcardDecidesInEachWidenedRegion: decide wildcard on writes the
+// wildcard row of us-east4, europe-west4 and us-west1 as of us-central1
+// (approved 2026-11-15), each its own row: a rowless workspace decides under the
+// region whose wildcard is on, not in another, and wildcard off in one
+// region leaves the other on.
+func TestTheWildcardDecidesInEachWidenedRegion(t *testing.T) {
+	open := onOwn(t)
+	rowless := storetest.UniqueID("ws")
+	for _, region := range []string{"us-east4", "europe-west4", "us-west1"} {
+		if code, got, err := doOn(t, open, "decide", "wildcard", "on", "-region", region); code != 0 || err != nil ||
+			got["wildcard"] != true || got["decide"] != true || got["cloud"] != "gcp" || got["region"] != region {
+			t.Fatalf("decide wildcard on -region %s: exit %d, %v, %v", region, code, err, got)
+		}
+		if code, got, err := doOn(t, open, "decide", "status", rowless, "-region", region); code != 3 || err != nil ||
+			got["via"] != "wildcard" || got["decide"] != true {
+			t.Fatalf("a rowless workspace in %s: exit %d, %v, %v", region, code, err, got)
+		}
+	}
+	if code, got, err := doOn(t, open, "decide", "status", rowless, "-region", "southamerica-east1"); code != 0 ||
+		err != nil || got["via"] != "none" {
+		t.Fatalf("southamerica-east1, no wildcard there: exit %d, %v, %v", code, err, got)
+	}
+	if code, _, err := doOn(t, open, "decide", "wildcard", "off", "-region", "us-east4"); code != 0 || err != nil {
+		t.Fatalf("decide wildcard off -region us-east4: exit %d, %v", code, err)
+	}
+	if code, got, err := doOn(t, open, "decide", "status", rowless, "-region", "us-east4"); code != 0 || err != nil ||
+		got["via"] != "wildcard" || got["decide"] != false {
+		t.Fatalf("us-east4 after its wildcard off: exit %d, %v, %v", code, err, got)
+	}
+	if code, got, err := doOn(t, open, "decide", "wildcard", "status", "-region", "europe-west4"); code != 3 ||
+		err != nil || got["decide"] != true {
+		t.Fatalf("europe-west4 after us-east4's off: exit %d, %v, %v", code, err, got)
+	}
+}
+
+// TestTheStopCoversEveryRegion (review of the widening to us-east4,
+// europe-west4 and us-west1): without -region, decide off and decide wildcard off write
+// every region the wildcard may name, and status reads the worst case, so
+// the runbooks' first stop, decide off WORKSPACE, is whole; an explicit
+// -region names that region alone.
+func TestTheStopCoversEveryRegion(t *testing.T) {
+	open := onOwn(t)
+	ws := storetest.UniqueID("ws")
+	if code, _, err := doOn(t, open, "decide", "wildcard", "on", "-region", "us-east4"); code != 0 || err != nil {
+		t.Fatalf("decide wildcard on -region us-east4: exit %d, %v", code, err)
+	}
+	// An override of us-central1 alone leaves the workspace deciding in
+	// us-east4, and status without -region says so.
+	if code, _, err := doOn(t, open, "decide", "off", ws, "-region", "us-central1"); code != 0 || err != nil {
+		t.Fatalf("decide off -region us-central1: exit %d, %v", code, err)
+	}
+	code, got, err := doOn(t, open, "decide", "status", ws)
+	if code != 3 || err != nil || got["region"] != "us-east4" || got["via"] != "wildcard" ||
+		got["regions"].(map[string]any)["us-central1"] != false || got["regions"].(map[string]any)["us-east4"] != true {
+		t.Fatalf("status after a us-central1 override: exit %d, %v, %v", code, err, got)
+	}
+	if code, got, err := doOn(t, open, "decide", "status", ws, "-region", "us-central1"); code != 0 || err != nil ||
+		got["region"] != "us-central1" {
+		t.Fatalf("status -region us-central1: exit %d, %v, %v", code, err, got)
+	}
+	// decide off without -region writes every region's override.
+	code, got, err = doOn(t, open, "decide", "off", ws)
+	if code != 0 || err != nil || !slices.Equal(got["regions"].([]any),
+		[]any{"us-central1", "us-east4", "europe-west4", "us-west1"}) {
+		t.Fatalf("decide off: exit %d, %v, %v", code, err, got)
+	}
+	if code, got, err := doOn(t, open, "decide", "status", ws); code != 0 || err != nil || got["via"] != "own" {
+		t.Fatalf("status after decide off: exit %d, %v, %v", code, err, got)
+	}
+	// decide wildcard off without -region turns every region's wildcard off.
+	for _, region := range []string{"europe-west4", "us-west1"} {
+		if code, _, err := doOn(t, open, "decide", "wildcard", "on", "-region", region); code != 0 || err != nil {
+			t.Fatalf("decide wildcard on -region %s: exit %d, %v", region, code, err)
+		}
+	}
+	if code, _, err := doOn(t, open, "decide", "wildcard", "off"); code != 0 || err != nil {
+		t.Fatalf("decide wildcard off: exit %d, %v", code, err)
+	}
+	if code, got, err := doOn(t, open, "decide", "wildcard", "status"); code != 0 || err != nil {
+		t.Fatalf("the wildcards after decide wildcard off: exit %d, %v, %v", code, err, got)
+	}
+	// on without -region still names us-central1 alone.
+	code, got, err = doOn(t, open, "decide", "on", ws)
+	if code != 0 || err != nil || got["region"] != "us-central1" || len(got["regions"].([]any)) != 1 {
+		t.Fatalf("decide on: exit %d, %v, %v", code, err, got)
 	}
 }
 
@@ -955,7 +1069,8 @@ func TestDecideStatusIsTheEffectiveAnswer(t *testing.T) {
 	if code, got, err := doOn(t, open, "decide", "wildcard", "status"); code != 0 || err != nil || got["found"] != false {
 		t.Fatalf("the wildcard before it is set: exit %d, %v, %v", code, err, got)
 	}
-	// status reads any cloud and region, though on and off write only one.
+	// status reads any cloud and region, though on and off write only gcp's
+	// four.
 	if code, got, err := doOn(t, open, "decide", "wildcard", "status", "-region", "europe-west4"); code != 0 ||
 		err != nil || got["region"] != "europe-west4" || got["found"] != false {
 		t.Fatalf("the wildcard of another region: exit %d, %v, %v", code, err, got)

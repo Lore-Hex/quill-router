@@ -2,6 +2,8 @@ package gwauth
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
@@ -97,10 +99,21 @@ func responseData(in ComposeInput, generationID string, tags []ComposeTag, async
 		{Key: "generation_id", Value: generationID},
 		{Key: "workspace_id", Value: in.WorkspaceID},
 		{Key: "api_key_hash", Value: in.KeyHash},
-		{Key: "model", Value: first.Model},
-		{Key: "upstream_model", Value: first.UpstreamModel},
-		{Key: "endpoint_id", Value: first.EndpointID},
 	}
+	for _, candidate := range in.Candidates {
+		if in.OpenAISafety && candidate.Provider == "openai" {
+			subject := "user\x00" + in.KeyOwnerID
+			if in.KeyOwnerID == "" {
+				subject = "workspace\x00" + in.WorkspaceID
+			}
+			digest := sha256.Sum256([]byte("trustedrouter/openai-safety/v1\x00" + subject))
+			d = append(d, pyjson.Member{Key: "openai_safety_identifier", Value: hex.EncodeToString(digest[:])})
+			break
+		}
+	}
+	d = append(d, pyjson.Member{Key: "model", Value: first.Model},
+		pyjson.Member{Key: "upstream_model", Value: first.UpstreamModel},
+		pyjson.Member{Key: "endpoint_id", Value: first.EndpointID})
 	d = append(d, providerMembers(first, locations[0])...)
 	d = append(d,
 		pyjson.Member{Key: "requested_model", Value: in.RequestedModel},
@@ -281,4 +294,73 @@ func appendTiming(dst []byte, t Timing) []byte {
 		dst = strconv.AppendInt(dst, m.v, 10)
 	}
 	return append(dst, '}')
+}
+
+// Ticket is Python's sign-only answer. The edge validates its syntax and
+// status URL; the enclave verifies the signature.
+type Ticket struct {
+	Eligible         bool
+	SettlementTicket string
+	StatusURL        string
+}
+
+// replayThenCost is where the 200 writes invocation_nonce when it has one:
+// after idempotent_replay and before the additional cost reservation, both
+// constants of every answer the edge composes (responseData).
+const replayThenCost = `"idempotent_replay":false,"additional_cost_reservation_microdollars":`
+
+// WithTicket changes only the response heads. The stored rows are unchanged.
+// Callers use it only after Inserted or Landed proves durability.
+//
+// An eligible ticket's 200 is Python's (gateway.py, authorize_gateway's
+// response): async_eligible true, the ticket and the status URL after the
+// snapshot's hash, and invocation_nonce after idempotent_replay, which
+// Python writes when async_eligible is true. The enclave binds async
+// settlement only when that member is the ticket's own invocation_nonce
+// claim (async_settlement.go, bindAsyncAuthorization), so without it an
+// eligible ticket settles synchronously. A ticket Python signed for an
+// answer that is not eligible leaves the member out, as Python does. An
+// eligible ticket for a body that sent no nonce is refused: Python signs
+// none, and the enclave would bind nothing to it.
+func (c Composed) WithTicket(ticket Ticket) (Composed, error) {
+	if c.async.Shape != AsyncSnapshot {
+		return c, composeErr("a ticket needs a billing snapshot")
+	}
+	before, err := pyjson.DumpsPydantic(c.async.Members)
+	if err != nil {
+		return c, err
+	}
+	members := append(pyjson.Object(nil), c.async.Members...)
+	members[0].Value = ticket.Eligible
+	members = append(members, pyjson.Member{Key: "settlement_ticket", Value: ticket.SettlementTicket},
+		pyjson.Member{Key: "settlement_status_url", Value: ticket.StatusURL})
+	after, err := pyjson.DumpsPydantic(members)
+	if err != nil {
+		return c, err
+	}
+	before, after = before[1:len(before)-1], after[1:len(after)-1]
+	if bytes.Count(c.inserted, before) != 1 || bytes.Count(c.readBack, before) != 1 {
+		return c, composeErr("the response has no unique async snapshot")
+	}
+	inserted := bytes.Replace(c.inserted, before, after, 1)
+	readBack := bytes.Replace(c.readBack, before, after, 1)
+	if ticket.Eligible {
+		if c.nonce == nil {
+			return c, composeErr("an eligible ticket needs the request's invocation nonce")
+		}
+		nonce, err := pyjson.DumpsPydantic(*c.nonce)
+		if err != nil {
+			return c, err
+		}
+		at := []byte(replayThenCost)
+		if bytes.Count(inserted, at) != 1 || bytes.Count(readBack, at) != 1 {
+			return c, composeErr("the response has no unique place for the invocation nonce")
+		}
+		with := append(append([]byte(`"idempotent_replay":false,"invocation_nonce":`), nonce...),
+			`,"additional_cost_reservation_microdollars":`...)
+		inserted = bytes.Replace(inserted, at, with, 1)
+		readBack = bytes.Replace(readBack, at, with, 1)
+	}
+	c.inserted, c.readBack = inserted, readBack
+	return c, nil
 }

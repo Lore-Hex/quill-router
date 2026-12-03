@@ -15,7 +15,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
-from trusted_router import provider_lifecycle
+from trusted_router import fortanix_launch, provider_lifecycle
 from trusted_router.catalog_aliases import consolidate_model_routes
 from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-compat
     _EMBEDDING_SPECS,
@@ -61,6 +61,7 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     LIBERTY_2_0_MODEL_ID,
     LIBERTY_3_0_MODEL_ID,
     LIBERTY_4_0_MODEL_ID,
+    LIBERTY_4_1_MODEL_ID,
     MAPREDUCE_CATALOG_MODEL_ORDER,
     MAPREDUCE_MODEL_ID,
     META_MODEL_IDS,
@@ -176,8 +177,10 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _filter_unserved_provider_endpoints,
     _ingested_models_and_endpoints,
     _is_provider_deprecated_model,
+    _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
+from trusted_router.closed_weight_routes import closed_weight_route_disallowed
 from trusted_router.partner_billing import (
     PARASAIL_LIBERTY_2_0_INPUT_MICRODOLLARS_PER_MILLION,
     PARASAIL_LIBERTY_2_0_MINIMUM_CHARGE_MICRODOLLARS,
@@ -658,6 +661,15 @@ MODELS: dict[str, Model] = {
     LIBERTY_4_0_MODEL_ID: Model(
         id=LIBERTY_4_0_MODEL_ID,
         name="TrustedRouter Liberty 4.0",
+        provider="trustedrouter",
+        context_length=1_048_576,
+        supports_messages=False,
+        prepaid_available=True,
+        byok_available=True,
+    ),
+    LIBERTY_4_1_MODEL_ID: Model(
+        id=LIBERTY_4_1_MODEL_ID,
+        name="TrustedRouter Liberty 4.1",
         provider="trustedrouter",
         context_length=1_048_576,
         supports_messages=False,
@@ -1479,6 +1491,10 @@ for _endpoint_id, _supplemental_endpoint in _SUPPLEMENTAL_ENDPOINTS.items():
         _supplemental_endpoint = replace(
             _supplemental_endpoint, context_length=_previous_endpoint.context_length,
         )
+    if _supplemental_endpoint.max_completion_tokens is None and _previous_endpoint is not None:
+        _supplemental_endpoint = replace(
+            _supplemental_endpoint, max_completion_tokens=_previous_endpoint.max_completion_tokens,
+        )
     MODEL_ENDPOINTS[_endpoint_id] = _supplemental_endpoint
 # A hosted decision model's vendor route came from `_build_endpoints`; its
 # fallback hosts (same model, different upstream id and price) are explicit.
@@ -1768,12 +1784,41 @@ HELD_PREPAID_SETTLEMENT_ENDPOINTS = {
     if endpoint.usage_type == "Credits" and endpoint.provider in PREPAID_PROVIDER_HOLD_REASONS
 }
 HELD_PREPAID_SETTLEMENT_ENDPOINTS.update(_HELD_DECISION_ENDPOINTS)
+# Closed-weight reseller routes are refused at admission for every usage type.
+# Requests authorized by a control plane that still listed one must settle or
+# refund at the tariff they were quoted, so archive them settlement-only. This
+# is never read by admission, public model lists or routing snapshots.
+CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS = {
+    identity: endpoint for identity, endpoint in MODEL_ENDPOINTS.items()
+    if closed_weight_route_disallowed(endpoint.provider, endpoint.model_id)
+}
 MODEL_ENDPOINTS = _filter_unserved_provider_endpoints(
     MODEL_ENDPOINTS,
     explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID},
     at=CATALOG_RESOLVED_AT,
 )
+# A model whose only routes were closed-weight reseller routes stays known (so
+# archived settlements still resolve it) but must not advertise availability.
+_routed_model_ids = {endpoint.model_id for endpoint in MODEL_ENDPOINTS.values()}
+for _closed_model_id in {
+    endpoint.model_id for endpoint in CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS.values()
+} - _routed_model_ids:
+    if _closed_model_id in MODELS:
+        MODELS[_closed_model_id] = replace(
+            MODELS[_closed_model_id], prepaid_available=False, byok_available=False,
+        )
+# Likewise a launch video model whose every route is held (x-ai/grok-imagine-
+# video under xAI ZDR) stays known but claims no availability.
+for _video_model_id in frozenset(_VIDEO_MODELS) - _routed_model_ids:
+    if _video_model_id in MODELS:
+        MODELS[_video_model_id] = replace(
+            MODELS[_video_model_id], prepaid_available=False, byok_available=False,
+        )
 _settle_deepseek_v4_pro_0423_leaf(_DEEPSEEK_V4_PRO_0423_HOST_WINDOWS)
+
+# Stock Ergo's public name must not depend on which native manifest was read first.
+if "amazon/ergo" in MODELS:
+    MODELS["amazon/ergo"] = replace(MODELS["amazon/ergo"], name="Amazon Ergo")
 
 # Apply gateway rollout holds after every catalog source has merged and before
 # capabilities are derived. An hourly refresh must not reintroduce held routes.
@@ -1918,4 +1963,65 @@ _fortanix_endpoint = ModelEndpoint(
     price_tiers=_fortanix_tiers,
     published_price_tiers=_fortanix_tiers,
 )
-MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
+# Like video and speech routes, these honor scheduled lifecycle entries at
+# import (Fortanix's temporary GLM-5.3-Flash suspension from 2026-11-27);
+# endpoints_for_model applies the same entry at request time.
+if not provider_model_retired(
+    "fortanix", _fortanix_endpoint.model_id, _fortanix_endpoint.upstream_id, at=CATALOG_RESOLVED_AT
+):
+    MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
+
+# A separate public ID keeps historical operator-only requests and benchmarks private.
+_fortanix_public_model = replace(
+    _fortanix_model,
+    id=fortanix_launch.MODEL_ID,
+    name="GLM 5.3 Flash (Fortanix)",
+    context_length=fortanix_launch.CONTEXT_LENGTH,
+    internal_only=False,
+    supported_parameters=("max_tokens",),
+    prompt_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    completion_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    published_prompt_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    published_completion_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    price_tiers=fortanix_launch.TIERS,
+    published_price_tiers=fortanix_launch.TIERS,
+    documentation=ModelDocumentation(
+        description=(
+            "GLM 5.3 Flash hosted by Fortanix in Santa Clara, California "
+            "(operator-declared location). Managed-route ZDR. "
+            f"Introductory pricing through {fortanix_launch.OFFER_END_LABEL}: "
+            "$0.01 per million input tokens and $0.01 per million output tokens. "
+            "The standard $0.000001 minimum per billed request and rounding apply."
+        ),
+        input_format="OpenAI-compatible chat completions with text messages; JSON or streaming.",
+        output_format="Chat completion or server-sent events with token usage.",
+        example_input='{"model":"fortanix/glm-5.3-flash","messages":[{"role":"user","content":"Hello"}],"max_tokens":256,"provider":{"only":["fortanix"],"allow_fallbacks":false}}',
+        example_output='{"model":"fortanix/glm-5.3-flash","choices":[{"message":{"role":"assistant","content":"Hello!"}}]}',
+    ),
+)
+MODELS[_fortanix_public_model.id] = _fortanix_public_model
+_fortanix_public_endpoint = replace(
+    _fortanix_endpoint,
+    id=f"{fortanix_launch.MODEL_ID}@fortanix/prepaid",
+    model_id=fortanix_launch.MODEL_ID,
+    supported_parameters=("max_tokens",),
+    prompt_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    completion_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    published_prompt_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    published_completion_price_microdollars_per_million_tokens=fortanix_launch.RETAIL_MICRO_PER_M,
+    price_tiers=fortanix_launch.TIERS,
+    published_price_tiers=fortanix_launch.TIERS,
+)
+if not provider_model_retired(
+    "fortanix",
+    _fortanix_public_endpoint.model_id,
+    _fortanix_public_endpoint.upstream_id,
+    at=CATALOG_RESOLVED_AT,
+):
+    MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+
+# Rerank inference uses its dedicated authorization resolver.
+_RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
+if _RERANK_MODELS:
+    MODELS.update(_RERANK_MODELS)
+    MODEL_ENDPOINTS.update(_apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS)))

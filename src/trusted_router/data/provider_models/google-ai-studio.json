@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Google AI Studio chat and image models that are available from the Gemini API before the OpenRouter snapshot catches up. Verified against Google Gemini /v1beta/models and direct countTokens/generateContent smoke.",
   "provider": "google-ai-studio",
   "source": "https://generativelanguage.googleapis.com/v1beta/models",
-  "generated_at": "2026-11-08T21:24:35Z",
-  "model_count": 44,
+  "generated_at": "2026-12-03T21:28:28Z",
+  "model_count": 47,
   "models": [
     {
       "id": "google/gemini-3.5-flash",
@@ -591,8 +591,23 @@
       "upstream_id": "gemini-3.1-pro-preview-customtools",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 12000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 200000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 12000000,
+          "cached_input_token_price_per_m": 200000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 18000000,
+          "cached_input_token_price_per_m": 400000
+        }
+      ]
     },
     {
       "display_name": "Gemini Flash Latest",
@@ -613,8 +628,10 @@
       "upstream_id": "gemini-flash-latest",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 50000
     },
     {
       "display_name": "Gemini Flash-Lite Latest",
@@ -679,8 +696,23 @@
       "upstream_id": "gemini-pro-latest",
       "context_length": 1048576,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price"
+      "routable": true,
+      "input_token_price_per_m": 2000000,
+      "output_token_price_per_m": 12000000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 200000,
+          "input_token_price_per_m": 2000000,
+          "output_token_price_per_m": 12000000,
+          "cached_input_token_price_per_m": 200000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 4000000,
+          "output_token_price_per_m": 18000000,
+          "cached_input_token_price_per_m": 400000
+        }
+      ]
     },
     {
       "display_name": "Gemini Robotics-ER 1.5 Preview",
@@ -797,9 +829,10 @@
       "upstream_id": "gemini-robotics-er-2-preview",
       "context_length": 131072,
       "max_output_tokens": 65536,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-07-30"
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 5000000,
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "Gemini 3.7 Flash",
@@ -894,9 +927,8 @@
       "upstream_id": "gemini-omni-1.1-flash",
       "context_length": 131072,
       "max_output_tokens": 65536,
-      "routable": true,
-      "input_token_price_per_m": 1500000,
-      "output_token_price_per_m": 9000000
+      "routable": false,
+      "routable_reason": "awaiting-price"
     },
     {
       "display_name": "Gemini 3.8 Flash",
@@ -1016,6 +1048,49 @@
       "unresolved_since": "2026-10-12"
     },
     {
+      "display_name": "Gemini 4 Carbon",
+      "title": "google/gemini-4-carbon",
+      "model_type": "chat",
+      "features": [
+        "function-calling",
+        "tool-choice",
+        "reasoning-effort",
+        "structured-outputs",
+        "json-mode"
+      ],
+      "supported_parameters": [
+        "tools",
+        "tool_choice",
+        "max_tokens",
+        "reasoning",
+        "reasoning_effort",
+        "include_reasoning",
+        "structured_outputs",
+        "response_format"
+      ],
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-4-carbon",
+      "upstream_id": "gemini-4-carbon",
+      "context_length": 1048576,
+      "max_output_tokens": 32768,
+      "routable": true,
+      "canary_status_code": 200,
+      "canary_verified_at": "2026-11-10T16:44:15Z",
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
+    },
+    {
       "display_name": "Gemini 4 Argon",
       "title": "google/gemini-4-argon",
       "model_type": "chat",
@@ -1032,12 +1107,14 @@
       "status": 1,
       "id": "google/gemini-4-argon",
       "upstream_id": "gemini-4-argon",
+      "retirement_at": "2026-12-15T00:00:00Z",
+      "replacement_model_id": "google/gemini-4-carbon",
       "context_length": 1048576,
       "max_output_tokens": 32768,
       "routable": true,
-      "input_token_price_per_m": 2000000,
-      "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 100000
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     },
     {
       "display_name": "Gemini Omni 1.2 Flash",
@@ -1062,6 +1139,54 @@
       "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 1500000,
       "output_token_price_per_m": 9000000
+    },
+    {
+      "display_name": "Gemini 4 Hydrogen",
+      "title": "google/gemini-4-hydrogen",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-4-hydrogen",
+      "upstream_id": "gemini-4-hydrogen",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "routable": true,
+      "input_token_price_per_m": 1500000,
+      "output_token_price_per_m": 7500000,
+      "cached_input_token_price_per_m": 75000
+    },
+    {
+      "display_name": "Gemini 4 Neon",
+      "title": "google/gemini-4-neon",
+      "model_type": "chat",
+      "features": [],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemini-4-neon",
+      "upstream_id": "gemini-4-neon",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "routable": true,
+      "input_token_price_per_m": 3000000,
+      "output_token_price_per_m": 15000000,
+      "cached_input_token_price_per_m": 150000
     }
   ],
   "pricing_source": "https://ai.google.dev/gemini-api/docs/pricing"

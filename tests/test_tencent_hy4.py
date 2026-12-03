@@ -12,6 +12,8 @@ from fastapi.testclient import TestClient
 
 from scripts.pricing.providers import _direct_openai, tencent
 from tests import catalog_vehicles
+from tests.pinned_manifests import serve_committed_route
+from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router.provider_lifecycle import (
     ProviderPrice,
     provider_price_microdollars,
@@ -43,9 +45,12 @@ def test_hy4_manifest_preserves_managed_canary_gate_and_privacy() -> None:
     assert row["upstream_id"] == "hy4"
     managed = [e for e in catalog_vehicles.registry_endpoints().values()
                if e.model_id == MODEL and e.provider == "tencent" and e.usage_type == "Credits"]
-    assert row["routable"] is True
-    assert "routable_reason" not in row
-    assert managed
+    # Routable with a managed route, unless the refresh itself holds the row
+    # as unserved; any other hold or reason on it is still a failure.
+    held = row_taken_down_by_refresh(row)
+    assert row["routable"] is True or held
+    assert "routable_reason" not in row or held
+    assert managed or held
     assert all(e.upstream_id == "hy4" for e in managed)
     preview = catalog_vehicles.registry_models()["tencent/hy4-preview"]
     assert model_open_weights(preview)
@@ -195,17 +200,21 @@ def test_hy4_catalog_history_discovers_both_promotion_boundaries() -> None:
     (datetime(2027, 1, 1, tzinfo=UTC), "List"),
 ])
 def test_hy4_future_serving_page_discloses_discount_expiry(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, at: datetime, period: str,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, at: datetime, period: str, tmp_path: Path,
 ) -> None:
     from trusted_router import catalog
 
     # Pin a synthetic route to test both pricing periods independently of
-    # live account state. Monkeypatch restores the registry.
-    preview = catalog.MODELS["tencent/hy4-preview"]
+    # live account state. Monkeypatch restores the registry. HY4's own
+    # committed TokenHub route is the template: HY4 Preview retires on
+    # 2026-12-06 and HY3 on 2026-12-29, so neither survives the
+    # post-cutover clock.
+    serve_committed_route(monkeypatch, tmp_path, f"{MODEL}@tencent/prepaid")
+    base = catalog.MODELS[MODEL]
     template = next(e for e in catalog_vehicles.registry_endpoints().values()
-                    if e.model_id == preview.id and e.provider == "tencent" and e.usage_type == "Credits")
+                    if e.model_id == base.id and e.provider == "tencent" and e.usage_type == "Credits")
     endpoint = replace(template, id=f"{MODEL}@tencent/prepaid", model_id=MODEL, upstream_id="hy4")
-    monkeypatch.setitem(catalog.MODELS, MODEL, replace(preview, id=MODEL, name="Hy4"))
+    monkeypatch.setitem(catalog.MODELS, MODEL, replace(base, id=MODEL, name="Hy4"))
     monkeypatch.setitem(catalog.MODEL_ENDPOINTS, endpoint.id, endpoint)
     monkeypatch.setattr("trusted_router.provider_lifecycle._utc_now", lambda: at)
     response = client.get(f"/models/{MODEL}/pricing")

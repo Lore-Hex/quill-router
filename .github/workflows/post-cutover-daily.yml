@@ -1,23 +1,20 @@
-name: Post-cutover suites and model checks (daily)
+name: Post-cutover suites and model checks (on demand)
 
 # The Python suite and the proof oracle with the provider-lifecycle clock
-# pinned past every scheduled cutover, and the TLA+ model checks, on main once
-# a day. ci.yml runs all three on pull requests and dispatches, but not on a
-# push to main (its test-post-cutover and proofs jobs say why). A red here
-# means main will break on a scheduled date, a spec merged beside another no
-# longer holds, or code or tests a spec names were moved or deleted; none is
-# a reason to hold today's deploy. For the model checks this is the one run
-# on main sure to happen: a price refresh's dispatch runs them only when its
-# commit changes more than catalog data or its base has no green CI run.
-# deploy.yml's gate-on-ci and the fast path release read ci.yml's runs only,
-# so this workflow gates nothing. tests/test_ci_workflow.py keeps these jobs
+# pinned past every scheduled cutover, and the TLA+ model checks, on the
+# dispatched ref, run by hand. It has no schedule: ci.yml runs the suite and
+# the model checks on every pull request, push and dispatch whose changes
+# reach them (commit_scope.py's path-scoped flags), and runs the oracle at the
+# default clock only, since none of the oracle's fixture endpoints changes
+# between the clocks (tests/test_async_settle_proof_oracle.py holds that).
+# This is the one place the oracle still runs at the post-cutover clock. A
+# red here means the ref will break on a scheduled date, a spec no longer
+# holds, or code or tests a spec names were moved or deleted. deploy.yml's
+# gate-on-ci and the fast path release read ci.yml's runs only, so this
+# workflow gates nothing. tests/test_ci_workflow.py keeps these jobs
 # identical to ci.yml's.
 
 on:
-  schedule:
-    # 04:47 UTC: clear of the 06:00-07:30 daily checks and of US working
-    # hours, when the organization's runners are busiest.
-    - cron: "47 4 * * *"
   workflow_dispatch: {}
 
 permissions:
@@ -38,15 +35,16 @@ jobs:
     runs-on: ubuntu-24.04
     env:
       TEST_SHARDS: "8"
+      # The whole suite: ci.yml's job may limit it to the tests a change
+      # reaches (post_cutover_tests); this one never does.
+      POST_CUTOVER_TESTS: ""
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "latest"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Check out enclave source for the mandatory Sentry guard
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Lore-Hex/quill-cloud-proxy
           ref: main
@@ -84,9 +82,10 @@ jobs:
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
+          ${POST_CUTOVER_TESTS}
       - name: Upload this shard's durations
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: durations-post-cutover-${{ matrix.shard }}
           path: durations-${{ matrix.shard }}.json
@@ -102,12 +101,10 @@ jobs:
       fail-fast: false
       matrix:
         clock: [post-cutover]
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
-        with:
-          version: "latest"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Pin the lifecycle clock past the latest scheduled cutover
@@ -124,17 +121,17 @@ jobs:
           print(f"lifecycle clock pinned to {stamp}")
           '
       - name: Copy oracle split weights for recording
-        run: cp .test_durations durations-${{ matrix.shard }}.json
+        run: cp .test_durations-oracle durations-${{ matrix.shard }}.json
       - name: Frozen-main proof matrix without coverage
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
-          --splits 6 --group ${{ matrix.shard }}
+          --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
       - name: Upload oracle durations separately from the full suites
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: durations-oracle-${{ matrix.clock }}-${{ matrix.shard }}
           path: durations-${{ matrix.shard }}.json
@@ -143,10 +140,10 @@ jobs:
   proofs:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 55
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: "17"

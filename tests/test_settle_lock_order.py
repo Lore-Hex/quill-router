@@ -14,6 +14,10 @@ import pytest
 
 from tests.fakes.spanner import _FakeSnapshot, _KeySet, _ParamTypes
 from tests.fakes.spanner_order import (
+    LOCK_CREDIT_RELEASE,
+    RELEASE_CREDIT_NO_DEBT,
+    RELEASE_KEY,
+    RESERVE_CREDIT,
     authorize_credit_before_key,
     credit_before_key,
     record_statements,
@@ -47,7 +51,7 @@ def test_authorize_credit_before_key(calls: list[tuple[Any, str]], skip_key_limi
         statements = transaction_statements(calls)
         if skip:
             assert not any("tr_key_limit" in sql for sql in statements)
-            assert any(sql.startswith("update tr_credit_balance") for sql in statements)
+            assert any(sql.startswith(RESERVE_CREDIT) for sql in statements)
         else:
             authorize_credit_before_key(statements)
         res = db.reservations[result["reservation_id"]]
@@ -105,7 +109,7 @@ def test_authorize_rejection_order_and_rollback(
     for transaction in transactions:
         statements = transaction_statements([(tx, sql) for tx, sql in calls if tx is transaction])
         if failure == "credit" and transaction is transactions[-1]:
-            assert statements and all(sql.startswith("update tr_credit_balance") for sql in statements)
+            assert statements and all(sql.startswith(RESERVE_CREDIT) for sql in statements)
         else:
             authorize_credit_before_key(statements)
         assert transaction.rolled_back
@@ -202,15 +206,23 @@ def test_finalize_enabled_outbox_retention_and_evidence_before_credit_and_key(
     assert result["outbox_marked"] is True
     statements = transaction_statements(calls)
     [batch_sql] = batches
-    assert len(batch_sql) == 10
+    assert len(batch_sql) == 11
     (claim, typed, done_sql, auth_retention, reservation_retention, generation, activity,
-     credit, key_current, key_stale) = batch_sql
-    assert credit.startswith("update tr_credit_balance") and "not exists" in credit
+     credit_lock, credit, key_current, key_stale) = batch_sql
+    # The credit row is taken exclusively by a statement that writes its two
+    # columns back unchanged; the release behind it keeps its subquery and so
+    # carries no hint of its own.
+    assert credit_lock.startswith(LOCK_CREDIT_RELEASE) and "select" not in credit_lock
+    assert credit_lock.endswith(
+        "where workspace_id=@ws and shard=@shard and reserved >= @hold "
+        "and not coalesce(in_debt, false)"
+    )
+    assert credit.startswith(RELEASE_CREDIT_NO_DEBT) and "not exists" in credit
     # The key's two releases: current windows (boundaries left out of the SET
     # list), then the rolling form for a key with a window to roll forward.
-    assert key_current.startswith("update tr_key_limit") and "day_start =" not in key_current
-    assert key_stale.startswith("update tr_key_limit") and " and not (" in key_stale
-    assert statements[-3:] == [credit, key_current, key_stale]
+    assert key_current.startswith(RELEASE_KEY) and "day_start =" not in key_current
+    assert key_stale.startswith(RELEASE_KEY) and " and not (" in key_stale
+    assert statements[-4:] == [credit_lock, credit, key_current, key_stale]
     assert claim.startswith("update tr_reservation set settled=true")
     assert typed.startswith("update tr_gateway_authorization set settled=true")
     assert "and reservation_id=@rid" in done_sql
@@ -819,7 +831,7 @@ def test_lifetime_cap_exact_headroom_is_accepted(calls: list[tuple[Any, str]]) -
     verdict, authorization = _fragmented_authorize(store, key)
     assert verdict == billing.AuthorizeOutcome.ACCEPTED
     assert authorization is not None
-    assert any(sql.startswith("update tr_credit_balance") for _, sql in calls)
+    assert any(sql.startswith(RESERVE_CREDIT) for _, sql in calls)
     assert sum(row["reserved"] for row in db.typed[KEY_LIMIT_TABLE].values()) == 10_000
     assert sum(row["limit_micro"] for row in db.typed[KEY_LIMIT_TABLE].values()) == 10_000
     assert len(_lifetime_snapshot_reads(db)) == 1  # Cold escrow repair precheck.
@@ -1065,7 +1077,7 @@ def test_lifetime_cap_snapshot_failure_defers_to_transaction(
     expected = billing.AuthorizeOutcome.ACCEPTED if key_limit == 20_000 else billing.AuthorizeOutcome.KEY_LIMIT_EXCEEDED
     assert verdict == expected
     assert (authorization is not None) == (key_limit == 20_000)
-    assert any(sql.startswith("update tr_credit_balance") for _, sql in calls)
+    assert any(sql.startswith(RESERVE_CREDIT) for _, sql in calls)
     warnings = [record for record in caplog.records if record.levelname == "WARNING"]
     assert len(warnings) == 2
     assert "key lifetime-cap snapshot failed" in warnings[0].message
@@ -1096,11 +1108,11 @@ def test_lifetime_cap_precheck_rejection_keeps_window_decision(
         assert key.hash in store._lifetime_cap_exhausted_keys
         assert db.typed == before and not db.reservations
         if cached:
-            assert not any(sql.startswith("update tr_credit_balance") for _, sql in calls)
+            assert not any(sql.startswith(RESERVE_CREDIT) for _, sql in calls)
             assert not calls  # No RW statements, including key-escrow repair.
             assert len(_lifetime_snapshot_reads(db)) == 1
         else:
-            assert any(sql.startswith("update tr_credit_balance") for _, sql in calls)
+            assert any(sql.startswith(RESERVE_CREDIT) for _, sql in calls)
             assert len(_lifetime_snapshot_reads(db)) == 1  # Cold repair rejects read-only.
 
 

@@ -286,18 +286,59 @@ def test_near_ai_is_attested_prepaid_only_and_its_catalog_follows_the_manifest()
     }
 
 
+def test_near_ai_glm_53_flash_route_is_held_while_requests_do_not_get_through() -> None:
+    # Held again November 20: every probe fails and direct requests hang
+    # while NEAR keeps sending connections to its unpinned shared member,
+    # which the sidecar refuses by design. The route stays dark everywhere
+    # until a reviewed re-pin or a live recovery.
+    assert ("near-ai", "z-ai/glm-5.3-flash") in provider_contracts.OPERATOR_HELD_PROVIDER_MODELS
+    assert provider_model_operator_held("near-ai", "z-ai/glm-5.3-flash")
+    assert catalog_vehicles.registry_endpoints().get("z-ai/glm-5.3-flash@near-ai/prepaid") is None
+
+
 @pytest.fixture
 def near_ai_route_unheld(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Lift only the October 15 operator hold on NEAR AI GLM 5.3 Flash.
+    """Lift only the November 20 operator hold on NEAR AI GLM 5.3 Flash.
 
-    The live catalog keeps that route dark until a reviewed attestation re-pin
-    ships; these tests exercise how a routable NEAR AI row behaves.
+    The live catalog keeps that route dark until a reviewed re-pin or a live
+    recovery; these tests exercise how a routable NEAR AI row behaves.
     """
     monkeypatch.setattr(
         provider_contracts,
         "OPERATOR_HELD_PROVIDER_MODELS",
         provider_contracts.OPERATOR_HELD_PROVIDER_MODELS - {("near-ai", "z-ai/glm-5.3-flash")},
     )
+
+
+@pytest.mark.parametrize(
+    ("gateway_region", "available"),
+    [
+        ("us-central1", True),
+        ("us-east4", True),
+        ("europe-west4", True),
+        ("us-west1", True),
+        ("aws-eu-west-1", False),
+        ("aws-eu-west-3", False),
+        ("eu-west-1", False),
+        ("eu-west-3", False),
+        ("azure-uaenorth", False),
+        ("azure-australiaeast", False),
+        ("uaenorth", False),
+        ("australiaeast", False),
+    ],
+)
+def test_near_ai_glm_53_flash_routes_only_from_gcp_gateways(
+    gateway_region: str, available: bool,
+) -> None:
+    # Only the GCP fleet runs the November 12 NEAR re-pin (QCP #755,
+    # 4a17b292). AWS (45ff2be8) and Azure (629438f2) gateways would refuse
+    # NEAR's attestation and return 502, so they stay held.
+    assert provider_contracts.EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL[
+        ("near-ai", "z-ai/glm-5.3-flash")
+    ] == frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+    assert provider_contracts.provider_model_available_from_gateway_region(
+        "near-ai", "z-ai/glm-5.3-flash", gateway_region,
+    ) is available
 
 
 def test_near_ai_routes_are_attested_prepaid_only(
@@ -344,6 +385,12 @@ def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
     # judged on the catalog's own clock. Expired evidence must still fail
     # closed, even for a pinned E2E provider.
     serve_manifest_rows(monkeypatch, tmp_path, "near-ai", [NEAR_AI_GLM_53_FLASH])
+    # NEAR AI's route is the model's only route here. Another host's (today
+    # Privatemode's, which the hourly refresh holds for a day whenever
+    # Privatemode refuses the model) must not decide what this test sees.
+    for other_id, other in list(MODEL_ENDPOINTS.items()):
+        if other.model_id == model_id and other.provider != "near-ai":
+            monkeypatch.delitem(MODEL_ENDPOINTS, other_id)
     endpoint = MODEL_ENDPOINTS[f"{model_id}@near-ai/prepaid"]
     monkeypatch.setitem(
         MODEL_ENDPOINTS, endpoint.id,
@@ -352,8 +399,9 @@ def test_near_ai_satisfies_scoped_zdr_and_e2e_only_with_fresh_catalog_evidence(
             catalog_valid_until=catalog_data._utc_now() + timedelta(days=-1 if expired else 1),
         ),
     )
+    # Expired evidence takes the model off the E2E ladder as well.
     e2e_ids = {model.id for model in e2e_candidate_models(limit=100)}
-    assert model_id in e2e_ids
+    assert (model_id in e2e_ids) is not expired
 
     settings = Settings(environment="test")
     request = {

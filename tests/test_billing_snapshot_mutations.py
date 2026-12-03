@@ -1,7 +1,6 @@
 """Required negative controls: mutate only module memory, restore in finally."""
 from __future__ import annotations
 
-import json
 from collections import UserDict
 from functools import partial
 from itertools import product
@@ -13,6 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from tests.test_billing_snapshot import (
     ALL_CASES,
+    RULES,
     check_case,
 )
 from tests.test_billing_snapshot import (
@@ -109,9 +109,6 @@ def test_mutation_is_killed(name: str, names: list[str], old: str, new: str) -> 
     print(f"{name}: red {len(selected)}/{len(selected)} -> green {len(selected)}/{len(selected)}")
 
 
-RULES = json.loads((Path(__file__).parent / "fixtures/async_settlement/billing_v1.rules.json").read_bytes())
-
-
 @pytest.mark.parametrize("name,old,new", [
     ("mapping_dict_only", "elif isinstance(value, Mapping):", "elif isinstance(value, dict):"),
     ("sequence_list_tuple_only",
@@ -172,6 +169,17 @@ def test_python_entry_point_mutation_is_killed(name: str, old: str, new: str) ->
 def mutate_rule(source: str, rule: dict) -> str:
     """Limit field mutations to one model; other models retain their constraints."""
     old, new = rule["old"], rule["new"]
+    # Keep the cross-language vectors unchanged; target the widened live type.
+    if rule["name"] in {
+        "terminalenvelope_route_type_literal", "terminalenvelope_route_type_required",
+        "terminalenvelope_route_type_nonnull",
+    }:
+        prior = 'Literal["chat.completions", "responses"]'
+        current = 'Literal["chat.completions", "responses", "decide"]'
+        old, new = old.replace(prior, current), new.replace(prior, current)
+    elif rule["name"] == "eligibility_unsupported_route":
+        old = ('if context.route_type not in ("chat.completions", "responses") and not (\n'
+               '            allow_decide and context.route_type == "decide" and not context.streamed):')
     if scope := rule.get("scope"):
         start = source.index(f"class {scope}(")
         end = source.find("\n\nclass ", start + 1)

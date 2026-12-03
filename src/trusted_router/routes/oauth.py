@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import base64
 import hmac
+import logging
 import secrets
 from dataclasses import dataclass
 from urllib.parse import parse_qsl, quote, urlsplit
 
+import httpx
 from fastapi import APIRouter, BackgroundTasks, FastAPI, Request, Response
 from fastapi.responses import RedirectResponse
 from starlette.concurrency import run_in_threadpool
@@ -36,7 +38,8 @@ from trusted_router.acquisition import (
 from trusted_router.auth import SettingsDep, set_session_cookie
 from trusted_router.config import Settings
 from trusted_router.domains import configured_control_domains, request_hostname
-from trusted_router.errors import api_error
+from trusted_router.errors import api_error, expected_api_error
+from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.oauth_provider import (
     OAUTH_PROVIDERS,
     OAuthCodeRejected,
@@ -45,14 +48,19 @@ from trusted_router.oauth_provider import (
     exchange_code,
     fetch_user,
 )
+from trusted_router.services.abuse_tripwires import alert_new_github_signup
 from trusted_router.signup_gate import (
     github_account_old_enough,
+    google_starter_credit_domain_limit,
     require_new_account_creation,
+    require_non_disposable_email,
     starter_credit_for_email,
 )
-from trusted_router.social_rewards import SIGNUP_MICRODOLLARS, campaign_enabled
+from trusted_router.social_rewards import campaign_enabled
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
+
+log = logging.getLogger(__name__)
 
 OAUTH_STATE_COOKIE = "tr_oauth_state"
 OAUTH_NEXT_COOKIE = "tr_oauth_next"
@@ -169,7 +177,9 @@ def _starter_credit(provider: OAuthProvider, info: OAuthUserInfo, settings: Sett
         info.provider_account_created_at
     ):
         return 0
-    return starter_credit_for_email(info.email, settings.signup_trial_credit_microdollars)
+    return starter_credit_for_email(
+        info.email, min(settings.signup_trial_credit_microdollars, DEFAULT_SIGNUP_CREDIT_MICRODOLLARS)
+    )
 
 
 def _persist_login(
@@ -195,6 +205,9 @@ def _persist_login(
         # Creation-only global brake: provider login/state/profile validation
         # still runs, and returning users never enter this branch.
         require_new_account_creation(settings)
+        # Matched on the provider's verified primary address, the one the
+        # account is created with, for Google and GitHub alike.
+        require_non_disposable_email(info.email)
         # The provider has already asserted the address is verified (the
         # caller rejects anything else), so the account is CREATED verified.
         # That replaces the separate mark_user_email_verified commit that
@@ -226,9 +239,14 @@ def _persist_login(
             )
             result = STORE.signup(
                 email=info.email,
-                trial_credit_microdollars=(SIGNUP_MICRODOLLARS if enroll_rewards else starter_credit),
+                trial_credit_microdollars=starter_credit,
                 email_verified=True,
                 social_rewards_issuer=settings.social_rewards_issuer_id if enroll_rewards else None,
+                credit_domain_limit=(
+                    google_starter_credit_domain_limit(info.email)
+                    if provider.slug == "google"
+                    else None
+                ),
             )
             if result is not None:
                 user_id = result.user.id
@@ -261,6 +279,11 @@ def _persist_login(
         STORE.set_user_github_identity(
             user_id, info.provider_login, info.provider_account_created_at
         )
+        if attribution is not None:
+            alert_new_github_signup(
+                workspace_id=attribution[0],
+                github_created_at=info.provider_account_created_at,
+            )
 
     raw_token, _ = STORE.create_auth_session(
         user_id=user_id,
@@ -321,9 +344,20 @@ async def _handle_callback(
                 state_domain,
             ),
         )
+        info = await fetch_user(provider=provider, access_token=access_token)
     except OAuthCodeRejected:
         raise api_error(400, "Invalid or expired sign-in code; please sign in again", ErrorType.BAD_REQUEST) from None
-    info = await fetch_user(provider=provider, access_token=access_token)
+    except httpx.TransportError as exc:
+        # A timeout or dropped connection to the provider. The code is single
+        # use and may already be spent, so the user starts over rather than
+        # retrying this callback. The warning keeps a provider outage visible;
+        # the user-facing 503 itself is not a Sentry error event.
+        log.warning("oauth provider unreachable provider=%s error_class=%s", provider.slug, type(exc).__name__)
+        raise expected_api_error(
+            503,
+            f"{provider.slug.title()} did not respond; please sign in again",
+            ErrorType.SERVICE_UNAVAILABLE,
+        ) from None
     if not info.email_verified:
         raise api_error(
             400,

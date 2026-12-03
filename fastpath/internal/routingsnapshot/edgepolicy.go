@@ -36,9 +36,12 @@ var (
 // the edge gates on before it would answer an authorize itself. Every
 // exported field is a wire field; ParseEdgePolicy refuses any other field, a
 // missing one (async_settle, its admission_workspaces and
-// admission_excluded_workspaces, fastpath_pilot_key_windows,
-// fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude and
-// fastpath_stream_ceiling alone may be absent), a float, a duplicate key,
+// admission_excluded_workspaces, edge_tickets, edge_ticket_workspaces,
+// edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
+// fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
+// fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
+// fastpath_stream_ceiling and fastpath_edge_hosted_decide alone may be absent),
+// a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
 type EdgePolicy struct {
@@ -72,6 +75,24 @@ type EdgePolicy struct {
 	// member out rather than write "off", and parse_edge_policy refuses "off"
 	// as this does.
 	FastpathPilotKeyWindows *string `json:"fastpath_pilot_key_windows,omitempty"`
+	// FastpathPilotStrictKeys is optional: settings.fastpath_pilot_strict_keys,
+	// whether the edge decides a budget_strict key with no lifetime limit
+	// and no spend window (StrictKeysMode;
+	// docs/design/fast-admission-e2-strict-keys.md section 5): "shadow"
+	// (composed and compared, never answered) or "enforce". Absent is off,
+	// the only form of it: the publisher leaves the member out rather than
+	// write "off", and parse_edge_policy refuses "off" as this does.
+	FastpathPilotStrictKeys *string `json:"fastpath_pilot_strict_keys,omitempty"`
+	// FastpathPilotSoftCaps is optional: settings.fastpath_pilot_soft_caps,
+	// whether the edge decides a key with a lifetime cap that is not
+	// budget_strict while it is far from the cap (SoftCapsMode;
+	// docs/design/fast-admission-e2-soft-caps.md section 5): "shadow"
+	// (composed, checked and compared, never answered) or "enforce". Absent
+	// is off, the only form of it: the publisher leaves the member out rather
+	// than write "off", and parse_edge_policy refuses "off" as this does. Go
+	// ships first: the setting that publishes it moves only once every node
+	// reads it, as a node from before refuses the whole policy.
+	FastpathPilotSoftCaps *string `json:"fastpath_pilot_soft_caps,omitempty"`
 	// FastpathEdgeStreams is optional: true when the control plane's
 	// fastpath_edge_streams, fastpath_pilot_streams and
 	// reap_snapshot_booking_enabled are all on, the edge's own switch for
@@ -81,6 +102,8 @@ type EdgePolicy struct {
 	// it (EdgeStreams) and still passes every stream until the increment
 	// that decides them.
 	FastpathEdgeStreams *bool `json:"fastpath_edge_streams,omitempty"`
+	// Hosted decide is optional and true only; absent keeps answering off.
+	FastpathEdgeHostedDecide *bool `json:"fastpath_edge_hosted_decide,omitempty"`
 	// FastpathPilotAll is optional: true when the control plane's pilot
 	// covers every workspace but FastpathPilotExclude, in place of the
 	// explicit FastpathPilotWorkspaces, which is then empty
@@ -140,6 +163,11 @@ func (p *EdgePolicy) EdgeStreams() bool {
 	return p.FastpathEdgeStreams != nil && *p.FastpathEdgeStreams
 }
 
+// HostedDecide is the explicit permission to answer hosted decision models.
+func (p *EdgePolicy) HostedDecide() bool {
+	return p.FastpathEdgeHostedDecide != nil && *p.FastpathEdgeHostedDecide
+}
+
 // StreamCeiling is the policy's fastpath_stream_ceiling, false when the
 // publisher does not carry it.
 func (p *EdgePolicy) StreamCeiling() bool {
@@ -165,12 +193,55 @@ func (p *EdgePolicy) KeyWindowsMode() string {
 	return *p.FastpathPilotKeyWindows
 }
 
+// The modes of fastpath_pilot_strict_keys (StrictKeysMode): off, the member
+// absent, decides no budget_strict key; shadow composes a limitless strict
+// key's answer for the shadow to compare and passes it; enforce decides it
+// as an uncapped key. A strict key with any limit is never decided. Only
+// shadow and enforce are written.
+const (
+	StrictKeysOff     = "off"
+	StrictKeysShadow  = "shadow"
+	StrictKeysEnforce = "enforce"
+)
+
+// StrictKeysMode is the policy's fastpath_pilot_strict_keys, StrictKeysOff
+// when the publisher does not carry it.
+func (p *EdgePolicy) StrictKeysMode() string {
+	if p.FastpathPilotStrictKeys == nil {
+		return StrictKeysOff
+	}
+	return *p.FastpathPilotStrictKeys
+}
+
+// The modes of fastpath_pilot_soft_caps (SoftCapsMode): off, the member
+// absent, passes every key with a lifetime cap as before; shadow composes
+// and checks such a key's request for the shadow to compare and passes it;
+// enforce answers it when the room under the cap is at least ten of its
+// holds (keycap.Factor), with what the answering node answered on the key
+// lately on top, and passes it otherwise. A budget_strict key with a cap is
+// never decided. Only shadow and enforce are written.
+const (
+	SoftCapsOff     = "off"
+	SoftCapsShadow  = "shadow"
+	SoftCapsEnforce = "enforce"
+)
+
+// SoftCapsMode is the policy's fastpath_pilot_soft_caps, SoftCapsOff when
+// the publisher does not carry it.
+func (p *EdgePolicy) SoftCapsMode() string {
+	if p.FastpathPilotSoftCaps == nil {
+		return SoftCapsOff
+	}
+	return *p.FastpathPilotSoftCaps
+}
+
 // AsyncSettle is the policy's async_settle object, four booleans the
 // publishing Python process reads from its settings and its async-settle
 // runtime when it signs (docs/design/fast-admission-e2-g15-async.md section
-// 3.4), and the optional admission_workspaces. Each boolean is required
-// inside the object; no other member is allowed. The edge's decide pipeline
-// reads them (edge/decide.go, G15c).
+// 3.4). The four booleans are required. Only admission_workspaces,
+// admission_excluded_workspaces, edge_tickets, edge_ticket_workspaces,
+// edge_leased and overlap_workspaces may also appear, as optional members.
+// The edge's decide pipeline reads them (edge/decide.go, G15c).
 type AsyncSettle struct {
 	// AdmissionEnabled is settings.async_settle_admission_enabled.
 	AdmissionEnabled bool `json:"admission_enabled"`
@@ -191,6 +262,9 @@ type AsyncSettle struct {
 	// (docs/design/fast-admission-e2-g15-async.md section 4.5): Python
 	// answers a workspace it names as with admission off, so the edge
 	// composes that answer. Absent excludes none. Admits reads it.
+	// With fastpath_pilot_all and no AdmissionWorkspaces it is Python's
+	// reserved list (docs/design/fast-admission-widening.md section 9.1):
+	// workspaces outside admission; edge tickets can cover the others.
 	AdmissionExcludedWorkspaces *[]string `json:"admission_excluded_workspaces,omitempty"`
 	// TicketAuthority is whether the publisher holds a ticket signer, an
 	// authority epoch of at least 1 and a non-empty journal region.
@@ -201,6 +275,40 @@ type AsyncSettle struct {
 	// EdgeDecide is fastpath_edge_decide_async: whether the edge may answer
 	// an async-v1 authorize itself.
 	EdgeDecide bool `json:"edge_decide"`
+	// DecideRoute says Python supports non-streamed decide tickets.
+	DecideRoute *bool `json:"decide_route,omitempty"`
+	// EdgeTickets is optional, present only when true (absent when off,
+	// never false): Python's sign-only route is up
+	// (POST /internal/fastpath/async-ticket), so the edge answers an
+	// async-v1 authorize of a workspace Python's admission covers itself
+	// and asks Python for the signed settlement ticket while its own
+	// commit is in flight (docs/design/fast-admission-e2-g15-async.md,
+	// the edge tickets section). Present only with AdmissionEnabled.
+	// Tickets reads it.
+	EdgeTickets *bool `json:"edge_tickets,omitempty"`
+	// EdgeTicketWorkspaces is optional: the workspaces EdgeTickets covers,
+	// sorted and unique, 1 to maxAdmissionWorkspaces of them, present only
+	// with EdgeTickets. Absent with EdgeTickets is every workspace Admits
+	// covers. Tickets reads it.
+	EdgeTicketWorkspaces *[]string `json:"edge_ticket_workspaces,omitempty"`
+	// EdgeLeased is optional, present only when true (absent when off,
+	// never false): settings.fastpath_edge_async_leased, the edge's switch
+	// for answering an async-v1 authorize it leases itself in a workspace
+	// Python's admission covers (docs/design/fast-admission-e2-g15-async.md,
+	// the leased answers section). Python answers a leased authorization as
+	// with admission off unless its workspace is on the overlap list
+	// (Settings.async_settle_admits_request with leased=True), so the edge
+	// composes that answer for such a request and answers it once its own
+	// lease holds. Present only with AdmissionEnabled. AdmitsLeased reads it.
+	EdgeLeased *bool `json:"edge_leased,omitempty"`
+	// OverlapWorkspaces is optional: the workspaces on
+	// settings.async_settle_fastpath_overlap_workspaces that Admits covers,
+	// whose leased authorizations Python still tickets, sorted and unique, 1
+	// to maxAdmissionWorkspaces of them, present only with EdgeLeased and
+	// at least one, within AdmissionWorkspaces when that is present and
+	// never in AdmissionExcludedWorkspaces, so each answer has one encoding.
+	// AdmitsLeased reads it.
+	OverlapWorkspaces *[]string `json:"overlap_workspaces,omitempty"`
 }
 
 // maxAdmissionWorkspaces bounds admission_workspaces as
@@ -212,7 +320,7 @@ const maxAdmissionWorkspaces = 32
 // admission_workspaces absent or naming it, and admission_excluded_workspaces
 // not naming it. Python answers a request it does not cover exactly as with
 // admission off (shape A or B, no ticket), which the edge composes; one it
-// covers is Python's to ticket.
+// covers needs Python to sign its ticket, optionally through edge tickets.
 func (a *AsyncSettle) Admits(workspace string) bool {
 	if !a.AdmissionEnabled {
 		return false
@@ -223,13 +331,75 @@ func (a *AsyncSettle) Admits(workspace string) bool {
 	return a.AdmissionWorkspaces == nil || slices.Contains(*a.AdmissionWorkspaces, workspace)
 }
 
+// Tickets is whether the edge answers the workspace's async-v1 authorize
+// itself and asks Python for the ticket: EdgeTickets on, the workspace one
+// Python's admission covers (Admits), and EdgeTicketWorkspaces absent or
+// naming it. A covered workspace it does not name stays Python's to answer.
+func (a *AsyncSettle) Tickets(workspace string) bool {
+	if a.EdgeTickets == nil || !*a.EdgeTickets || !a.Admits(workspace) {
+		return false
+	}
+	return a.EdgeTicketWorkspaces == nil || slices.Contains(*a.EdgeTicketWorkspaces, workspace)
+}
+
+// AdmitsLeased is whether Python's async admission covers an async-v1
+// authorize of the workspace that the pilot leased, so that Python's answer
+// to it carries a ticket (Settings.async_settle_admits_request with
+// leased=True): Admits, and, with EdgeLeased on, OverlapWorkspaces naming
+// the workspace. Without EdgeLeased the policy does not say, and
+// AdmitsLeased is Admits: the edge treats every covered workspace's request
+// as one Python tickets and passes it, as before the member. With it, a
+// covered workspace off the overlap list is answered as with admission off
+// once leased, which the edge composes for a request it leases itself.
+func (a *AsyncSettle) AdmitsLeased(workspace string) bool {
+	if !a.Admits(workspace) {
+		return false
+	}
+	if a.EdgeLeased == nil || !*a.EdgeLeased {
+		return true
+	}
+	return a.OverlapWorkspaces != nil && slices.Contains(*a.OverlapWorkspaces, workspace)
+}
+
+// SupportsDecide is Python's published permission for decide tickets.
+func (a *AsyncSettle) SupportsDecide() bool {
+	return a != nil && a.DecideRoute != nil && *a.DecideRoute
+}
+
 func (a *AsyncSettle) validate() error {
+	if a.DecideRoute != nil && !*a.DecideRoute {
+		return errors.New("async_settle.decide_route is absent when off, never false")
+	}
+	if a.EdgeTickets != nil {
+		if !*a.EdgeTickets {
+			return errors.New("async_settle.edge_tickets is absent when off, never false")
+		}
+		if !a.AdmissionEnabled {
+			return errors.New("async_settle.edge_tickets requires admission_enabled")
+		}
+	}
+	if a.EdgeTicketWorkspaces != nil && a.EdgeTickets == nil {
+		return errors.New("async_settle.edge_ticket_workspaces requires edge_tickets")
+	}
+	if a.EdgeLeased != nil {
+		if !*a.EdgeLeased {
+			return errors.New("async_settle.edge_leased is absent when off, never false")
+		}
+		if !a.AdmissionEnabled {
+			return errors.New("async_settle.edge_leased requires admission_enabled")
+		}
+	}
+	if a.OverlapWorkspaces != nil && a.EdgeLeased == nil {
+		return errors.New("async_settle.overlap_workspaces requires edge_leased")
+	}
 	for _, member := range []struct {
 		name string
 		set  *[]string
 	}{
 		{"admission_workspaces", a.AdmissionWorkspaces},
 		{"admission_excluded_workspaces", a.AdmissionExcludedWorkspaces},
+		{"edge_ticket_workspaces", a.EdgeTicketWorkspaces},
+		{"overlap_workspaces", a.OverlapWorkspaces},
 	} {
 		w := member.set
 		if w == nil {
@@ -255,6 +425,18 @@ func (a *AsyncSettle) validate() error {
 		for _, value := range *x {
 			if !slices.Contains(*w, value) {
 				return errors.New("async_settle.admission_excluded_workspaces must be within admission_workspaces")
+			}
+		}
+	}
+	// And an overlap workspace is one Admits covers: within
+	// admission_workspaces when that is present, and never excluded.
+	if o := a.OverlapWorkspaces; o != nil {
+		for _, value := range *o {
+			if w := a.AdmissionWorkspaces; w != nil && !slices.Contains(*w, value) {
+				return errors.New("async_settle.overlap_workspaces must be within admission_workspaces")
+			}
+			if x := a.AdmissionExcludedWorkspaces; x != nil && slices.Contains(*x, value) {
+				return errors.New("async_settle.overlap_workspaces must be outside admission_excluded_workspaces")
 			}
 		}
 	}
@@ -359,6 +541,15 @@ func (p *EdgePolicy) validate() error {
 	}
 	if m := p.FastpathPilotKeyWindows; m != nil && *m != KeyWindowsAlert && *m != KeyWindowsEnforce {
 		return errors.New("fastpath_pilot_key_windows")
+	}
+	if m := p.FastpathPilotStrictKeys; m != nil && *m != StrictKeysShadow && *m != StrictKeysEnforce {
+		return errors.New("fastpath_pilot_strict_keys")
+	}
+	if m := p.FastpathPilotSoftCaps; m != nil && *m != SoftCapsShadow && *m != SoftCapsEnforce {
+		return errors.New("fastpath_pilot_soft_caps")
+	}
+	if s := p.FastpathEdgeHostedDecide; s != nil && !*s {
+		return errors.New("fastpath_edge_hosted_decide is absent when off, never false")
 	}
 	if s := p.FastpathEdgeStreams; s != nil && !*s {
 		return errors.New("fastpath_edge_streams is absent when off, never false")

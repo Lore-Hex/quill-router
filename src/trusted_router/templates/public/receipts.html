@@ -124,6 +124,20 @@ const claims = await verifyReceipt(compactReceipt, {
   <p style="margin-top:12px">A failed attested candidate never lends its tier to the fallback that actually serves the response — the tier always describes the connection your bytes used.</p>
 </section>
 
+<section class="status-section" style="margin-top:48px" id="provider-evidence">
+  <h2>Verify the provider's evidence yourself</h2>
+  <p>By default, a receipt gives you the gateway's signed verdict. The attestation for the receipt signing key is the <em>gateway's</em>, not the provider's. To request the provider's evidence as well, send both headers:</p>
+  <pre><code>X-Inference-Receipt: &lt;fresh caller nonce&gt;
+X-Upstream-Attestation: true</code></pre>
+  <p>On a gateway that supports stapling, a public Tinfoil route can return its SEV-SNP report and signed release measurement. A public Chutes E2E route can return its signed TDX and GPU evidence bound to the gateway's challenge and the encryption key used for that attempt. Pin the desired provider and disable fallback if you require a specific route. This header alone does not enforce routing.</p>
+  <ol>
+    <li>Verify the gateway receipt as above, including the nonce, actual provider, policy and verification time. Require the signed <code>upstream.evidence_sha256</code> claim.</li>
+    <li>Read <code>upstream_attestation</code> from the response JSON, or from the terminal receipt event for streaming. Compare the SHA-256 of its base64url-decoded bytes with the signed digest.</li>
+    <li>Run the <a href="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/design/signed-receipts-wire-format.md#provider-evidence-opt-in-receipt-extension">provider evidence verifier</a> to check the hardware report, workload measurement and key binding. This step may contact hardware endorsement services.</li>
+  </ol>
+  <p>If evidence is required, reject a missing attachment, a mismatch or a failed hardware check. Do not substitute a newly fetched report. A staple lets you check which provider workload and key were attested; the gateway still vouches for sending this exchange there. The provider does not sign your prompt or output.</p>
+</section>
+
 <section class="status-section" style="margin-top:48px" id="attestation">
   <div class="status-section-head">
     <div>

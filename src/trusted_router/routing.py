@@ -20,6 +20,7 @@ from trusted_router.catalog import (
     FUSION_MODEL_ID,
     MAPREDUCE_MODEL_ID,
     META_MODEL_IDS,
+    MODEL_ENDPOINTS,
     MODELS,
     PRIVACY_TIER_ALIASES,
     PRIVACY_TIER_TRUSTED,
@@ -35,13 +36,13 @@ from trusted_router.catalog import (
     TRUSTED_MODEL_ID,
     TRUSTED_PROVIDER_ORDER,
     US_PROVIDER_ONLY_MODEL_IDS,
-    ZDR_MODEL_ID,
     Model,
     ModelEndpoint,
     auto_candidate_models,
     endpoint_meets_privacy_requirement,
     endpoint_stores_content,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
 )
 from trusted_router.catalog_capabilities import union_supported_parameters
@@ -50,7 +51,8 @@ from trusted_router.catalog_energy import GREEN_MODEL_ID, renewable_provider_slu
 from trusted_router.config import Settings, get_settings
 from trusted_router.errors import api_error
 from trusted_router.image_generation import IMAGE_MODEL_ID_SET
-from trusted_router.model_aliases import canonical_router_model_id
+from trusted_router.model_aliases import canonical_router_model_id, names_router_model
+from trusted_router.model_ranking import workload_ranks
 from trusted_router.provider_ranking import measured_provider_rank
 from trusted_router.routing_state import Thresholds, parse_thresholds
 from trusted_router.speech import SPEECH_MODELS
@@ -90,6 +92,9 @@ class RoutePreferences:
     max_completion_price_microdollars_per_million_tokens: int | None = None
     preferred_max_latency: Thresholds = ()
     preferred_min_throughput: Thresholds = ()
+    # Gateway estimates, never accepted as provider options from a caller.
+    estimated_input_tokens: int | None = None
+    estimated_output_tokens: int = 512
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,11 +226,16 @@ _VARIANT_SUFFIXES: dict[str, tuple[str, str]] = {
 }
 
 
-# Cloudflare AI Gateway unified billing is not covered by startup credits.
-# Keep it behind healthy/unknown prepaid hosts (ranks < 1_500), but ahead of
-# degraded hosts (>= 2_000) when its own health permits. This is a floor, never
-# a promotion of a degraded route. BYOK and explicit order/sort stay unchanged.
-_PREPAID_PROVIDER_MIN_RANK = {"cloudflare-workers-ai": 1_500}
+# Default commercial preferences, behind healthy/unknown prepaid hosts but
+# ahead of degraded hosts (>= 2_000) when their own health permits. These are
+# floors, never promotions of degraded routes. BYOK and explicit order/sort
+# stay unchanged, as do the requested model and privacy requirements.
+_PREPAID_PROVIDER_MIN_RANK = {
+    # Unified billing is not covered by startup credits.
+    "cloudflare-workers-ai": 1_500,
+    # Operator policy: prefer other eligible hosts; retain Venice as fallback.
+    "venice": 1_600,
+}
 
 # Narrow, evidence-backed exceptions to the global provider preference. These
 # affect only default routing; caller-supplied provider.order/sort still wins.
@@ -271,7 +281,7 @@ def chat_route_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support chat completions: {model_id}",
@@ -332,7 +342,7 @@ def chat_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_chat:
+        if model is None or not model.supports_chat or model.supports_rerank:
             raise _unsupported_model_error(model_id, model, decide=decide)
         for endpoint in endpoints_for_model(model.id):
             if endpoint.id in seen:
@@ -402,7 +412,7 @@ def catalog_endpoint_candidates(
     `supports_chat`; the OpenRouter-compatible endpoint catalog should be able
     to describe any served model while still honoring provider filters.
     """
-    if model.internal_only:
+    if not is_publicly_listed(model):
         return []
     candidates = [(model, endpoint) for endpoint in endpoints_for_model(model.id)]
     candidates = _filter_candidates_soft_data_collection(
@@ -456,6 +466,15 @@ def routing_pool_discovery(
       naming that model directly.
       With provider.require_parameters: true, a request sending a published
       parameter keeps every model in the pool.
+    - A capability-required parameter (tools, tool_choice, response_format,
+      structured_outputs) is published when any pool route can serve it both
+      with and without require_parameters, by the tests routing applies to the
+      pool's models (_takes_capability_parameters and the require_parameters
+      filter).
+      Routing never sends one to a route the catalog says lacks it, whatever
+      require_parameters says (CAPABILITY_REQUIRED_PARAMETERS), so a tools
+      request reaches only the pool's tool-calling routes, as an image
+      request reaches only routes that take images.
     - An input modality is published when any of the pool's routes accepts it.
       Routing always keeps only routes whose own input_modalities cover the
       request's (endpoint_supports_input_modalities), so an image request
@@ -464,20 +483,46 @@ def routing_pool_discovery(
     routes_by_model: dict[str, list[ModelEndpoint]] = {}
     named: set[str] = set()
     modalities: dict[str, None] = {}
-    for model, endpoint in routing_pool_routes(model_id, settings or _app_settings()):
+    pool_routes = routing_pool_routes(model_id, settings or _app_settings())
+    # As _requested_model_ids sets it: the models routing chose, not the one named.
+    pool_models = frozenset(model.id for model, _endpoint in pool_routes) - {model_id}
+    declared_by_model: dict[str, frozenset[str]] = {}
+
+    def serves_capability(parameter: str) -> bool:
+        prefs = RoutePreferences(
+            requested_parameters=frozenset({parameter}),
+            capability_parameters=frozenset({parameter}),
+            pool_model_ids=pool_models,
+        )
+        # Both tests, so a listed parameter is served with or without
+        # provider.require_parameters (which also requires the route to name
+        # it: a `tools` declaration does not cover tool_choice there).
+        return any(
+            _endpoint_supports_requested_parameters(endpoint, frozenset({parameter}))
+            and _takes_capability_parameters(model, endpoint, prefs, declared_by_model)
+            for model, endpoint in pool_routes
+        )
+
+    for model, endpoint in pool_routes:
         routes_by_model.setdefault(model.id, []).append(endpoint)
         named.update(endpoint.supported_parameters)
         # Missing route metadata means text only, as in the routing filter.
         modalities.update(dict.fromkeys(endpoint.input_modalities or ("text",)))
     published = [
         parameter
-        for parameter in named
-        if all(
-            any(
-                _endpoint_supports_requested_parameters(route, frozenset({parameter}))
-                for route in routes
+        # A capability can be served on the model's own declaration though no
+        # route names it, so each is tested whether or not a route does.
+        for parameter in (*named, *(name for name in CAPABILITY_REQUIRED_PARAMETERS if name not in named))
+        if (
+            serves_capability(parameter)
+            if parameter in CAPABILITY_REQUIRED_PARAMETERS
+            else all(
+                any(
+                    _endpoint_supports_requested_parameters(route, frozenset({parameter}))
+                    for route in routes
+                )
+                for routes in routes_by_model.values()
             )
-            for routes in routes_by_model.values()
         )
     ]
     return union_supported_parameters(published), tuple(modalities)
@@ -674,13 +719,60 @@ def embeddings_route_endpoint_candidates(
     seen: set[str] = set()
     for model_id in raw_ids:
         model = MODELS.get(model_id)
-        if model is None or not model.supports_embeddings:
+        if model is None or not model.supports_embeddings or model.supports_rerank:
             raise api_error(
                 400,
                 f"Model does not support embeddings: {model_id}",
                 ErrorType.MODEL_NOT_SUPPORTED,
             )
         for endpoint in endpoints_for_model(model.id):
+            if endpoint.id in seen:
+                continue
+            candidates.append((model, endpoint))
+            seen.add(endpoint.id)
+
+    candidates = _filter_candidates_soft_data_collection(
+        candidates, prefs, _apply_endpoint_provider_filters
+    )
+    if not candidates:
+        raise api_error(
+            400,
+            "No route candidates match the requested provider filters",
+            ErrorType.MODEL_NOT_SUPPORTED,
+        )
+    candidates = _sort_endpoint_candidates(candidates, prefs)
+    if not prefs.allow_fallbacks and not defer_no_fallback_selection:
+        return candidates[:1]
+    return candidates
+
+
+def rerank_route_endpoint_candidates(
+    inputs: NormalizedRoutingInputs | dict[str, Any],
+    settings: Settings | None = None,
+    *,
+    defer_no_fallback_selection: bool = False,
+) -> list[tuple[Model, ModelEndpoint]]:
+    """Prepaid input-token routes for enabled rerank providers."""
+    inputs = _coerce_routing_inputs(inputs, settings)
+    raw_ids, prefs = list(inputs.model_ids), inputs.preferences
+    candidates: list[tuple[Model, ModelEndpoint]] = []
+    seen: set[str] = set()
+    for model_id in raw_ids:
+        model = MODELS.get(model_id)
+        if model is None or not model.supports_rerank:
+            raise api_error(
+                400,
+                f"Model does not support rerank: {model_id}",
+                ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        provider = PROVIDERS.get(model.provider)
+        if provider is None or not provider.supports_rerank:
+            raise api_error(
+                400, f"Model does not support rerank: {model_id}", ErrorType.MODEL_NOT_SUPPORTED,
+            )
+        for endpoint in endpoints_for_model(model.id):
+            if endpoint.provider != model.provider or endpoint.usage_type != "Credits":
+                continue
             if endpoint.id in seen:
                 continue
             candidates.append((model, endpoint))
@@ -1124,6 +1216,13 @@ def resolve_model_alias(model_id: str) -> str:
         return ROUTING_MODEL_ALIAS_TARGETS[model_id]
     if model_id in MODELS:
         return model_id
+    resolved = _resolve_bare_or_dated(model_id)
+    if resolved != model_id or "/" in model_id:
+        return resolved
+    return native_model_id_targets().get(model_id, model_id)
+
+
+def _resolve_bare_or_dated(model_id: str) -> str:
     base = _DATED_SNAPSHOT_RE.sub("", model_id)
     for candidate in (model_id, base):
         if candidate in MODELS:
@@ -1132,6 +1231,71 @@ def resolve_model_alias(model_id: str) -> str:
         if prefixed in MODELS:
             return prefixed
     return model_id
+
+
+def native_model_id_target(model_id: str) -> str | None:
+    """The catalog model a request's id names through the native id map, or
+    None when it resolves any other way (or not at all)."""
+    stripped, _overrides = _strip_variant_suffix(model_id)
+    resolved = resolve_model_alias(stripped)
+    if resolved == stripped or native_model_id_targets().get(stripped) != resolved:
+        return None
+    return resolved
+
+
+# The provider whose own model ids are accepted as written, and the undashed
+# date its ids may end with ("claude-haiku-4-5-20251001").
+NATIVE_ID_PROVIDER = "anthropic"
+_NATIVE_DATE_SUFFIX_RE = re.compile(r"-\d{8}$")
+
+
+def native_model_id_targets() -> dict[str, str]:
+    """Anthropic's own model ids, each mapped to the catalog model it names.
+
+    Claude Code and the Anthropic SDKs send Anthropic's ids (`claude-opus-5-5`);
+    catalog ids are vendor-prefixed and dotted (`anthropic/claude-opus-5.5`).
+    The map is read from the catalog, not derived by spelling: a key is the
+    upstream id of a model's direct Anthropic route, so the id the client
+    typed is the id that route sends upstream. A dated upstream id is also
+    reachable by its undated form.
+
+    A closed set by design. The routing snapshot lists these keys beside the
+    alias targets, so the Go evaluator hands such a request to this resolver
+    instead of answering for an id it does not know. A spelling an older rule
+    already resolves is left to that rule, and one that two models claim is
+    left out, as is an internal-only model.
+    """
+    exact: dict[str, set[str]] = {}
+    undated: dict[str, set[str]] = {}
+    for endpoint in MODEL_ENDPOINTS.values():
+        if endpoint.provider != NATIVE_ID_PROVIDER:
+            continue
+        model = MODELS.get(endpoint.model_id)
+        native = endpoint.upstream_id
+        if model is None or not model.supports_messages or not native or "/" in native:
+            continue
+        # A model with its own admission rule is asked for by its catalog id,
+        # which is the spelling that rule reads.
+        if model.internal_only or names_router_model(model.id):
+            continue
+        exact.setdefault(native, set()).add(endpoint.model_id)
+        base = _NATIVE_DATE_SUFFIX_RE.sub("", native)
+        if base != native:
+            undated.setdefault(base, set()).add(endpoint.model_id)
+    out: dict[str, str] = {}
+    for spellings in (undated, exact):  # an exact id outranks an undated form
+        for spelling, model_ids in spellings.items():
+            if len(model_ids) != 1:
+                out.pop(spelling, None)
+                continue
+            out[spelling] = next(iter(model_ids))
+    return {
+        spelling: model_id
+        for spelling, model_id in sorted(out.items())
+        if canonical_router_model_id(spelling) == spelling
+        and spelling not in ROUTING_MODEL_ALIAS_TARGETS
+        and _resolve_bare_or_dated(spelling) == spelling
+    }
 
 
 def _requested_model_ids(
@@ -1177,11 +1341,9 @@ def _requested_model_ids(
             requirements = set(overrides.get("privacy_requirements", ()))
             requirements.add(enforced_privacy_tier)
             overrides["privacy_requirements"] = frozenset(requirements)
-        if stripped == ZDR_MODEL_ID:
-            overrides["order"] = (
-                "anthropic,openai,google-vertex,google-ai-studio,tinfoil,venice,phala,nextbit-eu"
-            )
-        elif stripped == E2E_MODEL_ID:
+        # ZDR uses the normal host ranking inside its privacy-filtered pool.
+        # An implicit order would override both commercial floors and user pins.
+        if stripped == E2E_MODEL_ID:
             overrides["order"] = "tinfoil,phala"
         elif stripped == TRUSTED_MODEL_ID:
             overrides["order"] = ",".join(TRUSTED_PROVIDER_ORDER)
@@ -1512,20 +1674,40 @@ def _sort_endpoint_candidates(
     for model, _endpoint in candidates:
         model_order.setdefault(model.id, len(model_order))
 
-    def key(item: tuple[int, tuple[Model, ModelEndpoint]]) -> tuple[int, int, int, int]:
+    # Only compare a lab's own route with independent hosts of the same model.
+    # Open-weight models served solely by third parties keep their existing order.
+    direct_lab_models = {
+        model.id for model, endpoint in candidates
+        if endpoint.provider in {"anthropic", "openai"}
+        and model.id.startswith(endpoint.provider + "/")
+    }
+
+    model_evidence = {
+        model_id: workload_ranks(
+            model_id, prefs.estimated_input_tokens, prefs.estimated_output_tokens,
+        ) for model_id in {model.id for model, _endpoint in candidates if model.supports_chat}
+    }
+
+    def key(item: tuple[int, tuple[Model, ModelEndpoint]]) -> tuple[int, ...]:
         original_index, (model, endpoint) = item
         order_rank = provider_order.get(endpoint.provider, len(provider_order))
         # Provider preference ranks endpoints within each requested model. It
         # must not reorder the caller's model fallback chain. The only explicit
         # opt-out is OpenRouter's global sort partition.
         model_rank = model_order[model.id] if prefs.sort_partition == "model" else 0
+        health = privacy = independent_host = uncertain = 0
         if prefs.sort == "price":
             sort_rank = (
                 endpoint.prompt_price_microdollars_per_million_tokens
                 + endpoint.completion_price_microdollars_per_million_tokens
             )
         elif prefs.sort in {"latency", "throughput"}:
-            sort_rank = measured_provider_rank(endpoint.provider, prefs.sort)
+            if model.supports_chat:
+                health = int(measured_provider_rank(endpoint.provider, prefs.sort) >= 1_000)
+            sort_rank = (
+                model_evidence[model.id].get(prefs.sort, {}).get(endpoint.provider, 1_000)
+                if model.supports_chat else measured_provider_rank(endpoint.provider, prefs.sort)
+            )
         else:
             # Default: reliability-informed preference (Phase 4), catalog order
             # preserved within a tier via the original_index tiebreaker below.
@@ -1540,7 +1722,23 @@ def _sort_endpoint_candidates(
                     default_rank, _PREPAID_PROVIDER_MIN_RANK.get(endpoint.provider, default_rank)
                 )
             sort_rank = model_preference.get(endpoint.provider, default_rank)
-        return model_rank, order_rank, sort_rank, original_index
+            if model.supports_chat:
+                # Availability and explicit host exceptions remain independent
+                # of speed. A fast result on another model is never a speed prior.
+                health = sort_rank if sort_rank < 0 or sort_rank >= 1_000 else 0
+                bands = model_evidence[model.id].get("default", {})
+                sort_rank = bands.get(endpoint.provider, 0)
+                privacy = int(not endpoint_meets_privacy_requirement(
+                    endpoint, PRIVACY_TIER_ZERO_RETENTION,
+                ))
+                if model.id in direct_lab_models:
+                    independent_host = int(not (
+                        endpoint.provider in {"amazon-bedrock", "google-vertex"}
+                        and privacy == 0
+                    ))
+                uncertain = int(endpoint.provider not in bands)
+        return (model_rank, order_rank, health, sort_rank, privacy,
+                independent_host, uncertain, original_index)
 
     return [candidate for _, candidate in sorted(with_index, key=key)]
 

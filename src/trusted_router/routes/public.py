@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlparse
 
 import httpx
 from email_validator import EmailNotValidError, validate_email
@@ -35,6 +35,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from trusted_router.acquisition import (
+    email_domain,
     exchange_site_campaign,
     exchange_site_touch,
     log_browser_funnel_event,
@@ -129,6 +130,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    trust_host_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -143,6 +145,10 @@ from trusted_router.mcp_metadata import (
     MCP_SERVER_TITLE,
 )
 from trusted_router.og import OG_PNG_PATH
+from trusted_router.operational_analytics import (
+    is_analytics_unavailable,
+    log_analytics_unavailable,
+)
 from trusted_router.operational_analytics_freshness import (
     ANALYTICS_STATUS_KEY,
     REASON_UNREACHABLE,
@@ -154,6 +160,7 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
+from trusted_router.provider_reliability import public_failure_label
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
@@ -165,9 +172,9 @@ from trusted_router.receipt_keys import (
 )
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
+from trusted_router.routes.notes import register_notes
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service
-from trusted_router.services.ops_chat import OpsChatSupportMessage, fanout_support_message
 from trusted_router.services.reserved_tokens import (
     ReservationRequest,
     create_reservation_checkout,
@@ -185,6 +192,7 @@ from trusted_router.services.trust_release import (
 )
 from trusted_router.storage import STORE
 from trusted_router.storage_models import (
+    ProviderBenchmarkSample,
     ReceiptKey,
     SyntheticProbeSample,
     SyntheticRollup,
@@ -246,6 +254,10 @@ LEADERBOARD_RESPONSE_CACHE_SECONDS = 60
 LEADERBOARD_RESPONSE_STALE_SECONDS = 600
 VIDEO_LEADERBOARD_SAMPLE_LIMIT = 5_000
 VIDEO_LEADERBOARD_RECENT_WINDOW_MINUTES = 30 * 24 * 60
+# One bounded analytics read per instance per ten minutes at most. The hourly
+# price refresh is the only intended reader and checks generated_at itself.
+UNSERVED_ROUTES_CACHE_SECONDS = 600
+UNSERVED_ROUTES_STALE_SECONDS = 1_800
 CHOOSE_PAGE_CACHE_SECONDS = 300
 CHOOSE_PAGE_STALE_SECONDS = 86_400
 CHOOSE_CATALOG_CACHE_SECONDS = 300
@@ -301,15 +313,35 @@ class _CachedStaticFiles(StaticFiles):
     GET and HEAD requests use the in-memory copy.
 
     Browser caches keep unversioned paths for one day while Cloud CDN keeps a
-    shared copy for seven. Explicit ``?v=`` URLs are immutable for one year.
+    shared copy for seven. A ``?v=`` URL is immutable for one year when the
+    token is one this process produces itself: its release (the pages'
+    ``static_version``), the auth pages' stylesheet fingerprint, or the
+    homepage asset fingerprint. A token of one of those shapes that this
+    process did not produce is answered ``no-store``: during a deploy the
+    control service (which renders /console and /auth pages and stamps its
+    tokens into asset URLs) and the public service (which serves /static) run
+    different releases for a while, and an immutable answer then would let
+    Cloud CDN keep one release's bytes under another release's URL for a year.
+    Any other ``?v=`` (a hand-written number in a static page) keeps the
+    immutable answer.
     """
 
     _SHARED_MAX_AGE = 7 * 86_400
     _VERSIONED_MAX_AGE = 365 * 86_400
+    # Shapes of the generated tokens: a release (7 hex on GCP, `git rev-parse
+    # --short` on AWS and Azure, so the running release's own length is added
+    # below), the 12-hex homepage fingerprint and the 16-hex auth stylesheet
+    # fingerprint.
+    _GENERATED_LENGTHS = frozenset({7, 12, 16})
 
-    def __init__(self, *args: Any, max_age: int = 86_400, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, max_age: int = 86_400, release: str | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._max_age = max_age
+        # A local build has no release to compare against (its pages use a
+        # file-mtime version), so every ?v= URL stays immutable there.
+        self._release = release if release and release != "local" else None
         self._asset_bytes: dict[str, bytes] = {}
         for directory in self.all_directories:
             root = Path(directory).resolve()
@@ -324,13 +356,36 @@ class _CachedStaticFiles(StaticFiles):
                     }
                     _STATIC_ASSET_BYTES_BY_ROOT[root_key] = cached
             self._asset_bytes.update(cached)
+        # The tokens this process's pages put in ?v=, computed at startup so a
+        # request never reads container files for them.
+        self._own_tokens: frozenset[str] = frozenset()
+        self._generated = re.compile(r"[0-9a-f]{7}|[0-9a-f]{12}|[0-9a-f]{16}")
+        if self._release is not None:
+            from trusted_router.homepage import homepage_assets_version
+            from trusted_router.views import _auth_styles_version
+
+            self._own_tokens = frozenset(
+                {self._release, _auth_styles_version(), homepage_assets_version()}
+            )
+            lengths = sorted(self._GENERATED_LENGTHS | {len(self._release)})
+            self._generated = re.compile("|".join(f"[0-9a-f]{{{n}}}" for n in lengths))
 
     def _cache_control(self, scope: Scope) -> str:
         query = scope.get("query_string", b"")
-        versioned = any(
-            field.partition(b"=")[0] == b"v" for field in query.split(b"&") if field
-        )
-        if versioned:
+        versions = [
+            value
+            for name, _sep, value in (field.partition(b"=") for field in query.split(b"&") if field)
+            if name == b"v"
+        ]
+        if versions:
+            if self._release is not None:
+                for raw in versions:
+                    value = unquote_to_bytes(raw).decode("utf-8", "replace")
+                    foreign_generated = (
+                        not value or self._generated.fullmatch(value) is not None
+                    ) and value not in self._own_tokens
+                    if foreign_generated:
+                        return "no-store"
             return f"public, max-age={self._VERSIONED_MAX_AGE}, immutable"
         return (
             f"public, max-age={self._max_age}, s-maxage={self._SHARED_MAX_AGE}, "
@@ -577,30 +632,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,
@@ -622,6 +657,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         sent = get_email_service(settings).send(
             EmailMessage(
                 to=recipient,
+                reply_to=email,
                 subject=subject,
                 text_body=text_body,
                 mail_class="partner_inquiry",
@@ -662,7 +698,9 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     return ok
 
 
-async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONResponse:
+async def _handle_support_inquiry(
+    settings: Settings, request: Request, *, verified_account_email: str | None = None,
+) -> JSONResponse:
     """Send support mail without logging submitted free text or identity fields."""
     try:
         payload = await request.json()
@@ -699,6 +737,8 @@ async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONR
 
     text_body = (
         "New TrustedRouter support request\n\n"
+        f"Verified account email: {verified_account_email or '(not verified for this request)'}\n\n"
+        "Submitted contact details:\n"
         f"Category:   {category_label}\n"
         f"Name:       {name}\n"
         f"Email:      {email}\n"
@@ -740,35 +780,6 @@ async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONR
         return JSONResponse(
             {"ok": False, "error": "delivery_unavailable"},
             status_code=503,
-        )
-
-    ops_message = OpsChatSupportMessage(
-        message_id=f"support:{uuid.uuid4().hex}",
-        name=name,
-        email=email,
-        subject=f"{category_label}: {subject}",
-        message=(f"Request ID: {request_id}\n\n{message}" if request_id else message),
-    )
-    try:
-        fanout = await fanout_support_message(settings, ops_message)
-    except Exception:  # noqa: BLE001 - email delivery remains authoritative
-        fanout = None
-        log.exception(
-            "support_inquiry.ops_fanout_exception category=%s",
-            category,
-        )
-    if fanout is not None and fanout.configured and fanout.accepted == 0:
-        log.error(
-            "support_inquiry.ops_fanout_failed configured=%d category=%s",
-            fanout.configured,
-            category,
-        )
-    elif fanout is not None and fanout.accepted < fanout.configured:
-        log.warning(
-            "support_inquiry.ops_fanout_partial accepted=%d configured=%d category=%s",
-            fanout.accepted,
-            fanout.configured,
-            category,
         )
 
     log.info(
@@ -948,6 +959,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
     if not sent:
         log.error("enterprise_brief.delivery_unavailable")
         return error("delivery_unavailable", 503)
+    requester_domain = email_domain(email)
     if exchange_origin is not None:
         if payload.get("tracking_disabled") is not True:
             try:
@@ -962,12 +974,10 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                 referrer_host=referrer_host if isinstance(referrer_host, str) else None,
                 page_path=page_path if isinstance(page_path, str) else "/",
             )
-            if visitor_id:
-                log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id)
-            else:
-                log_exchange_site_funnel_event(request, event, touch)
-    else:
-        log_browser_funnel_event(request, event)
+            log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id,
+                                         properties={"requester_domain": requester_domain})
+    elif payload.get("tracking_disabled") is not True:
+        log_browser_funnel_event(request, event, requester_domain=requester_domain)
     return FileResponse(
         asset,
         media_type=media_type,
@@ -1071,8 +1081,45 @@ def register_public_action_routes(app: FastAPI, settings: Settings) -> None:
         return await _handle_enterprise_brief_preflight(request)
 
 
+def register_control_plane_evidence(app: FastAPI, settings: Settings) -> None:
+    @app.get("/trust/control-plane.json")
+    def trust_control_plane() -> JSONResponse:
+        """What commit THIS control plane is running.
+
+        The enclave release records answer "which gateway build is serving".
+        Nothing answered the same question about the control plane, and two of
+        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
+        and Azure "azure", both constants, so every deploy reported the same
+        string and a fresh plane was indistinguishable from a stale one. That
+        is why Azure ran for an unknown length of time on a deploy script that
+        could no longer deploy it, with nothing able to notice.
+
+        Deliberately per-plane and unauthenticated: the staleness check reads
+        this from outside, the same way the trust-drift check reads
+        attestations, so it measures what is SERVING rather than what some
+        deploy job believed it shipped.
+        """
+        return JSONResponse(
+            {
+                # trusted_domain is what already differs per plane
+                # (trustedrouter.com / aws. / azure.), so it identifies the
+                # plane without adding a setting that could be set wrong.
+                "plane": settings.trusted_domain,
+                "release": settings.release,
+                "api_base_url": settings.api_base_url,
+            },
+            headers={"cache-control": "no-store",
+                     "link": f'<{canonical_public_url(settings, "/trust/control-plane.json")}>; rel="canonical"'},
+        )
+
+
 def register_public_routes(app: FastAPI, settings: Settings) -> None:
-    app.mount("/static", _CachedStaticFiles(directory=STATIC_DIR), name="static")
+    register_notes(app)
+    app.mount(
+        "/static",
+        _CachedStaticFiles(directory=STATIC_DIR, release=settings.release),
+        name="static",
+    )
     trust_release_resolver = TrustReleaseResolver(settings)
     # One resolver per plane. The control plane mirrors three independently
     # published records rather than authoring two of them from its own config.
@@ -1141,7 +1188,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def trust_response_status(status: str) -> int:
         return 200 if status in {"live", "embedded"} else 503
 
-    async def trust_page_response(*, public_domain: str, api_base_url: str) -> HTMLResponse:
+    async def trust_page_response(
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
+    ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
         The page takes the cache policy of its least cacheable record: a stale
@@ -1149,12 +1198,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         /trust/aws-release.json or /trust/azure-release.json. Its HTTP status
         and x-trustedrouter-release-status are the GCP record's.
         """
-        release = await resolved_trust_release()
-        aws, aws_status = await _plane_record(
-            aws_release_resolver, embedded_aws_metadata, aws_release
-        )
-        azure, azure_status = await _plane_record(
-            azure_release_resolver, embedded_azure_metadata, azure_release
+        # Three independent records, each possibly a network fetch on a cache
+        # miss: resolve them concurrently, not one after another.
+        release, (aws, aws_status), (azure, azure_status) = await asyncio.gather(
+            resolved_trust_release(),
+            _plane_record(aws_release_resolver, embedded_aws_metadata, aws_release),
+            _plane_record(azure_release_resolver, embedded_azure_metadata, azure_release),
         )
         headers = trust_response_headers(release.status)
         if {aws_status, azure_status} - {"live", "embedded"}:
@@ -1170,6 +1219,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1291,13 +1341,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def legacy_api_reference() -> RedirectResponse:
         return RedirectResponse(url="/api/reference", status_code=301)
 
+    for base in (
+        "/api/docs",
+        "/docs/api",
+        "/docs/api-reference",
+        "/api-docs",
+        "/api-reference",
+        "/reference",
+        "/swagger",
+        "/docs/reference",
+    ):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_api_reference
+            )
+
+    def legacy_openapi_spec() -> RedirectResponse:
+        return RedirectResponse(url="/openapi.json", status_code=301)
+
+    for base in ("/docs/openapi", "/openapi.yaml"):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_openapi_spec
+            )
+
     @public_html_route("/", include_slash=False)
     async def dashboard(request: Request, background_tasks: BackgroundTasks) -> Any:
         hostname = request_hostname(request)
         domain = request_control_domain(request, settings)
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
-            return await trust_page_response(public_domain=domain, api_base_url=api_base_url)
+            return await trust_page_response(
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=trust_host_signin_origin(settings, hostname),
+            )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
                 settings,
@@ -1327,7 +1405,28 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
+            signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
         )
+
+    @public_html_route("/claude-vs-chatgpt")
+    def seo_claude_vs_chatgpt() -> str:
+        return public_page_html(settings, "claude-vs-chatgpt")
+
+    @public_html_route("/gpt-vs-gemini")
+    def seo_gpt_vs_gemini() -> str:
+        return public_page_html(settings, "gpt-vs-gemini")
+
+    @public_html_route("/gemini-vs-claude")
+    def seo_gemini_vs_claude() -> str:
+        return public_page_html(settings, "gemini-vs-claude")
+
+    @public_html_route("/best-llm-for-coding")
+    def seo_best_llm_for_coding() -> str:
+        return public_page_html(settings, "best-llm-for-coding")
+
+    @public_html_route("/coding-agent-api-keys")
+    def seo_coding_agent_api_keys() -> str:
+        return public_page_html(settings, "coding-agent-api-keys")
 
     @public_html_route("/compare/openrouter")
     def compare_openrouter() -> HTMLResponse:
@@ -1355,6 +1454,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def migrate_from_openrouter() -> str:
         return public_page_html(settings, "docs/migrate-from-openrouter")
 
+    @public_html_route("/docs/migrate-from-openai")
+    def migrate_from_openai() -> str:
+        return public_page_html(settings, "docs/migrate-from-openai")
+
     @public_html_route("/docs/agent-setup")
     def agent_setup() -> str:
         return public_page_html(settings, "docs/agent-setup")
@@ -1362,6 +1465,48 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/tagging")
     def tagging_docs() -> str:
         return public_page_html(settings, "docs/tagging")
+
+    @public_html_route("/docs/byok")
+    def byok_docs_page() -> str:
+        return public_page_html(settings, "docs/byok")
+
+    @public_html_route("/who-can-see-your-data")
+    def who_can_see_your_data() -> str:
+        return public_page_html(settings, "who-can-see-your-data")
+
+    @public_html_route("/docs/claude-code")
+    def claude_code_docs() -> str:
+        return public_page_html(settings, "docs/claude-code")
+
+    @public_html_route("/docs/opencode")
+    def opencode_docs() -> str:
+        return public_page_html(settings, "docs/opencode")
+
+    @public_html_route("/docs/opencode-deepseek")
+    def opencode_deepseek_docs() -> str:
+        return public_page_html(settings, "docs/opencode-deepseek")
+
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
+    @public_html_route("/docs/cut-llm-api-costs")
+    def cut_llm_api_costs_docs() -> str:
+        return public_page_html(settings, "docs/cut-llm-api-costs")
+
+    @public_html_route("/llm-gateway-pricing")
+    def llm_gateway_pricing() -> str:
+        return public_page_html(settings, "llm-gateway-pricing")
+
+    @public_html_route("/docs/simple-start")
+    def simple_start_docs() -> str:
+        return public_page_html(settings, "docs/simple-start")
+
+    @app.api_route("/docs/routing", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/docs/routing/", methods=["GET", "HEAD"], include_in_schema=False)
+    def legacy_routing_guide(request: Request) -> RedirectResponse:
+        query = request.url.query
+        return RedirectResponse("/docs/provider-routing" + (f"?{query}" if query else ""), status_code=301)
 
     @public_html_route("/docs/provider-routing")
     def provider_routing_docs() -> str:
@@ -1720,6 +1865,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def company_signin_guide(request: Request) -> str:
         return public_page_html(settings, request.url.path.strip("/"))
 
+    @public_html_route("/free-llm-api")
+    def free_llm_api() -> str:
+        return public_page_html(settings, "free-llm-api")
+
     @public_html_route("/openai-compatible-llm-api")
     def seo_openai_compatible_llm_api() -> str:
         return public_page_html(settings, "openai-compatible-llm-api")
@@ -2034,6 +2183,46 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def rankings() -> str:
         return public_rankings_html(settings)
 
+    @app.get("/routing-evidence.json", include_in_schema=False)
+    def model_routing_evidence() -> JSONResponse:
+        from trusted_router.model_ranking import validate_evidence
+
+        reader = getattr(STORE, "public_analytics_snapshot", None)
+        try:
+            payload = current_public_analytics_snapshot(
+                "model_routing_evidence", reader=reader, max_age_seconds=12 * 3600,
+            ) if callable(reader) else None
+            if payload is not None:
+                validate_evidence(payload)
+        except Exception:
+            payload = None
+        if payload is None:
+            return JSONResponse({"error": "model routing evidence unavailable"}, status_code=503)
+        return JSONResponse(payload, headers={"cache-control": "public, max-age=300"})
+
+    @app.get("/route-health/unserved.json", include_in_schema=False)
+    async def unserved_routes_json(background_tasks: BackgroundTasks) -> Response:
+        # Read by the hourly price refresh to hold listed routes the provider
+        # refuses to serve. Any failure is "no evidence" (503), never an empty
+        # list: the refresh must not read a blind evaluation as all-healthy.
+        try:
+            return await _cached_public_response(
+                settings,
+                key="route-health:unserved",
+                media_type="application/json",
+                ttl_seconds=UNSERVED_ROUTES_CACHE_SECONDS,
+                stale_seconds=UNSERVED_ROUTES_STALE_SECONDS,
+                background_tasks=background_tasks,
+                build=lambda: _unserved_routes_json_body(),
+            )
+        except Exception as exc:  # noqa: BLE001 - every failure means no evidence
+            log.warning("unserved_routes_unavailable error=%s", type(exc).__name__)
+            return JSONResponse(
+                {"error": "route health unavailable"},
+                status_code=503,
+                headers={"cache-control": "no-store"},
+            )
+
     @app.api_route("/robots.txt", methods=["GET", "HEAD"], response_class=PlainTextResponse)
     def robots() -> PlainTextResponse:
         return PlainTextResponse(
@@ -2262,7 +2451,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             ttl_seconds=LEADERBOARD_RESPONSE_CACHE_SECONDS,
             stale_seconds=LEADERBOARD_RESPONSE_STALE_SECONDS,
             background_tasks=background_tasks,
-            build=lambda: _json_body({"data": _video_leaderboard_snapshot(settings)}),
+            build=lambda: _video_leaderboard_json_body(settings),
         )
 
     @app.get("/fleet.json")
@@ -2526,34 +2715,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             headers={"cache-control": "max-age=86400, public"},
         )
 
-    @app.get("/trust/control-plane.json")
-    def trust_control_plane() -> JSONResponse:
-        """What commit THIS control plane is running.
-
-        The enclave release records answer "which gateway build is serving".
-        Nothing answered the same question about the control plane, and two of
-        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
-        and Azure "azure", both constants, so every deploy reported the same
-        string and a fresh plane was indistinguishable from a stale one. That
-        is why Azure ran for an unknown length of time on a deploy script that
-        could no longer deploy it, with nothing able to notice.
-
-        Deliberately per-plane and unauthenticated: the staleness check reads
-        this from outside, the same way the trust-drift check reads
-        attestations, so it measures what is SERVING rather than what some
-        deploy job believed it shipped.
-        """
-        return JSONResponse(
-            {
-                # trusted_domain is what already differs per plane
-                # (trustedrouter.com / aws. / azure.), so it identifies the
-                # plane without adding a setting that could be set wrong.
-                "plane": settings.trusted_domain,
-                "release": settings.release,
-                "api_base_url": settings.api_base_url,
-            },
-            headers=public_document_headers("/trust/control-plane.json"),
-        )
+    register_control_plane_evidence(app, settings)
 
     @app.get("/.well-known/inference-receipt-keys", include_in_schema=False)
     @app.get("/trust/receipt-keys.json", include_in_schema=False)
@@ -2965,8 +3127,59 @@ def _json_body(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
 
 
+def _unserved_routes_json_body() -> bytes:
+    from trusted_router.synthetic.route_health import (
+        UNAVAILABLE_MIN_SPAN,
+        UNSERVED_MAX_AGE,
+        UNSERVED_MAX_PROBE_GAP,
+        UNSERVED_MIN_SAMPLES,
+        UNSERVED_MIN_SPAN,
+        UNSERVED_SIBLING_SUCCESS_WINDOW,
+        evaluate_unserved_routes,
+    )
+
+    now = dt.datetime.now(dt.UTC)
+    routes = evaluate_unserved_routes(STORE, now=now)
+    return _json_body({
+        "version": 1,
+        "generated_at": now.isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "policy": {
+            "min_consecutive_samples": UNSERVED_MIN_SAMPLES,
+            "min_span_seconds": int(UNSERVED_MIN_SPAN.total_seconds()),
+            "min_unavailable_span_seconds": int(UNAVAILABLE_MIN_SPAN.total_seconds()),
+            "max_age_seconds": int(UNSERVED_MAX_AGE.total_seconds()),
+            "max_probe_gap_seconds": int(UNSERVED_MAX_PROBE_GAP.total_seconds()),
+            "sibling_success_window_seconds": int(UNSERVED_SIBLING_SUCCESS_WINDOW.total_seconds()),
+        },
+        "routes": [
+            {
+                "provider": route.provider,
+                "model": route.model,
+                "samples": route.samples,
+                "first_failure_at": route.first_failure_at,
+                "last_failure_at": route.last_failure_at,
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
+                "kind": route.kind,
+            }
+            for route in routes
+        ],
+    })
+
+
 def _status_history_payload(window: str) -> dict[str, Any]:
-    return history_payload(_status_samples(hours=1), window, rollups=_status_rollups(window))
+    try:
+        return history_payload(_status_samples(hours=1), window, rollups=_status_rollups(window))
+    except Exception as exc:
+        if not is_analytics_unavailable(exc):
+            raise
+        # History has no honest partial form, so answer a retryable 503. The
+        # cached-response builder does not cache a raised build.
+        log_analytics_unavailable(log, "status_history", exc)
+        raise HTTPException(
+            status_code=503,
+            detail="Status history is temporarily unavailable; retry shortly.",
+            headers={"Retry-After": "30"},
+        ) from exc
 
 
 def _wants_history_html(request: Request, *, explicit_format: str | None) -> bool:
@@ -3033,6 +3246,7 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -3071,31 +3285,53 @@ def _leaderboard_snapshot(settings: Settings, *, window: str = "24h") -> dict[st
             limit=LEADERBOARD_SAMPLE_LIMIT,
             recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
         )
-        payload = aggregate_leaderboard(
-            samples,
-            min_samples=LEADERBOARD_MIN_SAMPLES,
-            model_rank_min_samples=LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
-            provider_rank_min_samples=LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
-            rank_min_ttft_samples=LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
-        )
-        payload["rank_minimums"] = {
-            "model_availability_samples": LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
-            "provider_availability_samples": LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
-            "ttft_samples": LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
-        }
-        payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
-        payload["sample_window_count"] = len(samples)
-        payload["sample_limit"] = LEADERBOARD_SAMPLE_LIMIT
-        payload["window_label"] = (
-            f"rolling benchmark set of up to {LEADERBOARD_SAMPLE_LIMIT:,} samples"
-        )
-    except Exception:
+        payload = _leaderboard_payload(samples)
+    except Exception as exc:
+        unavailable = is_analytics_unavailable(exc)
         if settings.environment != "test" and _LEADERBOARD_CACHE is not None:
-            log.exception("leaderboard_live_fallback_failed_serving_stale")
+            if unavailable:
+                log_analytics_unavailable(log, "leaderboard_serving_stale", exc)
+            else:
+                log.exception("leaderboard_live_fallback_failed_serving_stale")
             return _LEADERBOARD_CACHE[1]
-        raise
+        if not unavailable:
+            raise
+        # ClickHouse is unreachable and this instance has nothing to serve.
+        # The page (and the status page, which reads this snapshot for its
+        # provider table) renders with no measurements and says why, rather
+        # than 500. The snapshot is deliberately not cached, so the next
+        # rebuild retries; the rendered page still lives in the response
+        # cache for its usual lifetime.
+        log_analytics_unavailable(log, "leaderboard", exc)
+        # ``data_unavailable`` is what the templates key their notice on: an
+        # empty table alone would read as "no provider has been measured".
+        payload = _leaderboard_payload([])
+        payload["data_unavailable"] = True
+        return payload
     if settings.environment != "test":
         _LEADERBOARD_CACHE = (now, payload)
+    return payload
+
+
+def _leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, Any]:
+    payload = aggregate_leaderboard(
+        samples,
+        min_samples=LEADERBOARD_MIN_SAMPLES,
+        model_rank_min_samples=LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
+        provider_rank_min_samples=LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
+        rank_min_ttft_samples=LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
+    )
+    payload["rank_minimums"] = {
+        "model_availability_samples": LEADERBOARD_MODEL_RANK_MIN_SAMPLES,
+        "provider_availability_samples": LEADERBOARD_PROVIDER_RANK_MIN_SAMPLES,
+        "ttft_samples": LEADERBOARD_RANK_MIN_TTFT_SAMPLES,
+    }
+    payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
+    payload["sample_window_count"] = len(samples)
+    payload["sample_limit"] = LEADERBOARD_SAMPLE_LIMIT
+    payload["window_label"] = (
+        f"rolling benchmark set of up to {LEADERBOARD_SAMPLE_LIMIT:,} samples"
+    )
     return payload
 
 
@@ -3155,30 +3391,64 @@ def _video_leaderboard_snapshot(settings: Settings) -> dict[str, Any]:
             limit=VIDEO_LEADERBOARD_SAMPLE_LIMIT,
             recent_minutes=VIDEO_LEADERBOARD_RECENT_WINDOW_MINUTES,
         )
-        configured_routes = {
-            (endpoint.provider, model.id)
-            for model in MODELS.values()
-            if model.supports_video
-            for endpoint in endpoints_for_model(model.id)
-        }
-        payload = aggregate_video_leaderboard(
-            samples,
-            configured_routes=configured_routes,
-        )
-        payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
-        payload["sample_window_count"] = len(samples)
-        payload["sample_limit"] = VIDEO_LEADERBOARD_SAMPLE_LIMIT
-        payload["window_label"] = (
-            f"rolling video benchmark set of up to {VIDEO_LEADERBOARD_SAMPLE_LIMIT:,} jobs"
-        )
-    except Exception:
+        payload = _video_leaderboard_payload(samples)
+    except Exception as exc:
+        unavailable = is_analytics_unavailable(exc)
         if settings.environment != "test" and _VIDEO_LEADERBOARD_CACHE is not None:
-            log.exception("video_leaderboard_live_fallback_failed_serving_stale")
+            if unavailable:
+                log_analytics_unavailable(log, "video_leaderboard_serving_stale", exc)
+            else:
+                log.exception("video_leaderboard_live_fallback_failed_serving_stale")
             return _VIDEO_LEADERBOARD_CACHE[1]
-        raise
+        if not unavailable:
+            raise
+        # ClickHouse is unreachable and this instance has nothing to serve:
+        # list the configured routes with no measurements and say why, rather
+        # than 500. The snapshot is deliberately not cached, so the next
+        # rebuild retries; the rendered page still lives in the response
+        # cache for its usual lifetime.
+        log_analytics_unavailable(log, "video_leaderboard", exc)
+        payload = _video_leaderboard_payload([])
+        payload["data_unavailable"] = True
+        return payload
     if settings.environment != "test":
         _VIDEO_LEADERBOARD_CACHE = (now, payload)
     return payload
+
+
+def _video_leaderboard_payload(samples: list[ProviderBenchmarkSample]) -> dict[str, Any]:
+    configured_routes = {
+        (endpoint.provider, model.id)
+        for model in MODELS.values()
+        if model.supports_video
+        for endpoint in endpoints_for_model(model.id)
+    }
+    payload = aggregate_video_leaderboard(
+        samples,
+        configured_routes=configured_routes,
+    )
+    payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
+    payload["sample_window_count"] = len(samples)
+    payload["sample_limit"] = VIDEO_LEADERBOARD_SAMPLE_LIMIT
+    payload["window_label"] = (
+        f"rolling video benchmark set of up to {VIDEO_LEADERBOARD_SAMPLE_LIMIT:,} jobs"
+    )
+    return payload
+
+
+def _video_leaderboard_json_body(settings: Settings) -> bytes:
+    snapshot = _video_leaderboard_snapshot(settings)
+    if snapshot.get("data_unavailable"):
+        # A machine feed has no place for a notice, and a reader that ignores
+        # an extra field would take the empty rows for real ones. Answer a
+        # retryable 503; the cached-response builder does not cache a raised
+        # build.
+        raise HTTPException(
+            status_code=503,
+            detail="Video leaderboard data is temporarily unavailable; retry shortly.",
+            headers={"Retry-After": "30"},
+        )
+    return _json_body({"data": snapshot})
 
 
 def _apps_snapshot(settings: Settings) -> dict[str, Any]:
@@ -3201,10 +3471,24 @@ def _apps_snapshot(settings: Settings) -> dict[str, Any]:
             if precomputed is not None:
                 _APPS_CACHE = (now, precomputed)
                 return precomputed
-    samples = public_benchmark_samples(
-        limit=LEADERBOARD_SAMPLE_LIMIT,
-        recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
-    )
+    try:
+        samples = public_benchmark_samples(
+            limit=LEADERBOARD_SAMPLE_LIMIT,
+            recent_minutes=LEADERBOARD_RECENT_WINDOW_MINUTES,
+        )
+    except Exception as exc:
+        if not is_analytics_unavailable(exc):
+            raise
+        if settings.environment != "test" and _APPS_CACHE is not None:
+            log_analytics_unavailable(log, "apps_serving_stale", exc)
+            return _APPS_CACHE[1]
+        # ClickHouse is unreachable and this instance has nothing to serve:
+        # an empty directory that says why, rather than 500. Not cached.
+        log_analytics_unavailable(log, "apps", exc)
+        payload = aggregate_apps([])
+        payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
+        payload["data_unavailable"] = True
+        return payload
     payload = aggregate_apps(samples)
     payload["generated_at"] = utcnow().isoformat().replace("+00:00", "Z")
     if settings.environment != "test":
@@ -3465,19 +3749,59 @@ def _status_snapshot(settings: Settings) -> dict[str, Any]:
             rollups=_status_rollups("snapshot"),
             settings=settings,
         )
-    except Exception:
+    except Exception as exc:
+        unavailable = is_analytics_unavailable(exc)
         if settings.environment != "test" and _STATUS_CACHE is not None:
-            log.exception("status_live_fallback_failed_serving_stale")
+            if unavailable:
+                log_analytics_unavailable(log, "status_snapshot_serving_stale", exc)
+            else:
+                log.exception("status_live_fallback_failed_serving_stale")
             # Refresh analytics on its own cadence, as on the precomputed
             # fallback above.
             return _apply_public_client_observed_policy(
                 _merge_analytics_status(_STATUS_CACHE[1]), settings=settings
             )
-        raise
+        if not unavailable:
+            raise
+        # ClickHouse is unreachable and this instance has nothing to serve
+        # (a cold start, or every instance restarted during the outage).
+        # Answer 200 with status explicitly UNKNOWN rather than 500: the page
+        # and the machine feed stay up, and nothing claims health it cannot
+        # see. Deliberately not cached, so the next rebuild retries.
+        log_analytics_unavailable(log, "status_snapshot", exc)
+        payload = _status_data_unavailable_snapshot(settings)
+        payload = _merge_client_observed_status(payload, settings=settings)
+        return _merge_analytics_status(payload)
     payload = _merge_client_observed_status(payload, settings=settings)
     payload = _merge_analytics_status(payload)
     if settings.environment != "test":
         _STATUS_CACHE = (now, payload)
+    return payload
+
+
+STATUS_DATA_UNAVAILABLE_SUMMARY = {
+    "headline": "Status Data Temporarily Unavailable",
+    "detail": (
+        "Synthetic check results could not be read from the analytics store. "
+        "Current status is unknown; this is not a report that systems are healthy."
+    ),
+}
+
+
+def _status_data_unavailable_snapshot(settings: Settings) -> dict[str, Any]:
+    """The status schema with no evidence in it, and saying so.
+
+    Built from zero samples so every section keeps its usual shape (components
+    and windows report no data, monitor freshness reports missing samples), then
+    the banner is pinned to "unknown". With no samples the builder would
+    otherwise lead with "Monitoring coverage incomplete", which blames the
+    probe fleet for what is really an analytics read outage.
+    """
+    payload = status_snapshot([], rollups=[], settings=settings)
+    payload["overall_status"] = "unknown"
+    payload["overall_status_label"] = "Unknown"
+    payload["overall_status_class"] = "unknown"
+    payload["summary"] = dict(STATUS_DATA_UNAVAILABLE_SUMMARY)
     return payload
 
 
@@ -3794,6 +4118,7 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

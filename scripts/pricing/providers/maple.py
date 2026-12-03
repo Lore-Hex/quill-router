@@ -1,4 +1,4 @@
-"""Public prices for the release-pinned encrypted Maple workload.
+"""Public Maple catalog discovery, separate from encrypted-route qualification.
 
 Never send discovery credentials or a plaintext canary to Maple's logical HTTP
 paths. Transport V2 discovery/inference qualification belongs inside the enclave.
@@ -12,11 +12,17 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_ERGO_NATIVE_ID,
+    MAPLE_MODEL_ID,
+    MAPLE_NATIVE_ID,
+    maple_gateway_regions,
+)
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -29,10 +35,71 @@ DISPLAY_NAME = "DeepSeek V4.1 Flash Uncensored"
 MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/maple.json"
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
-UPSTREAM_ID_MAP = {MODEL_ID: NATIVE_ID}
+_CHAT_MODELS = {
+    MAPLE_ERGO_NATIVE_ID: (MAPLE_ERGO_MODEL_ID, "Amazon Ergo"),
+    NATIVE_ID: (MODEL_ID, DISPLAY_NAME),
+    "glm-5-3-flash": ("z-ai/glm-5.3-flash", "GLM-5.3 Flash"),
+    "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
+    "kimi-k3-1-pro": ("moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro"),
+    "deepseek-v4-1-flash": ("deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash"),
+    "gpt-oss-120b": ("openai/gpt-oss-120b", "OpenAI GPT-OSS 120B"),
+    "gemma4-31b": ("google/gemma-4-31b-it", "Gemma 4 31B"),
+    "llama3-3-70b": ("meta-llama/llama-3.3-70b-instruct", "Llama 3.3 70B"),
+    "gpt-oss-safeguard-120b": ("openai/gpt-oss-safeguard-120b", "OpenAI GPT-OSS Safeguard 120B API only"),
+    # Listed by 2026-11-19. Maple's model library (maple.ai/learn/models) files
+    # it under "Thinking Machines Lab's open-weight family", so it names the
+    # stock Thinking Machines weights. Held like every row but the qualified
+    # workload above.
+    "inkling-2-small": ("thinkingmachines/inkling-2-small", "Inkling 2 Small"),
+}
+UPSTREAM_ID_MAP = {canonical: native for native, (canonical, _) in _CHAT_MODELS.items()}
 # Release only after the matching measured gateway image passes every cloud.
 _PENDING_ENCLAVE_MODELS: frozenset[str] = frozenset()
 _DISCOVERED: dict[str, dict[str, Any]] = {}
+# Maple's per-million unit statements: the page moved from the first to the
+# second wording on 2026-11-12 without changing the rates, and the table's
+# caption carries the third.
+_USD_PER_M_UNIT_PHRASES = (
+    "USD equivalent per 1 million tokens",
+    "USD per 1 million tokens",
+    "US dollars per one million tokens",
+)
+_UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
+_PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
+_PRICE_CELL = "{price}"
+# Reviewed 2026-12-01: the visible text of the section that holds the price
+# table (section#prices), whitespace-normalized, with each price cell's value
+# replaced by {price}. Its lead and caption state USD per one million tokens.
+# Any other text change in that section (a unit, footnote, qualifier, new row
+# or renamed model) refuses until the new text is reviewed here. Price values
+# alone may change; the refresh's spike gates judge those.
+_REVIEWED_PRICING_SECTION = " ".join((
+    "Prices, model by model",
+    "USD per 1 million tokens. The same in Chat, Maple Work and the API.",
+    "New Lower prices across most models, on every plan.",
+    "Prices on every plan New, lower prices on every plan. The earlier price is crossed out.",
+    "Model prices on every plan, in US dollars per one million tokens",
+    "Model Input Cached input Output",
+    *(
+        f"{model} {_PRICE_CELL} {_PRICE_CELL} {_PRICE_CELL}"
+        for model in (
+            "DeepSeek V4.1 Flash",
+            "DeepSeek V4.1 Flash Uncensored",
+            "Amazon Ergo",
+            "Inkling 2 Small",
+            "GLM-5.3 Flash",
+            "GLM 5.3",
+            "Kimi K3.1 Pro",
+            "OpenAI GPT-OSS 120B",
+            "Gemma 4 31B",
+            "Llama 3.3 70B",
+            "OpenAI GPT-OSS Safeguard 120B API only",
+        )
+    ),
+    "Cached-input rates apply only to tokens reported as cached.",
+    "\u2013 means the standard input price applies.",
+    "Automatic model aliases are billed at the rate of the model selected for the request.",
+))
 
 
 def _price(text: str) -> int:
@@ -44,21 +111,70 @@ def _price(text: str) -> int:
     return value
 
 
-def parse_prices(html: str) -> ModelPrice:
+def _price_tables(soup: BeautifulSoup) -> list[Tag]:
+    tables = []
+    for table in soup.find_all("table"):
+        head = table.find("thead")
+        headers = {cell.get_text(" ", strip=True).casefold() for cell in head.find_all("th")} if head else set()
+        if _PRICE_HEADERS <= headers:
+            tables.append(table)
+    return tables
+
+
+def verify_pricing_page(html: str) -> None:
+    """Pin the reviewed pricing section, the page's only table."""
     soup = BeautifulSoup(html, "html.parser")
-    if "USD equivalent per 1 million tokens." not in soup.get_text(" ", strip=True):
-        raise RuntimeError("maple: token price currency or unit changed")
+    for hidden in soup(["script", "style", "noscript", "template"]):
+        hidden.decompose()
+    tables = _price_tables(soup)
+    if len(tables) != 1:
+        raise RuntimeError("maple: expected exactly one token price table; review")
+    # Any other table, with or without figures, can price or condition a model
+    # ("Above one hundred thousand tokens | Double the listed rates"), so the
+    # pinned price table must be the only table on the page.
+    if len(soup.find_all("table")) != 1:
+        raise RuntimeError("maple: unexpected table on the pricing page; review")
+    section = tables[0].find_parent("section")
+    if section is None:
+        raise RuntimeError("maple: pricing section text changed; review")
+    for cell in tables[0].find_all("td"):
+        cell.clear()
+        cell.append(_PRICE_CELL)
+    if " ".join(section.get_text(" ", strip=True).split()) != _REVIEWED_PRICING_SECTION:
+        raise RuntimeError("maple: pricing section text changed; review")
+
+
+def _table_states_per_million(table: Tag) -> bool:
+    """Its caption, header or lead (the nearest element before the table and
+    before each wrapper up to its section) states the per-million unit."""
+    texts = [part.get_text(" ", strip=True) for part in (table.find("caption"), table.find("thead")) if part]
+    node: Tag | None = table
+    while node is not None and node.name not in _UNIT_SCOPE_STOP:
+        before = node.find_previous_sibling(True)
+        if before is not None:
+            texts.append(before.get_text(" ", strip=True))
+        node = node.parent
+    return any(phrase in text for text in texts for phrase in _USD_PER_M_UNIT_PHRASES)
+
+
+def parse_prices(html: str, display_name: str = DISPLAY_NAME) -> ModelPrice:
+    soup = BeautifulSoup(html, "html.parser")
+    # A struck-through "Previously $X" is the superseded rate, not a price
+    # in effect; drop it so a cell reads as the single current rate.
+    for struck in soup.find_all("s"):
+        struck.decompose()
     prices: list[ModelPrice] = []
-    required = {"model", "input", "cached input", "output"}
     for table in soup.find_all("table"):
         head = table.find("thead")
         if head is None:
             continue
         headers = [cell.get_text(" ", strip=True).casefold() for cell in head.find_all("th")]
-        if not required.issubset(headers):
+        if not _PRICE_HEADERS.issubset(headers):
             continue
-        if len(headers) != len(required):
+        if len(headers) != len(_PRICE_HEADERS):
             raise RuntimeError("maple: ambiguous price columns")
+        if not _table_states_per_million(table):
+            raise RuntimeError("maple: token price currency or unit changed")
         for row in table.find_all("tr"):
             if row.find("td") is None:
                 continue
@@ -66,10 +182,12 @@ def parse_prices(html: str) -> ModelPrice:
             if len(cells) != len(headers):
                 raise RuntimeError("maple: malformed token-price row")
             values = dict(zip(headers, cells, strict=True))
-            if values["model"] != DISPLAY_NAME:
+            if values["model"] != display_name:
                 continue
             prompt = _price(values["input"])
-            cached = _price(values["cached input"])
+            cached_text = values["cached input"]
+            cached = (prompt if cached_text in {"\u2013Standard input price applies", "\u2013 Standard input price applies"}
+                      else _price(cached_text))
             completion = _price(values["output"])
             if not prompt or not completion or cached > prompt:
                 raise RuntimeError("maple: invalid token prices")
@@ -79,7 +197,7 @@ def parse_prices(html: str) -> ModelPrice:
     return prices[0]
 
 
-def parse_context(html: str) -> int:
+def parse_context(html: str, native_id: str = NATIVE_ID) -> int:
     contexts: list[int] = []
     for table in BeautifulSoup(html, "html.parser").find_all("table"):
         head = table.find("thead")
@@ -98,10 +216,10 @@ def parse_context(html: str) -> int:
                 raise RuntimeError("maple: malformed capability row")
             values = dict(zip(headers, cells, strict=True))
             codes = [code.get_text(strip=True) for code in values["model"].find_all("code")]
-            if NATIVE_ID not in codes:
+            if native_id not in codes:
                 continue
             text = values["context tokens"].get_text(strip=True)
-            if codes != [NATIVE_ID] or re.fullmatch(r"[1-9][0-9]*(?:,[0-9]{3})*", text) is None:
+            if codes != [native_id] or re.fullmatch(r"[1-9][0-9]*(?:,[0-9]{3})*", text) is None:
                 raise RuntimeError("maple: ambiguous model or context")
             context = int(text.replace(",", ""))
             if not 1024 <= context <= 1_048_576:
@@ -112,30 +230,96 @@ def parse_context(html: str) -> int:
     return contexts[0]
 
 
+def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
+    discovered: dict[str, dict[str, Any]] = {}
+    soup = BeautifulSoup(html, "html.parser")
+    for table in soup.find_all("table"):
+        head = table.find("thead")
+        if head is None:
+            continue
+        headers = [cell.get_text(" ", strip=True).casefold() for cell in head.find_all("th")]
+        if not {"model", "context tokens"}.issubset(headers):
+            continue
+        if len(headers) != len(set(headers)):
+            raise RuntimeError("maple: ambiguous capability columns")
+        for entry in table.find_all("tr"):
+            cells = entry.find_all("td")
+            if not cells:
+                continue
+            if len(cells) != len(headers):
+                raise RuntimeError("maple: malformed capability row")
+            values = dict(zip(headers, cells, strict=True))
+            codes = [code.get_text(strip=True) for code in values["model"].find_all("code")]
+            if len(codes) != 1 or codes[0] not in _CHAT_MODELS:
+                raise RuntimeError("maple: new or ambiguous model identity requires review")
+            native = codes[0]
+            canonical, display = _CHAT_MODELS[native]
+            if canonical in discovered:
+                raise RuntimeError("maple: duplicate model identity")
+            row: dict[str, Any] = {
+                "id": canonical, "upstream_id": native, "display_name": display,
+                "context_length": parse_context(html, native), "model_type": "chat",
+                "input_modalities": ["text"], "output_modalities": ["text"],
+                "endpoints": ["chat/completions"], "supports_tools": False,
+                "supports_reasoning": False, "routable": False,
+                "routable_reason": "attested-enclave-qualification-pending",
+            }
+            # Vendor capabilities are not proof of TR's encrypted adapter or
+            # downstream privacy. Advertise only the measured adapter's scope.
+            if native in {NATIVE_ID, MAPLE_ERGO_NATIVE_ID} and maple_gateway_regions(canonical):
+                row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
+                row.pop("routable_reason")
+                if not row["routable"]:
+                    row["routable_reason"] = "attested-enclave-rollout-pending"
+                if native == MAPLE_ERGO_NATIVE_ID:
+                    tools = values.get("tool calls")
+                    row["supports_tools"] = bool(row["routable"] and tools and tools.get_text(strip=True) == "Yes")
+                    row["supported_parameters"] = ["tools", "tool_choice"] if row["supports_tools"] else []
+            else:
+                flags: dict[str, bool] = {}
+                for field in ("thinking", "image input", "tool calls"):
+                    value = values[field].get_text(strip=True) if field in values else ""
+                    if value not in {"Yes", "No"}:
+                        raise RuntimeError("maple: capability requires review")
+                    flags[field] = value == "Yes"
+                row["supports_tools"] = flags["tool calls"]
+                row["supports_reasoning"] = flags["thinking"]
+                if flags["image input"]:
+                    row["input_modalities"].append("image")
+            discovered[canonical] = row
+    if MODEL_ID not in discovered:
+        raise RuntimeError("maple: release-pinned model capability missing")
+    if any(code.get_text(strip=True) == "nomic-embed-text" for code in soup.find_all("code")):
+        # Maple documents an alias, not a versioned weights identity or price.
+        discovered["maple/nomic-embed-text"] = {
+            "id": "maple/nomic-embed-text", "upstream_id": "nomic-embed-text",
+            "display_name": "Nomic Embed Text (Maple)", "model_type": "embedding",
+            "input_modalities": ["text"], "output_modalities": ["embeddings"],
+            "endpoints": ["embeddings"], "routable": False,
+            "routable_reason": "price-and-encrypted-embedding-qualification-pending",
+        }
+    return discovered
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED  # noqa: PLW0603
     _DISCOVERED = {}
-    price = parse_prices(fetch_html(PRICING_URL))
-    context = parse_context(fetch_html(MODEL_DOCS_URL))
-    row: dict[str, Any] = {
-        "id": MODEL_ID, "upstream_id": NATIVE_ID, "display_name": DISPLAY_NAME,
-        "context_length": context, "model_type": "chat",
-        "input_modalities": ["text"], "output_modalities": ["text"],
-        "endpoints": ["chat/completions"], "supports_tools": False,
-        "supports_reasoning": False, "routable": MODEL_ID not in _PENDING_ENCLAVE_MODELS,
-    }
-    if not row["routable"]:
-        row["routable_reason"] = "attested-enclave-rollout-pending"
-    _DISCOVERED = {MODEL_ID: row}
+    html = fetch_html(PRICING_URL)
+    verify_pricing_page(html)
+    discovered = parse_catalog(fetch_html(MODEL_DOCS_URL))
+    prices = {model: parse_prices(html, row["display_name"])
+              for model, row in discovered.items() if row["model_type"] == "chat"}
+    _DISCOVERED = discovered
     return ProviderPricingResult(
-        slug=SLUG, prices={MODEL_ID: price}, source="html", fetched_url=PRICING_URL,
+        slug=SLUG, prices=prices, source="html", fetched_url=PRICING_URL,
         notes=["Published token rates only; no inferred credit minimum or rounding fee. "
-               "Only the release-pinned dedicated uncensored workload is eligible for review."],
+               "New model discovery cannot clear encrypted transport, privacy or canary holds."],
     )
 
 
 def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
-    if result.slug != SLUG or set(result.prices) != {MODEL_ID} or not _DISCOVERED:
+    expected_prices = {key for key, row in _DISCOVERED.items() if row["model_type"] == "chat"}
+    if result.slug != SLUG or set(result.prices) != expected_prices or not _DISCOVERED:
         raise RuntimeError("maple: fresh reviewed price/capability fetch required")
     holds = {key: row["routable_reason"] for key, row in _DISCOVERED.items()
              if row.get("routable") is False}

@@ -96,10 +96,15 @@ _NEW_AUTOMATIC_FEED_ALIASES = {
     "grok-4.6",
     "mistral-small-2603",
 }
-_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES
+_NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIASES | {"lyber/hy4-abliterated"}
 
 
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
+    if url == "https://api.lyber.ai/v1/models":
+        assert _env_names == ("LYBER_API_KEY",)
+        return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
+                          "lyber": {"ready": True, "modified_weights": True,
+                                    "hf_repo": "lyber-ai/hy4-uncensored"}}]}
     if "api.abliteration.ai" in url:
         return {"data": [{"id": "abliterated-model"}]}
     if "bedrock-mantle.us-east-1.api.aws" in url:
@@ -953,6 +958,19 @@ def test_reviewed_unpriced_glm_tier_is_exempt_only_at_its_provider() -> None:
     assert required("z-ai/glm-6-fast", "parasail")
 
 
+def test_a_glm_release_with_no_api_price_is_exempt_only_at_its_own_maker() -> None:
+    required = check_price_coverage._is_required_provider_glm_model_id
+    # Z.AI sells GLM-5.4 inside its Coding Plan only; its Model API has no
+    # per-token price yet.
+    assert not required("z-ai/glm-5.4", "zai")
+    # A host that lists GLM-5.4 has to publish a price for it.
+    assert required("z-ai/glm-5.4", "fireworks")
+    assert required("z-ai/glm-5.4")
+    # Z.AI's next releases still block until they are priced or reviewed.
+    assert required("z-ai/glm-5.4-flash", "zai")
+    assert required("z-ai/glm-5.5", "zai")
+
+
 @pytest.mark.parametrize(
     ("live_id", "blocks"),
     [("zai-org/GLM-5.3-Flash-fast", False), ("zai-org/GLM-6-fast", True)],
@@ -1085,6 +1103,27 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert "zai: model discovery matched catalog (2 docs model(s)) ✓" in info
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
+
+
+def test_lyber_audit_flags_new_eligible_checkpoint_but_not_offline_or_restricted() -> None:
+    def fetch(url, env_names):
+        payload = _known_provider_model_payload(url, env_names)
+        if url == "https://api.lyber.ai/v1/models":
+            base = payload["data"][0]
+            payload["data"].extend([
+                {**base, "id": "future-abliterated"},
+                {**base, "id": "offline-abliterated", "lyber": {**base["lyber"], "ready": False}},
+                {**base, "id": "other-abliterated", "lyber": {**base["lyber"], "hf_repo": "org/Kimi"}},
+            ])
+        return payload
+
+    warnings, _ = check_price_coverage._model_discovery_audit(
+        fetch_text=lambda _: "GLM-5.2", fetch_json=fetch, published_model_ids=set(),
+    )
+    lyber_warnings = " ".join(w for w in warnings if w.startswith("lyber:"))
+    assert "required unpublished model(s) lyber/future-abliterated" in lyber_warnings
+    assert "offline-abliterated" not in lyber_warnings and "other-abliterated" not in lyber_warnings
 
 
 def test_provider_model_discovery_warns_on_unpublished_manifest_model() -> None:
@@ -1254,6 +1293,21 @@ def test_provider_glm_discovery_warns_on_unpublished_route(monkeypatch, tmp_path
         "novita: live GLM current model API lists unpublished model(s) z-ai/glm-5.2" in warning
         for warning in warnings
     )
+
+
+@pytest.mark.parametrize("published, gap", [
+    ("z-ai/glm-5-3-flash-uncensored", False),
+    ("z-ai/glm-5.3-flash", True),
+])
+def test_venice_uncensored_glm_requires_its_own_callable_route(monkeypatch, published, gap):
+    monkeypatch.setattr(check_price_coverage, "_GLM_DISCOVERABLE_PROVIDER_APIS", (("venice", "fixture:venice", ()),))
+    monkeypatch.setattr(check_price_coverage, "_manifest_provider_model_ids", lambda slug: {published} if slug == "venice" else set())
+    warnings, _ = check_price_coverage._model_discovery_audit(
+        fetch_text=lambda _url: "",
+        fetch_json=lambda url, _env: {"data": [{"id": "glm-5-3-flash-uncensored"}]} if url == "fixture:venice" else {"data": []},
+        published_model_ids={"z-ai/glm-5.3-flash-uncensored"},
+    )
+    assert any(w.startswith("venice: live GLM current model API lists unpublished") for w in warnings) is gap
 
 
 def test_provider_glm_discovery_warns_when_live_catalog_is_empty(

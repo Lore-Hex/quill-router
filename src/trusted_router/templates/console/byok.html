@@ -1,9 +1,12 @@
 {% extends "console/_layout.html" %}
 {% block body %}
+{% if error_message %}<div class="console-flash error" role="alert">{{ error_message }}</div>{% endif %}
 {% if wallet_only_message %}<div class="console-flash error" role="alert">{{ wallet_only_message }}</div>{% endif %}
+{% if can_manage %}
 <section class="panel">
   <div class="panel-head"><h2>Connect your own provider account</h2></div>
   <div class="panel-body">
+    {% if wallet_email_attach_url %}<p class="console-flash" role="status" data-wallet-email-attach>This account signs in with a wallet only. <a href="{{ wallet_email_attach_url }}">Add and verify an email</a> to use provider keys and card payments.</p>{% endif %}
     <p style="color:var(--muted);font-size:14px;margin:0 0 14px">
       BYOK ("bring your own key") routes requests through TrustedRouter using
       <em>your</em> account at the upstream provider. You keep the billing
@@ -20,11 +23,14 @@
           <option value="deepseek">DeepSeek (platform.deepseek.com)</option>
           <option value="kimi">Kimi (platform.kimi.ai)</option>
           <option value="mistral">Mistral (console.mistral.ai)</option>
+          <option value="amazon-bedrock">Amazon Bedrock (Bedrock API key, or IAM keys as JSON)</option>
+          <option value="google-vertex">Google Vertex AI (service account key JSON)</option>
+          <option value="azure">Azure OpenAI / AI Foundry (endpoint and key as JSON)</option>
         </select>
       </label>
-      <label>Provider API key
+      <label>Provider API key or credential
         <input name="api_key" type="password" autocomplete="off" required
-               placeholder="paste your API key, for example sk-ant-api03, sk-proj, or AIza">
+               placeholder="paste your API key, for example sk-ant-api03, sk-proj, or AIza, or a credential JSON">
       </label>
       <p style="color:var(--muted);font-size:12px;margin:-4px 0 0">
         Stored encrypted. Only the last 4 characters are ever shown again, as a hint to help you identify the key.
@@ -33,6 +39,9 @@
     </form>
   </div>
 </section>
+{% else %}
+<p class="console-flash" role="note" data-byok-manager-note>Only workspace owners and admins can manage provider keys. Ask one of them to add or change a key.</p>
+{% endif %}
 <section class="panel">
   <div class="panel-head"><h2>Connected providers</h2></div>
   <div class="panel-body">
@@ -42,7 +51,7 @@
         {% for p in providers %}
         <tr>
           <td>{{ p.provider_name }}</td>
-          <td><code>{{ p.key_hint or 'none' }}</code></td>
+          <td>{% if can_manage %}<code>{{ p.key_hint or 'none' }}</code>{% else %}Key set{% endif %}</td>
           <td><span class="pill good">active</span></td>
         </tr>
         {% endfor %}

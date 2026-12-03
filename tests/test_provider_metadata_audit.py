@@ -45,7 +45,7 @@ def test_1017_precision_is_exact_route_evidence_not_inferred(provider, upstream,
     assert endpoint_precision_metadata(replace(endpoint, upstream_id=upstream + "-other")) is None
 
 
-@pytest.mark.parametrize("provider", ["sail-research", "featherless"])
+@pytest.mark.parametrize("provider", ["sail-research", "featherless", "cloudflare-workers-ai"])
 def test_newly_verified_policies_qualify_for_zdr_only(provider):
     endpoint = route(provider, "deepseek-ai/DeepSeek-V4.1-Flash-1017")
     assert endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_ZERO_RETENTION)
@@ -54,7 +54,7 @@ def test_newly_verified_policies_qualify_for_zdr_only(provider):
     assert PROVIDERS[provider].provider_e2ee is not True
 
 
-@pytest.mark.parametrize("provider", ["engy", "makora", "cloudflare-workers-ai", "boundless"])
+@pytest.mark.parametrize("provider", ["engy", "makora", "boundless"])
 def test_conditional_or_downstream_unverified_policies_stay_out_of_strict_zdr(provider):
     assert not endpoint_meets_privacy_requirement(route(provider, MODEL_ID), PRIVACY_TIER_ZERO_RETENTION)
 
@@ -76,7 +76,8 @@ def test_geography_separates_offices_dynamic_placement_and_optional_pinning():
 def test_model_table_exposes_sources_location_and_real_timing_only(monkeypatch, test_settings):
     monkeypatch.setitem(MODELS, MODEL_ID, Model(id=MODEL_ID, name="DeepSeek 1017", provider="deepseek", context_length=1_048_576))
     for provider, upstream in [("sail-research", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
-                               ("novita", MODEL_ID), ("engy", "deepseek-v4.1-flash-1017")]:
+                               ("novita", MODEL_ID), ("engy", "deepseek-v4.1-flash-1017"),
+                               ("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017")]:
         endpoint = route(provider, upstream)
         monkeypatch.setitem(MODEL_ENDPOINTS, endpoint.id, endpoint)
     bypass_catalog_caches(monkeypatch)
@@ -91,22 +92,26 @@ def test_model_table_exposes_sources_location_and_real_timing_only(monkeypatch, 
     ])
     html = dashboard.public_model_detail_html(test_settings, MODEL_ID)
     soup = BeautifulSoup(html, "html.parser")
-    novita = soup.select_one("#provider-novita")
+    novita = soup.select_one("#provider-novita-details")
     assert "TTFT: 1.23 s" in novita.get_text()
     assert "97.2 tokens/s" in novita.get_text()
     assert novita.select_one("time")["datetime"] == "2026-10-28T18:00:00Z"
-    assert "Operator country: US" in novita.get_text()
+    # Novita's country is unverified since its 2026-11-21 incident notice.
+    assert "Operator country: Not verified" in novita.get_text()
+    assert "Operator country: US" not in novita.get_text()
+    assert "Operator country: US" in soup.select_one("#provider-deepinfra-details").get_text()
     assert "processing countries unconfirmed, no fixed-region commitment" in novita.get_text()
     assert novita.select_one('a[href="https://novita.ai/legal/privacy-policy"]')
-    assert novita.select_one('[data-label="Measured speed"]')
-    assert novita.select_one('[data-label="Company / inference location"]')
-    assert soup.select_one('[aria-label="Provider comparison"]')["tabindex"] == "0"
-    sail = soup.select_one("#provider-sail-research")
+    assert soup.select_one("#provider-novita button.md-toggle")["aria-controls"] == "provider-novita-details"
+    assert "Price and speed" in novita.get_text()
+    assert "Location" in novita.get_text()
+    assert soup.select_one('[aria-label="Provider comparison"]')
+    sail = soup.select_one("#provider-sail-research-details")
     assert "Operator country: Not verified" in sail.get_text()
     assert "TTFT: insufficient data" in sail.get_text()
     assert "Speed: insufficient data" in sail.get_text()
     assert "999" not in sail.get_text()
-    engy = soup.select_one("#provider-engy")
+    engy = soup.select_one("#provider-engy-details")
     assert "provider.zdr=true" in engy.get_text()
     assert "TTFT: insufficient data" in engy.get_text()
     assert "Unknown" in engy.get_text()

@@ -21,6 +21,7 @@ from nyte_v2 import (
     build_nyte,
     legacy_share_image_used,
     render_nyte,
+    uses_brand_v3,
     uses_nyte,
 )
 from press import build_press
@@ -43,7 +44,16 @@ def load_markets() -> list[dict]:
             assert re.fullmatch(r"[a-z0-9-]+\.[a-z]+", domain)
             assert domain not in domains
             domains.add(domain)
+        assert set(market.get("temporary_aliases", [])) <= set(market["aliases"])
+        assert market.get("canonical_domain", market["domain"]) in [market["domain"], *market["aliases"]]
+        assert not (market.get("temporary_aliases") and market.get("forward_to"))
         assert len(market["sectors"]) == 3
+    # A forwarded market 301s to another market's canonical domain, never to
+    # one that is itself forwarded.
+    serving = {market["domain"] for market in markets if "forward_to" not in market}
+    for market in markets:
+        if "forward_to" in market:
+            assert market["forward_to"] in serving
     return markets
 
 
@@ -69,6 +79,8 @@ def market_links(markets: list[dict], current: dict) -> str:
         + (' aria-current="page"' if m["slug"] == current["slug"] else "")
         + f">{html.escape(m['region'])}</a>"
         for m in markets
+        # Forwarded markets 301 to another domain, so the list skips them (the current page keeps its own entry).
+        if "forward_to" not in m or m["slug"] == current["slug"]
     )
 
 
@@ -154,6 +166,11 @@ def render(market: dict, markets: list[dict], version: str) -> str:
     return Template((HERE / "template.html").read_text()).substitute(values)
 
 
+# Suppliers with a published evidence page at /verified/<name>. Each is a NYTE shell page
+# (nyte_v2.PAGES); its pre-v3 verified-<name>.html stays for rollback.
+VERIFIED_PROVIDERS = ("maple",)
+
+
 def build(output: Path) -> None:
     markets = load_markets()
     assets = output / "assets"
@@ -164,11 +181,19 @@ def build(output: Path) -> None:
     ).hexdigest()[:12]
     for name in ("exchange.css", "exchange.js", "live-evidence.js", "analytics.js"):
         shutil.copyfile(HERE / name, assets / name)
-    # Shared public pages. The provider deck itself remains private.
-    for page in ("badge",):
-        for name in (page, f"{page}.html"):
-            shutil.copyfile(HERE / f"{page}.html", output / name)
-    for name in ("badge.css", "badge.js"):
+    # /badge and the provider evidence pages are NYTE shell pages (nyte_v2.PAGES).
+    # verified.js runs the evidence checks in both designs. The other files serve only
+    # pre-v3 pages: badge.css both of them, verified.css the evidence page, badge.js /badge.
+    badge_v3 = uses_brand_v3("badge")
+    evidence_v3 = all(uses_brand_v3(provider) for provider in VERIFIED_PROVIDERS)
+    shared = ["verified.js"]
+    if not badge_v3:
+        shared += ["badge.js"]
+    if not evidence_v3:
+        shared += ["verified.css"]
+    if not (badge_v3 and evidence_v3):
+        shared += ["badge.css"]
+    for name in shared:
         shutil.copyfile(HERE / name, assets / name)
     build_badges(assets / "badges")
     build_press(output)
@@ -197,17 +222,18 @@ def build(output: Path) -> None:
         folder = output / market["slug"]
         folder.mkdir(exist_ok=True)
         (folder / "index.html").write_text(render(market, markets, version))
+        canonical_domain = market.get("canonical_domain", market["domain"])
         (folder / "robots.txt").write_text(
-            f"User-agent: *\nAllow: /\nSitemap: https://{market['domain']}/sitemap.xml\n"
+            f"User-agent: *\nAllow: /\nSitemap: https://{canonical_domain}/sitemap.xml\n"
         )
         provider_page = ""
         if market["slug"] == "new-york":
             provider_page = "".join(
-                f'<url><loc>https://nytokenexchange.com{entry["route"]}</loc></url>'
-                for key, entry in PAGES.items() if key != "home" and entry.get("builder") != "anchor"
-            ) + '<url><loc>https://nytokenexchange.com/badge</loc></url>'
+                f'<url><loc>https://{canonical_domain}{entry["route"]}</loc></url>'
+                for key, entry in PAGES.items() if key not in ("home", "not-found") and entry.get("builder") != "anchor"
+            )
         (folder / "sitemap.xml").write_text(
-            f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://{market["domain"]}/</loc></url>{provider_page}</urlset>'
+            f'<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://{canonical_domain}/</loc></url>{provider_page}</urlset>'
         )
     print(
         f"Built {len(markets)} markets / {sum(1 + len(m['aliases']) for m in markets)} domains into {output}"

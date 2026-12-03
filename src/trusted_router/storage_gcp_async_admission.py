@@ -4,19 +4,25 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Any, Literal
+from collections.abc import Callable
+from typing import Any, Literal, TypeVar
 
 from google.api_core import exceptions as api_errors
-from google.cloud.spanner_v1 import param_types
+from google.cloud.spanner_v1 import TransactionOptions, param_types
 
 from trusted_router.services.async_settle import Admission, parse_health_record, valid_health_record
-from trusted_router.storage_gcp_io import remaining_rpc_budget, spanner_rpc_deadline
+from trusted_router.storage_gcp_io import (
+    _rollback_discarded_transaction,
+    remaining_rpc_budget,
+    spanner_rpc_budget,
+    spanner_rpc_deadline,
+)
 
 # São Paulo to nam6 measured ~150 ms per round trip; allow reads and read+commit.
 READ_DEADLINE_SECONDS = 0.5
 ROW_LIMIT = 1000
 logger = logging.getLogger(__name__)
-_ReadOperation = Literal["admission", "drain_health", "drain_grace"]
+_ReadOperation = Literal["admission", "drain_health", "drain_grace", "drain_leased_wait"]
 _read_failure_lock = threading.Lock()
 _read_failure_logs: dict[tuple[_ReadOperation, str], tuple[float, int]] = {}
 
@@ -37,7 +43,7 @@ def _report_read_failure(operation: _ReadOperation, error: Exception, started: f
             break
     now = time.monotonic()
     key = (operation, reason)
-    # Bounded to three operations times eight reasons, regardless of customers.
+    # Bounded to four operations times eight reasons, regardless of customers.
     # Count repeats without letting one cause suppress another kind of failure.
     with _read_failure_lock:
         next_log, failures = _read_failure_logs.get(key, (0., 0))
@@ -116,6 +122,21 @@ def control_statement(identity: str) -> tuple[str, dict[str, Any], dict[str, Any
             {"kind": param_types.STRING, "id": param_types.STRING})
 
 
+# The health publisher's backlog read gets a longer deadline than the money
+# reads. It reads the head of tr_settle_outbox_unresolved, a sparse index that
+# every pending-to-done settle deletes an entry from, and the database keeps
+# deleted versions for its whole version retention period (seven days in
+# production until 2026-11-29, one day since, once garbage collection catches
+# up). The read steps over all of them however small the live backlog
+# is: on 2026-11-29 it scanned under one live row and spent about 0.3 CPU-
+# seconds an execution, so the 500 ms cut timed out tens of times an hour and
+# tripped the Spanner API-failure alert. A slow read now publishes evidence
+# observed at its START (so it is never fresher than it is), instead of none;
+# 1.5 s plus the 2 s publish interval stays inside the 5 s health freshness.
+HEALTH_BACKLOG_READ_SECONDS = 1.5
+HEALTH_BACKLOG_REQUEST_TAG = "tr_async_drain_backlog"
+
+
 def unresolved_statement() -> tuple[str, dict[str, Any], dict[str, Any]]:
     # Sparse covering index includes old rows without workspace ownership, dead
     # rows and active leases. A sentinel makes truncation explicitly unhealthy.
@@ -154,6 +175,38 @@ def grace_statement(since: str, until: str) -> tuple[str, dict[str, Any], dict[s
         "ORDER BY unresolved_at LIMIT @limit",
         {"since": since, "until": until, "limit": GRACE_ROW_LIMIT},
         {"since": param_types.TIMESTAMP, "until": param_types.TIMESTAMP, "limit": param_types.INT64},
+    )
+
+
+# The note the settle drain parks a leased intent with while the fast path has
+# not decided its terminal (settle_outbox_drain._LEASED_UNDECIDED_PARK_NOTE,
+# held equal by a test). Any later failure or other park of the row writes a
+# different last_error.
+LEASED_WAIT_NOTE = "fast path undecided"
+# The drain parks such an intent only while it is at most this old
+# (settle_outbox_apply._LEASED_UNDECIDED_MAX_AGE_SECONDS), and for at most
+# this long at a time (settle_outbox_drain._LEASED_UNDECIDED_PARK_SECONDS).
+LEASED_WAIT_MAX_AGE_SECONDS = 3 * 3600
+LEASED_WAIT_PARK_SECONDS = 300
+LEASED_WAIT_ROW_LIMIT = 100
+
+
+def leased_wait_statement(since: str, until: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Unresolved rows parked for the fast path's decision, created in [since, until).
+
+    A pending row whose last_error is the drain's note for an undecided leased
+    intent. As for the grace rows, the range is on the unresolved index and
+    the other columns come from the base rows of that range only.
+    """
+    return (
+        "SELECT next_attempt_at, unresolved_at FROM tr_settle_outbox"
+        "@{FORCE_INDEX=tr_settle_outbox_unresolved} "
+        "WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until "
+        "AND status='pending' AND last_error=@note "
+        "ORDER BY unresolved_at LIMIT @limit",
+        {"since": since, "until": until, "note": LEASED_WAIT_NOTE, "limit": LEASED_WAIT_ROW_LIMIT},
+        {"since": param_types.TIMESTAMP, "until": param_types.TIMESTAMP, "note": param_types.STRING,
+         "limit": param_types.INT64},
     )
 
 
@@ -224,10 +277,93 @@ def _ages_from_due(reader: Any, observed: float, ages: list[float]) -> list[floa
     return out
 
 
-def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]]) -> list[Any]:
+def _ages_past_leased_waits(reader: Any, observed: float, ages: list[float],
+                            counted: list[float]) -> list[float]:
+    """The counted ages without the rows that wait on the fast path, not on the drain.
+
+    ``ages`` are the creation ages and ``counted`` the same rows' ages after
+    the inline grace (_ages_from_due), in the same order.
+
+    A leased intent's terminal is decided by the fast path. Until it is, the
+    drain asks, parks the row with LEASED_WAIT_NOTE and asks again when the
+    park falls due: the row's age is then the fast path's time, not drain
+    lag, and after an owner crash it can be hours. So a row parked with that
+    note is left out of the percentiles until its park falls due, and from
+    then counts from that due time, which is the drain's own lag in asking
+    again. It is left out rather than counted as zero, so it cannot lower a
+    percentile the other rows set. The row still counts in the backlog, the
+    frozen amount and the oldest age, and its workspace's own admission still
+    counts its amount.
+
+    The exception is bounded three ways. Only a row the drain itself would
+    still park: created at most LEASED_WAIT_MAX_AGE_SECONDS (plus its last
+    park and a second's margin) ago, and due at most LEASED_WAIT_PARK_SECONDS
+    (plus the margin) ahead; a row parked for longer, or due before it was
+    written, keeps its creation age. Only when the backlog has at most
+    LEASED_WAIT_ROW_LIMIT rows created in that range, whatever they are: with
+    more, every age stands, so a fast path that decides nothing for many
+    requests still closes admission. And only when it could turn the gate:
+    the caller reads these rows when the p95 is over the limit without them.
+    A truncated backlog is not read, and if the read fails every age stands:
+    a record still goes out.
+    """
+    import datetime as dt
+    import time
+
+    if len(ages) > HEALTH_ROW_LIMIT:
+        return counted
+    margin = 1
+    span = LEASED_WAIT_MAX_AGE_SECONDS + LEASED_WAIT_PARK_SECONDS + margin
+    in_range = sum(HEALTH_P95_LIMIT_SECONDS < age <= span for age in ages)
+    if not 0 < in_range <= LEASED_WAIT_ROW_LIMIT:
+        return counted
+    def iso(seconds: float) -> str:
+        return dt.datetime.fromtimestamp(seconds, dt.UTC).isoformat().replace("+00:00", "Z")
+    started = time.monotonic()
+    try:
+        rows = _query(reader, leased_wait_statement(iso(observed - span), iso(observed - HEALTH_P95_LIMIT_SECONDS)))
+    except Exception as error:  # any failure: publish the ages as counted, never no record
+        _report_read_failure("drain_leased_wait", error, started)
+        return counted
+    # By creation age, exactly as the caller computed it: None leaves the row
+    # out, a number is its age from when its park fell due.
+    waits: dict[float, list[float | None]] = {}
+    for row in rows:
+        try:
+            next_attempt, created = row
+            start, due_at = _timestamp(created), _timestamp(next_attempt)
+        except (TypeError, ValueError, AttributeError, OverflowError):
+            continue  # an unreadable row keeps its age
+        if due_at < start or due_at > observed + LEASED_WAIT_PARK_SECONDS + margin:
+            continue  # not a park the drain makes for an undecided intent
+        waits.setdefault(observed - start, []).append(None if due_at > observed else observed - due_at)
+    out = []
+    for age, count in zip(ages, counted, strict=True):
+        waiting = waits.get(age)
+        # count == age: of equal creation ages, not the one the grace recounted.
+        if waiting and count == age:
+            late = waiting.pop()
+            if late is not None:
+                out.append(late)
+        else:
+            out.append(count)
+    return out
+
+
+def _percentile(sorted_ages: list[float], p: float) -> float:
+    import math
+
+    return sorted_ages[max(0, math.ceil(len(sorted_ages) * p) - 1)] if sorted_ages else 0.0
+
+
+def _query(reader: Any, statement: tuple[str, dict[str, Any], dict[str, Any]], *,
+           timeout: float = READ_DEADLINE_SECONDS, request_tag: str | None = None) -> list[Any]:
     sql, params, types = statement
+    options: dict[str, str] = {"priority": "PRIORITY_LOW"}
+    if request_tag is not None:
+        options["request_tag"] = request_tag
     return list(reader.execute_sql(sql, params=params, param_types=types,
-                timeout=READ_DEADLINE_SECONDS, retry=None, request_options={"priority": "PRIORITY_LOW"}))
+                timeout=timeout, retry=None, request_options=options))
 
 
 def read_health(database: Any) -> dict[str, Any] | None:
@@ -235,6 +371,69 @@ def read_health(database: Any) -> dict[str, Any] | None:
     if len(rows) != 1:
         return None
     return parse_health_record(rows[0][0])
+
+
+def _begin_explicitly(transaction: Any) -> None:
+    """Begin explicitly so an attempt that fails anywhere can still be rolled back.
+
+    With the SDK's inline begin, the transaction ID arrives with the first
+    read's response; a read that times out first leaves the client no ID, and
+    Transaction.rollback() then sends nothing (2026-11-09 02:07Z alert, when
+    the read still took a lock). Beginning first costs one round trip and takes
+    no locks. The store's database wrapper (configure_spanner_rpc_deadlines)
+    holds the begin to the transaction's timeout_secs with the read and commit;
+    the rollback keeps its own floor.
+    """
+    transaction.begin()
+
+
+# Control-row reads take no lock. Spanner checks at commit that the row is
+# unchanged since the read and aborts the commit otherwise, so each guard and
+# its write still form one serializable step (google.spanner.v1 ReadLockMode).
+CONTROL_READ_LOCK_MODE = TransactionOptions.ReadWrite.ReadLockMode.OPTIMISTIC
+_T = TypeVar("_T")
+
+
+def _run_control(database: Any, txn: Callable[[Any], _T], transaction_tag: str) -> _T:
+    """One read-modify-write of a control row that leaves no lock behind.
+
+    The drain is the row's only writer, yet the row was hot (2026-11-13 22:08Z
+    alert): under the default pessimistic mode the read held a ReaderShared
+    lock until the commit returned. When a commit timed out on the client,
+    Session.run_in_transaction re-raised it without a rollback, so the server
+    kept the transaction and its lock. Each later attempt is younger, so under
+    wound-wait it waited behind that orphan past its 500 ms deadline and left
+    its own, until Spanner reaped them. Now no read holds a lock between round
+    trips, and whatever ends an attempt (a read, the commit or the abort budget),
+    its transaction is rolled back. A rollback after a commit that did land
+    fails harmlessly.
+    """
+    opened: list[Any] = []
+
+    def attempt(transaction: Any) -> _T:
+        opened[:] = [transaction]  # the SDK's abort retries begin a new one
+        _begin_explicitly(transaction)
+        return txn(transaction)
+
+    try:
+        return database.run_in_transaction(attempt, timeout_secs=READ_DEADLINE_SECONDS,
+                                           transaction_tag=transaction_tag,
+                                           read_lock_mode=CONTROL_READ_LOCK_MODE)
+    except BaseException:
+        # Out here the runner's deadline no longer applies. Without one, the
+        # rollback would get the store's 20 s transaction budget; with this
+        # one it gets the rollback floor (storage_gcp_io._ROLLBACK_FLOOR_SECONDS).
+        spanner_rpc_budget(READ_DEADLINE_SECONDS)(_dispose_attempt)(opened)
+        raise
+
+
+def _dispose_attempt(opened: list[Any]) -> None:
+    # Earlier attempts in one runner call ended in Aborted, which the server
+    # already released. The SDK rolls back a callback's plain exception itself.
+    last = opened[-1] if opened else None
+    if (last is not None and getattr(last, "committed", None) is None
+            and not getattr(last, "rolled_back", False)):
+        _rollback_discarded_transaction(last)
 
 
 def _write_control(transaction: Any, identity: str, value: dict[str, Any]) -> None:
@@ -271,7 +470,10 @@ def _claim_cadence(database: Any, identity: str, interval_seconds: float) -> boo
         _write_control(transaction, identity, {"observed_at": now})
         return True
 
-    return bool(database.run_in_transaction(txn, timeout_secs=READ_DEADLINE_SECONDS))
+    # Two drains (old and new revisions in a deploy) can both read a free
+    # claim; the commit check aborts the later writer, whose retry reads the
+    # winner's claim, so only one of them publishes in the interval.
+    return bool(_run_control(database, txn, "tr_drain_control_claim"))
 
 
 def publish_health(database: Any) -> dict[str, Any]:
@@ -283,7 +485,10 @@ def publish_health(database: Any) -> dict[str, Any]:
     comparable maintenance on these transitions.
 
     The p50 and p95 ages count a row in its inline grace from when it falls
-    due (_ages_from_due); the oldest age is every row's creation age.
+    due (_ages_from_due), and leave out a row parked for the fast path's
+    decision until its park falls due (_ages_past_leased_waits); the oldest
+    age is every row's creation age, and the counts and the amount are every
+    row's.
     """
     import json
     import math
@@ -292,7 +497,8 @@ def publish_health(database: Any) -> dict[str, Any]:
     observed = time.time()  # read START, never refresh old evidence on receipt
     # One snapshot for both reads: the grace rows are read as of the backlog.
     with database.snapshot(multi_use=True) as snapshot:
-        rows = _query(snapshot, unresolved_statement())
+        rows = _query(snapshot, unresolved_statement(), timeout=HEALTH_BACKLOG_READ_SECONDS,
+                      request_tag=HEALTH_BACKLOG_REQUEST_TAG)
         complete = len(rows) <= HEALTH_ROW_LIMIT
         ages = []
         amount = dead = 0
@@ -315,9 +521,13 @@ def publish_health(database: Any) -> dict[str, Any]:
             except (TypeError, ValueError, AttributeError, OverflowError):
                 complete, age = False, observed
             ages.append(age)
-        due_ages = sorted(_ages_from_due(snapshot, observed, ages))
+        counted = _ages_from_due(snapshot, observed, ages)
+        if _percentile(sorted(counted), .95) > HEALTH_P95_LIMIT_SECONDS:
+            # Only then can leaving a row out turn the gate: one more read.
+            counted = _ages_past_leased_waits(snapshot, observed, ages, counted)
+        due_ages = sorted(counted)
     def percentile(p: float) -> float:
-        return due_ages[max(0, math.ceil(len(due_ages) * p) - 1)] if due_ages else 0.0
+        return _percentile(due_ages, p)
     value = dict(v=1, authority="local", observed_at=observed,
                  worker_heartbeat=time.time(), complete=complete,
                  sample_count=len(ages), backlog_count=len(rows), frozen_micro=amount,
@@ -332,8 +542,10 @@ def publish_health(database: Any) -> dict[str, Any]:
         prior = parse_health_record(previous[0][0]) if len(previous) == 1 else None
         if prior is not None and prior["observed_at"] > observed:
             return  # A slower old pass cannot overwrite a newer observation.
+        # A newer record committed after this read aborts this commit; the
+        # retry then reads it and returns above.
         _write_control(transaction, HEALTH_ID, value)
 
-    database.run_in_transaction(txn, timeout_secs=READ_DEADLINE_SECONDS)
+    _run_control(database, txn, "tr_drain_health_publish")
     logging.getLogger(__name__).debug("async_drain.health %s", json.dumps(value))
     return value

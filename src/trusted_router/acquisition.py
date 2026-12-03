@@ -27,6 +27,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Request, Response
 
+from trusted_router.ai_referrals import ai_referral_platform
 from trusted_router.config import Settings
 from trusted_router.exchange_analytics import EXCHANGE_MARKET_SLUGS, HOST_RE, PAGE_RE, market_for
 from trusted_router.google_ads_conversions import encrypt_google_ads_click_id
@@ -34,6 +35,10 @@ from trusted_router.marketing_experiments import (
     ONBOARDING_EXPERIMENT_ID,
     assigned_onboarding_cell,
     valid_experiment_identity,
+)
+from trusted_router.request_limits import (
+    UNTRUSTED_LOAD_BALANCER_SUBJECT,
+    normalized_client_identity,
 )
 from trusted_router.storage import STORE
 from trusted_router.storage_models import AcquisitionAttribution, iso_now
@@ -56,6 +61,9 @@ _AUTOMATED_USER_AGENT_TOKENS = (
     "crawler",
     "spider",
     "facebookexternalhit",
+    "chatgpt-user",
+    "claude-user",
+    "perplexity-user",
     "preview",
     "slack-imgproxy",
 )
@@ -136,7 +144,7 @@ def prepare_request_attribution(
             google_click_id=google_click_id,
         )
         changed = True
-    elif _has_explicit_campaign_touch(request):
+    elif _has_explicit_campaign_touch(request) or ai_referral_platform(_external_referer_host(request)):
         first_touch = dict(context.first_touch)
         # The experiment redirect happens after the first landing. Freeze its
         # first actual assignment while retaining the original acquisition touch.
@@ -283,6 +291,22 @@ def request_attribution(request: Request) -> AttributionContext | None:
     return value if isinstance(value, AttributionContext) else None
 
 
+def _website_network_fields(request: Request) -> dict[str, str]:
+    """Only the gateway-overwritten, public peer of this website request."""
+    app = request.scope.get("app")
+    settings = getattr(getattr(app, "state", None), "settings", None)
+    if (not isinstance(settings, Settings) or settings.rate_limit_client_ip_mode != "edge_header"
+            or settings.environment.casefold() in {"test", "local"} or _privacy_signal_enabled(request)):
+        return {}
+    peer = normalized_client_identity(request, settings)
+    if peer == UNTRUSTED_LOAD_BALANCER_SUBJECT:
+        return {}
+    address = ipaddress.ip_address(peer)
+    if address.is_global and not address.is_multicast:
+        return {"website_client_ip": address.compressed}
+    return {}
+
+
 def record_signup_attribution(
     request: Request,
     *,
@@ -347,7 +371,7 @@ def record_signup_attribution(
     if not created:
         return
     _clear_usage_check(workspace_id)
-    domain = _verified_email_domain(verified_email)
+    domain = email_domain(verified_email)
     identity: dict[str, object] = {
         # Preserve the namespace used by the original historical export.
         "account_fingerprint": _fingerprint("tr-account:" + user_id) if user_id else "",
@@ -357,6 +381,7 @@ def record_signup_attribution(
         "customer_domain_verified": bool(domain),
         "customer_domain_basis": "verified_oauth_email" if domain else "not_linked",
         "domain_observed_at": occurred_at if domain else "",
+        **(_website_network_fields(request) if signup_provider != "email" else {}),
         # The page the sign-in started on (path only), so sign-ups can be
         # counted per page. Empty when the browser sent no same-site referer.
         "signup_path": signup_path or "",
@@ -365,11 +390,12 @@ def record_signup_attribution(
     _log_conversion("acquisition.api_key_created", record, extra=identity)
 
 
-def _verified_email_domain(email: str | None) -> str:
+def email_domain(email: str | None) -> str:
+    """Project the DNS name only; verification depends on the source of the email."""
     if not email or email.count("@") != 1:
         return ""
     host = email.rsplit("@", 1)[1].lower()
-    if len(host) > 253 or "." not in host or host.endswith((".local", ".internal", ".test", ".invalid")):
+    if len(host) > 253 or "." not in host or host.endswith((".local", ".internal", ".test", ".invalid", ".localhost")):
         return ""
     if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", p) for p in host.split(".")):
         return ""
@@ -601,15 +627,43 @@ def _record_post_signup_milestone_safely(
     return True
 
 
+# Browser events whose page is the one the visitor is on, so views and sign-in opens count per page.
+PAGE_SCOPED_BROWSER_EVENTS = frozenset({
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+    "page.clicked",
+})
+# Signed-in and sign-in paths can carry IDs; a click toward them keeps the first segment only.
+_PRIVATE_DESTINATION_PREFIXES = ("/console", "/auth")
+
+
+def _click_log_fields(click: dict[str, str]) -> dict[str, str]:
+    fields = {"click_section": click["section"], "click_kind": click["kind"]}
+    if path := click.get("destination_path"):
+        prefix = next((p for p in _PRIVATE_DESTINATION_PREFIXES if path == p or path.startswith(p + "/")), None)
+        fields["destination_path"] = prefix or path
+    if host := click.get("destination_host"):
+        fields["destination_host"] = host
+    return fields
+
+
 def log_browser_funnel_event(
     request: Request, event: str, *, attempt_id: str | None = None,
     http_status: int | None = None, elapsed_ms: int | None = None,
     failure_reason: str | None = None, finish_reason: str | None = None,
+    requester_domain: str = "",
+    catalog: dict[str, object] | None = None,
+    click: dict[str, str] | None = None,
 ) -> None:
     _log_attributed_event(request, event, {
+        **(_click_log_fields(click) if click else {}),
+        **({"requester_domain": requester_domain} if requester_domain and
+           event in {"enterprise_brief_delivered", "enterprise_security_pack_delivered"} else {}),
+        **({"page_path": "/models", **{f"catalog_{key}": value for key, value in (catalog or {}).items()}}
+           if event.startswith("models.") else {}),
         # Page counts describe the sender, not the visitor's original landing.
         **({"page_path": same_site_referer_path(request) or ""}
-           if event in {"landing_viewed", "landing_engaged"} else {}),
+           if event in PAGE_SCOPED_BROWSER_EVENTS else {}),
+        "device_category": device_category(request.headers.get("user-agent", "")),
         **({
             "attempt_id": attempt_id, "flow": "welcome_test",
             "http_status": http_status, "elapsed_ms": elapsed_ms,
@@ -621,7 +675,7 @@ def log_browser_funnel_event(
 def _log_attributed_event(request: Request, event: str, fields: dict[str, object]) -> None:
     """Shared envelope for validated, first-party observations; never pass raw bodies."""
     context = request_attribution(request)
-    if context is None:
+    if context is None or _privacy_signal_enabled(request):
         return
     touch = context.last_touch
     log.info(f"acquisition.{event}", extra={
@@ -629,6 +683,7 @@ def _log_attributed_event(request: Request, event: str, fields: dict[str, object
         "anonymous_fingerprint": _fingerprint(context.anonymous_id),
         **_safe_touch_log_fields(touch),
         **_click_id_log_fields(touch),
+        **_website_network_fields(request),
         **fields,
     })
 
@@ -724,6 +779,7 @@ def log_exchange_site_funnel_event(
         "page_path": touch.get("landing_path", "/"),
         "device_category": device_category(request.headers.get("user-agent", "")),
         **(properties or {}),
+        **_website_network_fields(request),
         **_safe_touch_log_fields(touch),
     }
     # The join key is only meaningful when the browser supplied its ID.
@@ -747,6 +803,7 @@ def onboarding_exposure(request: Request, *, user_id: str, workspace_id: str, re
         'account_fingerprint': _fingerprint('tr-account:' + user_id),
         'workspace_fingerprint': _fingerprint(workspace_id),
         **_safe_touch_log_fields(context.first_touch),
+        **_website_network_fields(request),
     })
     return cell
 
@@ -759,6 +816,7 @@ def pageview_attribution_fields(request: Request) -> dict[str, object]:
         "anonymous_fingerprint": _fingerprint(context.anonymous_id),
         **_safe_touch_log_fields(context.last_touch),
         **_click_id_log_fields(context.last_touch),
+        **_website_network_fields(request),
     }
 
 
@@ -797,6 +855,7 @@ def _log_conversion(
 def _safe_touch_log_fields(touch: dict[str, str]) -> dict[str, object]:
     return {
         "utm_source": touch.get("utm_source"),
+        "ai_referral_platform": ai_referral_platform(touch.get("utm_source")),
         "utm_medium": touch.get("utm_medium"),
         "utm_campaign": touch.get("utm_campaign"),
         "utm_term": touch.get("utm_term"),

@@ -37,7 +37,7 @@ answered request is the decide path's alone.
 Throughout, `DB` is
 `projects/quill-cloud-proxy/instances/trusted-router-nam6/databases/trusted-router`
 and `fastpathctl` is `/opt/fastpath/fastpathctl` on a node (`gcloud compute
-ssh tr-fastpath-13 --zone=us-central1-a --project=quill-cloud-proxy
+ssh tr-fastpath-17 --zone=us-central1-a --project=quill-cloud-proxy
 --tunnel-through-iap`, as `fastpath-alerts.md` reaches one).
 
 ## Before anything
@@ -98,15 +98,20 @@ ssh tr-fastpath-13 --zone=us-central1-a --project=quill-cloud-proxy
    other serving. That is done, and the release each node runs read from
    its process ("Taking a pinned release"), before any step below.
 3. **Python's side**, on the serving revision: `TR_EDGE_POLICY_PUBLISH_ENABLED=true`
-   (I1), `TR_FASTPATH_PILOT_ENABLED=true` and the workspace in
-   `TR_FASTPATH_PILOT_WORKSPACES` (`scripts/deploy/fastpath_lists.sh`, rendered by
-   `rollout.sh`); a
-   workspace the policy's pilot set does not name passes
-   `policy.not_pilot_workspace` before any key is read when the set is
-   empty, and otherwise once its key and workspace facts are read and
-   eligible (§3; `decide.go`: the empty set is checked before the key's
-   cache, the workspace's own membership in `policyPass` after the key's
-   and the workspace's gates). The workspace is enabled on the
+   (I1), `TR_FASTPATH_PILOT_ENABLED=true` and the workspace one the pilot
+   covers: since the widening's WS2 (2026-11-09) `TR_FASTPATH_PILOT_ALL=true`
+   in `rollout.sh`, so every workspace but those on
+   `TR_FASTPATH_PILOT_EXCLUDE` (`scripts/deploy/fastpath_lists.sh`), with
+   `TR_FASTPATH_PILOT_WORKSPACES` empty; out of all mode, the workspace in
+   that explicit set. A workspace the policy does not cover passes
+   `policy.not_pilot_workspace`: before any key is read when the policy
+   covers nobody (the explicit set empty out of all mode), and otherwise
+   once its key and workspace facts are read and eligible (§3;
+   `decide.go`: `CoversAny` is checked before the key's cache, the
+   workspace's own coverage in `policyPass` after the key's and the
+   workspace's gates). In all mode a covered workspace with no decide row
+   on, its own or the wildcard, passes with the row's reason (§2), as a
+   pilot workspace did before. The workspace is enabled on the
    switch (`fastpathctl -database $DB enable WORKSPACE`, idempotent;
    `fastpath-p1.md`): for one the node's copy of the switch does not
    enable, a request whose decide row says on passes
@@ -137,10 +142,15 @@ withdrawn digest within 60 s, and Python's own 401, 402, 403 or pause 503
 on a request the edge passes evicts the key sooner (`decide_path.go`,
 `evict`). The decide row is the lever the edge reads soonest.
 
-What `decide off` does: one transaction writes the workspace's row for the
-cloud and region with `decide` false and `changed_at` the commit's
-timestamp (`fastpath/internal/store/decide.go`, `SetDecide`, an
-`InsertOrUpdate`); `decide-off-all` sets every row false in one statement,
+What `decide off` does: one transaction per region writes the workspace's
+row for the cloud and region with `decide` false and `changed_at` the
+commit's timestamp (`fastpath/internal/store/decide.go`, `SetDecide`, an
+`InsertOrUpdate`), every wildcard region in turn without `-region`; on exit
+1 the regions before the failed one are written, so run it again. Undoing
+a whole stop names each region: `decide on WORKSPACE -region R` (or `decide
+delete WORKSPACE -region R -follow-wildcard`) for us-central1, us-east4,
+europe-west4 and us-west1, since `on` and `delete` without `-region` touch
+us-central1 alone; `decide-off-all` sets every row false in one statement,
 rows kept (`DecideOffAll`). Each node with `-edge-decide` copies the whole table: a read begins every
 5 s and is given 5 s (`fastpath/internal/edge/decide.go`, `DecideEvery`,
 `decideCopy.run`), so a row turned off is seen by a node within 10 s of the
@@ -153,8 +163,9 @@ The row touches neither the switch nor the leases: what the edge admitted
 settles as before.
 
 **The wildcard row** (`docs/design/fast-admission-widening.md` §6). The
-row `('*', gcp, us-central1)` decides for every workspace with no row of
-its own for that cloud and region; a workspace's own row, on or off, wins
+row `('*', gcp, R)`, one per region R (us-central1, and from 2026-11-15
+us-east4, europe-west4 and us-west1), decides for every workspace with no row of its
+own for that cloud and region; a workspace's own row, on or off, wins
 over it, so `decide off WORKSPACE` writes an override that holds under the
 wildcard, and `decide on WORKSPACE` decides with the wildcard off. With no
 wildcard row the table means what it meant before. The node's copy keeps
@@ -167,6 +178,13 @@ refuse it, and the wildcard has commands of its own:
 ```bash
 fastpathctl -database $DB decide wildcard on|off|status [-cloud gcp] [-region us-central1]
 ```
+
+`on` and `off` take `-region` `us-central1`, `us-east4`, `europe-west4` or
+`us-west1`, each its own row; the region is the request's (`gwauth.ChooseRegion`), not the
+node's, which stays us-central1. Any other cloud or region exits 2. Without
+`-region`, `decide off WORKSPACE`, `decide wildcard off` and both statuses
+cover all four regions (the stop is whole, status the worst case); `on`
+without `-region` names us-central1 alone.
 
 `decide wildcard status` exits 3 while the wildcard row is on and 0 while
 it is off or absent. The row is written only once `fastpathwatch edge`
@@ -222,9 +240,9 @@ delete '*'` removes the wildcard row itself (`"wildcard": true`), so every
 workspace without a row of its own stops deciding in that cloud and region;
 `decide wildcard off` is the same stop and keeps the row for
 `decide-restore`, which is why the way back below uses it. `decide wildcard
-on` and `off` write only `gcp`, `us-central1` (widening §4(c): the AWS and
-Azure planes and every other region stay out) and refuse any other
-`-cloud` or `-region`, exit 2 and nothing written; `status` and `decide
+on` and `off` write only `gcp` in `us-central1`, `us-east4`, `europe-west4`
+and `us-west1` (widening §4(c): the AWS and Azure planes stay out) and
+refuse any other `-cloud` or `-region`, exit 2 and nothing written; `status` and `decide
 delete '*'` take any.
 
 ## 2. The node attribute
@@ -574,7 +592,11 @@ hour and a day before the next; the pilot workspace after the operator's.
 From WS3 of `docs/design/fast-admission-widening.md` (§8.2) the wildcard
 row decides instead: `decide wildcard on` for `gcp`, `us-central1`, after
 every node runs a release that reads it, then the include list's own on
-rows deleted (`decide delete WORKSPACE`), so they decide under it. The
+rows deleted (`decide delete WORKSPACE`), so they decide under it. WS3r
+turns on the wildcard of the enclave regions whose requests reach the
+nodes, one at a time with step 4's reads an hour apart: `decide wildcard
+on -region us-east4`, then `-region europe-west4`, then `-region
+us-west1`; `decide wildcard off -region R` is that region's way back. The
 decide path's count line then attributes each answer, the 200s and the
 503s, to the row it came from (`decided_via={"own":N,"wildcard":M}`, the
 design's `decided.via`), which `fastpathwatch edge` sums under
@@ -595,6 +617,59 @@ only (widening §8.1): a node up since before the step carries keys from
 before it, so while every line is excluded `distinct_keys` is 0 and the
 bar cannot be read until a node's shadow restarts after the step's start
 (the next node cycle, or a deploy).
+The decide line carries its pass mix, counted beside `passed`, each pass
+once, and after it the key cache's counts; neither changes anything the
+edge answers or passes. `float_at={...}`
+counts the `body.float` passes by where the first float is
+(`gwauth/float_at.go`): `provider.max_price` (only a float inside a limit's
+list or object: a limit itself is no `body.float`, the evaluator reads it
+and passes a spelling it does not read under its own reason,
+`evaluate.max_price.not_object`, `.option`, `.type`, `.negative`,
+`.exponent` or `.digits`, in `passed`),
+`provider.preferred_max_latency`, `provider.preferred_min_throughput`,
+`provider.sort`, `provider.options`, `provider.other`, `trace`, `metadata`,
+`tags`, `extra` (a member the schema does not declare, its name never
+recorded), `declared.<field>` (a declared field such as `max_tokens`
+written `64.0`) or `non_finite`. `passed_enabled={...}` counts the passes,
+by reason, whose key belongs to a workspace the node's copy of the switch
+enables, and `passed_unknown={...}` those whose workspace the node could
+not tell (`enabled_unknown=N` is its sum); a pass in neither is of a
+workspace the copy leaves off. The workspace is the pipeline's when it read
+the key's facts, else what the key cache already holds for the body's
+lookup hash, read with no fill and no use (`decider.attribute`). One
+worker per node does that reading, handed each pass once its forward to
+Python has returned, so no request or connection waits on it and a pass's
+reason and its mix can fall in consecutive lines; with its queue (256)
+full a mix is dropped and counted in `mix_dropped=N`. A pass Python
+refuses (401, 402, 403, its pause 503) has its key read before the edge
+evicts it. Its blind spot: the cache holds a key only once one of its
+requests reached the key's facts on that node, so a workspace whose every
+request fails a body or boot gate counts unknown, and so does a body the
+edge did not read, cannot decode, or (when the strict parse did not read
+the lookup hash) of 64 KiB or more, and a refused pass whose lookup hash
+only a lenient read of the body finds, when the decide shadow evicts its
+key before the worker reads it. Two more
+skew it the other way: a lookup hash the cache last found naming no key is
+counted not enabled even past the 5 s the cache trusts that answer, and a
+switch copy older than three of its intervals enables no workspace, which
+the edge cannot tell apart, so while the switch cannot be read
+`passed_enabled` falls to 0 without `passed_unknown` rising.
+`fastpathwatch edge` sums the three maps under `decide.by_name`, and
+`enabled_unknown` and `mix_dropped` under `decide.counts`.
+After the pass mix come the key cache's counts: `cache_miss={...}`, the
+lookups that found the key's cache entry cold or stale, by why (`cold.new`
+the key's first sighting on the node since its process started,
+`cold.evicted` dropped by Python's refusal of the key or of a key of its
+workspace, `cold.displaced` the size bound, `cold.negative` a lookup hash
+with no key past its 5 s, `cold.read_failed` and `cold.read_timeout` a
+first read that failed, `stale.idle` unused for more than a minute so not
+refreshed, `stale.unrefreshed` in use but no refresh reached it,
+`stale.read_failed` and `stale.read_timeout` its last read failed); with no
+wait each is a `cache.key` pass, so the map says why those passed.
+`cache_wait={...}` counts the read-through's waits (`-edge-decide-cache-wait`,
+`fastpath-deploy.md`, "The decide cache's wait") by what they came to
+(`filled`, `unfilled`, `timed_out`), and `cache_wait_ms_sum` and
+`cache_wait_ms_max` their time; all are empty with the wait off.
 A row is per cloud and region: another region's row waits on `rollout.sh`
 rendering `settle_outbox_enabled` the same in every region (decision 11)
 and on the policy's `fastpath_pilot_regions` naming it. A workspace leaves
@@ -658,6 +733,139 @@ moves in `rollout.sh`, a Python deploy, `off` straight to `enforce`; the
 `alert` stage is skipped, and the decide rows are untouched. `edge_decide_window_unread` (`fastpath-alerts.md`) watches the
 reads once it is on.
 
+## 7. Strict keys with no limit
+
+A `budget_strict` key with no lifetime limit and no window is gated by the
+setting `fastpath_pilot_strict_keys`, which the edge policy carries
+(`docs/design/fast-admission-e2-strict-keys.md` §5). Absent, which is off,
+every strict key passes `key.budget_strict` as before. `shadow` composes a
+limitless strict key for the shadow and still passes it `key.budget_strict`;
+`enforce` decides it as an uncapped key, with no key hold. A strict key with
+any limit passes under every setting, as before. Under `enforce` a limitless
+strict key whose `tr_key_limit` shard 0 the key's read found missing,
+mirroring a limit, or not read passes `key.budget_strict_row.missing`,
+`.limited` or `.unread`, one whose `usage_shard_count` is not 1 passes
+`key.budget_strict_shards`, and Python answers it.
+
+The shadow line's `strict` map counts the classes of these keys' decisions.
+`fastpathwatch edge` gives `strict_compared`, `strict_agree_full`,
+`strict_would_admit_python_refused` and `strict_python_busy`. Python's
+strict-budget-busy 503 is `strict.python_busy`, never a page; any refusal of
+what Go would admit is the critical `would_admit_python_refused`.
+
+Before the setting moves from `shadow` to `enforce` (§6 of the design): 20,000
+`strict_compared` with zero `strict_would_admit_python_refused`. It moves in
+`rollout.sh`, a Python deploy, only once the edge release that reads the
+member is pinned on both nodes. The gate was taken early on 2026-11-30
+(design §6), and the setting is `enforce`.
+
+## 8. Keys with a lifetime cap
+
+A key with a lifetime cap that is not `budget_strict` is gated by the setting
+`fastpath_pilot_soft_caps`, which the edge policy carries
+(`docs/design/fast-admission-e2-soft-caps.md` §5).
+
+**Off** (the member absent). Every capped key passes `key.key_cap` as
+before, and its `tr_key_limit` rows are never read. Its decisions are the
+ones of before. Two things do change on a node that runs this release, under
+every setting, because a capped key is now in the cache's cohort:
+
+- the cache reads and keeps warm the credit rows of the key's workspace: at
+  most one strong read every 5 s for each such workspace on each node, while
+  the key was used in the last minute;
+- on a node with the read-through wait on (`-edge-decide-cache-wait`,
+  100 ms where it is set), a capped key's request that finds the workspace's
+  credit entry cold waits for one more strong read before it passes. If that
+  wait times out it passes as `cache.key`, not `key.key_cap`.
+
+**Shadow.** The edge still passes the key as `key.key_cap`. The shadow
+composes its answer, reads the key's rows off the request path (at most five
+checks a second a node, a bucket of their own) and compares.
+
+**Enforce.** The edge reads the rows for each request (request tag
+`fastpath-read-key-cap`) and answers, with no key hold, when every row has
+room for ten of the request's holds and for what this node answered on the
+key in the last five minutes on top. Otherwise Python answers, and the pass
+says why:
+
+| Pass | Meaning |
+|---|---|
+| `key_cap.near` | under ten holds of room: near the cap, or past it |
+| `key_cap.busy` | ten holds of room, but not beside this node's own answers of the last five minutes, which may not have settled |
+| `key_cap.untracked` | the node cannot say what it answered on the key lately: it started within the last five minutes, or its table of pending sums is full. The rows are not read. Expect it on every capped key for five minutes after an edge restart or deploy |
+| `key_cap.unread` | the read failed or ran past 300 ms |
+| `key_cap.rows` | rows missing, or not as Python's writers leave them |
+| `key_cap.config_drift` | the cap changed since the edge read the key |
+| `key_cap.overflow` | a sum left int64 |
+
+A strict key with a cap passes `key.key_cap` under every setting.
+
+The cap is not exact for a key the edge answers (design §4.5). One edge
+process's answers that have not settled never exceed the room it read under
+the cap when it last answered. Processes do not see each other, so a burst
+can pass the cap by at most the largest room a process reads while the
+burst lasts, once for each edge process. That room can be more than was
+left when the burst began (Python's holds being refunded widen it), and is
+never more than what is unspent under the cap. A request that runs longer
+than five minutes, or whose charge is booked later than that (the drain
+after an outage, a reaped stream's last snapshot), is outside that bound.
+After an overshoot the key reads no room, the edge passes it, and Python
+answers the 402.
+
+The shadow line's `soft_cap` map counts the classes of these keys'
+decisions and its `caps` map the checks. `fastpathwatch edge` gives
+`soft_cap_compared`, `soft_cap_agree_full`,
+`soft_cap_would_admit_python_refused`, `soft_cap_race`,
+`soft_cap_race_unconfirmed`, `soft_cap_near`, `soft_cap_would_pass`,
+`soft_cap_unchecked`, `soft_cap_reads`, `soft_cap_admits`,
+`soft_cap_near_python_refused`, `soft_cap_near_python_refused_keys` and
+`soft_cap_unread`.
+
+When Go would admit and Python refuses the cap, the shadow reads the key's
+rows once more. `cap_race` means the room Go read is gone: counted, not
+paged. `would_admit_python_refused` (the rows still hold the request) and
+`cap_race_unconfirmed` (no re-read, rows that are no longer the cap's, or a
+reading the shadow does not know; the `caps` map's
+`race.unconfirmed.<why>` says which) both page.
+
+Each of the three writes one line to the node's log, which is where a race
+is read:
+
+```text
+fastpath edge decide shadow cap race: class=... key=<first 8 characters of the key hash> hold=... room=... need=... reread_most=... reread_pooled=... why=...
+```
+
+`hold` is the request's estimate, `room` and `need` Go's first read, and
+`reread_most` and `reread_pooled` the largest row room and the rows' rooms
+together on the re-read (`none` where it gave no rooms). A confirmed race
+shows both below the hold. A page carries the same figures. A node writes
+at most 20 such lines a period.
+
+Before the setting moves from `shadow` to `enforce` (§6 of the design), over
+one span:
+
+- 20,000 `soft_cap_admits`, with zero `soft_cap_would_admit_python_refused`
+  and zero `soft_cap_race_unconfirmed`. An admit counts only where Python's
+  own cap check answered the request: a 200 it authorized afresh, or a 402
+  that names the cap;
+- at least 100 `soft_cap_near_python_refused` across at least 10 keys
+  (`soft_cap_near_python_refused_keys`): Python's cap refusals seen on
+  requests the shadow checked. Without them the zero above proves nothing,
+  and one spent key retried would reach 100 alone;
+- every `soft_cap_race` read, from its line above. It does not reset the
+  count;
+- `soft_cap_unread` under 0.1% of `soft_cap_reads`, and the reads' p99 under
+  50 ms.
+
+The gate cannot see the overshoot: under `shadow` Python holds every
+request. Its admit count is also more than `enforce` will answer, which
+passes `key_cap.busy` and `key_cap.untracked` besides.
+
+The setting moves in `rollout.sh`, a Python deploy, and from `off` only once
+the edge release that reads the member is pinned on every node: a node on an
+earlier release refuses a policy that carries it and passes everything
+(`cache.policy`).
+
 ## The way back, fastest first
 
 As §9 and decision 17 give it. Each step leaves the ones after it
@@ -677,6 +885,13 @@ untouched, and what the edge admitted settles through Python as before.
    back to `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge
    passes every windowed key `key.key_window` from its first policy without
    the member, within the policy's 60 s life (§6).
+   **Strict keys only**, every workspace: `fastpath_pilot_strict_keys` back
+   to `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
+   every strict key `key.budget_strict` within the policy's 60 s life (§7).
+   **Capped keys only**, every workspace: `fastpath_pilot_soft_caps` back to
+   `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
+   every capped key `key.key_cap` within the policy's 60 s life, before any
+   read (§8). What it already answered settles through Python as before.
    Under the wildcard, `decide off WORKSPACE` writes an own off row,
    which wins over it; `decide status WORKSPACE` exits 0 with `via` `own`.
    Never `decide delete` an off row to undo a step under an on wildcard:

@@ -294,6 +294,10 @@ func inputOf(t *testing.T, f goldenFile, snap snapshotFacts, c goldenCase) Compo
 		n = strings.TrimSpace(n)
 		in.InvocationNonce = &n
 	}
+	if id, ok := member(body, "gateway_request_id").(string); ok {
+		id = strings.TrimSpace(id)
+		in.GatewayRequestID = &id
+	}
 	if v := member(body, "estimated_input_tokens"); v != nil {
 		in.EstimatedInputTokens = intOf(t, v)
 	}
@@ -398,6 +402,22 @@ func answered(f goldenFile) []goldenCase {
 
 func hasLabel(c goldenCase, label string) bool { return slices.Contains(c.Labels, label) }
 
+func TestNewGatewayReceivesSameOpenAISubjectAsPython(t *testing.T) {
+	in, c := baseAsync(t, loadAsyncGoldens(t))
+	in.KeyOwnerID, in.OpenAISafety = "same-user", true
+	staged, err := Stage(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	composed, err := staged.Finish(c.Admitted.Envelope, endOfLife(t, c.goldenCase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(composed.Render(c.Expect.timing(), false), []byte(`"openai_safety_identifier":"fe1ee91ba0967306cb5d5f8969cc6d1b8c39e6a36f2f57d93a8b55c9314f864e"`)) {
+		t.Fatal("wrong owner identifier")
+	}
+}
+
 // TestEveryAnsweredCaseIsPythonsBytes: the 200 body byte for byte, with
 // the case's timing (P1 pins perf_counter, so its values are the ones in
 // the body), and after a read-back for an unknown_landed case.
@@ -455,6 +475,10 @@ func TestEveryPayloadAndRowIsPythons(t *testing.T) {
 			"settled": false, "created_at_us": json.Number(strconv.FormatInt(a.CreatedAt.UnixMicro(), 10)),
 			"payload": a.Payload, "idempotency_fingerprint": a.IdempotencyFingerprint,
 			"stage_d_boot_kid": a.StageDBootKid, "invocation_nonce": nonce,
+		}
+		// The request-log id, written only when the body sends one.
+		if a.GatewayRequestID != nil {
+			gotA["gateway_request_id"] = *a.GatewayRequestID
 		}
 		// A stream's two columns, written only for one (NULL otherwise).
 		if a.PricingSnapshot != nil {

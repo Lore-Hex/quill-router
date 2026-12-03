@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"math"
+	"math/big"
 	"slices"
 	"sync"
 	"testing"
@@ -119,6 +121,17 @@ func TestGrantRefusesWhatTheDesignRefuses(t *testing.T) {
 			t.Errorf("%s: %+v %v, want refused %q", c.name, got, err, c.refused)
 			continue
 		}
+		// The floor's and the allowance's refusals say the headroom they
+		// read, which the owner weighs against the request (owner/starved.go).
+		var headroom int64
+		if c.refused == RefusedFloor || c.refused == RefusedAllowance {
+			for _, credit := range c.credits {
+				headroom += credit
+			}
+		}
+		if got.Headroom != headroom {
+			t.Errorf("%s: headroom %d, want %d", c.name, got.Headroom, headroom)
+		}
 		if after := readRows(t, ws); !slices.Equal(after, before) || leaseCount(t, ws) != 0 {
 			t.Errorf("%s: the refused grant wrote rows %+v, leases %d", c.name, after, leaseCount(t, ws))
 		}
@@ -133,19 +146,25 @@ func TestGrantRefusesWhatTheDesignRefuses(t *testing.T) {
 }
 
 // TestTheRequiredTierIsTheNodes: a workspace at tier 2 is granted under
-// today's RequiredTier 1 and refused under 3 (docs/design/fast-admission-
-// widening.md, (b)); an operator's override to 3 with its identity met is
+// RequiredTier 1 with a tier-2 allowance, refused for its allowance under
+// RequiredTier 1 without one, and refused for the tier under 3 whatever its
+// allowance (docs/design/fast-admission-widening.md, (b)); an operator's
+// override to 3 with its identity met is
 // granted, Python having written the effective tier on every shard beside
 // the override's; an override whose effective tier stayed 1 is still
 // refused, since the grant reads the effective tier, not the override's.
 func TestTheRequiredTierIsTheNodes(t *testing.T) {
 	ctx := context.Background()
 	today := spikeStore(t, func(c *Config) { c.RequiredTier = 1 })
-	widened := spikeStore(t)
+	lowered := spikeStore(t, func(c *Config) { c.RequiredTier, c.AllowanceTier2 = 1, c.Allowance })
+	widened := spikeStore(t, func(c *Config) { c.AllowanceTier2 = c.Allowance })
 	ws := seedWorkspace(t, 100, 100)
 	setRows(t, ws, map[string]any{"trust_tier": int64(2)})
-	if got, err := today.Grant(ctx, grantOf(ws, 10)); err != nil || got.Refused != "" {
-		t.Fatalf("tier 2 under RequiredTier 1: %+v %v", got, err)
+	if got, err := today.Grant(ctx, grantOf(ws, 10)); err != nil || got.Refused != RefusedTierAllowance {
+		t.Fatalf("tier 2 under RequiredTier 1 with no tier-2 allowance: %+v %v", got, err)
+	}
+	if got, err := lowered.Grant(ctx, grantOf(ws, 10)); err != nil || got.Refused != "" {
+		t.Fatalf("tier 2 under RequiredTier 1 with a tier-2 allowance: %+v %v", got, err)
 	}
 	before := readRows(t, ws)
 	if got, err := widened.Grant(ctx, grantOf(ws, 10)); err != nil || got.Refused != RefusedTier {
@@ -395,4 +414,22 @@ func TestGrantReadinessSaysWhyAGrantWouldBeRefused(t *testing.T) {
 		t.Fatalf("the grant above the floor: %+v %v", got, err)
 	}
 	readyAt(above, RefusedFloor, "headroom at the floor once a lease holds the rest")
+}
+
+// TestSaturatedKeepsWhatFitsAndClampsTheRest: a refusal's headroom is the
+// signed sum as an int64 when it fits, else the nearest bound, so the
+// owner never reads a huge headroom as small or a deep debt as large.
+func TestSaturatedKeepsWhatFitsAndClampsTheRest(t *testing.T) {
+	huge := new(big.Int).Lsh(big.NewInt(1), 70)
+	for _, c := range []struct {
+		v    *big.Int
+		want int64
+	}{
+		{big.NewInt(0), 0}, {big.NewInt(-5), -5}, {big.NewInt(math.MaxInt64), math.MaxInt64},
+		{big.NewInt(math.MinInt64), math.MinInt64}, {huge, math.MaxInt64}, {new(big.Int).Neg(huge), math.MinInt64},
+	} {
+		if got := saturated(c.v); got != c.want {
+			t.Errorf("saturated(%v) = %d, want %d", c.v, got, c.want)
+		}
+	}
 }

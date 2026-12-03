@@ -8,6 +8,7 @@ from dataclasses import replace
 from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
+    maple_managed_endpoint,
     provider_model_available_from_gateway_region,
 )
 from trusted_router.regions import cloud_for_region
@@ -46,6 +47,10 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if endpoint.provider == "maple" and not maple_managed_endpoint(
+        endpoint.model_id, endpoint.upstream_id, endpoint.usage_type,
+    ):
+        return False
     # Deployment scripts use native cloud region IDs. Catalog publication is
     # not authorization: request origins still require the exact gateway ID.
     region = {

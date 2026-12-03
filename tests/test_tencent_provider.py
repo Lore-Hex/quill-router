@@ -12,6 +12,7 @@ from tests import catalog_vehicles
 from trusted_router.provider_lifecycle import (
     TENCENT_OFF_PEAK_PRICES,
     ProviderPrice,
+    provider_model_retired,
     provider_price_microdollars,
     provider_pricing_schedule,
 )
@@ -34,7 +35,7 @@ def test_tencent_uses_singapore_usd_not_cheaper_guangzhou_prices() -> None:
     assert prices["mimo-v2.6-pro"].tiers[0].prompt_cached_micro_per_m == 3_600
     assert prices["hy3"].prompt_micro_per_m == 132_000
     tiers = prices["minimax-m3"].tiers
-    assert [t.max_prompt_tokens for t in tiers] == [524_288, None]
+    assert [t.max_prompt_tokens for t in tiers] == [512_000, None]
     assert [t.completion_micro_per_m for t in tiers] == [1_200_000, 2_400_000]
     assert prices["deepseek-v4.1-flash"].prompt_micro_per_m == 150_000
     assert all("vendor direct" not in key for key in prices)
@@ -48,6 +49,23 @@ def test_tencent_step5_october_price_matches_published_singapore_tariff() -> Non
     assert step.prompt_micro_per_m == 1_000_000
     assert step.completion_micro_per_m == 2_700_000
     assert step.tiers[0].prompt_cached_micro_per_m == 50_000
+
+
+def test_tencent_accepts_the_api_parameter_column() -> None:
+    # Refresh run 42864346256 (2026-11-10) held Tencent: the Singapore table
+    # gained a "Model (API Parameter)" second column.
+    html = (FIXTURES / "tencent_singapore_prices_2026-11-10.html").read_text()
+    prices = tencent.parse_prices(html)
+    assert prices["glm-5.3"].prompt_micro_per_m == 1_400_000
+    assert prices["hy4"].prompt_micro_per_m == 834_000
+    assert [t.completion_micro_per_m for t in prices["minimax-m3"].tiers] == [1_200_000, 2_400_000]
+    assert prices["deepseek-v4.1-flash"].prompt_micro_per_m == 150_000
+    # Explicit cache-write tariffs still exclude the model; vendor-direct rows stay out.
+    assert "kimi k3.1 pro" not in prices
+    assert all("vendor direct" not in key for key in prices)
+    # Only that exact column is dropped; any other new column still fails closed.
+    with pytest.raises(ValueError, match="unexpected pricing columns"):
+        tencent.parse_prices(html.replace("Model (API Parameter)", "Model (Region)"))
 
 
 @pytest.mark.parametrize("old,new", [
@@ -83,7 +101,12 @@ def test_tencent_manifest_credits_route_only_priced_canary_successes() -> None:
     from trusted_router.catalog import PROVIDERS
 
     rows = json.loads(tencent.MANIFEST_PATH.read_text())["models"]
-    eligible = {row["id"]: row for row in rows if row.get("routable") is True}
+    # Scheduled retirements drop a route from the registry once they take effect.
+    eligible = {
+        row["id"]: row for row in rows
+        if row.get("routable") is True
+        and not provider_model_retired("tencent", row["id"], row.get("upstream_id"))
+    }
     # Account canaries gate our Credits key, not a customer's BYOK entitlement.
     endpoints = [
         e for e in catalog_vehicles.registry_endpoints().values()
@@ -197,6 +220,72 @@ def test_tencent_discovery_joins_exact_catalog_prices_and_canaries(
     probes.clear()
     tencent.fetch()
     assert [p["model"] for p in probes] == ["glm-5.3-flash"]
+
+
+# Bodies served for both 1300/78934 and 1300/78937 after intl.cloud.tencent.com
+# began to 301 to www.tencentcloud.com: the EdgeOne cookie script from
+# 2026-11-19 13:35Z, then the EOJsChallengeSDK interstitial (fetched
+# 2026-11-30/12-01; refresh run 46381297398 held on "missing language model
+# capabilities table" because it carries neither cookie name).
+BOT_CHALLENGE_FIXTURES = (
+    "tencent_docs_bot_challenge_2026-11-19.html",
+    "tencent_docs_js_challenge_sdk_2026-11-30.html",
+)
+
+
+def bot_challenge_html(fixture: str = BOT_CHALLENGE_FIXTURES[0]) -> str:
+    return (FIXTURES / fixture).read_text()
+
+
+@pytest.mark.parametrize("fixture", BOT_CHALLENGE_FIXTURES)
+@pytest.mark.parametrize("challenged", [tencent.MODELS_DOC_URL, tencent.PRICING_URL])
+def test_tencent_bot_challenge_holds_with_its_own_reason(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, challenged: str, fixture: str,
+) -> None:
+    # Refresh runs 44601888558 and 46381297398 held Tencent on "missing
+    # language model capabilities table". The page had not changed shape: the
+    # docs host answered with a JavaScript bot challenge. Keep failing closed,
+    # and say so.
+    monkeypatch.setenv("TENCENT_API_KEY", "test-key")
+    monkeypatch.setattr(tencent.CATALOG, "manifest_path", tmp_path / "tencent.json")
+    pages = {tencent.MODELS_DOC_URL: models_html(), tencent.PRICING_URL: prices_html(), challenged: bot_challenge_html(fixture)}
+    monkeypatch.setattr(tencent, "fetch_html", lambda url: pages[url])
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": [{"id": "hy3", "status": "online"}]})
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kw: True)
+    with pytest.raises(ValueError, match="^tencent: documentation host served a JavaScript bot challenge"):
+        tencent.fetch()
+    assert not (tmp_path / "tencent.json").exists()
+
+
+@pytest.mark.parametrize("fixture", BOT_CHALLENGE_FIXTURES)
+def test_tencent_bot_challenge_is_detected_by_document_fetch(monkeypatch: pytest.MonkeyPatch, fixture: str) -> None:
+    monkeypatch.setattr(tencent, "fetch_html", lambda url: bot_challenge_html(fixture))
+    with pytest.raises(ValueError, match="^tencent: documentation host served a JavaScript bot challenge"):
+        tencent._document(tencent.MODELS_DOC_URL)
+
+
+def test_tencent_real_documents_are_not_mistaken_for_a_challenge(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tencent, "fetch_html", lambda url: models_html())
+    assert tencent._document(tencent.MODELS_DOC_URL) == models_html()
+    for markers in ("__tst_status EO_Bot_Ssid", "TEOJsChallengeSdk-global.js EOJsChallengeSDK"):
+        mentions = models_html() + f"<p>{markers}</p>"
+        assert "<table" in mentions
+        monkeypatch.setattr(tencent, "fetch_html", lambda url, page=mentions: page)
+        assert tencent._document(tencent.MODELS_DOC_URL) == mentions
+
+
+@pytest.mark.parametrize("body", [
+    "<html><body><p>Moved</p></body></html>",
+    # One marker of a variant is not that variant's challenge.
+    "<html><script src='TEOJsChallengeSdk-global.js'></script></html>",
+    "<html><script>document.cookie='__tst_status=1'</script></html>",
+])
+def test_tencent_tableless_non_challenge_still_reports_missing_table(
+    monkeypatch: pytest.MonkeyPatch, body: str,
+) -> None:
+    monkeypatch.setattr(tencent, "fetch_html", lambda url: body)
+    with pytest.raises(ValueError, match="^tencent: missing language model capabilities table$"):
+        tencent.parse_models(tencent._document(tencent.MODELS_DOC_URL))
 
 
 @pytest.mark.parametrize("at,peak", [

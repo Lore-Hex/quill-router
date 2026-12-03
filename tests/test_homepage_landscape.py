@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -9,7 +10,6 @@ import pytest
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
-from tests.homepage_copy import LANDSCAPE_MULTICLOUD_HEADING
 from trusted_router import dashboard
 from trusted_router.catalog import MODELS, Model
 from trusted_router.config import Settings
@@ -32,11 +32,22 @@ def test_landscape_root_integrates_catalog_assets_csp_and_signin(client: TestCli
     response = client.get("/")
     assert response.status_code == 200
     page = BeautifulSoup(response.text, "html.parser")
-    for section in ("top", "request", "models", "migrate", "verify", "pricing", "customers", "faq"):
+    for section in ("top", "request", "models", "migrate", "verify", "press", "pricing", "customers", "faq"):
         assert page.select_one(f"section#{section}")
-    # The production smoke test checks this heading on the live homepage.
-    assert LANDSCAPE_MULTICLOUD_HEADING in page.select_one("section#verify").get_text()
-    assert len(page.select("[data-mobile-disclosure][open]")) == 7
+    order = [section["id"] for section in page.select("section[id]")]
+    assert order.index("verify") < order.index("press") < order.index("pricing")
+    for section in page.select("section[id]"):
+        heading = section.select_one("h1, h2")
+        assert heading is not None and heading.get_text(strip=True), section["id"]
+    # The verification section links to its live evidence. The production
+    # smoke test checks the same links on the deployed homepage.
+    verify_links = {anchor["href"] for anchor in page.select("section#verify a[href]")}
+    assert {"/trust", "/status"} <= verify_links
+    # Disclosures render open so no-JS and desktop readers see their content;
+    # site-chrome.js collapses them on small screens.
+    disclosures = page.select("[data-mobile-disclosure]")
+    assert disclosures
+    assert all(item.name == "details" and item.has_attr("open") for item in disclosures)
     assert page.select_one("#signinModal")
     assert page.select_one('a[href="/console/api-keys"]')
     assert page.select_one('a[href="/models"]')
@@ -45,12 +56,17 @@ def test_landscape_root_integrates_catalog_assets_csp_and_signin(client: TestCli
     runtime = json.loads(page.select_one("#homepage-data").string)
     assert "catalog" not in runtime  # no fixture prices in the browser payload
     assert runtime["catalog_total"] == len(client.get("/v1/models/picker").json()["data"])
-    request = page.select_one("#request")
-    assert "The capital of France is Paris." in request.get_text()
-    assert "no confidential provider compute" not in request.get_text()
-    assert "DeepSeek 4.1 NVFP4 · exact quantization verified" in request.get_text()
-    assert "Captured request" in request.get_text()
-    assert not request.select_one("details")
+    # The request diagram is a captured receipt: an ordered path whose every
+    # node is named, headed by the model id it was captured with. (Not checked
+    # against the live catalog: a provider delisting must not fail this test.)
+    receipt = page.select_one("#request figure.request-receipt")
+    assert receipt is not None
+    nodes = receipt.select("ol > li")
+    assert nodes and all(node.select_one("h3").get_text(strip=True) for node in nodes)
+    receipt_model = receipt.select("figcaption span")[-1].get_text(strip=True)
+    assert re.fullmatch(r"[a-z0-9-]+/[a-z0-9.:-]+", receipt_model), receipt_model
+    assert not page.select_one("#request details")
+    # The homepage never claims live system health; /status does.
     assert "All systems operational" not in page.get_text()
     for image in page.select("img[src^='/static/homepage/']"):
         assert client.get(image["src"]).status_code == 200
@@ -81,9 +97,28 @@ def test_catalog_prices_and_privacy_follow_application_view(
     assert result["homepage_data"]["migration"]["base_url"] == "https://example.test/v1"
 
 
-def test_exchange_banner_links_to_tagged_new_york_site() -> None:
+# The offer is live until Fortanix's 2026-11-27 suspension (tests/fortanix_live.py).
+@pytest.mark.usefixtures("fortanix_route_live")
+def test_homepage_banner_shows_the_live_glm_offer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("trusted_router.fortanix_launch._offer_window_open", lambda: True)
     settings = Settings(environment="test", storage_backend="memory")
     page = BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
+    banner = page.select_one("main > a[data-glm-offer-banner]")
+    assert banner is not None
+    assert page.select_one("[data-token-exchange-banner]") is None
+    assert banner["href"] == "/models/fortanix/glm-5.3-flash"
+    assert "GLM 5.3 Flash" in banner.get_text()
+    assert "is basically free" in banner.get_text()
+    assert "1¢ per million tokens" in banner.get_text()
+    assert "Ends Nov 27, 2026" in banner.get_text()
+    assert banner.find_next_sibling("section")["id"] == "top"
+
+
+def test_exchange_banner_returns_when_the_offer_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(dashboard._env().globals, "launch_offer_facts", lambda: None)
+    settings = Settings(environment="test", storage_backend="memory")
+    page = BeautifulSoup(dashboard.dashboard_html(settings), "html.parser")
+    assert page.select_one("[data-glm-offer-banner]") is None
     banner = page.select_one("main > a[data-token-exchange-banner]")
     assert banner is not None
     assert "New York Token Exchange" in banner.get_text()
@@ -150,7 +185,9 @@ def test_pricing_comparison_does_not_reuse_a_removed_model_or_missing_prices(
     assert _pricing_comparison({"z-ai/glm-5.3-flash"}) is None
 
 
-def test_homepage_social_card_is_fetchable_for_every_brand(client: TestClient) -> None:
+def test_homepage_social_card_is_fetchable_for_every_brand(
+    client: TestClient, previous_theme: None
+) -> None:
     page = BeautifulSoup(client.get("/").text, "html.parser")
     url = page.select_one('meta[property="og:image"]')["content"]
     assert url.startswith("https://")

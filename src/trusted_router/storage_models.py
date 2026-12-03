@@ -11,6 +11,7 @@ from typing import Any, TypeVar, cast
 
 from trusted_router.client_context import parse_client_context, parse_gateway_request_id
 from trusted_router.money import microdollars_to_float
+from trusted_router.openai_safety import valid_digest
 from trusted_router.types import UsageType
 
 T = TypeVar("T")
@@ -152,6 +153,13 @@ class ReceiptKey:
     verified: bool = False
 
 
+# attach_verified_email outcomes.
+EMAIL_ATTACH_ATTACHED = "attached"
+EMAIL_ATTACH_TAKEN = "email_taken"
+EMAIL_ATTACH_ALREADY_VERIFIED = "already_verified"
+EMAIL_ATTACH_MISSING_USER = "missing_user"
+
+
 @dataclass
 class User:
     id: str
@@ -181,6 +189,10 @@ class User:
     # GitHub account the user signed up with, kept for abuse review.
     github_login: str | None = None
     github_account_created_at: str | None = None
+    # Whether the payer email PayPal reported on this user's latest captured
+    # top-up equals the account email. Only the boolean is kept, never the
+    # payer's address; None until a capture that reports a payer email.
+    paypal_payer_email_matches: bool | None = None
     identity_verified_at: str | None = None
     identity_verified_name: str | None = None
     veriff_session_id: str | None = None
@@ -264,6 +276,9 @@ class Workspace:
     # later reconciliation needs to tell shadows from locally-issued
     # workspaces, and a boolean would not say WHICH home to reconcile against.
     federated_home: str = ""
+
+    # Missing on historical workspace documents; restrictions are opt-in.
+    origin_policy: str = "unrestricted"
 
     def __post_init__(self) -> None:
         # A pre-cause workspace document can still carry the old migration
@@ -386,6 +401,7 @@ class ApiKey:
     # A peer must never substitute an app row from its own slug namespace.
     federated_app_markup_basis_points: int = 0
     federated_app_owner_user_id: str = ""
+    federated_openai_safety_identifier: str = ""
     disabled: bool = False
     management: bool = False
     limit_microdollars: int | None = None
@@ -407,6 +423,10 @@ class ApiKey:
     budget_strict: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True
+    # Lenient request parsing: the gateway drops unknown and unsupported
+    # request parameters (naming them in a response header) instead of
+    # refusing the request. False keeps the strict contract.
+    lenient: bool = False
     usage_microdollars: int = 0
     byok_usage_microdollars: int = 0
     expires_at: str | None = None
@@ -918,6 +938,7 @@ class GatewayAuthorization:
     # Total TrustedRouter fee, not an additive surcharge. Zero means standard
     # catalog pricing. Signed receipts currently freeze 1,200 (12%).
     receipt_fee_basis_points: int = 0
+    rampart_fee_basis_points: int | None = None
     custom_model_id: str | None = None
     custom_model_revision: int | None = None
     custom_model_markup_basis_points: int = 0
@@ -963,9 +984,8 @@ class GatewayAuthorization:
     # part of the idempotency fingerprint: a fresh invocation must recover the
     # original value so the enclave can refuse a second provider dispatch.
     invocation_nonce: str | None = None
-    # Public request-log correlation returned by the enclave and written only
-    # when settle/refund finalizes. It is content-free evidence used by the
-    # Stage D cross-repository gate.
+    # Public, content-free correlation persisted at authorization. Older
+    # gateways supply it only at settlement; never erase it during recovery.
     gateway_request_id: str | None = None
     stage_d_reason: str | None = None
     stage_d_prompt_tokens: int | None = None
@@ -1009,6 +1029,17 @@ class GatewayAuthorization:
             return 0
         return max(0, int(self.key_reserved_microdollars))
 
+    def rampart_external_usage(
+        self, success: bool, selected_usage_type: UsageType | str, generation: Generation | None,
+    ) -> int | None:
+        """None is ordinary billing; zero is a scanned BYOK generation with no external usage."""
+        if not (success and self.rampart_fee_basis_points and UsageType.coerce(selected_usage_type).is_byok()):
+            return None
+        value = generation.rampart_byok_reference_microdollars if generation is not None else None
+        if type(value) is not int or value < 0:
+            raise ValueError("scanned BYOK settlement is missing its frozen external usage")
+        return value
+
     def record_finalization(
         self,
         *,
@@ -1042,7 +1073,8 @@ class GatewayAuthorization:
         self.finalized_cached_input_tokens = (
             max(0, int(generation.cached_input_tokens)) if generation is not None else 0
         )
-        self.gateway_request_id = generation.gateway_request_id if generation is not None else None
+        if self.gateway_request_id is None and generation is not None:
+            self.gateway_request_id = generation.gateway_request_id
 
 
 @dataclass(frozen=True)
@@ -1100,6 +1132,8 @@ class Generation:
     # Registered OAuth app attribution, distinct from the free-form `app`
     # request metadata above.
     app_id: str = ""
+    # Only populated for scanned BYOK. External usage is never a workspace debit.
+    rampart_byok_reference_microdollars: int | None = None
     app_markup_microdollars: int = 0
     custom_model_markup_microdollars: int = 0
     usage_estimated: bool = True
@@ -1274,6 +1308,7 @@ class Generation:
         app_markup_microdollars: int = 0,
         custom_model_markup_microdollars: int = 0,
         operator_cost_microdollars: int | None = None,
+        rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
         elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
@@ -1298,6 +1333,7 @@ class Generation:
             provider_name=provider_name,
             app=app,
             app_id=authorization.app_id,
+            rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
             app_markup_microdollars=app_markup_microdollars,
             custom_model_markup_microdollars=custom_model_markup_microdollars,
             tokens_prompt=input_tokens,
@@ -2216,6 +2252,7 @@ def federated_workspace_from_record(record: dict[str, Any]) -> Workspace:
     return Workspace(
         id=str(record.get("workspace_id") or ""),
         name=FEDERATED_WORKSPACE_NAME,
+        origin_policy=str(record.get("workspace_origin_policy", "unrestricted")),
         owner_user_id="",
         deleted=False,
         content_storage_enabled=False,
@@ -2279,6 +2316,7 @@ def federated_api_key_from_record(record: dict[str, Any]) -> ApiKey:
         federated_app_suspended=bool(record.get("app_suspended", False)),
         federated_app_markup_basis_points=int(record.get("app_markup_basis_points") or 0),
         federated_app_owner_user_id=str(record.get("app_owner_user_id") or ""),
+        federated_openai_safety_identifier=valid_digest(record.get("openai_safety_identifier")),
         disabled=bool(record.get("disabled", False)),
         management=False,  # never federated; the home plane refuses to serve them
         limit_microdollars=record.get("limit_microdollars"),
@@ -2287,6 +2325,8 @@ def federated_api_key_from_record(record: dict[str, Any]) -> ApiKey:
         limit_monthly_microdollars=record.get("limit_monthly_microdollars"),
         budget_alert_only=bool(record.get("budget_alert_only", False)),
         budget_strict=bool(record.get("budget_strict", False)),
+        # A peer plane's gateway asks its own control plane for the setting.
+        lenient=bool(record.get("lenient", False)),
         include_byok_in_limit=bool(record.get("include_byok_in_limit", True)),
         expires_at=record.get("expires_at"),
         federated_home=str(record.get("revision") or "") or "federated",

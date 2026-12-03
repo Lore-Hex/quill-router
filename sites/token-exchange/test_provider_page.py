@@ -1,5 +1,6 @@
 """The provider landing page is public; its confidential source deck is not."""
 
+import re
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -42,7 +43,7 @@ class ProviderPageTests(unittest.TestCase):
         # Public identity PDFs do not make the commercial provider deck public.
         self.assertEqual(
             {p.relative_to(self.root).as_posix() for p in self.root.rglob("*.pdf")},
-            {"assets/press/nyte-brand-guidelines-v1.pdf"}
+            {"assets/press/nyte-brand-guidelines-v1.pdf", "assets/press/nyte-full-name-logo.pdf"}
             | {f"assets/press/guide/{name}.pdf" for name in (
                 "horizontal", "stacked-lockup", "one-line-name", "stacked-name", "wordmark", "globe",
             )},
@@ -84,11 +85,12 @@ class ProviderPageTests(unittest.TestCase):
         self.assertIn('>Trust center</a>', self.page)
 
     def test_metadata_and_new_york_only_sitemap(self):
-        url = "https://nytokenexchange.com/providers"
+        url = "https://nytex.com/providers"
         self.assertIn(f'<link rel="canonical" href="{url}">', self.page)
-        self.assertIn(f'<meta property="og:url" content="{url}">', self.page)
+        self.assertIn('<meta property="og:url" content="https://nytokenexchange.com/providers">', self.page)
         self.assertTrue((self.root / "assets" / "archivo.woff2").is_file())
-        self.assertTrue((self.root / "assets" / "og-new-york.png").is_file())
+        image = re.search(r'<meta property="og:image" content="https://nytokenexchange.com/assets/([^"?]+)', self.page).group(1)
+        self.assertTrue((self.root / "assets" / image).is_file())
         for market in load_markets():
             sitemap = (self.root / market["slug"] / "sitemap.xml").read_text()
             self.assertEqual(url in sitemap, market["slug"] == "new-york")

@@ -101,7 +101,11 @@ def routed_map(without: Collection[str] = ()) -> dict[str, Any]:
     rules = []
     for market in load_markets():
         name = "exchange-" + market["slug"]
-        aliases = ["www." + market["domain"], *market["aliases"], *["www." + a for a in market["aliases"]]]
+        permanent = [a for a in market["aliases"] if a not in market.get("temporary_aliases", [])]
+        aliases = ["www." + market["domain"], *permanent, *["www." + a for a in permanent]]
+        temporary = [h for a in market.get("temporary_aliases", []) for h in (a, "www." + a)]
+        if temporary:
+            rules.append({"hosts": [h for h in temporary if h not in without], "pathMatcher": name + "-temporary-aliases"})
         rules.append({"hosts": [h for h in [market["domain"]] if h not in without], "pathMatcher": name})
         rules.append({"hosts": [h for h in aliases if h not in without], "pathMatcher": name + "-aliases"})
     return {
@@ -180,9 +184,25 @@ class ExchangeTests(unittest.TestCase):
 
     def test_inventory(self) -> None:
         self.assertEqual(len(load_markets()), 13)
-        self.assertEqual(len(domains()), 30)
+        self.assertEqual(len(domains()), 31)
         self.assertIn("thetokenexchange.com", domains())
         self.assertIn("nytokenexchange.com", domains())
+
+    def test_nytex_is_a_new_york_redirect_alias(self) -> None:
+        market = next(m for m in load_markets() if "nytex.com" in m["aliases"])
+        self.assertEqual(market["domain"], "nytokenexchange.com")
+        self.assertNotIn("forward_to", market)
+        hosts = {host: rule["pathMatcher"] for rule in routed_map()["hostRules"] for host in rule["hosts"]}
+        for host in ("nytex.com", "www.nytex.com"):
+            self.assertEqual(hosts[host], "exchange-new-york-temporary-aliases")
+        self.assertEqual(market["canonical_domain"], "nytex.com")
+        self.assertEqual(market["temporary_aliases"], ["nytex.com"])
+        source = (Path(__file__).parents[2] / "infra" / "control_lb_url_map.tf").read_text()
+        self.assertIn('redirect_code = "FOUND"', source)
+        self.assertIn('redirect_response_code = path_matcher.value.redirect_code', source)
+        self.assertIn("https_redirect         = true", source)
+        self.assertIn("strip_query            = false", source)
+        self.assertNotIn("path_redirect", source)
 
     def test_every_market_domain_has_a_control_certificate(self) -> None:
         # Rule: every market domain is listed for infra/control_lb_certificates.tf.
@@ -191,6 +211,37 @@ class ExchangeTests(unittest.TestCase):
         )
         self.assertEqual(len(listed), len(set(listed)))
         self.assertEqual(sorted(set(domains()) - set(listed)), [])
+
+    def test_market_lists_skip_forwarded_markets(self) -> None:
+        from build import load_markets, market_links
+
+        markets = load_markets()
+        by_slug = {market["slug"]: market for market in markets}
+        links = market_links(markets, by_slug["global"])
+        self.assertIn("https://thetokenexchange.com/", links)
+        self.assertIn("https://nytokenexchange.com/", links)
+        for market in markets:
+            if "forward_to" in market:
+                self.assertNotIn(f'https://{market["domain"]}/', links)
+        self.assertIn("https://londontoken.exchange/", market_links(markets, by_slug["london"]))
+
+    def test_regional_markets_forward_to_new_york(self) -> None:
+        # Rule: every market but New York and Global 301s to nytokenexchange.com
+        # (infra/control_lb_url_map.tf), and keeps its certificate so https works.
+        markets = {m["slug"]: m for m in load_markets()}
+        self.assertNotIn("forward_to", markets["new-york"])
+        self.assertNotIn("forward_to", markets["global"])
+        forwarded = [m for slug, m in markets.items() if slug not in {"new-york", "global"}]
+        self.assertEqual(len(forwarded), 11)
+        listed = set(json.loads(
+            (Path(__file__).parents[2] / "infra" / "token_exchange_certificate_domains.json").read_text()
+        ))
+        for market in forwarded:
+            self.assertEqual(market["forward_to"], "nytokenexchange.com")
+            self.assertEqual([d for d in [market["domain"], *market["aliases"]] if d not in listed], [])
+        source = (Path(__file__).parents[2] / "infra" / "control_lb_url_map.tf").read_text()
+        self.assertRegex(source, r"redirect\s*= try\(market.forward_to, null\)")
+        self.assertRegex(source, r"redirect\s*= try\(market.forward_to, market.domain\)")
 
     def test_every_market_domain_may_request_the_brochure(self) -> None:
         # Rule: the app allowlists exactly the canonical market domains for the brochure form.
@@ -283,7 +334,7 @@ class ExchangeTests(unittest.TestCase):
             if uses_nyte(market):
                 continue  # New York v2 has dedicated page and browser coverage.
             page = render(market, markets, "test")
-            self.assertIn(f'<link rel="canonical" href="https://{market["domain"]}/">', page)
+            self.assertIn(f'<link rel="canonical" href="https://{market.get("canonical_domain", market["domain"])}/">', page)
             self.assertIn('id="buyers"', page)
             self.assertIn('id="sellers"', page)
             self.assertIn("regional name identifies", page)
@@ -329,22 +380,22 @@ class ExchangeTests(unittest.TestCase):
         market["name"] = '<script>alert("x")</script>'
         self.assertNotIn("<script>alert", render(market, [market], "test"))
 
-    def test_global_page_links_all_regional_exchanges(self) -> None:
+    def test_global_page_links_served_exchanges(self) -> None:
         markets = load_markets()
         global_market = next(m for m in markets if m["domain"] == "thetokenexchange.com")
         parser = MarketLinkParser()
         parser.feed(render(global_market, markets, "test"))
-        expected = [f'https://{market["domain"]}/' for market in markets]
+        expected = [f'https://{market["domain"]}/' for market in markets if "forward_to" not in market]
         self.assertCountEqual(parser.links, expected)
-        self.assertEqual(len(set(parser.links)), len(markets))
-        self.assertEqual(len(markets) - 1, 12)
+        self.assertEqual(expected, ["https://thetokenexchange.com/", "https://nytokenexchange.com/"])
 
     def test_unified_market_navigation_precedes_hero_and_matches_footer(self) -> None:
         markets = load_markets()
-        expected = [f'https://{m["domain"]}/' for m in markets]
         for market in markets:
             if uses_nyte(market):
                 continue  # New York v2 has dedicated page and browser coverage.
+            # Forwarded markets are left out of the lists, except the page's own market.
+            expected = [f'https://{m["domain"]}/' for m in markets if "forward_to" not in m or m is market]
             with self.subTest(market=market["slug"]):
                 page = render(market, markets, "test")
                 self.assertLess(page.index('aria-label="Market directory"'), page.index('<main'))
@@ -374,7 +425,7 @@ class ExchangeTests(unittest.TestCase):
         other = routed_map(without={"nytokenexchange.com"})
         other["hostRules"].append({"hosts": ["nytokenexchange.com"], "pathMatcher": "someone-else"})
         self.assertEqual(unrouted_hosts(other), ["nytokenexchange.com"])
-        self.assertEqual(len({h for r in routed_map()["hostRules"][1:] for h in r["hosts"]}), 60)
+        self.assertEqual(len({h for r in routed_map()["hostRules"][1:] for h in r["hosts"]}), 62)
 
     def test_publish_refuses_an_unrouted_host(self) -> None:
         cloud = with_certificate_map(production_before_riyadh(PublishCloud))
@@ -403,7 +454,7 @@ class ExchangeTests(unittest.TestCase):
         hosts = [h for d in domains() for h in (d, "www." + d)]
         requests = certificate_requests([], hosts)
         self.assertEqual([h for _, batch in requests for h in batch], hosts)
-        self.assertEqual([len(batch) for _, batch in requests], [16, 16, 16, 12])
+        self.assertEqual([len(batch) for _, batch in requests], [16, 16, 16, 14])
         names = [name for name, _ in requests]
         self.assertEqual(len(set(names)), len(names))
         for name in names:
@@ -595,20 +646,20 @@ class ExchangeTests(unittest.TestCase):
                 if market["slug"] == "new-york":
                     from nyte_v2 import PAGES
                     paths += [entry["route"] for key, entry in PAGES.items()
-                              if key != "home" and entry.get("builder") != "anchor"] + ["/badge"]
+                              if key not in ("home", "not-found") and entry.get("builder") != "anchor"]
                 self.assertEqual(
                     [node.text for node in sitemap.findall("s:url/s:loc", namespace)],
-                    [f'https://{market["domain"]}{path}' for path in paths],
+                    [f'https://{market.get("canonical_domain", market["domain"])}{path}' for path in paths],
                 )
                 self.assertIn(
-                    f'Sitemap: https://{market["domain"]}/sitemap.xml',
+                    f'Sitemap: https://{market.get("canonical_domain", market["domain"])}/sitemap.xml',
                     (output / market["slug"] / "robots.txt").read_text(),
                 )
             # Every copied asset is referenced by the built pages, styles or scripts, and nothing
             # referenced is missing.
             assets = output / "assets"
             referenced = set()
-            for path in [*output.glob("*/index.html"), *output.glob("*.html"), output / "index", *assets.glob("*.css"), *assets.glob("*.js")]:
+            for path in [*output.glob("*/index.html"), *output.glob("*.html"), *output.glob("verified/*.html"), output / "index", *assets.glob("*.css"), *assets.glob("*.js")]:
                 referenced.update(re.findall(r"/assets/([A-Za-z0-9._-]+)", path.read_text()))
             self.assertLessEqual({"exchange.css", "archivo.woff2", "river-close.webp", "river-hero.webp", "mark.svg"}, referenced)
             self.assertEqual({path.name for path in assets.iterdir()}, referenced)

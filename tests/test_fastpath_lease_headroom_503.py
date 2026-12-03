@@ -22,10 +22,11 @@ import dataclasses
 import itertools
 import logging
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from tests.fakes.spanner import make_fake_store
 from tests.test_gateway_authorize_spanner_operations import (
@@ -36,6 +37,7 @@ from tests.test_gateway_authorize_spanner_operations import (
 )
 from trusted_router import storage_gcp_authorize as billing
 from trusted_router.config import Settings
+from trusted_router.credit_refusal_read import CREDIT_REFUSAL_READ_HEADER
 from trusted_router.routes.internal import gateway
 from trusted_router.storage_errors import StoreUnavailable
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
@@ -141,7 +143,13 @@ def _seed_leases(database: Any, workspace: str, leases: tuple[Lease, ...], *, pr
             })
 
 
-def _authorize(store: Any, key: Any, estimate: int, *, on: bool) -> tuple[str, Any]:
+def _authorize(
+    store: Any, key: Any, estimate: int, *, on: bool, floor: int = 0, idempotency_key: str | None = None,
+) -> tuple[Any, Any]:
+    """`floor` is the nodes' floor the 503 is held to
+    (tests/test_fastpath_lease_headroom_floor.py); 0, as everywhere in this
+    file, compares nothing. The verdict is a str that also carries what the
+    read found (credit_read, lease_under_floor), hence Any."""
     return store.authorize_gateway_typed(
         workspace_id=WS,
         key_hash=key.hash,
@@ -155,9 +163,10 @@ def _authorize(store: Any, key: Any, estimate: int, *, on: bool) -> tuple[str, A
         region="us",
         endpoint_id="endpoint",
         candidate_endpoint_ids=["endpoint"],
-        idempotency_key=None,
-        idempotency_fingerprint=None,
+        idempotency_key=idempotency_key,
+        idempotency_fingerprint=None if idempotency_key is None else f"fingerprint-{idempotency_key}",
         lease_headroom_503=on,
+        lease_headroom_floor=floor,
     )
 
 
@@ -185,7 +194,9 @@ def _count_transactions(database: Any) -> list[int]:
     return counter
 
 
-def _run(case: Case, *, on: bool, with_leases: bool = True, remembered: bool = False) -> Answer:
+def _run(
+    case: Case, *, on: bool, with_leases: bool = True, remembered: bool = False, floor: int = 0,
+) -> Answer:
     """Two authorizes of the same hold, the second through whatever the first
     left in the process's memory, and what they left behind."""
     store, database, key = _seed(case, with_leases=with_leases)
@@ -196,7 +207,7 @@ def _run(case: Case, *, on: bool, with_leases: bool = True, remembered: bool = F
     for _ in range(2):
         before = counter[0]
         try:
-            outcome, _authorization = _authorize(store, key, case.estimate, on=on)
+            outcome, _authorization = _authorize(store, key, case.estimate, on=on, floor=floor)
             outcomes.append(str(outcome))
         except StoreUnavailable:
             outcomes.append("store_unavailable")
@@ -573,9 +584,12 @@ def test_the_lease_read_after_a_refusal_keeps_the_strict_budget() -> None:
     case = Case((1_000,), (0,), (0,), (("open", ((0, 900, 0),)),), 450)
     store, _database, _key = _seed(case)
     # Positive control: with no budget, and within one, it is lease-held.
-    assert store._lease_held_after_refusal(WS, 450, None)
-    assert store._lease_held_after_refusal(WS, 450, time.monotonic() + 30)
-    assert not store._lease_held_after_refusal(WS, 450, time.monotonic() - 1)
+    assert store._lease_verdict_after_refusal(WS, 450, None) == billing.LEASE_HELD
+    assert store._lease_verdict_after_refusal(WS, 450, time.monotonic() + 30) == billing.LEASE_HELD
+    # Past it nothing is read: the verdict that keeps the 402, and no amounts.
+    spent = store._lease_verdict_after_refusal(WS, 450, time.monotonic() - 1)
+    assert spent == billing.DEFER
+    assert getattr(spent, "lease_under_floor", None) is None
 
 
 def _track_lease_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -674,19 +688,41 @@ def _route_store(*, lease_held: int) -> tuple[Any, Any, Any]:
     return store, database, key
 
 
-def _route_body(key: Any) -> Any:
-    body = _lookup_body(key, idempotency_key=None)
+def _route_body(key: Any, *, idempotency_key: str | None = None) -> Any:
+    # None is deliberate and is what this helper always sent: a request with no
+    # idempotency key, which the fixture's signature (str) does not spell.
+    body = _lookup_body(key, idempotency_key=cast(Any, idempotency_key))
     body.estimated_input_tokens = 42_000
     body.max_output_tokens = 8192
     return body
 
 
-def _authorize_route(key: Any, *, on: bool) -> HTTPException:
+def _route_request(trace_context: str | None = None) -> Request:
     request = _request()
+    if trace_context is not None:
+        request = Request({
+            "type": "http", "method": "POST", "path": "/",
+            "headers": [(b"x-cloud-trace-context", trace_context.encode())],
+        })
     request.state.request_id = "request-lease-503"
-    settings = Settings(environment="test", fastpath_lease_headroom_503=on)
+    return request
+
+
+def _authorize_route(
+    key: Any, *, on: bool, trace_context: str | None = None, floor: int = 0,
+    idempotency_key: str | None = None,
+) -> Any:
+    """`floor` is the nodes' floor the 503 is held to
+    (tests/test_fastpath_lease_headroom_floor.py); 0 is the setting's default.
+    Returns the HTTPException raised, as Any: its detail is the error
+    envelope (a dict), which the base class types as str."""
+    settings = Settings(
+        environment="test", fastpath_lease_headroom_503=on, fastpath_lease_headroom_503_floor_micro=floor,
+    )
     with pytest.raises(HTTPException) as raised:
-        gateway._authorize_gateway_sync(request, _route_body(key), settings)
+        gateway._authorize_gateway_sync(
+            _route_request(trace_context), _route_body(key, idempotency_key=idempotency_key), settings,
+        )
     return raised.value
 
 
@@ -727,6 +763,22 @@ def test_route_answers_503_with_retry_after_for_a_lease_held_balance(
 
 
 @pytest.mark.usefixtures("fixed_operation_catalog")
+def test_route_line_carries_the_requests_trace(caplog: pytest.LogCaptureFixture) -> None:
+    """The billing 5xx deploy gate pairs each authorize 503 in Cloud Run's
+    request log with this line by trace (scripts/deploy/assert_no_billing_5xx.sh);
+    the request log has no other mark of a lease-headroom 503."""
+    trace = "97947552453ac21dc57168fd64afffe7"
+    _store, _database, key = _route_store(lease_held=50_000)
+
+    with caplog.at_level(logging.INFO, logger=gateway.logger.name):
+        error = _authorize_route(key, on=True, trace_context=f"{trace}/123;o=1")
+
+    assert error.status_code == 503
+    (line,) = [r.getMessage() for r in caplog.records if "billing.lease_headroom_unavailable" in r.getMessage()]
+    assert line.endswith(f" trace={trace}")
+
+
+@pytest.mark.usefixtures("fixed_operation_catalog")
 def test_route_off_answers_todays_402_for_the_same_balance(monkeypatch: pytest.MonkeyPatch) -> None:
     exhausted: list[str] = []
     monkeypatch.setattr(gateway, "record_free_credit_exhausted_safely", exhausted.append)
@@ -736,7 +788,9 @@ def test_route_off_answers_todays_402_for_the_same_balance(monkeypatch: pytest.M
 
     assert error.status_code == 402
     assert error.detail["error"]["type"] == "insufficient_credits"
-    assert not error.headers
+    # No Retry-After: only the internal read the refusal stands on, which
+    # the enclave does not keep (credit_refusal_read.py).
+    assert set(error.headers or {}) == {CREDIT_REFUSAL_READ_HEADER}
     assert _enclave_caches(error.status_code, error.detail["error"]["type"])
     assert exhausted == [WS]
 
@@ -752,10 +806,12 @@ def test_route_on_keeps_the_402_for_a_balance_with_no_lease() -> None:
     assert error.detail["error"]["type"] == "insufficient_credits"
 
 
-def test_the_setting_is_off_by_default_and_a_literal_in_rollout() -> None:
+def test_the_setting_is_off_by_default_and_on_as_a_literal_in_rollout() -> None:
     from pathlib import Path
 
+    # Off in code, so no revision inherits it; production turns it on in
+    # rollout.sh's literal, before the enabler admits near-floor balances.
     assert Settings(environment="test").fastpath_lease_headroom_503 is False
     rollout = (Path(__file__).resolve().parents[1] / "scripts/deploy/rollout.sh").read_text()
-    assert rollout.count('"TR_FASTPATH_LEASE_HEADROOM_503=false"') == 1
-    assert "TR_FASTPATH_LEASE_HEADROOM_503=true" not in rollout
+    assert rollout.count('"TR_FASTPATH_LEASE_HEADROOM_503=true"') == 1
+    assert "TR_FASTPATH_LEASE_HEADROOM_503=false" not in rollout

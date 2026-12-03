@@ -16,7 +16,10 @@ from bs4 import BeautifulSoup, Tag
 # video, live-audio) models are intentionally skipped by returning None from
 # the fallback regex below.
 _NAME_TO_OR_ID = {
+    "Gemini 4 Hydrogen": "google/gemini-4-hydrogen",
+    "Gemini 4 Carbon": "google/gemini-4-carbon",
     "Gemini 4 Argon": "google/gemini-4-argon",
+    "Gemini 4 Neon": "google/gemini-4-neon",
     "Gemini 3.8 Flash": "google/gemini-3.8-flash",
     "Gemini 3.6 Flash": "google/gemini-3.6-flash",
     "Gemini 3.5 Flash": "google/gemini-3.5-flash",
@@ -25,7 +28,6 @@ _NAME_TO_OR_ID = {
     "Gemini 3.1 Flash-Lite Preview": "google/gemini-3.1-flash-lite-preview",
     "Gemini 3.1 Pro Preview": "google/gemini-3.1-pro-preview",
     "Gemini 3 Flash Preview": "google/gemini-3-flash-preview",
-    "Gemini Omni 1.2 Flash": "google/gemini-omni-1.2-flash",
     "Gemini 2.5 Pro": "google/gemini-2.5-pro",
     "Gemini 2.5 Flash": "google/gemini-2.5-flash",
     "Gemini 2.5 Flash-Lite": "google/gemini-2.5-flash-lite",
@@ -33,18 +35,28 @@ _NAME_TO_OR_ID = {
     "Gemini 2.0 Flash-Lite": "google/gemini-2.0-flash-lite-001",
     "Gemini 1.5 Pro": "google/gemini-1.5-pro",
     "Gemini 1.5 Flash": "google/gemini-1.5-flash",
+    # A generateContent vision-language model with ordinary text-token rows.
+    # Exact headings here win over the media skip list; the streaming variant
+    # ("Gemini Robotics ER 2 Streaming Preview") stays skipped.
+    "Gemini Robotics ER 2 Preview": "google/gemini-robotics-er-2-preview",
 }
 
 _STANDARD_MODEL_HEADING_RE = re.compile(
-    r"^Gemini\s+(?:(?P<family>Omni|Argon|Nova)\s+)?"
+    r"^Gemini\s+(?:(?P<family>Argon|Nova)\s+)?"
     r"(?P<version>\d+(?:\.\d+)?)\s+"
-    r"(?P<variant>Pro|Flash(?:[ -]Lite)?|Argon)$",
+    r"(?P<variant>Pro|Flash(?:[ -]Lite)?|Argon|Carbon|Hydrogen|Neon)$",
     re.IGNORECASE,
 )
 
 # Headings we never want to try to parse as a text pricing table, because
 # their row shape differs (per-second video, per-request song, per-image, etc.)
+# Gemini Omni is Google's video generation and editing family: its rows price
+# text tokens beside video output, and the API serves it only through the
+# Interactions API, never generateContent or chat/completions ("This model only
+# supports Interactions API.", Sentry QUILL-ROUTER-GG). Pricing it here made
+# google/gemini-omni-1.1-flash a routable chat route that failed every request.
 _SKIP_HEADING_SUBSTRINGS = (
+    "omni",
     "tts",
     "image",
     "nano banana",
@@ -64,14 +76,13 @@ def _model_id_from_heading(heading: str) -> str | None:
     """Map stable Gemini pricing headings without a per-release code edit."""
 
     cleaned = re.sub(r'\s*\{%\s*id="[^"]+"\s*%\}\s*$', "", heading).strip()
+    mapped = _NAME_TO_OR_ID.get(cleaned)
+    if mapped is not None:
+        return mapped
     lowered = cleaned.casefold()
     for banned in _SKIP_HEADING_SUBSTRINGS:
         if banned in lowered:
             return None
-
-    mapped = _NAME_TO_OR_ID.get(cleaned)
-    if mapped is not None:
-        return mapped
     match = _STANDARD_MODEL_HEADING_RE.fullmatch(cleaned)
     if match is None:
         return None
@@ -118,6 +129,12 @@ def _parse_price_cell(text: str) -> tuple[list[tuple[int | None, int]], bool]:
     """Parse a Gemini "Paid Tier" cell. Returns (tier_list, was_tiered)."""
     # Markdoc can retain HTML entities in comparisons even after normalization.
     text = BeautifulSoup(text, "html.parser").get_text(" ", strip=True)
+    # Cache storage rent is not a cache-read token rate (and has its own dates).
+    text = re.sub(
+        r"\$[\d.]+\s*/\s*1,000,000\s+tokens\s+per\s+hour\b.*", "", text, flags=re.IGNORECASE
+    )
+    if re.search(r"\b(?:through|starting)\b", text, re.IGNORECASE):
+        raise ValueError("gemini: dated prices require provider-owned date selection")
     tiered_match = _TIERED_PRICE_RE.search(text)
     if tiered_match:
         low_usd, threshold_value, threshold_unit, high_usd = tiered_match.groups()

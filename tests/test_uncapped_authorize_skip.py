@@ -23,6 +23,8 @@ from trusted_router.storage_gcp_authorize import SettleOutcome, settle_atomic
 from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
 
 RESERVE_SQL = (
+    # Exclusive from the scan: reservers of one key row queue, never upgrade.
+    "@{LOCK_SCANNED_RANGES=EXCLUSIVE} "
     "UPDATE tr_key_limit SET reserved = reserved + @est "
     "WHERE key_hash=@kh AND shard=@shard AND limit_micro IS NOT NULL "
     "AND (@is_byok = FALSE OR include_byok = TRUE) "
@@ -126,7 +128,13 @@ def test_capped_and_window_paths_keep_exact_reserve_sql_and_parameters(
         return
     # Metadata preselects the sequential classifier for BYOK-excluded caps.
     # It still checks the authoritative row, with exactly one reserve UPDATE.
-    expected_update = ("execute_update", RESERVE_SQL, {
+    # The sequential BYOK reserve does not lock its scan exclusively: on a key
+    # that excludes BYOK it matches no row, and would hold the row until the
+    # commit. A key that includes BYOK reserves in the batch, hinted.
+    excluded = byok and not include_byok
+    reserve_sql = RESERVE_SQL.removeprefix("@{LOCK_SCANNED_RANGES=EXCLUSIVE} ") if excluded else RESERVE_SQL
+    assert RESERVE_SQL.startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit")
+    expected_update = ("execute_update", reserve_sql, {
         "params": {"est": estimate,
                    "kh": key.hash, "shard": 3, "is_byok": byok},
         "param_types": {"est": store._param_types.INT64, "kh": store._param_types.STRING,
@@ -293,12 +301,12 @@ def test_shrink_after_entity_read_books_shard_zero(
 
 
 @pytest.mark.parametrize("selected_shard", [0, 3])
-def test_zero_rows_authorizes_then_fails_loudly_and_can_retry(
+def test_other_shard_only_fails_loudly_and_can_retry(
     monkeypatch: pytest.MonkeyPatch, operations: list[Any], selected_shard: int,
 ) -> None:
     store, db, key = seed(monkeypatch)
     backup = copy.deepcopy(db.typed[KEY_LIMIT_TABLE][(key.hash, 0)])
-    db.typed[KEY_LIMIT_TABLE].clear()
+    db.typed[KEY_LIMIT_TABLE] = {(key.hash, 1): dict(backup, shard=1)}
     monkeypatch.setattr(storage_gcp, "randomized_credit_shards",
                         lambda count: (selected_shard,) if count == 4 else (0,))
     operations.clear()
@@ -308,8 +316,10 @@ def test_zero_rows_authorizes_then_fails_loudly_and_can_retry(
     before = copy.deepcopy(db.reservations[rid])
     with pytest.raises(RuntimeError, match="actual_micro=700") as raised:
         settle(store, rid)
-    assert key.hash in str(raised.value)
-    assert rid in str(raised.value)
+    assert str(raised.value) == (
+        f"key usage booking failed reservation_id={rid} key_hash={key.hash} "
+        f"shard={selected_shard} fallback_shard=0 actual_micro=700 book_to_byok=False"
+    )
     assert db.reservations[rid] == before  # failed claim rolls back, still retryable
     db.typed[KEY_LIMIT_TABLE][(key.hash, 0)] = backup
     assert settle(store, rid)["outcome"] == SettleOutcome.SETTLED
@@ -475,3 +485,82 @@ def test_daily_window_uncapped_skip_and_preserved_contracts(
         alert = authorize(key, idem="alert-window")
         assert key_ops(operations) == []
         assert db.reservations[alert["credit_reservation_id"]]["key_reserved_micro"] == 0
+
+
+@pytest.mark.parametrize("selected_shard", [0, 3])
+@pytest.mark.parametrize("byok", [False, True])
+def test_zero_rows_settles_with_healthy_credit_ledger(
+    monkeypatch: pytest.MonkeyPatch, operations: list[Any],
+    caplog: pytest.LogCaptureFixture, selected_shard: int, byok: bool,
+) -> None:
+    from tests.keyrow_assertions import assert_unbooked
+    from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+
+    ledgers = []
+    for missing in (False, True):
+        store, db, key = seed(monkeypatch)
+        monkeypatch.setattr(storage_gcp, "randomized_credit_shards",
+                            lambda count: (selected_shard,) if count == 4 else (0,))
+        if byok:
+            store.upsert_byok_provider(
+                workspace_id=key.workspace_id, provider="anthropic",
+                secret_ref="env://ANTHROPIC_API_KEY", key_hint="test",  # noqa: S106
+            )
+        if missing:
+            db.typed[KEY_LIMIT_TABLE].clear()
+        operations.clear()
+        data = authorize(key, byok=byok)
+        assert key_ops(operations) == []
+        rid = data["credit_reservation_id"]
+        assert db.reservations[rid]["key_shard"] == selected_shard
+        caplog.clear()
+        result = settle_atomic(db, store._param_types, reservation_id=rid, actual_micro=700,
+                               settled_usage_type="BYOK" if byok else "Credits", success=True)
+        assert result["outcome"] == SettleOutcome.SETTLED
+        assert db.reservations[rid]["settled"]
+        ledgers.append([{k: row[k] for k in ("total_credits", "total_usage", "reserved")}
+                        for row in db.typed[CREDIT_BALANCE_TABLE].values()])
+        if missing:
+            assert db.typed[KEY_LIMIT_TABLE] == {}
+            assert_unbooked(caplog, key.hash, selected_shard, 700, byok)
+            assert settle(store, rid)["outcome"] == SettleOutcome.ALREADY_SETTLED
+            assert_unbooked(caplog, key.hash, selected_shard, 700, byok)
+    assert ledgers[0] == ledgers[1]
+
+
+@pytest.mark.parametrize("scenario", ["uncapped", "capped", "fallback"])
+def test_successful_settle_statement_list_unchanged(monkeypatch, operations, scenario):
+    from tests.fakes import settle_c1_main
+    from tests.test_settle_speculative_batch import clone
+    from trusted_router import storage_gcp_authorize as current
+
+    store, db, key = seed(monkeypatch, cap=50_000_000 if scenario == "capped" else None)
+    rid = authorize(key)["credit_reservation_id"]
+    if scenario == "fallback":
+        db.typed[KEY_LIMIT_TABLE].pop((key.hash, 3))
+    now = utcnow()
+    monkeypatch.setattr(current, "utcnow", lambda: now)
+    monkeypatch.setattr(settle_c1_main, "utcnow", lambda: now)
+    recorded = []
+    helper = current._release_key_or_skip_deleted
+    for implementation in (settle_c1_main._release_key_or_skip_deleted, helper):
+        trial = clone(db)
+        monkeypatch.setattr(current, "_release_key_or_skip_deleted", implementation)
+        operations.clear()
+        result = settle_atomic(trial, store._param_types, reservation_id=rid, actual_micro=700,
+                               settled_usage_type="Credits", success=True, outbox_available=False)
+        assert result["outcome"] == SettleOutcome.SETTLED
+        recorded.append(copy.deepcopy(operations))
+    assert recorded[0]
+    # The frozen helper predates the exclusive scan on the key release: the
+    # two statement lists are the same but for that hint on each key release.
+    hint = "@{LOCK_SCANNED_RANGES=EXCLUSIVE} "
+    assert [(op[0], op[1].removeprefix(hint), *op[2:]) if op[1].startswith(hint + "UPDATE tr_key_limit")
+            else op for op in recorded[1]] == recorded[0]
+    hinted = [new[1] for old, new in zip(recorded[0], recorded[1], strict=True) if old != new]
+    assert hinted and all(
+        sql.startswith("@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_key_limit SET reserved = reserved - @hold, ")
+        for sql in hinted
+    )
+    assert not any(op[1].startswith("UPDATE tr_key_limit") for op in recorded[1])
+    assert not any("SELECT 1 FROM tr_key_limit" in op[1] for op in recorded[1])

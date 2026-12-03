@@ -13,7 +13,10 @@ and those in turn by `tr-fastpath-5` and `tr-fastpath-6` (E2), then by
 `tr-fastpath-7` and `tr-fastpath-8` (E2 stage I1, the edge policy), then by
 `tr-fastpath-9` and `tr-fastpath-10` (E2 stage I2, the decide attribute), then by
 `tr-fastpath-11` and `tr-fastpath-12` (four cores, for the 1,000 a second load),
-then by `tr-fastpath-13` and `tr-fastpath-14` (the money settings' script), on
+then by `tr-fastpath-13` and `tr-fastpath-14` (the money settings' script),
+then by `tr-fastpath-15` and `tr-fastpath-16` (the lower tiers' allowances),
+then by `tr-fastpath-17` and `tr-fastpath-18` (the settle hedge, starved leases
+and decide cache wait attributes, and release verification), on
 the default network behind the project's NAT with no external address.
 
 ## What is done by hand, once
@@ -28,14 +31,17 @@ the default network behind the project's NAT with no external address.
 2. A release. `fastpath-release.yml` uploads every main commit whose CI
    passed to `gs://tr-fastpath-releases-quill-cloud-proxy/fastpath/<commit>/`;
    the first is the commit that merged the workflow. Pin it in
-   `infra/fastpath.tf` (`fastpath_release`), merge, and reset both nodes so
+   `infra/fastpath.tf` (`fastpath_release`, with its digests in
+   `fastpath_release_digests`, read from the release's published
+   `SHA256SUMS` by "Pinning a release" in `fastpath-deploy.md`), merge, and
+   reset both nodes so
    the startup script installs it. A node that already ran a release takes
    the new one by "Taking a pinned release" in `fastpath-deploy.md`, which
    checks the release its process runs, not the file that names it:
 
    ```bash
-   gcloud compute instances reset tr-fastpath-13 --zone=us-central1-a --project=quill-cloud-proxy
-   gcloud compute instances reset tr-fastpath-14 --zone=us-central1-b --project=quill-cloud-proxy
+   gcloud compute instances reset tr-fastpath-17 --zone=us-central1-a --project=quill-cloud-proxy
+   gcloud compute instances reset tr-fastpath-18 --zone=us-central1-b --project=quill-cloud-proxy
    ```
 
    A node with no release pinned stays stopped and says so in its journal.

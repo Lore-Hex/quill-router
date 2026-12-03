@@ -111,6 +111,9 @@ COMMON_ENV=(
   # credential that should not exist on this surface.
   "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false"
   "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false"
+  # No control service sits behind this app, so /auth/wallet/* does not
+  # exist here; the MetaMask button links to the canonical (GCP) site.
+  "TR_WALLET_LOGIN_AVAILABLE=false"
   "TR_RATE_LIMIT_CLIENT_IP_MODE=untrusted"
   "TR_MAX_REQUEST_BODY_BYTES=4194304"
   "TR_MAX_IN_FLIGHT_REQUEST_BODY_BYTES=8388608"
@@ -183,6 +186,12 @@ configured_github_login_available="$(az containerapp show -g "$RG" -n "$APP" \
 if [ "$configured_google_login_available" != "false" ] \
     || [ "$configured_github_login_available" != "false" ]; then
   echo "public canary OAuth capability verification failed: google=${configured_google_login_available:-unset} github=${configured_github_login_available:-unset}" >&2
+  exit 1
+fi
+configured_wallet_login_available="$(az containerapp show -g "$RG" -n "$APP" \
+  --query "properties.template.containers[0].env[?name=='TR_WALLET_LOGIN_AVAILABLE'].value | [0]" -o tsv)"
+if [ "$configured_wallet_login_available" != "false" ]; then
+  echo "public canary wallet capability verification failed: wallet=${configured_wallet_login_available:-unset}" >&2
   exit 1
 fi
 

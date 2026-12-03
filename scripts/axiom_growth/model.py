@@ -41,8 +41,11 @@ ACQUISITION_SERVICE_FILTER = (
 )
 BROWSER_EVENTS = frozenset(
     f"acquisition.{name}" for name in (
+        "models.search_used", "models.search_zero_results", "models.popular_pick_clicked",
+        "models.filter_changed", "models.sort_changed", "models.model_clicked",
+        "models.provider_clicked", "models.comparison_expanded",
         "landing_viewed", "landing_engaged", "sign_in_opened",
-        "signin_mode_switched", "signup_mode_switched",
+        "signin_mode_switched", "signup_mode_switched", "page.clicked",
         "onboarding_call_started", "onboarding_call_succeeded", "onboarding_call_failed",
         "experiment_exposed",
         "social_rewards_exposed", "social_reward_clicked",
@@ -83,7 +86,11 @@ FIRST_FIELDS = ("first_utm_source", "first_utm_medium", "first_utm_campaign", "f
 EVIDENCE_FIELDS = ("customer_domain", "customer_domain_verified", "customer_domain_basis",
                    "domain_observed_at", "first_referrer_domain", "first_purchase_at",
                    "identity_link_status", "payment_method", "first_touch_basis")
-FIELDS = ("event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain",
+CLICK_FIELDS = ("click_section", "click_kind", "destination_path")
+CLICK_SECTIONS = frozenset({"site_menu", "header", "body", "footer"})
+CLICK_KINDS = frozenset({"sign_in", "link", "outside_link", "same_page", "copy", "expand", "button"})
+CATALOG_FIELDS = ("catalog_model_id", "catalog_provider_id", "catalog_pick", "catalog_filter", "catalog_sort")
+FIELDS = (*CATALOG_FIELDS, *CLICK_FIELDS, "event", "anonymous_fingerprint", "amount_microdollars", "referer_host", "signup_path", "site_domain", "requester_domain", "website_client_ip",
           "market", "exchange_market", "exchange_visitor_fingerprint", "page_path", "cta", "position", "form", "destination_host", "unit", "underlying_kind", "grade", "device_category", "reward_placement", "reward_action", "observation_id",
           *DIMENSIONS, *ATTEMPT_FIELDS, *IDENTITY_FIELDS, *FIRST_FIELDS, *EVIDENCE_FIELDS)
 MAX_ROWS = 20_000
@@ -173,6 +180,17 @@ def project_event(
         "referrer_domain": domain(row.get("referer_host")),
     }
     matched = {**row, **(enrichment or {}).get(fingerprint, {})}
+    ip = row.get("website_client_ip")
+    if (isinstance(ip, str) and 0 < len(ip) <= 45 and "%" not in ip
+            and (event in BROWSER_EVENTS or event in {"acquisition.signup_completed", "acquisition.api_key_created"})
+            and event != "acquisition.reserved_tokens_recorded"):
+        try:
+            peer = ipaddress.ip_address(ip)
+        except ValueError:
+            pass
+        else:
+            if peer.is_global and not peer.is_multicast:
+                output["website_client_ip"] = peer.compressed
     output["customer_domain"] = domain(matched.get("customer_domain"))
     output["first_referrer_domain"] = domain(matched.get("first_referrer_domain"))
     output["customer_domain_verified"] = matched.get("customer_domain_verified") is True
@@ -197,17 +215,32 @@ def project_event(
     if row.get("signup_path"):
         # The page a sign-up started on; present on signup_completed rows only.
         output["signup_path"] = safe_path(row["signup_path"])
-    if event in {"acquisition.landing_viewed", "acquisition.landing_engaged"}:
+    if event in PAGE_SCOPED_EVENTS:
         output["page_path"] = safe_path(row.get("page_path"))
+    if row.get("device_category") in DEVICE_CATEGORIES:
+        output["device_category"] = row["device_category"]
+    if event == "acquisition.page.clicked":
+        output["click_section"] = row["click_section"] if row.get("click_section") in CLICK_SECTIONS else "(unknown)"
+        output["click_kind"] = row["click_kind"] if row.get("click_kind") in CLICK_KINDS else "(unknown)"
+        if row.get("destination_path"):
+            output["destination_path"] = safe_path(row["destination_path"])
+        if row.get("destination_host"):
+            output["destination_host"] = domain(row["destination_host"])
+    if event.startswith("acquisition.models."):
+        output["page_path"] = "/models"
+        for field in CATALOG_FIELDS:
+            if row.get(field):
+                output[field] = safe_label(row[field])
     output['utm_source'] = canonical_source(output['utm_source'], output['referrer_domain'])
     if exchange:
+        if event in {"acquisition.enterprise_brief_delivered", "acquisition.enterprise_security_pack_delivered"}:
+            if requester := domain(row.get("requester_domain")):
+                output["requester_domain"] = requester
         output["site_domain"] = domain(row.get("site_domain"))
         output["page_path"] = safe_path(row.get("page_path"), exchange=True)
         market = row.get("market") if row.get("market") in EXCHANGE_MARKETS else EXCHANGE_MARKETS_BY_DOMAIN.get(str(output["site_domain"]), "")
         output["market"] = market
         output["exchange_market"] = market
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
     if event.startswith("acquisition.nyte."):
         for field in ("cta", "position", "form", "unit", "underlying_kind", "grade"):
             output[field] = safe_label(row.get(field))
@@ -273,8 +306,6 @@ def project_event(
     if event in {"acquisition.console_api_keys_viewed", "acquisition.social_rewards_invitation_viewed",
                  "acquisition.social_rewards_opened", "acquisition.social_reward_clicked",
                  "acquisition.social_reward_claimed"}:
-        if row.get("device_category") in {"desktop", "mobile", "tablet", "unknown"}:
-            output["device_category"] = row["device_category"]
         if event == "acquisition.console_api_keys_viewed":
             output["page_path"] = "/console/api-keys"
         if row.get("reward_placement") in {"api_key_setup", "first_request_success", "credits", "console_fallback"}:
@@ -289,6 +320,11 @@ def project_event(
     return output
 
 
+DEVICE_CATEGORIES = frozenset({"desktop", "mobile", "tablet", "unknown"})
+PAGE_SCOPED_EVENTS = frozenset(f"acquisition.{name}" for name in (
+    "landing_viewed", "landing_engaged", "sign_in_opened", "signin_mode_switched", "signup_mode_switched",
+    "page.clicked",
+))
 HASH = re.compile(r'[a-f0-9]{64}\Z')
 
 
@@ -326,27 +362,49 @@ def safe_path(value, exchange=False):
         return path
     if path in PUBLIC_LANDINGS:
         return path
+    if path.startswith('/compare/models/'):
+        # Model-vs-model pages; /compare/* below is then competitor pages only.
+        return '/compare/models/*'
     for family in ('/openrouter-alternative/lp/', '/openrouter-alternative/test/'):
         if path.startswith(family):
             return family + '*'
-    for family in ('models', 'providers', 'blog', 'docs', 'compare', 'benchmarks', 'rankings'):
+    for family in ('models', 'providers', 'provider', 'blog', 'notes', 'docs', 'legal', 'compare', 'benchmarks', 'rankings'):
         if path.startswith('/' + family + '/'):
             return '/' + family + '/*'
-    if path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
+    if path in {'/auth', '/console'} or path.startswith(('/auth/', '/console/')) or path.endswith('_oauth_callback'):
         return '(account flow)'
     return '(unclassified)'
 
 
+# Every public page is our own fixed slug, so exact paths keep cardinality bounded.
+# A test fails when a new page route is missing here.
 PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'manage-reservation',
     'confidential', 'trusted-cowork', 'suppliers', 'index', 'badge', 'buy', 'neocloud-accelerator',
     '', 'pricing', 'models', 'providers', 'leaderboard', 'blog', 'docs', 'trust', 'status',
     'choose', 'marketplace', 'support', 'vibe-coders', 'agents', 'quickstart',
-    'openrouter-alternative', 'compare', 'eu', 'token-exchange', 'green-tokens',
-    'private-llm-api', 'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
+    'compare', 'compare/models', 'eu', 'token-exchange', 'green-tokens',
+    'provider-failover', 'openai-compatible-api', 'migrate', 'chat',
     'openrouter-alternative/experiment', 'openrouter-alternative/quickstart',
     'private-llm-api/quickstart', 'kimi-k3-api', 'glm-5-2-api', 'deepseek-v4-api',
-    'latest-model-apis', 'hipaa-llm-api', 'llm-zero-data-retention', 'claude-api-privacy',
+    'notes', 'status/history', 'benchmarks', 'rankings', 'leaderboard/video', 'api/reference', 'fusion', 'synth',
+    'about', 'contact', 'careers', 'media-kit', 'resources', 'customers/robot-robot-human', 'apps', 'for-developers',
+    'security', 'trustedos', 'encrypted-ai', 'who-can-see-your-data', 'confidential-cowork', 'fleet', 'sms',
+    'legal', 'privacy', 'terms', 'llm-gateway-pricing', 'model-precision', 'performance-routing', 'prompt-caching',
+    'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
+    'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
+    # Search guides (templates/public/seo_*.html), one name each.
+    'abliterated-deepseek', 'anonymous-llm-api', 'best-llm-for-coding', 'claude-vs-chatgpt',
+    'coding-agent-api-keys', 'gemini-vs-claude', 'gpt-vs-gemini', 'aws-bedrock-alternative', 'azure-openai-alternative',
+    'best-llm-router', 'china-ai-models', 'chinese-ai-models-us-hosted', 'claude-api-privacy',
+    'cline-api-provider', 'confidential-computing-llm', 'deepseek-api-privacy', 'eu-ai-act-llm-compliance',
+    'eu-ai-models', 'free-llm-api', 'gdpr-compliant-llm-api', 'gemini-flash-alternative', 'glm-5-api',
+    'gpt-oss-120b-api', 'groq-alternative', 'hipaa-llm-api', 'kimi-k2-api', 'latest-model-apis',
+    'litellm-alternative', 'llm-api-for-financial-services', 'llm-api-for-law-firms', 'llm-data-residency',
+    'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
+    'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
+    'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
+    'tinfoil-alternative', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',
 ))
 
 
@@ -397,17 +455,20 @@ def build_journeys(events, daily, end):
                 if row.get(field):
                     links[row[field]].add(anon)
     usage_by_anon = defaultdict(list)
+    identities = {}
     for item in daily:
-        candidates = set()
-        for key in ('workspace_fingerprint', 'marketing_workspace_fingerprint'):
-            candidates |= links.get(item.get(key), set())
-        accounts = set().union(*(accounts_by_anon[a] for a in candidates))
-        # A workspace may have multiple browser visitors. Account evidence must
-        # agree for all of them before assigning that workspace's usage.
-        account = next(iter(accounts)) if len(accounts) == 1 and all(accounts_by_anon[a] for a in candidates) else ''
-        item['account_fingerprint'] = account
-        item['anonymous_fingerprint'] = next(iter(candidates)) if len(candidates) == 1 and len(accounts) <= 1 else ''
-        item['identity_link_status'] = 'linked' if account else ('ambiguous' if len(candidates) > 1 or len(accounts) > 1 else 'orphaned')
+        pair = item.get('workspace_fingerprint'), item.get('marketing_workspace_fingerprint')
+        # Every model/provider/day for this pair sees the same evidence in this
+        # cycle. Cache the decision, not the potentially large visitor set.
+        if pair not in identities:
+            candidates = set(links.get(pair[0], ()))
+            candidates.update(links.get(pair[1], ()))
+            accounts = {account for a in candidates for account in accounts_by_anon[a]}
+            account = next(iter(accounts)) if len(accounts) == 1 and all(accounts_by_anon[a] for a in candidates) else ''
+            anon = next(iter(candidates)) if len(candidates) == 1 and len(accounts) <= 1 else ''
+            status = 'linked' if account else ('ambiguous' if len(candidates) > 1 or len(accounts) > 1 else 'orphaned')
+            identities[pair] = account, anon, status
+        item['account_fingerprint'], item['anonymous_fingerprint'], item['identity_link_status'] = identities[pair]
         if item['anonymous_fingerprint']:
             usage_by_anon[item['anonymous_fingerprint']].append(item)
     result = []
@@ -491,6 +552,28 @@ def build_journeys(events, daily, end):
         for field in ('utm_source','utm_medium','utm_campaign','landing_path','creative_id','experiment_id','experiment_cell_id'):
             item[field] = linked.get(field) or '(unattributed)'
     return result
+
+
+def with_verified_domains(events, journeys, candidates):
+    """Project account domains without writing inferred evidence back into the checkpoint."""
+    by_account = defaultdict(set)
+    for row in events:
+        account = row.get('account_fingerprint')
+        if (isinstance(account, str) and HASH.fullmatch(account)
+                and row.get('customer_domain_verified') is True
+                and row.get('customer_domain_basis') in {
+                    'verified_oauth_email', 'verified_account_email', 'current_account_email'}
+                and (host := domain(row.get('customer_domain')))):
+            by_account[account].add(host)
+    by_visitor = {j['anonymous_fingerprint']: j['account_fingerprint'] for j in journeys
+                  if j.get('identity_link_status') == 'linked' and j.get('account_fingerprint')}
+    for row in candidates:
+        account = row.get('account_fingerprint') or by_visitor.get(row.get('anonymous_fingerprint'))
+        domains = by_account.get(account)
+        if domains and len(domains) == 1 and row.get('identity_link_status') != 'ambiguous':
+            yield {**row, 'verified_account_domain': next(iter(domains))}
+        else:
+            yield row
 
 
 def link_billing_accounts(daily, owners, journeys):

@@ -106,9 +106,13 @@ def test_split_surface_route_inventory_is_total_and_has_one_owner() -> None:
     assert combined == split | combined_control_bridge
     assert combined_control_bridge.isdisjoint(split)
     owned = [public, actions, control, internal]
+    # Both process types retain this metadata-only read during independent
+    # application/URL-map rollouts. Only the API owns its public edge path.
+    evidence = {("GET", "/trust/control-plane.json")}
     for index, left in enumerate(owned):
         for right in owned[index + 1 :]:
-            assert _without_shared_health(left).isdisjoint(_without_shared_health(right))
+            overlap = _without_shared_health(left) & _without_shared_health(right)
+            assert overlap == (evidence if left is public and right is control else set())
 
 
 def test_public_surface_has_no_authenticated_or_internal_routes() -> None:
@@ -161,6 +165,104 @@ def test_public_surface_renders_non_secret_oauth_availability_flags(host: str) -
     assert 'href="/auth/github/login"' not in response.text
     assert settings.google_client_id is None
     assert settings.google_client_secret is None
+
+
+_CANONICAL_WALLET_SIGNIN = "https://trustedrouter.com/?reason=signin"
+
+
+def _metamask_entry(response_text: str) -> tuple[bool, list[str]]:
+    """(SIWE button present, hrefs of MetaMask links) in the sign-in modal."""
+    from bs4 import BeautifulSoup
+
+    modal = BeautifulSoup(response_text, "html.parser").select_one("#signinModal")
+    assert modal is not None
+    button = modal.select_one('[data-action="metamask-signin"]') is not None
+    links = [str(link.get("href")) for link in modal.select("a.signin-metamask")]
+    return button, links
+
+
+@pytest.mark.parametrize("path", ["/", "/pricing"])
+def test_observer_sends_wallet_sign_in_to_the_canonical_site(path: str) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _app("observer")
+    response = TestClient(app).get(path)
+
+    assert response.status_code == 200
+    assert _metamask_entry(response.text) == (False, [_CANONICAL_WALLET_SIGNIN])
+    # The link is the only wallet entry: this surface has no endpoint to call.
+    assert not any(p.startswith(("/auth/wallet", "/v1/auth/wallet")) for p in _paths(app))
+
+
+@pytest.mark.parametrize("surface", ["observer", "public"])
+def test_no_page_without_wallet_endpoints_offers_the_siwe_button(surface: str) -> None:
+    # Every parameter-free GET page: a render that forgets wallet_signin_href
+    # falls back to the SIWE button, which 404s on an origin with no endpoint.
+    from fastapi.testclient import TestClient
+
+    # Rate limiting off: about 380 requests from one client would otherwise
+    # turn the later routes into 429s that carry no dialog and pass unchecked.
+    app = (
+        _app("observer", rate_limit_enabled=False)
+        if surface == "observer"
+        else _app("public", wallet_login_available=False, rate_limit_enabled=False)
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    pages_with_dialog = []
+    for path, route in effective_routes(app):
+        if not isinstance(route, APIRoute) or "GET" not in route.methods or "{" in path:
+            continue
+        response = client.get(path, headers={"Host": "trustedrouter.com"}, follow_redirects=False)
+        assert response.status_code != 429, path
+        if "id=\"signinModal\"" not in response.text:
+            continue
+        pages_with_dialog.append(path)
+        assert _metamask_entry(response.text) == (False, [_CANONICAL_WALLET_SIGNIN]), path
+
+    assert {"/", "/trust", "/resources"} <= set(pages_with_dialog)
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [
+        (None, (True, [])),
+        (True, (True, [])),
+        (False, (False, [_CANONICAL_WALLET_SIGNIN])),
+    ],
+)
+def test_public_surface_wallet_button_follows_its_availability_flag(
+    available: bool | None,
+    expected: tuple[bool, list[str]],
+) -> None:
+    from fastapi.testclient import TestClient
+
+    settings = Settings(
+        environment="canary",
+        service_surface="public",
+        attribution_cookie_secret="public-attribution-" + "a" * 32,
+        google_oauth_login_available=False,
+        github_oauth_login_available=False,
+        wallet_login_available=available,
+    )
+    response = TestClient(
+        create_app(settings, configure_store_arg=False, init_observability=False)
+    ).get("/", headers={"Host": "trustedrouter.com"})
+
+    assert response.status_code == 200
+    assert _metamask_entry(response.text) == expected
+
+
+@pytest.mark.parametrize("surface", ["combined", "control"])
+def test_surfaces_that_serve_the_wallet_endpoints_keep_the_siwe_button(surface: str) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _app(surface)
+    assert "/auth/wallet/challenge" in _paths(app)
+    assert Settings(environment="test", service_surface=surface).wallet_signin_href is None
+    if surface == "combined":
+        response = TestClient(app).get("/")
+        assert response.status_code == 200
+        assert _metamask_entry(response.text) == (True, [])
 
 
 def test_deployed_public_surface_requires_explicit_oauth_availability() -> None:
@@ -227,6 +329,7 @@ def test_actions_surface_owns_only_anonymous_form_submissions() -> None:
 
 def test_control_surface_owns_login_console_and_signed_webhooks_only() -> None:
     paths = _paths(_app("control"))
+    assert "/console/support/inquiry" in paths
 
     assert {
         "/auth/google/login",

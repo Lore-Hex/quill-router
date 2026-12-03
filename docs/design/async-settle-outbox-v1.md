@@ -75,7 +75,9 @@ transaction. Authorize **does gain response metadata and an eligibility read**;
 
 The exactly-priceable cohort is the intersection of #1390's `Eligibility`,
 `Candidate`, `build_snapshot`, `evaluate` and async operational eligibility:
-**typed, local, ordinary Credits; OpenAI/Anthropic adapters; chat.completions
+**typed, local, ordinary Credits; every provider's Credits endpoint (since
+2026-11-09; OpenAI/Anthropic alone before, see
+`docs/async-settlement-billing-v1.md`, "Every provider"); chat.completions
 and responses, streamed or non-streamed; exact final usage**. Ordinary catalog
 markup already embedded in effective rates, cache read/write, reasoning as a
 subset of output, and ordinary context tiers are supported.
@@ -84,10 +86,13 @@ Exclude payouts, partner/Liberty billing, BYOK/non-Credits, video/image/tool/
 search costs, native batch, custom/user models, app/custom markups, receipts
 (including receipt requests even when their fee is zero), request fees,
 nondefault service-tier pricing, private tier bases, fusion/Polyphemus, unusual
-or unknown pricing programs, untyped reservations, spend/regional leases and
+or unknown pricing programs, requested TrustedRouter programs, meta-routers and
+aliases, untyped reservations, spend/regional leases and
 federated/deferred-home settlement. Also exclude estimated/missing usage,
-malformed counts, overflow, unsupported adapters/routes and unknown features.
-`/decide` is **not** in #1390's route enum; it remains synchronous pending §10.
+malformed counts, overflow, unsupported routes and unknown features.
+`/decide` is **not** in #1390's route enum; it remains synchronous pending §10
+(since 2026-11-19 an ordinary `decide` call may negotiate behind
+`TR_ASYNC_SETTLE_DECIDE_ROUTE`; see "Gated site" below).
 Claims that this is “the bulk of traffic” require a shadow denominator.
 
 ## 3. Wire contract
@@ -814,6 +819,9 @@ $25/$100 when approved. Tier 1 stays ineligible. The sketch's mapping of all
 three numbers to “trust-tier caps” is therefore not an existing repo contract;
 Joseph must confirm the intended $5 policy (§10).
 
+Since 2026-11-10 tier 1 is admitted at a $0.10 threshold (Joseph's decision;
+“Cap semantics and pins” below has the rule). Tier 0 stays ineligible.
+
 **The sketch's claimed strict invariant and worst case are false.** Even an
 uncached strong SUM at authorize does not serialize concurrent admissions, and
 invocations may run before inserting an intent. With cache staleness, multiple
@@ -982,7 +990,7 @@ Billing review, CI, attestation and rollout gates remain in force for later PRs.
 > The rules identified in [v2 §§9, 13](async-settle-shadow-v2.md) amend this section once P6 land; v2 §1.1 defines the exact scope.
 
 1. **Pilot workspace/key.** Workspace `45819281-0ce9-4811-a0cd-c660ab3a116d` (Joseph's operator workspace; already the spend-lease Stage B pilot in `scripts/deploy/rollout.sh`), key hash `key_1ZXjS8vNqWdQ7qRUkZj8Meuj` (prepaid, $5,000 lifetime cap, no auto-refill). The router's 4 authorize / 16 settle in-flight limits per instance (`config.py`) are RPC handler limits released when each RPC returns; they do **not** bound outstanding inference or §6's set I. The pilot's outstanding inference concurrency is operator-set in the AnyEval sweeps and is left **unbounded pending measurement**: the pilot report records the observed maximum, and nothing here strengthens §6's exposure statement. The first pilot **excludes** auto-refill-dependent traffic and metadata-broadcast / budget-notification expectations: the operator key has neither, and the drain's narrower side effects are acceptable for it.
-2. **`pending` for `/decide`.** No. v1 keeps `/decide` synchronous; the cohort stays chat.completions and responses. Revisit after the pilot with its own route/envelope/evaluator fixtures.
+2. **`pending` for `/decide`.** No. v1 keeps `/decide` synchronous; the cohort stays chat.completions and responses. Revisit after the pilot with its own route/envelope/evaluator fixtures. Revisited 2026-11-19: `decide` joins the route set behind `TR_ASYNC_SETTLE_DECIDE_ROUTE` (default off), always with `streamed=false`, with the wire fixture `tests/fixtures/async_settlement/decide_v1.json`.
 3. **SLO numbers.** 95% ≤ 5 s and 100% ≤ 60 s are adopted as **operating targets with alerting**, including crash reclaim and repair completion. 60 s is an alert threshold with explicit outage accounting, not an absolute promise. Meeting them requires PR D's fast-drain mode; its poll/batch/concurrency/lease values are selected from the PR D measurement plan on the pilot's own exports before the admission flip, and the pilot publishes real region p50/p95/p99 instead of the sketch's forecast.
 4. **Cap policy.** $25 (tier 2) and $100 (tier 3) are accepted as the **cached admission/lag guard** described in §6, with a **$5 pilot override** (`async_settle_pilot_cap_micro=5000000`) on either eligible tier. They are not a strict exposure cap; the reservation-based balance bound remains the money-safety invariant, and the guard's worst case is the bound stated in §6. The approved $5 threshold means: the pilot admits a new async settlement only while the workspace's fresh pending frozen sum is at most $5. Tier 1 stays ineligible.
 5. **Missing evidence.** The 2026-10-05 raw timing export and the 93,561-probe parity report are **not release evidence**; neither was located. The release relies on the versioned 759-case contract and wire fixtures, the F1 proof set, the seven-day shadow report, and the pilot's own region measurements.
@@ -1040,6 +1048,16 @@ unsuccessful synchronous finalize. Protection alone gates the claim's
 predicate, and winner reconciliation. Pending/dead rows are protected (leased
 work remains pending); release-approved and abandoned rows permit the
 operator-approved release. Additive INSERT construction is unchanged.
+
+With `TR_ASYNC_SETTLE_DECIDE_ROUTE=true` and the `async-v1` header, ordinary
+local typed Credits `decide` requests may negotiate async settlement. Hosted
+decision models use their selected endpoint's input-only price; native calls
+using ordinary chat models follow the same eligibility rules. Program and private alias
+model names, unknown parameters or extra members, modalities, and all existing
+nonordinary billing facts remain synchronous. Decide tickets and terminal
+envelopes require `streamed=false`, even when native inference streams internally.
+The setting gates admission, not apply: accepted rows keep draining after it
+is disabled, and snapshot-sync recovery still accepts the signed frozen body.
 
 | Gated site | Classification | Reason |
 |---|---|---|
@@ -1122,11 +1140,13 @@ admission rollback, through the same frozen-money apply and resolution helpers.
 
 | Setting (`TR_` environment prefix) | Default | Meaning and read point |
 |---|---:|---|
+| `async_settle_decide_route` | false | Permit ordinary `decide` ticket issuance and async acceptance; never gates frozen apply. |
 | `settle_outbox_fast_drain_enabled` | false | Select fast pass at the drain entry; required by the callable warm loop. |
 | `settle_outbox_poll_interval_seconds` | 300 | Warm-loop interruptible start-to-start poll interval; unused in legacy mode. |
 | `settle_outbox_health_publish_interval_seconds` | 2 | Fleet publisher cadence; validated positive and at most `CACHE_SECONDS=5`. Fast mode only. |
 | `settle_outbox_claim_batch` | 500 | Upper bound on a claim wave; fast mode further clamps to available worker slots. Unused in legacy mode, which retains the caller's limit and 500 clamp. |
 | `settle_outbox_worker_concurrency` | 1 | Maximum independent running apply slots per pass, validated 1–32; fast mode only. |
+| `settle_outbox_workspace_slots` | 1 | Rows held per workspace by fast-drain slots, validated 1–4; their applies run one at a time. |
 | `settle_outbox_lease_seconds` | 300 | Fast-slot lease; watchdog async recovery clamps it to at most 30 s. |
 | `settle_outbox_stall_seconds` | 26 | Worker process exit/HTTP liveness threshold; validated 26–30 s. |
 | `settle_outbox_pass_budget_seconds` | 240 | Deadline for starting new work; must be below the lease in fast mode. Does not cancel in-flight money transactions. |
@@ -1213,7 +1233,16 @@ The exact covering observation statement is:
 SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit
 ```
 
-`@limit=10001` bounds the 0.5-second low-priority, no-retry query. More than
+`@limit=10001` bounds the low-priority, no-retry query. Its deadline is 1.5
+seconds (`HEALTH_BACKLOG_READ_SECONDS`), not the 0.5 seconds of the money reads,
+and it carries the request tag `tr_async_drain_backlog`. The read starts at the
+head of the index, so it steps over every entry a pending-to-done settle
+deleted that the database still retains (its seven-day version retention in
+production), however small the live backlog. On 2026-11-29 that cost about 0.3
+CPU-seconds an execution for under one live row, and the 0.5-second cut tripped
+the Spanner API-failure alert. A slow read publishes evidence observed at its
+start; 1.5 seconds plus the two-second warm publish interval stays inside the
+five-second health freshness. More than
 10,000 rows or invalid returned evidence means incomplete/ineligible; counts
 and sums then describe only the bounded observation, never the full backlog.
 Empty is healthy only after a complete fleet observation with a fresh heartbeat.
@@ -1243,6 +1272,41 @@ this read existed:
 
 ```sql
 SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND async_version IS NULL AND attempts=0 AND last_error IS NULL ORDER BY unresolved_at LIMIT @limit
+```
+
+**Rows waiting on the fast path (November 2026).** One kind of parked row is
+the exception to "parked rows keep their creation age". A leased intent's
+terminal is decided by the fast path, not by the drain: until it is decided
+the drain asks, parks the row with the note `fast path undecided` (no attempt
+spent) and asks again when the park falls due, after at most five minutes
+(docs/design/fast-admission-pilot.md). That row's age is the fast path's time.
+After an owner crash it is up to the hold's longest life and the grace, hours;
+counted, one such row closed admission fleet-wide for the whole of its park,
+as it did for five minutes at a time on 2026-11-16. So `p50_age_seconds` and
+`p95_age_seconds` leave such a row out until its park falls due, and from then
+count it from that due time, which is the drain's own lag in asking again.
+It is left out, not counted as zero, so it cannot lower a percentile the other
+rows set. `backlog_count`, `sample_count`, `frozen_micro` and
+`oldest_unresolved_age_seconds` still count it, and its workspace's own
+admission still counts its amount as exposure.
+
+The exception is bounded. It covers only a pending row whose `last_error` is
+that note exactly (any later failure or other park writes a different one),
+created at most three hours and one park ago, and due at most five minutes
+ahead: the limits within which the drain parks such a row. A row parked for
+longer, due before it was written, or with no due time keeps its creation age,
+and past three hours the drain stops parking the row and spends its attempts,
+so it counts again, toward `dead`. The publisher reads these rows only when
+the p95 is over the limit without them (so a healthy drain pays nothing), in
+the same snapshot as the covering read, and only when that read was not cut
+short and shows between 1 and 100 rows created in that range, whatever they
+are. With more, every age stands: a fast path deciding nothing for many
+requests still closes admission. If the read fails, the publisher logs
+`async admission read failed operation=drain_leased_wait` and publishes the
+ages as it had them:
+
+```sql
+SELECT next_attempt_at, unresolved_at FROM tr_settle_outbox@{FORCE_INDEX=tr_settle_outbox_unresolved} WHERE unresolved_at IS NOT NULL AND unresolved_at >= @since AND unresolved_at < @until AND status='pending' AND last_error=@note ORDER BY unresolved_at LIMIT @limit
 ```
 
 Before observing health, workers transactionally claim the complete control key
@@ -1413,6 +1477,27 @@ both frozen and live route registration, dispatch, settlement and drain using
 actual Spanner fake transactions. Round 4 replaces the selected-function copies
 and their exemption list with **one package snapshot** in
 `tests/fakes/frozen_main/package.tar.gz`.
+
+Scope since 2026-11-09: the differential runs over every supported fixture
+case except six supplement vectors named in
+`FROZEN_REFERENCE_EXCLUDED_CASES` (`bedrock_anthropic_cache`,
+`bedrock_cache_rate_missing`, `bedrock_other_publisher_cache`,
+`mixed_providers_tiered_reseller`: the frozen reference has no amazon-bedrock
+provider, so it raises for the slug before any comparison, at route
+registration or, for the mixed case, when the Bedrock candidate is selected;
+`vertex_anthropic_cache`, `vertex_cache_rate_missing`: the frozen reference
+prices Vertex Claude by the slug-only convention rule, and the live leg
+differs by the intended resold-Claude cache accounting fix). The reference
+cannot be re-pinned today (its README: main's newer startup-records module
+breaks the frozen harness, and the reference is stale against main
+independently of that change). The exclusion expires by itself:
+`test_frozen_reference_still_lacks_what_the_excluded_cases_need` fails with
+"the reference has been re-pinned: remove these exclusions" once the frozen
+package knows amazon-bedrock or carries the shared convention rule, and
+`test_each_excluded_case_is_settled_on_the_real_path_by_name` holds each
+excluded vector to its real-path settle in
+`tests/test_resold_claude_cache_accounting.py`
+(`test_a_resold_claude_fixture_case_settles_on_the_real_path`), by name.
 
 The archive contains every Python module and text resource from the
 `src/trusted_router` subtree at **BASE plus the recorded source diff** (Python, JSON/JSONL, HTML, TXT,
@@ -1835,14 +1920,32 @@ ordinary synchronous inference. The audit must not conflate these decisions.
 #### Cap semantics and pins
 
 `services/async_settle.py::TIER_CAPS` is exactly
-`{2: 25_000_000, 3: 100_000_000}`. Tier 1 is ineligible. The effective threshold
-is **`pilot_cap or TIER_CAPS[tier]`**, not `min(pilot_cap, tier_cap)`: zero selects
-the tier threshold; any nonzero configured pilot threshold overrides it,
-including an override above the tier value. Admission is **inclusive** at the
-threshold (`pending_micro <= threshold`); the next microdollar is rejected.
-`admission_reason` reports `not_eligible` for tier 1 and `cap_exceeded` above
-that same threshold. F1 `test_cap_semantics` pins 3 tiers × 3 overrides × 3
-boundary values = 27 cases, including a $200 override.
+`{1: 100_000, 2: 25_000_000, 3: 100_000_000}`. Tier 0, and any value that is
+not one of those three integers, is ineligible. One function,
+`services/async_settle.py::admission_cap(tier, pilot_cap)`, gives the
+effective threshold to every site that decides or predicts admission: the
+admission cache at authorize and at settle, `admission_reason`, and both
+shadow predictions.
+
+For tiers 2 and 3 the threshold is **`pilot_cap or TIER_CAPS[tier]`**, not
+`min(pilot_cap, tier_cap)`: zero selects the tier threshold; any nonzero
+configured pilot threshold overrides it, including an override above the tier
+value. For tier 1 (admitted since 2026-11-10 at $0.10) the override can only
+lower the threshold: it is `min(pilot_cap, 100_000)` when the override is
+nonzero and `100_000` otherwise, so the deployed $5 override leaves tier 1 at
+$0.10. Admission is **inclusive** at the threshold
+(`pending_micro <= threshold`); the next microdollar is rejected.
+`admission_reason` reports `not_eligible` for a tier with no threshold and
+`cap_exceeded` above that same threshold. F1 `test_cap_semantics` pins 4 tiers
+× 4 overrides × 3 boundary values = 48 cases, including a $200 override, and
+`tests/test_async_settle_tier_caps.py` holds the four sites to one answer.
+
+The authorize-side log line `metric=async_settle_projection_admission` carries
+`eligible=yes|no`, the admission answer for that authorize, so the share of
+admission checks answered yes can be counted without reading a workspace. The
+line is written only for an authorize that reaches the admission check, and
+before its ticket is signed, so it is not a count of offers among all
+authorizes.
 
 The query counts workspace-owned pending and dead rows, including active
 leases, legacy rows with workspace ownership and NULL-created rows. It does
@@ -1929,17 +2032,26 @@ The binding October 9 decisions select workspace
 `key_1ZXjS8vNqWdQ7qRUkZj8Meuj`, prepaid, $5,000 lifetime limit, no auto-refill.
 Record observed peak concurrency (existing per-instance limits: 4 authorizes,
 16 settles). The pilot excludes auto-refill-dependent traffic and expectations
-of metadata broadcast/budget notifications. `/decide` stays synchronous;
-only the existing chat.completions/Responses cohort can negotiate. Tier 1 is
-ineligible. `TR_ASYNC_SETTLE_PILOT_WORKSPACES` is a comma list with the shadow
+of metadata broadcast/budget notifications. `/decide` stayed synchronous
+for the pilot; only the chat.completions/Responses cohort could negotiate
+(`decide` since 2026-11-19, behind `TR_ASYNC_SETTLE_DECIDE_ROUTE`). Tier 1 was
+ineligible for the pilot (admitted at $0.10 since 2026-11-10).
+`TR_ASYNC_SETTLE_PILOT_WORKSPACES` is a comma list with the shadow
 list's whitespace, duplicate, identifier and 32-workspace rules. Empty preserves
 unrestricted admission semantics; the pilot flip MUST pin the single workspace.
 Removal closes fresh admission, while duplicate accepted work and recovery
 continue. Authorize and async-v1 acceptance both check the list.
 
+Since 2026-11-10 the deployed pin is empty and admission covers every
+workspace but the fast path's reserved list
+(`docs/design/fast-admission-widening.md` section 9.1). The pilot procedure
+below stays as the record of the pilot and as the way back: naming the
+pilot set in step 8's pin again returns admission to it.
+
 Pin `TR_ASYNC_SETTLE_PILOT_CAP_MICRO=5000000` at activation. The override applies
-to either eligible tier: new work requires a fresh pending frozen sum **≤ $5**.
-Without an override the tier 2/3 guards remain $25/$100. This is §6's cached
+to tiers 2 and 3: new work requires a fresh pending frozen sum **≤ $5**.
+Without an override the tier 2/3 guards remain $25/$100. Tier 1's guard is
+$0.10 with or without this override. This is §6's cached
 admission/lag guard, **not a strict exposure ceiling**: outstanding admissions
 can increase exposure by `sum(actual_i for i in I)` beyond the threshold.
 Reservation-based balance remains the money-safety invariant. No cap SQL or

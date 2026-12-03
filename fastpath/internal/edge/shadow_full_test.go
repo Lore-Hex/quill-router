@@ -59,6 +59,14 @@ func (c *recordingCache) Lookup(lookupHash string, now time.Time) gwstate.Read {
 	return c.KeyCache.Lookup(lookupHash, now)
 }
 
+// Peek is the inner cache's (KeyPeeker), not held when it has none.
+func (c *recordingCache) Peek(lookupHash string) (string, bool) {
+	if inner, ok := c.KeyCache.(KeyPeeker); ok {
+		return inner.Peek(lookupHash)
+	}
+	return "", false
+}
+
 func (c *recordingCache) Counters() gwstate.Counters {
 	var n gwstate.Counters
 	if inner, ok := c.KeyCache.(cacheCounters); ok {
@@ -69,16 +77,18 @@ func (c *recordingCache) Counters() gwstate.Counters {
 	n.Unrefreshed += c.more.Unrefreshed
 	n.Dropped += c.more.Dropped
 	n.ReadFailures += c.more.ReadFailures
+	n.ReadTimeouts += c.more.ReadTimeouts
 	return n
 }
 
-// grow adds to the cache's counts.
+// grow adds to the cache's counts; a failed read in each two timed out.
 func (c *recordingCache) grow(unrefreshed, dropped, failures int64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.more.Unrefreshed += unrefreshed
 	c.more.Dropped += dropped
 	c.more.ReadFailures += failures
+	c.more.ReadTimeouts += failures / 2
 }
 
 func (c *recordingCache) Evict(lookupHash string) {
@@ -500,7 +510,7 @@ func TestEveryGoldenCaseThroughTheDecideShadow(t *testing.T) {
 	// unavailable; the two past the hold bound pass as stream.hold. With the
 	// policy's fastpath_stream_ceiling (section 12.4, PR 4) three more
 	// streams and one request that does not stream are answered.
-	if classes[ClassAgreeFull] != 193+31+1+5+2+notLeasedRows || rowsAgree != 193+31+1 || notLeasedRows != 1 ||
+	if classes[ClassAgreeFull] != 203+31+1+5+2+notLeasedRows || rowsAgree != 203+31+1 || notLeasedRows != 1 ||
 		affinityAgree != 18 || readBack != 1 ||
 		classes[ClassPythonUnavailable] != 2+1 || classes[ClassPythonAnsweredGoPassed+"."+PassEvaluate] != 1 ||
 		classes[ClassPythonAnsweredGoPassed+"."+PassStreamHold] != 2 {
@@ -1139,6 +1149,9 @@ func TestEveryRowColumnIsCompared(t *testing.T) {
 		{"a typed nonce Go leaves NULL", func(r *store.AuthorizationForCompare) {
 			r.Authorization.InvocationNonce = set("n")
 		}, "differ", []string{"row.invocation_nonce"}},
+		{"a request-log id Python wrote where the body sent none", func(r *store.AuthorizationForCompare) {
+			r.Authorization.GatewayRequestID = set("rlog_" + strings.Repeat("ab", 16))
+		}, "differ", []string{"row.gateway_request_id"}},
 		{"the typed fingerprint", func(r *store.AuthorizationForCompare) {
 			r.Authorization.IdempotencyFingerprint = set(strings.Repeat("0", 64))
 		}, "differ", []string{"row.idempotency_fingerprint"}},
@@ -1458,7 +1471,8 @@ func TestTheDecideShadowLogsCountsAlone(t *testing.T) {
 	h.edge.full.flush()
 	logs := h.logs.all()
 	if !strings.Contains(logs, fmt.Sprintf("fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "+
-		"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0", c.at().Unix())) {
+		"distinct_keys_since=%d cache_unrefreshed=0 cache_dropped=0 cache_read_failures=0 cache_read_timeouts=0",
+		c.at().Unix())) {
 		t.Fatalf("the counts line: %s", logs)
 	}
 	if !strings.Contains(logs, "fastpath edge decide shadow: snapshot=golden-snapshot policy=golden-policy agree_full=1 "+

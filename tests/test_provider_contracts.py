@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,13 @@ from tests.pinned_manifests import (
     FIREWORKS_KIMI_K3,
     serve_manifest_rows,
 )
+from trusted_router import provider_lifecycle
 from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, Model, endpoints_for_model
-from trusted_router.provider_lifecycle import FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT
+from trusted_router.provider_lifecycle import (
+    BASETEN_DECEMBER_2026_RETIREMENT_AT,
+    FIREWORKS_SEPTEMBER_2026_RETIREMENT_AT,
+    NOVEMBER_26_DELISTED_RETIREMENT_AT,
+)
 from trusted_router.providers import (
     OPENAI_COMPATIBLE_PROVIDERS,
     ProviderClient,
@@ -665,11 +671,13 @@ async def test_wafer_live_adapter_omits_zdr_header_for_non_zdr_model(tmp_path, m
 # The catalog tests below build each route from its manifest row pinned in
 # tests/pinned_manifests.py: how a row is published holds whatever the host
 # lists today. That it still lists these routes is a provider_health check.
+# Fireworks stopped listing gpt-oss-120b on 2026-11-21 and its route retired on
+# 2026-11-26 (provider_lifecycle), so that route is no longer checked here;
+# Kimi K3 is the Fireworks route this check keeps.
 @pytest.mark.provider_health
 @pytest.mark.parametrize("endpoint_id", [
-    "openai/gpt-oss-120b@fireworks/prepaid",
     "moonshotai/kimi-k3@fireworks/prepaid",
-    "z-ai/glm-5.2-fast@baseten/prepaid",
+    "z-ai/glm-5.3-fast@baseten/prepaid",
     "qwen/qwen3.7-flash@alibaba/prepaid",
     "qwen/qwen3.7-flash-2026-07-15@alibaba/prepaid",
 ])
@@ -680,6 +688,12 @@ def test_provider_still_serves_the_contract_route(endpoint_id: str) -> None:
 def test_fireworks_catalog_exposes_provider_specific_endpoints(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    # Fireworks stopped listing gpt-oss-120b; its route retires on 2026-11-26
+    # 05:00 UTC, so the pinned row is built just before the cutover.
+    monkeypatch.setattr(
+        provider_lifecycle, "_utc_now",
+        lambda: NOVEMBER_26_DELISTED_RETIREMENT_AT - timedelta(seconds=1),
+    )
     serve_manifest_rows(monkeypatch, tmp_path, "fireworks", [FIREWORKS_GPT_OSS_120B])
     endpoints = endpoints_for_model("openai/gpt-oss-120b")
     fireworks = [endpoint for endpoint in endpoints if endpoint.provider == "fireworks"]
@@ -719,7 +733,11 @@ def test_fireworks_catalog_exposes_kimi_k3_with_cached_pricing(
 def test_fireworks_catalog_exposes_glm_52_fast_router(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    # After Fireworks' retirement the router is still served by Baseten.
+    # After Fireworks' retirement the router is still served by Baseten, until
+    # Baseten retires it too (2026-12-24 01:00 UTC); then no host serves it.
+    if not catalog_predates(BASETEN_DECEMBER_2026_RETIREMENT_AT):
+        assert endpoints_for_model("z-ai/glm-5.2-fast") == []
+        return
     serve_manifest_rows(monkeypatch, tmp_path, "baseten", [BASETEN_GLM_5_2_FAST])
     endpoints = endpoints_for_model("z-ai/glm-5.2-fast")
     fireworks = [endpoint for endpoint in endpoints if endpoint.provider == "fireworks"]
@@ -747,6 +765,10 @@ def test_fireworks_catalog_exposes_glm_52_fast_router(
 def test_baseten_catalog_exposes_glm_52_fast_router(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    if not catalog_predates(BASETEN_DECEMBER_2026_RETIREMENT_AT):
+        # Baseten's December retirement refuses even the pinned row.
+        assert endpoints_for_model("z-ai/glm-5.2-fast") == []
+        return
     serve_manifest_rows(monkeypatch, tmp_path, "baseten", [BASETEN_GLM_5_2_FAST])
     endpoints = endpoints_for_model("z-ai/glm-5.2-fast")
     baseten = [endpoint for endpoint in endpoints if endpoint.provider == "baseten"]
@@ -836,75 +858,6 @@ async def test_kimi_prefers_kimi_api_key_but_accepts_moonshot_alias(tmp_path, mo
 
     assert result.text == "kimi hello"
     assert calls[0]["headers"] == {"authorization": "Bearer kimi-value"}
-
-
-@pytest.mark.skip(
-    reason="Vertex provider is dormant — TR's GCP project doesn't yet have "
-    "Anthropic-on-Vertex / Gemini-on-Vertex quota approved, so no models "
-    "currently route through the Vertex adapter. Re-enable this test when "
-    "vertex models are added back to the catalog."
-)
-@pytest.mark.asyncio
-async def test_vertex_platform_uses_gcp_identity_not_provider_api_key(
-    tmp_path, monkeypatch
-) -> None:
-    key_file = tmp_path / "keys.private"
-    key_file.write_text("", encoding="utf-8")
-    calls: list[dict[str, Any]] = []
-
-    class FakeAsyncClient:
-        def __init__(self, *, timeout: int) -> None:
-            self.timeout = timeout
-
-        async def __aenter__(self) -> FakeAsyncClient:
-            return self
-
-        async def __aexit__(self, *_exc: object) -> None:
-            return None
-
-        async def post(self, url: str, *, headers: dict[str, str], json: dict[str, Any], **_: Any):
-            calls.append({"url": url, "headers": headers, "json": json})
-            return httpx.Response(
-                200,
-                json={
-                    "id": "vertex_chat",
-                    "choices": [{"message": {"content": "vertex hello"}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 9, "completion_tokens": 3},
-                },
-            )
-
-    monkeypatch.setattr("trusted_router.provider_adapters.httpx.AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr(
-        ProviderClient,
-        "_vertex_auth_and_base_url",
-        lambda _self: (
-            "ya29.vertex-token",
-            "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/quill/locations/europe-west4/endpoints/openapi",
-        ),
-    )
-    client = ProviderClient(LocalKeyFile(key_file), live=True)
-
-    result = await client.chat(
-        MODELS["vertex/gemini-2.5-flash"],
-        {"messages": [{"role": "user", "content": "hello"}], "max_tokens": 5},
-    )
-
-    assert result.text == "vertex hello"
-    assert calls == [
-        {
-            "url": (
-                "https://europe-west4-aiplatform.googleapis.com/v1beta1/projects/quill/"
-                "locations/europe-west4/endpoints/openapi/chat/completions"
-            ),
-            "headers": {"authorization": "Bearer ya29.vertex-token"},
-            "json": {
-                "model": "google/gemini-2.5-flash",
-                "messages": [{"role": "user", "content": "hello"}],
-                "stream": False,
-                "max_tokens": 5,
-            },
-        }
-    ]
 
 
 @pytest.mark.asyncio

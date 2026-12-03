@@ -19,7 +19,7 @@
       "upstream_id": "deepseek-r1-250120",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "deepseek-r1",
@@ -39,7 +39,7 @@
       "upstream_id": "deepseek-r1-250528",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "deepseek-r1-distill-qwen-32b",
@@ -59,7 +59,7 @@
       "upstream_id": "deepseek-r1-distill-qwen-32b-250120",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "deepseek-v3",
@@ -79,7 +79,7 @@
       "upstream_id": "deepseek-v3",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "deepseek-v3-1",
@@ -117,7 +117,8 @@
       "id": "bytedance/deepseek-v3-2-251201",
       "upstream_id": "deepseek-v3-2-251201",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "deepseek-v3",
@@ -137,7 +138,7 @@
       "upstream_id": "deepseek-v3-241226",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "dola-seed-2-1-turbo",
@@ -241,7 +242,8 @@
       "id": "bytedance/glm-4-7-251222",
       "upstream_id": "glm-4-7-251222",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "gpt-oss-120b",
@@ -260,7 +262,8 @@
       "id": "bytedance/gpt-oss-120b-250805",
       "upstream_id": "gpt-oss-120b-250805",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "hitem3d-2-0",
@@ -318,7 +321,7 @@
       "upstream_id": "kimi-k2-250711",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "kimi-k2",
@@ -338,7 +341,7 @@
       "upstream_id": "kimi-k2-250905",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "kimi-k2",
@@ -358,7 +361,7 @@
       "upstream_id": "kimi-k2-thinking-251104",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "seed-1-6",
@@ -377,7 +380,8 @@
       "id": "bytedance/seed-1-6-250615",
       "upstream_id": "seed-1-6-250615",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "seed-1-6",
@@ -396,7 +400,8 @@
       "id": "bytedance/seed-1-6-250915",
       "upstream_id": "seed-1-6-250915",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "seed-1-6-flash",
@@ -415,7 +420,8 @@
       "id": "bytedance/seed-1-6-flash-250615",
       "upstream_id": "seed-1-6-flash-250615",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "seed-1-6-flash",
@@ -434,7 +440,8 @@
       "id": "bytedance/seed-1-6-flash-250715",
       "upstream_id": "seed-1-6-flash-250715",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "seed-1-8",
@@ -453,7 +460,8 @@
       "id": "bytedance/seed-1-8-251228",
       "upstream_id": "seed-1-8-251228",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "seed-2-0-code",
@@ -514,7 +522,8 @@
       "id": "bytedance/seed-2-0-lite-260228",
       "upstream_id": "seed-2-0-lite-260228",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "seed-2-0-lite",
@@ -575,7 +584,8 @@
       "id": "bytedance/seed-2-0-mini-260215",
       "upstream_id": "seed-2-0-mini-260215",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "seed-2-0-mini",
@@ -697,7 +707,8 @@
       "id": "bytedance/seedance-1-0-lite-i2v-250428",
       "upstream_id": "seedance-1-0-lite-i2v-250428",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "seedance-1-0-lite-t2v",
@@ -716,7 +727,8 @@
       "id": "bytedance/seedance-1-0-lite-t2v-250428",
       "upstream_id": "seedance-1-0-lite-t2v-250428",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-13"
     },
     {
       "display_name": "seedance-1-0-pro",
@@ -773,7 +785,8 @@
       "id": "bytedance/seedance-1-5-pro-251215",
       "upstream_id": "seedance-1-5-pro-251215",
       "routable": false,
-      "routable_reason": "provider-retired"
+      "routable_reason": "provider-retired",
+      "missing_since": "2026-11-12"
     },
     {
       "display_name": "dreamina-seedance-2-0",
@@ -876,7 +889,7 @@
       "upstream_id": "seededit-3-0-i2i-250628",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "seedream-3-0-t2i",
@@ -1048,7 +1061,7 @@
       "upstream_id": "skylark-lite-250215",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "skylark-pro",
@@ -1068,7 +1081,7 @@
       "upstream_id": "skylark-pro",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "skylark-pro",
@@ -1088,7 +1101,7 @@
       "upstream_id": "skylark-pro-250215",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "skylark-vision",
@@ -1108,7 +1121,7 @@
       "upstream_id": "skylark-vision-250515",
       "routable": false,
       "routable_reason": "provider-retired",
-      "missing_since": "2026-11-07"
+      "missing_since": "2026-11-11"
     },
     {
       "display_name": "deepseek-v4-flash",
@@ -1134,10 +1147,10 @@
         "prompt_caching"
       ],
       "routable": false,
+      "routable_reason": "provider-retired",
       "input_token_price_per_m": 440000,
       "output_token_price_per_m": 1320000,
-      "cached_input_token_price_per_m": 14000,
-      "routable_reason": "gateway-upgrade-required"
+      "cached_input_token_price_per_m": 14000
     },
     {
       "display_name": "deepseek-v4-flash-ga",
@@ -1337,11 +1350,96 @@
       "routable": false,
       "routable_reason": "awaiting-price",
       "unresolved_since": "2026-10-20"
+    },
+    {
+      "display_name": "dola-seedream-5-5",
+      "title": "dola-seedream-5-5-261028",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dola-seedream-5-5-261028",
+      "upstream_id": "dola-seedream-5-5-261028",
+      "routable": false,
+      "routable_reason": "unsupported-api"
+    },
+    {
+      "display_name": "dreamina-seedance-2-5-flash",
+      "title": "dreamina-seedance-2-5-flash-261115",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dreamina-seedance-2-5-flash-261115",
+      "upstream_id": "dreamina-seedance-2-5-flash-261115",
+      "routable": false,
+      "routable_reason": "unsupported-api"
+    },
+    {
+      "display_name": "glm-5-4",
+      "title": "glm-5-4-261123",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/glm-5-4-261123",
+      "upstream_id": "glm-5-4-261123",
+      "routable": true,
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "streaming",
+        "tools",
+        "prompt_caching"
+      ],
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "dola-seed-audio-1-5",
+      "title": "dola-seed-audio-1-5-261128",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "bytedance/dola-seed-audio-1-5-261128",
+      "upstream_id": "dola-seed-audio-1-5-261128",
+      "routable": false,
+      "routable_reason": "unsupported-api"
     }
   ],
   "source": "https://ark.ap-southeast.bytepluses.com/api/v3/models",
   "pricing_source": "https://docs.byteplus.com/en/docs/modelark/model-pricing",
-  "generated_at": "2026-11-08T21:24:35Z",
+  "generated_at": "2026-12-03T21:28:28Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 60
+  "model_count": 64
 }

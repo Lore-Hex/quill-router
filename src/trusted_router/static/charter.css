@@ -334,10 +334,6 @@ textarea {
 
 .trust-diagram,
 
-.copy-terminal,
-
-.code-card,
-
 .cta-band,
 
 .repo-card,
@@ -383,8 +379,7 @@ textarea {
 
 .panel-head,
 .model-catalog-head,
-.status-section-head,
-.code-head {
+.status-section-head {
   border-bottom-color: var(--border-hairline);
 }
 
@@ -492,8 +487,9 @@ tbody tr:hover {
   min-width: 0;
 }
 
+/* Break points come from content-layout.js; break-word is the last resort. */
 .public-wrap :not(pre) > code {
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 .agent-prompt-line {
@@ -879,21 +875,9 @@ tbody tr:hover {
   padding: 28px;
 }
 
-.copy-terminal,
-.code-card,
 pre {
   background: var(--code-pre-bg);
   color: var(--code-ink);
-}
-
-.copy-terminal pre,
-.code-card pre {
-  color: var(--code-ink);
-}
-
-.copy-terminal .provider-application-template {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
 }
 
 .trust-diagram {
@@ -1180,7 +1164,7 @@ pre {
 }
 
 .trust-badge-preview.light {
-  background: #f2efe6;
+  background: var(--tr-legacy-f2efe6, #f2efe6);
 }
 
 .trust-badge-preview.dark,
@@ -1193,12 +1177,12 @@ pre {
   width: 288px;
   max-width: 100%;
   height: auto;
-  outline: 1px solid rgb(0 0 0 / 10%);
+  outline: 1px solid var(--tr-legacy-000000-1a, rgb(0 0 0 / 10%));
 }
 
 .trust-badge-preview.dark img,
 .trust-badge-preview.seal img {
-  outline-color: rgb(255 255 255 / 10%);
+  outline-color: var(--tr-legacy-ffffff-1a, rgb(255 255 255 / 10%));
 }
 
 .trust-badge-preview.seal img {
@@ -1289,7 +1273,7 @@ pre {
 }
 
 .signin-modal::backdrop {
-  background: rgb(3 7 4 / 72%);
+  background: var(--tr-legacy-030704-b8, rgb(3 7 4 / 72%));
   backdrop-filter: blur(3px);
 }
 
@@ -1677,13 +1661,12 @@ body.auth.auth-shell {
   line-height: 1.5;
 }
 
-.models-page-hero-links {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  justify-content: flex-end;
-  padding-bottom: 2px;
-  font-size: 13px;
+.models-page-hero-cta {
+  margin-top: 18px;
+}
+
+.models-page-hero-cta .cta-note {
+  margin-top: 8px;
 }
 
 .model-explorer {
@@ -1721,6 +1704,16 @@ body.auth.auth-shell {
   min-height: 43px;
   padding: 9px 11px;
   font-size: 14px;
+}
+
+/* Own chevron with room from the right edge; the native one sits too close. */
+.model-sort-field select {
+  appearance: none;
+  padding-right: 44px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%23151311' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 16px center;
+  background-size: 12px 8px;
 }
 
 .provider-explorer-toolbar {
@@ -1988,7 +1981,7 @@ body.auth.auth-shell {
   place-items: center;
   border: 1px solid var(--border-default);
   border-radius: var(--r-control);
-  background: #fff;
+  background: var(--tr-legacy-ffffff, #fff);
 }
 
 .model-publisher-logo img {
@@ -2146,15 +2139,41 @@ body.auth.auth-shell {
   color: var(--gold);
 }
 
+/* Three label definitions, one per line, terms in their own column; the note lines up with the definitions. */
 .catalog-privacy-legend {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
   margin: 12px 0;
-  color: var(--text-muted);
-  font-size: 13px;
-  line-height: 1.6;
+  color: var(--text-body);
+  font-size: max(1em, 15px);
+  line-height: 1.5;
 }
 
-.catalog-privacy-legend strong {
-  color: var(--text-body);
+.catalog-privacy-legend dl,
+.catalog-privacy-legend dl > div {
+  display: contents;
+}
+
+.catalog-privacy-legend dt {
+  font-weight: 600;
+}
+
+.catalog-privacy-legend dd,
+.catalog-privacy-legend p {
+  margin: 0;
+}
+
+.catalog-privacy-legend p {
+  grid-column: 2;
+  margin-top: 4px;
+}
+
+/* Narrow phones: each term sits above its definition so the text keeps the full width. */
+@media (max-width: 360px) {
+  .catalog-privacy-legend { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .catalog-privacy-legend dd { margin-bottom: 8px; }
+  .catalog-privacy-legend p { grid-column: 1; }
 }
 
 .provider-chip.catalog-provider-chip {
@@ -2254,7 +2273,7 @@ body.auth.auth-shell {
   padding: 2px;
   border: 1px solid var(--border-default);
   border-radius: var(--r-control);
-  background: #fff;
+  background: var(--tr-legacy-ffffff, #fff);
   object-fit: contain;
 }
 
@@ -2323,7 +2342,6 @@ body.auth.auth-shell {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .models-page-hero-links,
   .model-card-providers {
     justify-content: flex-start;
   }
@@ -2393,11 +2411,6 @@ body.auth.auth-shell {
     line-height: 1.42;
   }
 
-  .models-page-hero-links {
-    gap: 6px 14px;
-    font-size: 12px;
-  }
-
   .model-explorer-toolbar {
     grid-template-columns: minmax(0, 1fr);
     padding: 10px;
@@ -2454,7 +2467,7 @@ body.auth.auth-shell {
   line-height: 1.6;
 }
 
-.public-wrap :is(p, li):is(.model-explorer-empty, .catalog-privacy-legend, .cc-platform-note, .provider-scope-note, .model-card-footer) {
+.public-wrap :is(p, li):is(.model-explorer-empty, .cc-platform-note, .provider-scope-note, .model-card-footer) {
   font-size: max(1em, 15px);
 }
 

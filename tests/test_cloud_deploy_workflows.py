@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_aws_control_plane_installs_uv_before_running_completeness_gate() -> None:
     workflow = (ROOT / ".github/workflows/deploy-aws-control-plane.yml").read_text()
 
-    setup_uv = workflow.index("uses: astral-sh/setup-uv@v7")
+    setup_uv = workflow.index("uses: Lore-Hex/quill-router/.github/actions/setup-uv@")
     deploy = workflow.index("run: bash ../ops/scripts/deploy/aws_ecs_control_plane.sh")
 
     assert setup_uv < deploy
@@ -44,7 +44,7 @@ def test_aws_baked_release_selection_keeps_main_oidc_and_safety_gates() -> None:
     assert '[[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]' in workflow
     assert 'git merge-base --is-ancestor "$RELEASE_SHA" HEAD' in workflow
     assert 'git checkout --detach "$RELEASE_SHA"' in workflow
-    assert workflow.index("Select a merged release") < workflow.index("aws-actions/configure-aws-credentials")
+    assert workflow.index("Select a merged release") < workflow.index("Lore-Hex/quill-router/.github/actions/aws-credentials@")
     script = (ROOT / "scripts/deploy/aws_ecs_control_plane.sh").read_text()
     assert 'CI must pass for this exact release' in script
     assert 'cloud_bake_gate aws' in script
@@ -104,15 +104,15 @@ def test_pull_request_validation_cannot_cancel_a_pending_infra_apply() -> None:
 def test_settle_worker_release_job_inherits_parent_fence_and_prepared_checkout() -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())["jobs"]
     worker = jobs["settle-drain-worker"]
-    assert worker["needs"] == ["rollout-secondaries", "admit-cloud"]
+    assert worker["needs"] == ["rollout-secondaries", "admit-cloud", "select-release"]
     assert worker["if"] == "github.repository == 'Lore-Hex/quill-router'"
     assert worker["continue-on-error"] is False
     assert worker["env"]["TR_DEPLOY_MUTEX_OPERATION"] == "${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}"
     assert worker["env"]["TR_DEPLOY_MUTEX_CLOUD"] == "gcp"
     assert worker["env"]["GH_TOKEN"] == "${{ github.token }}"  # noqa: S105 - workflow expression
     steps = worker["steps"]
-    assert steps[0] == {"uses": "actions/checkout@v7", "with": {"ref": "${{ github.sha }}"}}
-    assert any(s.get("uses") == "google-github-actions/auth@v3" for s in steps)
+    assert steps[0] == {"uses": "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1", "with": {"ref": "${{ needs.select-release.outputs.commit }}"}}
+    assert any(s.get("uses", "").startswith("Lore-Hex/quill-router/.github/actions/gcp-auth@") for s in steps)
     assert steps[-1]["run"] == "bash scripts/deploy/settle_drain_worker.sh"
     assert "if" not in steps[-1] and "continue-on-error" not in steps[-1]
     assert "settle-drain-worker" in jobs["finalize-cloud"]["needs"]
@@ -125,7 +125,7 @@ def test_settle_worker_release_job_inherits_parent_fence_and_prepared_checkout()
 def test_settle_worker_checkout_uses_full_verified_release_identity(tmp_path: Path) -> None:
     jobs = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())["jobs"]
     # checkout treats abbreviated SHAs as branch/tag names. The prepared tag
-    # remains short, but every checkout must use the caller's full commit.
+    # remains short, but every checkout must use the selected train's full commit.
     git = shutil.which("git")
     bash = shutil.which("bash")
     assert git and bash
@@ -143,7 +143,7 @@ def test_settle_worker_checkout_uses_full_verified_release_identity(tmp_path: Pa
     verify = jobs["build-image"]["steps"][1]["run"]
     subprocess.run([bash, "-c", verify], cwd=tmp_path, env=env, check=True, capture_output=True)  # noqa: S603
     expression = jobs["settle-drain-worker"]["steps"][0]["with"]["ref"]
-    resolved_ref = expression.replace("${{ github.sha }}", full_sha).replace("${{ inputs.sha }}", short_sha)
+    resolved_ref = expression.replace("${{ needs.select-release.outputs.commit }}", full_sha)
     assert resolved_ref == full_sha
 
 
@@ -159,8 +159,9 @@ def test_worker_uses_same_release_hotfix_decision_as_parent(hotfix: bool) -> Non
     parent = jobs["gate-on-ci"]["steps"][0]["run"]
     # Execute the parent's decision prefix: hotfix exits before CI; normal
     # releases fall through to CI. The script harness covers pending CI in both.
-    prefix = parent[:parent.index('echo "waiting for CI')]
+    prefix = parent[:parent.index('echo "checking CI')]
     script = prefix.replace("${{ inputs.hotfix }}", str(hotfix).lower()) + "echo CI_REQUIRED\n"
+    script = script.replace("${{ inputs.track_main }}", "false")
     result = subprocess.run(  # noqa: S603 - local workflow decision, no cloud commands
         [shutil.which("bash") or "/bin/bash", "-c", script], capture_output=True, text=True, check=True,
     )

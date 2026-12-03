@@ -5,12 +5,15 @@ from collections.abc import Iterable
 from typing import Any
 
 _OPENROUTER_MODEL_ID_ALIASES = {
+    "amazon-fmr/ergo": "amazon/ergo",
     # Published from Mistral's native catalog before OpenRouter listed it.
     "mistralai/mistral-large-4-0": "mistralai/mistral-large-4",
 }
 
 _ROUTER_MODEL_ID_ALIASES = {
+    "amazon-fmr/ergo": "amazon/ergo",
     "minimax/minimax-m3-1-flash": "minimax/minimax-m3.1-flash",
+    "z-ai/glm-5.3-flash-uncensored": "z-ai/glm-5-3-flash-uncensored",
 }
 
 
@@ -65,6 +68,17 @@ def merge_openrouter_model_rows(raw_models: Iterable[object]) -> list[dict[str, 
             "endpoints": [endpoints[slug] for slug in sorted(endpoints)],
         })
     return models
+
+
+# The router's own model namespace: its programs, meta-routers, tiers and
+# private aliases, never a provider's model. Authorize's native Batch
+# eligibility and async settlement's requested-model rule both read it here.
+ROUTER_MODEL_NAMESPACE = "trustedrouter/"
+
+
+def names_router_model(model_id: str) -> bool:
+    """Whether a requested model id is in the router's own namespace."""
+    return model_id.strip().lower().startswith(ROUTER_MODEL_NAMESPACE)
 
 
 def canonical_router_model_id(model_id: str) -> str:

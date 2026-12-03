@@ -19,7 +19,7 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM
 from trusted_router.middleware import current_csp_nonce
 from trusted_router.provider_branding import provider_logo_url
-from trusted_router.seo_meta import seo_meta_description, seo_title
+from trusted_router.seo_meta import provider_link_rel, seo_meta_description, seo_title
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -29,10 +29,21 @@ def _auth_styles_version() -> str:
     # Auth routes do not receive the dashboard's release context. Fingerprint
     # every sheet the auth pages load once per process so immutable CSS URLs
     # change with their bytes.
+    from trusted_router.brand_theme import brand_theme
+
     static_dir = Path(__file__).parent / "static"
-    content = b"".join(
-        (static_dir / name).read_bytes() for name in ("tokens.css", "brand.css", "auth.css", "charter.css")
-    )
+    # Every asset auth/_base.html versions with this fingerprint.
+    sheets = [
+        "tokens.css",
+        "brand.css",
+        "auth.css",
+        "charter.css",
+        "content-layout.css",
+        "content-layout.js",
+    ]
+    if brand_theme() == "nyte":
+        sheets += ["nyte-page.js", "nyte-theme.css"]
+    content = b"".join((static_dir / name).read_bytes() for name in sheets)
     return hashlib.sha256(content).hexdigest()[:16]
 
 
@@ -113,6 +124,7 @@ def _env() -> Environment:
     env.filters["datetime_date"] = _format_datetime_date
     env.filters["datetime_iso8601"] = _format_datetime_iso8601
     env.filters["seo_title"] = seo_title
+    env.filters["provider_link_rel"] = provider_link_rel
     env.filters["seo_meta_description"] = seo_meta_description
     env.globals["provider_logo_url"] = provider_logo_url
     env.globals["content_handling_claim"] = CONTENT_HANDLING_CLAIM
@@ -125,6 +137,11 @@ def _env() -> Environment:
     env.globals["live_model_count"] = live_model_count
     env.globals["publisher_icons"] = publisher_icons
     env.globals["auth_styles_version"] = _auth_styles_version
+    from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme
+
+    env.globals["brand_theme"] = brand_theme
+    env.filters["brand_og"] = brand_og_image
+    env.filters["brand_og_alt"] = brand_og_alt
     return env
 
 

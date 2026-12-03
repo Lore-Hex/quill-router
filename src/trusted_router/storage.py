@@ -6,6 +6,7 @@ import datetime as dt
 import hmac
 import threading
 import uuid
+from collections.abc import Callable
 from typing import Any, cast
 
 from trusted_router import credit_transfer, phone_verification
@@ -24,7 +25,7 @@ from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
 from trusted_router.gateway_boot import GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
 from trusted_router.operational_analytics_freshness import (
     BACKEND_MEMORY,
     REASON_NOT_CONFIGURED,
@@ -37,6 +38,7 @@ from trusted_router.receipt_keys import (
     receipt_key_kid_collides,
     with_receipt_attestation_sha256,
 )
+from trusted_router.refill_claim import RefillClaim, decide_claim, record_result, refill_now
 from trusted_router.routable_payouts import (
     ROUTABLE_PAID_STATUSES,
     ROUTABLE_PENDING_STATUSES,
@@ -51,11 +53,20 @@ from trusted_router.storage_byok import InMemoryByok
 from trusted_router.storage_custom_models import InMemoryCustomModels
 from trusted_router.storage_email_blocks import InMemoryEmailBlocks
 from trusted_router.storage_errors import StoreConflict
+from trusted_router.storage_gcp_codec import (
+    email_domain,
+    starter_session_holder,
+    starter_session_needs_write,
+)
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_group_buy import InMemoryBedrockGroupBuy
 from trusted_router.storage_keys import InMemoryApiKeys
 from trusted_router.storage_legacy_trust import trust_program_armed
 from trusted_router.storage_models import (
+    EMAIL_ATTACH_ALREADY_VERIFIED,
+    EMAIL_ATTACH_ATTACHED,
+    EMAIL_ATTACH_MISSING_USER,
+    EMAIL_ATTACH_TAKEN,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -184,9 +195,9 @@ class InMemoryStore:
         self.members: dict[tuple[str, str], Member] = {}
         self.credits: dict[str, CreditAccount] = {}
         self.credit_money: dict[str, CreditMoney] = {}
+        self.refill_claims: dict[str, RefillClaim] = {}
+        self.refill_trigger_keys: set[str] = set()
         self.stripe_events: set[str] = set()
-        self.lightning_keys: dict[str, str] = {}
-        self.lightning_payments: dict[str, dict[str, Any]] = {}
         self.trust_events: dict[tuple[str, str], TrustEvent] = {}
         self.trust_inbox: dict[tuple[str, str], TrustInboxRow] = {}
         self.trust_inbox_resolutions: dict[str, dict[str, Any]] = {}
@@ -203,9 +214,14 @@ class InMemoryStore:
         self.resale_entities: dict[tuple[str, str], dict[str, Any]] = {}
         self.reserved_notifications: dict[str, dict[str, Any]] = {}
         self.webhook_events: set[tuple[str, str]] = set()
+        self.managed_key_promotions: set[tuple[str, str]] = set()
         self.retirement_notices: dict[str, dict[str, str]] = {}
         self.earnings_money: dict[str, tuple[int, int]] = {}
         self.user_transfer_daily: dict[tuple[str, str], int] = {}
+        #: Starter-credit grants per email domain (see signup_gate).
+        self.signup_credit_domains: dict[str, int] = {}
+        #: Client sessions claimed by never-funded workspaces (starter_session_gate).
+        self.starter_sessions: dict[str, dict[str, Any]] = {}
         self.credit_movements: dict[tuple[str, str], CreditMovement] = {}
         self.routable_payout_profiles: dict[str, RoutablePayoutProfile] = {}
         self.routable_payout_profile_users_by_company: dict[str, str] = {}
@@ -274,8 +290,6 @@ class InMemoryStore:
             self.credits.clear()
             self.credit_money.clear()
             self.stripe_events.clear()
-            self.lightning_keys.clear()
-            self.lightning_payments.clear()
             self.trust_events.clear()
             self.trust_inbox.clear()
             self.owner_workspaces.clear()
@@ -290,10 +304,13 @@ class InMemoryStore:
             self.reserved_notifications.clear()
             self.resale_entities.clear()
             self.webhook_events.clear()
+            self.managed_key_promotions.clear()
             self.retirement_notices.clear()
             self.earnings_money.clear()
             self.credit_movements.clear()
             self.user_transfer_daily.clear()
+            self.signup_credit_domains.clear()
+            self.starter_sessions.clear()
             self.routable_payout_profiles.clear()
             self.routable_payout_profile_users_by_company.clear()
             self.earnings_cashouts.clear()
@@ -468,17 +485,27 @@ class InMemoryStore:
         trial_credit_microdollars: int | None = None,
         email_verified: bool = False,
         social_rewards_issuer: str | None = None,
+        credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         with self._lock:
             normalized_email = _normalize_email(email or user_id)
             existing_id = self.user_ids_by_email.get(normalized_email)
             if existing_id is not None:
                 return self.users[existing_id]
 
+            if credit_domain_limit is not None and trial_credit_microdollars:
+                domain = email_domain(normalized_email)
+                granted = self.signup_credit_domains.get(domain, 0)
+                if granted >= credit_domain_limit:
+                    trial_credit_microdollars = 0
+                    social_rewards_issuer = None
+                else:
+                    self.signup_credit_domains[domain] = granted + 1
             new_id = str(uuid.uuid4())
             self.users[new_id] = User(
                 id=new_id, email=normalized_email, email_verified=email_verified
@@ -539,6 +566,7 @@ class InMemoryStore:
         trial_credit_microdollars: int = DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
         email_verified: bool = False,
         social_rewards_issuer: str | None = None,
+        credit_domain_limit: int | None = None,
     ) -> SignupResult | None:
         """Atomically create a new account end-to-end. Returns None if the
         email is already registered."""
@@ -551,6 +579,7 @@ class InMemoryStore:
                 trial_credit_microdollars=trial_credit_microdollars,
                 email_verified=email_verified,
                 social_rewards_issuer=social_rewards_issuer,
+                credit_domain_limit=credit_domain_limit,
             )
             workspace = self.list_workspaces_for_user(user.id)[0]
             if workspace_name:
@@ -850,6 +879,7 @@ class InMemoryStore:
         deleted: bool | None = None,
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         with self._lock:
             workspace = self.workspaces.get(workspace_id)
@@ -857,6 +887,8 @@ class InMemoryStore:
                 return None
             if name is not None:
                 workspace.name = name
+            if origin_policy is not None:
+                workspace.origin_policy = origin_policy
             if deleted is not None:
                 inventory_key = (workspace.owner_user_id, workspace.id)
                 if workspace.deleted and not deleted:
@@ -1235,14 +1267,6 @@ class InMemoryStore:
             self.user_ids_by_username[normalized] = user_id
             return user
 
-    def ensure_lightning_key(self, raw_key: str) -> ApiKey:
-        from trusted_router.storage_lightning import memory_key
-        return memory_key(self, raw_key)
-
-    def bind_lightning_payment(self, workspace_id: str, payment_hash: str, amount_microdollars: int) -> None:
-        from trusted_router.storage_lightning import memory_bind
-        memory_bind(self, workspace_id, payment_hash, amount_microdollars)
-
     def create_wallet_user(self, address: str) -> User:
         """Create a fresh user keyed only by wallet address. email and
         email_verified stay unset until the verification flow completes."""
@@ -1280,6 +1304,28 @@ class InMemoryStore:
                 user.email_verified = False
             self.user_ids_by_email[normalized_email] = user_id
             return user
+
+    def attach_verified_email(self, user_id: str, email: str) -> str:
+        with self._lock:
+            normalized_email = _normalize_email(email)
+            owner = self.user_ids_by_email.get(normalized_email)
+            if owner is not None and owner != user_id:
+                return EMAIL_ATTACH_TAKEN
+            user = self.users.get(user_id)
+            if user is None:
+                return EMAIL_ATTACH_MISSING_USER
+            previous_email = _normalize_email(user.email) if user.email else None
+            if user.email_verified and previous_email:
+                if previous_email != normalized_email:
+                    return EMAIL_ATTACH_ALREADY_VERIFIED
+                return EMAIL_ATTACH_ATTACHED
+            if previous_email and previous_email != normalized_email:
+                if self.user_ids_by_email.get(previous_email) == user_id:
+                    self.user_ids_by_email.pop(previous_email, None)
+            user.email = normalized_email
+            user.email_verified = True
+            self.user_ids_by_email[normalized_email] = user_id
+            return EMAIL_ATTACH_ATTACHED
 
     def mark_user_email_verified(self, user_id: str) -> User | None:
         with self._lock:
@@ -1446,6 +1492,14 @@ class InMemoryStore:
             user.github_account_created_at = account_created_at
             return user
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        with self._lock:
+            user = self.users.get(user_id)
+            if user is None:
+                return None
+            user.paypal_payer_email_matches = matches
+            return user
+
     def clear_user_phone(self, user_id: str) -> User | None:
         with self._lock:
             user = self.users.get(user_id)
@@ -1601,6 +1655,31 @@ class InMemoryStore:
 
     def delete_keys(self, workspace_id: str, key_hashes: list[str]) -> dict[str, bool]:
         return self.api_keys.delete_many(workspace_id, key_hashes)
+
+    def record_chat_browser_key(
+        self, workspace_id: str, user_id: str, key_hash: str, *, expires_at: str | None = None,
+    ) -> None:
+        self.api_keys.record_chat_browser_key(workspace_id, user_id, key_hash, expires_at=expires_at)
+
+    def chat_browser_key_hashes(self, workspace_id: str, user_id: str) -> list[str]:
+        return self.api_keys.chat_browser_key_hashes(workspace_id, user_id)
+
+    def list_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, key_hashes: list[str] | None = None,
+    ) -> list[ApiKeyUsageSnapshot]:
+        return self.api_keys.list_chat_browser_keys(workspace_id, user_id, key_hashes=key_hashes)
+
+    def forget_chat_browser_keys(
+        self, workspace_id: str, user_id: str, key_hashes: list[str],
+    ) -> None:
+        self.api_keys.forget_chat_browser_keys(workspace_id, user_id, key_hashes)
+
+    def forget_expired_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, expired_before: str,
+    ) -> None:
+        self.api_keys.forget_expired_chat_browser_keys(
+            workspace_id, user_id, expired_before=expired_before,
+        )
 
     def delete_key(self, key_hash: str) -> bool:
         return self.api_keys.delete(key_hash)
@@ -2998,9 +3077,15 @@ class InMemoryStore:
         threshold_microdollars: int,
         amount_microdollars: int,
     ) -> CreditAccount | None:
-        """Update auto-refill thresholds. Caller validates ranges; we just
-        store. Disabling clears the schedule but keeps the saved Stripe
-        customer/payment-method so re-enabling doesn't require re-onboarding."""
+        """Update auto-refill thresholds. Caller validates ranges; the store
+        refuses only a threshold at or above the amount (money.py). Disabling
+        clears the schedule but keeps the saved Stripe customer/payment-method
+        so re-enabling doesn't require re-onboarding."""
+        check_auto_refill_settings(
+            enabled=enabled,
+            threshold_microdollars=threshold_microdollars,
+            amount_microdollars=amount_microdollars,
+        )
         with self._lock:
             account = self.credits.get(workspace_id)
             if account is None:
@@ -3040,18 +3125,44 @@ class InMemoryStore:
             account.last_auto_refill_status = "disabled:payment_method_removed"
             return account
 
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
+        ws = expected.workspace_id
+        with self._lock:
+            account = self.credits.get(ws)
+            balance = self.credit_money_snapshot(ws)
+            if not account or balance is None:
+                return "no_account", None
+            reason, claim = decide_claim(
+                account, expected, balance, self.refill_claims.get(ws), candidate=candidate,
+                used=candidate in self.refill_trigger_keys, payload_hash=payload_hash,
+                now=refill_now(),
+            )
+            if claim:
+                self.refill_claims[ws] = claim
+                self.refill_trigger_keys.add(claim.key)
+                account.last_auto_refill_at = claim.dispatched_at
+                account.last_auto_refill_status = "pending"
+            return reason, claim.key if claim else None
+
     def record_auto_refill_outcome(
         self,
         workspace_id: str,
         *,
         status: str,
+        attempt_key: str | None = None,
     ) -> CreditAccount | None:
         with self._lock:
             account = self.credits.get(workspace_id)
             if account is None:
                 return None
-            account.last_auto_refill_at = iso_now()
-            account.last_auto_refill_status = status
+            changed, claim = record_result(
+                account, self.refill_claims.get(workspace_id), key=attempt_key,
+                status=status, stamp=iso_now(),
+            )
+            if changed and claim:
+                self.refill_claims[workspace_id] = claim
             return account
 
     def reserve(
@@ -3314,6 +3425,7 @@ class InMemoryStore:
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -3333,6 +3445,7 @@ class InMemoryStore:
         expires_at: str | None = None,
         deferred_cap_microdollars: int | None = None,
         invocation_nonce: str | None = None,
+        gateway_request_id: str | None = None,
         expected_pause_epoch: int | None = None,
         created_at: str | None = None,
     ) -> GatewayAuthorization:
@@ -3385,6 +3498,7 @@ class InMemoryStore:
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,
@@ -3406,6 +3520,7 @@ class InMemoryStore:
                 expires_at=expires_at,
                 deferred_cap_microdollars=deferred_cap_microdollars,
                 invocation_nonce=invocation_nonce,
+                gateway_request_id=gateway_request_id,
                 created_at=created_at,
             )
 
@@ -3462,8 +3577,9 @@ class InMemoryStore:
             if authorization is None or authorization.settled:
                 return False
 
+            external = authorization.rampart_external_usage(success, actual_usage_type, generation)
             if authorization.credit_reservation_id is not None:
-                if success and actual_usage_type == UsageType.CREDITS:
+                if success and (actual_usage_type == UsageType.CREDITS or external is not None):
                     self.api_keys.settle(authorization.credit_reservation_id, actual_microdollars)
                 else:
                     self.api_keys.refund(authorization.credit_reservation_id)
@@ -3534,6 +3650,17 @@ class InMemoryStore:
             cutoff=cutoff,
             per_route_limit=per_route_limit,
             limit=limit,
+        )
+
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        return self.generation_store.account_refusal_samples(
+            cutoff=cutoff, per_route_limit=per_route_limit, limit=limit,
         )
 
     def record_synthetic_probe_sample(self, sample: SyntheticProbeSample) -> None:
@@ -3664,6 +3791,40 @@ class InMemoryStore:
             tag_value=tag_value,
         )
 
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = None,
+        tag_key: str | None = None,
+        tag_value: str | None = None,
+    ) -> dict[str, Any]:
+        return self.generation_store.activity_tag_summary(
+            workspace_id,
+            start_at=start_at,
+            group_by=group_by,
+            tag_key=tag_key,
+            tag_value=tag_value,
+        )
+
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = None,
+        limit: int = 50,
+    ) -> Any:
+        return self.generation_store.activity_tag_events(
+            workspace_id,
+            start_at=start_at,
+            tag_key=tag_key,
+            tag_value=tag_value,
+            limit=limit,
+        )
+
     def usage_series(
         self,
         workspace_id: str,
@@ -3711,6 +3872,24 @@ class InMemoryStore:
             now=now,
         )
 
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: dt.datetime | None = None,
+    ) -> None:
+        self.rate_limit_store.put_marker(
+            namespace=namespace, subject=subject, value=value, ttl_seconds=ttl_seconds, now=now,
+        )
+
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: dt.datetime | None = None,
+    ) -> str | None:
+        return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
     # ── Wallet challenges + verification tokens ────────────────────────
     # These delegate to composed feature stores. See
     # storage_wallet_challenges.py and storage_verification_tokens.py.
@@ -3729,8 +3908,10 @@ class InMemoryStore:
             raw_nonce=raw_nonce,
         )
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
-        return self.wallet_challenges.consume(raw_nonce)
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
+        return self.wallet_challenges.consume(raw_nonce, accepts=accepts)
 
     def create_verification_token(
         self,
@@ -3869,6 +4050,16 @@ class InMemoryStore:
     def record_sns_message_once(self, message_id: str) -> bool:
         return self.email_blocks.record_message_once(message_id)
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        with self._lock:
+            claim = self.starter_sessions.get(session_key)
+            holder = starter_session_holder(claim, workspace_id, now=now, window_seconds=window_seconds)
+            if record and holder is None and starter_session_needs_write(claim, workspace_id, now=now, window_seconds=window_seconds):
+                self.starter_sessions[session_key] = {"workspace_id": workspace_id, "at": now}
+            return holder
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -3916,6 +4107,14 @@ class InMemoryStore:
             row = self.reserved_notifications.get(session_id, {})
             if row.get("owner") == owner:
                 row.update(sent=sent, lease_until=0)
+
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        with self._lock:
+            return (provider, generation) in self.managed_key_promotions
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        with self._lock:
+            self.managed_key_promotions.add((provider, generation))
 
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         with self._lock:

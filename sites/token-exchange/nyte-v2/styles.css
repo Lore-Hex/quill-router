@@ -317,7 +317,7 @@ details p{color:var(--t2);padding:0 48px 24px 0;max-width:62ch}
   .hero-api .ph{background-position:30% center}
   .hero-api::before{background:linear-gradient(180deg,rgba(5,7,6,.82) 0%,rgba(5,7,6,.7) 45%,rgba(5,7,6,.25) 62%,rgba(5,7,6,.2) 82%,#050706 100%)}
 }
-@media (max-width:800px){
+@media (max-width:900px){
   .nav{display:none;position:absolute;top:var(--header);left:0;right:0;background:var(--bg);border-bottom:1px solid var(--rule);flex-direction:column;align-items:stretch;gap:0;padding:8px var(--gutter) 16px}
   .nav.open{display:flex}
   .nav{max-height:calc(100dvh - var(--header));overflow-y:auto}
@@ -497,6 +497,3 @@ html{scroll-padding-top:96px} body>.skip{position:absolute;top:-80px;z-index:100
 .doc-page .btn{width:100%;max-width:440px}
 .doc-page>p:last-child>a{display:inline-flex;align-items:center;min-height:44px}
 
-/* TrustedRouter's related sites, under Powered by in the footer. */
-.site-footer .footer-related{display:flex;flex-wrap:wrap;gap:0 22px;margin-top:8px;font-size:14px}
-.site-footer .footer-related a{display:inline-flex;align-items:center;min-height:40px;color:var(--t1);text-decoration:none}

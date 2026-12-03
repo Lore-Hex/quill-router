@@ -62,6 +62,7 @@ from scripts.pricing.providers import (
     io_net,
     jina,
     krea,
+    lyber,
     lyceum,
     mancer,
     maple,
@@ -98,6 +99,7 @@ from scripts.pricing.video_sources import (
     VIDEO_PRICE_PROVIDER_SLUGS,
     audit_video_price_sources,
 )
+from trusted_router.model_aliases import canonical_router_model_id
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     EXPIRING_PROVIDER_MANIFEST_SLUGS,
@@ -533,6 +535,7 @@ _DISCOVERABLE_MANIFEST_PROVIDERS_BASE: tuple[
 # available to the hourly refresh workflow, so a missing workflow secret is a
 # deployment error, not an intentionally skipped discovery check.
 _CI_DIRECT_OPENAI_DISCOVERY_MODULES = (
+    lyber,
     abliteration,
     coralbricks,
     meta,
@@ -833,6 +836,8 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "lyber":
+        return model_id.startswith("lyber/")
     if slug == "google-ai-studio":
         return _STANDARD_GEMINI_TEXT_ID_RE.fullmatch(model_id) is not None
     return slug in {
@@ -911,6 +916,14 @@ _REVIEWED_UNPRICED_PROVIDER_GLM_IDS: frozenset[tuple[str, str]] = frozenset({
     # the GLM-5.3 Flash Parasail already serves; its pricing page lists no rate
     # for it (2026-11-02). It blocked every provider's catalog publication.
     ("parasail", "z-ai/glm-5.3-flash-fast"),
+    # GLM-5.4 at Z.AI itself: listed by the account's model API, but sold only
+    # inside the GLM Coding Plan subscription. Z.AI's model page says "The
+    # Model API will be made available upon completion of the security
+    # assessment" (docs.z.ai/guides/llm/glm-5.4), and its pricing page has no
+    # GLM-5.4 row (docs.z.ai/guides/overview/pricing), both checked
+    # 2026-11-28. There is no per-token price to publish. When the pricing
+    # page gains the row, the Z.AI parser reads it and the model publishes.
+    ("zai", "z-ai/glm-5.4"),
 })
 
 
@@ -1005,6 +1018,8 @@ def _model_discovery_audit(
         for row in catalog_rows:
             if not _active_discovery_row(row):
                 continue
+            if slug == "lyber" and not lyber.eligible_checkpoint(row):
+                continue
             raw_id = row.get("id") or row.get("name")
             if slug == "regolo":
                 raw_id = row.get("model_group")
@@ -1097,7 +1112,10 @@ def _model_discovery_audit(
         if not discovered:
             info.append(f"{slug}: live model catalog currently lists no GLM routes ✓")
             continue
-        missing = sorted(discovered - published)
+        # Only accept aliases the request router actually recognizes, and only
+        # against this provider's manifest (not another host or the stock GLM).
+        published_routes = {canonical_router_model_id(model_id) for model_id in published}
+        missing = sorted(model_id for model_id in discovered if canonical_router_model_id(model_id) not in published_routes)
         required_missing = [
             model_id for model_id in missing if _is_required_provider_glm_model_id(model_id, slug)
         ]
@@ -1268,6 +1286,31 @@ def _run_audit(
             ):
                 info.append("telluvian: approved selector prompt tariff $0.05/M; https://telluvian.ai/docs/pricing; token usage estimated, not provider-reported")
                 continue
+        if slug == "fortanix":
+            from trusted_router.fortanix_launch import MODEL_ID, launch_tariff_matches
+
+            public_models = {model.id for model in MODELS.values()
+                             if model.provider == slug and not model.internal_only}
+            public_routes = [endpoint for endpoint in MODEL_ENDPOINTS.values()
+                             if endpoint.provider == slug
+                             and (endpoint.model_id not in MODELS or not MODELS[endpoint.model_id].internal_only)]
+            if (public_models == {MODEL_ID} and len(public_routes) == 1
+                    and launch_tariff_matches(MODELS[MODEL_ID], public_routes[0])):
+                info.append("fortanix: exact operator-confirmed zero-cost launch tariff (2026-11-10); customer $0.01/M input and output; not a live supplier quote")
+                continue
+            from trusted_router.fortanix_launch import NATIVE_ID
+            from trusted_router.provider_lifecycle import provider_model_retired
+
+            # Fortanix's temporary GLM-5.3-Flash suspension (from 2026-11-27,
+            # expected back around early January 2027) leaves nothing to bill.
+            if (public_models == {MODEL_ID} and not public_routes
+                    and provider_model_retired(slug, MODEL_ID, NATIVE_ID)):
+                info.append("fortanix: GLM-5.3-Flash suspended by the provider from 2026-11-27; no public route to price")
+                continue
+            warning = "fortanix: public routes differ from the exact operator-approved launch tariff; price review required"
+            warnings.append(warning)
+            hard_fail_warnings.append(warning)
+            continue
         if slug in VIDEO_PRICE_PROVIDER_SLUGS:
             if not check_model_discovery:
                 info.append(f"{slug}: official fixed-cost video price gate (network skipped) ✓")

@@ -2,7 +2,7 @@
 
 (function () {
   const CONFIG = window.__TR_FUSION__ || {};
-  const API_BASE = CONFIG.apiBaseUrl || "/chat-proxy/v1";
+  const API_BASE = CONFIG.apiBaseUrl || "https://api.trustedrouter.com/v1";
   const CATALOG_BASE = CONFIG.catalogBaseUrl || "https://api.trustedrouter.com/v1";
   const ISSUE_KEY_PATH = CONFIG.issueKeyPath || "/internal/chat/issue-browser-key";
   const AUTH_SESSION_PATH = CONFIG.authSessionPath || "/auth/session";
@@ -140,7 +140,14 @@
       openSigninModal();
       throw new Error("Sign in to run Synth.");
     }
-    if (!resp.ok) throw new Error("Could not issue a browser API key.");
+    if (!resp.ok) {
+      // A refusal (a member's $5 chat allowance for the last 24 hours used
+      // up, too many keys today, a key issued at the same moment) carries a
+      // message meant for the user.
+      let message = "";
+      try { message = (await resp.json())?.error?.message || ""; } catch (_) {}
+      throw new Error(message || "Could not issue a browser API key.");
+    }
     const json = await resp.json();
     const raw = json?.data?.raw_key;
     if (!raw) throw new Error("Browser API key response was missing raw_key.");
@@ -380,10 +387,9 @@
       return true;
     });
     if (PICKER_FILTERS.cheap) {
-      filtered = filtered
-        .slice()
-        .sort((a, b) => (a.total_per_m || 0) - (b.total_per_m || 0))
-        .slice(0, 30);
+      // Priced models only, cheapest first: a model whose price varies is
+      // neither cheap nor $0 (model_catalog.js cheapestModels).
+      filtered = window.TrustedRouterModelCatalog.cheapestModels(filtered, 30);
     } else {
       filtered = filtered.slice(0, 300);
     }
@@ -483,8 +489,7 @@
         </div>
       </div>
       <div class="chat-model-row-meta">
-        ${model.input_per_m != null ? `<span>$${model.input_per_m.toFixed(2)}/M in</span>` : ""}
-        ${model.output_per_m != null ? `<span>$${model.output_per_m.toFixed(2)}/M out</span>` : ""}
+        ${window.TrustedRouterModelCatalog.priceMetaHtml(model)}
         ${model.context_length ? `<span>${(model.context_length / 1000).toFixed(0)}k ctx</span>` : ""}
         ${model.free ? '<span class="chat-tag chat-tag-free">Free</span>' : ""}
         ${model.open_weights ? '<span class="chat-tag chat-tag-open">Open weights</span>' : ""}
@@ -658,6 +663,8 @@
     if (isLocalDemo()) return demoFusionResponse(request);
     const resp = await fetch(`${API_BASE}/chat/completions`, {
       method: "POST",
+      credentials: "omit",
+      redirect: "error",
       headers: {
         "Authorization": `Bearer ${key}`,
         "Content-Type": "application/json",
@@ -682,6 +689,8 @@
     if (isLocalDemo()) return demoFusionStream(request, callbacks);
     const resp = await fetch(`${API_BASE}/chat/completions`, {
       method: "POST",
+      credentials: "omit",
+      redirect: "error",
       headers: {
         "Authorization": `Bearer ${key}`,
         "Content-Type": "application/json",

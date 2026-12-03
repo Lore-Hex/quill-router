@@ -24,9 +24,14 @@ routes (the header carries the snapshot compiled over both), with a TEST
 async-settle runtime (a ticket key from a fixed seed, epoch 1, the primary
 region as the journal region) and admission off, every async-settle setting
 pinned. Each records Python's 200 with its async members (§2.2's shape A, B,
-or none) and which shape that is; the one admission-on case records only
-that it passes and that Python's answer carried a ticket (shape C), never the
-ticket, whose iat, exp and signature are not reproducible. No Go code reads
+or none) and which shape that is. Edge-ticket cases pin the signing clock
+and record shape C from Python's leased answer. Leased-answer cases
+(":leased", G15 "Leased answers") run in all mode with admission on and no
+async pilot set, Python's switch copy enabling the cohort workspace, so
+Python's leased answer is the admission-off one the edge composes. The
+original admission-on cases record only that it passes and that Python's
+answer carried a ticket (shape C), never the ticket, whose iat, exp and
+signature are not reproducible. No Go code reads
 it before G15b.
 
 fastpath/testdata/authorize_fingerprint_v1.json, one request a line (its
@@ -104,7 +109,15 @@ from trusted_router.config import Settings  # noqa: E402
 from trusted_router.gateway_boot import BOOT_AUTH_DOMAIN, GATEWAY_BOOT_KIND, boot_auth_digest  # noqa: E402
 from trusted_router.main import create_app  # noqa: E402
 from trusted_router.model_aliases import canonical_router_model_id  # noqa: E402
+from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID  # noqa: E402
 from trusted_router.pricing import PriceTier  # noqa: E402
+from trusted_router.provider_contracts import (  # noqa: E402
+    CACHE_EXCLUSIVE_INPUT_PROVIDERS,
+    CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX,
+    CACHE_EXCLUSIVE_INPUT_RESELLERS,
+    PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS,
+    provider_input_excludes_cache,
+)
 from trusted_router.receipt_keys import b64url_encode, normalize_receipt_jwk, receipt_kid  # noqa: E402
 from trusted_router.regions import configured_regions  # noqa: E402
 from trusted_router.routes.internal import gateway  # noqa: E402
@@ -118,9 +131,14 @@ from trusted_router.schemas import GatewayAuthorizeRequest  # noqa: E402
 from trusted_router.scopes import SCOPE_INFERENCE  # noqa: E402
 from trusted_router.services import async_settle as async_settle_service  # noqa: E402
 from trusted_router.services import fastpath_frontdoor as fd  # noqa: E402
-from trusted_router.services.async_settle import ORDINARY_PARAMETERS  # noqa: E402
+from trusted_router.services.async_settle import (  # noqa: E402
+    ORDINARY_PARAMETERS,
+    PROGRAM_MODEL_PREFIXES,
+    names_program_model,
+)
 from trusted_router.services.edge_policy_publisher import (  # noqa: E402
     admission_workspaces,
+    edge_leased,
     edge_streams_on,
     ticket_authority,
     typed_records,
@@ -128,7 +146,11 @@ from trusted_router.services.edge_policy_publisher import (  # noqa: E402
 from trusted_router.spend_windows import enforced_window_limits, key_window_limits  # noqa: E402
 from trusted_router.stage_d import ESTIMATED_USAGE_SNAPSHOT_MODELS  # noqa: E402
 from trusted_router.storage import configure_store, typed_billing_store  # noqa: E402
-from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE  # noqa: E402
+from trusted_router.storage_gcp_counters import (  # noqa: E402
+    CREDIT_BALANCE_TABLE,
+    KEY_LIMIT_TABLE,
+    partition_key_limit,
+)
 from trusted_router.storage_models import CreditAccount, GatewayBoot, Workspace  # noqa: E402
 
 CASES_OUTPUT = "fastpath/testdata/authorize_cases_v1.json"
@@ -158,6 +180,12 @@ FUGU, BEDROCK, INKLING = ROUTING.FUGU, ROUTING.BEDROCK, ROUTING.INKLING
 
 # Synthetic identities: never a real workspace, key, image or envelope.
 COHORT_WS, OTHER_WS, FINGERPRINT_WS = "ws_e2_cohort", "ws_e2_other", "ws_e2_fingerprint"
+# The enclave's request-log id, as it sends one with every authorize
+# (schemas.GatewayAuthorizeRequest.gateway_request_id): synthetic.
+REQUEST_LOG_ID, OTHER_REQUEST_LOG_ID = "rlog_" + "5a" * 16, "rlog_" + "6b" * 16
+# A requested parameter outside async_settle.ORDINARY_PARAMETERS: a name no
+# enclave validator reports, standing for one a later adapter might.
+UNLISTED_PARAMETER = "web_search_options"
 DIGEST = "sha256:" + hashlib.sha256(b"e2 p1 synthetic accepted image").hexdigest()
 OTHER_DIGEST = "sha256:" + hashlib.sha256(b"e2 p1 synthetic other image").hexdigest()
 # A TEST boot key, public by construction: the seed is this repository's text.
@@ -338,6 +366,15 @@ NO_ASYNC_AUTHORITY: dict[str, bool] = {
 # Admission on for every workspace, the cohort's (a fast-path pilot
 # workspace) included through the overlap list (G15 section 4.5).
 OVERLAP_ADMISSION: dict[str, Any] = {"admission_enabled": True, "fastpath_overlap_workspaces": [COHORT_WS]}
+# All mode (docs/design/fast-admission-widening.md sections 1 and 9.1): the
+# pilot covers every workspace, the explicit list empty, its switch copy
+# enabling the cohort's workspace (_run_case). With admission on and no
+# async pilot set, admission covers the cohort workspace too, and Python
+# answers a request its pilot leased as with admission off
+# (async_settle_admits_request); with the edge's leased-answer switch on,
+# the policy says so (async_settle.edge_leased).
+ALL_MODE: dict[str, Any] = {"fastpath_pilot_all": True, "fastpath_pilot_exclude": [], "fastpath_pilot_workspaces": []}
+LEASED_ADMISSION: dict[str, Any] = {"admission_enabled": True, "edge_leased": True}
 ASYNC_POLICY: dict[str, Any] = {
     **DEFAULT_POLICY,
     "async_settle": {"admission_enabled": False, "edge_decide": True, "ticket_authority": True,
@@ -397,10 +434,15 @@ def ticket_key_file() -> str:
 
 def async_settle_of(policy: dict[str, Any]) -> dict[str, Any]:
     """The case's async-settle facts: the four booleans, and optionally
-    admission_workspaces, the async-settle pilot set (absent: empty), and
+    admission_workspaces, the async-settle pilot set (absent: empty),
     fastpath_overlap_workspaces, the fast-path workspaces admission still
     covers (absent: none; the cohort workspace is a fast-path one, G15
-    section 4.5). The policy publishes what they decide, not the overlap."""
+    section 4.5), fastpath_reserved_workspaces, all mode's reserved list
+    (widening section 9.1; absent: none), and edge_leased, the leased-answer
+    switch fastpath_edge_async_leased (absent: off). The policy publishes
+    what they decide, as the publisher does (admission_workspaces and
+    edge_leased): the overlap list only as the overlap workspaces admission
+    covers, and only with the switch."""
     return policy.get("async_settle", NO_ASYNC_AUTHORITY)
 
 
@@ -413,9 +455,14 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         # pair below; ticket authority is a mounted TEST key and epoch 1, or
         # neither; the journal region is primary_region; the edge's switch.
         async_settle_enabled=facts["admission_enabled"],
+        async_settle_decide_route=facts.get("decide_route", False),
+        fastpath_edge_hosted_decide="on" if policy.get("fastpath_edge_hosted_decide", False) else "off",
+        async_settle_negotiation_regions=facts.get("negotiation_regions", ""),
         async_settle_protection=facts["admission_enabled"],
         async_settle_pilot_workspaces=",".join(facts.get("admission_workspaces", ())),
         async_settle_fastpath_overlap_workspaces=",".join(facts.get("fastpath_overlap_workspaces", ())),
+        async_settle_fastpath_reserved_workspaces=",".join(facts.get("fastpath_reserved_workspaces", ())),
+        fastpath_edge_async_leased=facts.get("edge_leased", False),
         async_settle_pilot_cap_micro=0,
         async_settle_ticket_ttl_seconds=300,
         async_settle_ticket_kid=TICKET_KID,
@@ -443,6 +490,13 @@ def settings_for(policy: dict[str, Any], key: dict[str, Any]) -> Settings:
         fastpath_pilot_enabled=policy["fastpath_pilot_enabled"],
         fastpath_pilot_workspaces=",".join(policy["fastpath_pilot_workspaces"]),
         fastpath_pilot_regions=",".join(policy["fastpath_pilot_regions"]),
+        # All mode (docs/design/fast-admission-widening.md sections 1 and
+        # 9.1), off unless the case's policy names it; it requires the typed
+        # Spanner store, which the cases' fake is, and its switch copy enables
+        # the case's workspace (_run_case).
+        fastpath_pilot_all=policy.get("fastpath_pilot_all", False),
+        fastpath_pilot_exclude=",".join(policy.get("fastpath_pilot_exclude", ())),
+        **({"storage_backend": "spanner-clickhouse"} if policy.get("fastpath_pilot_all") else {}),
         settle_outbox_enabled=policy["settle_outbox_enabled"],
         stage_d_eligibility_enabled=stage_d["eligibility_enabled"],
         stage_d_heartbeat_enabled=stage_d["heartbeat_enabled"],
@@ -481,6 +535,13 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         # The pilot set and the excluded fast-path workspaces as the
         # publisher writes them: only with admission on.
         **admission_workspaces(settings),
+        **{name: policy["async_settle"][name] for name in ("edge_tickets", "edge_ticket_workspaces")
+           if name in policy["async_settle"]},
+        # The leased-answer members as the publisher writes them: only with
+        # the switch and admission on.
+        **edge_leased(settings),
+        **({"decide_route": True}
+           if settings.fastpath_edge_hosted_decide in ("shadow", "on") and settings.async_settle_decide_route else {}),
     }} if "async_settle" in policy else {}
     return {
         **async_settle,
@@ -497,6 +558,9 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         "fastpath_pilot_enabled": settings.fastpath_pilot_enabled,
         "fastpath_pilot_workspaces": sorted(settings.fastpath_pilot_workspace_ids),
         "fastpath_pilot_regions": sorted(settings.fastpath_pilot_region_ids),
+        # Optional, together: only in all mode, as the publisher writes them.
+        **({"fastpath_pilot_all": True, "fastpath_pilot_exclude": sorted(settings.fastpath_pilot_exclude_ids)}
+           if settings.fastpath_pilot_all else {}),
         "gateway_authorize_max_in_flight_per_key": settings.gateway_authorize_max_in_flight_per_key,
         "monitor_lookup_hash": lookup_hash(key["hash"]) if policy["monitor_key"] else None,
         "async_settle_shadow_policy": settings.async_settle_shadow_policy,
@@ -507,6 +571,7 @@ def edge_policy_body(policy: dict[str, Any], key: dict[str, Any], at: real_dt.da
         "internal_models": internal_models(),
         # Optional: only when the publisher would carry them.
         **({"fastpath_edge_streams": True} if edge_streams_on(settings) else {}),
+        **({"fastpath_edge_hosted_decide": True} if settings.fastpath_edge_hosted_decide == "on" else {}),
         **({"fastpath_stream_ceiling": True} if settings.fastpath_stream_ceiling else {}),
     }
 
@@ -548,7 +613,35 @@ def build_world(world: dict[str, Any], policy: dict[str, Any]) -> tuple[Any, Any
     # The stored key as the case gives it, created at a fixed instant.
     store._write_entity("api_key", created.hash, dataclasses.replace(
         created, disabled=key["disabled"], federated_home=key["federated_home"], created_at="2026-10-01T00:00:00Z",
+        # A shard count the store would refuse to create (a strict key with
+        # two shards, which a reshard that failed after its commit could
+        # leave), written behind its back.
+        **({"usage_shard_count": key["usage_shard_count"]} if "usage_shard_count" in key else {}),
     ))
+    # A strict key's counter row as the case gives it: "missing" removes
+    # shard 0 (Python's strict reserve then answers KEY_MISSING), a mapping
+    # changes its mirrored limits behind the entity's back
+    # (docs/design/fast-admission-e2-strict-keys.md section 7).
+    if key["limit_microdollars"] is not None and not key["budget_strict"] and key.get("usage_shard_count", 1) > 1:
+        # A capped key with several usage shards: a row for each, the cap
+        # split over them by the store's own partition, as a reshard leaves a
+        # key nothing has spent on (docs/design/key-usage-row-sharding.md).
+        shards = key["usage_shard_count"]
+        base = database.typed[KEY_LIMIT_TABLE][(created.hash, 0)]
+        limits = partition_key_limit(
+            key["limit_microdollars"], usage_parts=[0] * shards, byok_usage_parts=[0] * shards,
+            reserved_parts=[0] * shards, include_byok=bool(key["include_byok_in_limit"]),
+        )
+        for shard in range(shards):
+            database.typed[KEY_LIMIT_TABLE][(created.hash, shard)] = {**base, "shard": shard, "limit_micro": limits[shard]}
+    # A capped key's shard 0 takes the same changes: its usage, its BYOK
+    # usage, Python's holds, or a limit the entity does not carry
+    # (docs/design/fast-admission-e2-soft-caps.md section 7).
+    row_change = world.get("key_limit_row")
+    if row_change == "missing":
+        del database.typed[KEY_LIMIT_TABLE][(created.hash, 0)]
+    elif row_change is not None:
+        database.typed[KEY_LIMIT_TABLE][(created.hash, 0)].update(row_change)
     boot = world["boot"]
     if boot is not None:
         store._write_entity(GATEWAY_BOOT_KIND, boot["kid"], GatewayBoot(
@@ -593,7 +686,40 @@ def stored(database: Any, world: dict[str, Any]) -> dict[str, Any]:
     spec = world["workspace"]
     causes = sorted(set(spec["billing_pause_causes"]).union(*(row["billing_pause_causes"] for row in credit_rows)))
     key_body, workspace_body = body("api_key", key["hash"]), body("workspace", workspace_id)
+    # A strict key's tr_key_limit shard 0 as Python's strict reserve reads
+    # it, and as the edge's key-context read reads it with the key
+    # (store.StrictKeyLimit): its four mirrored limits, null when the row is
+    # missing. Recorded for strict keys alone, the only keys it is read for.
+    strict_row: dict[str, Any] = {}
+    if key["budget_strict"]:
+        row = database.typed.get(KEY_LIMIT_TABLE, {}).get((key["hash"], 0))
+        strict_row = {"key_limit_row": None if row is None else {
+            column: row.get(column) for column in ("limit_micro", "day_limit_micro", "week_limit_micro",
+                                                   "month_limit_micro")
+        }}
+    # A capped key's tr_key_limit rows, every shard, as the edge's cap check
+    # reads them for each request (store.ReadKeyCap): the columns Python's
+    # reserve computes a row's room from, and each window's usage, start and
+    # mirrored limit. Recorded for keys with a lifetime cap that are not
+    # strict, the only keys the check is made for, as the rows stood before
+    # the case's request.
+    cap_rows: dict[str, Any] = {}
+    if key["limit_microdollars"] is not None and not key["budget_strict"]:
+        cap_rows = {"key_cap_rows": [
+            {
+                "shard": shard,
+                **{column: row.get(column) for column in ("limit_micro", "usage", "byok_usage", "reserved",
+                                                           "include_byok")},
+                **{f"{prefix}_{column}": row.get(f"{prefix}_{column}")
+                   for prefix in ("day", "week", "month") for column in ("usage", "limit_micro")},
+                **{f"{prefix}_start_us": _us(row.get(f"{prefix}_start")) for prefix in ("day", "week", "month")},
+            }
+            for (candidate, shard), row in sorted(database.typed.get(KEY_LIMIT_TABLE, {}).items())
+            if candidate == key["hash"]
+        ]}
     return {
+        **strict_row,
+        **cap_rows,
         "key": {"lookup_body": body("api_key_lookup", lookup_hash(key["hash"])), "key_body": key_body},
         "workspace": {"body": workspace_body, "credit_rows": credit_rows},
         "byok_entity_ids": byok,
@@ -856,11 +982,30 @@ def python_async_additions(store: Any, call: dict[str, Any], data: dict[str, Any
     return additions
 
 
+def _admission_admits(cache: Any, workspace: str, cap: int, **_: Any) -> bool:
+    """async_settle_timing.eligible for a case whose admission admits: the
+    runtime has an admission to ask, and it says yes."""
+    if cache is None:
+        raise AssertionError("an admitting case needs a runtime with an admission")
+    return True
+
+
 def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
               region: str | None = None) -> dict[str, Any]:
     at = ROUTING._instant(case["_at"])
     world, policy = case["_world"], case["_policy"]
     with pinned(at, case["name"]), contextlib.ExitStack() as stack:
+        if policy.get("async_settle", {}).get("edge_tickets"):
+            # Pin only these new cases' signing clock; existing vectors keep their bytes.
+            stack.enter_context(patched(async_settle_service, "time",
+                                        types.SimpleNamespace(**{**vars(time), "time": lambda: at.timestamp()})))
+        if case["_admits"]:
+            # The admission's verdict alone: what it reads (the drain's health
+            # record, the workspace's rows) is no input of the edge's. With it
+            # true Python signs an eligible ticket and its 200 carries
+            # invocation_nonce beside async_eligible true, which the enclave
+            # checks against the ticket's before it binds async settlement.
+            stack.enter_context(patched(async_settle_service.timing, "eligible", _admission_admits))
         for model, endpoint in (_catalog_addition(model_id) for model_id in case["_catalog"]):
             MODELS[model.id] = model
             MODEL_ENDPOINTS[endpoint.id] = endpoint
@@ -871,6 +1016,13 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
                 MODELS[async_model.id] = async_model
             for async_endpoint in ASYNC_ENDPOINTS:
                 MODEL_ENDPOINTS[async_endpoint.id] = async_endpoint
+        # A key with several usage shards has its rows tried in an order
+        # the store draws at random (SystemRandom): shard order here, so a
+        # case's answer and rows do not depend on the draw. A key with one
+        # shard, every case but the two-shard ones, never reaches the draw.
+        draw = storage_gcp.randomized_credit_shards
+        stack.enter_context(patched(storage_gcp, "randomized_credit_shards",
+                                    lambda count, **kwargs: tuple(sorted(draw(count, **kwargs)))))
         # The route's process-local routing state, fresh for every case.
         stack.enter_context(patched(gateway, "ROUTING_STATE", _seeded_routing_state(case, sessions, region)))
         store, database = build_world(world, policy)
@@ -881,6 +1033,14 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
         if not case["_workspace_row"]:
             database.rows.pop(("workspace", world["workspace"]["id"]))
         gateway._BROADCAST_EMPTY_CACHE.clear()
+        if policy.get("fastpath_pilot_all"):
+            # All mode's copy of the switch, fresh and enabling the case's
+            # workspace (fastpath_frontdoor.EnabledWorkspaceCopy): Python's
+            # pilot leases only a workspace it enables. Its clock stands
+            # still, so the copy never ages.
+            switch = fd.EnabledWorkspaceCopy(lambda: frozenset({world["workspace"]["id"]}), clock=lambda: 0.0)
+            switch.refresh()
+            stack.enter_context(patched(gateway, "_fastpath_switch", switch))
         client = _client(settings_for(policy, world["key"]))
         if "async_settle" in policy:
             # The two runtime facts the policy body says, as the publisher
@@ -980,6 +1140,25 @@ def _run_case(case: dict[str, Any], sessions: tuple[tuple[str, float], ...], *,
             # (docs/design/fast-admission-streams.md section 8.4): the
             # answer and rows the shadow compares Go's with, leased (the
             # pilot's) or not (python.leased says).
+            expect["shadow"] = answered()
+        if reason == "key.budget_strict" and response.status_code == 200 and not leased:
+            # A strict key Python answered on its strict path, which the edge
+            # composes under fastpath_pilot_strict_keys shadow or enforce when
+            # the key has no limit (docs/design/fast-admission-e2-strict-keys.md
+            # section 7): Python's 200, byte for byte Go's, and its rows,
+            # today's path's (its key hold), not the edge's.
+            expect["shadow"] = answered()
+        if reason == "key.key_cap" and response.status_code == 200 and not leased \
+                and not world["key"]["budget_strict"] and "settlement_ticket" not in json.loads(body)["data"]:
+            # A capped key that is not strict, which Python answered on
+            # today's path with its key hold, and which the edge composes
+            # under fastpath_pilot_soft_caps shadow or enforce
+            # (docs/design/fast-admission-e2-soft-caps.md section 7):
+            # Python's 200, byte for byte Go's, and its rows, today's path's
+            # (the estimate held on the key), not the edge's. Not an answer
+            # that carries a ticket (the async file's admission cases): its
+            # iat, exp and signature are not reproducible, and the file
+            # records only that Python answered with one.
             expect["shadow"] = answered()
         return {**world_rows, "_models": models, "_response": body, "expect": expect}
     if case["insert"] == "failed_precondition" and response.status_code != 503:
@@ -1116,7 +1295,10 @@ def make_case(name: str, reason: str | None = None, body: dict[str, Any] | str |
               body_expand: dict[str, Any] | None = None,
               affinity: tuple[tuple[str, float], ...] | None = None,
               base_policy: dict[str, Any] = DEFAULT_POLICY,
-              base_body: dict[str, Any] = BASE_BODY) -> dict[str, Any]:
+              base_body: dict[str, Any] = BASE_BODY, admits: bool = False) -> dict[str, Any]:
+    # admits: Python's async admission admits the workspace (its drain is
+    # healthy and the workspace is within its cap), so the ticket it signs
+    # is an eligible one (_run_case).
     # affinity: a body with cache_affinity_key, run cold and then with
     # these (endpoint, age in seconds) sessions remembered; () is cold.
     if (affinity is not None) != ("cache_affinity_key" in (body if isinstance(body, dict) else {})):
@@ -1138,7 +1320,7 @@ def make_case(name: str, reason: str | None = None, body: dict[str, Any] | str |
         "_front_door": door, "_reason": reason, "_catalog": catalog,
         "_stored_key_tags": stored_key_tags, "_workspace_row": workspace_row,
         "_prior": [(_request(case_world, {**base_body, **p}), answer) for p, answer in prior],
-        "_affinity": affinity,
+        "_affinity": affinity, "_admits": admits,
     }
 
 
@@ -1294,8 +1476,33 @@ def cases() -> list[dict[str, Any]]:
         ("sort_latency", {"sort": "latency"}), ("sort_throughput", {"sort": "throughput"}),
         ("zdr", {"zdr": True}), ("deny_collection", {"data_collection": "deny"}),
         ("credits_only", {"usage": "credits"}), ("max_price", {"max_price": {"prompt": 1, "completion": 4}}),
+        # Python answers it; Go's evaluator passes it (evaluate.pass), the
+        # goldens' one answer Go passes.
+        ("preferred_max_latency", {"preferred_max_latency": 2}),
     ):
         add(f"answer:provider:{option}", body={"provider": provider})
+    # provider.max_price with floats, which Go reads from their literals (at
+    # most nine digits before the point and six after it): GLM 5.3's hosts
+    # are Tinfoil 0.80/2.80, Chutes 0.85/2.70, Together 0.95/3.30, Wafer
+    # 1.00/3.20 and Fireworks 1.10/3.00, so each limit leaves another set of
+    # candidates, and the estimate and the reservation are the largest
+    # survivor's. The fingerprint holds each float as Python's repr.
+    for name, limits in (
+        ("float_at_a_price", {"prompt": 0.95}),
+        ("floats_at_their_prices", {"prompt": 1.0, "completion": 3.2}),
+        ("null_and_float", {"prompt": None, "completion": 2.8}),
+        ("largest_go_reads", {"prompt": 999999999.999999}),
+    ):
+        add(f"answer:provider:max_price:{name}", body={"provider": {"max_price": limits}})
+    add("answer:provider:max_price:hold_cap", body={"max_output_tokens": HOLD_OUTPUT_TOKENS + 1,
+                                                    "provider": {"max_price": {"completion": 3.0}}})
+    add("answer:provider:max_price:flash@off_peak", at="off_peak",
+        body={"model": FLASH, "provider": {"max_price": {"prompt": 0.2}}})
+    # A spelling json.dumps does not write: trailing zeros (0.950000 and
+    # 3.30), which the fingerprint holds as Python's repr, 0.95 and 3.3.
+    add("answer:provider:max_price:trailing_zeros", body=raw_body(
+        lookup_hash(DEFAULT_KEY["hash"]), f'"model":"{GLM}"', '"estimated_input_tokens":1000',
+        '"provider":{"max_price":{"prompt":0.950000,"completion":3.30}}', PLAIN_TAIL))
     add("answer:top_level_no_fallbacks", body={"allow_fallbacks": False})
     add("answer:variant_floor", body={"model": f"{GLM}:floor"})
     add("answer:variant_nitro", body={"model": f"{FLASH}:nitro"})
@@ -1346,6 +1553,11 @@ def cases() -> list[dict[str, Any]]:
     add("answer:idempotency:fresh_key_after_another", body={"idempotency_key": "second"},
         prior=(({"idempotency_key": "first"}, ADMIT),))
     add("answer:invocation_nonce", body={"invocation_nonce": "nonce-e2-1"})
+    # The request-log id is a declared member, correlation and not identity:
+    # the row carries it and the fingerprint does not.
+    add("answer:gateway_request_id", body={"gateway_request_id": REQUEST_LOG_ID})
+    add("answer:gateway_request_id:read_back",
+        body={"gateway_request_id": REQUEST_LOG_ID, "invocation_nonce": "nonce-e2-1"}, insert="unknown_landed")
     add("answer:attribution", body={"user": "user-1", "session_id": "s-1", "trace": {"trace_id": "t-1", "n": 3},
                                     "app": "My App", "http_referer": "https://example.com/x",
                                     "app_categories": ["cli-agent"]})
@@ -1368,6 +1580,33 @@ def cases() -> list[dict[str, Any]]:
     add("pass:body.float", "body.float", body={"metadata": {"temperature": 0.7}})
     add("pass:body.float:integral_spelling", "body.float",
         raw_body(lookup, f'"model":"{GLM}"', '"estimated_input_tokens":1000.0', PLAIN_TAIL))
+    # A float beside a max_price Go reads, or inside a limit, still passes.
+    add("pass:body.float:beside_max_price", "body.float",
+        body={"provider": {"max_price": {"prompt": 0.95}}, "metadata": {"temperature": 0.7}})
+    add("pass:body.float:inside_a_limit", "body.float", body={"provider": {"max_price": {"prompt": [0.5]}}})
+    # The provider.max_price spellings Go does not read, each with its
+    # reason: Python answers the string, the exponent and the trailing zeros
+    # past the sixth place, and refuses the rest with a 400.
+    add("pass:evaluate.max_price.not_object", "evaluate.max_price.not_object", body={"provider": {"max_price": 1.5}})
+    add("pass:evaluate.max_price.option", "evaluate.max_price.option",
+        body={"provider": {"max_price": {"prompt": 1, "image": 0.5}}})
+    add("pass:evaluate.max_price.type", "evaluate.max_price.type", body={"provider": {"max_price": {"prompt": "0.95"}}})
+    add("pass:evaluate.max_price.type:boolean", "evaluate.max_price.type",
+        body={"provider": {"max_price": {"completion": True}}})
+    add("pass:evaluate.max_price.negative", "evaluate.max_price.negative",
+        body={"provider": {"max_price": {"completion": -1.5}}})
+    add("pass:evaluate.max_price.exponent", "evaluate.max_price.exponent", raw_body(
+        lookup, f'"model":"{GLM}"', '"estimated_input_tokens":1000', '"provider":{"max_price":{"prompt":1E0}}',
+        PLAIN_TAIL))
+    add("pass:evaluate.max_price.digits", "evaluate.max_price.digits",
+        body={"provider": {"max_price": {"prompt": 0.9500001}}})
+    add("pass:evaluate.max_price.digits:trailing_zeros", "evaluate.max_price.digits", raw_body(
+        lookup, f'"model":"{GLM}"', '"estimated_input_tokens":1000',
+        '"provider":{"max_price":{"prompt":0.95000000}}', PLAIN_TAIL))
+    add("pass:evaluate.refused:max_price_excludes_every_route", "evaluate.refused",
+        body={"provider": {"max_price": {"prompt": 0.5}}})
+    add("pass:evaluate.refused:max_price_at_peak", "evaluate.refused",
+        body={"model": FLASH, "provider": {"max_price": {"prompt": 0.2}}})
     add("pass:body.lax_type", "body.lax_type",
         raw_body(lookup, f'"model":"{GLM}"', '"estimated_input_tokens":"1000"', PLAIN_TAIL))
     add("pass:body.lax_type:bool", "body.lax_type", body={"stream": 0})
@@ -1483,6 +1722,61 @@ def cases() -> list[dict[str, Any]]:
     add("pass:key.key_window_alert", "key.key_window_alert",
         world={"key": {"limit_daily_microdollars": 1_000, "budget_alert_only": True}})
     add("pass:key.budget_strict", "key.budget_strict", world={"key": {"budget_strict": True}})
+    # A strict key with no limit whose counter row Python's strict reserve
+    # would not match as limitless: no shard 0 (KEY_MISSING, a 402), or a
+    # mirrored limit the entity does not carry (KEY_INSUFFICIENT, a 402).
+    # The edge passes both under every fastpath_pilot_strict_keys mode.
+    add("pass:key.budget_strict:no_row", "key.budget_strict",
+        world={"key": {"budget_strict": True}, "key_limit_row": "missing"})
+    add("pass:key.budget_strict:mirror_limit", "key.budget_strict",
+        world={"key": {"budget_strict": True}, "key_limit_row": {"limit_micro": 1}})
+    # A strict key with no limit and two usage shards: Python's authorize
+    # answers it 500 (key_usage_shard_count), and the edge passes it under
+    # every mode.
+    add("pass:key.budget_strict:two_shards", "key.budget_strict",
+        world={"key": {"budget_strict": True, "usage_shard_count": 2}})
+    # A strict key with a lifetime limit: key.key_cap, whatever the mode.
+    add("pass:key.key_cap:strict", "key.key_cap",
+        world={"key": {"budget_strict": True, "limit_microdollars": 10_000_000}})
+    # A key with a lifetime cap that is not strict
+    # (docs/design/fast-admission-e2-soft-caps.md section 7). pass:key.key_cap
+    # above is one far from its cap. The base request's estimate is 2,640
+    # microdollars, so ten holds are 26,400: a key with exactly that much
+    # room, with one microdollar less, with room for one hold only, and
+    # spent, by settled usage, by Python's in-flight holds, and by BYOK usage
+    # the row counts or does not.
+    cap = 10_000_000
+    capped = {"limit_microdollars": cap}
+    add("pass:key.key_cap:ten_holds", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 26_400}})
+    add("pass:key.key_cap:under_ten_holds", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"usage": cap - 26_399}})
+    add("pass:key.key_cap:one_hold", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 2_640}})
+    add("pass:key.key_cap:under_one_hold", "key.key_cap", world={"key": capped, "key_limit_row": {"usage": cap - 2_639}})
+    add("pass:key.key_cap:held", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"usage": 4_000_000, "reserved": cap - 4_000_000 - 26_399}})
+    add("pass:key.key_cap:byok_counted", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"byok_usage": cap - 26_399}})
+    add("pass:key.key_cap:byok_excluded", "key.key_cap",
+        world={"key": {**capped, "include_byok_in_limit": False}, "key_limit_row": {"byok_usage": 3 * cap}})
+    # Rows the edge does not answer on: none (Python's KEY_MISSING, a 402),
+    # one with no limit (Python takes no hold and admits), and one whose
+    # limit is not the entity's.
+    add("pass:key.key_cap:no_row", "key.key_cap", world={"key": capped, "key_limit_row": "missing"})
+    add("pass:key.key_cap:row_uncapped", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"limit_micro": None}})
+    add("pass:key.key_cap:row_limit_differs", "key.key_cap",
+        world={"key": capped, "key_limit_row": {"limit_micro": cap // 2}})
+    # Two usage shards, each with half the cap; and the same key with one
+    # shard spent, where Python's reserve finds room on the other.
+    add("pass:key.key_cap:two_shards", "key.key_cap", world={"key": {**capped, "usage_shard_count": 2}})
+    add("pass:key.key_cap:two_shards:one_spent", "key.key_cap",
+        world={"key": {**capped, "usage_shard_count": 2}, "key_limit_row": {"usage": cap // 2}})
+    # A cap with spend windows: enforcing ones, checked on the same rows,
+    # and alert-only ones, which Python's authorize never checks.
+    add("pass:key.key_cap:windows", "key.key_cap",
+        world={"key": {**capped, "limit_daily_microdollars": 5_000_000}})
+    add("pass:key.key_cap:alert_only", "key.key_cap",
+        world={"key": {**capped, "limit_daily_microdollars": 1_000, "budget_alert_only": True}})
     add("pass:workspace.paused", "workspace.paused", world={"workspace": {"billing_pause_causes": ["abuse"]}})
     add("pass:workspace.deleted", "workspace.deleted", world={"workspace": {"deleted": True}})
     add("pass:workspace.federated", "workspace.federated",
@@ -1626,14 +1920,19 @@ def cases() -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ async --
 
 # The async file's routes (G15 design §6.1, P6): billing_snapshot.Candidate
-# accepts only openai and anthropic, and the snapshot fixture has neither, so
-# the file's snapshot is the fixture's catalog plus these. Synthetic prices.
+# takes every provider's Credits endpoint, and the snapshot fixture has no
+# openai or anthropic route, so the file's snapshot is the fixture's catalog
+# plus these: both publishers' direct routes, and resold ones. Synthetic prices.
 GPT41, GPT41_MINI, GPT41_NANO = "openai/gpt-4.1", "openai/gpt-4.1-mini", "openai/gpt-4.1-nano"
 GPT5_MINI, SONNET = "openai/gpt-5-mini", "anthropic/claude-sonnet-4.5"
+# Fixture-only model ids, so no lifecycle rule for a real one moves them.
+OPEN_WEIGHTS, OPUS = "openai/open-weights-fixture", "anthropic/claude-opus-fixture"
 ASYNC_MODELS: tuple[Model, ...] = (
     SNAPSHOT_VECTORS._model(GPT41, "openai"), SNAPSHOT_VECTORS._model(GPT41_MINI, "openai"),
     SNAPSHOT_VECTORS._model(GPT41_NANO, "openai"), SNAPSHOT_VECTORS._model(GPT5_MINI, "openai"),
     SNAPSHOT_VECTORS._model(SONNET, "anthropic", context_length=1_000_000),
+    SNAPSHOT_VECTORS._model(OPEN_WEIGHTS, "openai"),
+    SNAPSHOT_VECTORS._model(OPUS, "anthropic", context_length=1_000_000),
 )
 ASYNC_ENDPOINTS: tuple[ModelEndpoint, ...] = (
     SNAPSHOT_VECTORS._endpoint(GPT41, "openai", "Credits", 2_000_000, 8_000_000),
@@ -1642,13 +1941,55 @@ ASYNC_ENDPOINTS: tuple[ModelEndpoint, ...] = (
     # and billing_valid false (§3.2, "The lost fact").
     SNAPSHOT_VECTORS._endpoint(GPT41_NANO, "openai", "Credits", 100_000, 400_000, request_price_microdollars=0.5),
     SNAPSHOT_VECTORS._endpoint(GPT5_MINI, "openai", "Credits", 250_000, 2_000_000),
-    # The same model through azure, a provider Candidate refuses (§4.4).
-    SNAPSHOT_VECTORS._endpoint(GPT5_MINI, "azure", "Credits", 250_000, 2_000_000),
+    # The same model through azure with a request fee, which Candidate
+    # refuses (§4.4): an integer, so billing_valid stays true.
+    SNAPSHOT_VECTORS._endpoint(GPT5_MINI, "azure", "Credits", 250_000, 2_000_000, request_price_microdollars=1),
     # Two tiers, split at 200,000 prompt tokens.
     SNAPSHOT_VECTORS._endpoint(SONNET, "anthropic", "Credits", 3_000_000, 15_000_000, price_tiers=(
         PriceTier(200_000, 3_000_000, 15_000_000, 300_000), PriceTier(None, 6_000_000, 22_500_000, 600_000))),
+    # An openai/ model only resellers serve: neither route is its publisher's.
+    # amazon-bedrock among them relays an inclusive count for it.
+    SNAPSHOT_VECTORS._endpoint(OPEN_WEIGHTS, "together", "Credits", 150_000, 600_000),
+    SNAPSHOT_VECTORS._endpoint(OPEN_WEIGHTS, "fireworks", "Credits", 160_000, 620_000),
+    SNAPSHOT_VECTORS._endpoint(OPEN_WEIGHTS, "amazon-bedrock", "Credits", 170_000, 640_000),
+    # An anthropic/ model direct and resold: anthropic's input count excludes
+    # cached tokens, and so do google-vertex's and amazon-bedrock's for an
+    # anthropic/ model, which the enclave relays Anthropic-native usage for
+    # (the convention follows the provider slug and the model id). The
+    # google-vertex reseller has two tiers with explicit cached rates.
+    SNAPSHOT_VECTORS._endpoint(OPUS, "anthropic", "Credits", 5_000_000, 25_000_000),
+    SNAPSHOT_VECTORS._endpoint(OPUS, "google-vertex", "Credits", 5_000_000, 25_000_000, price_tiers=(
+        PriceTier(200_000, 5_000_000, 25_000_000, 500_000), PriceTier(None, 10_000_000, 37_500_000, 1_000_000))),
+    SNAPSHOT_VECTORS._endpoint(OPUS, "amazon-bedrock", "Credits", 5_000_000, 25_000_000),
+)
+# (provider, model) pairs for which the async file's header records
+# provider_contracts.provider_input_excludes_cache: the rule's two keys, in
+# every combination the catalog and the fixture reach.
+CONVENTION_PAIRS: tuple[tuple[str, str], ...] = (
+    ("anthropic", SONNET), ("anthropic", OPUS), ("anthropic", GPT41), ("anthropic", "x"),
+    ("amazon-bedrock", OPUS), ("amazon-bedrock", "anthropic/claude-sonnet-5"), ("amazon-bedrock", OPEN_WEIGHTS),
+    ("amazon-bedrock", GLM), ("amazon-bedrock", "anthropic"), ("amazon-bedrock", "Anthropic/claude-x"),
+    ("google-vertex", OPUS), ("google-vertex", "anthropic/claude-sonnet-4.6"), ("google-vertex", GEMINI),
+    ("google-vertex", "anthropic/"), ("openai", GPT41), ("openai", OPUS), ("azure", GPT5_MINI), ("together", OPUS),
+    ("together", OPEN_WEIGHTS), ("fireworks", OPEN_WEIGHTS), ("deepinfra", "anthropic/claude-opus-5"),
+    ("google-ai-studio", GEMINI), ("sakana", FUGU), ("", OPUS), ("anthropic ", OPUS), ("amazon-bedrock ", OPUS),
 )
 ASYNC_SNAPSHOT_REVISION = "golden-fixture-async"
+# Spellings of requested models, programs and not, for which the async file's
+# header records async_settle.names_program_model: printable ASCII, as every
+# model string the edge reads is.
+PROGRAM_NAME_SPELLINGS: tuple[str, ...] = (
+    "trustedrouter/auto", "trustedrouter/auto:nitro", "trustedrouter/auto-routing", "trustedrouter/zdr",
+    "trustedrouter/dev-1.0", "trustedrouter/monitor", "trustedrouter/polyphemus-1.0", "trustedrouter/not-listed",
+    "trustedrouter/", "trustedrouter", "nyte/auto", "nyte/auto-routing:floor", "nyte/not-listed", "nyte/", "nyte",
+    "TrustedRouter/auto", "TRUSTEDROUTER/AUTO", "NYTE/auto", "Nyte/Auto-Routing", " trustedrouter/auto ",
+    "parasail/liberty-2.0", "parasail/liberty-2.0:nitro", "parasail/liberty-2.0-2026-01-01",
+    "Parasail/Liberty-2.0", "parasail/liberty-2", "parasail/liberty", "parasail/another-model",
+    "trustedrouterx/auto", "xtrustedrouter/auto", "trusted/router", "openai/trustedrouter/auto",
+    "system1models/a-model", "system1models-eu/a-model", "minimax/minimax-m3-1-flash", "",
+    GPT41, GPT41 + ":nitro", GPT41 + "-2026-01-01", "gpt-4.1", GPT5_MINI, SONNET, OPEN_WEIGHTS, OPUS,
+    FLASH, TENCENT_FLASH, GLM, GLM + ":floor", GEMINI, FUGU, BEDROCK, INKLING, "Qwen/a-model",
+)
 # The members an async-v1 answer can add, in the order they can appear (§2.2).
 ASYNC_MEMBERS = ("async_eligible", "billing_snapshot", "billing_snapshot_hash", "settlement_ticket",
                  "settlement_status_url")
@@ -1665,7 +2006,8 @@ def async_snapshot_inputs() -> Any:
     inputs = SNAPSHOT_VECTORS.fixture_inputs()
     return dataclasses.replace(
         inputs,
-        providers={**inputs.providers, **{slug: PROVIDERS[slug] for slug in ("anthropic", "azure", "openai")}},
+        providers={**inputs.providers, **{slug: PROVIDERS[slug] for slug in (
+            "anthropic", "azure", "google-vertex", "openai")}},
         models=(*inputs.models, *ASYNC_MODELS), endpoints=(*inputs.endpoints, *ASYNC_ENDPOINTS),
     )
 
@@ -1730,6 +2072,9 @@ def async_cases() -> list[dict[str, Any]]:
     add(f"answer:async.B:several:{GPT41}+{GPT41_MINI}+{SONNET}", body={"models": [GPT41_MINI, SONNET]})
     add(f"answer:async.B:route_order_sorted:{SONNET}+{GPT41}", body={"model": SONNET, "models": [GPT41]})
     add("answer:async.B:invocation_nonce", body={"invocation_nonce": "nonce-e2-async-1"})
+    # Every enclave authorize carries the request-log id: a declared member,
+    # so the request keeps shape B (an undeclared one is shape A, below).
+    add("answer:async.B:gateway_request_id", body={"gateway_request_id": REQUEST_LOG_ID})
     add("answer:async.B:route_type:responses", body={"route_type": "responses"})
     add("answer:async.B:ordinary_parameters", body={"requested_parameters": sorted(ORDINARY_PARAMETERS)})
     add("pass:body.service_tier:async.B:default", "body.service_tier", body={"service_tier": "default"})
@@ -1742,10 +2087,45 @@ def async_cases() -> list[dict[str, Any]]:
     add("answer:async.A:input_modalities:text", body={"input_modalities": ["text"]})
     add("answer:async.A:input_modalities:null", None, raw_body(
         lookup, f'"model":"{GPT41}"', '"estimated_input_tokens":1000', '"input_modalities":null', PLAIN_TAIL))
-    add("answer:async.A:requested_parameter:tools", body={"requested_parameters": ["tools"]})
-    add("answer:async.A:requested_parameter:tools_among_ordinary",
-        body={"requested_parameters": ["temperature", "tools"]})
-    add(f"answer:async.A:partner:{GLM}", body={"model": GLM})
+    # A requested parameter outside ORDINARY_PARAMETERS, alone and among
+    # ordinary ones: shape A. Tools, a reasoning setting and the sampling
+    # parameters are ordinary (shape B). A cost reservation beside them
+    # cannot be recorded here: authorize answers 400 for one on a chat or
+    # responses route, which a hosted tool never uses.
+    add(f"answer:async.A:requested_parameter:{UNLISTED_PARAMETER}",
+        body={"requested_parameters": [UNLISTED_PARAMETER]})
+    add(f"answer:async.A:requested_parameter:{UNLISTED_PARAMETER}_among_ordinary",
+        body={"requested_parameters": ["temperature", "tools", UNLISTED_PARAMETER]})
+    add("answer:async.B:requested_parameters:tools",
+        body={"requested_parameters": ["parallel_tool_calls", "tool_choice", "tools"]})
+    add("answer:async.B:requested_parameters:reasoning", body={"requested_parameters": ["reasoning"]})
+    # Every provider's Credits endpoint is a candidate the snapshot takes,
+    # whatever the model's publisher: a model only resellers serve (one of
+    # them amazon-bedrock, from a qualified gateway region), a publisher that
+    # is neither openai nor anthropic serving its own, another provider's
+    # tiers, an anthropic/ model direct and resold by the two resellers
+    # relaying Anthropic-native usage (every candidate cache-exclusive), and
+    # a fallback that adds five resellers to an openai route.
+    add(f"answer:async.B:resold:{GLM}", body={"model": GLM})
+    add(f"answer:async.B:resold:{OPEN_WEIGHTS}", body={"model": OPEN_WEIGHTS, "region": "us-central1"})
+    add(f"answer:async.B:own_publisher:{FLASH}", body={"model": FLASH})
+    add(f"answer:async.B:tiered:{GEMINI}", body={"model": GEMINI})
+    add(f"answer:async.B:resold_claude:{OPUS}", body={"model": OPUS, "region": "us-central1"})
+    add(f"answer:async.B:several_providers:{GPT41}+{GLM}", body={"models": [GLM]})
+    # Eligibility's partner: a TrustedRouter program or alias named as the
+    # model or as a fallback (async_settle.names_program_model). The edge's
+    # evaluator passes a request naming one before the compose
+    # (evaluate.pass), so each records Python's shape A beside that pass.
+    add("pass:evaluate.pass:async.A:partner:trustedrouter/auto", "evaluate.pass",
+        body={"model": "trustedrouter/auto"})
+    add("pass:evaluate.pass:async.A:partner:trustedrouter/zdr", "evaluate.pass",
+        body={"model": "trustedrouter/zdr"})
+    add(f"pass:evaluate.pass:async.A:partner:fallback:{GPT41}+trustedrouter/auto", "evaluate.pass",
+        body={"models": ["trustedrouter/auto"]})
+    # Eligibility's private_tier_basis: a candidate whose provider reports its
+    # own price tier basis, alone or among others.
+    add(f"answer:async.A:private_tier_basis:{FUGU}", body={"model": FUGU})
+    add(f"answer:async.A:private_tier_basis:{GPT41}+{FUGU}", body={"models": [FUGU]})
     add(f"answer:async.A:candidate_refused:{GPT5_MINI}@azure", body={"model": GPT5_MINI})
     add(f"answer:async.A:candidate_refused:{GPT41}+{GPT5_MINI}@azure", body={"models": [GPT5_MINI]})
     add(f"answer:async.A:billing_valid_false:{GPT41_NANO}", body={"model": GPT41_NANO})
@@ -1765,7 +2145,8 @@ def async_cases() -> list[dict[str, Any]]:
     add("pass:key.federated:async.A", "key.federated",
         world={"key": {"federated_home": "https://home.example.invalid"}})
     # §4.4's affinity case: fallbacks off, the cold choice openai (shape B),
-    # the remembered azure endpoint (refused by Candidate, shape A).
+    # the remembered azure endpoint (its request fee refused by Candidate,
+    # shape A).
     add(f"answer:cache_affinity:async.warm_A.cold_B:{GPT5_MINI}",
         body={"model": GPT5_MINI, "cache_affinity_key": "c" * 64, "provider": {"allow_fallbacks": False}},
         affinity=((f"{GPT5_MINI}@azure/prepaid", 1.0),))
@@ -1811,6 +2192,42 @@ def async_cases() -> list[dict[str, Any]]:
         body={"route_type": "embeddings", "invocation_nonce": "nonce-e2-async-admission"},
         policy={"async_settle": {"admission_enabled": True, "admission_workspaces": [OTHER_WS]}})
     add("pass:async.off:async.B", "async.off", policy={"async_settle": {"edge_decide": False}})
+    # Python itself leases and signs these answers. Publication facts are
+    # explicit here; they do not depend on the new Python setting.
+    add("answer:async.C:edge_tickets", body={"invocation_nonce": "nonce-e2-async-admission"},
+        policy={"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}})
+    add("answer:async.C:edge_tickets:gateway_request_id",
+        body={"invocation_nonce": "nonce-e2-async-admission", "gateway_request_id": REQUEST_LOG_ID},
+        policy={"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}})
+    add("answer:async.C:edge_tickets:listed:read_back",
+        body={"invocation_nonce": "nonce-e2-async-admission", "route_type": "responses"},
+        insert="unknown_landed",
+        policy={"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True,
+                                 "edge_ticket_workspaces": [COHORT_WS]}})
+    add("answer:async.C:edge_tickets:stream", body={"stream": True, "invocation_nonce": "nonce-e2-async-admission"},
+        policy={"fastpath_edge_streams": True, "fastpath_pilot_streams": True, "reap_snapshot_booking_enabled": True,
+                "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}})
+    # The same answers with Python's admission admitting the workspace: the
+    # ticket is eligible, async_eligible is true and the 200 carries
+    # invocation_nonce after idempotent_replay (gateway.py), which the
+    # enclave holds to the ticket's claim before it settles asynchronously.
+    # Fresh, read back after an insert whose outcome was not known, and a
+    # stream. A body that sends no nonce is not recorded with them: the
+    # enclave sends one with every authorize, Python signs no ticket
+    # without it (it answers async_eligible false alone), and the edge,
+    # which asks for a ticket Python then declines, keeps its snapshot
+    # answer; both are ineligible.
+    add("answer:async.C:edge_tickets:eligible", body={"invocation_nonce": "nonce-e2-async-admission"},
+        policy={"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
+    add("answer:async.C:edge_tickets:eligible:read_back",
+        body={"invocation_nonce": "nonce-e2-async-admission", "route_type": "responses"},
+        insert="unknown_landed",
+        policy={"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
+    add("answer:async.C:edge_tickets:eligible:stream",
+        body={"stream": True, "invocation_nonce": "nonce-e2-async-admission"},
+        policy={"fastpath_edge_streams": True, "fastpath_pilot_streams": True, "reap_snapshot_booking_enabled": True,
+                "async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}, admits=True)
+    leased_cases(add)
     async_streams_cases(add)
     # Any header list but exactly ["async-v1"] adds nothing (§2.1). With no
     # header the edge answers; any present header but exactly async-v1 it
@@ -1835,6 +2252,48 @@ def async_cases() -> list[dict[str, Any]]:
     return out
 
 
+def leased_cases(add: Any) -> None:
+    """Leased answers (docs/design/fast-admission-e2-g15-async.md, "Leased
+    answers"; fast-admission-widening.md section 9.1). In all mode with
+    admission on and no async pilot set, admission covers the cohort
+    workspace, yet Python's answer to a request its pilot leased is the
+    admission-off one: shape B or A, no ticket, even with an invocation_nonce
+    to sign with. Without the policy's edge_leased the edge passes it
+    (policy.async_admission) and Python answers that; with it, the edge
+    composes and answers it, Python's leased bytes. The overlap list's
+    workspace is still ticketed, so the edge passes it; the reserved list's
+    is outside admission, answered as before. A later gate passes with its
+    own reason, as for a workspace outside admission: a key cap (Python does
+    not lease it, so it tickets it), the async switch off (Python leases it)."""
+    nonce = {"invocation_nonce": "nonce-e2-async-admission"}
+    streams = {"fastpath_pilot_streams": True, "fastpath_edge_streams": True, "reap_snapshot_booking_enabled": True}
+    leased = {**ALL_MODE, "async_settle": LEASED_ADMISSION}
+    add("pass:policy.async_admission:async.B:all_mode:leased_member_absent", "policy.async_admission", body=nonce,
+        policy={**ALL_MODE, "async_settle": {"admission_enabled": True}})
+    add("answer:async.B:leased", body=nonce, policy=leased)
+    add(f"answer:async.B:leased:tiered:{SONNET}", body={**nonce, "model": SONNET}, policy=leased)
+    add("answer:async.A:route_type:embeddings:leased", body={**nonce, "route_type": "embeddings"}, policy=leased)
+    add(f"answer:async.A:requested_parameter:{UNLISTED_PARAMETER}:leased",
+        body={"requested_parameters": [UNLISTED_PARAMETER]}, policy=leased)
+    add("answer:async.B:leased:stream", body={**nonce, "stream": True}, policy={**leased, **streams})
+    add("answer:async.B:leased:reserved", body=nonce,
+        policy={**ALL_MODE, "async_settle": {**LEASED_ADMISSION, "fastpath_reserved_workspaces": [COHORT_WS]}})
+    add("pass:policy.async_admission:async.C:leased:overlap", "policy.async_admission", body=nonce,
+        policy={**ALL_MODE, "async_settle": {**LEASED_ADMISSION, "fastpath_overlap_workspaces": [COHORT_WS]}})
+    add("pass:key.key_cap:async.C:leased", "key.key_cap", body=nonce, policy=leased,
+        world={"key": {"limit_microdollars": 10_000_000}})
+    add("pass:async.off:async.B:leased", "async.off", body=nonce,
+        policy={**ALL_MODE, "async_settle": {**LEASED_ADMISSION, "edge_decide": False}})
+    add("pass:body.stream:async.B:leased:member_absent", "body.stream", body={**nonce, "stream": True},
+        policy={**leased, **streams, "fastpath_edge_streams": False})
+    # Edge tickets beside the leased answers: a workspace edge tickets cover
+    # takes the ticket path whatever edge_leased says. On the overlap list,
+    # so Python's own leased answer is the signed shape C the edge splices.
+    add("answer:async.C:edge_tickets:leased:overlap_listed", body=nonce,
+        policy={**ALL_MODE, "async_settle": {**LEASED_ADMISSION, "fastpath_overlap_workspaces": [COHORT_WS],
+                                             "edge_tickets": True}})
+
+
 def async_streams_cases(add: Any) -> None:
     """Async-v1 streams (docs/design/fast-admission-streams.md section 8.5.1).
     Python answers an async-v1 stream for a workspace its admission leaves
@@ -1851,9 +2310,11 @@ def async_streams_cases(add: Any) -> None:
         policy=streams)
     add(f"answer:async.B:stream:mixed_provider:{GPT41}+{SONNET}", body={"stream": True, "models": [SONNET]},
         policy=streams)
-    add(f"answer:async.A:partner:{GLM}:stream", body={"stream": True, "model": GLM}, policy=streams)
-    add("answer:async.A:requested_parameter:tools:stream", body={"stream": True, "requested_parameters": ["tools"]},
-        policy=streams)
+    add(f"answer:async.B:stream:resold:{GLM}", body={"stream": True, "model": GLM}, policy=streams)
+    add("pass:evaluate.pass:async.A:partner:trustedrouter/auto:stream", "evaluate.pass",
+        body={"stream": True, "model": "trustedrouter/auto"}, policy=streams)
+    add(f"answer:async.A:requested_parameter:{UNLISTED_PARAMETER}:stream",
+        body={"stream": True, "requested_parameters": [UNLISTED_PARAMETER]}, policy=streams)
     add("answer:async.B:stream:admission_workspaces_other",
         body={"stream": True, "invocation_nonce": "nonce-e2-async-admission"},
         policy={**streams, "async_settle": {"admission_enabled": True, "admission_workspaces": [OTHER_WS]}})
@@ -1896,10 +2357,10 @@ def run_async_case(case: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def render_async() -> str:
+def render_async(selected: list[dict[str, Any]] | None = None) -> str:
     header_policy = edge_policy_body(ASYNC_POLICY, DEFAULT_KEY, ROUTING._instant(INSTANTS["peak"]))
     rows = []
-    for case in sorted(async_cases(), key=lambda c: c["name"]):
+    for case in sorted(async_cases() if selected is None else selected, key=lambda c: c["name"]):
         at = ROUTING._instant(case["_at"])
         policy = edge_policy_body(case["_policy"], case["_world"]["key"], at)
         result = run_async_case(case)
@@ -1925,6 +2386,21 @@ def render_async() -> str:
         # async_settle.authorize_additions: a requested parameter outside
         # these makes the answer shape A. Go holds its set equal to this.
         "ordinary_parameters": sorted(ORDINARY_PARAMETERS),
+        # The provider and model rules Go holds its own copies equal to: the
+        # requested-model prefixes of Eligibility's partner, and Python's
+        # own answer (async_settle.names_program_model) for each of these
+        # spellings; the selector's model; the providers whose input count
+        # excludes cached tokens (a candidate's prompt convention); and the
+        # endpoints with a provider-private tier basis.
+        "program_model_prefixes": list(PROGRAM_MODEL_PREFIXES),
+        "program_model_names": {name: names_program_model(name) for name in PROGRAM_NAME_SPELLINGS},
+        "polyphemus_model": POLYPHEMUS_MODEL_ID,
+        "cache_exclusive_input_providers": sorted(CACHE_EXCLUSIVE_INPUT_PROVIDERS),
+        "cache_exclusive_input_resellers": sorted(CACHE_EXCLUSIVE_INPUT_RESELLERS),
+        "cache_exclusive_input_publisher_prefix": CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX,
+        "input_excludes_cache": [[provider, model, provider_input_excludes_cache(provider, model)]
+                                 for provider, model in CONVENTION_PAIRS],
+        "private_tier_basis_models": sorted(list(pair) for pair in PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS),
         "async_members": list(ASYNC_MEMBERS),
         # Python's runtime in these cases (the policy's ticket_authority):
         # a TEST key, epoch 1, the primary region as the journal region.
@@ -1963,13 +2439,49 @@ JSON_CONTENT_TYPE = re.compile(r"^application/json(;\s*charset=utf-8)?$", re.IGN
 _DECLARED_STRINGS = ("model", "models", "region", "service_tier", "route_type", "user", "session_id", "app",
                      "http_referer", "app_categories", "requested_parameters", "idempotency_key",
                      "invocation_nonce", "video_resolution", "api_key_hash", "api_key_lookup_hash",
-                     "request_fingerprint", "cache_affinity_key")
+                     "request_fingerprint", "cache_affinity_key", "gateway_request_id")
 _SENT_WITH_EVERY_BODY = [("x-trustedrouter-internal-token", INTERNAL_TOKEN), ("accept-encoding", "identity")]
+
+
+# A provider.max_price limit Go reads from its literal
+# (fastpath/internal/routingsnapshot/max_price.go, plainLimit): no sign, no
+# exponent, at most nine digits before the point and six after it.
+MAX_PRICE_LIMIT = re.compile(r"(0|[1-9][0-9]{0,8})(\.[0-9]{1,6})?")
+
+
+class _Literal(float):
+    """A float that keeps the literal json.loads read it from."""
+
+    literal: str
+
+
+def _max_price_limit_floats(raw: str) -> int:
+    """How many of the body's floats are provider.max_price limits Go reads:
+    the value of prompt or completion in a provider.max_price object, written
+    as MAX_PRICE_LIMIT. Go does not pass for those (max_price_float); it
+    passes for every other float (float_present)."""
+
+    def literal(token: str) -> _Literal:
+        number = _Literal(token)
+        number.literal = token
+        return number
+
+    value = json.loads(raw.removeprefix("﻿"), parse_float=literal)
+    provider = value.get("provider") if isinstance(value, dict) else None
+    limits = provider.get("max_price") if isinstance(provider, dict) else None
+    if not isinstance(limits, dict):
+        return 0
+    return sum(
+        1 for name, number in limits.items()
+        if name in ("prompt", "completion") and isinstance(number, _Literal)
+        and MAX_PRICE_LIMIT.fullmatch(number.literal)
+    )
 
 
 def _decoded(raw: str) -> tuple[Any, set[str]]:
     """json.loads as the route's body parser runs it, and what the text holds."""
     found: set[str] = set()
+    floats = 0
 
     def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
         if len({k for k, _v in items}) != len(items):
@@ -1977,7 +2489,8 @@ def _decoded(raw: str) -> tuple[Any, set[str]]:
         return dict(items)
 
     def parse_float(token: str) -> float:
-        found.add("float_present")
+        nonlocal floats
+        floats += 1
         return float(token)
 
     def parse_int(token: str) -> int:
@@ -1999,6 +2512,11 @@ def _decoded(raw: str) -> tuple[Any, set[str]]:
         raw = raw[1:]
     value = json.loads(raw, object_pairs_hook=pairs, parse_float=parse_float, parse_int=parse_int,
                        parse_constant=parse_constant)
+    limits = _max_price_limit_floats(raw) if floats else 0
+    if limits:
+        found.add("max_price_float")
+    if floats > limits:
+        found.add("float_present")
     return value, found
 
 
@@ -2335,6 +2853,33 @@ def fingerprint_bodies() -> list[dict[str, Any]]:
         raw_body(lookup, f'"model":"{GLM}"', '"x_null":null,"tags":{" a ":"1","a":"2"}'),
         "\ufeff" + raw_body(lookup, f'"model":"{GLM}"'),
         '["not", "an", "object"]', '"text"', "null", '{"api_key_lookup_hash":', "",
+        # The request-log id: declared and excluded, so one body sent under
+        # two ids, a padded id, null and none at all share a fingerprint,
+        # and an id off the pattern or of another type is refused.
+        raw_body(lookup, f'"model":"{GLM}"'),
+        raw_body(lookup, f'"model":"{GLM}"', f'"gateway_request_id":"{REQUEST_LOG_ID}"'),
+        raw_body(lookup, f'"model":"{GLM}"', f'"gateway_request_id":"{OTHER_REQUEST_LOG_ID}"'),
+        raw_body(lookup, f'"model":"{GLM}"', f'"gateway_request_id":"  {REQUEST_LOG_ID} "'),
+        raw_body(lookup, f'"model":"{GLM}"', '"gateway_request_id":null'),
+        raw_body(lookup, f'"model":"{GLM}"', '"gateway_request_id":"rlog_5a5a"'),
+        raw_body(lookup, f'"model":"{GLM}"', f'"gateway_request_id":"{REQUEST_LOG_ID.upper()}"'),
+        raw_body(lookup, f'"model":"{GLM}"', '"gateway_request_id":""'),
+        raw_body(lookup, f'"model":"{GLM}"', '"gateway_request_id":7'),
+        raw_body(lookup, f'"model":"{GLM}"', f'"gateway_request_id":["{REQUEST_LOG_ID}"]'),
+        # provider.max_price limits in spellings the draws do not make. Go
+        # reads the first four (the fingerprint holds Python's repr: 0.95,
+        # 3.3, 1.0, 2.8, 999999999.999999) and the fifth, whose one
+        # microdollar no route meets (Python refuses it); it passes the
+        # exponents, the eighth place and the float beside the limit.
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":0.950000,"completion":3.30}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":1.0}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"completion":2.800000}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":999999999.999999,"completion":null}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":0.000001}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":1e-6}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":1E0}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":0.95000000}}'),
+        raw_body(lookup, f'"model":"{GLM}"', '"provider":{"max_price":{"prompt":0.95},"preferred_max_latency":2.5}'),
     ):
         out.append({"body": raw, "headers": json_only})
     return out
@@ -2461,8 +3006,65 @@ def render_fingerprints() -> str:
     }, fingerprint_vectors())
 
 
+HOSTED_OUTPUT = "fastpath/testdata/authorize_hosted_decide_v1.json"
+HOSTED_MODEL = "fixture.invalid/hosted-decision"
+
+
+def hosted_cases() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    base = {"model": HOSTED_MODEL, "estimated_input_tokens": 1234, "max_output_tokens": 1,
+            "region": "us-central1", "route_type": "decide", "idempotency_key": "hosted-decide",
+            "user": "fixture-user", "session_id": "fixture-session"}
+    policy = _merge(ASYNC_POLICY, {"fastpath_edge_hosted_decide": True,
+                                  "async_settle": {"decide_route": True}})
+
+    def add(name: str, reason: str | None = None, **kwargs: Any) -> None:
+        headers = kwargs.pop("headers", ASYNC_V1)
+        out.append(make_case(name, reason, base_policy=policy, base_body=base, headers=headers, **kwargs))
+
+    add("answer:hosted:none", headers=())
+    add("answer:hosted:A:route_off", policy={"async_settle": {"decide_route": False}})
+    add("answer:hosted:B")
+    add("answer:hosted:A:parameters", body={"requested_parameters": [UNLISTED_PARAMETER]})
+    add("answer:hosted:A:modalities", body={"input_modalities": ["text"]})
+    add("answer:hosted:A:undeclared", body={"future_feature": True})
+    add("pass:hosted:receipt", "body.priced_extra", body={"inference_receipt": True})
+    add("pass:hosted:tier", "body.service_tier", body={"service_tier": "default"})
+    add("pass:hosted:stream", "body.stream", body={"stream": True})
+    add("pass:hosted:off", "hosted_decide.off", headers=(), policy={"fastpath_edge_hosted_decide": False})
+    add("pass:hosted:replay", "insert.scope_taken",
+        prior=(({"idempotency_key": "hosted-decide"}, ADMIT),))
+    ticket_policy = {"async_settle": {**OVERLAP_ADMISSION, "edge_tickets": True}}
+    # The repository's scan for schema-change carriers reads this golden as
+    # text, and a ticket's base64 can spell one of its tokens by chance. This
+    # nonce gives a ticket that does not; if a regeneration trips the scan
+    # (tests/test_fastpath_authorize_vectors.py says so), choose another.
+    add("answer:hosted:C:eligible", body={"invocation_nonce": "nonce-hosted-a"}, policy=ticket_policy, admits=True)
+    add("answer:hosted:C:ineligible", body={"invocation_nonce": "nonce-hosted"}, policy=ticket_policy)
+    add("pass:hosted:nonce_absent", "compose.refused", policy=ticket_policy)
+    add("pass:hosted:nonce_invalid", "compose.refused", body={"invocation_nonce": "space nonce"}, policy=ticket_policy)
+    add("pass:hosted:nonce_out_of_region", "compose.refused",
+        policy={"async_settle": {**ticket_policy["async_settle"], "negotiation_regions": "europe-west1"}})
+    add("answer:hosted:B:leased", policy={**ALL_MODE, "async_settle": LEASED_ADMISSION})
+    add("answer:native:A:route_off", body={"model": GPT41}, policy={"async_settle": {"decide_route": False}})
+    add("answer:native:B", body={"model": GPT41})
+    add("answer:native:C:eligible", body={"model": GPT41, "invocation_nonce": "nonce-native"},
+        policy=ticket_policy, admits=True)
+    add("pass:native:stream", "body.stream", body={"model": GPT41, "stream": True})
+    return out
+
+
+def render_hosted() -> str:
+    model = Model(id=HOSTED_MODEL, name=HOSTED_MODEL, provider="openai", context_length=8,
+                  supports_chat=False, supports_decide=True)
+    endpoint = SNAPSHOT_VECTORS._endpoint(HOSTED_MODEL, "openai", "Credits", 1_234_567, 0)
+    with patched(sys.modules[__name__], "ASYNC_MODELS", (*ASYNC_MODELS, model)), \
+            patched(sys.modules[__name__], "ASYNC_ENDPOINTS", (*ASYNC_ENDPOINTS, endpoint)):
+        return render_async(hosted_cases())
+
+
 RENDERS = {"cases": (CASES_OUTPUT, render_cases), "fingerprints": (FINGERPRINT_OUTPUT, render_fingerprints),
-           "async": (ASYNC_OUTPUT, render_async)}
+           "async": (ASYNC_OUTPUT, render_async), "hosted": (HOSTED_OUTPUT, render_hosted)}
 
 if __name__ == "__main__":
     args = sys.argv[1:]

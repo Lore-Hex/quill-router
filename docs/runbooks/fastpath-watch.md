@@ -173,7 +173,11 @@ lines, summed, are its counts. It prints JSON:
   `passed.inflight.key`, Python's per-key in-flight 429 to a request the
   decide path passed at its own in-flight limit, and
   `inflight_unchecked.*`, the same 429 to a request it passed at any other
-  step, or did not decide). Then
+  step, or did not decide, and `funding_unchecked.*`, Python's credit 402
+  to a workspace whose credit rows, read by the shadow, are unmarked and
+  short of the request's hold, and `funding_race.*`, the same 402 to rows
+  that covered the hold by the shadow's read but not by the read Python's
+  refusal names). Then
   `differ` and `differ_by_field` (every `differ.*` and `row.*` field),
   `differ_affinity_warm` (the differs whose Python 200 is Go's decision
   re-ranked for an endpoint a Python process remembered for the request's
@@ -195,6 +199,23 @@ lines, summed, are its counts. It prints JSON:
   `cache_affinity_key`, then measured apart); the report sums it under
   `decide_shadow.by_name.affinity` and no figure reads it, so read a span
   from the first line of a node on this release.
+- `hosted_decide.off`: the hosted answer is composed for comparison, but
+  Python answers because the policy does not permit the edge to answer.
+- `hosted_decide.async_unknown`: async-v1 hosted decide passes without a
+  decision because the policy does not publish Python's decide support.
+  This counts as `python_answered_go_passed`, with no difference fields.
+
+  `TR_FASTPATH_EDGE_HOSTED_DECIDE` has three values. Keep `off` until every
+  fast-path node reads the new members: neither member is published and the
+  policy bytes remain unchanged. Then use `shadow` until agreement: publish
+  `async_settle.decide_route: true` when Python's decide setting is on, but
+  leave the top-level member absent. Finally use `on`: also publish
+  `fastpath_edge_hosted_decide: true`, permitting the hosted answer after the
+  remaining gates. With neither member, a hosted request without async-v1
+  still composes for the shadow; with async-v1 it passes without a decision.
+  In `shadow`, if Python's decide setting is off, the member remains absent
+  and async-v1 still passes without a decision. Native decide keeps its
+  existing routing; its async shape follows the published `decide_route`.
 - `i3`: the I3 gate's figures (`docs/design/fast-admission-e2-g15-async.md`
   §4.4, §6.2), each one number. From G15c the shadow composes every
   request whose `X-TR-Settlement-Mode` is exactly `async-v1` and, while
@@ -208,7 +229,24 @@ lines, summed, are its counts. It prints JSON:
   `async_settle.admission_workspaces` absent or naming it, and
   `async_settle.admission_excluded_workspaces`, the fast-path workspaces
   outside `TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES`, not naming it;
-  G15 section 4.5). A workspace the members leave out is composed and
+  G15 section 4.5). In all mode with an empty
+  `TR_ASYNC_SETTLE_PILOT_WORKSPACES` the excluded member is
+  `TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES` and every other
+  workspace's async-v1 authorize passes (the widening's section 9.1);
+  these are the deployed pins since 2026-11-10, so `policy.async_admission`
+  now counts every such workspace's async-v1 authorizes. With
+  `TR_FASTPATH_EDGE_ASYNC_LEASED` true the policy carries
+  `async_settle.edge_leased` (G15, "Leased answers"): a covered workspace
+  off `async_settle.overlap_workspaces` then goes on, composed as Python's
+  answer to a leased authorization, and every later gate passes it with
+  its own reason, so `policy.async_admission` shrinks to the overlap
+  list's workspaces and its share moves to answered requests and to those
+  reasons. Python answers such a request the edge passes with a ticket
+  when its own pilot does not lease it; the shadow counts that
+  `async_python_admitted` and compares Go's decision with Python's answer
+  less its ticket, its status URL and `async_eligible`'s value, so the
+  rest of the 200 is still `agree_full` or a `differ` naming the field.
+  A workspace the members leave out is composed and
   compared as with admission off, since Python answers it without a
   ticket. Because the admission gate
   needs the key, an async-v1 request whose key the cache cannot answer

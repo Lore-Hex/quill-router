@@ -593,29 +593,128 @@ def test_admission_excluded_workspaces_is_the_fastpath_set_less_the_overlap(key)
     assert "admission_excluded_workspaces" not in json.loads(_publisher(settings, Clock(T0)).current().body)["async_settle"]
 
 
-def test_the_deployed_pilot_sets_publish_no_excluded_member() -> None:
-    """With rollout.sh's own pilot sets (the async pilot set names no
-    fast-path workspace outside the overlap list) the body carries no
-    admission_excluded_workspaces, so a Go node that predates the member
-    reads it unchanged; emptying the async pilot set would publish the
-    member (the reason nodes must ship first, G15 section 4.5)."""
+def test_the_deployed_pins_admit_every_workspace_but_the_reserved_list() -> None:
+    """rollout.sh's own pins since 2026-11-10
+    (docs/design/fast-admission-widening.md section 9.1): all mode, admission
+    on and an empty async pilot set. Admission covers every workspace but
+    the reserved list, which is the enabler's include list less the overlap
+    list; the body carries the reserved list as admission_excluded_workspaces
+    and no admission_workspaces, so without a ticket the edge answers
+    async-v1 for the reserved workspaces alone (edge tickets, the next test,
+    cover the rest). From Python's own answer a leased request takes no
+    ticket outside the overlap list. The way back, the async pilot set named again, starts on
+    the same pins and reads no reserved list."""
+    from tests.test_fastpath_lists import resolved_lists
+
     rendered = _rendered_rollout_env()
+    assert rendered["TR_FASTPATH_PILOT_ALL"] == "true" and rendered["TR_FASTPATH_PILOT_WORKSPACES"] == ""
+    assert rendered["TR_ASYNC_SETTLE_ENABLED"] == rendered["TR_ASYNC_SETTLE_PROTECTION"] == "true"
+    assert rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"] == ""
     common = dict(
+        # The one backend rollout.sh deploys (it refuses any other).
+        storage_backend="spanner-clickhouse",
+        fastpath_pilot_all=rendered["TR_FASTPATH_PILOT_ALL"],
         fastpath_pilot_workspaces=rendered["TR_FASTPATH_PILOT_WORKSPACES"],
+        fastpath_pilot_exclude=rendered["TR_FASTPATH_PILOT_EXCLUDE"],
         async_settle_fastpath_overlap_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES"],
+        async_settle_fastpath_reserved_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"],
     )
     deployed = VECTORS.fixture_settings(async_settle_enabled=True, async_settle_protection=True,
                                         async_settle_pilot_workspaces=rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"],
                                         **common)
-    assert "admission_excluded_workspaces" not in publisher_module.admission_workspaces(deployed)
-    every = VECTORS.fixture_settings(async_settle_enabled=True, async_settle_protection=True,
-                                     async_settle_pilot_workspaces="", **common)
-    assert publisher_module.admission_workspaces(every)["admission_excluded_workspaces"] == sorted(
-        every.async_settle_fastpath_excluded_workspace_ids)
-    # The operator workspace is in both pilots and keeps its admission.
+    assert deployed.async_settle_admission_enabled and not deployed.async_settle_pilot_workspace_ids
     overlap = deployed.async_settle_fastpath_overlap_workspace_ids
-    assert overlap and overlap <= deployed.fastpath_pilot_workspace_ids & deployed.async_settle_pilot_workspace_ids
-    assert all(deployed.async_settle_pilot_allows(ws) for ws in overlap)
+    reserved = deployed.async_settle_fastpath_reserved_workspace_ids
+    exclude = deployed.fastpath_pilot_exclude_ids
+    include = frozenset(resolved_lists()["TR_FASTPATH_ENABLER_INCLUDE"].split(","))
+    assert overlap and reserved and exclude
+    assert reserved == include - overlap, (
+        "rollout.sh's reserved list is fastpath_lists.sh's enabler include list less the overlap list")
+    assert rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].count(",") == len(reserved) - 1
+    assert publisher_module.admission_workspaces(deployed) == {"admission_excluded_workspaces": sorted(reserved)}
+    # Every workspace but the reserved list: the operator's, the probes the
+    # fast path leaves out, and one no list names.
+    admitted = (*sorted(overlap), *sorted(exclude), "ws-synthetic-anyone")
+    assert all(deployed.async_settle_pilot_allows(ws) for ws in admitted)
+    assert all(deployed.async_settle_admits_request(ws, leased=False) for ws in admitted)
+    assert not any(deployed.async_settle_pilot_allows(ws) for ws in reserved)
+    assert not any(deployed.async_settle_admits_request(ws, leased=leased)
+                   for ws in reserved for leased in (False, True))
+    # Per request: a leased authorization keeps its lease's settle, but for
+    # the overlap list's.
+    assert all(deployed.async_settle_admits_request(ws, leased=True) for ws in overlap)
+    assert not any(deployed.async_settle_admits_request(ws, leased=True)
+                   for ws in (*sorted(exclude), "ws-synthetic-anyone"))
+    # The way back is the one pin: with the pilot set named again the same
+    # pins start, the reserved list is not read and only the named are covered.
+    named = VECTORS.fixture_settings(async_settle_enabled=True, async_settle_protection=True,
+                                     async_settle_pilot_workspaces=",".join(sorted(overlap)), **common)
+    assert publisher_module.admission_workspaces(named) == {"admission_workspaces": sorted(overlap)}
+    assert all(named.async_settle_pilot_allows(ws) for ws in overlap)
+    assert not any(named.async_settle_pilot_allows(ws) for ws in (*sorted(reserved), *sorted(exclude),
+                                                                  "ws-synthetic-anyone"))
+
+
+def test_the_deployed_pins_publish_edge_tickets_for_every_admitted_workspace() -> None:
+    """rollout.sh's ticket pin since 2026-11-14 is "*". With the deployed
+    admission, edge decide and leased pins the body carries edge_tickets
+    true and no edge_ticket_workspaces, which the edge reads as every
+    workspace admission covers (routingsnapshot's AsyncSettle.Tickets); the
+    reserved list stays outside admission and so takes no ticket. The ways
+    back the pin's comment names: the overlap list's workspaces alone (the
+    operator workspace) publish that list, and the pin emptied publishes
+    neither member. The leased members ride along in each, so with the pin
+    emptied the edge still answers what it leases itself off the overlap
+    list (rollout.sh's leased switch)."""
+    rendered = _rendered_rollout_env()
+    assert rendered["TR_FASTPATH_EDGE_ASYNC_TICKET_WORKSPACES"] == "*"
+    assert rendered["TR_FASTPATH_EDGE_DECIDE_ASYNC"] == rendered["TR_FASTPATH_EDGE_ASYNC_LEASED"] == "true"
+
+    def deployed(ticket_pin: str) -> Settings:
+        return VECTORS.fixture_settings(
+            storage_backend="spanner-clickhouse",
+            async_settle_enabled=True, async_settle_protection=True,
+            async_settle_pilot_workspaces=rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"],
+            fastpath_pilot_all=rendered["TR_FASTPATH_PILOT_ALL"],
+            fastpath_pilot_workspaces=rendered["TR_FASTPATH_PILOT_WORKSPACES"],
+            fastpath_pilot_exclude=rendered["TR_FASTPATH_PILOT_EXCLUDE"],
+            async_settle_fastpath_overlap_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES"],
+            async_settle_fastpath_reserved_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"],
+            fastpath_edge_decide_async=rendered["TR_FASTPATH_EDGE_DECIDE_ASYNC"],
+            fastpath_edge_async_leased=rendered["TR_FASTPATH_EDGE_ASYNC_LEASED"],
+            fastpath_edge_async_ticket_workspaces=ticket_pin)
+
+    def published(settings: Settings) -> dict[str, Any]:
+        body = canonical_edge_policy_bytes(VECTORS.policy(settings))
+        assert canonical_edge_policy_bytes(parse_edge_policy(body)) == body
+        members = json.loads(body)["async_settle"]
+        # The leased members, whatever the ticket pin reads.
+        assert members["edge_decide"] is True and members["edge_leased"] is True
+        assert members["overlap_workspaces"] == sorted(settings.async_settle_fastpath_overlap_workspace_ids)
+        return members
+
+    everyone = deployed(rendered["TR_FASTPATH_EDGE_ASYNC_TICKET_WORKSPACES"])
+    overlap = sorted(everyone.async_settle_fastpath_overlap_workspace_ids)
+    reserved = sorted(everyone.async_settle_fastpath_reserved_workspace_ids)
+    exclude = sorted(everyone.fastpath_pilot_exclude_ids)
+    assert overlap and reserved and exclude
+    body = published(everyone)
+    assert body["admission_enabled"] is True and body["edge_tickets"] is True
+    assert "edge_ticket_workspaces" not in body
+    assert body["admission_excluded_workspaces"] == reserved
+    assert all(everyone.fastpath_edge_async_ticket_allows(ws) for ws in (*overlap, *exclude, "ws-synthetic-anyone"))
+    assert not any(everyone.fastpath_edge_async_ticket_allows(ws) for ws in reserved)
+
+    operator = deployed(",".join(overlap))
+    body = published(operator)
+    assert body["edge_tickets"] is True and body["edge_ticket_workspaces"] == overlap
+    assert all(operator.fastpath_edge_async_ticket_allows(ws) for ws in overlap)
+    assert not any(operator.fastpath_edge_async_ticket_allows(ws) for ws in (*reserved, *exclude, "ws-synthetic-anyone"))
+
+    off = deployed("")
+    body = published(off)
+    assert "edge_tickets" not in body and "edge_ticket_workspaces" not in body
+    assert not any(off.fastpath_edge_async_ticket_allows(ws) for ws in (*overlap, *reserved, "ws-synthetic-anyone"))
 
 
 def _rendered_rollout_env() -> dict[str, str]:
@@ -697,14 +796,36 @@ def test_every_admission_vector_is_python_s_own_admission_answer() -> None:
     what its published members say; the refused spellings are refused."""
     vectors = json.loads(VECTORS.OUTPUT_ADMISSION.read_text())
     cases, probes = vectors["cases"], vectors["probes"]
+    # The leased-answer switch's cases are checked by
+    # test_every_leased_admission_vector_is_python_s_own_leased_answer; this
+    # test reads the rest, the bodies from before the switch.
+    cases = [c for c in cases if not (c["settings"] or {}).get("leased") and c.get("refused_member") is None]
     published = [c for c in cases if c["settings"] is not None]
     all_mode = [c for c in published if "exclude" in c["settings"]]
     assert len(published) - len(all_mode) == 2 * len(VECTORS.ADMISSION_PILOTS) * len(VECTORS.ADMISSION_OVERLAPS) * 2
     # All mode (widening section 9): every combination the settings accept,
     # each body carrying the members and no admission_excluded_workspaces.
-    assert len(all_mode) == len(VECTORS.admission_all_mode_combinations()) == 14
+    assert len(all_mode) == len(VECTORS.admission_all_mode_combinations()) == 40
     assert all(parse_edge_policy(c["body"]).fastpath_pilot_all is True for c in all_mode)
-    assert all("admission_excluded_workspaces" not in c["body"] for c in all_mode)
+    # The member appears in all mode only as the reserved list of section
+    # 9.1: admission on, no async pilot set, a reserved list.
+    with_member = [c for c in all_mode if "admission_excluded_workspaces" in c["body"]]
+    assert len(with_member) == 6 and all(
+        c["settings"]["admission"] and not c["settings"]["pilots"] and c["settings"]["reserved"]
+        and "admission_workspaces" not in c["body"] for c in with_member)
+    assert with_member == [c for c in all_mode if c["settings"]["admission"] and not c["settings"]["pilots"]
+                           and c["settings"]["reserved"]]
+    # The deployed shape: no pilot set, a reserved list and a workspace on
+    # the fast path's exclude list, which the body names under
+    # fastpath_pilot_exclude and admission covers all the same.
+    deployed = [c for c in with_member if c["settings"]["exclude"]]
+    assert len(deployed) == len(VECTORS.ADMISSION_OVERLAPS)
+    for case in deployed:
+        policy = parse_edge_policy(case["body"])
+        assert policy.fastpath_pilot_exclude == (VECTORS.ADMISSION_EXCLUDE_NO_PILOTS,), case["name"]
+        assert policy.async_settle.admission_excluded_workspaces == (case["settings"]["reserved"],), case["name"]
+        assert case["admits"][VECTORS.ADMISSION_EXCLUDE_NO_PILOTS] is True, case["name"]
+        assert case["admits"][case["settings"]["reserved"]] is False, case["name"]
     assert len(cases) - len(published) == len(VECTORS.ADMISSION_REFUSED) + 1
     answers = set()
     for case in cases:
@@ -716,7 +837,7 @@ def test_every_admission_vector_is_python_s_own_admission_answer() -> None:
         assert canonical_edge_policy_bytes(parse_edge_policy(case["body"])).decode("ascii") == case["body"]
         s = case["settings"]
         settings = VECTORS.admission_settings(s["admission"], s["pilots"], s["overlap"], s["fastpath"],
-                                              s.get("exclude"))
+                                              s.get("exclude"), s.get("reserved", ""))
         for ws in probes:
             python = settings.async_settle_admission_enabled and settings.async_settle_pilot_allows(ws)
             members = (parsed.admission_enabled
@@ -726,6 +847,105 @@ def test_every_admission_vector_is_python_s_own_admission_answer() -> None:
             answers.add((ws, python))
     # Every probe is both admitted and left out somewhere.
     assert answers == {(ws, value) for ws in probes for value in (False, True)}
+
+
+def test_every_leased_admission_vector_is_python_s_own_leased_answer() -> None:
+    """The leased-answer switch (docs/design/fast-admission-e2-g15-async.md,
+    "Leased answers"): every publisher combination comes again with
+    fastpath_edge_async_leased on. Its body is the switch-off body plus
+    edge_leased and overlap_workspaces, both only with admission on; its
+    admits are the switch-off case's; and its admits_leased is Python's
+    answer to a leased request per probe (async_settle_admits_request with
+    leased=True, which snapshot_projection reads), recomputed here, and what
+    the published members say: admitted, and named by overlap_workspaces.
+    The members' other spellings are refused, each for its member."""
+    vectors = json.loads(VECTORS.OUTPUT_ADMISSION.read_text())
+    cases, probes = vectors["cases"], vectors["probes"]
+    published = {c["name"]: c for c in cases if c["settings"] is not None}
+    leased = [c for c in published.values() if c["settings"]["leased"]]
+    assert len(leased) == len(published) // 2 == 72
+    answers, members_seen = set(), set()
+    for case in leased:
+        off = published[case["name"].removesuffix(":leased")]
+        assert off["admits_leased"] is None and not off["settings"]["leased"], case["name"]
+        assert case["admits"] == off["admits"], case["name"]
+        s = case["settings"]
+        settings = VECTORS.admission_settings(s["admission"], s["pilots"], s["overlap"], s["fastpath"],
+                                              s.get("exclude"), s.get("reserved", ""), leased=True)
+        policy = parse_edge_policy(case["body"])
+        assert canonical_edge_policy_bytes(policy).decode("ascii") == case["body"]
+        parsed, before = policy.async_settle, parse_edge_policy(off["body"]).async_settle
+        # The switch adds the two members and changes nothing else.
+        assert parsed.model_copy(update={"edge_leased": None, "overlap_workspaces": None}) == before, case["name"]
+        assert (parsed.edge_leased is True) is s["admission"], case["name"]
+        if not s["admission"]:
+            assert case["body"] == off["body"], case["name"]
+        for ws in probes:
+            python = settings.async_settle_admission_enabled and settings.async_settle_admits_request(ws, leased=True)
+            members = case["admits"][ws] and (
+                parsed.edge_leased is not True or ws in (parsed.overlap_workspaces or ()))
+            assert case["admits_leased"][ws] is python is members, (case["name"], ws)
+            answers.add((case["admits"][ws], python))
+        if parsed.overlap_workspaces:
+            members_seen.add("overlap_workspaces")
+    # An admitted workspace whose leased request takes no ticket, one still
+    # ticketed (the overlap list's), and one not admitted at all.
+    assert answers == {(True, False), (True, True), (False, False)}
+    assert members_seen == {"overlap_workspaces"}
+    refused = [c for c in cases if c.get("refused_member") is not None]
+    assert [c["name"].removeprefix("refused:") for c in refused] == list(VECTORS.LEASED_REFUSED)
+    for case in refused:
+        assert case["accept"] is False
+        with pytest.raises(ValidationError) as caught:
+            parse_edge_policy(case["body"])
+        assert case["refused_member"] in str(caught.value), case["name"]
+
+
+def test_the_leased_answer_switch_defaults_off_and_reads_its_environment_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_edge_async_leased is False  # type: ignore[call-arg]
+    monkeypatch.setenv("TR_FASTPATH_EDGE_ASYNC_LEASED", "true")
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_edge_async_leased is True  # type: ignore[call-arg]
+
+
+def test_the_leased_answer_switch_off_preserves_published_bytes() -> None:
+    """Off, the body is byte-identical to the committed golden and to the
+    body of every admission combination from before the switch; on with
+    admission off, too: the members need admission."""
+    assert canonical_edge_policy_bytes(VECTORS.policy(VECTORS.fixture_settings())) == VECTORS.OUTPUT_BODY.read_bytes()
+    assert "edge_leased" not in VECTORS.OUTPUT_BODY.read_text()
+    assert "overlap_workspaces" not in VECTORS.OUTPUT_BODY.read_text()
+    on = VECTORS.fixture_settings(fastpath_edge_async_leased=True)
+    assert canonical_edge_policy_bytes(VECTORS.policy(on)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_the_publisher_writes_the_leased_members_only_with_admission_and_the_switch() -> None:
+    def members(**overrides: Any) -> dict[str, Any]:
+        settings = VECTORS.fixture_settings(**overrides)
+        async_settle = json.loads(canonical_edge_policy_bytes(VECTORS.policy(settings)))["async_settle"]
+        return {k: v for k, v in async_settle.items() if k in ("edge_leased", "overlap_workspaces")}
+
+    admission = {"async_settle_enabled": True, "async_settle_protection": True}
+    assert members() == {}
+    assert members(fastpath_edge_async_leased=True) == {}
+    assert members(**admission) == {}
+    assert members(**admission, fastpath_edge_async_leased=True) == {"edge_leased": True}
+    # The overlap list's workspaces admission covers, sorted; one admission
+    # leaves out (outside a named pilot set) is not named.
+    assert members(**admission, fastpath_edge_async_leased=True, fastpath_pilot_workspaces="",
+                   async_settle_fastpath_overlap_workspaces="ws-synthetic-b,ws-synthetic-a") == {
+        "edge_leased": True, "overlap_workspaces": ["ws-synthetic-a", "ws-synthetic-b"]}
+    assert members(**admission, fastpath_edge_async_leased=True, fastpath_pilot_workspaces="",
+                   async_settle_pilot_workspaces="ws-synthetic-a",
+                   async_settle_fastpath_overlap_workspaces="ws-synthetic-b,ws-synthetic-a") == {
+        "edge_leased": True, "overlap_workspaces": ["ws-synthetic-a"]}
+
+
+def test_rollout_renders_the_leased_answer_switch_as_a_literal_true() -> None:
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    assert re.findall(r'"TR_FASTPATH_EDGE_ASYNC_LEASED=[^"]*"', rollout) == [
+        '"TR_FASTPATH_EDGE_ASYNC_LEASED=true"']
 
 
 def test_edge_decide_reads_its_environment_variable(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -801,10 +1021,261 @@ def test_the_golden_files_ignore_the_key_windows_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_key_windows_as_a_literal_off() -> None:
+def test_rollout_renders_key_windows_as_a_literal_enforce() -> None:
+    """Enforce, a literal: docs/design/fast-admission-e2-key-windows.md section
+    8.3 records the gate taken on 2026-11-28; off is the way back."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_KEY_WINDOWS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_KEY_WINDOWS=off"']
+        '"TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"']
+
+
+# --- fastpath_pilot_strict_keys (docs/design/fast-admission-e2-strict-keys.md section 5) ---
+
+def test_strict_keys_defaults_off_and_reads_its_environment_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TR_FASTPATH_PILOT_STRICT_KEYS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == "off"  # type: ignore[call-arg]
+    for mode in ("off", "shadow", "enforce"):
+        monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", mode)
+        assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == mode  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "OFF", "Shadow", "alert", "on", "true", "false", "0", " off", "enforcing"])
+def test_strict_keys_refuses_any_other_spelling(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anything but the three values refuses to start, so the previous
+    revision keeps serving."""
+    with pytest.raises(ValidationError, match="fastpath_pilot_strict_keys"):
+        Settings(environment="test", sentry_dsn=None, fastpath_pilot_strict_keys=value)
+    monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", value)
+    with pytest.raises(ValidationError, match="fastpath_pilot_strict_keys"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+
+
+def test_off_publishes_no_strict_keys_member_and_the_bytes_of_today(key) -> None:
+    """Off (the default) the body has no fastpath_pilot_strict_keys, so a Go
+    node that does not know the member is unaffected: the off body is the
+    shadow body without that one member, byte for byte, and the golden body
+    is still what the publisher writes."""
+    default = _publisher(_settings(key), Clock(T0)).current().body
+    assert _settings(key).fastpath_pilot_strict_keys == "off"
+    assert b"fastpath_pilot_strict_keys" not in default
+    off = _publisher(_settings(key, fastpath_pilot_strict_keys="off"), Clock(T0)).current().body
+    assert off == default
+    shadow = json.loads(_publisher(_settings(key, fastpath_pilot_strict_keys="shadow"), Clock(T0)).current().body)
+    assert shadow.pop("fastpath_pilot_strict_keys") == "shadow"
+    assert json.dumps(shadow, sort_keys=True, separators=(",", ":")).encode("ascii") == default
+    assert b"fastpath_pilot_strict_keys" not in VECTORS.render_body()
+    assert VECTORS.fixture_settings().fastpath_pilot_strict_keys == "off"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_shadow_and_enforce_publish_the_strict_member_signed(key, mode: str) -> None:
+    settings = _settings(key, fastpath_pilot_strict_keys=mode)
+    client = TestClient(_app(settings, _publisher(settings, Clock(T0))))
+    response = _get(client)
+    assert response.status_code == 200
+    body, _claims = _verify(response, settings, key[1], T0)
+    assert json.loads(body)["fastpath_pilot_strict_keys"] == mode
+    policy = parse_edge_policy(body)
+    assert policy.fastpath_pilot_strict_keys == mode
+    assert canonical_edge_policy_bytes(policy) == body
+
+
+def test_the_strict_member_is_independent_of_the_key_windows_member(key) -> None:
+    """The two switches publish apart: either alone, both, neither."""
+    for windows, strict in (("off", "enforce"), ("enforce", "off"), ("enforce", "shadow"), ("alert", "enforce")):
+        body = json.loads(_publisher(_settings(key, fastpath_pilot_key_windows=windows,
+                                               fastpath_pilot_strict_keys=strict), Clock(T0)).current().body)
+        assert body.get("fastpath_pilot_key_windows") == (None if windows == "off" else windows)
+        assert body.get("fastpath_pilot_strict_keys") == (None if strict == "off" else strict)
+
+
+def test_the_golden_files_ignore_the_strict_keys_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", "enforce")
+    # Positive control: the environment does reach an unpinned Settings.
+    assert Settings(environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == "enforce"
+    assert VECTORS.render_body() == VECTORS.OUTPUT_BODY.read_bytes()
+    assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
+
+
+def test_rollout_renders_strict_keys_as_a_literal_enforce() -> None:
+    """Enforce, a literal (docs/design/fast-admission-e2-strict-keys.md section
+    8 step 6): section 6 records the gate taken on 2026-11-30; off is the way
+    back."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    assert re.findall(r'"TR_FASTPATH_PILOT_STRICT_KEYS=[^"]*"', rollout) == [
+        '"TR_FASTPATH_PILOT_STRICT_KEYS=enforce"']
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_a_strict_keys_member_parses_and_stays_canonical(mode: str) -> None:
+    decoded = {**json.loads(_golden_body()), "fastpath_pilot_strict_keys": mode}
+    raw = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
+    policy = parse_edge_policy(raw)
+    assert policy.fastpath_pilot_strict_keys == mode
+    assert canonical_edge_policy_bytes(policy) == raw.encode("ascii")
+    # Absent parses as off (None) and re-encodes without the member.
+    assert parse_edge_policy(_golden_body()).fastpath_pilot_strict_keys is None
+
+
+@pytest.mark.parametrize("value", ["off", None, "Enforce", "alert", True, 1, ""])
+def test_the_body_parser_refuses_another_strict_keys_member(value: Any) -> None:
+    decoded = json.loads(_golden_body())
+    parse_edge_policy(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
+    with pytest.raises((ValueError, ValidationError)):
+        parse_edge_policy(json.dumps({**decoded, "fastpath_pilot_strict_keys": value}, sort_keys=True,
+                                     separators=(",", ":")))
+
+
+def test_the_strict_keys_setting_is_the_edges_alone() -> None:
+    """Python's own pilot keeps every strict key out under every mode
+    (pilot_reason's key_cap for budget_strict, tests/test_fastpath_frontdoor.py):
+    its leased branch reads no tr_key_limit row, so it could not keep the
+    strict path's 402 for a missing one. Only the publisher reads the
+    setting."""
+    readers = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "src" / "trusted_router").rglob("*.py")
+        if "fastpath_pilot_strict_keys" in path.read_text(encoding="utf-8")
+    )
+    assert readers == [
+        "src/trusted_router/config.py",
+        "src/trusted_router/edge_policy.py",
+        "src/trusted_router/services/edge_policy_publisher.py",
+    ]
+    source = (ROOT / "src" / "trusted_router" / "routes" / "internal" / "gateway.py").read_text()
+    assert "budget_strict=bool(api_key.budget_strict)," in source
+
+
+# --- fastpath_pilot_soft_caps (docs/design/fast-admission-e2-soft-caps.md section 5) ---
+
+def test_soft_caps_defaults_off_and_reads_its_environment_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TR_FASTPATH_PILOT_SOFT_CAPS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == "off"  # type: ignore[call-arg]
+    for mode in ("off", "shadow", "enforce"):
+        monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", mode)
+        assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == mode  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "OFF", "Shadow", "alert", "on", "true", "false", "0", " off", "enforcing", "10"])
+def test_soft_caps_refuses_any_other_spelling(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anything but the three values refuses to start, so the previous
+    revision keeps serving."""
+    with pytest.raises(ValidationError, match="fastpath_pilot_soft_caps"):
+        Settings(environment="test", sentry_dsn=None, fastpath_pilot_soft_caps=value)
+    monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", value)
+    with pytest.raises(ValidationError, match="fastpath_pilot_soft_caps"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+
+
+def test_off_publishes_no_soft_caps_member_and_the_bytes_of_today(key) -> None:
+    """Off (the default) the body has no fastpath_pilot_soft_caps, so a Go
+    node that does not know the member is unaffected: the off body is the
+    shadow body without that one member, byte for byte, and the golden body
+    is still what the publisher writes."""
+    default = _publisher(_settings(key), Clock(T0)).current().body
+    assert _settings(key).fastpath_pilot_soft_caps == "off"
+    assert b"fastpath_pilot_soft_caps" not in default
+    off = _publisher(_settings(key, fastpath_pilot_soft_caps="off"), Clock(T0)).current().body
+    assert off == default
+    shadow = json.loads(_publisher(_settings(key, fastpath_pilot_soft_caps="shadow"), Clock(T0)).current().body)
+    assert shadow.pop("fastpath_pilot_soft_caps") == "shadow"
+    assert json.dumps(shadow, sort_keys=True, separators=(",", ":")).encode("ascii") == default
+    assert b"fastpath_pilot_soft_caps" not in VECTORS.render_body()
+    assert VECTORS.fixture_settings().fastpath_pilot_soft_caps == "off"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_shadow_and_enforce_publish_the_soft_caps_member_signed(key, mode: str) -> None:
+    settings = _settings(key, fastpath_pilot_soft_caps=mode)
+    client = TestClient(_app(settings, _publisher(settings, Clock(T0))))
+    response = _get(client)
+    assert response.status_code == 200
+    body, _claims = _verify(response, settings, key[1], T0)
+    assert json.loads(body)["fastpath_pilot_soft_caps"] == mode
+    policy = parse_edge_policy(body)
+    assert policy.fastpath_pilot_soft_caps == mode
+    assert canonical_edge_policy_bytes(policy) == body
+
+
+def test_the_soft_caps_member_is_independent_of_the_other_key_members(key) -> None:
+    """The three key switches publish apart: any alone, all, none; and the
+    canonical order puts soft_caps before strict_keys."""
+    for windows, strict, soft in (("off", "off", "enforce"), ("enforce", "off", "off"), ("enforce", "enforce", "shadow"),
+                                  ("alert", "shadow", "enforce"), ("off", "enforce", "off")):
+        raw = _publisher(_settings(key, fastpath_pilot_key_windows=windows, fastpath_pilot_strict_keys=strict,
+                                   fastpath_pilot_soft_caps=soft), Clock(T0)).current().body
+        body = json.loads(raw)
+        assert body.get("fastpath_pilot_key_windows") == (None if windows == "off" else windows)
+        assert body.get("fastpath_pilot_strict_keys") == (None if strict == "off" else strict)
+        assert body.get("fastpath_pilot_soft_caps") == (None if soft == "off" else soft)
+        if soft != "off" and strict != "off":
+            assert raw.index(b'"fastpath_pilot_soft_caps"') < raw.index(b'"fastpath_pilot_strict_keys"')
+        assert canonical_edge_policy_bytes(parse_edge_policy(raw)) == raw
+
+
+def test_the_golden_files_ignore_the_soft_caps_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", "enforce")
+    # Positive control: the environment does reach an unpinned Settings.
+    assert Settings(environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == "enforce"
+    assert VECTORS.render_body() == VECTORS.OUTPUT_BODY.read_bytes()
+    assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
+
+
+def test_rollout_renders_soft_caps_as_a_literal_off() -> None:
+    """Off until the edge release that reads the member is pinned on every
+    node (docs/design/fast-admission-e2-soft-caps.md section 8): a node from
+    before it refuses a policy that carries the member."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
+        '"TR_FASTPATH_PILOT_SOFT_CAPS=off"']
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_a_soft_caps_member_parses_and_stays_canonical(mode: str) -> None:
+    decoded = {**json.loads(_golden_body()), "fastpath_pilot_soft_caps": mode}
+    raw = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
+    policy = parse_edge_policy(raw)
+    assert policy.fastpath_pilot_soft_caps == mode
+    assert canonical_edge_policy_bytes(policy) == raw.encode("ascii")
+    # Absent parses as off (None) and re-encodes without the member.
+    assert parse_edge_policy(_golden_body()).fastpath_pilot_soft_caps is None
+
+
+@pytest.mark.parametrize("value", ["off", None, "Enforce", "alert", True, 1, 10, ""])
+def test_the_body_parser_refuses_another_soft_caps_member(value: Any) -> None:
+    decoded = json.loads(_golden_body())
+    parse_edge_policy(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
+    with pytest.raises((ValueError, ValidationError)):
+        parse_edge_policy(json.dumps({**decoded, "fastpath_pilot_soft_caps": value}, sort_keys=True,
+                                     separators=(",", ":")))
+
+
+def test_the_soft_caps_setting_is_the_edges_alone() -> None:
+    """Python's own pilot keeps every capped key out under every mode
+    (pilot_key_capped, tests/test_fastpath_frontdoor.py): its leased branch
+    reads no tr_key_limit row, so it could not tell a key far from its cap
+    from one at it. Only the publisher reads the setting, and the route still
+    reserves on every capped key it answers."""
+    readers = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "src" / "trusted_router").rglob("*.py")
+        if "fastpath_pilot_soft_caps" in path.read_text(encoding="utf-8")
+    )
+    assert readers == [
+        "src/trusted_router/config.py",
+        "src/trusted_router/edge_policy.py",
+        "src/trusted_router/services/edge_policy_publisher.py",
+    ]
+    source = (ROOT / "src" / "trusted_router" / "routes" / "internal" / "gateway.py").read_text()
+    assert "key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key)," in source
+    assert "skip_key_limit=api_key.limit_microdollars is None and not api_key.budget_strict," in source
+    from trusted_router.services.fastpath_frontdoor import pilot_key_capped
+    from trusted_router.storage_models import ApiKey
+
+    capped = ApiKey(hash="kh", salt="s", secret_hash="x", lookup_hash="lh", name="n", label="l",  # noqa: S106
+                    workspace_id="ws", creator_user_id="u", limit_microdollars=10_000_000)
+    for mode in ("off", "alert", "enforce"):
+        assert pilot_key_capped(mode, capped)
 
 
 def test_ticket_authority_is_the_runtime_read_at_each_signing(key) -> None:
@@ -2225,3 +2696,82 @@ def test_the_all_mode_members_are_strict(name: str, edit: Any) -> None:
     parse_edge_policy(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
     with pytest.raises((ValueError, ValidationError)):
         parse_edge_policy(json.dumps(edit(decoded), sort_keys=True, separators=(",", ":")))
+
+
+@pytest.mark.parametrize("case", json.loads(VECTORS.OUTPUT_TICKETS.read_text())["cases"], ids=lambda case: case["name"])
+def test_edge_ticket_policy_vectors(case):
+    if not case["accept"]:
+        with pytest.raises(ValidationError):
+            parse_edge_policy(case["body"])
+        return
+    policy = parse_edge_policy(case["body"])
+    assert canonical_edge_policy_bytes(policy).decode() == case["body"]
+    async_policy = policy.async_settle
+    for workspace, expected in case["tickets"].items():
+        admits = (async_policy.admission_enabled
+                  and (async_policy.admission_workspaces is None or workspace in async_policy.admission_workspaces)
+                  and workspace not in (async_policy.admission_excluded_workspaces or ()))
+        tickets = (async_policy.edge_tickets is True and admits
+                   and (async_policy.edge_ticket_workspaces is None or workspace in async_policy.edge_ticket_workspaces))
+        assert tickets is expected
+
+
+def test_edge_ticket_vector_file_current():
+    assert VECTORS.OUTPUT_TICKETS.read_text() == VECTORS.render_tickets()
+
+
+def test_edge_ticket_off_preserves_published_bytes():
+    # The pre-change committed golden is unchanged, including its signature.
+    cfg = VECTORS.fixture_settings(fastpath_edge_async_ticket_workspaces="")
+    assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+    assert "edge_tickets" not in VECTORS.OUTPUT_BODY.read_text()
+    for admission in (False, True):
+        cfg = VECTORS.fixture_settings(async_settle_enabled=admission, async_settle_protection=admission)
+        before = canonical_edge_policy_bytes(VECTORS.policy(cfg))
+        cfg.fastpath_edge_async_ticket_workspaces = ""
+        cfg.parse_fastpath_edge_async_ticket_workspaces()
+        assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == before
+
+
+@pytest.mark.parametrize("case", json.loads(VECTORS.OUTPUT_HOSTED.read_text())["cases"], ids=lambda c: c["name"])
+def test_hosted_decide_policy_vectors(case):
+    if not case["accept"]:
+        with pytest.raises(ValidationError):
+            parse_edge_policy(case["body"])
+        return
+    policy = parse_edge_policy(case["body"])
+    assert (policy.fastpath_edge_hosted_decide is True) is case["hosted"]
+    assert (policy.async_settle.decide_route is True) is case["decide"]
+    assert canonical_edge_policy_bytes(policy).decode() == case["body"]
+
+
+def test_hosted_decide_policy_dormancy_and_current_vectors():
+    deployed = _rendered_rollout_env()
+    # The deployed stage: nodes answer hosted decide. The policy carries
+    # Python's decide support and the permission to answer.
+    assert deployed["TR_FASTPATH_EDGE_HOSTED_DECIDE"] == "on"
+    assert deployed["TR_ASYNC_SETTLE_DECIDE_ROUTE"] == "true"
+    staged = VECTORS.policy(VECTORS.fixture_settings(
+        fastpath_edge_hosted_decide=deployed["TR_FASTPATH_EDGE_HOSTED_DECIDE"],
+        async_settle_decide_route=deployed["TR_ASYNC_SETTLE_DECIDE_ROUTE"] == "true",
+    ))
+    assert staged.async_settle.decide_route is True
+    assert staged.fastpath_edge_hosted_decide is True
+    assert VECTORS.OUTPUT_HOSTED.read_text() == VECTORS.render_hosted()
+    # The committed pre-member body is the baseline, with production's
+    # decide setting on but the new switch off. No new bytes reach old nodes.
+    for decide in (False, True):
+        cfg = VECTORS.fixture_settings(fastpath_edge_hosted_decide="off", async_settle_decide_route=decide)
+        assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_hosted_decide_setting_default_and_environment(monkeypatch):
+    monkeypatch.delenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", raising=False)
+    assert Settings(_env_file=None).fastpath_edge_hosted_decide == "off"
+    for mode in ("off", "shadow", "on"):
+        monkeypatch.setenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", mode)
+        assert Settings(_env_file=None).fastpath_edge_hosted_decide == mode
+    for mode in ("true", "false", "preview", "ON"):
+        monkeypatch.setenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", mode)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)

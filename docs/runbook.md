@@ -5,6 +5,7 @@ monitor pages, find the matching section and follow the steps. Every entry
 came from a real incident; the linked commits are the receipts.
 
 Index:
+- [Ship a critical fix to the GCP control plane](design/ci-deploy-latency.md#emergency-gcp-control-plane-release)
 - [Router-core four-nines page fires](#router-core-page)
 - [Drain or disable one gateway region](#region-drain)
 - [Spanner or ClickHouse is degraded](#storage-degraded)
@@ -168,9 +169,11 @@ ClickHouse degraded:
    tr-clickhouse-operational-ingest` before blaming the poller's Spanner
    access. It is also what a control plane deployed BEFORE the VM poller
    reports: deploy `scripts/deploy/clickhouse_live_ingestion.sh` first,
-   confirm `SELECT body FROM tr_entities WHERE
-   kind='operational_outbox_heartbeat'` returns a row, then the control
-   plane.
+   confirm `SELECT body FROM tr_operational_outbox_heartbeat WHERE
+   id='spanner-poller'` (or, from an older poller, the legacy `tr_entities`
+   row with `kind='operational_outbox_heartbeat'`) returns a row, then the
+   control plane. The control plane judges whichever of the two rows was
+   committed more recently.
 3. Check all three ClickHouse replicas, disk capacity, and Keeper delay.
 4. Start `tr-clickhouse-operational-ingest.service`, then run
    `clickhouse.verify_spanner_delivery` and confirm no missing or mismatched
@@ -327,15 +330,57 @@ absorbed by the `wait-until --stable` step in the workflow.
 
 ## <a id="bot-doesnt-deploy"></a>Hourly price bot commits but TR catalog stays stale
 
-Should not happen after `65ceb7c` (2026-05-13). The bot now explicitly
-`gh workflow run deploy.yml` after pushing a snapshot diff.
+A bot commit on `main` with no `deploy.yml` run of its own is normal for a
+few hours. A snapshot push starts no deploy: the snapshot lives under `src/`,
+so the next rollout of `main` ships it. The refresh job's last step, "Deploy a
+price snapshot no rollout has carried", runs
+`scripts/deploy/price_snapshot_deploy.py` on every hourly run and dispatches
+`deploy.yml` with `track_main=true` once the oldest undelivered snapshot has
+waited four hours (counted from its commit's committer date) and no deploy run
+carries it. The dispatch therefore comes at the first refresh run that reaches
+its last step after those four hours. (From `65ceb7c`, 2026-05-13,
+until this rule, every snapshot push dispatched a rollout of its own.)
 
-If you see a bot commit on `main` but no corresponding `deploy.yml` run:
-1. Check the bot run's last step "Commit and push if changed" for the
-   `dispatched deploy.yml for new snapshot` log line.
-2. If missing, the workflow likely lost its `actions: write` permission
-   or the `gh` invocation failed silently. Inspect the workflow's
-   `permissions:` block.
+**Protective snapshots skip the four hours.** When the route history
+(`src/trusted_router/data/model_changes.jsonl`) gained, beyond the delivered
+release, a net removal of an endpoint or model (how a `routable: false` hold
+of any reason, or a dropped endpoint, shows up) or a retirement whose
+effective time has passed, the check dispatches on the first refresh run that
+reaches its last step, usually the run that published the hold. A snapshot
+that mixes a hold with price changes or new routes counts as protective;
+price-only snapshots, additions and re-admissions keep the four-hour rule, as
+does a range the check cannot classify (the compare omitted the history's
+patch). The fast path dispatches only when no deploy run of main's head
+exists (one dispatch per head still holds), no `deploy.yml` run on main is in
+flight (later protective snapshots coalesce into the next rollout instead of
+queueing a storm), and main's head has a green `ci.yml` run, the one
+`gate-on-ci` reads. The deploy's own CI gate, mutex, FIFO leases and bake
+rules are unchanged. Expected hold-to-live: about one rollout (1 to 1.5 h)
+after the hold reaches main, or one more rollout when another deploy is
+already in flight, instead of 3 to 7 h. Its `wait` lines say which condition
+held it (`coalesces into the next rollout`, `already had its one automatic
+deploy`, `no dispatch before CI is green`).
+
+If the deployed catalog stays stale for longer than that:
+1. Read that step's log in the latest `refresh-prices.yml` run. It prints the
+   decision and the reason. `wait` names what the snapshot waits for: it is
+   younger than the limit and not protective, or a deploy run that has not
+   completed carries it, or (protective) one of the fast path's conditions.
+   `dispatch` is followed by the `dispatched deploy.yml for a waiting
+   snapshot` log line.
+2. A failed step whose log says `stuck` means the snapshot is past the limit,
+   no unfinished deploy run carries it, and every deploy run of main's head
+   completed without becoming the delivered release (usually it failed or
+   someone cancelled it). The check dispatches once per main head, so it
+   starts no second rollout and fails every hour instead, which the
+   `deploy_dispatch` alert reports. Read that deploy run, then use the
+   fallback below. It also clears when a new commit lands on main: the new
+   head has no deploy run, so the check waits for its push run or dispatches.
+3. A failed step whose log says `unknown` means the check could not read an
+   answer from GitHub and decided nothing; the next hourly run asks again.
+4. A failed step after a `dispatch` decision means the `gh workflow run`
+   call itself failed. If that repeats, inspect the workflow's
+   `permissions:` block (`actions: write`).
 
 Fallback: manually dispatch with `gh workflow run deploy.yml -R Lore-Hex/quill-router`.
 
@@ -366,6 +411,16 @@ cloud, without changing it:
 ```bash
 bash scripts/deploy/deploy_mutex.sh status
 ```
+
+Workflows that wait for a lease (`TR_DEPLOY_WAIT_SECONDS` above 0) queue in the
+same journal and are admitted first come, first served across quill-router and
+quill-cloud-proxy ([design](design/deploy-fifo-admission.md)). `status` shows
+the `queue` list (tickets shortened). A silent waiter is skipped, not deleted;
+waiters are removed only when their owner run has completed, another waiter has
+watched them stay silent for 15 minutes, or their deadline passed a day ago, so
+a stuck waiter never needs manual cleanup. A damaged queue entry is ignored and
+never blocks a lease check, release or recovery. A queue ticket is not a
+reservation and never needs recovery.
 
 For a retained reservation, follow the [coordinator recovery procedure](design/two-cloud-rollouts.md#recovery).
 Verify the exact owner has stopped, outstanding cloud operations have completed,
@@ -577,7 +632,11 @@ Touchpoints, in order:
 4. `scripts/deploy/secrets.sh` — add `ensure_secret_from_env_file` for
    the new API key.
 5. `.github/workflows/refresh-prices.yml` — add the new
-   `<PROVIDER>_API_KEY` to the per-secret pull loop.
+   `<PROVIDER>_API_KEY` to the per-secret pull loop, and the secret's name to
+   `ci_prices_secret_ids` in `infra/ci_identities.tf` in the same pull request
+   (a test fails when the two differ). The refresh reads only the secrets
+   listed there. Run step 11 before merging: the post-merge Terraform apply
+   fails on a grant to a secret that does not exist yet.
 6. `enclave-go/internal/llm/byok.go`:
    - `directBaseURL(provider)` case for the upstream host
    - `providerNativeModelMaps` registration if native ids ≠ OR canonical
@@ -746,6 +805,17 @@ whitespace do not matter. Anything else (`disabled`, `false`, an empty value)
 refuses to start, so a misspelling is an error in front of you and the previous
 revision keeps serving, instead of a remediator that silently kept running.
 
+A pass that outlives `TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS` (15 s) answers
+202 with `"deadline_exceeded": true` and `"worker": "continuing"` (the worker
+thread finishes on its own and keeps the process's single-flight slot, so the
+next tick gets 429 "already in progress" and skips) or `"abandoned"` (it never
+started and was cancelled). One overrun logs
+`synthetic.remediator_deadline_exceeded` at WARNING; the third in a row in one
+process logs it at ERROR with `repeated=true`, which reaches Sentry. Each
+analytics read inside a pass is capped at
+`TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS` (5 s), so repeated overruns mean
+ClickHouse is unreachable or very slow; check the analytics cluster first.
+
 Until 2026-09-21 `off` covered only the in-process loop. Both AWS observers ran
 with it set and a scheduled pass still read about 309 MB from DSQL every two
 minutes. If a service runs a build older than that fix, `off` is not enough:
@@ -848,6 +918,7 @@ Worker-only pins (prefix `TR_SETTLE_OUTBOX_`):
 | `LEASE_SECONDS` | `30` |
 | `WORKER_CONCURRENCY` | `4` |
 | `CLAIM_BATCH` | `4` |
+| `WORKSPACE_SLOTS` | `2` |
 | `HEALTH_PUBLISH_INTERVAL_SECONDS` | `1` |
 | `STALL_SECONDS` | `26` |
 
@@ -859,6 +930,12 @@ or ClickHouse credentials are mounted. No analytics drains, auto-refill,
 shadows, startup harness, routing/edge publishers or synthetic starters run.
 **No purge or reaping runs on the worker.** The legacy scheduler retains its
 existing purge and limit-200 reaper, once per pass.
+
+The worker holds at most two rows of one workspace at a time. Their claims and
+done-marks overlap and their applies take turns, serving one workspace at about
+eight settles a second instead of six. `wait_seconds` on `async_drain.timing`
+is the time a row waited for its workspace's turn. Setting the pin to 1
+restores one row at a time.
 
 Completed scan/apply units service due publication of
 `settle_drain_control / fleet-v1`. The existing bounded snapshot includes all
@@ -888,8 +965,50 @@ each from when it falls due (`next_attempt_at`, at most 60 s after it was
 written). So one async, retried, parked or dead row more than 5 s old, or one
 intent more than 5 s past due, closes admission until it is resolved.
 `oldest_unresolved_age_seconds` still counts every row from its creation. If
-the read behind that recount fails (`async admission read failed
-operation=drain_grace`), the publisher publishes creation ages instead.
+the read behind that recount fails, the publisher publishes creation ages
+instead. The publisher runs only in the drain worker, whose output keeps no
+text from the publisher's module, so the failure line (`async admission read
+failed operation=drain_grace` in the code) ships as
+`logger=trusted_router.storage_gcp_async_admission level=WARNING
+exception_class=none`, at most once a minute per cause.
+
+One kind of parked row is the exception: a leased intent the fast path has
+not decided, parked with `last_error = 'fast path undecided'`
+(`async_drain.timing outcome=park_leased_undecided`). Its age is the fast
+path's time, hours after an owner crash, so the p50 and p95 leave it out until
+its park falls due (at most five minutes) and count it from then. A record
+with `p95_age_seconds` near zero, `oldest_unresolved_age_seconds` in the
+thousands and admission open is therefore expected while such a row waits; it
+is not a broken publisher. The row still counts in `backlog_count`,
+`sample_count` and `frozen_micro`. The drain parks a row this way only until
+it is three hours old (it then spends its attempts, toward `dead` and its
+alert), so the exception ends when the last such park falls due, between
+3 h and about 3 h 5 min. It is not applied at all when more than 100
+unresolved rows are between 5 s and about 3 h 5 min old: every age then
+counts, so a fast path deciding nothing for many requests closes admission.
+If the read behind this fails, the publisher publishes the ages without it.
+
+The worker's logs do not say why such a row waits. Its `settle outbox leased
+intent undecided ... why=...` warning ships from the worker as
+`logger=trusted_router.services.settle_outbox_apply level=WARNING
+exception_class=none`, with neither the row nor the reason, and a failed read
+(`operation=drain_leased_wait` in the code) ships as the same
+`logger=trusted_router.storage_gcp_async_admission` line as a failed grace
+read: the two cannot be told apart there.
+
+A reason reaches a log only when a router process asked the fast path, since
+a router's logs keep their text. There are two such cases. A router that
+settled a leased authorization inline, asked the fast path and got no
+decision wrote `fastpath pilot terminal undecided, left to the drain
+authorization_id=... why=...`: that line gives the authorization id and the
+reason (the row's key is that id with its intent kind). And the `leased
+intent undecided` warning keeps its text, `why=` included, when a router
+process applied the row (the scheduled drain route, or a settle the gateway
+sent in `sync` mode). A settle accepted in `async-v1` mode is neither: the
+router only stores the row, the worker is the first to ask the fast path, and
+no log carries the row's id or its reason. For such a row, and whenever the
+router lines are absent, read the fast-path owner's logs around the time of
+the park. With an id, read the row itself (`last_error`, `next_attempt_at`).
 
 The worker drains both NULL and async versions: an open
 reservation blocked by an accepted async sibling parks under protection; once
@@ -1066,9 +1185,9 @@ state; pending rows are in-flight or crash-orphaned and freeze their holds by
 design. Replayed settles (`already_settled`) never enqueue, so an empty table
 under replay-only traffic is normal.
 
-Verify there are no alert lines — in AXIOM, not Cloud Logging (app logs at
-or above `TR_AXIOM_LOG_LEVEL` ship to Axiom only; see Monitoring signals
-below): search the `trusted-router-logs` dataset for `"ALERT settle outbox"`.
+Verify there are no alert lines. Search Axiom's `trusted-router-logs` dataset
+for `"ALERT settle outbox"` (app logs at or above `TR_AXIOM_LOG_LEVEL` ship
+there; see Monitoring signals below for what Cloud Logging carries).
 Equivalent state-based check that needs no log access at all — dead rows are
 the alert-worthy terminal state:
 
@@ -1204,6 +1323,93 @@ Repairing `ALERT settle outbox activity repair expired` (the alert carries
 3. Confirm the row reached `done` and the request appears in the workspace's
    activity view.
 
+### <a id="key-usage-unbooked"></a>Key usage unbooked
+
+A settle books its amount twice: to the workspace's credit ledger and to the
+key's own usage counters (`tr_key_limit`, one row per shard). The app writes a
+key's counter row in the same transaction as the key, so a key with no counter
+row at any shard is a key record that reached storage some other way: legacy
+data, a cleanup script, or a direct write.
+
+**Alert `TR Settle: key usage unbooked`** (`infra/key_usage_alerts.tf`). A
+settle found a zero key hold with usage to book and no counter row for the key
+at any shard. It completed: the workspace was charged the usual amount, nothing
+was written to `tr_key_limit`, and one WARNING
+`metric=key_usage_unbooked_total value=1 key_hash=... shard=... actual_micro=... book_to_byok=...`
+was written after the commit. Money is correct. What is missing is the key's
+own usage count.
+
+The line has two forms, and the alert matches both. An API service writes it in
+full, with the key hash and the amount. The settle drain worker, which applies
+settles taken from the outbox, writes content-free lines only
+(`services/settle_drain_observability.py`), so there the same event reads
+`WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total logger=trusted_router.storage_gcp_authorize level=WARNING exception_class=none`:
+no key hash and no amount. Read the lines; `service_name` tells the two apart:
+
+```bash
+gcloud logging read 'resource.type="cloud_run_revision" AND textPayload:"WARNING trusted_router.storage_gcp_authorize metric=key_usage_unbooked_total "' \
+  --project=quill-cloud-proxy --freshness=2h --limit=50 \
+  --format='value(timestamp,resource.labels.service_name,textPayload)'
+```
+
+A worker line names no key by design. Its settle usually belongs to a request
+that finished in the seconds before the line; a retried, parked or re-armed
+row can be much older, and the worker's `async_drain.completed
+latency_seconds=... ref=...` line written next to it gives the row's age. List
+the keys whose requests finished at that time from request analytics, and read
+each one's counter rows with the `tr_key_limit` statement below. The key with
+no rows is the one.
+
+Then find out where the key came from before anything else. Every line is a
+key that serves traffic without the app having written it, so treat it as a
+possible unauthorized record until its origin is known. A key with only window
+limits and no counter rows also runs with those limits unenforced, and a
+configuration update of such a key fails (`configured tr_key_limit usage shard
+set is incomplete`), so the key is disabled or replaced, not edited.
+
+**Dead settle rows whose `last_error` starts `RuntimeError: key usage booking
+failed`.** The settle could book the key's usage at neither the recorded shard
+nor shard zero. Read the key's counters by primary-key prefix, with the
+`key_hash` the error names:
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
+  --sql="SELECT shard FROM tr_key_limit WHERE key_hash='<key_hash>'"
+```
+
+- **Rows at another shard.** The error is still raised on every build and the
+  row stays dead. This is manual review of the key's shard set; no re-arm
+  applies until its counters are repaired.
+- **No rows.** A build before the missing-counter fix raised here too, and its
+  rows went dead. A build with the fix completes such a settle and writes the
+  line above. Rows already dead stay dead; nothing re-arms them on its own.
+
+To re-arm a row of the second kind, after the fixed build serves every region
+and the settle drain worker, and after the key's origin is known:
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy \
+  --sql="UPDATE tr_settle_outbox SET status='pending', next_attempt_at=CURRENT_TIMESTAMP(),
+         lease_owner=NULL, leased_until=NULL, last_error=NULL
+         WHERE authorization_id='<authorization_id>' AND intent_kind='settle'
+         AND status='dead'
+         AND STARTS_WITH(last_error, 'RuntimeError: key usage booking failed reservation_id=')"
+```
+
+The `last_error` predicate scopes the re-arm to this cause, as the activity
+repair's does to its own. If the statement reports 0 rows updated, you have the
+wrong row or the wrong cause; do not widen the predicate to make it match. The
+replay charges the workspace the row's frozen amount once (the reservation
+claim gate refuses a second charge), and the worker writes its form of the
+unbooked line. Confirm the row reached `done`, and keep watching until it
+does. The statement leaves `attempts` where it was, at the maximum, so a row
+re-armed while another shard has counters, or on a build without the fix,
+fails once and is dead again. A dead row is unresolved exactly as a pending one
+is: async settle admission stays closed for every workspace until the row is
+resolved.
+
 Monitoring signals:
 
 App log routing is a trap here, so know it exactly. INFO settle-outbox lines
@@ -1212,12 +1418,16 @@ to Axiom via the scoped `trusted_router.*` package logger
 (`TR_AXIOM_LOG_LEVEL`, default INFO), so on-call can search for them there.
 `init_axiom()` lowers only the package logger and leaves root at uvicorn's
 WARNING. Third-party INFO still does not ship because it gates on root's
-WARNING. App records still never appear in Cloud Logging: once `init_axiom()`
-attaches the root Axiom handler, `logging.lastResort` stops mirroring app
-records to stderr. Search alerts and app INFO in Axiom
-(`TR_AXIOM_DATASET=trusted-router-logs`), not `gcloud logging`. Cloud Logging
-carries only platform request logs and uvicorn/unhandled-exception stderr
-tracebacks. Judge reap/drain health by state, never by log lines:
+WARNING. The same package records also reach Cloud Logging: the package
+logger owns a stderr console handler (`_configure_application_logging` in
+`main.py`), and Cloud Run keeps each line as `textPayload`, rendered
+`LEVEL logger message`. Search either place (`TR_AXIOM_DATASET=trusted-router-logs`
+in Axiom). The settle drain worker is the exception on both counts: it sets up
+no Axiom handler, and in Cloud Logging every record from a logger other than
+its own is rewritten to `logger=... level=... exception_class=...` before it is
+written, with a counted metric's name kept in front
+(`services/settle_drain_observability.py`). Judge reap/drain health by state,
+never by log lines:
 
 ```bash
 gcloud spanner databases execute-sql trusted-router \
@@ -1259,6 +1469,61 @@ gcloud scheduler jobs pause trusted-router-settle-outbox-drain \
 Find the previous pinned revision with `gcloud run revisions list`. Pending
 and dead rows left behind keep their holds frozen; they are safe and resolve on
 the next flip or via `release_approved`.
+
+### <a id="holds-released-without-a-terminal"></a>Holds released without a terminal
+
+Every gateway request ends in a settle or a refund. A hold with neither is
+released by the reaper at the reservation's expiry, two hours after the
+authorization, with nothing booked. Each one is nearly always a gateway exit
+that authorized and then sent no terminal. Until the release the customer's
+credit is locked: a small balance can be held whole by a handful of stranded
+requests, and its later requests are refused.
+
+The drain writes one WARNING line for each hold released, naming the counter
+and nothing else (no workspace, key, authorization or amount):
+
+`WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total `
+
+**Alert `TR Holds: released at expiry`** (`infra/hold_release_alerts.tf`)
+notifies at most once an hour while lines keep coming. The count of holds is
+the log-based metric `gateway_hold_release_expired`. Expect tens a week
+today; the policy notifies on them on purpose, since each is a hold a
+customer waited two hours for, and the count should fall to none as the
+gateway's exits are fixed.
+
+What is counted: holds given back with nothing booked. A stream that had
+started (heartbeats on its row) and then lost its gateway is ended by the
+reaper at its last heartbeat's snapshot and charged that snapshot; it is not
+counted here, and the reaper's own line says how many
+(`gateway.reaped ... snapshot_bookings=N`).
+
+What to do: find the gateway exit. The line names no customer on purpose, so
+start from the class of the released rows, an aggregate over the last hour by
+the reservation's terminal index (never a table read):
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
+  --sql="SELECT IFNULL(JSON_VALUE(a.payload,'\$.stage_d_reason'),'null') reason,
+         a.started_at IS NOT NULL started, COUNT(*) n
+         FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_terminal} r
+         JOIN tr_gateway_authorization a ON a.authorization_id = r.authorization_id
+         WHERE r.settled=true AND r.actual_micro=0
+           AND r.terminal_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)
+           AND a.finalization_outcome='refunded'
+           AND TIMESTAMP_DIFF(r.terminal_at, r.created_at, SECOND) >= 7000
+         GROUP BY 1,2"
+```
+
+`reason=ok` with `started=false` is a stream that died between its authorize
+and its provider's first byte (2026-11: a request rejected while it was being
+translated, after its authorize, with no refund). `not_streaming` is a request
+that does not stream; the other reasons say why a request was outside the
+heartbeat class (for example its service tier or its boot) and can be streams
+too. Then read the gateway's logs
+for requests that answered an error after `authorize` with no `refund` line,
+and fix the exit in quill-cloud-proxy. A burst of 20 or more in one pass
+also raises `ALERT gateway reaper burst`.
 
 ---
 
@@ -1850,3 +2115,26 @@ It works in pages of at most 1,000 rows, one transaction each, and logs a
 checkpoint after every page. Rerunning it is safe, and `--after <id>` resumes
 from a checkpoint. A row whose `created_at` does not parse, or names no instant
 representable in UTC, keeps a NULL `indexed_at` and is skipped.
+
+### Decide async settlement
+
+A router release from before decide async support answers 400 to a decide
+terminal envelope, on the async route and on the snapshot-sync retry alike.
+The enclave does not fall back to the ordinary settle after that answer, so
+the call fails and its hold waits for expiry. Three rules follow.
+
+To turn it on: set the config-as-code pin `TR_ASYNC_SETTLE_DECIDE_ROUTE=true`
+only once every router region already runs a release with decide async
+support. A region that runs such a release with the pin still off answers
+`sync_required` and takes the snapshot-sync retry at the frozen price, so the
+pin itself may roll out region by region.
+
+To turn it off: set the pin to `false`. Rows already accepted keep draining,
+and snapshot-sync retries keep their frozen price.
+
+To roll the router back past decide async support: first turn the pin off in
+every region, then wait until every decide call authorized before the pin
+went off has finished and until the pending decide rows have drained. The
+ticket's lifetime does not bound that wait: a call that outlives its ticket
+still presents it on the snapshot-sync retry. The drain worker's apply path does not read the route, so
+an older drain worker applies decide rows correctly; the limit is the router.

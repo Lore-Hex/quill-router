@@ -1,7 +1,23 @@
 from __future__ import annotations
 
-import functools
 import os
+
+# The per-test footprint recorder, opt-in (the Test map workflow's shards set
+# TR_TESTMAP_OUT). Imported before anything else so the application's
+# import-time reads and memoized functions are recorded; see the module.
+if os.environ.get("TR_TESTMAP_OUT"):
+    import scripts.ci.testmap_recorder  # noqa: F401
+
+    pytest_plugins = ["scripts.ci.testmap_recorder"]
+
+# In GitHub Actions, the session records its failed test IDs for the shadow
+# selection's comparison (scripts/ci/failure_record.py; ci.yml's test job
+# uploads the record whatever the outcome).
+if os.environ.get("GITHUB_ACTIONS") == "true" and os.environ.get("RUNNER_TEMP"):
+    pytest_plugins = [*globals().get("pytest_plugins", []), "scripts.ci.failure_record"]
+
+import functools
+import threading
 from collections.abc import Callable, Iterator
 
 import pytest
@@ -33,6 +49,9 @@ from tests.fixture_routes import (
     record_the_session_catalog,
     start_from_the_session_catalog,
 )
+
+# Fortanix's 2026-11-27 suspension: live-route tests opt in by name.
+from tests.fortanix_live import fortanix_route_live  # noqa: F401 - shared fixture
 from trusted_router import catalog_data, catalog_registry, post_commit
 from trusted_router.config import Settings
 from trusted_router.main import create_app
@@ -83,6 +102,29 @@ def optional_executor(monkeypatch: pytest.MonkeyPatch, reset_store: None):
     assert executor.in_flight == 0
 
 
+def _sentry_threads() -> dict[int | None, str]:
+    return {t.ident: t.name for t in threading.enumerate() if t.name.startswith("sentry")}
+
+
+@pytest.fixture(autouse=True)
+def no_sentry_thread_outlives_its_test() -> Iterator[None]:
+    """A Sentry SDK thread a test starts must be gone when the test ends.
+
+    The SDK's threads (sentry.monitor, the transport's BackgroundWorker) are
+    process-wide. One left running lands in whichever test the xdist worker
+    runs next: the async-settle oracle's execution guard rightly refuses any
+    pre-existing worker thread, so a leak here showed up there as unrelated,
+    order-dependent failures. Fail the test that started the thread instead.
+    A real client in a test should pass enable_backpressure_handling=False
+    (Client.close() only flags the monitor thread, which then sleeps for up to
+    its 10 s interval) and a transport that runs no worker, and close() it.
+    """
+    before = _sentry_threads()
+    yield
+    leaked = {ident: name for ident, name in _sentry_threads().items() if ident not in before}
+    assert not leaked, f"Sentry SDK thread(s) outlived the test: {sorted(leaked.values())}"
+
+
 @pytest.fixture(autouse=True)
 def lock_order_guard(request: pytest.FixtureRequest):
     """Check read-write transactions reaching the two instrumented funnels.
@@ -100,6 +142,20 @@ def lock_order_guard(request: pytest.FixtureRequest):
     lock_order.recorder.reset()
     yield
     lock_order.recorder.check(request.node.nodeid)
+
+
+@pytest.fixture(autouse=True)
+def clear_agent_cost_guide_caches() -> Iterator[None]:
+    """No guide context or expiry schedule may outlive a test's catalog inputs."""
+    from trusted_router import agent_cost_guides
+
+    caches = (agent_cost_guides._opencode_context, agent_cost_guides._gateway_cost_context,
+              agent_cost_guides._claude_code_context, agent_cost_guides._catalog_expiries)
+    for cache in caches:
+        cache.cache_clear()
+    yield
+    for cache in caches:
+        cache.cache_clear()
 
 
 @pytest.fixture(autouse=True)
@@ -161,6 +217,32 @@ def reset_analytics_status_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def fresh_routing_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Process-local routing hints (provider funding holds, affinity) never
+    outlive the test that created them."""
+    from trusted_router.routes.internal import gateway
+    from trusted_router.routing_state import RoutingState
+
+    monkeypatch.setattr(gateway, "ROUTING_STATE", RoutingState())
+
+
+@pytest.fixture(autouse=True)
+def offline_mail_domains() -> Iterator[None]:
+    """No test asks real DNS whether a domain takes mail: every domain has an
+    MX record, and the cache starts empty. Tests of the check itself install
+    their own lookup (tests/test_mail_domain.py)."""
+    from trusted_router.services import mail_domain
+
+    mail_domain.set_mail_domain_checker(
+        mail_domain.MailDomainChecker(
+            lambda _name, rdtype, _timeout: ("10 mx.mail.test.",) if rdtype == "MX" else (),
+        )
+    )
+    yield
+    mail_domain.set_mail_domain_checker(None)
+
+
+@pytest.fixture(autouse=True)
 def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
     """Pre-credit every workspace created during a test with starter credit.
 
@@ -203,7 +285,7 @@ def auto_credit_test_workspaces(monkeypatch: pytest.MonkeyPatch) -> None:
         if trial_credit_microdollars is None:
             self.credit_workspace_once(
                 ws.id,
-                # This is test execution budget, not the product's $0.30
+                # This is test execution budget, not the product's ordinary
                 # signup grant. Some billing tests reserve more than ten
                 # cents to exercise large-request and tool-cost paths.
                 10 * MICRODOLLARS_PER_DOLLAR,
@@ -229,6 +311,7 @@ def test_settings() -> Settings:
         github_client_secret=None,
         github_oauth_redirect_url=None,
         email_signup_enabled=True,
+        wallet_signup_enabled=True,
     )
 
 
@@ -302,12 +385,17 @@ def shadow_deadline_clock(monkeypatch):
 
 
 # Files that drive the settle handler and route through the 0.5 s handoff.
+# test_settle_drain_recovery.py and test_missing_key_usage.py enqueue through
+# test_async_settle_handler's call(); on main's run 43661558442 a slow shard
+# spent the handoff inside the outbox enqueue, before its transaction
+# callback, and the setup call answered 503.
 _SETTLE_HANDLER_BUDGET_FILES = frozenset({
     'test_async_settle_handler.py', 'test_async_settle_proof.py', 'test_async_settle_proof_faults.py',
+    'test_async_settle_tier_caps.py', 'test_settle_drain_recovery.py', 'test_missing_key_usage.py',
 })
 
 
-def _pin_settle_handler_budgets(monkeypatch):
+def _pin_settle_handler_budgets(monkeypatch, package='trusted_router'):
     """The settle handler's handoff budget (0.5 s async, 2 s sync) is spent
     only by time a test injects, never by runner load: CI run 39489912697 spent
     840 ms of a slow shard in one async handoff and answered 503.
@@ -322,14 +410,21 @@ def _pin_settle_handler_budgets(monkeypatch):
     the handler ran, and an invalid ticket answered 503 instead of 401. Here
     that deadline is lifted; test_the_route_deadline_answers_the_storage_503
     spends it on purpose.
+
+    package names the copy of the four modules to pin. The proof oracle's
+    protected-header differential pins both of its legs, the live modules and
+    their frozen-main copies: both legs' budgets read the fixed instant, and
+    neither route arms its loop deadline. Timing stamps stay on real clocks.
     """
+    import importlib
     import time
 
     import anyio
 
-    from trusted_router import storage_gcp_async_settle, storage_gcp_io
-    from trusted_router.routes import settlements
-    from trusted_router.services import async_settle_handler
+    names = ('services.async_settle_handler', 'routes.settlements',
+             'storage_gcp_async_settle', 'storage_gcp_io')
+    async_settle_handler, settlements, storage_gcp_async_settle, storage_gcp_io = (
+        importlib.import_module(f'{package}.{name}') for name in names)
 
     real_monotonic = time.monotonic
 
@@ -355,6 +450,12 @@ def _pin_settle_handler_budgets(monkeypatch):
             return getattr(anyio, name)
 
     monkeypatch.setattr(settlements, 'anyio', NoLoopDeadline())
+
+
+@pytest.fixture
+def pin_settle_handler_budgets():
+    """The budget pin above, for a test that runs a second copy of the settle path."""
+    return _pin_settle_handler_budgets
 
 
 @pytest.fixture
@@ -520,3 +621,14 @@ def leased_key_usage_reads_finish(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
         assert cache._wait_for_idle_reads(5.0), (
             "Leaked leased key usage read: background reader still in flight after 5 s at test teardown"
         )
+
+
+@pytest.fixture
+def previous_theme(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Render with the look the site had before the NYTE theme became the default."""
+    from trusted_router.brand_theme import brand_theme
+
+    monkeypatch.setenv("TR_BRAND_THEME", "trustedrouter")
+    brand_theme.cache_clear()
+    yield
+    brand_theme.cache_clear()

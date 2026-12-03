@@ -12,8 +12,9 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from urllib.parse import quote
 
 from cryptography.hazmat.primitives import serialization
@@ -29,20 +30,53 @@ from trusted_router.billing_snapshot import (
     canonical_hash,
     require_eligible,
 )
-from trusted_router.catalog_data import ModelEndpoint
+from trusted_router.catalog_data import PARASAIL_LIBERTY_2_0_MODEL_ID, ModelEndpoint
 from trusted_router.config import Settings, in_v2_cohort
 from trusted_router.detached_jws import TrustedKey, b64encode
+from trusted_router.model_aliases import (
+    ROUTER_MODEL_NAMESPACE,
+    canonical_router_model_id,
+    names_router_model,
+)
+from trusted_router.partner_billing import partner_billing_mode
+from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
+from trusted_router.provider_contracts import provider_model_has_private_price_tier_basis
+from trusted_router.speech import SPEECH_MODELS
 from trusted_router.storage_models import (
     GatewayAuthorization,
     SettleOutboxRow,
     generation_id_for_authorization,
 )
+from trusted_router.transcription import TRANSCRIPTION_MODELS
+from trusted_router.web_fetch import FETCH_MODEL_ID
+
+if TYPE_CHECKING:
+    from trusted_router.routes.internal.fastpath_async_ticket import EdgeTicketRequest
 
 CACHE_SECONDS = 5.0
-TIER_CAPS = {2: 25_000_000, 3: 100_000_000}
+# Admission thresholds on a workspace's unsettled async cost, in microdollars,
+# by trust tier. A tier with no entry is never admitted.
+TIER_CAPS = {1: 100_000, 2: 25_000_000, 3: 100_000_000}
+# Tiers whose threshold the pilot override may lower and never raise.
+PILOT_CAP_LOWERS_ONLY = frozenset({1})
 # Enclaves reject future-issued tickets without clock tolerance. Backdate the
 # whole window, preserving the 300s contract bound (240s remain at default TTL).
 TICKET_CLOCK_SKEW_ALLOWANCE_SECONDS = 60
+
+
+def admission_cap(tier: object, pilot_cap: int) -> int | None:
+    """The unsettled-cost threshold for a trust tier, or None when not admitted.
+
+    Every admission decision and every prediction of one takes its threshold
+    here. A nonzero pilot override replaces the threshold of tiers 2 and 3,
+    including with a larger value. For tier 1 it only ever lowers it.
+    """
+    if type(tier) is not int or tier not in TIER_CAPS:
+        return None
+    cap = TIER_CAPS[tier]
+    if not pilot_cap:
+        return cap
+    return min(cap, pilot_cap) if tier in PILOT_CAP_LOWERS_ONLY else pilot_cap
 
 
 @dataclass(frozen=True)
@@ -125,11 +159,12 @@ class AdmissionCache:
             self.evaluated_at[workspace_id] = now
             now = self.clock()
             value, health = cached[1], self.health
+            cap = admission_cap(value.tier, pilot_cap) if value is not None else None
             return bool(
                 0 <= now - cached[0] < CACHE_SECONDS
-                and value is not None and type(value.tier) is int and value.tier in TIER_CAPS
+                and value is not None and cap is not None
                 and type(value.pending_micro) is int and value.pending_micro >= 0
-                and value.pending_micro + queued_micro <= (pilot_cap or TIER_CAPS[value.tier])
+                and value.pending_micro + queued_micro <= cap
                 and health is not None and 0 <= now - health.observed_at < CACHE_SECONDS
                 and 0 <= health.p95_age_seconds <= 5
             )
@@ -300,6 +335,8 @@ def snapshot_projection(*, authorization: GatewayAuthorization, snapshot: Billin
     """Sign a validated detached DTO; caller has already frozen effective prices."""
     result: dict[str, Any] = {"async_eligible": False}
     try:
+        if requested.route_type == "decide" and not settings.async_settle_decide_route:
+            return result
         require_eligible(requested)
         # Missing authority facts must not be invented from defaults or routing.
         if (runtime is None or runtime.signer is None or runtime.epoch < 1
@@ -311,51 +348,253 @@ def snapshot_projection(*, authorization: GatewayAuthorization, snapshot: Billin
         # byte for byte (shape B): no ticket, no status URL. The enclave
         # binds async settlement only from async_eligible true. The edge
         # composes this answer for non-pilots from admission_workspaces, and
-        # for fast-path workspaces outside the overlap list (which
-        # async_settle_pilot_allows leaves out even with an empty pilot set)
-        # from admission_excluded_workspaces; pilots pass to Python, which
-        # checks their stored enclave region here
+        # from admission_excluded_workspaces for the workspaces
+        # async_settle_pilot_allows leaves out whatever the pilot set says:
+        # under the explicit list, the fast-path workspaces outside the
+        # overlap list; in all mode with no pilot set, the reserved list
+        # (fast-admission-widening.md section 9.1). Without edge tickets,
+        # pilots pass to Python (but for a request the edge leases itself
+        # under the policy's edge_leased), which checks their stored enclave
+        # region here
         # (docs/design/fast-admission-e2-g15-async.md sections 4.1 and 4.5).
+        # A request the pilot leased gets the same answer unless its
+        # workspace is on the overlap list: its settle goes through the
+        # lease (docs/design/fast-admission-widening.md section 9.1).
         if (not settings.async_settle_admission_enabled
-                or not settings.async_settle_pilot_allows(authorization.workspace_id)
+                or not settings.async_settle_admits_request(
+                    authorization.workspace_id, leased=authorization.fastpath_envelope is not None)
                 or not settings.async_settle_negotiation_region_allowed(authorization.region)):
             result.update(billing_snapshot=snapshot.model_dump(mode="json"), billing_snapshot_hash=digest)
             return result
-        eligible = bool(runtime.admission is not None
-                        and timing.eligible(runtime.admission, authorization.workspace_id,
-                                            settings.async_settle_pilot_cap_micro, projection=True))
-        issued = int(time.time()) if now is None else now
-        valid_from = issued - TICKET_CLOCK_SKEW_ALLOWANCE_SECONDS
-        signer = runtime.signer
-        claims = dict(
-            authorization_id=authorization.id,
-            generation_id=generation_id_for_authorization(authorization.id),
-            workspace_id=authorization.workspace_id, key_id=authorization.key_hash,
-            invocation_nonce=authorization.invocation_nonce, billing_authority="local",
-            journal_region=runtime.effective_journal_region, epoch=runtime.epoch, snapshot_version=1,
-            snapshot_hash=digest, route_type=requested.route_type, streamed=requested.streamed,
-            reservation_id=authorization.credit_reservation_id, settle_origin="typed",
-            async_eligible=eligible, iss=signer.trusted.iss, aud=signer.trusted.aud,
-            iat=valid_from, exp=valid_from + settings.async_settle_ticket_ttl_seconds,
+        eligible, ticket, status_url = sign_ticket(
+            authorization_id=authorization.id, workspace_id=authorization.workspace_id,
+            key_hash=authorization.key_hash, invocation_nonce=authorization.invocation_nonce,
+            reservation_id=authorization.credit_reservation_id, requested=requested,
+            digest=digest, runtime=runtime, settings=settings, now=now,
         )
-        ticket = signer.sign(claims, issued)
         result.update(billing_snapshot=snapshot.model_dump(mode="json"),
                       billing_snapshot_hash=digest, settlement_ticket=ticket,
                       async_eligible=eligible,
-                      settlement_status_url="/v1/settlements/" + quote(authorization.id + ".settle", safe=""))
+                      settlement_status_url=status_url)
     except Exception:
         return {"async_eligible": False}  # Never invalidate a committed hold.
     return result
 
 
+def sign_ticket(*, authorization_id: str, workspace_id: str, key_hash: str,
+                invocation_nonce: str | None, reservation_id: str, requested: Eligibility,
+                digest: str, runtime: Runtime, settings: Settings,
+                now: int | None = None) -> tuple[bool, str, str]:
+    """The shared admission answer and ticket claims for validated local facts."""
+    eligible = bool(runtime.admission is not None
+                    and timing.eligible(runtime.admission, workspace_id,
+                                        settings.async_settle_pilot_cap_micro, projection=True))
+    issued = int(time.time()) if now is None else now
+    valid_from = issued - TICKET_CLOCK_SKEW_ALLOWANCE_SECONDS
+    signer = runtime.signer
+    if signer is None:
+        raise ValueError("ticket authority")
+    claims = dict(
+        authorization_id=authorization_id,
+        generation_id=generation_id_for_authorization(authorization_id),
+        workspace_id=workspace_id, key_id=key_hash,
+        invocation_nonce=invocation_nonce, billing_authority="local",
+        journal_region=runtime.effective_journal_region, epoch=runtime.epoch, snapshot_version=1,
+        snapshot_hash=digest, route_type=requested.route_type, streamed=requested.streamed,
+        reservation_id=reservation_id, settle_origin="typed",
+        async_eligible=eligible, iss=signer.trusted.iss, aud=signer.trusted.aud,
+        iat=valid_from, exp=valid_from + settings.async_settle_ticket_ttl_seconds,
+    )
+    ticket = signer.sign(claims, issued)
+    return eligible, ticket, "/v1/settlements/" + quote(authorization_id + ".settle", safe="")
+
+
+def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime | None,
+                typed: bool, now: int | None = None) -> dict[str, Any]:
+    """Sign catalog-verified edge facts; failure never changes the edge's hold."""
+    started = time.monotonic()
+    reason, outcome, eligible_label = "error", "refused", "na"
+    refused: dict[str, Any] = {"async_eligible": False}
+    try:
+        if body.route_type == "decide" and not settings.async_settle_decide_route:
+            reason = "decide_route_off"
+            return refused
+        if not settings.fastpath_edge_async_ticket_allows(body.workspace_id):
+            reason = "workspace"
+            return refused
+        if not settings.async_settle_negotiation_region_allowed(body.region):
+            reason = "region"
+            return refused
+        if (runtime is None or runtime.signer is None or runtime.epoch < 1
+                or not runtime.effective_journal_region):
+            reason = "authority"
+            return refused
+        if not typed:
+            reason = "records"
+            return refused
+        issued = int(time.time()) if now is None else now
+        if abs(issued - body.priced_at) > 300:
+            reason = "price_instant"
+            return refused
+        from trusted_router.catalog import effective_endpoint, endpoint_for_id
+
+        endpoints = []
+        for endpoint_id in body.candidate_endpoint_ids:
+            endpoint = endpoint_for_id(endpoint_id)
+            if endpoint is None:
+                reason = "endpoint"
+                return refused
+            endpoints.append(endpoint)
+        at = datetime.fromtimestamp(body.priced_at, UTC)
+        effective = [effective_endpoint(endpoint, at=at) for endpoint in endpoints]
+        requested = Eligibility(route_type=body.route_type, streamed=body.streamed)
+        try:
+            # build_snapshot refuses an ineligible request first.
+            snapshot = build_snapshot(effective, requested)
+        except ValueError:
+            reason = "snapshot"
+            return refused
+        digest = canonical_hash(snapshot)
+        if digest != body.billing_snapshot_hash:
+            reason = "hash"
+            return refused
+        eligible, ticket, status_url = sign_ticket(
+            authorization_id=body.authorization_id, workspace_id=body.workspace_id,
+            key_hash=body.key_hash, invocation_nonce=body.invocation_nonce,
+            reservation_id=body.reservation_id, requested=requested, digest=digest,
+            runtime=runtime, settings=settings, now=now,
+        )
+        outcome, reason, eligible_label = "issued", "none", "yes" if eligible else "no"
+        return {"async_eligible": eligible, "settlement_ticket": ticket,
+                "settlement_status_url": status_url}
+    except Exception:
+        reason = "error"
+        return refused
+    finally:
+        timing.logger.info(
+            "metric=async_settle_edge_ticket outcome=%s reason=%s eligible=%s elapsed_ms=%d",
+            outcome, reason, eligible_label, int((time.monotonic() - started) * 1000),
+        )
+
+
 # The requested parameters an async-v1 authorize may name; any other makes
 # the answer async_eligible false only. The edge's authorize goldens carry
 # this set (scripts/fastpath/authorize_vectors.py, authorize_async_cases_v1.json).
+#
+# The second block (2026-11-15) completes the set with every capability name
+# the enclave's request validators report (enclave-go internal/adapter
+# chat_request.go endpointCapabilityFields and responses.go
+# responsesRequestedParameters): the enclave reports reasoning_effort as
+# "reasoning" and max_completion_tokens as "max_tokens", so a request that
+# set a reasoning effort was left out by the first block alone.
+#
+# A requested parameter chooses routes and never a price: the charge is the
+# selected endpoint's rates over the reported token counts, reasoning inside
+# output and cache reads and writes at their own rates, with or without the
+# parameter. What does carry its own price stays out by its own fact,
+# whatever parameters are named: a hosted web search or an orchestration
+# call authorizes under its own route type (route_type; the search's
+# planner call with a cost reservation besides, tool_cost), a service tier
+# besides default by service_tier, and image, audio or video input by
+# input_modalities. A name outside this set is one no adapter reports
+# today; it stays ineligible until it is added here and to the edge's copy.
 ORDINARY_PARAMETERS: frozenset[str] = frozenset({
     "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens",
     "stop", "seed", "frequency_penalty", "presence_penalty", "logit_bias",
     "logprobs", "top_logprobs", "response_format", "reasoning_effort", "stream",
+    "reasoning", "tools", "tool_choice", "parallel_tool_calls", "top_k", "top_a",
+    "min_p", "repetition_penalty", "prediction", "prompt_cache_key", "service_tier",
 })
+
+
+# The two prefixes names_program_model reads, for the edge's copy.
+PROGRAM_MODEL_PREFIXES: tuple[str, ...] = (ROUTER_MODEL_NAMESPACE, PARASAIL_LIBERTY_2_0_MODEL_ID)
+
+
+def names_program_model(model: str) -> bool:
+    """Whether a requested model string names a TrustedRouter program,
+    meta-router or private alias, or the partner model.
+
+    The synchronous settle prices such a request, routed on a chat route, by
+    the plain endpoint formula; async-v1 leaves it out all the same, as it
+    always has. Every catalog id of those is in the router's own namespace
+    (model_aliases.names_router_model, which authorize's native Batch rule
+    reads too, and which routing also accepts spelled nyte/); the partner
+    model's id is the one outside it. Each is a prefix, so a variant or dated
+    suffix that routing strips stays covered. An ordinary model of any
+    publisher, served by any provider, is not one. The edge mirrors this
+    (fastpath/internal/gwauth/async.go, namesProgramModel), held to it by the
+    authorize goldens' program_model_names.
+    """
+    canonical = canonical_router_model_id(model.strip().lower())
+    return names_router_model(canonical) or canonical.startswith(PARASAIL_LIBERTY_2_0_MODEL_ID)
+
+
+def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints: Iterable[ModelEndpoint],
+                    typed: bool, federated: bool) -> Eligibility:
+    """The requested facts of one authorization.
+
+    Each is read from what the synchronous settle itself reads to price a
+    request by anything but the plain endpoint formula
+    (routes/internal/gateway.py, _settle_gateway_authorization), so the two
+    cannot disagree about which authorization is ordinary:
+
+    usage_type, authority: the authorization's (a BYOK route, or a federated
+        or deferred settlement, is not ordinary local Credits).
+    app_markup, custom_markup, receipt_fee: the authorization's basis points;
+        a requested receipt counts even when its fee is zero.
+    custom_model, user_model: the authorization's creator ids, which
+        _authorized_user_model_pair and billing_pricing_snapshot read.
+    tool_cost: the authorization's additional cost reservation, or its model
+        being one the settle path meters as a tool or media request (Fetch,
+        transcription, speech).
+    video_cost: the authorization's video pricing snapshot.
+    native_batch: the authorization's native Batch eligibility.
+    partner: partner_billing_mode, the settle path's own classifier, over the
+        authorization's requested model and idempotency key and this
+        request's route; or a requested program or alias name
+        (names_program_model), which the contract has no fact of its own for.
+    polyphemus: a candidate that is the Polyphemus selector's endpoint.
+    private_tier_basis: a candidate whose provider reports its own price tier
+        basis, by the predicate _provider_price_tier_input_tokens reads.
+
+    tests/test_async_settle_settle_branches.py enumerates the settle path's
+    cost branches and holds each to its fact here.
+    """
+    candidates = list(endpoints)
+    # Decide returns one answer; stream only describes its internal native inference.
+    return Eligibility(
+        typed=typed, usage_type=authorization.usage_type.value,
+        authority="federated" if federated else authorization.settlement,
+        route_type=body.route_type, streamed=body.stream is True and body.route_type != "decide",
+        service_tier=body.service_tier,
+        app_markup=authorization.app_markup_basis_points,
+        custom_markup=authorization.custom_model_markup_basis_points,
+        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points,
+                        authorization.rampart_fee_basis_points or 0),
+        custom_model=bool(authorization.custom_model_id),
+        user_model=bool(authorization.user_provided_model_id),
+        tool_cost=(
+            bool(authorization.additional_cost_reservation_microdollars)
+            or authorization.model_id == FETCH_MODEL_ID
+            or authorization.model_id in TRANSCRIPTION_MODELS
+            or authorization.model_id in SPEECH_MODELS
+        ),
+        video_cost=authorization.video_pricing_snapshot is not None,
+        native_batch=authorization.native_batch_eligible,
+        partner=(
+            partner_billing_mode(
+                requested_model_id=authorization.requested_model_id, route_type=body.route_type,
+                idempotency_key=authorization.idempotency_key,
+            ) is not None
+            or any(names_program_model(name) for name in (body.model, *(body.models or ())))
+        ),
+        polyphemus=any(candidate.model_id == POLYPHEMUS_MODEL_ID for candidate in candidates),
+        private_tier_basis=any(
+            provider_model_has_private_price_tier_basis(candidate.provider, candidate.model_id)
+            for candidate in candidates
+        ),
+    )
 
 
 def has_authorize_feature_extras(body: Any, *, shadow_v2: bool = False) -> bool:
@@ -387,7 +626,10 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
                          settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids)
             and request.headers.getlist("X-TR-Settlement-Shadow-Policy") == ["shadow-v2"]
         )
-        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or body.route_type not in {"chat.completions", "responses"}:
+        supported_route = body.route_type in {"chat.completions", "responses"} or (
+            body.route_type == "decide" and settings.async_settle_decide_route
+        )
+        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or not supported_route:
             return {"async_eligible": False}
         # Recognizing the enclave's modality field must not expand the
         # text-only settlement optimization's previous eligibility boundary.
@@ -396,21 +638,8 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
         # Unknown adapter features must not silently acquire an exact total.
         if set(body.requested_parameters or ()) - ORDINARY_PARAMETERS:
             return {"async_eligible": False}
-        requested = Eligibility(
-            typed=typed, usage_type=authorization.usage_type.value,
-            authority="federated" if federated else authorization.settlement,
-            route_type=body.route_type, streamed=body.stream is True,
-            service_tier=body.service_tier,
-            app_markup=authorization.app_markup_basis_points,
-            custom_markup=authorization.custom_model_markup_basis_points,
-            receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points),
-            custom_model=bool(authorization.custom_model_id),
-            user_model=bool(authorization.user_provided_model_id),
-            tool_cost=bool(authorization.additional_cost_reservation_microdollars),
-            native_batch=authorization.native_batch_eligible,
-            # Only direct ordinary model names; aliases/programs require proof.
-            partner=not body.model.startswith(("openai/", "anthropic/")),
-        )
+        requested = requested_facts(body=body, authorization=authorization, endpoints=endpoints,
+                                    typed=typed, federated=federated)
         return projection(authorization=authorization,
                           endpoints=[effective_endpoint(e, at=effective_at) for e in endpoints],
                           requested=requested, settings=settings,

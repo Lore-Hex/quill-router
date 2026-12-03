@@ -25,9 +25,9 @@ to the newer push's run, but only when that run is ready to take over:
 Exit 0 to deploy BASE, 1 to skip. A diverged history (BASE no longer on
 main), a truncated file list or a failed compare exits 1: BASE may not be a
 state main ever had, so the newer run deploys instead. A waiting run counts
-as the successor only when it is a push run on main whose commit descends
-from BASE and is still on main (equal to or an ancestor of MAIN_SHA); a
-manual dispatch, a side-branch run or a rerun of a commit that a force-push
+as the successor only when it is a push or explicit track_main dispatch on
+main whose commit descends from BASE and is still on main (equal to or an
+ancestor of MAIN_SHA); a pinned manual dispatch, a side-branch run or a rerun of a commit that a force-push
 removed cannot advance main and must not make this run skip. A failed,
 timed-out or empty lookup of the waiting run, its lineage or its CI exits 0:
 the only safe reading of
@@ -40,6 +40,14 @@ The narrower check deploy.yml runs after the lease is held: exit 0 when BASE
 is still on main (the compare is `identical` or `ahead`), 1 otherwise or when
 unknown. Main is protected against force-pushes, but a lease wait lasts hours
 and this is the last point before production changes.
+
+    superseded_deploy.py --mode main-head --repo OWNER/NAME
+
+Prints main's head commit, the MAIN_SHA both checks above compare against,
+and exits 0; exits 1 with the reason on stderr when it cannot be read. The
+read goes through the same transient-error retry as every other lookup here,
+so one GitHub 502 no longer fails confirm-current-main or, worse,
+confirm-still-on-main after the lease is held.
 
     superseded_deploy.py --mode cancel-older --repo OWNER/NAME --base SHA
 
@@ -88,6 +96,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import re
 import subprocess
 import sys
 import time
@@ -106,6 +115,7 @@ DEPLOY_PATHS = (
     "uv.lock",
     ".github/workflows/deploy.yml",
     ".github/workflows/deploy-production.yml",
+    ".github/workflows/deploy-public-docs.yml",
 )
 
 # GitHub's compare API returns at most 300 files.
@@ -128,7 +138,7 @@ _DELIVERY_JOBS = frozenset({"deploy", "rollout-secondaries", "public-surface-com
 # deploy.yml's jobs outside the rollout: a run whose every job is one of these
 # is neither in the production queue nor rolling out. Every push run has its
 # own cancel-superseded job.
-_PREPARATION_JOBS = frozenset({"cancel-superseded", "gate-on-ci", "build-image"})
+_PREPARATION_JOBS = frozenset({"cancel-superseded", "gate-on-ci", "build-image", "scope"})
 # ci.yml's test matrix job is named "test (N)" for shard N.
 _TEST_SHARD_PREFIX = "test ("
 # After the last delivered rollout, cancel-older may cancel for this long
@@ -142,6 +152,22 @@ CANCEL_WINDOW_SECONDS = 4 * 3600
 CANCEL_DEADLINE_SECONDS: float = 8 * 60
 # The deadline's clock (patched in tests; subprocess keeps time.monotonic).
 _monotonic = time.monotonic
+# A read that GitHub answers with a transient server error runs again after
+# each of these waits: one 502 refused three release selections on 2026-11-18.
+# A retry needs time for its wait and a whole call before the deadline.
+GH_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0)
+# gh's stderr for a 500/502/503/504: `gh api` prints "Server Error (HTTP 502)",
+# other commands "HTTP 502: Bad Gateway (URL)". A 4xx never retries, rate
+# limits (403, 429) included, so nothing here hammers GitHub.
+# gh exits non-zero with "unexpected end of JSON input" when GitHub cuts a
+# response body short (seen 2026-11-25 right after a 504): a server fault too.
+_TRANSIENT_GH_ERROR = re.compile(
+    r"\bHTTP 50[0234]\b|Server Error|Bad Gateway|Service Unavailable|Gateway Timeout"
+    r"|unexpected end of JSON input"
+)
+_CLIENT_GH_ERROR = re.compile(r"\bHTTP 4\d\d\b|rate limit", re.IGNORECASE)
+# The retry's wait (patched in tests).
+_sleep = time.sleep
 
 
 def touches_deploy_paths(files: Iterable[str]) -> bool:
@@ -169,11 +195,28 @@ def may_deploy(compare: dict) -> bool:
     return files is not None and not touches_deploy_paths(files)
 
 
+def tracks_main(run: dict) -> bool:
+    """A main push or explicitly unpinned dispatch, never a legacy/manual pin.
+
+    deploy.yml derives this exact title from its boolean track_main input and
+    immutable SHA. The run-list API does not expose workflow-dispatch inputs.
+    Actor identity alone cannot distinguish automation from an intentional pin.
+    """
+
+    if run.get("headBranch") != MAIN_BRANCH:
+        return False
+    return run.get("event") == "push" or (
+        run.get("event") == "workflow_dispatch"
+        and bool(run.get("headSha"))
+        and run.get("displayTitle") == f"Deploy latest main {run['headSha']}"
+    )
+
+
 def pending_successor(runs: object, *, base: str) -> str | None:
-    """The head commit of the newest push run on main still waiting to start, from `gh run list` JSON.
+    """The head commit of the newest main-tracking run still waiting to start, from `gh run list` JSON.
 
     The listing includes the calling run itself; whatever status GitHub reports
-    for it, a run for BASE is never its own successor. A manual dispatch or a run
+    for it, a run for BASE is never its own successor. A pinned dispatch or a run
     on another branch cannot advance main, so it is not a successor either.
     """
 
@@ -182,12 +225,22 @@ def pending_successor(runs: object, *, base: str) -> str | None:
     for run in runs:  # newest first
         if not isinstance(run, dict) or run.get("status") not in _WAITING_RUN_STATUSES:
             continue
-        if run.get("event") != "push" or run.get("headBranch") != MAIN_BRANCH:
+        if not tracks_main(run):
             continue
         sha = run.get("headSha")
         if sha and sha != base:
             return str(sha)
     return None
+
+
+def gate_runs(runs: object) -> object:
+    """The push and dispatch runs of a `gh run list` listing, newest first: a
+    pull_request run checks a merge commit and skips the jobs its pull request
+    did not change, so it is no CI evidence for a commit on main."""
+
+    if not isinstance(runs, list):
+        return runs
+    return [run for run in runs if isinstance(run, dict) and run.get("event") in ("push", "workflow_dispatch")]
 
 
 def ci_green(runs: object) -> bool:
@@ -213,39 +266,83 @@ def _call_timeout(deadline: float | None) -> float | None:
     return min(GH_TIMEOUT_SECONDS, left) if left > 0 else None
 
 
-def _gh_json(args: list[str], deadline: float | None = None) -> object | None:
-    """One `gh` call parsed as JSON; None (with the reason on stderr) for any failure, including a timeout."""
+def _retry_transient(what: str, stderr: str, retries: int, deadline: float | None) -> bool:
+    """Whether a read that failed with STDERR after RETRIES retries runs again; waits first if so.
 
-    timeout = _call_timeout(deadline)
-    if timeout is None:
-        print(f"superseded_deploy: out of time before gh {args[0]}", file=sys.stderr)
+    Only a transient GitHub server error does, at most len(GH_RETRY_BACKOFF_SECONDS)
+    times, and only while the wait and a whole call fit before DEADLINE.
+    """
+
+    if (retries >= len(GH_RETRY_BACKOFF_SECONDS) or not _TRANSIENT_GH_ERROR.search(stderr)
+            or _CLIENT_GH_ERROR.search(stderr)):
+        return False
+    wait = GH_RETRY_BACKOFF_SECONDS[retries]
+    if deadline is not None and deadline - _monotonic() < wait + GH_TIMEOUT_SECONDS:
+        print(f"superseded_deploy: no time left to retry {what}", file=sys.stderr)
+        return False
+    print(f"superseded_deploy: retrying {what} in {wait:g} s (retry {retries + 1})", file=sys.stderr)
+    _sleep(wait)
+    return True
+
+
+def _gh_json(args: list[str], deadline: float | None = None) -> object | None:
+    """One `gh` read parsed as JSON; None (with the reason on stderr) for any failure, including a timeout.
+
+    Every caller passes a read (a GET), so a transient GitHub server error is
+    asked again (_retry_transient); nothing else is.
+    """
+
+    retries = 0
+    while True:
+        timeout = _call_timeout(deadline)
+        if timeout is None:
+            print(f"superseded_deploy: out of time before gh {args[0]}", file=sys.stderr)
+            return None
+        try:
+            result = subprocess.run(  # noqa: S603 - fixed gh invocation; arguments are commit SHAs and names
+                ["gh", *args],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"superseded_deploy: gh {args[0]} timed out after {timeout} s", file=sys.stderr)
+            return None
+        except OSError as exc:
+            print(f"superseded_deploy: cannot run gh: {exc}", file=sys.stderr)
+            return None
+        if result.returncode != 0:
+            print(f"superseded_deploy: gh {args[0]} failed: {result.stderr.strip()[:300]}", file=sys.stderr)
+            if _retry_transient(f"gh {args[0]}", result.stderr, retries, deadline):
+                retries += 1
+                continue
+            return None
+        try:
+            return json.loads(result.stdout)
+        except json.JSONDecodeError:
+            print(f"superseded_deploy: gh {args[0]} answered with something other than JSON", file=sys.stderr)
+            return None
+
+
+_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def main_head(repo: str) -> str | None:
+    """Main's head commit SHA, or None (with the reason on stderr) when it cannot be read."""
+
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{MAIN_BRANCH}"])
+    target = ref.get("object") if isinstance(ref, dict) else None
+    sha = target.get("sha") if isinstance(target, dict) else None
+    if not isinstance(sha, str) or not _COMMIT_SHA.fullmatch(sha):
+        if ref is not None:
+            print(f"superseded_deploy: {MAIN_BRANCH} ref answered without a commit SHA", file=sys.stderr)
         return None
-    try:
-        result = subprocess.run(  # noqa: S603 - fixed gh invocation; arguments are commit SHAs and names
-            ["gh", *args],  # noqa: S607
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        print(f"superseded_deploy: gh {args[0]} timed out after {timeout} s", file=sys.stderr)
-        return None
-    except OSError as exc:
-        print(f"superseded_deploy: cannot run gh: {exc}", file=sys.stderr)
-        return None
-    if result.returncode != 0:
-        print(f"superseded_deploy: gh {args[0]} failed: {result.stderr.strip()[:300]}", file=sys.stderr)
-        return None
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError:
-        print(f"superseded_deploy: gh {args[0]} answered with something other than JSON", file=sys.stderr)
-        return None
+    return sha
 
 
 def successor_ready(repo: str, base: str, head: str) -> tuple[bool, str]:
-    """Whether a waiting push run on main can deploy at once, and why.
+    """Whether a main-tracking run can deploy at once, and why.
 
     Its commit must descend from BASE and still be on main (equal to or an
     ancestor of HEAD, main's head as observed by the caller), and its CI run
@@ -253,11 +350,11 @@ def successor_ready(repo: str, base: str, head: str) -> tuple[bool, str]:
     """
 
     runs = _gh_json(["run", "list", "--repo", repo, "--workflow", DEPLOY_WORKFLOW, "--limit", "100",
-                     "--json", "databaseId,status,conclusion,headSha,headBranch,event"])
+                     "--json", "databaseId,status,conclusion,headSha,headBranch,event,displayTitle"])
     if not isinstance(runs, list):
         return False, "deploy queue is unknown"
     for run in runs:
-        if not isinstance(run, dict) or run.get("event") != "push" or run.get("headBranch") != MAIN_BRANCH:
+        if not isinstance(run, dict) or not tracks_main(run):
             continue
         successor = run.get("headSha")
         if not successor or successor == base or not run.get("databaseId"):
@@ -272,8 +369,8 @@ def successor_ready(repo: str, base: str, head: str) -> tuple[bool, str]:
         if not base_on_main(_gh_json(["api", f"repos/{repo}/compare/{successor}...{head}"])):
             continue
         ci = _gh_json(["run", "list", "--repo", repo, "--workflow", CI_WORKFLOW, "--commit", successor,
-                       "--limit", "1", "--json", "status,conclusion"])
-        if not ci_green(ci):
+                       "--json", "status,conclusion,event"])
+        if not ci_green(gate_runs(ci)):
             continue
         details = _gh_json(["run", "view", str(run["databaseId"]), "--repo", repo, "--json", "jobs"])
         if not isinstance(details, dict) or not isinstance(details.get("jobs"), list):
@@ -462,10 +559,20 @@ def cancel_older(repo: str, this: str, now: float) -> list[str]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True)
-    parser.add_argument("--base", required=True)
+    parser.add_argument("--base")
     parser.add_argument("--head")
-    parser.add_argument("--mode", choices=("supersede", "ancestry", "cancel-older"), default="supersede")
+    parser.add_argument(
+        "--mode", choices=("supersede", "ancestry", "cancel-older", "main-head"), default="supersede"
+    )
     args = parser.parse_args(argv)
+    if args.mode == "main-head":
+        head = main_head(args.repo)
+        if head is None:
+            return 1
+        print(head)
+        return 0
+    if not args.base:
+        parser.error("--base is required for every mode but --mode main-head")
     if args.mode == "cancel-older":
         try:
             cancelled = cancel_older(args.repo, args.base, time.time())

@@ -5,6 +5,31 @@ from nyte_v2 import index_panel, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_proof_of_geography_ad_destination(self):
+        from html.parser import HTMLParser
+
+        class Elements(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                tags.setdefault(tag, []).append(dict(attrs))
+
+        tags = {}
+        Elements().feed(render_nyte("proofofgeography"))
+        url = "https://nytex.com/proofofgeography"
+        self.assertIn({"rel": "canonical", "href": url}, tags["link"])
+        self.assertIn({"property": "og:url", "content": url}, tags["meta"])
+        frame, = tags["iframe"]
+        self.assertEqual(frame["src"], "https://proofofgeography.com/")
+        self.assertEqual(frame["referrerpolicy"], "no-referrer")
+        self.assertTrue(frame["title"])
+        links = {a.get("href") for a in tags["a"]}
+        self.assertIn(frame["src"], links)
+        self.assertIn(frame["src"] + "paper.pdf", links)
+        guide, = [a for a in tags["a"] if a.get("data-cta") == "pog_start_constellation"]
+        self.assertEqual(guide["href"], "https://github.com/jperla/proof-of-geography/blob/main/docs/DEPLOY_24_NODES.md")
+        self.assertIn("#agent-setup", links)
+        self.assertTrue(any(b.get("aria-label") == "Copy agent prompt" for b in tags["button"]))
+        self.assertTrue(any(s.get("class") == "v3-band" and s.get("aria-hidden") == "true" for s in tags["svg"]))
+
     def test_evidence_script_is_scoped_to_nyte_release(self):
         import tempfile
         from pathlib import Path
@@ -35,7 +60,8 @@ class NyteV2Tests(unittest.TestCase):
             self.assertIn('name="website"', page)
             self.assertIn('action="https://trustedrouter.com/token-exchange/brief"', page)
             self.assertEqual(page.count('id="m-deck"'), 1)
-            self.assertEqual(page.count('href="/#deck"'), 1)
+            # Market menu and footer.
+            self.assertEqual(page.count('href="/#deck"'), 2)
             self.assertNotIn('Send the deck', page)
         self.assertEqual(render_nyte('sup').count('href="/providers">Get the provider deck</a>'), 2)
 
@@ -72,7 +98,12 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('Illustrative', panel)
         self.assertEqual(panel.count('class="idx-change '), 5)
         for quote in data['QUOTES'].values():
-            self.assertIn(f'{quote["change_7d"]:+.1f}% 7d', panel)
+            change = quote["change_7d"]
+            # A move within +/-0.05 renders unsigned, as "0.0%", with class "flat".
+            label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
+            self.assertIn(f'{label} 7d', panel)
+            if abs(change) <= 0.05:
+                self.assertIn('idx-change flat', panel)
         self.assertIn('idx-change up', panel)
         self.assertIn('idx-change down', panel)
         page = render_nyte('sup')
@@ -140,7 +171,7 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('footer-product-links', page)
         for label in ('Media kit', 'Privacy', 'Terms', 'Exchange overview'):
             self.assertIn('>' + label + '</a>', page)
-        self.assertIn('aria-label="Exchange markets"', page)
+        self.assertNotIn('aria-label="Exchange markets"', page)
         self.assertIn('Email us', page)
         self.assertNotIn('autoplay', page)
 
@@ -176,52 +207,73 @@ class NavigationRegistryTests(unittest.TestCase):
     def test_registry_navigation_on_every_shell_page(self):
         import re
 
-        from nyte_v2 import GROUPS, PAGES
+        from nyte_v2 import FOOTER_GROUPS, HEADER_MENUS, MENU_EXTRAS, PAGES
         from token_index_page import render_token_index
+
+        def routes(group):
+            listed = []
+            for key, p in PAGES.items():
+                if p.get("group") == group and p["label"]:
+                    listed += [extra["route"] for before, extra in MENU_EXTRAS.get(group, ()) if before == key]
+                    listed.append(p["route"])
+            return listed
 
         for key, entry in PAGES.items():
             if entry.get("builder") in {"press", "anchor"}:
                 continue
             page = render_token_index() if key == "index" else render_nyte(key)
             nav = re.search(r'<nav class="nav".*?</nav>', page, re.S).group()
-            for group in GROUPS:
-                panel = re.search(r'id="nav-' + group + r'">(.*?)</div>', nav, re.S).group(1)
-                expected = [p["route"] for p in PAGES.values() if p.get("group") == group and p["label"]]
-                self.assertEqual(re.findall(r'<a href="([^"]+)"', panel), expected)
-            self.assertNotIn('data-nav=', nav)
+            # Header menus: Products (buy) and Market (exchange); sell pages live in the footer.
+            for group in HEADER_MENUS:
+                items = re.search(r'id="nav-' + group + r'"><div class="wrap"><div class="nav-items">(.*?)</div>', nav, re.S).group(1)
+                self.assertEqual([h.split('?', 1)[0] for h in re.findall(r'<a href="([^"]+)"', items)], routes(group))
+            for sell in (p["route"] for p in PAGES.values() if p.get("group") == "sell"):
+                self.assertNotIn(f'href="{sell}"', nav)
             self.assertNotIn('href="/media-kit"', nav)
+            self.assertEqual(nav.count('aria-expanded="false"'), 2)
+            self.assertEqual(nav.count('class="nav-prompt"'), 1)
             self.assertIn('href="/media-kit">Media kit</a>', page)
             footer = re.search(r'<footer\b[^>]*>.*?</footer>', page, re.S).group()
-            self.assertEqual(footer.count('href="https://letsencrypt.ai/">Let\'s Encrypt AI</a>'), 1)
-            # Bottom row: legal links only. TrustedRouter's related sites sit under "Powered by".
+            columns = re.findall(r'<div class="footer-col"[^>]*><h2>([^<]+)</h2>(.*?)</div>', footer, re.S)
+            self.assertEqual([label for label, _ in columns], list(FOOTER_GROUPS.values()) + ["Trust"])
+            for (_, links), group in zip(columns[:len(FOOTER_GROUPS)], FOOTER_GROUPS, strict=True):
+                hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a href="([^"]+)"', links)]
+                self.assertEqual(hrefs[:len(routes(group))], routes(group))
+            self.assertEqual(footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>'), 1)
+            self.assertNotIn('letsencrypt.ai', footer)
             legal = re.search(r'<div class="legal">(.*?)</div>', footer, re.S).group(1)
             labels = re.findall(r'>([^<>]+)</a>', legal)
-            self.assertEqual(labels, (['Trust center'] if key == 'providers' else []) + ['Media kit', 'Privacy', 'Terms'])
-            related = re.search(r'<nav class="footer-related" aria-label="More from TrustedRouter">(.*?)</nav>', footer, re.S).group(1)
-            # Outbound TrustedRouter links carry campaign parameters; compare without them.
-            self.assertEqual([(href.split('?', 1)[0], text) for href, text in
-                              re.findall(r'<a href="([^"]+)">([^<]+)</a>', related)], [
-                ('https://trustedrouter.com/token-exchange', 'Exchange overview'),
-                ('https://letsencrypt.ai/', "Let's Encrypt AI"),
-            ])
-            self.assertLess(footer.index('Powered by'), footer.index('class="footer-related"'))
-            self.assertEqual(nav.count('aria-expanded="false"'), 3)
+            self.assertEqual(labels, (['Trust center'] if key in ('providers', 'badge') else []) + ['Media kit', 'Privacy', 'Terms'])
+            # Sister TrustedRouter sites sit in the columns they belong to; the credit sits under the name.
+            column = dict(columns)
+            self.assertIn('href="https://trustedrouter.com/token-exchange?', column["Market"])
+            self.assertIn('>Exchange overview</a>', column["Market"])
+            self.assertIn('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>', column["Trust"])
+            self.assertNotIn('footer-related', footer)
+            credit = re.search(r'<p class="footer-credit">(.*?)</p>', footer, re.S).group(1)
+            self.assertIn('Powered by <a href="https://trustedrouter.com/?', credit)
+            self.assertLess(footer.index('class="footer-credit"'), footer.index('class="footer-links"'))
 
     def test_added_page_gets_automatic_date_without_changing_test_lists(self):
         import re
         from unittest.mock import patch
 
-        from nyte_v2 import PAGES, render_nav
+        from nyte_v2 import PAGES, render_footer_links, render_nav
 
-        sample = {"route": "/sample", "label": "Sample", "group": "sell",
+        sample = {"route": "/sample", "label": "Sample", "group": "buy",
                   "menu_description": "Sample description"}
         with patch.dict(PAGES, {"sample": sample}), patch('nyte_v2.page_added', return_value='2026-10-20'):
             nav = render_nav()
-            panel = re.search(r'id="nav-sell">(.*?)</div>', nav, re.S).group(1)
-            self.assertEqual(panel.count('href="/sample"'), 1)
-            item = re.search(r'<a href="/sample".*?</a>', panel).group()
+            self.assertEqual(nav.count('href="/sample"'), 1)
+            item = re.search(r'<a href="/sample".*?</a>', nav).group()
             self.assertIn('data-added="2026-10-20"', item)
             self.assertIn('class="tag cc" hidden>NEW', item)
+            self.assertEqual(render_footer_links().count('href="/sample"'), 1)
+        # A new sell page is listed in the footer, not the header.
+        with patch.dict(PAGES, {"sample": {**sample, "group": "sell"}}):
+            self.assertNotIn('href="/sample"', render_nav())
+            self.assertEqual(render_footer_links().count('href="/sample"'), 1)
+
 
     def test_creation_date_uses_real_history(self):
         import os
@@ -310,9 +362,9 @@ class NavigationRegistryTests(unittest.TestCase):
 
         for market in nyte_markets():
             page = render_nyte(market=market)
-            self.assertIn(f'<link rel="canonical" href="https://{market["domain"]}/">', page)
+            self.assertIn(f'<link rel="canonical" href="https://{market.get("canonical_domain", market["domain"])}/">', page)
             self.assertIn(f'<span class="brand-place">{market.get("logo_place", market["region"])}</span>', page)
-            self.assertIn(f'<span>{market["name"]}<small>', page)
+            self.assertIn(f'<span>{market["name"]}</span></div><p class="footer-credit">', page)
             self.assertIn(f'href="https://{market["domain"]}/" aria-current="page"', page)
             self.assertIn(f'utm_source={market["domain"]}', page)
             self.assertIn(f'exchange_market={market["slug"]}', page)
@@ -323,6 +375,23 @@ class NavigationRegistryTests(unittest.TestCase):
             self.assertNotIn('by NYTE', page)
             for card in market["workloads"]:
                 self.assertIn(f'<h3>{card["title"]}</h3>', page)
+
+    def test_new_york_pages_link_no_other_market(self):
+        from nyte_v2 import PAGES, load_markets, nyte_markets
+
+        others = [m["domain"] for m in load_markets() if m["slug"] != "new-york"]
+        for page, entry in PAGES.items():
+            if "title" not in entry or "builder" in entry:
+                continue  # Rendered outside this shell; the build check covers it.
+            with self.subTest(page=page):
+                rendered = render_nyte(page)
+                self.assertNotIn('class="market-links"', rendered)
+                self.assertNotIn('footer-markets', rendered)
+                for domain in others:
+                    self.assertNotIn(f'href="https://{domain}', rendered)
+        # City home pages keep their own footer rail until their domains move.
+        for market in nyte_markets():
+            self.assertIn('aria-label="Exchange markets"', render_nyte(market=market))
 
     def test_shared_pages_keep_the_visiting_city_name(self):
         from nyte_v2 import nyte_markets

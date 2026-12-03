@@ -4,9 +4,18 @@
 Developers and coding agents should use that guide to preserve the approved
 shared design, regional copy, evidence scope and social-image process.
 
-Static enterprise acquisition sites for 13 markets and 30 owned domains.
+Static enterprise acquisition sites for 13 markets and 31 owned domains.
 The global site is **thetokenexchange.com**; New York is **nytokenexchange.com**.
-`markets.json` is the source of truth for canonical hosts, aliases and local copy.
+`nytex.com` and `www.nytex.com` temporarily redirect (302) to New York, preserving
+the request path and query string. DNS remains in `exchange-nytex-com`;
+retain the Google verification TXT and certificate authorization CNAME there.
+The ad destination `https://nytex.com/proofofgeography` is an exact-path exception:
+the alias directly serves the NYTE page object and keeps campaign parameters.
+Its embedded map runs on proofofgeography.com so the signed registry, verifier,
+and opt-in latency probes use their original origin. Publish both the extensionless
+and HTML objects before enabling the URL map rule. No other alias path changes.
+New York continues serving from `nytokenexchange.com`; its HTML canonical tags and sitemap URLs use `nytex.com`. This is a search preference, not a guarantee that Google selects the redirecting domain.
+`markets.json` separates the serving `domain`, optional search `canonical_domain`, and `temporary_aliases` from ordinary permanent aliases.
 Its `scope` field records a city, region or global audience. The header market
 picker and footer share one ordered directory and highlight the current market.
 
@@ -20,6 +29,9 @@ picker and footer share one ordered directory and highlight the current market.
   unrelated matchers through `scripts/deploy/service_surface_url_map.py`.
 - One canonical root per market; alternate names and `www` redirect permanently,
   retaining query parameters. Canonical URLs, sitemaps and OG images are generated.
+- A market with `forward_to` (every market but New York and Global) keeps its
+  certificates and host rules, but its domain, aliases and `www` names 301 to that
+  domain, keeping path and query.
 - Buyers request the brochure on the page. The form posts to TrustedRouter's existing
   email-gated `/token-exchange/brief` action, which accepts the canonical exchange
   origins; submitted email addresses are never stored in browser analytics.
@@ -179,8 +191,9 @@ The separate card panel below uses the authoritative discounted quote and fixed
 
 The call wizard never submits contact fields to TrustedRouter or writes request data to browser storage. Card checkout submits only grade, lots and explicit terms acceptance.
 Only step, unit, grade and the allowlisted facility ID are written to page history. Contact details and the
-request summary go directly to Calendly's iframe/link prefill, without its widget
-script. Without JavaScript, the offer, editable model/provider text fields and
+request summary go directly to Calendly only when the visitor continues to scheduling;
+opening or reloading a step URL does not load the iframe. The embed uses Calendly's
+default cookie banner settings and no widget script. Without JavaScript, the offer, editable model/provider text fields and
 direct booking link remain available; the start month is optional. With JavaScript,
 it defaults to next month in local time and remains editable. At 1000 px and below, CSS
 places the wizard before the brand panel; the DOM retains the introduction and
@@ -474,7 +487,7 @@ preconditions above. These local changes do not authorize publishing.
 `https://nytokenexchange.com/media-kit` (also `/media-kit.html`) is the public
 press resource. `press.json` is the shared source for page copy and the TXT/JSON
 fact sheets. `press.py` builds a deterministic ZIP from an explicit public-asset
-allowlist. The only PDFs are the public Brand Guidelines V1 and six logo exports;
+allowlist. The only PDFs are the public Brand Guidelines V1 and seven logo exports;
 private commercial decks, internal prompts, the draft review manual and the large demo MP4 are excluded.
 The video remains available separately at its existing public URL.
 
@@ -486,6 +499,10 @@ lockup pairs the globe with NYTE. The cream stacked-name export is shown on ink;
 the other ink exports are shown on light backgrounds. Do not regenerate these
 outlines with the historical Arial exporter or recolor them. The old October
 assets remain in source for compatibility but are absent from the new kit.
+The first card pairs the globe with the full NY Token Exchange name. Its separate
+`nyte-full-name-logo` SVG/PNG/PDF exports compose the supplied globe and one-line
+name paths unchanged; `export_full_name_logo.py` regenerates only these combined
+exports using librsvg, without fonts or edits to the six original designs.
 Four supplied campaign PNGs and the public brand guide are in `press-assets/`.
 The marketplace campaign artwork is the new social card. The homepage capture
 and video still retain their dated illustrative labels. Other sites' shared
@@ -542,8 +559,9 @@ pages in its sitemap, avoiding duplicate canonicals.
 Keep `.html` aliases for older links. Extensionless objects require `text/html`.
 
 `member_badges.py` generates two script-free SVGs in `assets/badges`: light and
-dark lock-based “Privacy Secured · Confidential AI” seals. There is no provider
-badge or role selector. NYTE requires confidential AI routes (owner-confirmed
+dark lock-based “Privacy Secured · Confidential AI” seals. There is no separate
+provider badge or role selector; a supplier may show the same seal only when it
+links to that supplier's evidence page (next section). NYTE requires confidential AI routes (owner-confirmed
 product requirement); this is not an optional buyer tier. Enterprise buyers display
 the seal to customers on NYTE-powered AI features or clearly scoped trust centers.
 The linked page documents the required attested gateway, confidential routing floor,
@@ -563,6 +581,50 @@ unpublished changes, apply only the buyer badge placement and demo to freshly do
 HTML, preserving existing CSS/JS versions and all other content. Back up each
 target, verify that removing the inserted line restores its original bytes,
 and publish with the observed generation precondition to reject concurrent edits.
+
+### Supplier evidence pages (`/verified/<provider>`)
+
+A supplier that NYTE has verified may display the seal on its own site, linked to
+`https://nytokenexchange.com/verified/<provider>` instead of `/badge`. The first is
+Maple (`verified-maple.html`); `VERIFIED_PROVIDERS` in `build.py` lists them all.
+
+The page does the check in the visitor's browser (`verified.js`, served unminified so
+it can be read): it requests a fresh attestation document from the provider's AWS
+Nitro enclave with a random nonce, verifies the COSE signature and the certificate
+chain to the pinned AWS Nitro root, then compares PCR0 with two public records: the
+provider's own published approval and the build NYTE reproduced
+(`enclave-go/maple-transport/verified-release.json` in quill-cloud-proxy). It reports
+one of: verified; newer release under NYTE review (matches the provider's approval,
+not yet reproduced); not verified; or incomplete. Maple ships often, so the review
+state is expected and must stay truthful.
+
+A second panel checks the path through NYTE. It fetches the gateway's Google
+Confidential Space token from `api.trustedrouter.com/attestation`, verifies the RS256
+signature against Google's published keys, requires a production image with debugging
+off, requires the image digest and the full image name to be in
+`trust/gcp-release.json` (a tag alone is not evidence of a source commit), then reads the Maple
+fingerprint from that release's own commit of `verified-release.json` and compares it
+with the enclave's live PCR0. It says either that the gateway accepts the running
+enclave or that it is holding traffic back. It covers the GCP plane only, and one
+gateway instance per visit. Every request is a GET that carries nothing about the
+visitor; the page itself loads the site's usual analytics script.
+
+`verify-verified.cjs` replays a recorded real document (`verified-fixture.json`,
+never published) with the browser clock set to when it was recorded, so signature
+checks run for real offline. It covers every verdict and rejects a replay, an
+expired chain, an altered measurement, an altered signature, a forged root and a
+leaf certificate re-keyed by an attacker. Gateway tokens are signed in the test with
+a throwaway RSA key served as the mocked Google key set.
+
+The Maple page is a NYTE shell page (`nyte_v2.PAGES["maple"]`, body
+`nyte-v2/maple-v3.html`, sheet `maple-v3.css`, tabs `maple-v3.js`) in brand v3 by
+default. Adding `"maple"` to `old_brand_pages` in `nyte-brand-v3.json` restores `verified-maple.html`,
+and the build then publishes `assets/verified.css` and `assets/badge.css` again.
+
+To publish, upload only `verified/<provider>` (content type `text/html`),
+`verified/<provider>.html`, `assets/verified.js`, the `assets/nyte-v2/` sheets and
+scripts the page names, the updated `badge` and `badge.html`, and
+`new-york/sitemap.xml`.
 
 ### Homepage routing demo
 
@@ -645,6 +707,23 @@ references via the build step; invalidate the CDN only if an urgent correction
 requires it.
 
 ## Rollback and Content Rules
+
+For New York's branded 404, publish the built `assets/nyte-v2/not-found.css`
+first with the normal asset cache policy, then publish the built `404.html`
+as **`new-york/404.html`** with `Content-Type: text/html; charset=utf-8` and
+**`Cache-Control: private,no-store,max-age=0`**. The two markets share a CDN
+backend: a cacheable error body served on a missing New York URL can otherwise
+be served on the same path on the global host. Use the generation preconditions
+above. Do not publish either root `404` alias or
+set an error document on the shared bucket. The Terraform rule belongs only
+to the serving New York matcher. Include `[nyte-404-only]` in the squash
+merge title for a 404 routing release: the apply workflow rejects any other
+resource write or URL map change in its saved plan. Verify shallow and nested
+missing paths with GET (status 404, branded HTML, noindex), known paths with
+200, and an unchanged missing response on the global market. For the cache
+check, GET one fresh identical missing path on New York, global, then New York;
+use a second fresh path in reverse order. All six responses must be 404, with
+the branded, non-cacheable HTML only on New York.
 
 Rebuild a prior reviewed revision and sync its assets for content rollback.
 For routing rollback, remove only `exchange-*` matchers/host rules from a fresh

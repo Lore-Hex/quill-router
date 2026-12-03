@@ -55,7 +55,7 @@ DDL_EXEMPTIONS = json.loads((ROOT / EXEMPTION_REGISTRY).read_text())
 # Helper bodies are expanded by their recognized callers below. No wildcard variables.
 REVIEWED_DDL_STATEMENTS = {
     "infra.sh": {
-        r"ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '7d')": "database retention option",
+        r"ALTER DATABASE \`${SPANNER_DATABASE_ID}\` SET OPTIONS (version_retention_period = '1d')": "database retention option",
     },
     "migrate_gateway_request_index.sh": {
         "DROP INDEX $OLD": "retire historical unique index",
@@ -69,6 +69,33 @@ REVIEWED_DDL_STATEMENTS = {
     },
     "migrate_trust_reconciliation.sh": {
         "DROP TABLE tr_trust_backfill": "recreate empty legacy marker; retain current CREATE",
+    },
+    # Access control for the ClickHouse node programs: a view and a role with
+    # its grants. The view is fresh-install schema, so migration_ddl() emits it
+    # (the schema audit compares it with production); the role and grants are
+    # not in the metadata the audit reads and stay out of the emulator manifest.
+    "migrate_clickhouse_node_role.sh": {
+        r"""CREATE VIEW tr_workspace_directory_source SQL SECURITY DEFINER AS
+    SELECT e.id AS id,
+      JSON_QUERY(e.body, '\$.id') AS workspace_id,
+      JSON_QUERY(e.body, '\$.name') AS name,
+      JSON_QUERY(e.body, '\$.deleted') AS deleted,
+      JSON_QUERY(e.body, '\$.owner_user_id') AS owner_user_id,
+      JSON_QUERY(e.body, '\$.federated_home') AS federated_home,
+      JSON_QUERY(e.body, '\$.created_at') AS created_at
+    FROM tr_entities AS e
+    WHERE e.kind = 'workspace'""": "definer-rights workspace directory view",
+        "CREATE ROLE tr_clickhouse_node": "ClickHouse node role",
+        "GRANT SELECT ON TABLE tr_analytics_outbox TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT DELETE ON TABLE tr_analytics_outbox TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT SELECT ON TABLE tr_operational_analytics_outbox TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT DELETE ON TABLE tr_operational_analytics_outbox TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT SELECT ON TABLE tr_operational_outbox_heartbeat TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT INSERT ON TABLE tr_operational_outbox_heartbeat TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT UPDATE ON TABLE tr_operational_outbox_heartbeat TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT SELECT ON TABLE tr_generation TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT SELECT ON TABLE tr_reservation TO ROLE tr_clickhouse_node": "ClickHouse node grant",
+        "GRANT SELECT ON VIEW tr_workspace_directory_source TO ROLE tr_clickhouse_node": "ClickHouse node grant",
     },
 }
 for _file in ("migrate_spend_lease.sh", "migrate_typed_counters.sh"):
@@ -350,9 +377,10 @@ def shell_argument(text: str) -> str:
 
 
 def assert_no_shell_variables(statement: str, location: str) -> None:
-    # This production generated column contains a SQL JSON path, not a shell
-    # variable. No other dollar syntax (including $DEFINITION) is accepted.
-    assert "$" not in statement.replace("'$.expires_at'", "''"), f"{location}: unresolved shell variable: {statement}"
+    # Quoted SQL JSON paths ('$.expires_at' in a generated column, '$.name' in
+    # a view) are not shell variables. No other dollar syntax (including
+    # $DEFINITION or ${VAR}) is accepted.
+    assert "$" not in re.sub(r"'\$\.\w+'", "''", statement), f"{location}: unresolved shell variable: {statement}"
 
 
 def schema_sources(root: Path = ROOT) -> list[Path]:
@@ -640,6 +668,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
     policies: dict[str, str] = {}
     commit_columns: set[tuple[str, str]] = set()
     retired_indexes: set[str] = set()
+    views: list[str] = []
     for path in sources:
         assert_ddl_carriers_consumed(path, None, root)
         source, physical_lines = shell_source(path)
@@ -729,6 +758,9 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             normalized = normalized_statement(argument)
             number = physical_lines[source.count("\n", 0, start)]
             assert normalized in reviewed, f"{path}:{number}: unconsumed DDL dispatch: {argument}"
+            if normalized.startswith("CREATE VIEW "):
+                # Reviewed, and part of every installation's schema: keep it.
+                views.append(argument.replace(r"\$", "$"))
             reviewed.pop(normalized)  # a second unparsed dispatch needs review
         # Recognizing a sink is insufficient: all its dispatch arguments above
         # must be consumed (or individually reviewed) before these spans count.
@@ -760,6 +792,7 @@ def migration_ddl(root: Path = ROOT) -> tuple[str, ...]:
             result.append(f"ALTER TABLE {table} ALTER COLUMN {column} SET OPTIONS (allow_commit_timestamp=true)")
     result.extend(indexes.values())
     result.extend(f"ALTER TABLE {table} ADD ROW DELETION POLICY ({policy})" for table, policy in policies.items())
+    result.extend(views)  # Last: a view may read any table above.
     assert len(creates) >= 15 and len(indexes) >= 10, "schema extraction unexpectedly empty"
     for statement in result:
         assert_no_shell_variables(statement, "extracted DDL")

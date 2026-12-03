@@ -171,8 +171,16 @@ class CreateKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     # False = hard-limit (429, default); True = alert by email without blocking.
     budget_alert_only: bool = False
-    budget_strict: bool = False
+    budget_strict: bool = Field(
+        default=False,
+        description=(
+            "Strict estimated-cost admission, fixed for the key's lifetime. Set the key's "
+            "limits here: a strict key created with no limit can never gain one."
+        ),
+    )
     include_byok_in_limit: bool = True
+    # Drop unknown and unsupported request parameters instead of refusing.
+    lenient: bool = False
     expires_at: str | None = None
     workspace_id: str | None = None
     management: bool = False
@@ -200,6 +208,7 @@ class PatchKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     budget_alert_only: bool | None = None
     include_byok_in_limit: bool | None = None
+    lenient: bool | None = None
     tags: dict[str, Any] | None = None
 
     @field_validator("limit", "limit_daily", "limit_weekly", "limit_monthly", mode="before")
@@ -211,6 +220,8 @@ class PatchKeyRequest(_Lenient):
 class UpsertByokRequest(_Strict):
     api_key: str | None = None
     key: str | None = None
+    # A native credential object, for amazon-bedrock, google-vertex and azure.
+    credential: dict[str, Any] | None = None
     secret_ref: str | None = None
     key_hint: str | None = Field(default=None, max_length=80)
 
@@ -395,6 +406,19 @@ class GatewaySettleResponse(BaseModel):
     data: GatewaySettleData
 
 
+class RequestBillingData(BaseModel):
+    gateway_request_id: str
+    billing_status: Literal["pending", "settled", "refunded", "unknown"]
+    cost_microdollars: int | None = Field(description="Final charge in microdollars; null is unknown, not zero.")
+    currency: Literal["USD"]
+    finalization_outcome: str | None
+    generation_id: str | None
+
+
+class RequestBillingResponse(BaseModel):
+    data: RequestBillingData
+
+
 class GatewayAuthorizeRequest(_Lenient):
     speech_input_characters: int | None = Field(default=None, ge=1, le=60_000)
     transcription_duration_ms: int | None = Field(default=None, ge=1, le=600_000, strict=True)
@@ -413,6 +437,9 @@ class GatewayAuthorizeRequest(_Lenient):
     # so it stays out of the authorize body and its idempotency fingerprint: a
     # retry that carries it replays an authorization whose original did not.
     idempotency_key_source: str | None = Field(default=None, max_length=16, exclude=True)
+    # Correlation is not request identity: retries must retain their original
+    # authorization and fingerprint even when the transport request ID changes.
+    gateway_request_id: str | None = Field(default=None, pattern="^rlog_[0-9a-f]{32}$", exclude=True)
     request_fingerprint: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     model: str = Field(min_length=1)
     models: list[str] | None = None
@@ -444,6 +471,7 @@ class GatewayAuthorizeRequest(_Lenient):
     # Set only by the attested gateway after validating x-inference-receipt.
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
+    rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.
@@ -562,6 +590,9 @@ class GatewayValidateRequest(_Lenient):
     api_key_lookup_hash: str | None = Field(default=None, min_length=1)
     route_type: str | None = None
     contract_rejection: GatewayContractRejection | None = None
+    # The gateway asking whether the key is lenient before it drops a
+    # parameter, not a request that already failed.
+    lenience_probe: bool = False
 
     @model_validator(mode="after")
     def key_identifier_required(self) -> GatewayValidateRequest:
@@ -627,6 +658,7 @@ class GatewaySettleRequest(_Lenient):
     # and Gemini prompt counts INCLUDE the cached subset.
     cache_read_input_tokens: int | None = Field(default=None, ge=0)
     cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_1h_input_tokens: int | None = Field(default=None, ge=0)
     # Provider-reported initial context used only to choose a context-priced
     # tier. actual_input_tokens remains the complete billable input count.
     price_tier_input_tokens: int | None = Field(default=None, ge=0)
@@ -682,6 +714,10 @@ class GatewaySettleRequest(_Lenient):
     @property
     def cache_creation_count(self) -> int:
         return self.cache_creation_input_tokens or 0
+
+    @property
+    def cache_creation_1h_count(self) -> int:
+        return min(self.cache_creation_1h_input_tokens or 0, self.cache_creation_count)
 
     @property
     def selected_model_id(self) -> str | None:

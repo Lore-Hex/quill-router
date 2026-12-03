@@ -168,11 +168,407 @@ def test_publish_empty_has_heartbeat(fake_store):
     assert decode_health(read_health(fake_store[1]), now=time.monotonic(), wall=time.time())
 
 
+def test_publish_backlog_read_has_its_own_deadline_and_tag(fake_store, monkeypatch):
+    """The unresolved-index read steps over every delete the database still
+    retains (its retention period of resolved settles in production), so the 500 ms money
+    cut timed it out. It gets 1.5 s and a request tag; the grace read and every
+    other read keep 500 ms. The budget plus the warm drain's two-second publish
+    interval must stay inside the health freshness window."""
+    from trusted_router import storage_gcp_async_admission as adapter
+    from trusted_router.services.async_settle import CACHE_SECONDS
+    store, db = fake_store
+    seed(store, 2)
+    now = dt.datetime.now(dt.UTC)
+    for record in db.settle_outbox.values():
+        # In the inline-grace range, so publish also issues the grace read.
+        record['created_at'] = (now - dt.timedelta(seconds=10)).isoformat()
+    calls = []
+    original = _FakeSnapshot.execute_sql
+    def spy(self, sql, **kwargs):
+        calls.append((sql, kwargs))
+        return original(self, sql, **kwargs)
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    assert publish_health(db)['backlog_count'] == 2
+    backlog_sql = adapter.unresolved_statement()[0]
+    [backlog] = [options for sql, options in calls if sql == backlog_sql]
+    assert backlog['timeout'] == adapter.HEALTH_BACKLOG_READ_SECONDS == 1.5
+    assert backlog['request_options'] == {'priority': 'PRIORITY_LOW', 'request_tag': 'tr_async_drain_backlog'}
+    others = [options for sql, options in calls if sql != backlog_sql]
+    assert any('next_attempt_at' in sql for sql, _ in calls if sql != backlog_sql)
+    assert others and all(o['timeout'] == adapter.READ_DEADLINE_SECONDS == .5 for o in others)
+    assert all(o['request_options'] == {'priority': 'PRIORITY_LOW'} for o in others)
+    assert adapter.HEALTH_BACKLOG_READ_SECONDS + 2 < CACHE_SECONDS
+
+
 @pytest.mark.parametrize('claim', [claim_housekeeping, lambda db: claim_health_publish(db, 2)])
 def test_control_claim_transaction_deadline(fake_store, claim):
     db = fake_store[1]
     assert claim(db)
     assert db.last_timeout_secs == .5
+
+
+class _SdkDatabase:
+    """Runs callbacks through the real google-cloud-spanner
+    Session.run_in_transaction over a mocked API. A GoogleAPICallError from the
+    callback or from Commit is re-raised WITHOUT rollback. The test fake rolls
+    back on every error and needs no transaction ID, which hid all of this: the
+    SDK skips rollback, Transaction.rollback() sends nothing until the first
+    response carries an ID, and a commit that times out is simply dropped. By
+    default every statement times out; ``api`` replaces the mocked API.
+    Snapshots delegate to the fake store so publish_health reaches its
+    transaction."""
+
+    def __init__(self, db, api=None):
+        from unittest import mock
+
+        from google.api_core.exceptions import DeadlineExceeded
+        from google.cloud.spanner_v1 import DefaultTransactionOptions, ExecuteSqlRequest
+        from google.cloud.spanner_v1 import Transaction as TransactionPB
+        from google.cloud.spanner_v1.session import Session
+
+        self._db = db
+        self.tags = []
+        self.lock_modes = []
+        if api is None:
+            api = mock.MagicMock()
+            api.execute_streaming_sql.side_effect = DeadlineExceeded('read deadline')
+            api.begin_transaction.return_value = TransactionPB(id=b'txn-1')
+        self.api = api
+        database = mock.MagicMock()
+        database.name = 'projects/p/instances/i/databases/d'
+        database.spanner_api = self.api
+        database._route_to_leader_enabled = False
+        database.observability_options = None
+        database.log_commit_stats = False
+        database.metadata_and_request_id.return_value = ([], 'request')
+        database.with_error_augmentation.return_value = ([], mock.MagicMock())
+        database._instance._client._query_options = ExecuteSqlRequest.QueryOptions()
+        database._instance._client._client_context = None
+        database._directed_read_options = None
+        database.default_transaction_options = DefaultTransactionOptions()
+        self._session = Session(database)
+        self._session._session_id = 'session-1'
+        self._session._is_multiplexed = True
+
+        # Production wraps the store's database (storage_gcp.py); route through
+        # the same wrapper so the test sees each RPC's real timeout.
+        from trusted_router.storage_gcp_io import configure_spanner_rpc_deadlines
+        self.rpc = {name: getattr(self.api, name)
+                    for name in ('begin_transaction', 'execute_streaming_sql', 'commit', 'rollback')}
+        self.spanner_api = self.api
+        configure_spanner_rpc_deadlines(self)
+
+    def snapshot(self, **kwargs):
+        return self._db.snapshot(**kwargs)
+
+    def run_in_transaction(self, func, **kwargs):
+        self.tags.append(kwargs.get('transaction_tag'))
+        self.lock_modes.append(kwargs.get('read_lock_mode'))
+        return self._session.run_in_transaction(func, **kwargs)
+
+
+def _freeze_rpc_clocks(monkeypatch):
+    """Freeze the store wrapper's monotonic clock and the SDK's retry clock.
+
+    The 0.5 s transaction deadline is wall time, and a loaded CI runner (price
+    refresh run 42864346256) spent it before begin, so the wrapper raised
+    DeadlineExceeded without sending any RPC. The RPCs here succeed or fail by
+    themselves, so no part of these tests needs time to pass.
+    """
+    import types
+
+    from google.cloud.spanner_v1 import _helpers as sdk_helpers
+    from google.cloud.spanner_v1 import session as sdk_session
+
+    from trusted_router import storage_gcp_io
+    frozen = types.SimpleNamespace(**vars(storage_gcp_io.time))
+    frozen.monotonic = lambda: 1000.0
+    monkeypatch.setattr(storage_gcp_io, 'time', frozen)
+    for module in (sdk_session, sdk_helpers):
+        wall = types.SimpleNamespace(**vars(module.time))
+        wall.time = lambda: 2_000_000_000.0
+        monkeypatch.setattr(module, 'time', wall)
+
+
+def _control_rows(*bodies):
+    """One streamed result of ``SELECT body``, the shape the SDK decodes."""
+    from google.cloud.spanner_v1 import (
+        PartialResultSet,
+        ResultSetMetadata,
+        StructType,
+        Type,
+        TypeCode,
+    )
+
+    result = PartialResultSet(metadata=ResultSetMetadata(row_type=StructType(
+        fields=[StructType.Field(name='body', type_=Type(code=TypeCode.STRING))])))
+    result.values.extend(bodies)  # the constructor refuses a list of Values
+    return iter([result])
+
+
+def _aborted():
+    """Aborted as Spanner sends it: RetryInfo asks for a 1 ms backoff."""
+    from google.api_core.exceptions import Aborted
+    from google.protobuf import duration_pb2
+    from google.rpc import error_details_pb2
+
+    info = error_details_pb2.RetryInfo(retry_delay=duration_pb2.Duration(nanos=1_000_000))
+    cause = SimpleNamespace(trailing_metadata=lambda: [('google.rpc.retryinfo-bin', info.SerializeToString())])
+    return Aborted('validation failed', errors=[cause])
+
+
+class _ControlRowSpanner:
+    """Spanner's locking on the control rows, reduced to what the 2026-11-13
+    pileup needs. A pessimistic read holds ReaderShared on its row until its
+    transaction ends; an optimistic read holds nothing and is checked at commit.
+    A commit whose row another live transaction holds a read lock on waits, as
+    the younger transaction under wound-wait, until the client's deadline; the
+    SDK then drops it, still live and holding its own lock, until a rollback or
+    Spanner's idle reaper ends it (``reap``). ``slow_commits`` makes the next
+    commits time out the same way without a blocker: the transient Spanner
+    stall that starts it. ``on_read`` runs once, after a read and before its
+    rows reach the client."""
+
+    def __init__(self):
+        self.live = {}
+        self.rows = {}
+        self.ids = 0
+        self.begun_modes = []
+        self.slow_commits = 0
+        self.lose_rollbacks = False
+        self.rollbacks = []
+        self.rollback_timeouts = []
+        self.commits = []
+        self.aborted = []
+        self.on_read = None
+
+    def api(self):
+        # One per client database: the store wrapper rebinds methods on its api.
+        return SimpleNamespace(begin_transaction=self.begin_transaction,
+                               execute_streaming_sql=self.execute_streaming_sql,
+                               commit=self.commit, rollback=self.rollback)
+
+    def begin_transaction(self, request, **_):
+        from google.cloud.spanner_v1 import Transaction as TransactionPB
+        from google.cloud.spanner_v1 import TransactionOptions
+
+        self.ids += 1
+        txn = b'txn-%d' % self.ids
+        self.begun_modes.append(request.options.read_write.read_lock_mode)
+        optimistic = (request.options.read_write.read_lock_mode
+                      == TransactionOptions.ReadWrite.ReadLockMode.OPTIMISTIC)
+        self.live[txn] = dict(optimistic=optimistic, locks=set(), reads={})
+        return TransactionPB(id=txn)
+
+    def execute_streaming_sql(self, request, **_):
+        txn = self.live[request.transaction.id]
+        key = (request.params['kind'], request.params['id'])
+        if not txn['optimistic']:
+            txn['locks'].add(key)
+        body, version = self.rows.get(key, (None, 0))
+        txn['reads'][key] = version
+        if self.on_read is not None:
+            hook, self.on_read = self.on_read, None
+            hook()
+        return _control_rows(*([] if body is None else [body]))
+
+    def commit(self, request, **_):
+        from google.api_core.exceptions import DeadlineExceeded
+        from google.cloud.spanner_v1 import CommitResponse
+
+        txn = self.live[request.transaction_id]
+        writes = {(m.insert_or_update.values[0][0], m.insert_or_update.values[0][1]):
+                  m.insert_or_update.values[0][2] for m in request.mutations}
+        if self.slow_commits:
+            self.slow_commits -= 1
+            raise DeadlineExceeded('commit deadline')
+        if any(writes.keys() & other['locks'] for name, other in self.live.items()
+               if name != request.transaction_id):
+            raise DeadlineExceeded('commit deadline')
+        del self.live[request.transaction_id]
+        if txn['optimistic'] and any(self.rows.get(key, (None, 0))[1] != version
+                                     for key, version in txn['reads'].items()):
+            self.aborted.append(request.transaction_id)
+            raise _aborted()
+        for key, body in writes.items():
+            self.rows[key] = (body, self.rows.get(key, (None, 0))[1] + 1)
+        self.commits.append(request.transaction_id)
+        return CommitResponse(commit_timestamp=dt.datetime.now(dt.UTC))
+
+    def rollback(self, transaction_id, **kwargs):
+        from google.api_core.exceptions import DeadlineExceeded
+
+        self.rollbacks.append(transaction_id)
+        self.rollback_timeouts.append(kwargs.get('timeout'))
+        if self.lose_rollbacks:
+            raise DeadlineExceeded('rollback deadline')
+        self.live.pop(transaction_id, None)
+
+    def lock_holders(self):
+        return sorted(name for name, txn in self.live.items() if txn['locks'])
+
+    def reap(self):
+        self.live.clear()
+
+    def body(self, identity):
+        return json.loads(self.rows[(HEALTH_KIND, identity)][0])
+
+
+@pytest.mark.parametrize('operation, tag', [
+    (claim_housekeeping, 'tr_drain_control_claim'),
+    (lambda db: claim_health_publish(db, 2), 'tr_drain_control_claim'),
+    (publish_health, 'tr_drain_health_publish'),
+])
+def test_timed_out_control_read_rolls_back_its_transaction(fake_store, monkeypatch, operation, tag):
+    # A timed-out read must end the transaction on the server, or it lives on
+    # until Spanner reaps it (2026-11-09, when that read still held a lock).
+    from google.api_core.exceptions import DeadlineExceeded
+
+    _freeze_rpc_clocks(monkeypatch)
+    db = _SdkDatabase(fake_store[1])
+    with pytest.raises(DeadlineExceeded):
+        operation(db)
+    assert db.rpc['begin_transaction'].call_count == 1
+    assert db.rpc['execute_streaming_sql'].call_count >= 1
+    [call] = db.rpc['rollback'].call_args_list
+    assert call.kwargs['transaction_id'] == b'txn-1'
+    # begin shares the transaction's 0.5 s deadline (a slow Spanner cannot
+    # hold the drain thread on it); the rollback gets its own floor.
+    [begin] = db.rpc['begin_transaction'].call_args_list
+    assert 0 < begin.kwargs['timeout'] <= .5
+    assert call.kwargs['timeout'] > 1
+    assert db.tags == [tag]
+
+
+_CONTROL_OPERATIONS = [
+    pytest.param(claim_housekeeping, 'housekeeping-v1', id='housekeeping'),
+    pytest.param(lambda db: claim_health_publish(db, 2), HEALTH_PUBLISH_ID, id='health-claim'),
+    pytest.param(publish_health, HEALTH_ID, id='health-publish'),
+]
+
+
+@pytest.mark.parametrize('operation, identity', _CONTROL_OPERATIONS)
+def test_control_transactions_read_without_locks(fake_store, monkeypatch, operation, identity):
+    from google.cloud.spanner_v1 import TransactionOptions
+
+    from trusted_router.storage_gcp_async_admission import CONTROL_READ_LOCK_MODE
+
+    assert CONTROL_READ_LOCK_MODE == TransactionOptions.ReadWrite.ReadLockMode.OPTIMISTIC
+    _freeze_rpc_clocks(monkeypatch)
+    spanner = _ControlRowSpanner()
+    db = _SdkDatabase(fake_store[1], api=spanner.api())
+    operation(db)
+    assert db.lock_modes == [CONTROL_READ_LOCK_MODE]
+    # The option reaches BeginTransaction, where Spanner reads it.
+    assert spanner.begun_modes == [CONTROL_READ_LOCK_MODE]
+    assert spanner.commits == [b'txn-1'] and spanner.live == {} and spanner.rollbacks == []
+    assert spanner.body(identity)['observed_at'] > 0
+    operation(fake_store[1])
+    assert fake_store[1].last_read_lock_mode == CONTROL_READ_LOCK_MODE
+
+
+@pytest.mark.parametrize('operation, identity', _CONTROL_OPERATIONS)
+def test_timed_out_control_commit_rolls_back_its_transaction(fake_store, monkeypatch, operation, identity):
+    # Session.run_in_transaction re-raises a commit's DeadlineExceeded without
+    # a rollback; the server would keep the transaction until it reaps it.
+    from google.api_core.exceptions import DeadlineExceeded
+
+    _freeze_rpc_clocks(monkeypatch)
+    spanner = _ControlRowSpanner()
+    spanner.slow_commits = 1
+    db = _SdkDatabase(fake_store[1], api=spanner.api())
+    with pytest.raises(DeadlineExceeded):
+        operation(db)
+    assert spanner.rollbacks == [b'txn-1'] and spanner.live == {}
+    # Bounded by the store's rollback floor, not its 20 s transaction budget.
+    [timeout] = spanner.rollback_timeouts
+    assert 1 < timeout <= 2
+    assert (HEALTH_KIND, identity) not in spanner.rows
+
+
+@pytest.mark.parametrize('optimistic, dispose, lose_rollbacks, piles_up', [
+    pytest.param(True, True, False, False, id='fixed'),
+    pytest.param(True, True, True, False, id='fixed-rollbacks-lost'),
+    pytest.param(True, False, True, False, id='optimistic-alone'),
+    pytest.param(False, True, False, False, id='rollback-alone'),
+    pytest.param(False, True, True, True, id='rollback-alone-lost'),
+    pytest.param(False, False, False, True, id='before-the-fix'),
+])
+def test_one_slow_commit_does_not_pile_up(fake_store, monkeypatch, optimistic, dispose, lose_rollbacks,
+                                          piles_up):
+    """The 2026-11-13 22:08Z pileup: one drain publishing about once a second.
+
+    One commit times out on the client (a transient Spanner stall). Before the
+    fix, its transaction stayed live holding ReaderShared on the health row, so
+    each later publish waited behind it, timed out, and left its own lock,
+    until Spanner's idle reaper ended them. The model reproduces that with both
+    protections removed. Optimistic reads alone end it (an orphan holds no
+    lock), and so does the rollback while it reaches the server.
+    """
+    from google.api_core.exceptions import DeadlineExceeded
+    from google.cloud.spanner_v1 import TransactionOptions
+
+    from trusted_router import storage_gcp_async_admission as admission
+
+    _freeze_rpc_clocks(monkeypatch)
+    if not optimistic:
+        monkeypatch.setattr(admission, 'CONTROL_READ_LOCK_MODE',
+                            TransactionOptions.ReadWrite.ReadLockMode.PESSIMISTIC)
+    if not dispose:
+        monkeypatch.setattr(admission, '_dispose_attempt', lambda opened: None)
+    spanner = _ControlRowSpanner()
+    spanner.lose_rollbacks = lose_rollbacks
+    db = _SdkDatabase(fake_store[1], api=spanner.api())
+    publish_health(db)
+    spanner.slow_commits = 1
+    with pytest.raises(DeadlineExceeded):
+        publish_health(db)
+    outcomes = []
+    for _tick in range(5):
+        try:
+            outcomes.append(publish_health(db)['observed_at'])
+        except DeadlineExceeded:
+            outcomes.append('timeout')
+    if piles_up:
+        assert outcomes == ['timeout'] * 5
+        assert len(spanner.lock_holders()) == 6  # the stalled commit and every tick after it
+        spanner.reap()
+        assert publish_health(db)['observed_at'] == spanner.body(HEALTH_ID)['observed_at']
+    else:
+        assert 'timeout' not in outcomes and outcomes == sorted(outcomes)
+        assert spanner.body(HEALTH_ID)['observed_at'] == outcomes[-1]
+        assert spanner.lock_holders() == []
+
+
+def test_concurrent_publish_cannot_overwrite_a_newer_record(fake_store, monkeypatch):
+    # Two drains: the newer observation commits between the older one's read
+    # and its commit. Without a read lock, Spanner's commit check aborts the
+    # older writer, and its retry reads the newer record and leaves it.
+    _freeze_rpc_clocks(monkeypatch)
+    spanner = _ControlRowSpanner()
+    older, newer = (_SdkDatabase(fake_store[1], api=spanner.api()) for _ in range(2))
+    published = {}
+    spanner.on_read = lambda: published.setdefault('newer', publish_health(newer))
+    published['older'] = publish_health(older)
+    assert published['older']['observed_at'] < published['newer']['observed_at']
+    assert spanner.body(HEALTH_ID) == published['newer']
+    # txn-1 (older) read no record and aborted at commit; txn-2 (newer)
+    # committed; txn-3 is the older drain's retry, which wrote nothing.
+    assert spanner.aborted == [b'txn-1']
+    assert spanner.commits == [b'txn-2', b'txn-3'] and spanner.live == {}
+
+
+def test_concurrent_drains_claim_one_publication_per_interval(fake_store, monkeypatch):
+    _freeze_rpc_clocks(monkeypatch)
+    spanner = _ControlRowSpanner()
+    first, second = (_SdkDatabase(fake_store[1], api=spanner.api()) for _ in range(2))
+    claims = []
+    spanner.on_read = lambda: claims.append(('second', claim_health_publish(second, 2)))
+    claims.append(('first', claim_health_publish(first, 2)))
+    # Both read a free claim; the first drain's commit is the later one, so it
+    # aborts, and its retry reads the second drain's claim.
+    assert claims == [('second', True), ('first', False)]
+    assert spanner.aborted == [b'txn-1'] and spanner.live == {}
 
 
 def test_housekeeping_only_on_legacy_watchdog(fake_store, monkeypatch):
@@ -477,8 +873,11 @@ def test_inline_grace_not_read_past_the_row_bound(fake_store, monkeypatch):
     assert len(reads) == 2
     reads.clear()
     monkeypatch.setattr(adapter, 'GRACE_ROW_LIMIT', 1)
-    value = publish_health(db)  # two rows in range, bound one: no base rows read, creation ages stand
-    assert len(reads) == 1 and value['p95_age_seconds'] >= 31
+    value = publish_health(db)  # two rows in range, bound one: no grace rows read, creation ages stand
+    # The gate is then closed, so the rows parked for the fast path are looked for (none here).
+    assert [sql.split(' FROM ')[0] for sql in reads] == [
+        'SELECT unresolved_at, actual_cost_micro, status', 'SELECT next_attempt_at, unresolved_at']
+    assert value['p95_age_seconds'] >= 31
 
 
 def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch):
@@ -492,7 +891,11 @@ def test_inline_grace_not_read_from_a_truncated_backlog(fake_store, monkeypatch)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
     value = publish_health(db)  # exactly at the bound and complete: read, and the grace row recounted
-    assert len(reads) == 2 and value['complete'] is True and value['p50_age_seconds'] == 0
+    # The 90-s row keeps the gate closed, so the rows parked for the fast path are looked for too.
+    assert [sql.split(' FROM ')[0] for sql in reads] == [
+        'SELECT unresolved_at, actual_cost_micro, status', 'SELECT unresolved_at, next_attempt_at',
+        'SELECT next_attempt_at, unresolved_at']
+    assert value['complete'] is True and value['p50_age_seconds'] == 0
     reads.clear()
     monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 1)
     value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
@@ -527,18 +930,233 @@ def test_inline_grace_read_only_when_a_row_could_turn_the_gate(fake_store, monke
         return original(self, sql, **kwargs)
     monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
     publish_health(db)
-    assert len(reads) == 1  # the backlog alone: no row between 5 s and 66 s old
+    # No row between 5 s and 66 s old: no grace read. The 90-s row closes the gate, so the
+    # rows parked for the fast path are looked for.
+    assert [sql.split(' FROM ')[0] for _, sql, _ in reads] == [
+        'SELECT unresolved_at, actual_cost_micro, status', 'SELECT next_attempt_at, unresolved_at']
     reads.clear()
     created = dt.datetime.now(dt.UTC) - dt.timedelta(seconds=30)
     db.settle_outbox[('fast-0', 'settle')].update(
         created_at=created.isoformat(), next_attempt_at=(created + dt.timedelta(seconds=60)).isoformat())
     value = publish_health(db)
-    assert len(reads) == 2 and reads[0][0] is reads[1][0]  # one snapshot for both reads
+    assert len(reads) == 3 and reads[0][0] is reads[1][0] is reads[2][0]  # one snapshot for every read
     assert reads[1][1].startswith('SELECT unresolved_at, next_attempt_at FROM tr_settle_outbox')
     since, until = (dt.datetime.fromisoformat(reads[1][2][k].replace('Z', '+00:00')).timestamp()
                     for k in ('since', 'until'))
     assert (since, until) == pytest.approx((value['observed_at'] - 66, value['observed_at'] - 5), abs=1e-3)
     assert value['p50_age_seconds'] == 0 and value['p95_age_seconds'] >= 90  # the 90-s row still counts
+
+
+WAITING = 'fast path undecided'  # the drain's note on a leased intent the fast path has not decided
+BACKLOG_READ, GRACE_READ, WAIT_READ = ('SELECT unresolved_at, actual_cost_micro, status',
+                                       'SELECT unresolved_at, next_attempt_at',
+                                       'SELECT next_attempt_at, unresolved_at')
+
+
+def wait_rows(fake_store, *specs, frozen=None):
+    """One row per (age, due_in, note[, status[, async_version]]): created `age` seconds ago,
+    next_attempt_at `due_in` seconds from now (None: NULL), last_error `note`. With `frozen`
+    (a monkeypatch), the publisher's clock stays at that now, so an age is exact."""
+    store, db = fake_store
+    seed(store, len(specs))
+    now = dt.datetime.now(dt.UTC)
+    if frozen is not None:
+        frozen.setattr(time, 'time', now.timestamp)
+    for i, (age, due_in, note, *rest) in enumerate(specs):
+        status, version = rest[0] if rest else 'pending', rest[1] if len(rest) > 1 else 1
+        db.settle_outbox[(f'fast-{i}', 'settle')].update(
+            created_at=(now - dt.timedelta(seconds=age)).isoformat(), attempts=0, async_version=version,
+            status=status, last_error=note,
+            next_attempt_at=None if due_in is None else (now + dt.timedelta(seconds=due_in)).isoformat())
+    return db
+
+
+def read_spy(monkeypatch):
+    reads = []
+    original = _FakeSnapshot.execute_sql
+    def spy(self, sql, **kwargs):
+        reads.append((sql.split(' FROM ')[0], kwargs.get('params')))
+        return original(self, sql, **kwargs)
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', spy)
+    return reads
+
+
+@pytest.mark.parametrize('spec, closed', [
+    ((30, 200, WAITING), False),             # parked, not yet due: the fast path's time
+    ((3600, 250, WAITING), False),           # an owner gone for an hour
+    ((3 * 3600 + 200, 100, WAITING), False), # parked just before three hours old, mid-park
+    ((3 * 3600 + 302, 10, WAITING), True),   # older than the drain still parks
+    ((30, -2, WAITING), False),              # due 2 s ago: the drain's lag in asking again
+    ((30, -6, WAITING), True),               # due 6 s ago: drain lag over the limit
+    ((30, 400, WAITING), True),              # parked for longer than the drain parks such a row
+    ((30, -40, WAITING), True),              # due before it was written
+    ((30, None, WAITING), True),             # no due time to read
+    ((30, 200, WAITING, 'dead'), True),
+    ((30, 200, PARKED), True),               # any other park is drain lag, as before
+    ((30, 200, None), True),                 # not parked at all
+    ((30, 200, WAITING + ' '), True),        # the note exactly
+], ids=['parked', 'owner-gone', 'near-three-hours', 'past-three-hours', 'just-due', 'overdue', 'parked-too-long',
+        'due-before-creation', 'no-due-time', 'dead', 'other-park', 'no-note', 'other-note'])
+def test_leased_wait_is_left_out_until_its_park_falls_due(fake_store, monkeypatch, spec, closed):
+    db = wait_rows(fake_store, spec, frozen=monkeypatch)
+    value = publish_health(db)
+    assert (value['p95_age_seconds'] > 5) is closed
+    # Left out of the percentiles only: the row is still counted, and its creation age is the oldest.
+    assert value['backlog_count'] == value['sample_count'] == 1 and value['frozen_micro'] > 0
+    assert value['oldest_unresolved_age_seconds'] >= spec[0]
+    assert (decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None) is closed
+
+
+def test_leased_wait_cannot_lower_the_percentile_other_rows_set(fake_store):
+    # Nineteen parked rows and one lagging async row. Counted as zero, the nineteen would put
+    # both percentiles at zero; left out, the lagging row sets them.
+    db = wait_rows(fake_store, *[(30, 200, WAITING)] * 19, (20, 0, None))
+    value = publish_health(db)
+    assert value['p50_age_seconds'] >= 20 and value['p95_age_seconds'] >= 20
+    assert value['backlog_count'] == 20
+    assert decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is None
+
+
+def test_leased_wait_counts_from_when_its_park_fell_due(fake_store, monkeypatch):
+    value = publish_health(wait_rows(fake_store, (600, -3, WAITING), (1, 0, None), frozen=monkeypatch))
+    assert value['p95_age_seconds'] == pytest.approx(3) and value['p50_age_seconds'] == pytest.approx(1)
+    assert value['oldest_unresolved_age_seconds'] == pytest.approx(600)
+
+
+def test_leased_wait_takes_only_its_share_of_equal_ages(fake_store):
+    # Written in the same instant as an async row: only the parked row is left out.
+    store, db = fake_store
+    wait_rows(fake_store, (30, 200, WAITING), (30, 0, None))
+    same = db.settle_outbox[('fast-0', 'settle')]['created_at']
+    db.settle_outbox[('fast-1', 'settle')]['created_at'] = same
+    value = publish_health(db)
+    assert value['p50_age_seconds'] >= 30 and value['p95_age_seconds'] >= 30
+    # ... and beside a row in its inline grace written in that instant, each is recounted once.
+    db.settle_outbox[('fast-1', 'settle')].update(
+        async_version=None, next_attempt_at=(dt.datetime.fromisoformat(same) + dt.timedelta(seconds=60)).isoformat())
+    assert publish_health(db)['p95_age_seconds'] == 0
+
+
+def test_leased_wait_not_read_past_the_row_bound(fake_store, monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+    db = wait_rows(fake_store, (31, 200, WAITING), (30, 200, WAITING))
+    reads = read_spy(monkeypatch)
+    monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
+    assert publish_health(db)['p95_age_seconds'] == 0  # exactly at the bound: read
+    assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ, WAIT_READ] and reads[2][1]['limit'] == 2
+    reads.clear()
+    monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 1)
+    value = publish_health(db)  # two rows in range, bound one: not read, every age stands
+    assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ] and value['p95_age_seconds'] >= 31
+
+
+def test_leased_wait_bound_counts_every_row_in_the_range(fake_store, monkeypatch):
+    # The bound is on the backlog's rows in the range, whatever they are: with a fast path
+    # deciding nothing beside other work, every age stands.
+    from trusted_router import storage_gcp_async_admission as adapter
+    db = wait_rows(fake_store, (30, 200, WAITING), (3600, 0, None), (7200, 0, None))
+    monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 2)
+    reads = read_spy(monkeypatch)
+    value = publish_health(db)
+    assert WAIT_READ not in [sql for sql, _ in reads] and value['p50_age_seconds'] >= 3600
+
+
+def test_leased_wait_not_read_from_a_truncated_backlog(fake_store, monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+    db = wait_rows(fake_store, (90, 200, WAITING), (30, 200, WAITING))
+    reads = read_spy(monkeypatch)
+    monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 2)
+    value = publish_health(db)  # exactly at the bound and complete: read
+    assert WAIT_READ in [sql for sql, _ in reads] and value['complete'] is True and value['p95_age_seconds'] == 0
+    reads.clear()
+    monkeypatch.setattr(adapter, 'HEALTH_ROW_LIMIT', 1)
+    value = publish_health(db)  # the covering read is truncated: its count of the range proves nothing
+    assert [sql for sql, _ in reads] == [BACKLOG_READ] and value['complete'] is False
+
+
+def test_leased_wait_read_failure_publishes_the_ages_as_counted(fake_store, monkeypatch, caplog):
+    import logging
+
+    from trusted_router import storage_gcp_async_admission as adapter
+    db = wait_rows(fake_store, (30, 200, WAITING))
+    original = _FakeSnapshot.execute_sql
+    def failing(self, sql, **kwargs):
+        if sql.startswith(WAIT_READ):
+            raise RuntimeError('leased wait read failed')
+        return original(self, sql, **kwargs)
+    monkeypatch.setattr(_FakeSnapshot, 'execute_sql', failing)
+    monkeypatch.setattr(adapter, '_read_failure_logs', {})
+    with caplog.at_level(logging.WARNING):
+        value = publish_health(db)
+    assert value['p95_age_seconds'] >= 30 and read_health(db) == value  # a record still goes out
+    assert [r.getMessage().split(' elapsed_ms=')[0] for r in caplog.records] == [
+        'async admission read failed operation=drain_leased_wait reason=other']
+
+
+def test_leased_wait_read_only_when_the_gate_is_closed_without_it(fake_store, monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+    # A young row and a row in its inline grace: the gate is open, nothing more is read.
+    db = wait_rows(fake_store, (2, 0, None), (30, 30, None, 'pending', None), frozen=monkeypatch)
+    reads = read_spy(monkeypatch)
+    assert publish_health(db)['p95_age_seconds'] == pytest.approx(2)
+    assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ]
+    reads.clear()
+    # The young row is parked for the fast path and ages: now the gate would close.
+    now = dt.datetime.fromtimestamp(time.time(), dt.UTC)  # the frozen clock
+    db.settle_outbox[('fast-0', 'settle')].update(
+        created_at=(now - dt.timedelta(seconds=40)).isoformat(), last_error=WAITING,
+        next_attempt_at=(now + dt.timedelta(seconds=20)).isoformat())
+    value = publish_health(db)
+    assert [sql for sql, _ in reads] == [BACKLOG_READ, GRACE_READ, WAIT_READ]
+    params = reads[2][1]
+    since, until = (dt.datetime.fromisoformat(params[k].replace('Z', '+00:00')).timestamp()
+                    for k in ('since', 'until'))
+    span = adapter.LEASED_WAIT_MAX_AGE_SECONDS + adapter.LEASED_WAIT_PARK_SECONDS + 1
+    assert (since, until) == pytest.approx((value['observed_at'] - span, value['observed_at'] - 5), abs=1e-3)
+    assert params['note'] == WAITING and params['limit'] == adapter.LEASED_WAIT_ROW_LIMIT
+    assert value['p95_age_seconds'] == 0 and value['oldest_unresolved_age_seconds'] == pytest.approx(40)
+
+
+def test_leased_wait_bound_counts_creation_ages_in_the_range_only(fake_store, monkeypatch):
+    from trusted_router import storage_gcp_async_admission as adapter
+    monkeypatch.setattr(adapter, 'LEASED_WAIT_ROW_LIMIT', 1)
+    # Rows younger than the limit are outside the range and do not count toward the bound:
+    # one parked row and two young ones are read, and the parked row is left out.
+    db = wait_rows(fake_store, (30, 200, WAITING), (1, 0, None), (2, 0, None), frozen=monkeypatch)
+    reads = read_spy(monkeypatch)
+    value = publish_health(db)
+    assert WAIT_READ in [sql for sql, _ in reads] and value['p95_age_seconds'] == pytest.approx(2)
+    # A row in its inline grace is in the range by its creation age, though it counts as zero:
+    # with the parked row that is two, over the bound of one, so every age stands.
+    db.settle_outbox[('fast-1', 'settle')].update(
+        created_at=(dt.datetime.fromtimestamp(time.time(), dt.UTC) - dt.timedelta(seconds=20)).isoformat(),
+        async_version=None,
+        next_attempt_at=(dt.datetime.fromtimestamp(time.time(), dt.UTC) + dt.timedelta(seconds=40)).isoformat())
+    reads.clear()
+    value = publish_health(db)
+    assert WAIT_READ not in [sql for sql, _ in reads] and value['p95_age_seconds'] == pytest.approx(30)
+
+
+def test_leased_wait_reads_what_the_drain_parks(fake_store, monkeypatch):
+    """The note and the bounds are the drain's own, and a row parked by the real park is found."""
+    from trusted_router import storage_gcp_async_admission as adapter
+    from trusted_router.services import settle_outbox_apply
+    assert adapter.LEASED_WAIT_NOTE == drain._LEASED_UNDECIDED_PARK_NOTE == WAITING
+    assert adapter.LEASED_WAIT_MAX_AGE_SECONDS == settle_outbox_apply._LEASED_UNDECIDED_MAX_AGE_SECONDS
+    assert adapter.LEASED_WAIT_PARK_SECONDS == drain._LEASED_UNDECIDED_PARK_SECONDS
+    store, db = fake_store
+    box = seed(store, 1)
+    row = db.settle_outbox[('fast-0', 'settle')]
+    row['created_at'] = (dt.datetime.now(dt.UTC) - dt.timedelta(seconds=3600)).isoformat()
+    assert publish_health(db)['p95_age_seconds'] >= 3600
+    assert box.park('fast-0', 'settle', lease_owner=None,
+                    retry_after_seconds=drain._LEASED_UNDECIDED_PARK_SECONDS, note=drain._LEASED_UNDECIDED_PARK_NOTE)
+    value = publish_health(db)
+    assert value['p95_age_seconds'] == 0 and value['oldest_unresolved_age_seconds'] >= 3600
+    assert decode_health(read_health(db), now=time.monotonic(), wall=time.time()) is not None
+    # Parked again for another reason, its age stands.
+    assert box.park('fast-0', 'settle', lease_owner=None, retry_after_seconds=300)
+    assert publish_health(db)['p95_age_seconds'] >= 3600
 
 
 def test_admission_read_emits_no_workspace_diagnostic(monkeypatch, caplog):
@@ -597,11 +1215,11 @@ def test_shutdown_after_claim_leaves_row_leased(fake_store, monkeypatch, concurr
     stop = threading.Event()
     original = SpannerSettleOutbox.claim_candidates
     original_slot = worker._apply_slot
-    def slot(outbox, shard, lease, deadline, event):
+    def slot(outbox, shard, lease, deadline, event, workspace_slots=1):
         # Hold other slots at their entry until the first claim sets stop.
         if shard != 0:
             assert stop.wait(2)
-        return original_slot(outbox, shard, lease, deadline, event)
+        return original_slot(outbox, shard, lease, deadline, event, workspace_slots)
     monkeypatch.setattr(worker, '_apply_slot', slot)
     claims, applies = [], []
     def claim(self, candidates, **kw):

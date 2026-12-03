@@ -11,6 +11,9 @@ dependencies = [
   "cbor2>=5.6",
   "certifi>=2026.10.23",  # eMudhra CA compromise: CVE-2026-111943
   "cryptography>=43.0.0",
+  # Imported directly by services/mail_domain.py (MX lookups before a
+  # verification code is sent); already in the lock through email-validator.
+  "dnspython>=2.6.1",
   "email-validator>=2.0.0",
   "eth-account>=0.13.7",
   "fastapi>=0.115.0",
@@ -23,14 +26,14 @@ dependencies = [
   "pydantic-settings>=2.6.0",
   "python-multipart>=0.0.20",
   "sentry-sdk[fastapi]>=2.20.0",
-  "sigstore==4.5.0",
+  "sigstore==4.5.1",
   "stripe>=11.0.0",
   # The synthetic monitor runs its inference probes through the official
   # Python SDK so every pass exercises the SDK client-telemetry path
   # (x-tr-client header + /v1/client-events beacon). It lives in the main
   # dependencies because the Cloud Run jobs share the control-plane image,
   # which installs with `uv sync --no-dev` and no extras (Dockerfile).
-  "trusted-router-py>=0.6.0",
+  "trustedrouter>=0.10.1",
   "uvicorn[standard]>=0.32.0",
 ]
 
@@ -50,8 +53,12 @@ dev = [
   "docling>=2.58.0",
   "hypothesis>=6.152.4",
   "mypy>=1.13",
-  "pillow>=12.2.0",
-  "pytest>=8.3.0",
+  "pillow>=13.0.0",
+  # <9.2: pytest 9.2 keeps a node id in Node._id, and pytest-xdist 3.8.0
+  # still appends the xdist_group suffix to Node._nodeid, so --dist loadgroup
+  # silently stops grouping and the server-backed conformance backends run
+  # their schema setup concurrently. Lift when xdist supports 9.2.
+  "pytest>=8.3.0,<9.2",
   "pytest-asyncio>=0.24.0",
   "pytest-cov>=7.1.0",
   "pytest-httpx>=0.36.2",
@@ -77,6 +84,17 @@ timeout_method = "thread"
 # CI's explicit selections (and `-m proof_oracle` locally) still win.
 addopts = ["-m", "not provider_health and not proof_oracle"]
 asyncio_mode = "auto"
+# Keep a test's temporary directory only when the test failed. The deploy
+# script tests give each test its own copy of the repository, so one full
+# run writes about 40 GB, and pytest's default keeps every directory of the
+# last three runs. With several sessions running the suite on one machine
+# that filled the disk on 2026-11-15. A passing test's directory is now
+# removed when the test ends. A test that fails in its call phase keeps its
+# directory (one that errors only in a fixture or in teardown does not), and
+# the last three runs' kept directories stay: with one, a second session
+# that fails and exits later would remove the first session's.
+tmp_path_retention_policy = "failed"
+tmp_path_retention_count = 3
 testpaths = ["tests"]
 pythonpath = ["src"]
 markers = [

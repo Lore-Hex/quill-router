@@ -3,14 +3,15 @@
 # fastpath_journal, labelled fastpath_alert with the alert's kind
 # (writeAlert in fastpath/internal/service; the node's Ops Agent carries the
 # journal there, infra/fastpath_node_startup.sh.tftpl). A policy for each
-# kind notifies on its entries; one on the lag of the stager's subscription
+# kind opens an incident on its entries and, but for the few that need no
+# one (fastpath_alert_kinds_unnotified), notifies; one on the lag of the stager's subscription
 # and each topic's archive; and two on the auditor's, which a member whose
 # commits are wedged stops (2026-10-26): its oldest unacked message, at a
 # tighter threshold than the others', and messages waiting while none is
 # acked; and one on the fleet audit's summary line gone quiet. What each
 # means and what to do: docs/runbooks/fastpath-alerts.md.
 #
-# The channels exist already (the reliability scripts made them) and are
+# The channel exists already (the reliability scripts made it) and is
 # read here, not managed. The applying identity's role adds and changes
 # policies but cannot delete one (trustedRouterAlertReconciler,
 # scripts/deploy/gateway_reliability_iam.sh): a change that replaces a
@@ -21,15 +22,9 @@ data "google_monitoring_notification_channel" "fastpath_oncall" {
   display_name = "TrustedRouter Spanner on-call"
 }
 
-data "google_monitoring_notification_channel" "fastpath_ops_chat" {
-  project      = local.gcp_project_id
-  display_name = "TrustedRouter ops chat gcp"
-}
-
 locals {
   fastpath_alert_channels = [
     data.google_monitoring_notification_channel.fastpath_oncall.name,
-    data.google_monitoring_notification_channel.fastpath_ops_chat.name,
   ]
   # The subscriptions held to the ten-minute lag. The auditor's has its own
   # policies below: a member wedged on it holds its leases' keys shut.
@@ -68,7 +63,19 @@ locals {
     "edge_decide_pass_slow",
     "edge_decide_window_unread",
     "edge_window_race",
+    "edge_funding_race",
     "other",
+  ])
+  # The kinds whose policy opens an incident, at WARNING, and notifies no
+  # one: one occurrence the path answers in full and the runbook asks
+  # nothing of, while what persists raises a kind that notifies.
+  # edge_decide_unavailable: a period's answers whose insert's outcome is
+  # not known, each Python's retryable 503 with the hold kept
+  # (docs/design/fast-admission-e2-decide.md section 8.4), as Python
+  # answers its own; three such periods in a run raise
+  # edge_decide_unavailable_sustained, which notifies.
+  fastpath_alert_kinds_unnotified = toset([
+    "edge_decide_unavailable",
   ])
 }
 
@@ -78,7 +85,7 @@ resource "google_monitoring_alert_policy" "fastpath_alert" {
   project      = local.gcp_project_id
   display_name = "TR Fast path: ${each.key}"
   combiner     = "OR"
-  severity     = "ERROR"
+  severity     = contains(local.fastpath_alert_kinds_unnotified, each.key) ? "WARNING" : "ERROR"
 
   conditions {
     display_name = "A fast path node wrote a ${each.key} alert"
@@ -107,7 +114,7 @@ resource "google_monitoring_alert_policy" "fastpath_alert" {
     mime_type = "text/markdown"
   }
 
-  notification_channels = local.fastpath_alert_channels
+  notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key) ? [] : local.fastpath_alert_channels
 }
 
 resource "google_monitoring_alert_policy" "fastpath_subscription_lag" {

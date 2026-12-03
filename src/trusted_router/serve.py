@@ -31,11 +31,14 @@ which a signal's default action does not end.) Only set it for a service whose C
 (``--no-cpu-throttling``): a throttled idle instance sees no ticks and would
 exit when CPU returns.
 
-Early diagnostics reserve SIGUSR2: an isolated helper process requests stacks
-after 5 s and 15 s without a tick, even if the parent cannot acquire the GIL.
-Its headers distinguish a stopped loop from a stopped Python heartbeat and
-identify whether the last tick entered watchdog re-arming. These samples do
-not replace or reset the C exit timer. See ``stall_dump.LoopStallDiagnostics``.
+Early diagnostics: after 5 s and 15 s without a tick, a thread of this process
+writes every thread's stack while holding the GIL, which is what makes reading
+them safe while the other threads run. An isolated helper process reports the
+case that thread cannot, a native call holding the GIL, in a line without
+stacks. The headers distinguish a stopped loop from a stopped Python heartbeat
+and identify whether the last tick entered watchdog re-arming. These samples
+install no signal handler and do not replace or reset the C exit timer. Only
+that timer ends the process. See ``stall_dump.LoopStallDiagnostics``.
 
 Usage: ``python -m trusted_router.serve`` (host 0.0.0.0, port from ``PORT``).
 """

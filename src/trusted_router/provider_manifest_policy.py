@@ -46,6 +46,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
         "coralbricks",
         "boundless",
         "zro",
@@ -69,8 +70,28 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
 )
 PROVIDER_MANIFEST_MAX_AGE_DAYS = 14
 EXPIRED_PROVIDER_MANIFEST = datetime.min.replace(tzinfo=UTC)
+# The price refresh holds one listed route the provider has refused to serve
+# for hours (scripts/pricing/unserved_route_holds.py) and lifts it on expiry.
+UNSERVED_ROUTE_HOLD_REASON = "provider-route-unserved"
+# When that hold was placed; it expires unserved_hold_hours(count) later. Only meaningful while
+# the row carries UNSERVED_ROUTE_HOLD_REASON.
+UNSERVED_ROUTE_HELD_AT_FIELD = "unserved_held_at"
+# Which hold of a repeat episode this is (1 = first). Each re-hold within the
+# re-qualify window doubles the hold length, so the count stays on the row
+# after the hold lifts, together with when it lifted, and is cleared once the
+# route has stayed out of the hold for the whole window.
+UNSERVED_ROUTE_HOLD_COUNT_FIELD = "unserved_hold_count"
+UNSERVED_ROUTE_LIFTED_AT_FIELD = "unserved_lifted_at"
+# The row's routability when the hold was placed, so the lift restores it
+# exactly: `routable` as an explicit bool, never popped (an absent key reads as
+# routable in the catalog, but some manifests pin an explicit `true`), and the
+# prior `routable_reason` when the row was not routable. Only meaningful while
+# the row carries UNSERVED_ROUTE_HOLD_REASON; the lift removes both.
+UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD = "unserved_prior_routable"
+UNSERVED_ROUTE_PRIOR_REASON_FIELD = "unserved_prior_routable_reason"
 _CANARY_QUARANTINE_REASONS = frozenset({
     "provider-canary-failed", "upstream-usage-unavailable", "upstream-output-limit-unenforced",
+    UNSERVED_ROUTE_HOLD_REASON,
 })
 DECISION_CONTRACT_HOLDS = frozenset({
     "decision-fixed-questions-unsupported",
@@ -171,6 +192,17 @@ def _provider_manifest_row_price_is_valid(row: dict[str, Any]) -> bool:
                     and "price_tiers" not in row
                 )
             return int(row.get("fixed_output_price_per_second_microdollars") or 0) > 0
+        if model_type == "rerank":
+            return (
+                row.get("endpoints") == ["rerank"]
+                and type(row.get("input_token_price_per_m")) is int
+                and row["input_token_price_per_m"] > 0
+                and type(row.get("output_token_price_per_m")) is int
+                and row["output_token_price_per_m"] == 0
+                and row.get("billing_unit", "tokens") == "tokens"
+                and not {"price_tiers", "cached_input_token_price_per_m",
+                         "fixed_request_price_microdollars"}.intersection(row)
+            )
         if model_type == "embedding":
             prompt = int(row.get("input_token_price_per_m") or 0)
             completion = int(row.get("output_token_price_per_m") or 0)
@@ -178,6 +210,47 @@ def _provider_manifest_row_price_is_valid(row: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         return False
     return False
+
+
+def provider_manifest_row_price_is_valid(row: dict[str, Any]) -> bool:
+    """Whether a manifest row carries a complete price for its model type."""
+    return _provider_manifest_row_price_is_valid(row)
+
+
+def _pricing_deadline(value: Any) -> datetime:
+    """Parse a published price deadline; anything not timezone-aware ISO is expired."""
+    try:
+        deadline = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, TypeError, ValueError):
+        return EXPIRED_PROVIDER_MANIFEST
+    if deadline.tzinfo is None:
+        return EXPIRED_PROVIDER_MANIFEST
+    return deadline.astimezone(UTC)
+
+
+def provider_manifest_row_pricing_deadlines(provider_slug: str, raw: Any) -> dict[str, datetime]:
+    """Each row's own published price deadline, keyed by model ID.
+
+    A row-level ``pricing_valid_until`` (for example one model's promotional
+    price) ends only that model's routes, not the provider's. A null value
+    means no row deadline; any other value that is not a timezone-aware ISO
+    instant expires that row (fail closed).
+    """
+
+    if provider_slug not in EXPIRING_PROVIDER_MANIFEST_SLUGS or not isinstance(raw, dict):
+        return {}
+    rows = raw.get("models")
+    if not isinstance(rows, list):
+        return {}
+    deadlines: dict[str, datetime] = {}
+    for row in rows:
+        if not isinstance(row, dict) or row.get("pricing_valid_until") is None:
+            continue
+        model_id = row.get("id")
+        if isinstance(model_id, str) and model_id:
+            deadline = _pricing_deadline(row["pricing_valid_until"])
+            deadlines[model_id] = min(deadlines.get(model_id, deadline), deadline)
+    return deadlines
 
 
 def _provider_manifest_generated_deadline(raw: dict[str, Any], max_age_days: int) -> datetime:
@@ -192,14 +265,10 @@ def _provider_manifest_generated_deadline(raw: dict[str, Any], max_age_days: int
         return EXPIRED_PROVIDER_MANIFEST
     deadline = generated.astimezone(UTC) + timedelta(days=max_age_days)
     # A published promotion may end before the ordinary stale-manifest limit.
+    # A row-level deadline ends only that row's routes; see
+    # provider_manifest_row_pricing_deadlines.
     if "pricing_valid_until" in raw:
-        try:
-            price_deadline = datetime.fromisoformat(raw["pricing_valid_until"].replace("Z", "+00:00"))
-        except (AttributeError, TypeError, ValueError):
-            return EXPIRED_PROVIDER_MANIFEST
-        if price_deadline.tzinfo is None:
-            return EXPIRED_PROVIDER_MANIFEST
-        deadline = min(deadline, price_deadline.astimezone(UTC))
+        deadline = min(deadline, _pricing_deadline(raw["pricing_valid_until"]))
     return deadline
 
 

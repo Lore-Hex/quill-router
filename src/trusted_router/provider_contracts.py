@@ -2,6 +2,9 @@
 
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
+MAPLE_ERGO_MODEL_ID = "amazon/ergo"
+MAPLE_ERGO_NATIVE_ID = "ergo"
+MAPLE_NATIVE_IDS = {MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID}
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
@@ -16,6 +19,22 @@ MAPLE_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# Separate release and worker; never inherit DeepSeek's qualified regions.
+MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
+
+
+def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == MAPLE_MODEL_ID:
+        return MAPLE_GATEWAY_REGIONS
+    if model_id == MAPLE_ERGO_MODEL_ID:
+        return MAPLE_ERGO_GATEWAY_REGIONS
+    return frozenset()
+
+
+def maple_managed_endpoint(model_id: str, native_id: str | None, usage_type: str) -> bool:
+    return native_id is not None and MAPLE_NATIVE_IDS.get(model_id) == native_id and usage_type == "Credits"
 
 # AWS BootstrapData.Region and Azure QUILL_AZURE_REGION carry native names.
 # These are alternate wire names for reviewed fleets, not additional locations.
@@ -50,6 +69,10 @@ STREAMLAKE_KIMI_K2_0905_MODEL_ID = "moonshotai/kimi-k2-instruct-0905"
 STREAMLAKE_KIMI_K2_0905_HOLD_REASON = "provider-model-not-found"
 PEARL_GEMMA_4_31B_MODEL_ID = "google/gemma-4-31b-it"
 PEARL_GEMMA_4_31B_HOLD_REASON = "provider-model-not-found"
+MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID = "meta-models/muse-spark-open-816b-a42b-nvfp4"
+MAKORA_MUSE_SPARK_OPEN_816B_HOLD_REASON = "provider-model-not-found"
+GROK_IMAGINE_VIDEO_MODEL_ID = "x-ai/grok-imagine-video"
+GROK_IMAGINE_VIDEO_HOLD_REASON = "provider-access-unavailable"
 THIRD_PARTY_PASSTHROUGH_HOLD_REASON = "third-party-passthrough-disabled"
 # These providers also advertise third-party API wrappers. Only their native
 # hosted namespaces may route here; the original providers serve passthroughs.
@@ -72,11 +95,25 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # enough". Joseph requested the managed route stay unavailable. Clear
     # only after funding and a successful paid-path recovery canary.
     "kling": "operator-credit-exhausted",
+    # November 19: every zro route had been refused for about 20 hours with
+    # provider out-of-funds errors, even after a top-up (Sentry
+    # QUILL-ROUTER-HG/HJ/HM/HN). Joseph disabled the provider. zro is
+    # prepaid-only, so this holds every route and its route-health probes.
+    # Adapter, manifest and secrets are kept; delete this line to re-enable
+    # after funding and a successful paid-path recovery canary.
+    "zro": "operator-credit-exhausted",
     # Sonar is now reformulated as Agent API calls. Its reported input/search
     # costs no longer reconcile with the old fixed-fee catalog contract.
     # Keep managed billing dark until a reviewed adapter accounts for them.
     # https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview
     "perplexity": "billing-contract-unverified",
+    # November 29-30, 2026: every Muna route is refused with HTTP 429
+    # rate_limit_error on every probe, hourly for at least a day (Sentry
+    # QUILL-ROUTER-M3, -FX, -HZ). Route health does not hold a provider-wide
+    # failure one route at a time, so prepaid traffic is held here. To lift:
+    # confirm the account's limits with Muna, pass a paid-path recovery
+    # canary, and delete this line.
+    "muna": "provider-access-unavailable",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -107,13 +144,82 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # routing until a reviewed adapter release, not an attestation bypass.
         ("phala", "z-ai/glm-5.3"),
         ("phala", "z-ai/glm-5.3-flash"),
-        # October 15: every NEAR AI GLM 5.3 Flash request since 2026-10-12
-        # 18:06Z is refused by the gateway's attestation sidecar ("deployment
-        # history is outside the reviewed policy"): NEAR appended a deployment
-        # action on the reviewed host, so the pinned action-log hash in
-        # quill-cloud-proxy near_ai_policy.json no longer matches. Hold the
-        # route, not the verification, until a reviewed re-pin ships.
+        # November 11: Phala retired its confidential phala/glm-5.1 alias. It
+        # is absent from Phala's public /v1/models, and every configured-route
+        # probe since 01:00 UTC gets HTTP 404 "no route available for model
+        # phala/glm-5.1" (Sentry QUILL-ROUTER-G5) while Phala serves its other
+        # routes. Phala now lists only the upstream-author z-ai/glm-5.1
+        # pass-through to Chutes. The gateway maps z-ai/glm-5.1 to the retired
+        # alias, and an upstream-author Phala route needs a direct account
+        # canary and a Standard privacy override before admission (see
+        # quill-cloud-proxy phalaModelMap). Chutes serves GLM 5.1 directly.
+        ("phala", "z-ai/glm-5.1"),
+        # November 10: Makora still lists Muse Spark Open 816B NVFP4 in its
+        # authenticated /v1/models feed, but every configured-route probe
+        # since 18:00 UTC gets HTTP 404 "Model not available." for the exact
+        # native ID while Makora serves its other models (Sentry
+        # QUILL-ROUTER-G7). The 24-hour unserved-route hold expired on
+        # November 14 and the route failed again. Discovery alone cannot
+        # restore it; require a reviewed live recovery before re-enabling.
+        ("makora", MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID),
+        # NEAR AI GLM 5.3 Flash was held October 15 to November 9, and again
+        # November 12, while the gateway sidecar refused its drifted
+        # attestation. Released November 12, 2026: quill-cloud-proxy #755
+        # (4a17b292) re-pinned NEAR's gpu03 member (instance 19aea169,
+        # compose c900dc73, 271-action history e196ae72). Only the GCP fleet
+        # runs that release, so the route is gated to it in
+        # EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL below.
+        # Held again November 20, 2026: every configured-route probe has
+        # failed (Sentry QUILL-ROUTER-6S, 15 consecutive at 00:01 UTC), and
+        # two direct requests pinned to near-ai hung past 120 s. NEAR keeps
+        # sending connections to its unpinned shared member (gpu13), which
+        # the sidecar refuses by design; quill-cloud-proxy #846's paced
+        # retries did not get through. Release after a reviewed re-pin or a
+        # live recovery, as on November 12.
         ("near-ai", "z-ai/glm-5.3-flash"),
+        # November 20, 2026: every configured-route probe of Sail Research's
+        # Gemma 4 12B has timed out since November 10 (Sentry
+        # QUILL-ROUTER-G0), and two direct requests pinned to sail-research
+        # hung for the full 90 s with no response, while its other routes
+        # serve. Require a reviewed live recovery before re-enabling.
+        ("sail-research", "google/gemma-4-12b-it"),
+        # November 27-28, 2026: Phala answers HTTP 502 to every probe of GLM
+        # OCR and GLM 5.3 Uncensored while its other routes serve (Sentry
+        # QUILL-ROUTER-KH and -KV). Each was held by the price refresh as
+        # provider-route-unserved for 24 h, failed again as soon as the hold
+        # lifted, and is now on its second, 48 h hold (QUILL-ROUTER-KY and
+        # -KZ, which ask for this). Require a reviewed live recovery before
+        # re-enabling.
+        ("phala", "z-ai/glm-ocr"),
+        ("phala", "z-ai/glm-5.3-uncensored"),
+        # November 25, 2026: held as GROK_IMAGINE_VIDEO_HOLD_REASON
+        # (provider-access-unavailable). TR's xAI team turned on zero data
+        # retention on November 2 (#2264). Under ZDR xAI stores no outputs, so
+        # a video generation must name a caller-owned output.upload_url for
+        # xAI to PUT the result to (https://docs.x.ai/developers/faq/security).
+        # The gateway's xAI video adapter (quill-cloud-proxy
+        # enclave-go/internal/video/xai.go) sends no output object and reads
+        # xAI's hosted video.url, so every prepaid request is refused with
+        # HTTP 400 naming output.upload_url. The daily video canary failed on
+        # every grok day since ZDR (November 7, 15 and 25, Sentry
+        # QUILL-ROUTER-F9) after passing on October 30. The request is
+        # otherwise valid, and the model is neither renamed nor retired. This
+        # is the model's only route, so it leaves the catalog. To lift: ship
+        # TR-owned upload storage (a short-lived signed PUT URL per job, sent
+        # as output.upload_url, with /content served from it) on every gateway
+        # fleet, or move video to an xAI team without ZDR and narrow the grok
+        # ZDR claim. Then delete this entry after a paid-path canary passes.
+        ("grok", GROK_IMAGINE_VIDEO_MODEL_ID),
+        # November 21, 2026: Chutes lists both Qwen3.5 TEE routes, but its
+        # probes answered HTTP 502 (the 397B on all but one day from
+        # November 11 to 21, the 27B on every day since November 18; Sentry
+        # QUILL-ROUTER-HR, -BS). The refresh has held them since then as
+        # provider-route-unavailable (scripts/pricing/providers/chutes.py
+        # _OPERATOR_HOLD_REASONS, #2835); they are recorded here too so that
+        # freshness reports read the hold as a decision, not as drift. To
+        # lift: remove both entries after a paid-path canary passes.
+        ("chutes", "qwen/qwen3.5-397b-a17b"),
+        ("chutes", "qwen/qwen3.5-27b"),
     }
 )
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
@@ -126,12 +232,14 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
     ("scaledown", f"scaledown/{task}")
-    for task in ("compress", "summarize", "extract", "classify")
+    # Input-only refers to pricing: Toolcall still reports generated tokens.
+    for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
 INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
+        ("scaledown", "scaledown/toolcall"),
         # Match the public Fugu price used by other router marketplaces while
         # preserving Sakana's exact first-party cost in its manifest.
         ("sakana", SAKANA_FUGU_MODEL_ID),
@@ -176,12 +284,27 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# NEAR AI's November 12 attestation re-pin (quill-cloud-proxy #755, 4a17b292)
+# is live only on the GCP fleet. AWS (45ff2be8) and Azure (629438f2) gateways
+# still embed the pre-re-pin near_ai_policy.json, refuse NEAR's current
+# attestation and would return 502. Remove when AWS/Azure gateways run
+# quill-cloud-proxy >= 4a17b292 (QCP #755).
+NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# Lyber requires both the new gateway adapter and a cloud-local credential.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
+    "lyber": frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    # Publish only after the normal QCP #968 rollout completes on these fleets.
+    ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
+    # Remove when AWS/Azure gateways run quill-cloud-proxy >= 4a17b292 (NEAR
+    # policy re-pin, QCP #755).
+    ("near-ai", "z-ai/glm-5.3-flash"): NEAR_AI_GATEWAY_REGIONS,
 }
 
 # Fugu reports additive provider-side orchestration tokens only after a call.
@@ -263,19 +386,79 @@ def provider_model_uses_passthrough_retail_price(
     return (provider_slug, model_id) in PASSTHROUGH_RETAIL_PROVIDER_MODELS
 
 
+# Prompt accounting on the settle wire. A request's input count EXCLUDES its
+# cached tokens (cache reads and writes are counted beside it) when the enclave
+# relays Anthropic-native usage: the anthropic slug itself, and the two
+# resellers that dispatch an anthropic/ model to Anthropic's own runtime
+# (enclave-go/internal/llm/multi.go: amazon-bedrock for an upstream id under
+# us.anthropic., google-vertex for a direct model id under claude-). Every
+# other provider's input count includes its cached subset. The synchronous
+# settle (settle_outbox_apply.normalized_prompt_accounting), the outbox repair
+# path, the async settle boundary, the frozen async billing snapshot
+# (billing_snapshot's prompt convention) and Stage D's delivered-usage billing
+# (storage_gcp_stage_d.normalized_delivered_prompt: the heartbeat's running
+# charge and cap check, the reaper's snapshot booking and its generation) all
+# read this one rule, keyed on the provider slug and the router model id, the
+# two fields every one of them has.
+# tests/test_resold_claude_cache_accounting.py holds it to the enclave's
+# dispatch conditions over the whole catalog.
+CACHE_EXCLUSIVE_INPUT_PROVIDERS = frozenset({"anthropic"})
+CACHE_EXCLUSIVE_INPUT_RESELLERS = frozenset({"amazon-bedrock", "google-vertex"})
+CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX = "anthropic/"
+
+
+def provider_input_excludes_cache(provider_slug: str, model_id: str | None = None) -> bool:
+    """Whether the reported input count of a request served by this provider,
+    for this router model id, excludes its cached tokens.
+
+    Without a model id (a caller that knows the slug alone) the answer is the
+    slug's: true for anthropic, false for every other provider.
+    """
+    # Equality, not set membership: any value (a slug of another type included)
+    # answers as `provider_slug == "anthropic"` did, without raising.
+    if any(provider_slug == name for name in CACHE_EXCLUSIVE_INPUT_PROVIDERS):
+        return True
+    return (
+        model_id is not None
+        and any(provider_slug == name for name in CACHE_EXCLUSIVE_INPUT_RESELLERS)
+        and model_id.startswith(CACHE_EXCLUSIVE_INPUT_PUBLISHER_PREFIX)
+    )
+
+
+# Endpoints whose provider reports its own context size to choose a price tier
+# (the settle body's price_tier_input_tokens). Only Fugu defines one.
+PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS = frozenset({("sakana", SAKANA_FUGU_MODEL_ID)})
+
+
+def provider_model_has_private_price_tier_basis(provider_slug: str, model_id: str) -> bool:
+    """Whether the provider reports its own context size to choose a price tier.
+
+    The synchronous settle reads the reported basis for these pinned models
+    alone. A frozen async billing snapshot selects tiers by the total prompt
+    and cannot represent it, so authorize answers such a request
+    async_eligible false.
+    """
+    return any(
+        provider_slug == provider and model_id == model
+        for provider, model in PRIVATE_PRICE_TIER_BASIS_PROVIDER_MODELS
+    )
+
+
 def provider_model_available_from_gateway_region(
     provider_slug: str,
     model_id: str,
     gateway_region: str,
 ) -> bool:
     if provider_slug == "maple":
-        return model_id == MAPLE_MODEL_ID and gateway_region in qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS)
+        return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in (
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
             else BEDROCK_GATEWAY_REGIONS
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((provider_slug, model_id))
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

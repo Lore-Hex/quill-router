@@ -9,7 +9,7 @@
       <h2>Compare the providers running your models.</h2>
     </div>
     <div>
-      <p>Every label below describes the upstream provider. Confidential requires verified provider compute, end-to-end encryption and explicit ZDR on the same route. Confidential providers appear first, followed by ZDR providers and the rest.</p>
+      <p data-upstream-provider-disclaimer>Every label below describes the upstream provider. Confidential requires verified provider compute, end-to-end encryption and explicit ZDR on the same route. Confidential providers appear first, followed by ZDR providers and the rest.</p>
       <a class="btn" href="/providers/marketplace">List your models <span aria-hidden="true">→</span></a>
     </div>
   </div>
@@ -69,7 +69,7 @@
         </summary>
         <div class="provider-policy-full">
           <p>{{ provider.policy }}</p>
-          {% if provider.policy_url %}<a href="{{ provider.policy_url }}">Policy source</a>{% endif %}
+          {% if provider.policy_url %}<a href="{{ provider.policy_url }}" rel="{{ provider.policy_url|provider_link_rel }}">Policy source</a>{% endif %}
         </div>
       </details>
     </article>

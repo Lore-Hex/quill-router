@@ -13,6 +13,12 @@ on:
       hotfix:
         type: boolean
         default: false
+      track_main:
+        type: boolean
+        default: false
+      emergency_incident:
+        type: string
+        default: ""
 
 # Active production work is never interrupted. Retain prepared runs even when
 # preparation finishes out of commit order; admission selects a green successor.
@@ -30,74 +36,36 @@ jobs:
   gate-on-ci:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-latest
-    # The poll below waits up to 330 min for a CI run that exists; GitHub
-    # caps a hosted job at 360. Only one deploy run is in progress at a time
-    # (the concurrency group), so at most one runner sits in this poll.
-    timeout-minutes: 350
+    timeout-minutes: 5
+    permissions:
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Gate on CI green (same commit)
-        # ci.yml and deploy.yml both trigger on push to main and used to
-        # race: a bad merge could finish rolling out to every region while
-        # CI was still failing on the very same SHA (main carried three
-        # latent CI failures this way in early June). This serializes them
-        # WITHOUT giving up the paths: filter above — a workflow_run
-        # trigger would fire on docs-only pushes too. Polls the ci.yml run
-        # for $GITHUB_SHA; refuses to deploy unless it concluded success.
         run: |
           set -euo pipefail
+          if [ "${{ inputs.track_main }}" = "true" ] && [ "${{ inputs.hotfix }}" = "true" ]; then
+            echo "::error::track_main releases require all normal CI and rollout gates; hotfix is incompatible."
+            exit 1
+          fi
           if [ "${{ inputs.hotfix }}" = "true" ]; then
             echo "::warning::HOTFIX MODE — skipping the CI-green gate."
             exit 0
           fi
-          echo "waiting for CI (ci.yml) on ${GITHUB_SHA}"
-          # CI normally takes ~15 min, but a saturated runner queue has held it
-          # for hours (2026-10-19: four deploys in a row timed out here while
-          # their CI was still queued or running, then went green). So: 45 min
-          # to find the CI run at all, then wait as long as it is queued or
-          # running, up to 330 min. A red or cancelled CI still refuses at once.
-          started=$(date +%s)
-          find_deadline=$(( started + 2700 ))
-          run_deadline=$(( started + 19800 ))
-          seen=0
-          while true; do
-            run_json=$(gh run list \
-              --repo "${GITHUB_REPOSITORY}" \
-              --workflow ci.yml \
-              --commit "${GITHUB_SHA}" \
-              --json databaseId,status,conclusion \
-              --jq '.[0]' || true)
-            if [ -n "${run_json}" ] && [ "${run_json}" != "null" ]; then
-              seen=1
-              status=$(jq -r '.status' <<<"${run_json}")
-              conclusion=$(jq -r '.conclusion' <<<"${run_json}")
-              echo "  ci run $(jq -r '.databaseId' <<<"${run_json}"): status=${status} conclusion=${conclusion:-<pending>}"
-              if [ "${status}" = "completed" ]; then
-                if [ "${conclusion}" = "success" ]; then
-                  echo "CI is green — proceeding with the rollout."
-                  exit 0
-                fi
-                echo "CI concluded '${conclusion}' for ${GITHUB_SHA} — refusing to deploy a red commit."
-                echo "Fix main, or use workflow_dispatch hotfix=true for emergencies."
-                exit 1
-              fi
-            elif [ "${seen}" = 1 ]; then
-              # The run exists; an empty or failed lookup is a transient API error.
-              echo "  CI run lookup failed for ${GITHUB_SHA}; retrying"
-            else
-              echo "  no CI run found yet for ${GITHUB_SHA} (queueing?)"
-              if [ "$(date +%s)" -ge "${find_deadline}" ]; then
-                echo "timed out after 45 min: no CI run found for ${GITHUB_SHA}"
-                exit 1
-              fi
-            fi
-            if [ "$(date +%s)" -ge "${run_deadline}" ]; then
-              echo "timed out after 330 min waiting for CI on ${GITHUB_SHA}"
-              exit 1
-            fi
-            sleep 30
-          done
+          echo "checking CI (ci.yml) on ${GITHUB_SHA}"
+          run_json=$(gh run list \
+            --repo "${GITHUB_REPOSITORY}" \
+            --workflow ci.yml \
+            --commit "${GITHUB_SHA}" \
+            --json databaseId,status,conclusion,event \
+            --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")][0]')
+          if [ "$(jq -r '.status == "completed" and .conclusion == "success"' <<<"${run_json}")" = true ]; then
+            echo "CI is green: run $(jq -r .databaseId <<<"${run_json}") for ${GITHUB_SHA}."
+          else
+            echo "::error::No completed green CI for ${GITHUB_SHA}: ${run_json:-missing}. If CI started late, rerun the deployment after it passes."
+            exit 1
+          fi
 
   build-image:
     if: github.repository == 'Lore-Hex/quill-router'
@@ -105,15 +73,22 @@ jobs:
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       image: ${{ steps.verify.outputs.image }}
+      source: ${{ steps.verify.outputs.source }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify prepared immutable release identity
         id: verify
         env:
           PREPARED_SHA: ${{ inputs.sha }}
           PREPARED_IMAGE: ${{ inputs.image }}
+          EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "${EMERGENCY_INCIDENT:-}" ]; then
+            python3 -m scripts.deploy.release_train incident-preflight
+            exit 0
+          fi
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 1
           [[ "$(git rev-parse --short HEAD)" == "$PREPARED_SHA" ]] || exit 1
           [[ "$PREPARED_IMAGE" =~ ^us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/trusted-router@sha256:[a-f0-9]{64}$ ]] || exit 1
@@ -139,20 +114,27 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/deploy/superseded_deploy.py
+          sparse-checkout: |
+            scripts/deploy/superseded_deploy.py
+            scripts/deploy/release_train.py
           sparse-checkout-cone-mode: false
-      - name: Confirm this push is still current main
+      - name: Confirm this release is still eligible on main
         id: current
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "push" ]; then
+          if [ "${{ github.event_name }}" != "push" ] && [ "${{ inputs.track_main }}" != "true" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             echo "manual dispatch: deploying requested revision ${GITHUB_SHA}"
             exit 0
           fi
-          latest_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
+          latest_sha="$(python3 scripts/deploy/superseded_deploy.py --mode main-head --repo "${GITHUB_REPOSITORY}")"
+          if python3 -m scripts.deploy.release_train yield-to-incident --head "$latest_sha"; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Yielding before cloud admission to a verified, queued incident promotion."
+            exit 0
+          fi
           if [ "${latest_sha}" = "${GITHUB_SHA}" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             echo "${GITHUB_SHA} is still current main"
@@ -184,12 +166,12 @@ jobs:
       TR_DEPLOY_MUTEX_GENERATION: ${{ steps.acquire_mutex.outputs.TR_DEPLOY_MUTEX_GENERATION }}
       TR_DEPLOY_MUTEX_CREATED_AT: ${{ steps.acquire_mutex.outputs.TR_DEPLOY_MUTEX_CREATED_AT }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: google-github-actions/auth@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:
@@ -202,25 +184,90 @@ jobs:
           fence="$(bash scripts/deploy/deploy_mutex.sh acquire)"
           printf '%s\n' "$fence" >> "$GITHUB_OUTPUT"
 
+  select-release:
+    # Freeze one train only after the shared cloud wait. Never give up the
+    # reservation to a newer waiting run or change an already-started rollout.
+    needs: [admit-cloud, build-image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    outputs:
+      commit: ${{ steps.train.outputs.commit }}
+      sha: ${{ steps.train.outputs.sha }}
+      image: ${{ steps.train.outputs.image }}
+      proceed: ${{ steps.train.outputs.proceed }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PREPARED_TAG: ${{ needs.build-image.outputs.sha }}
+      PREPARED_IMAGE: ${{ needs.build-image.outputs.image }}
+      EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
+      INCIDENT_SOURCE: ${{ needs.build-image.outputs.source }}
+      TR_TRAIN_HOTFIX: ${{ inputs.hotfix == true }}
+      TR_TRAIN_LOCAL_ANCESTRY: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - name: Freeze newest compatible prepared green release
+        id: train
+        run: python3 -m scripts.deploy.release_train select
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: selected-release-${{ github.run_attempt }}
+          path: release.json
+          if-no-files-found: error
+          retention-days: 90
+
+  confirm-regions-ready:
+    # Would the staged rollout accept every region as it stands? A rollout whose
+    # drain was interrupted leaves the staged-drain tag on a revision that no
+    # longer serves, and the next rollout refuses that region. Without this job
+    # the refusal came from rollout-secondaries, after us-central1 already had
+    # the new revision: the regions ended on different releases and the
+    # reservation was retained (2026-11-11). This asks first.
+    # It runs under the reservation because only the holder can call a tag
+    # leftover, beside migrate-schema so it adds no time, and it reads only.
+    needs: [admit-cloud, select-release]
+    if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PROJECT_ID: quill-cloud-proxy
+      SERVICE: trusted-router
+      TR_DEPLOY_HOLD_REGIONS: ${{ vars.TR_DEPLOY_HOLD_REGIONS }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: No region still carries an earlier rollout's drain tag
+        run: bash scripts/deploy/confirm_regions_ready.sh us-central1 europe-west4 us-east4 southamerica-east1
+
   migrate-schema:
     # Runs inside the same serialized deploy workflow, after CI and before any
     # serving revision changes. The script is idempotent; normally this is only
     # read-only INFORMATION_SCHEMA verification. A newly added column therefore
     # always exists before code that writes it can receive traffic.
-    needs: [gate-on-ci, admit-cloud]
-    if: github.repository == 'Lore-Hex/quill-router'
+    needs: [gate-on-ci, admit-cloud, select-release]
+    if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      TR_BATCH_SCHEMA_CHECKS: "true"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
-      - uses: astral-sh/setup-uv@v7
-        with:
-          enable-cache: true
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Install migration runtime
         run: uv sync --frozen --no-dev
       - name: Apply idempotent Spanner schema prerequisites
@@ -258,12 +305,18 @@ jobs:
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/migrate_receipt_key_versions.sh
       - name: Backfill legacy receipt attestation version projections
+        # Normally one empty page in seconds. On 2026-11-24 a run's first page
+        # read never returned and this step held the deploy lease for hours.
+        # The command now bounds each page read (30 s) and itself (600 s, then
+        # exit 3 with the resume cursor); the step timeout is the backstop.
+        # Each page commits on its own, so a rerun resumes where this stopped.
+        timeout-minutes: 15
         env:
           TR_STORAGE_BACKEND: spanner-clickhouse
           TR_GCP_PROJECT_ID: quill-cloud-proxy
           TR_SPANNER_INSTANCE_ID: trusted-router-nam6
           TR_SPANNER_DATABASE_ID: trusted-router
-        run: uv run python -m trusted_router.receipt_key_backfill_cli
+        run: uv run python -m trusted_router.receipt_key_backfill_cli --deadline-seconds 600
       - name: Apply bounded generation-record schema
         run: scripts/deploy/migrate_generation_records.sh --apply
       - name: Apply provider analytics outbox schema
@@ -272,6 +325,12 @@ jobs:
           SPANNER_INSTANCE_ID: trusted-router-nam6
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/migrate_analytics_outbox.sh
+      - name: Apply operational outbox heartbeat schema
+        env:
+          GCP_PROJECT_ID: quill-cloud-proxy
+          SPANNER_INSTANCE_ID: trusted-router-nam6
+          SPANNER_DATABASE_ID: trusted-router
+        run: scripts/deploy/migrate_operational_outbox_heartbeat.sh
       - name: Apply operational analytics outbox schema
         env:
           GCP_PROJECT_ID: quill-cloud-proxy
@@ -296,6 +355,34 @@ jobs:
           SPANNER_INSTANCE_ID: trusted-router-nam6
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/migrate_fastpath.sh
+      - name: Apply the ClickHouse node database role and its directory view
+        env:
+          GCP_PROJECT_ID: quill-cloud-proxy
+          SPANNER_INSTANCE_ID: trusted-router-nam6
+          SPANNER_DATABASE_ID: trusted-router
+        run: scripts/deploy/migrate_clickhouse_node_role.sh
+
+  sync-public-snapshots:
+    # The snapshot worker needs the migrated schema, not the API rollout.
+    # Start beside the primary after admission; finalize joins both branches.
+    needs: [admit-cloud, select-release, confirm-regions-ready, confirm-still-on-main]
+    if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' && needs.confirm-still-on-main.outputs.on_main == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
+      TR_DEPLOY_MUTEX_CLOUD: gcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Verify production cloud reservation before snapshot publication
+        run: bash scripts/deploy/deploy_mutex.sh assert
       - name: Sync shared public analytics snapshots
         id: snapshot-sync
         # Publishing the public snapshot builder MUST NOT gate the control
@@ -335,17 +422,19 @@ jobs:
     # schema verification run. SES credentials are rotated directly in GCP
     # Secret Manager; deploys must never copy a stale long-lived key back from
     # GitHub Actions and silently undo an incident-response rotation.
-    needs: [gate-on-ci, admit-cloud]
-    if: github.repository == 'Lore-Hex/quill-router'
+    needs: [gate-on-ci, admit-cloud, select-release]
+    if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Validate required SES credentials
         run: |
           set -euo pipefail
@@ -370,52 +459,53 @@ jobs:
             "$TR_PROVIDER_ANALYTICS_CLICKHOUSE_PASSWORD"
 
   confirm-still-on-main:
-    # Supersession is decided before the lease (confirm-current-main). This
-    # narrower check runs after admission, where the old check stood, and asks
-    # only whether this commit is still on main at all: a force-push during a
-    # lease wait of hours would otherwise ship a state main never had. A commit
-    # that is merely no longer the head still deploys; the lease is not given up.
-    needs: [admit-cloud, migrate-schema, sync-runtime-secrets]
+    # The train is frozen after admission. Check that its selected commit is
+    # still on main; new arrivals belong to the next train, never this rollout.
+    needs: [admit-cloud, migrate-schema, sync-runtime-secrets, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-latest
     outputs:
       on_main: ${{ steps.ancestry.outputs.on_main }}
     env:
       GH_TOKEN: ${{ github.token }}
+      RELEASE_COMMIT: ${{ needs.select-release.outputs.commit }}
+      EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.select-release.outputs.commit }}
           sparse-checkout: scripts/deploy/superseded_deploy.py
           sparse-checkout-cone-mode: false
       - name: Confirm this commit is still on main
         id: ancestry
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "push" ]; then
+          if [ -z "${EMERGENCY_INCIDENT:-}" ] && [ "${{ github.event_name }}" != "push" ] && [ "${{ inputs.track_main }}" != "true" ]; then
             echo "on_main=true" >> "$GITHUB_OUTPUT"
-            echo "manual dispatch: deploying requested revision ${GITHUB_SHA}"
+            echo "manual dispatch: deploying requested revision ${RELEASE_COMMIT}"
             exit 0
           fi
-          latest_sha="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/main" --jq '.object.sha')"
-          if [ "${latest_sha}" = "${GITHUB_SHA}" ] || python3 scripts/deploy/superseded_deploy.py --mode ancestry \
-              --repo "${GITHUB_REPOSITORY}" --base "${GITHUB_SHA}" --head "${latest_sha}"; then
+          latest_sha="$(python3 scripts/deploy/superseded_deploy.py --mode main-head --repo "${GITHUB_REPOSITORY}")"
+          if [ "${latest_sha}" = "${RELEASE_COMMIT}" ] || python3 scripts/deploy/superseded_deploy.py --mode ancestry \
+              --repo "${GITHUB_REPOSITORY}" --base "${RELEASE_COMMIT}" --head "${latest_sha}"; then
             echo "on_main=true" >> "$GITHUB_OUTPUT"
-            echo "${GITHUB_SHA} is on main (head ${latest_sha})"
+            echo "${RELEASE_COMMIT} is on main (head ${latest_sha})"
           else
             echo "on_main=false" >> "$GITHUB_OUTPUT"
-            echo "::warning::${GITHUB_SHA} is no longer on main (head ${latest_sha}); releasing the lease without deploying."
+            echo "::warning::${RELEASE_COMMIT} is no longer on main (head ${latest_sha}); releasing the lease without deploying."
           fi
 
   deploy:
-    needs: [build-image, migrate-schema, sync-runtime-secrets, confirm-current-main, confirm-still-on-main, admit-cloud]
+    needs: [build-image, migrate-schema, sync-runtime-secrets, confirm-current-main, confirm-still-on-main, admit-cloud, confirm-regions-ready, select-release]
     if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.confirm-current-main.outputs.proceed == 'true' && needs.confirm-still-on-main.outputs.on_main == 'true' }}
     runs-on: ubuntu-latest
     outputs:
       TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
       TR_DEPLOY_MUTEX_GENERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_GENERATION }}
       TR_DEPLOY_MUTEX_CREATED_AT: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_CREATED_AT }}
-      sha: ${{ needs.build-image.outputs.sha }}
-      image: ${{ needs.build-image.outputs.image }}
+      commit: ${{ needs.select-release.outputs.commit }}
+      sha: ${{ needs.select-release.outputs.sha }}
+      image: ${{ needs.select-release.outputs.image }}
       primary_live_seconds: ${{ steps.primary_live.outputs.primary_live_seconds }}
       previous_europe_west4_revision: ${{ steps.prev.outputs.europe_west4_revision }}
       previous_us_east4_revision: ${{ steps.prev.outputs.us_east4_revision }}
@@ -436,25 +526,26 @@ jobs:
       REGION: us-central1
       REPO: trusted-router
       SERVICE: trusted-router
-      SHA: ${{ needs.build-image.outputs.sha }}
-      IMAGE: ${{ needs.build-image.outputs.image }}
+      SHA: ${{ needs.select-release.outputs.sha }}
+      IMAGE: ${{ needs.select-release.outputs.image }}
       TR_DEPLOY_HOLD_REGIONS: ${{ vars.TR_DEPLOY_HOLD_REGIONS }}
       # Temporary explicit opt-in for the pre-split all-routes service. Remove
       # with the six-service production cutover in #712.
       TR_ALLOW_DEPLOYED_COMBINED_SURFACE: "true"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.select-release.outputs.commit }}
           fetch-depth: 2
 
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Verify production cloud reservation
         run: bash scripts/deploy/deploy_mutex.sh assert
@@ -487,7 +578,20 @@ jobs:
         id: prev
         run: |
           set -euo pipefail
+          source scripts/deploy/_deploy_hold.sh
           for region in us-central1 europe-west4 us-east4 southamerica-east1; do
+            key="${region//-/_}_revision"
+            # A held region's traffic is never moved, so it needs no rollback
+            # target, and a region is often held because its traffic is split.
+            # The placeholder keeps the ramp's required inputs set; each step
+            # that reads it checks the hold first and never uses it as a
+            # revision.
+            if deploy_region_is_held "$region"; then
+              deploy_warn_region_held "$region"
+              echo "${key}=held" >> "$GITHUB_OUTPUT"
+              echo "  pre-deploy ${region}: held"
+              continue
+            fi
             service_json=$(gcloud run services describe "${SERVICE}" \
               --region="$region" --project="${PROJECT_ID}" \
               --format=json)
@@ -496,7 +600,6 @@ jobs:
               echo "::error::${region} has no unambiguous 100%-traffic rollback revision"
               exit 1
             fi
-            key="${region//-/_}_revision"
             echo "${key}=${rev}" >> "$GITHUB_OUTPUT"
             echo "  pre-deploy ${region}: ${rev}"
           done
@@ -504,7 +607,7 @@ jobs:
       - name: Warm all four regions in parallel (no traffic)
         id: warm_all
         env:
-          IMAGE_TAG: ${{ needs.build-image.outputs.sha }}
+          IMAGE_TAG: ${{ needs.select-release.outputs.sha }}
           TR_TRUST_STRIPE_ACCOUNT_ID: ${{ vars.TR_TRUST_STRIPE_ACCOUNT_ID || '' }}
         run: |
           set -euo pipefail
@@ -896,18 +999,19 @@ jobs:
           echo "TR_DEPLOY_MUTEX_GENERATION=${DEPLOY_MUTEX_GENERATION}" >> "$GITHUB_ENV"
           echo "TR_DEPLOY_MUTEX_CREATED_AT=${DEPLOY_MUTEX_CREATED_AT}" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.deploy.outputs.commit }}
           fetch-depth: 2
 
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Compute watchdog args (hotfix vs normal)
         id: wd_args
@@ -973,10 +1077,11 @@ jobs:
         # docs/design/fast-admission-widening.md section 5.7: re-imaged and
         # rescheduled on every control-plane release, not behind the trust
         # jobs' opt-in, so its settings move with the control plane's. Its
-        # script pins the mode (dry-run since WS1: each run reads and
-        # reports, writing nothing) and max rank 0, until an activation step
-        # moves them;
-        # even in apply mode it writes nothing before fastpathctl enabler arm.
+        # script pins the mode (apply since WS2, armed 2026-11-09: each run
+        # writes the allow-list) and max rank 10 (WS4), so the ten largest
+        # eligible workspaces join beside the include list, until an
+        # activation step moves them; fastpathctl enabler pause stops its
+        # writes without a deploy.
         run: bash scripts/deploy/fastpath_enabler_job.sh
 
       - name: Enforce Google Data Manager sharing disabled
@@ -1054,7 +1159,8 @@ jobs:
           # directly. Private origins intentionally return Google's platform
           # 404 outside the load balancer, so retain the staged regional
           # canaries above and require exact revision/config convergence here.
-          for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+          verify_region() {
+            local region="$1"
             service_json=$(gcloud run services describe "${SERVICE}" \
               --project="${PROJECT_ID}" --region="${region}" \
               --format=json)
@@ -1099,7 +1205,11 @@ jobs:
             retired_secret_count=$(jq -r '
               [
                 .spec.containers[0].env[]?
-                | select(.name == "TR_GOOGLE_ADS_CONVERSION_FEED_PASSWORD")
+                | select(
+                    .name == "TR_GOOGLE_ADS_CONVERSION_FEED_PASSWORD"
+                    or .name == "TR_OPS_CHAT_WEBHOOK_SECRET"
+                    or .name == "TR_OPS_CHAT_WEBHOOK_URLS"
+                  )
               ]
               | length
             ' <<<"${revision_json}")
@@ -1109,7 +1219,24 @@ jobs:
               echo "release=${active_release} expected=${SHA} retired_secret_count=${retired_secret_count}" >&2
               exit 1
             fi
+          }
+
+          # Independent, read-only checks after all ramps. Run each as a
+          # standalone background command (not in an if/|| that disables
+          # errexit inside the function). Every child's exit status is gated.
+          pids=()
+          for region in us-central1 us-east4 europe-west4 southamerica-east1; do
+            verify_region "$region" &
+            pids+=("$!")
           done
+          failed=0
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::Regional smoke verification failed"
+            exit 1
+          fi
 
           python3 - <<'PY'
           import json
@@ -1242,7 +1369,7 @@ jobs:
     # owner cutover it deploys the smokeable run.app companion; after cutover
     # it detects the public backend in the live map and preserves routed-mode
     # ingress/header trust on every later automatic deploy.
-    needs: [rollout-secondaries, admit-cloud]
+    needs: [rollout-secondaries, admit-cloud, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     continue-on-error: false
     runs-on: ubuntu-latest
@@ -1257,16 +1384,20 @@ jobs:
       REGION: us-central1
       SERVICE: trusted-router
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+          fetch-depth: 0
+          filter: blob:none
 
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Resolve fail-closed public deployment stage
         id: public_stage
@@ -1287,7 +1418,27 @@ jobs:
             echo "public backend is not live; deploying smokeable companion only"
           fi
 
+      # Observations have no deploy outputs and cannot gate or suppress a mutation.
+      - name: Observe public fleet before deployment
+        if: steps.public_stage.outputs.stage == 'routed'
+        continue-on-error: true
+        run: python3 -m scripts.deploy.public_rollout_report before
+
+      - name: Verify independent website release for worker-only changes
+        id: website
+        if: steps.public_stage.outputs.stage == 'routed' && github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: |
+          bash scripts/deploy/deploy_mutex.sh assert
+          python3 -m scripts.deploy.public_reuse plan
+
       - name: Deploy isolated T1 public service
+        if: steps.website.outcome != 'success' || steps.website.outputs.reuse != 'true'
         run: bash scripts/deploy/public_surface.sh "${{ steps.public_stage.outputs.stage }}"
 
       - name: Smoke isolated T1 public service
@@ -1311,11 +1462,37 @@ jobs:
             done
           done
 
+      - name: Report whether the public deployment changed the fleet
+        if: success() && steps.public_stage.outputs.stage == 'routed'
+        continue-on-error: true
+        env:
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: python3 -m scripts.deploy.public_rollout_report after
+
+      - name: Certify full website publication after smoke tests
+        id: website_receipt
+        if: success() && steps.public_stage.outputs.stage == 'routed' && github.event_name == 'push' && steps.website.outputs.reuse != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: python3 -m scripts.deploy.public_reuse record
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() && steps.website_receipt.outputs.certified == 'true'
+        continue-on-error: true
+        with:
+          name: website-release-${{ github.run_attempt }}
+          path: website-receipt/release.json
+          retention-days: 7
+
   settle-drain-worker:
     # Follow every successful router rollout with the same serving image/SA.
     # The parent reservation spans this job and its verification; never acquire
     # or release an independent lease for the worker.
-    needs: [rollout-secondaries, admit-cloud]
+    needs: [rollout-secondaries, admit-cloud, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     continue-on-error: false
     runs-on: ubuntu-latest
@@ -1330,19 +1507,19 @@ jobs:
       REGION: us-central1
       SERVICE: trusted-router
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # inputs.sha is an image tag abbreviation, not a fetchable Git ref.
-          ref: ${{ github.sha }}
+          # The selected train's full commit, never the initiating run's SHA.
+          ref: ${{ needs.select-release.outputs.commit }}
 
       - name: Authenticate to GCP via WIF
-        uses: google-github-actions/auth@v3
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: google-github-actions/setup-gcloud@v3
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Deploy and verify dedicated settle-drain worker
         run: bash scripts/deploy/settle_drain_worker.sh
@@ -1393,15 +1570,15 @@ jobs:
   # result; that is the workflow's full-convergence gate.
   # ---------------------------------------------------------------------------
   verify-cloud-complete:
-    needs: [rollout-secondaries]
+    needs: [rollout-secondaries, select-release]
     if: ${{ always() && needs.rollout-secondaries.result != 'skipped' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
+          ref: ${{ needs.select-release.outputs.commit }}
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Install runtime
         run: uv sync --frozen
 
@@ -1412,17 +1589,17 @@ jobs:
         run: bash scripts/deploy/verify_gcp_complete.sh
 
   finalize-cloud:
-    needs: [admit-cloud, migrate-schema, sync-runtime-secrets, confirm-current-main, confirm-still-on-main, deploy, rollout-secondaries, public-surface-companion, settle-drain-worker, verify-cloud-complete]
+    needs: [admit-cloud, confirm-regions-ready, migrate-schema, sync-runtime-secrets, sync-public-snapshots, confirm-current-main, confirm-still-on-main, deploy, rollout-secondaries, public-surface-companion, settle-drain-worker, verify-cloud-complete, select-release]
     if: ${{ always() && github.repository == 'Lore-Hex/quill-router' && needs.admit-cloud.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
-      - uses: google-github-actions/auth@v3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: google-github-actions/setup-gcloud@v3
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Finalize cloud reservation
         env:
           TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
@@ -1433,14 +1610,38 @@ jobs:
           export TR_DEPLOY_OUTCOME=failure
           if jq -e 'all(.[]; .result == "success")' <<< "$RESULTS" >/dev/null; then
             TR_DEPLOY_OUTCOME=success
+          elif jq -e '."select-release".result == "success" and
+            ."select-release".outputs.proceed == "false" and
+            ([."migrate-schema", ."sync-runtime-secrets", ."sync-public-snapshots", .deploy, ."rollout-secondaries",
+              ."public-surface-companion", ."settle-drain-worker", ."verify-cloud-complete"] |
+              all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
+            # An earlier train already delivered this batch. Nothing mutated.
+            TR_DEPLOY_OUTCOME=success
+          elif jq -e '(."select-release".result == "failure" or ."select-release".result == "cancelled") and
+            ([."confirm-regions-ready", ."migrate-schema", ."sync-runtime-secrets", ."sync-public-snapshots", ."confirm-still-on-main",
+              .deploy, ."rollout-secondaries", ."public-surface-companion", ."settle-drain-worker",
+              ."verify-cloud-complete"] | all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
+            # Selection only reads GitHub. Its failure stays red, but must not
+            # strand the production lease before any mutation has started.
+            TR_DEPLOY_OUTCOME=success
           elif jq -e '."confirm-still-on-main".result == "success" and
             ."confirm-still-on-main".outputs.on_main == "false" and
             ."migrate-schema".result == "success" and ."sync-runtime-secrets".result == "success" and
-            .deploy.result == "skipped"' <<< "$RESULTS" >/dev/null; then
+            ."sync-public-snapshots".result == "skipped" and .deploy.result == "skipped"' <<< "$RESULTS" >/dev/null; then
             # The commit left main during the lease wait and nothing shipped: a
             # clean skip, so the reservation is released rather than blocked.
             # (A superseded run never holds the lease: confirm-current-main runs
             # before admit-cloud.)
+            TR_DEPLOY_OUTCOME=success
+          elif jq -e '."confirm-regions-ready".result == "failure" and
+            ."migrate-schema".result == "success" and ."sync-runtime-secrets".result == "success" and
+            ([."sync-public-snapshots", .deploy, ."rollout-secondaries", ."public-surface-companion", ."settle-drain-worker",
+              ."verify-cloud-complete"] | all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
+            # The read-only region check failed (a region was refused, or could
+            # not be read) before the first revision rolled out: every job that
+            # changes a serving revision was skipped. Nothing of this run is
+            # left to verify, so the reservation is released for the next run.
+            # The run itself still fails, on confirm-regions-ready.
             TR_DEPLOY_OUTCOME=success
           fi
           bash scripts/deploy/deploy_mutex.sh release
@@ -1448,3 +1649,24 @@ jobs:
             echo '::error::Cloud reservation retained. Verify rollback and owner termination before recovery.'
             exit 1
           fi
+
+  sync-provider-dashboard-viewers:
+    needs: [select-release, public-surface-companion, finalize-cloud]
+    if: >-
+      github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' &&
+      needs.select-release.outputs.proceed == 'true' &&
+      needs.public-surface-companion.result == 'success' && needs.finalize-cloud.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --frozen --no-dev
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - run: uv run --no-sync python -m scripts.sync_provider_ops_access --apply

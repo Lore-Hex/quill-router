@@ -56,7 +56,7 @@ Fields, all required:
   and the set is non-empty (an empty set admits every workspace, which is the
   member absent). Python answers a workspace the set leaves out as with
   admission off, so the edge composes that answer and passes only the
-  workspaces it names (docs/design/fast-admission-e2-g15-async.md section
+  workspaces it names while edge tickets are off (docs/design/fast-admission-e2-g15-async.md section
   4.1). A second optional member, ``admission_excluded_workspaces``: the
   fast-path pilot workspaces outside ``async_settle_fastpath_overlap_workspaces``
   that admission would otherwise cover (all of them with no
@@ -65,9 +65,27 @@ Fields, all required:
   when that is present: async settle takes no request the fast path takes
   (section 4.5). Go reads a workspace as covered when admission is on, the
   first member is absent or names it, and the second does not name it.
-  ``null`` and an empty array are refused for both.
+  ``null`` and an empty array are refused for both. In all mode with an
+  empty async pilot set the second member is the reserved list
+  (``async_settle_fastpath_reserved_workspaces``,
+  docs/design/fast-admission-widening.md section 9.1) and the first is
+  absent: every other workspace is admitted. Optional ``edge_tickets: true``
+  requires admission enabled. Its optional ``edge_ticket_workspaces`` is a
+  sorted, unique set of 1 to 32 ids; absent means every workspace admission
+  covers. Both members are absent with the edge-ticket switch off; null and
+  false are refused. Optional ``edge_leased: true``
+  (``fastpath_edge_async_leased``, docs/design/fast-admission-e2-g15-async.md
+  "Leased answers") requires admission enabled: the edge answers an async-v1
+  authorize of a covered workspace that it leases itself, with Python's
+  answer to a leased authorization (``async_settle_admits_request`` with
+  ``leased=True``, the admission-off answer). Its optional
+  ``overlap_workspaces`` is the sorted overlap workspaces admission covers,
+  1 to 32, within ``admission_workspaces`` when present and outside
+  ``admission_excluded_workspaces``: their leased authorizations are still
+  ticketed, so the edge passes them. Both members are absent with the switch
+  off; null and false are refused.
 
-Five fields are optional:
+Eight top-level fields are optional:
 
 - ``fastpath_pilot_key_windows``: ``"alert"`` or ``"enforce"``, the setting of
   that name (docs/design/fast-admission-e2-key-windows.md section 5): which
@@ -75,6 +93,26 @@ Five fields are optional:
   ``off``, so the default body is byte-identical to one from before the field
   existed, and Go reads absent as ``off``. ``null`` and ``"off"`` are refused,
   so each mode has exactly one encoding.
+- ``fastpath_pilot_strict_keys``: ``"shadow"`` or ``"enforce"``, the setting of
+  that name (docs/design/fast-admission-e2-strict-keys.md section 5): whether
+  the edge composes (shadow) or decides (enforce) a ``budget_strict`` key with
+  no lifetime limit and no spend window. Absent when the setting is ``off``,
+  so the default body is byte-identical, and Go reads absent as ``off``.
+  ``null`` and ``"off"`` are refused. Go reads it before the publisher writes
+  it.
+- ``fastpath_pilot_soft_caps``: ``"shadow"`` or ``"enforce"``, the setting of
+  that name (docs/design/fast-admission-e2-soft-caps.md section 5): whether
+  the edge composes and checks (shadow) or answers (enforce) a request on a
+  key with a lifetime cap that is not ``budget_strict``, when the room under
+  the cap is at least ten of the request's holds. Absent when the setting is
+  ``off``, so the default body is byte-identical, and Go reads absent as
+  ``off``. ``null`` and ``"off"`` are refused. Go reads it before the
+  publisher writes it.
+- ``fastpath_edge_hosted_decide``: ``true`` when the setting of that name is
+  on; absent otherwise. Permits the exact hosted decision model arm. The
+  nested ``async_settle.decide_route`` is present as ``true`` when this mode is
+  ``shadow`` or ``on`` and ``async_settle_decide_route`` is on. Neither member changes
+  the dormant canonical bytes; false, null and other types are refused.
 - ``fastpath_edge_streams``: ``true`` when the settings
   ``fastpath_edge_streams``, ``fastpath_pilot_streams`` and
   ``reap_snapshot_booking_enabled`` are all on
@@ -107,7 +145,7 @@ from __future__ import annotations
 
 from typing import Annotated, Final, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from trusted_router.billing_snapshot import Digest, Frozen, Identity, UInt, canonical_bytes
 
@@ -155,6 +193,8 @@ class EdgeStageD(Frozen):
 class EdgeAsyncSettle(Frozen):
     admission_enabled: Flag
     edge_decide: Flag
+    # Optional, true only: Python supports decide tickets.
+    decide_route: Flag | None = Field(default=None, exclude_if=lambda value: value is None)
     ticket_authority: Flag
     typed_records: Flag
     # Optional: the pilot set admission covers, present only with admission
@@ -171,10 +211,50 @@ class EdgeAsyncSettle(Frozen):
         default=None, exclude_if=lambda value: value is None,
     )
 
+    edge_tickets: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    edge_ticket_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    # Optional: the edge answers an async-v1 authorize of a covered workspace
+    # it leases itself, with Python's answer to a leased authorization
+    # (fastpath_edge_async_leased; Settings.async_settle_admits_request with
+    # leased=True). Present only as true and with admission on.
+    edge_leased: Literal[True] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    # Optional: the overlap workspaces admission covers, whose leased
+    # authorizations Python still tickets; present only with edge_leased and
+    # at least one. The canonical bytes omit it when absent.
+    overlap_workspaces: tuple[WorkspaceId, ...] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+    @field_validator("edge_tickets", "edge_leased", mode="before")
+    @classmethod
+    def tickets_true(cls, value: object, info: ValidationInfo) -> object:
+        if value is not None and value is not True:
+            raise ValueError(f"{info.field_name} is absent when off, never null or false")
+        return value
+
     @model_validator(mode="after")
     def admission_set(self) -> Self:
+        if "decide_route" in self.model_fields_set and self.decide_route is not True:
+            raise ValueError("decide_route is absent when off, never null or false")
+        for switch, on in (("edge_tickets", self.edge_tickets), ("edge_leased", self.edge_leased)):
+            if switch in self.model_fields_set and on is not True:
+                raise ValueError(f"{switch} is absent when off, never null or false")
+            if on and not self.admission_enabled:
+                raise ValueError(f"{switch} requires admission_enabled")
+        if "edge_ticket_workspaces" in self.model_fields_set and not self.edge_tickets:
+            raise ValueError("edge_ticket_workspaces requires edge_tickets")
+        if "overlap_workspaces" in self.model_fields_set and not self.edge_leased:
+            raise ValueError("overlap_workspaces requires edge_leased")
         for name, workspaces in (("admission_workspaces", self.admission_workspaces),
-                                 ("admission_excluded_workspaces", self.admission_excluded_workspaces)):
+                                 ("admission_excluded_workspaces", self.admission_excluded_workspaces),
+                                 ("edge_ticket_workspaces", self.edge_ticket_workspaces),
+                                 ("overlap_workspaces", self.overlap_workspaces)):
             if workspaces is None:
                 if name in self.model_fields_set:
                     raise ValueError(f"{name} is absent when it names none, never null")
@@ -189,6 +269,12 @@ class EdgeAsyncSettle(Frozen):
         excluded, covered = self.admission_excluded_workspaces, self.admission_workspaces
         if excluded is not None and covered is not None and not set(excluded) <= set(covered):
             raise ValueError("admission_excluded_workspaces must be within admission_workspaces")
+        # And an overlap workspace is one admission covers.
+        overlap = self.overlap_workspaces
+        if overlap is not None and covered is not None and not set(overlap) <= set(covered):
+            raise ValueError("overlap_workspaces must be within admission_workspaces")
+        if overlap is not None and excluded is not None and set(overlap) & set(excluded):
+            raise ValueError("overlap_workspaces must be outside admission_excluded_workspaces")
         return self
 
 
@@ -218,7 +304,18 @@ class EdgePolicyV1(Frozen):
     fastpath_pilot_key_windows: Literal["alert", "enforce"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
+    # Optional: absent is "off", and the canonical bytes omit it then.
+    fastpath_pilot_strict_keys: Literal["shadow", "enforce"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+    # Optional: absent is "off", and the canonical bytes omit it then.
+    fastpath_pilot_soft_caps: Literal["shadow", "enforce"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     # Optional: absent is off, and the canonical bytes omit it then.
+    fastpath_edge_hosted_decide: Flag | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     fastpath_edge_streams: Flag | None = Field(
         default=None, exclude_if=lambda value: value is None,
     )
@@ -237,8 +334,14 @@ class EdgePolicyV1(Frozen):
 
     @model_validator(mode="after")
     def consistent(self) -> Self:
+        if "fastpath_edge_hosted_decide" in self.model_fields_set and self.fastpath_edge_hosted_decide is not True:
+            raise ValueError("fastpath_edge_hosted_decide is absent when off, never null or false")
         if self.fastpath_pilot_key_windows is None and "fastpath_pilot_key_windows" in self.model_fields_set:
             raise ValueError("fastpath_pilot_key_windows is absent when off, never null")
+        if self.fastpath_pilot_strict_keys is None and "fastpath_pilot_strict_keys" in self.model_fields_set:
+            raise ValueError("fastpath_pilot_strict_keys is absent when off, never null")
+        if self.fastpath_pilot_soft_caps is None and "fastpath_pilot_soft_caps" in self.model_fields_set:
+            raise ValueError("fastpath_pilot_soft_caps is absent when off, never null")
         if self.fastpath_edge_streams is not True and "fastpath_edge_streams" in self.model_fields_set:
             raise ValueError("fastpath_edge_streams is absent when off, never null or false")
         if self.fastpath_stream_ceiling is not True and "fastpath_stream_ceiling" in self.model_fields_set:

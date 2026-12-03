@@ -32,16 +32,19 @@ def get(host: str, path: str, staged: bool) -> tuple[int, dict, bytes]:
 def smoke(staged: bool) -> None:
     for market in load_markets():
         host = market["domain"]
-        for path, expected in (
+        forward = market.get("forward_to")
+        canonical = market.get("canonical_domain", host)
+        for path, expected in () if forward else (
             ("/", market["name"].encode()),
-            ("/robots.txt", f"https://{host}/sitemap.xml".encode()),
-            ("/sitemap.xml", f"https://{host}/".encode()),
+            ("/robots.txt", f"https://{canonical}/sitemap.xml".encode()),
+            ("/sitemap.xml", f"https://{canonical}/".encode()),
             (f"/assets/og-{market['slug']}.png", b"\x89PNG"),
         ):
             status, _, body = get(host, path, staged)
             if status != 200 or expected not in body:
                 raise AssertionError(f"{host}{path}: unexpected status/content {status}")
         for alias in [
+            *([host] if forward else []),
             "www." + host,
             *market["aliases"],
             *["www." + name for name in market["aliases"]],
@@ -50,15 +53,15 @@ def smoke(staged: bool) -> None:
             location = next((v for k, v in headers.items() if k.lower() == "location"), "")
             target = urlparse(location)
             if (
-                status != 301
+                status != (302 if alias.removeprefix("www.") in market.get("temporary_aliases", []) else 301)
                 or target.scheme != "https"
-                or target.hostname != host
+                or target.hostname != (forward or host)
                 or target.port not in (None, 443)
                 or target.path != "/"
                 or parse_qs(target.query) != {"utm_source": ["smoke"]}
             ):
                 raise AssertionError(f"{alias}: unexpected redirect {status} {location}")
-        print(f"PASS {host}: content, robots, sitemap, OG, aliases", flush=True)
+        print(f"PASS {host}: " + (f"forwards to {forward}" if forward else "content, robots, sitemap, OG, aliases"), flush=True)
     for host in ("trustedrouter.com", "trust.trustedrouter.com", "status.trustedrouter.com"):
         status, _, _ = get(host, "/", False)
         if status != 200:

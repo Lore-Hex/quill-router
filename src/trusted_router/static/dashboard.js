@@ -66,7 +66,7 @@ const SIGNIN_MODES = {
     signup: {
         kicker: "Create your account",
         title: "Get your API key",
-        sub: "No card required. Start with 1 million free tokens.",
+        sub: "No card required. Start with up to 1 million free tokens.",
         ask: "Already have an account?",
         action: "Sign in",
         to: "signin",
@@ -116,6 +116,76 @@ function trackFunnelEvent(event) {
         keepalive: true,
     }).catch(() => {
         /* measurement is best-effort and must never interrupt sign-in */
+    });
+}
+const CLICKABLE = "a[href], button, summary, [role='button']";
+// Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
+const MAX_TRACKED_CLICKS = 30;
+let trackedClicks = 0;
+function clickSection(element) {
+    // Pop-ups (the sign-in dialog) report through their own events.
+    if (element.closest("dialog"))
+        return null;
+    if (element.closest(".trnav"))
+        return "site_menu";
+    if (element.closest(".site-footer"))
+        return "footer";
+    if (element.closest(".public-hero, .compare-hero, main > section:first-of-type"))
+        return "header";
+    if (element.closest("main"))
+        return "body";
+    return null;
+}
+// Copy buttons come from several components: each has a data-*copy* attribute, the
+// copy-code action, or a label starting "Copy". The label is read here, never sent.
+function isCopyControl(element) {
+    if (element.closest('[data-action="copy-code"]'))
+        return true;
+    if (element.getAttributeNames().some((name) => name.startsWith("data-") && name.includes("copy")))
+        return true;
+    return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
+}
+function clickDetails(element) {
+    if (element.closest('[data-action="open-signin"]'))
+        return { kind: "sign_in" };
+    if (isCopyControl(element))
+        return { kind: "copy" };
+    if (element.tagName === "SUMMARY")
+        return { kind: "expand" };
+    if (!(element instanceof HTMLAnchorElement))
+        return { kind: "button" };
+    let url;
+    try {
+        url = new URL(element.href, location.href);
+    }
+    catch {
+        return { kind: "link" };
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:")
+        return { kind: "outside_link" };
+    if (url.origin !== location.origin)
+        return { kind: "outside_link", destination_host: url.hostname };
+    if (url.pathname === location.pathname && url.hash)
+        return { kind: "same_page" };
+    return { kind: "link", destination_path: url.pathname };
+}
+function trackPageClick(target) {
+    const element = target.closest(CLICKABLE);
+    if (!element || trackedClicks >= MAX_TRACKED_CLICKS)
+        return;
+    const section = clickSection(element);
+    if (!section)
+        return;
+    trackedClicks += 1;
+    const click = { section, ...clickDetails(element) };
+    void fetch("/analytics/events", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ event: "page.clicked", click }),
+        credentials: "same-origin",
+        keepalive: true,
+    }).catch(() => {
+        /* measurement is best-effort and must never interrupt navigation */
     });
 }
 function trackEngagedLanding() {
@@ -217,9 +287,15 @@ async function startMetaMaskSignin() {
         setSigninError("Wallet connection was rejected.");
         return;
     }
-    const challenge = await postJSON("/v1/auth/wallet/challenge", { address });
+    // A 403 carries the reason (for example, new accounts cannot be created
+    // with a wallet). Show it instead of asking the visitor to retry.
+    let refusal = "";
+    const noteRefusal = (message) => {
+        refusal = message;
+    };
+    const challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
     if (!challenge?.data?.message) {
-        setSigninError("Unable to start sign-in. Please try again.");
+        setSigninError(refusal || "Unable to start sign-in. Please try again.");
         return;
     }
     let signature;
@@ -233,18 +309,14 @@ async function startMetaMaskSignin() {
         setSigninError("Sign-in was cancelled.");
         return;
     }
-    const verify = await postJSON("/v1/auth/wallet/verify", {
-        address,
-        signature,
-        nonce: challenge.data.nonce,
-    });
+    const verify = await postJSON("/v1/auth/wallet/verify", { address, signature, nonce: challenge.data.nonce }, noteRefusal);
     if (!verify?.data?.redirect) {
-        setSigninError("Verification failed. The nonce may have expired.");
+        setSigninError(refusal || "Verification failed. The nonce may have expired.");
         return;
     }
     location.href = requestedSigninTarget() ?? verify.data.redirect;
 }
-async function postJSON(path, body) {
+async function postJSON(path, body, onForbidden) {
     try {
         const res = await fetch(path, {
             method: "POST",
@@ -252,8 +324,14 @@ async function postJSON(path, body) {
             body: JSON.stringify(body),
             credentials: "same-origin",
         });
-        if (!res.ok)
+        if (!res.ok) {
+            if (res.status === 403 && onForbidden) {
+                const refused = (await res.json());
+                if (refused?.error?.message)
+                    onForbidden(refused.error.message);
+            }
             return null;
+        }
         return (await res.json());
     }
     catch {
@@ -295,17 +373,21 @@ function applyAuthAwareChrome() {
         const homepageCta = el.hasAttribute("data-homepage-cta");
         replacement.textContent = homepageCta
             ? "Get my API key"
-            : el.textContent && el.textContent.trim().toLowerCase().includes("api key")
+            : el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key")
                 ? "Open console"
                 : "Console";
         if (homepageCta)
             replacement.setAttribute("data-homepage-cta", "");
         el.replaceWith(replacement);
     });
-    // The hero note ("No card required...") is for visitors. Keep its space so
-    // the hero does not shift for signed-in people.
-    document.querySelectorAll(".cta-note").forEach((note) => {
-        note.style.visibility = "hidden";
+    // Sign-up notes ("No card required...", free tokens, starter credit) are for
+    // visitors. Hide them for signed-in people, keeping their space so the
+    // page does not shift.
+    const signupNote = /no card required|free tokens|starter credit/i;
+    document.querySelectorAll(".cta-note, .md-no-card, .compare-cta-note, .hero-free-note, .microcopy, [data-signup-note]").forEach((note) => {
+        if (note.matches(".cta-note, [data-signup-note]") || signupNote.test(note.textContent || "")) {
+            note.style.visibility = "hidden";
+        }
     });
 }
 function init() {
@@ -316,6 +398,7 @@ function init() {
         const target = event.target;
         if (!target)
             return;
+        trackPageClick(target);
         const opener = target.closest('[data-action="open-signin"]');
         if (opener) {
             event.preventDefault();

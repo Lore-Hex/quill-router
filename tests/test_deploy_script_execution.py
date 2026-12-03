@@ -752,7 +752,7 @@ def test_gcp_no_traffic_warm_preprovisions_and_validates_private_candidate(
     assert deploy[deploy.index("--min-instances") + 1] == "2"
     # Declared autoscaling ceiling per revision (async-settle §5 fleet budget caps = 2x).
     assert deploy[deploy.index("--max-instances") + 1] == "12"
-    assert deploy[deploy.index("--concurrency") + 1] == "8"
+    assert deploy[deploy.index("--concurrency") + 1] == "16"
     assert deploy.count("--no-cpu-throttling") == 1
     assert "--cpu-throttling" not in deploy
     assert "--no-traffic" in deploy
@@ -875,6 +875,14 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
         async_settle_shadow_attachment_bucket=rendered["TR_ASYNC_SETTLE_SHADOW_ATTACHMENT_BUCKET"],
         async_settle_pilot_workspaces=rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"],
         async_settle_pilot_cap_micro=rendered["TR_ASYNC_SETTLE_PILOT_CAP_MICRO"],
+        # All mode and its lists, which give the empty pilot set its meaning
+        # (docs/design/fast-admission-widening.md section 9.1).
+        storage_backend=rendered["TR_STORAGE_BACKEND"],
+        fastpath_pilot_all=rendered["TR_FASTPATH_PILOT_ALL"],
+        fastpath_pilot_workspaces=rendered["TR_FASTPATH_PILOT_WORKSPACES"],
+        fastpath_pilot_exclude=rendered["TR_FASTPATH_PILOT_EXCLUDE"],
+        async_settle_fastpath_overlap_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES"],
+        async_settle_fastpath_reserved_workspaces=rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"],
         async_settle_enabled=rendered["TR_ASYNC_SETTLE_ENABLED"],
         async_settle_protection=rendered["TR_ASYNC_SETTLE_PROTECTION"],
         settle_outbox_fast_drain_enabled=rendered["TR_SETTLE_OUTBOX_FAST_DRAIN_ENABLED"],
@@ -904,19 +912,22 @@ def test_rollout_keeps_shadow_canary_4_opted_out_with_pilot_pins(
     assert not hasattr(app.state, "async_settle_shadow")
     assert config.async_settle_enabled is True
     assert config.async_settle_admission_enabled is True
-    assert config.async_settle_pilot_workspace_ids == {
-        "45819281-0ce9-4811-a0cd-c660ab3a116d", "162e441a-5d13-414f-92bd-7c6cd805faa3",
-    }
-    assert admission_workspaces(config) == {"admission_workspaces": [
-        "162e441a-5d13-414f-92bd-7c6cd805faa3", "45819281-0ce9-4811-a0cd-c660ab3a116d",
-    ]}
+    # Every workspace since 2026-11-10: an empty pilot set in all mode, and
+    # the policy names only the reserved list, as the excluded member.
+    assert rendered["TR_FASTPATH_PILOT_ALL"] == "true"
+    assert rendered["TR_ASYNC_SETTLE_PILOT_WORKSPACES"] == ""
+    assert config.async_settle_pilot_workspace_ids == frozenset()
+    reserved = config.async_settle_fastpath_reserved_workspace_ids
+    assert reserved == frozenset(rendered["TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES"].split(","))
+    assert len(reserved) == 2
+    assert admission_workspaces(config) == {"admission_excluded_workspaces": sorted(reserved)}
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
     assert not config.settle_outbox_fast_drain_enabled
     assert config.async_settle_shadow_workspace_ids == set()
     for workspace in ("162e441a-5d13-414f-92bd-7c6cd805faa3", "45819281-0ce9-4811-a0cd-c660ab3a116d",
-                      "stale-opt-in"):
-        assert config.async_settle_pilot_allows(workspace) is (workspace != "stale-opt-in")
+                      "stale-opt-in", *sorted(reserved)):
+        assert config.async_settle_pilot_allows(workspace) is (workspace not in reserved)
         assert not in_v2_cohort(config.regional_async_settle_shadow_policy(), workspace,
                                config.async_settle_enabled, config.async_settle_shadow_workspace_ids)
 
@@ -958,9 +969,9 @@ def test_rendered_shadow_pins_install_only_in_serving_regions(
     assert config.effective_async_settle_shadow_policy() == ""
     assert config.async_settle_shadow_workspace_ids == set()
     assert config.async_settle_admission_enabled is True
-    assert config.async_settle_pilot_workspace_ids == {
-        "45819281-0ce9-4811-a0cd-c660ab3a116d", "162e441a-5d13-414f-92bd-7c6cd805faa3",
-    }
+    # Every workspace since 2026-11-10: the rendered pilot set is empty.
+    assert config.async_settle_pilot_workspace_ids == frozenset()
+    assert config.async_settle_pilot_allows("ws-synthetic-anyone")
     assert config.async_settle_pilot_cap_micro == 5000000
     assert config.async_settle_protection is True
     assert not config.settle_outbox_fast_drain_enabled
@@ -1167,10 +1178,25 @@ def test_rollout_pins_the_image_digest_before_any_revision(
     assert not any(call[0] == "docker" for call in run.calls)
 
 
+@pytest.mark.parametrize("optional_secrets_exist", [True, False], ids=["present", "absent"])
 def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
     harness: DeployScriptHarness,
+    monkeypatch: pytest.MonkeyPatch,
+    optional_secrets_exist: bool,
 ) -> None:
-    run = harness.run("scripts/deploy/rollout.sh")
+    script = "scripts/deploy/rollout.sh"
+    rollout = (ROOT / script).read_text().replace("\\\n", "")
+    optional_bindings = re.findall(
+        r'^\s*add_secret_env_if_exists\s+"([^"]+)"\s+"([^"]+)"', rollout, re.M,
+    )
+    assert optional_bindings
+    inventory = "\n".join(secret for _, secret in optional_bindings) if optional_secrets_exist else ""
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES, script,
+        replace(fixture, responses=((r"secrets list --format=value\(name\)", inventory), *fixture.responses)),
+    )
+    run = harness.run(script)
     assert run.returncode == 0, summarise(run)
 
     inventory_calls = [
@@ -1185,6 +1211,16 @@ def test_rollout_lists_optional_secrets_once_without_missing_secret_probes(
         and call[4] == "describe"
         for call in run.calls
     )
+
+    deploys = _gcloud_calls(run, "run", "deploy")
+    assert deploys
+    for deploy in deploys:
+        removed = deploy[deploy.index("--remove-secrets") + 1].split(",")
+        assert "TR_LIGHTNING_FUNDING_TOKEN" in removed
+        updated = deploy[deploy.index("--update-secrets") + 1].split(",")
+        for env_name, secret_name in optional_bindings:
+            assert (f"{env_name}={secret_name}:latest" in updated) == optional_secrets_exist
+            assert (env_name in removed) != optional_secrets_exist
 
 
 def test_rollout_fails_closed_when_optional_secret_inventory_is_unavailable(
@@ -1298,6 +1334,178 @@ def test_gcp_failed_candidate_warm_restores_zero_traffic_capacity(
         if "--remove-tags=staged-probe" in call
     )
     assert tag_index < restore_index
+
+
+RESTRICTED_INGRESS = "internal-and-cloud-load-balancing"
+
+
+def _combined_service_deploys(run: HarnessRun) -> list[tuple[int, list[str]]]:
+    return [
+        (index, call)
+        for index, call in enumerate(run.calls)
+        if call[0] == "gcloud" and call[3:6] == ["run", "deploy", "trusted-router"]
+    ]
+
+
+@pytest.mark.parametrize("no_traffic", ["0", "1"])
+@pytest.mark.parametrize(
+    "targets",
+    [*((region,) for region in ROUTER_REGIONS), ROUTER_REGIONS],
+    ids=[*ROUTER_REGIONS, "all-regions"],
+)
+def test_every_rollout_deploy_leaves_the_combined_service_load_balancer_only(
+    harness: DeployScriptHarness, targets: tuple[str, ...], no_traffic: str,
+) -> None:
+    """2026-11-16: three regions sat at ingress `all` because no deploy set it.
+
+    Each region starts at `all`, as us-east4, europe-west4 and
+    southamerica-east1 did. The workflow deploys one region per process (the
+    primary and each secondary) and an operator run deploys them together; in
+    every case the deploy call itself carries the ingress, so no separate
+    service update is added, and the warm reads the restricted value back and
+    takes the capacity check instead of probing run.app.
+    """
+    run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={
+            "TR_DEPLOY_TARGET_REGIONS": ",".join(targets),
+            "TR_DEPLOY_NO_TRAFFIC": no_traffic,
+            "HARNESS_ROLLOUT_INITIAL_INGRESS": "all",
+        },
+    )
+    assert run.returncode == 0, summarise(run)
+    deploys = _combined_service_deploys(run)
+    assert sorted(call[call.index("--region") + 1] for _, call in deploys) == sorted(targets)
+    for _, deploy in deploys:
+        assert deploy.count("--ingress") == 1, deploy
+        assert deploy[deploy.index("--ingress") + 1] == RESTRICTED_INGRESS
+    assert run.rollout_ingress_state == {region: RESTRICTED_INGRESS for region in targets}
+    # No second mutation of the service: the deploy call is the only writer.
+    assert not [
+        call for call in run.calls
+        if call[0] == "gcloud" and "update" in call and "trusted-router" in call
+        and "update-traffic" not in call
+    ]
+    assert not [call for call in run.calls if call[0] == "curl" and "run.app" in call[-1]]
+    last_deploy = max(index for index, _ in deploys)
+    readbacks = [
+        index for index, call in enumerate(run.calls)
+        if call[:4] == ["gcloud", "run", "services", "describe"]
+        and "trusted-router" in call and "--format=json" in call and index > last_deploy
+    ]
+    assert len(readbacks) >= len(targets)
+    if no_traffic == "1":
+        first_warm_tag = next(
+            index for index, call in enumerate(run.calls)
+            if "--update-tags=staged-probe=trusted-router-candidate" in call
+        )
+        assert last_deploy < min(readbacks) < first_warm_tag
+
+
+@pytest.mark.parametrize("no_traffic", ["0", "1"])
+def test_rollout_stops_when_a_deploy_leaves_the_service_reachable_around_the_balancer(
+    harness: DeployScriptHarness, no_traffic: str,
+) -> None:
+    """A deploy whose ingress did not take stops the rollout before the warm
+    tags the candidate, before any traffic moves and before run.app is probed."""
+    run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={
+            "TR_DEPLOY_NO_TRAFFIC": no_traffic,
+            "HARNESS_ROLLOUT_INITIAL_INGRESS": "all",
+            "HARNESS_ROLLOUT_IGNORE_INGRESS": "1",
+        },
+    )
+    assert run.returncode != 0
+    assert (
+        "trusted-router in us-central1 has ingress all after a deploy that set "
+        f"{RESTRICTED_INGRESS}"
+    ) in run.stderr, summarise(run)
+    deploy_index = _combined_service_deploys(run)[-1][0]
+    after = run.calls[deploy_index + 1:]
+    assert not [call for call in after if "update-traffic" in call], after
+    assert not [call for call in after if call[0] == "curl"], after
+    # A read that succeeds and shows another value is not retried.
+    assert len(_ingress_readbacks(run)) == 1, after
+    assert not [call for call in after if call[0] == "sleep"], after
+
+
+def _ingress_readbacks(run: HarnessRun) -> list[list[str]]:
+    """The service describes between the last deploy and the first traffic or
+    tag change after it: the rollout's ingress read-back."""
+    start = _combined_service_deploys(run)[-1][0] + 1
+    readbacks: list[list[str]] = []
+    for call in run.calls[start:]:
+        if "update-traffic" in call or any(arg.startswith("--update-tags=") for arg in call):
+            break
+        if call[:4] == ["gcloud", "run", "services", "describe"] and "--format=json" in call:
+            readbacks.append(call)
+    return readbacks
+
+
+@pytest.mark.parametrize("no_traffic", ["0", "1"])
+def test_rollout_retries_a_failed_ingress_read_back_a_bounded_number_of_times(
+    harness: DeployScriptHarness, no_traffic: str,
+) -> None:
+    """A transient describe error while the mutex is held must not fail the
+    deploy: two failed reads, then a good one, and the rollout continues."""
+    run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={
+            "TR_DEPLOY_NO_TRAFFIC": no_traffic,
+            "HARNESS_ROLLOUT_INITIAL_INGRESS": "all",
+            "HARNESS_ROLLOUT_READBACK_FAILURES": "2",
+        },
+    )
+    assert run.returncode == 0, summarise(run)
+    assert len(_ingress_readbacks(run)) == 3
+    deploy_index = _combined_service_deploys(run)[-1][0]
+    assert [call for call in run.calls[deploy_index + 1:] if call[0] == "sleep"] == [
+        ["sleep", "5"], ["sleep", "5"]
+    ]
+    assert run.rollout_ingress_state == {"us-central1": RESTRICTED_INGRESS}
+
+
+@pytest.mark.parametrize("no_traffic", ["0", "1"])
+def test_rollout_stops_when_the_ingress_read_back_keeps_failing(
+    harness: DeployScriptHarness, no_traffic: str,
+) -> None:
+    """An ingress nobody could read is not an ingress that was enforced: after
+    three failed reads the rollout stops before the warm, any traffic change
+    or any run.app request."""
+    run = harness.run(
+        "scripts/deploy/rollout.sh",
+        extra_env={
+            "TR_DEPLOY_NO_TRAFFIC": no_traffic,
+            "HARNESS_ROLLOUT_READBACK_FAILURES": "99",
+        },
+    )
+    assert run.returncode != 0
+    assert (
+        "could not read Cloud Run ingress for trusted-router in us-central1 after 3 attempts"
+    ) in run.stderr, summarise(run)
+    assert len(_ingress_readbacks(run)) == 3
+    deploy_index = _combined_service_deploys(run)[-1][0]
+    after = run.calls[deploy_index + 1:]
+    assert not [call for call in after if "update-traffic" in call], after
+    assert not [call for call in after if any(a.startswith("--update-tags=") for a in call)], after
+    assert not [call for call in after if call[0] == "curl"], after
+
+
+@pytest.mark.parametrize("ingress", ["all", "internal"])
+def test_rollout_refuses_an_ingress_other_than_load_balancer_only_before_any_mutation(
+    harness: DeployScriptHarness, ingress: str,
+) -> None:
+    run = harness.run(
+        "scripts/deploy/rollout.sh", extra_env={"TR_CLOUD_RUN_INGRESS": ingress}
+    )
+    assert run.returncode != 0
+    assert (
+        "refusing rollout: TR_CLOUD_RUN_INGRESS must be internal-and-cloud-load-balancing"
+    ) in run.stderr, summarise(run)
+    # Only _lib.sh's project-number read ran; nothing was deployed or moved.
+    cloud = [call for call in run.calls if call[0] in {"gcloud", "gc", "curl"}]
+    assert cloud and all(call[3:5] == ["projects", "describe"] for call in cloud), cloud
 
 
 @pytest.mark.parametrize(
@@ -2122,6 +2330,7 @@ def test_azure_observer_executes_single_revision_bounded_http_scaling(
         assert "TR_FEDERATION_" not in mutation_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in mutation_text
         remove_index = mutation.index("--remove-env-vars")
         retired = set(mutation[remove_index + 1 : mutation.index("--min-replicas")])
         assert {
@@ -2264,8 +2473,10 @@ def test_azure_observer_initial_create_is_bounded_too(
         assert "TR_FEDERATION_" not in create_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in create_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in create_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in create_text
         settings = _settings_from_containerapp_mutation(create)
         assert settings.service_surface == "public"
+        assert settings.wallet_signin_href == "https://trustedrouter.com/?reason=signin"
         assert settings.google_oauth_login_available is False
         assert settings.github_oauth_login_available is False
     else:
@@ -2661,6 +2872,35 @@ def test_azure_canary_fails_closed_if_an_oauth_capability_flag_drifts_true(
         call[:3] == ["az", "containerapp", "show"] and "ingress.fqdn" in " ".join(call)
         for call in run.calls
     )
+
+
+@pytest.mark.parametrize("drifted", ["true", ""])
+def test_azure_canary_fails_closed_unless_the_wallet_button_points_at_the_canonical_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drifted: str,
+) -> None:
+    script = "scripts/deploy/azure_canary_app.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(
+            fixture,
+            responses=(
+                (r"TR_WALLET_LOGIN_AVAILABLE.*value", drifted),
+                *(response for response in fixture.responses if "WALLET" not in response[0]),
+            ),
+        ),
+    )
+    isolated = DeployScriptHarness(tmp_path / f"azure-canary-wallet-drift-{drifted or 'unset'}")
+
+    run = isolated.run(script, verifier_rc=0)
+
+    assert run.returncode != 0
+    assert "public canary wallet capability verification failed" in run.stderr
+    assert f"wallet={drifted or 'unset'}" in run.stderr
+    assert not any(call[:4] == ["az", "containerapp", "revision", "set-mode"] for call in run.calls)
 
 
 def test_azure_observer_rejects_a_live_legacy_private_env_after_update(
@@ -4122,7 +4362,21 @@ def test_rollout_pins_serving_region_per_target_without_inheritance(
         rendered = _cloud_run_job_env(deploy)
         assert rendered["TR_SERVING_REGION"] == deploy[deploy.index("--region") + 1]
         assert rendered["TR_PRIMARY_REGION"] == "us-central1"
+        assert rendered["TR_WORKSPACE_ORIGIN_PEER_CHECKS_ENABLED"] == "true"
+        assert rendered["TR_WORKSPACE_ORIGIN_CONTROLS_ENABLED"] == "true"
         assert deploy[deploy.index("--set-env-vars") + 1].count("TR_SERVING_REGION=") == 1
+
+
+def _reserved_workspaces() -> str:
+    """The enabler's include list less the overlap workspace, in the list's
+    order: what rollout.sh pins as the reserved list."""
+    from tests.test_fastpath_lists import resolved_lists
+
+    include = resolved_lists()["TR_FASTPATH_ENABLER_INCLUDE"].split(",")
+    return ",".join(workspace for workspace in include if workspace != "45819281-0ce9-4811-a0cd-c660ab3a116d")
+
+
+_RESERVED_WORKSPACES = _reserved_workspaces()
 
 
 @pytest.mark.parametrize("pin", ["TR_ASYNC_SETTLE_ENABLED", "TR_ASYNC_SETTLE_PROTECTION"])
@@ -4137,7 +4391,9 @@ def test_rollout_pins_async_admission_and_protection_without_inheritance(
         "TR_ASYNC_SETTLE_TICKET_ISSUER": "https://api.trustedrouter.com",
         "TR_ASYNC_SETTLE_TICKET_AUDIENCE": "router-settlement",
         "TR_ASYNC_SETTLE_AUTHORITY_EPOCH": "1",
-        "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "45819281-0ce9-4811-a0cd-c660ab3a116d,162e441a-5d13-414f-92bd-7c6cd805faa3",
+        "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "",
+        "TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES": "45819281-0ce9-4811-a0cd-c660ab3a116d",
+        "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES": _RESERVED_WORKSPACES,
         "TR_ASYNC_SETTLE_PILOT_CAP_MICRO": "5000000",
     }
     hostile = {
@@ -4149,6 +4405,8 @@ def test_rollout_pins_async_admission_and_protection_without_inheritance(
         "TR_ASYNC_SETTLE_TICKET_AUDIENCE": "old-audience",
         "TR_ASYNC_SETTLE_AUTHORITY_EPOCH": "42",
         "TR_ASYNC_SETTLE_PILOT_WORKSPACES": "unapproved",
+        "TR_ASYNC_SETTLE_FASTPATH_OVERLAP_WORKSPACES": "unapproved",
+        "TR_ASYNC_SETTLE_FASTPATH_RESERVED_WORKSPACES": "",
         "TR_ASYNC_SETTLE_PILOT_CAP_MICRO": "1",
     }
     # Challenge each boolean independently in both caller and live-primary env.
@@ -4394,11 +4652,21 @@ def test_rollout_pins_dormant_drain_knobs_without_inheritance(
 
 
 def test_rollout_negotiation_regions_are_literal_and_configured(tmp_path, monkeypatch):
-    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'europe-west4'}
+    hostile = {'TR_ASYNC_SETTLE_NEGOTIATION_REGIONS': 'southamerica-east1'}
     isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **hostile})
     run = isolated.run('scripts/deploy/rollout.sh', extra_env=hostile)
     assert run.returncode == 0, summarise(run)
     deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
     rendered = _cloud_run_job_env(deploy)
-    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4'
+    assert rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'] == 'us-central1,us-west1,us-east4,europe-west4'
     assert set(rendered['TR_ASYNC_SETTLE_NEGOTIATION_REGIONS'].split(',')) <= set(rendered['TR_REGIONS'].split(','))
+
+
+def test_rollout_renders_the_decide_async_pin_whatever_the_caller_exports(tmp_path, monkeypatch):
+    # The pin as the deploy command carries it, not as the script spells it.
+    contrary = {'TR_ASYNC_SETTLE_DECIDE_ROUTE': 'false'}
+    isolated = _rollout_harness_with_live_primary(tmp_path, monkeypatch, {**_LIVE_PRIMARY_ENV, **contrary})
+    run = isolated.run('scripts/deploy/rollout.sh', extra_env=contrary)
+    assert run.returncode == 0, summarise(run)
+    deploy = next(call for call in run.calls if call[3:5] == ['run', 'deploy'])
+    assert _cloud_run_job_env(deploy)['TR_ASYNC_SETTLE_DECIDE_ROUTE'] == 'true'

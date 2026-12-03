@@ -116,11 +116,13 @@ def _typed_authorization(
     workspace_id: str,
     key_hash: str,
     estimate: int = ESTIMATE,
+    rampart_bps: int = 0,
 ) -> GatewayAuthorization:
     outcome, auth = store.authorize_gateway_typed(
         workspace_id=workspace_id,
         key_hash=key_hash,
         estimate=estimate,
+        rampart_fee_basis_points=rampart_bps,
         has_credit_candidate=True,
         reservation_usage_type="Credits",
         model_id=MODEL_ID,
@@ -394,6 +396,24 @@ def test_typed_settle_applies_frozen_cost(fake_store: tuple[Any, Any]) -> None:
     assert generations[0]["total_cost_microdollars"] == 777_777
     assert generations[0]["tokens_prompt"] == 6_097
     assert store.get_gateway_authorization(auth.id).settled is True
+
+
+def test_scanned_byok_drain_requires_external_basis_and_debits_fee_once(fake_store):
+    store, db = fake_store
+    ws = "ws-scanned-drain"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash, rampart_bps=550)
+    row = replace(_row(auth, cost=55_000), selected_usage_type="BYOK")
+    assert apply_frozen_settle(row) == ApplyOutcome.INVALID_ROW
+    assert not store.get_gateway_authorization(auth.id).settled
+    payload = json.loads(row.settle_body)
+    payload["rampart_byok_reference_microdollars"] = 1_055_000
+    frozen = replace(row, settle_body=json.dumps(payload))
+    assert apply_frozen_settle(frozen) == ApplyOutcome.SETTLED_NOW
+    assert apply_frozen_settle(frozen) == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    assert _typed_credit(db, ws)["total_usage"] == 55_000
+    assert _generation_bodies(db)[0]["rampart_byok_reference_microdollars"] == 1_055_000
 
 
 def test_partner_replay_preserves_public_model_and_provider(
@@ -1427,18 +1447,33 @@ def test_typed_finalize_releases_hot_rows_last_in_the_same_transaction(
     # A typed miss can stage the guarded counters, but discards the whole batch
     # before the fresh sequential attempt. Both attempts retain credit/key order.
     assert db.rollback_calls - rollbacks_before == expected_attempts - 1
+    hint = "@{LOCK_SCANNED_RANGES=EXCLUSIVE} "
+    lock = (
+        "@{LOCK_SCANNED_RANGES=EXCLUSIVE} UPDATE tr_credit_balance "
+        "SET reserved = reserved, total_usage = total_usage "
+    )
+    folded_release = "UPDATE tr_credit_balance SET reserved = reserved - @hold, "
     for txn in finalize_txns:
         counter_sql = [sql for t, sql in calls if t == txn and (
-            sql.startswith("UPDATE tr_credit_balance") or sql.startswith("UPDATE tr_key_limit")
+            sql.removeprefix(hint).startswith(("UPDATE tr_credit_balance", "UPDATE tr_key_limit"))
         )]
-        assert counter_sql[0].startswith("UPDATE tr_credit_balance")
-        assert all(sql.startswith("UPDATE tr_key_limit") for sql in counter_sql[1:])
+        # The first touch of the credit row takes it exclusively: the batch's
+        # lock statement, with its unhinted release next, or the sequential
+        # release, which carries the hint itself. Every key release is hinted.
+        assert counter_sql[0].startswith(hint + "UPDATE tr_credit_balance")
+        credit_statements = 2 if counter_sql[0].startswith(lock) else 1
+        if credit_statements == 2:
+            assert counter_sql[1].startswith(folded_release) and "NOT EXISTS" in counter_sql[1]
+        else:
+            assert counter_sql[0].startswith(hint + folded_release)
+        assert len(counter_sql) > credit_statements
+        assert all(sql.startswith(hint + "UPDATE tr_key_limit") for sql in counter_sql[credit_statements:])
     statements = [sql for txn, sql in calls if txn == finalize_txn]
     key_release = next(
-        i for i, sql in enumerate(statements) if sql.startswith("UPDATE tr_key_limit")
+        i for i, sql in enumerate(statements) if sql.startswith(hint + "UPDATE tr_key_limit")
     )
     credit_release = next(
-        i for i, sql in enumerate(statements) if sql.startswith("UPDATE tr_credit_balance")
+        i for i, sql in enumerate(statements) if sql.startswith(hint + "UPDATE tr_credit_balance")
     )
     # Credit then key, both in the SAME transaction as the claim, after
     # authorization, outbox, generation and activity writes.
@@ -1446,11 +1481,16 @@ def test_typed_finalize_releases_hot_rows_last_in_the_same_transaction(
     before = statements[:credit_release]
     assert any(sql.startswith("UPDATE tr_gateway_authorization SET settled=true") for sql in before)
     assert not any("tr_key_limit" in sql or "tr_credit_balance" in sql for sql in before)
-    # Only key releases and the debt-indicator read may follow the credit lock.
+    # Only the batch's own credit release (behind its lock statement), key
+    # releases and the debt-indicator read may follow the credit lock.
     after_first_release = statements[credit_release + 1 :]
-    releases = [sql for sql in after_first_release if sql.startswith("UPDATE tr_key_limit")]
-    reads = [sql for sql in after_first_release if "FROM tr_trust_event" in sql]
-    assert len(releases) + len(reads) == len(after_first_release), after_first_release
+    folded = [sql for sql in after_first_release if sql.startswith(folded_release)]
+    assert len(folded) == int(statements[credit_release].startswith(lock))
+    assert after_first_release[:len(folded)] == folded
+    releases = [sql for sql in after_first_release if sql.startswith(hint + "UPDATE tr_key_limit")]
+    reads = [sql for sql in after_first_release
+             if "FROM tr_trust_event" in sql and sql not in folded]
+    assert len(folded) + len(releases) + len(reads) == len(after_first_release), after_first_release
     assert len(reads) <= 1
     assert statements[-1] == releases[-1], "key release is the last DML"
     # Money unchanged by the reorder.
@@ -1461,9 +1501,11 @@ def test_typed_finalize_releases_hot_rows_last_in_the_same_transaction(
     assert store.get_gateway_authorization(auth.id).settled is True
 
 
-def test_zero_hold_missing_key_rolls_back_finalize_and_preserves_frozen_usage(
+def test_zero_hold_key_row_only_at_another_shard_rolls_back_and_preserves_frozen_usage(
     fake_store: tuple[Any, Any],
 ) -> None:
+    """Counters at another shard only are an inconsistent live set: the settle
+    still raises, nothing commits, and the frozen usage books on a later try."""
     store, db = fake_store
     store.request_record_write_mode = "typed"
     ws = "ws-missing-uncapped-key"
@@ -1473,6 +1515,7 @@ def test_zero_hold_missing_key_rolls_back_finalize_and_preserves_frozen_usage(
     assert db.reservations[auth.credit_reservation_id]["key_reserved_micro"] == 0
     original_row = dict(_typed_key(db, key.hash))
     db.typed[KEY_LIMIT_TABLE].clear()
+    db.typed[KEY_LIMIT_TABLE][(key.hash, 1)] = dict(original_row, shard=1)
     outbox = SpannerSettleOutbox(db, store._param_types)
     outbox.enqueue(_row(auth, cost=777_777))
     [claimed] = outbox.claim(limit=1)
@@ -1487,5 +1530,41 @@ def test_zero_hold_missing_key_rolls_back_finalize_and_preserves_frozen_usage(
     db.typed[KEY_LIMIT_TABLE][(key.hash, 0)] = original_row
     assert apply_frozen_settle(claimed) == ApplyOutcome.SETTLED_NOW
     assert _typed_key(db, key.hash)["usage"] == 777_777
+    assert db.typed[KEY_LIMIT_TABLE][(key.hash, 1)]["usage"] == 0
     assert _typed_credit(db, ws)["total_usage"] == 777_777
     assert apply_frozen_settle(claimed) == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+
+
+def test_zero_hold_key_with_no_row_at_any_shard_settles_the_frozen_usage(
+    fake_store: tuple[Any, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """No counter row at any shard cannot recover by retrying: the workspace
+    ledger settles as usual, no key counter is written, and one event is logged."""
+    from tests.keyrow_assertions import assert_unbooked
+
+    store, db = fake_store
+    store.request_record_write_mode = "typed"
+    ws = "ws-absent-uncapped-key"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws, limit=None)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash)
+    assert db.reservations[auth.credit_reservation_id]["key_reserved_micro"] == 0
+    db.typed[KEY_LIMIT_TABLE].clear()
+    outbox = SpannerSettleOutbox(db, store._param_types)
+    outbox.enqueue(_row(auth, cost=777_777))
+    [claimed] = outbox.claim(limit=1)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert apply_frozen_settle(claimed) == ApplyOutcome.SETTLED_NOW
+    assert_unbooked(caplog, key.hash, 0, 777_777, False)
+    assert db.typed[KEY_LIMIT_TABLE] == {}
+    assert db.reservations[auth.credit_reservation_id]["settled"] is True
+    assert store.get_gateway_authorization(auth.id).settled is True
+    assert _typed_credit(db, ws)["total_usage"] == 777_777
+    assert _typed_credit(db, ws)["reserved"] == 0
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert apply_frozen_settle(claimed) == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    assert db.typed[KEY_LIMIT_TABLE] == {}
+    assert not [r for r in caplog.records if r.name == "trusted_router.storage_gcp_authorize"]

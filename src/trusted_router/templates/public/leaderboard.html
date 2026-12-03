@@ -10,10 +10,16 @@
   <h1>{{ heading }}</h1>
   <p>{{ description }}</p>
   <p class="lb-muted">Last updated {{ snapshot.generated_at }}</p>
+  {% if snapshot.data_unavailable %}<p class="lb-warning" role="status">Benchmark data is temporarily unavailable, so no measurements are shown. This is not a report on any provider; the tables fill in again once the measurements can be read.</p>{% endif %}
 </section>
 {% endblock %}
 
 {% block body %}
+<section class="lb-hero" aria-labelledby="choose-llm-performance">
+  <h2 id="choose-llm-performance">How to choose an LLM API by speed and reliability</h2>
+  <p>For interactive chat, compare <strong>time to first token (TTFT)</strong>: lower values mean the response starts sooner. For long answers, compare <strong>effective throughput</strong> in tokens per second. For production traffic, inspect <strong>completion rate, provider availability and sample counts</strong> together; a fast result from a small sample is limited evidence.</p>
+  <p>Use the model rows below to open each model's performance page and compare providers serving the same model. Different model mixes, workloads and measurement windows can change the ranking. Start with <a href="/models/abliteration/abliterated-model-large-flash/performance">Abliterated Large Flash performance</a> or <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored/performance">uncensored DeepSeek performance</a>, then evaluate your own workload.</p>
+</section>
 <section class="lb-explorer" data-leaderboard>
   <div class="lb-overview">
     <span><strong>{{ snapshot.provider_count }}</strong> providers</span>
@@ -92,7 +98,7 @@
       {% endfor %}
       </tbody>
     </table>
-    {% if not snapshot[kind] %}<p class="lb-empty">No measurements published for this window yet.</p>{% endif %}
+    {% if not snapshot[kind] %}<p class="lb-empty">{% if snapshot.data_unavailable %}Benchmark data is temporarily unavailable.{% else %}No measurements published for this window yet.{% endif %}</p>{% endif %}
     <p class="lb-empty" data-lb-empty hidden>No measurements match these filters.</p>
   </section>
   {% endfor %}

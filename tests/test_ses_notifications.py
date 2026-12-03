@@ -26,10 +26,6 @@ from fastapi.testclient import TestClient
 
 from trusted_router.config import Settings
 from trusted_router.services.email import EmailMessage, EmailService, build_verification_email
-from trusted_router.services.ses_suppression import (
-    SesSuppressionService,
-    SesSuppressionSyncError,
-)
 from trusted_router.sns_verify import SnsVerificationError, verify_sns_message
 from trusted_router.storage import STORE
 
@@ -38,7 +34,8 @@ def _envelope(**overrides: Any) -> dict[str, Any]:
     base = {
         "Type": "Notification",
         "MessageId": "msg-1",
-        "TopicArn": "arn:aws:sns:us-east-1:123:ses-feedback",
+        # The default allowlisted topic (settings.ses_feedback_topic_arns).
+        "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
         "Message": json.dumps({"notificationType": "Bounce"}),
         "Timestamp": "2026-05-02T00:00:00Z",
         "SignatureVersion": "1",
@@ -88,10 +85,7 @@ def verified_client() -> TestClient:
 
 def test_permanent_bounce_blocks_email(verified_client: TestClient) -> None:
     envelope = _envelope(MessageId="msg-bounce-1", Message=_bounce_message(["bounce@example.com"]))
-    with (
-        patch("trusted_router.routes.ses_notifications.verify_sns_message"),
-        patch("trusted_router.routes.ses_notifications.SesSuppressionService.suppress") as suppress,
-    ):
+    with patch("trusted_router.routes.ses_notifications.verify_sns_message"):
         resp = verified_client.post(
             "/internal/ses/notifications",
             json=envelope,
@@ -104,7 +98,6 @@ def test_permanent_bounce_blocks_email(verified_client: TestClient) -> None:
     assert block is not None
     assert block.reason == "bounce"
     assert block.bounce_type == "Permanent"
-    suppress.assert_called_once_with("bounce@example.com", "BOUNCE")
 
 
 def test_transient_bounce_does_not_block(verified_client: TestClient) -> None:
@@ -112,101 +105,19 @@ def test_transient_bounce_does_not_block(verified_client: TestClient) -> None:
         MessageId="msg-bounce-2",
         Message=_bounce_message(["soft@example.com"], bounce_type="Transient"),
     )
-    with (
-        patch("trusted_router.routes.ses_notifications.verify_sns_message"),
-        patch("trusted_router.routes.ses_notifications.SesSuppressionService.suppress") as suppress,
-    ):
+    with patch("trusted_router.routes.ses_notifications.verify_sns_message"):
         verified_client.post("/internal/ses/notifications", json=envelope)
     assert not STORE.is_email_blocked("soft@example.com")
-    suppress.assert_not_called()
 
 
 def test_complaint_blocks_email(verified_client: TestClient) -> None:
     envelope = _envelope(MessageId="msg-complaint-1", Message=_complaint_message(["mad@example.com"]))
-    with (
-        patch("trusted_router.routes.ses_notifications.verify_sns_message"),
-        patch("trusted_router.routes.ses_notifications.SesSuppressionService.suppress") as suppress,
-    ):
+    with patch("trusted_router.routes.ses_notifications.verify_sns_message"):
         resp = verified_client.post("/internal/ses/notifications", json=envelope)
     assert resp.status_code == 200
     assert resp.json()["data"]["blocked_count"] == 1
     block = STORE.get_email_block("mad@example.com")
     assert block is not None and block.reason == "complaint"
-    suppress.assert_called_once_with("mad@example.com", "COMPLAINT")
-
-
-def test_suppression_sync_failure_keeps_sns_notification_retryable(
-    verified_client: TestClient,
-) -> None:
-    envelope = _envelope(
-        MessageId="msg-sync-failure",
-        Message=_bounce_message(["retry@example.com"]),
-    )
-    with (
-        patch("trusted_router.routes.ses_notifications.verify_sns_message"),
-        patch(
-            "trusted_router.routes.ses_notifications.SesSuppressionService.suppress",
-            side_effect=SesSuppressionSyncError("sanitized"),
-        ),
-    ):
-        response = verified_client.post("/internal/ses/notifications", json=envelope)
-
-    assert response.status_code == 503
-    assert STORE.is_email_blocked("retry@example.com")
-    assert STORE.record_sns_message_once("msg-sync-failure") is True
-    assert "retry@example.com" not in response.text
-
-
-def test_account_suppression_service_writes_with_configured_region(monkeypatch) -> None:
-    calls: list[dict[str, str]] = []
-
-    class FakeSesV2Client:
-        def put_suppressed_destination(self, **kwargs: str) -> None:
-            calls.append(kwargs)
-
-    def fake_client(service: str, **kwargs: str) -> FakeSesV2Client:
-        assert service == "sesv2"
-        assert kwargs == {
-            "region_name": "us-west-2",
-            "aws_access_key_id": "AKIA_TEST",
-            "aws_secret_access_key": "secret",
-        }
-        return FakeSesV2Client()
-
-    monkeypatch.setattr("boto3.client", fake_client)
-    service = SesSuppressionService(
-        Settings(
-            environment="test",
-            aws_access_key_id="AKIA_TEST",
-            aws_secret_access_key="secret",  # noqa: S106 - test fixture secret.
-            aws_region="us-west-2",
-        )
-    )
-
-    service.suppress("blocked@example.com", "BOUNCE")
-
-    assert calls == [{"EmailAddress": "blocked@example.com", "Reason": "BOUNCE"}]
-
-
-def test_account_suppression_service_sanitizes_provider_errors(monkeypatch) -> None:
-    class FakeSesV2Client:
-        def put_suppressed_destination(self, **_kwargs: str) -> None:
-            raise RuntimeError("provider leaked private@example.com")
-
-    monkeypatch.setattr("boto3.client", lambda *_args, **_kwargs: FakeSesV2Client())
-    service = SesSuppressionService(
-        Settings(
-            environment="test",
-            aws_access_key_id="AKIA_TEST",
-            aws_secret_access_key="secret",  # noqa: S106 - test fixture secret.
-        )
-    )
-
-    with pytest.raises(SesSuppressionSyncError) as exc_info:
-        service.suppress("private@example.com", "COMPLAINT")
-
-    assert str(exc_info.value) == "SES account suppression write failed"
-    assert exc_info.value.__cause__ is None
 
 
 def test_product_email_checks_local_blocks_without_ses_lookup() -> None:
@@ -404,15 +315,18 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
             aws_access_key_id="AKIA_TEST",
             aws_secret_access_key="secret",  # noqa: S106 - test fixture secret.
             aws_region="us-west-2",
-            ses_from_email="noreply@example.com",
-            ses_from_name="TrustedRouter Test",
+            ses_from_email="hello@account.example.com",
+            ses_from_name="TrustedRouter Account Test",
+            ses_auth_from_email="verify@auth.example.com",
+            ses_auth_from_name="TrustedRouter Test",
+            ses_auth_configuration_set="example-auth",
         )
     )
 
     sent = service.send(
         build_verification_email(
             to="user@example.com",
-            verification_url="https://trustedrouter.com/auth/verify-email?token=tok",
+            code="01234567", ttl_minutes=10,
             from_name="TrustedRouter Test",
         )
     )
@@ -422,19 +336,22 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
     call = calls[0]
     # Behaviour assertions: we want a from-address with the configured display
     # name, the recipient in the To line, the right subject, and the message
-    # body to actually carry the verification link. Don't lock in the literal
+    # body to actually carry the verification code. Don't lock in the literal
     # boto3 kwarg shape — that would re-fail every time AWS adds a parameter.
-    assert call["Source"] == "TrustedRouter Test <noreply@example.com>"
+    # Verification codes leave from the auth sender, never the default one.
+    assert call["Source"] == "TrustedRouter Test <verify@auth.example.com>"
     assert call["Destination"]["ToAddresses"] == ["user@example.com"]
-    assert call["Message"]["Subject"]["Data"] == "Confirm your TrustedRouter Test account"
-    assert "https://trustedrouter.com/auth/verify-email?token=tok" in call["Message"]["Body"]["Text"]["Data"]
-    assert "Confirm my email" in call["Message"]["Body"]["Html"]["Data"]
+    assert call["Message"]["Subject"]["Data"] == "Your TrustedRouter Test email verification code"
+    body = call["Message"]["Body"]["Text"]["Data"]
+    assert "01234567" in body and "10 minutes" in body
+    assert "http" not in body and "Html" not in call["Message"]["Body"]
     # Routes the send through the configuration set so SES emits bounce +
     # complaint events to the SNS topic our /internal/ses/notifications owns.
-    assert call.get("ConfigurationSetName") == "trustedrouter-default"
+    assert call.get("ConfigurationSetName") == "example-auth"
+    assert "ReplyToAddresses" not in call
     assert {tag["Name"]: tag["Value"] for tag in call["Tags"]} == {
         "mail_class": "email_verification",
-        "sender_profile": "default",
+        "sender_profile": "auth",
     }
 
 
@@ -880,3 +797,47 @@ def test_sns_verify_rejects_raw_message_delivery_envelope() -> None:
     }
     with pytest.raises(SnsVerificationError, match="unsupported SNS Type"):
         verify_sns_message(raw_feedback, cert_fetcher=lambda url: b"")
+
+
+@pytest.mark.parametrize("body", ["7", "[]", '["Notification"]', '"Notification"', "null", "true"])
+def test_non_object_envelope_is_a_400_not_a_500(verified_client: TestClient, body: str) -> None:
+    # QUILL-ROUTER-GH: a bare int/list body reached `.get` and returned 500.
+    resp = verified_client.post(
+        "/internal/ses/notifications",
+        content=body,
+        headers={"content-type": "application/json"},
+    )
+    assert resp.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"Type": ["Notification"]},
+        {"Type": {"a": 1}},
+        {"SignatureVersion": ["1"]},
+        {"SignatureVersion": {"v": "2"}},
+    ],
+)
+def test_unhashable_envelope_fields_are_a_403_not_a_500(
+    verified_client: TestClient, overrides: dict[str, Any]
+) -> None:
+    # QUILL-ROUTER-GJ: a list `Type` raised TypeError in set membership.
+    resp = verified_client.post("/internal/ses/notifications", json=_envelope(**overrides))
+    assert resp.status_code == 403
+
+
+@pytest.mark.parametrize("message", [7, [], "Notification", None])
+def test_sns_verify_rejects_non_object_message(message: Any) -> None:
+    with pytest.raises(SnsVerificationError):
+        verify_sns_message(message)  # type: ignore[arg-type]
+
+
+def test_verified_notification_with_non_object_feedback_is_ignored(
+    verified_client: TestClient,
+) -> None:
+    envelope = _envelope(MessageId="msg-list-feedback", Message="[1, 2]")
+    with patch("trusted_router.routes.ses_notifications.verify_sns_message", return_value=None):
+        resp = verified_client.post("/internal/ses/notifications", json=envelope)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["ignored"] is True

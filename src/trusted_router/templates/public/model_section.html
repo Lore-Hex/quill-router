@@ -44,7 +44,7 @@
             <td><a href="{{ s.about_url }}">{{ s.label }}</a>{% if s.config_note %}<div class="lb-note">{{ s.config_note }}</div>{% endif %}</td>
             <td>{{ s.category }}</td>
             <td>{{ s.display }}</td>
-            <td><a href="{{ s.source_url }}" rel="nofollow noopener">{{ s.source_name }}</a>{% if s.reproducible %} <span class="lb-badge">replay</span>{% endif %}{% if s.as_of_date %}<div class="lb-note">{{ s.as_of_date }}</div>{% endif %}</td>
+            <td><a href="{{ s.source_url }}" rel="{{ s.source_url|provider_link_rel }}">{{ s.source_name }}</a>{% if s.reproducible %} <span class="lb-badge">replay</span>{% endif %}{% if s.as_of_date %}<div class="lb-note">{{ s.as_of_date }}</div>{% endif %}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -78,8 +78,8 @@
         <tr>
           <th>Provider</th>
           <th>Input</th>
-          <th>Cached input</th>
-          <th>Output</th>
+          {% if not model.supports_rerank %}<th>Cached input</th>{% endif %}
+          {% if not model.supports_rerank %}<th>Output</th>{% endif %}
           <th>Provider policy</th>
         </tr>
       </thead>
@@ -88,12 +88,15 @@
         <tr>
           <td>{{ provider_identity(endpoint.provider_slug, endpoint.provider, endpoint.provider_href, subtitle=endpoint.provider_slug) }}</td>
           <td>{{ endpoint.prompt_price }}</td>
-          <td>{{ endpoint.cached_prompt_price }}</td>
-          <td>{{ endpoint.completion_price }}</td>
+          {% if not model.supports_rerank %}<td>{{ endpoint.cached_prompt_price }}</td>{% endif %}
+          {% if not model.supports_rerank %}<td>{{ endpoint.completion_price }}</td>{% endif %}
           <td>
             {{ provider_privacy_badges(endpoint) }}
           </td>
         </tr>
+        {% if endpoint.long_prompt_prices %}
+        <tr class="model-tier-prices"><td colspan="5">{% for line in endpoint.long_prompt_prices %}<div>{{ line }}</div>{% endfor %}</td></tr>
+        {% endif %}
         {% endfor %}
       </tbody>
     </table>
@@ -143,7 +146,9 @@
     </div>
     <p class="signup-foot"><a href="/status">View public status</a> or inspect <a href="/models/{{ model.id }}/providers">provider routes</a>.</p>
     {% elif section == "pricing" %}
-    {% if model.fetch %}
+    {% if model.supports_rerank %}
+    <p class="muted-copy">Prices are USD per million input tokens, prepaid, counting the query once per document plus every document. See <a href="/docs#rerank">Rerank</a> for the GCP API hosts and request format.</p>
+    {% elif model.fetch %}
     <p class="muted-copy">Fetch is billed per successful nonempty response. There is no token charge.</p>
     {% elif model.transcription or (model.speech and model.speech.billing_unit != 'tokens') %}
     <p class="muted-copy">Audio prices use the units shown below. Output is included. Charges are settled in integer microdollars.</p>
@@ -156,8 +161,8 @@
         <tr>
           <th>Provider</th>
           <th>Input</th>
-          <th>Cached input</th>
-          <th>Output</th>
+          {% if not model.supports_rerank %}<th>Cached input</th>{% endif %}
+          {% if not model.supports_rerank %}<th>Output</th>{% endif %}
           <th>Schedule</th>
         </tr>
       </thead>
@@ -166,8 +171,8 @@
         <tr>
           <td>{{ provider_identity(endpoint.provider_slug, endpoint.provider, endpoint.provider_href) }}</td>
           <td>{{ endpoint.prompt_price }}</td>
-          <td>{{ endpoint.cached_prompt_price }}</td>
-          <td>{{ endpoint.completion_price }}</td>
+          {% if not model.supports_rerank %}<td>{{ endpoint.cached_prompt_price }}</td>{% endif %}
+          {% if not model.supports_rerank %}<td>{{ endpoint.completion_price }}</td>{% endif %}
           <td>
             {% if endpoint.pricing_schedule %}
             {% set schedule = endpoint.pricing_schedule %}
@@ -192,10 +197,13 @@
             {% endif %}
             {% endif %}
             {% else %}
-            Flat
+            {{ 'By prompt length' if endpoint.long_prompt_prices else 'Flat' }}
             {% endif %}
           </td>
         </tr>
+        {% if endpoint.long_prompt_prices %}
+        <tr class="model-tier-prices"><td colspan="5">{% for line in endpoint.long_prompt_prices %}<div>{{ line }}</div>{% endfor %}</td></tr>
+        {% endif %}
         {% endfor %}
       </tbody>
     </table>
@@ -223,6 +231,8 @@
         </ul>
       </div>
     </div>
+    {% elif section == "api" and model.supports_rerank %}
+    <p class="muted-copy">Use <code>{{ model.id }}</code> with <a href="/docs#rerank">POST /v1/rerank</a>, prepaid, on the GCP API hosts. Rerank is not yet served on the AWS or Azure API hosts.</p>
     {% elif section == "api" and model.fetch %}
     <p class="muted-copy">Submit a public URL to DeepSeek Fetch and receive Markdown. Not ZDR or confidential. <a href="/docs#web-fetch">Privacy, billing, and limits</a>.</p>
     <pre class="code-block"><code>curl {{ api_base_url }}/tools/fetch \
@@ -258,9 +268,9 @@ with client.audio.speech.with_streaming_response.create(
     model="{{ model.id }}",
     input="Hello from TrustedRouter.",
     voice="{{ model.speech.supported_voices[0] }}",
-    response_format="{{ model.speech.default_response_format }}",
+    response_format="{{ model.speech.example_response_format }}",
 ) as response:
-    response.stream_to_file("speech.{{ model.speech.default_response_format }}")</code></pre>
+    response.stream_to_file("speech.{{ model.speech.example_response_format }}")</code></pre>
     {% elif section == "api" and not model.supports_chat and model.supports_decide %}
     <p class="muted-copy">A decision model answers <span class="mono">POST {{ decide_path }}</span>: one state, a set of typed questions, a verified answer to each. It does not take chat requests. <a href="/docs/decide">The API, the models, the numbers</a>.</p>
     <pre class="code-block"><code>{{ decide_curl(model.id, api_base_url) }}</code></pre>

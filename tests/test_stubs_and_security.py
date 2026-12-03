@@ -4,17 +4,20 @@ import datetime as dt
 from pathlib import Path
 
 import pytest
+from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
 from tests.private_repository import mentions as private_repository_mentions
 from tests.route_inventory import route_methods
+from trusted_router.catalog import MODELS
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.og import og_image_svg, pricing_og_image_svg
 from trusted_router.routes.workspaces import MAX_WORKSPACE_MEMBER_MUTATIONS
+from trusted_router.routing import canonical_model_id
 from trusted_router.secrets import LocalKeyFile
 from trusted_router.sentry_config import before_send
 from trusted_router.storage import STORE, InMemoryStore
@@ -26,8 +29,8 @@ TEST_BYOK_KMS_KEY_NAME = (
 
 
 def test_signup_credit_defaults_stay_aligned() -> None:
-    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 300_000
-    assert Settings(environment="test").signup_trial_credit_microdollars == 300_000
+    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 30_000
+    assert Settings(environment="test").signup_trial_credit_microdollars == 30_000
 
 
 TEST_SES_SETTINGS = {
@@ -142,14 +145,9 @@ def test_users_have_uuid_ids_not_email_identifiers(
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=org_headers,
-        json={"emails": ["bob@example.com"], "role": "member"},
-    )
-    assert add.status_code == 200
-    member = add.json()["data"][0]
-    assert member["email"] == "bob@example.com"
+    STORE.add_members(org["id"], ["bob@example.com"], role="member")
+    members = client.get("/v1/organization/members", headers=org_headers).json()["data"]
+    member = next(item for item in members if item["email"] == "bob@example.com")
     assert member["user_id"] != "bob@example.com"
 
     remove = client.post(
@@ -164,7 +162,7 @@ def test_users_have_uuid_ids_not_email_identifiers(
 
 @pytest.mark.parametrize(
     ("suffix", "field_name"),
-    [("add", "emails"), ("remove", "user_ids")],
+    [("remove", "user_ids")],
 )
 def test_workspace_member_mutations_reject_oversized_batches_before_member_store_work(
     client: TestClient,
@@ -211,18 +209,7 @@ def test_workspace_member_mutations_deduplicate_before_store(
         json={"name": "Deduplicated membership"},
     ).json()["data"]
     headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    added: list[str] = []
     removed: list[str] = []
-
-    def capture_add(
-        _store: InMemoryStore,
-        _workspace_id: str,
-        emails: list[str],
-        role: str = "member",
-    ) -> list[object]:
-        assert role == "member"
-        added.extend(emails)
-        return []
 
     def capture_remove(
         _store: InMemoryStore,
@@ -231,68 +218,17 @@ def test_workspace_member_mutations_deduplicate_before_store(
     ) -> None:
         removed.extend(identifiers)
 
-    monkeypatch.setattr(InMemoryStore, "add_members", capture_add)
     monkeypatch.setattr(InMemoryStore, "remove_members", capture_remove)
 
-    add_response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={
-            "emails": [
-                " Alice@Example.com ",
-                "alice@example.com",
-                "BOB@example.com",
-            ]
-        },
-    )
     remove_response = client.post(
         f"/v1/workspaces/{workspace['id']}/members/remove",
         headers=headers,
         json={"user_ids": [" User-1 ", "user-1", "User-2"]},
     )
 
-    assert add_response.status_code == 200
-    assert added == ["alice@example.com", "bob@example.com"]
     assert remove_response.status_code == 200
     assert removed == ["User-1", "User-2"]
     assert remove_response.json()["data"]["removed"] == 2
-
-
-@pytest.mark.parametrize(
-    "role",
-    ["owner", "x" * 100_000],
-    ids=["privilege-escalation", "oversized"],
-)
-def test_workspace_member_add_rejects_invalid_role_before_member_store_work(
-    client: TestClient,
-    user_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    role: str,
-) -> None:
-    workspace = client.post(
-        "/v1/workspaces",
-        headers=user_headers,
-        json={"name": "Role validation"},
-    ).json()["data"]
-    headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    member_store_calls: list[str] = []
-
-    def unexpected_member_store_work(*_args: object, **_kwargs: object) -> None:
-        member_store_calls.append("called")
-        raise AssertionError("invalid role reached member Store work")
-
-    monkeypatch.setattr(InMemoryStore, "find_user_by_email", unexpected_member_store_work)
-    monkeypatch.setattr(InMemoryStore, "add_members", unexpected_member_store_work)
-
-    response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={"emails": ["member@example.com"], "role": role},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "bad_request"
-    assert member_store_calls == []
 
 
 def test_api_key_secrets_are_salted(client: TestClient, user_headers: dict[str, str]) -> None:
@@ -332,71 +268,73 @@ def test_local_key_file_accepts_operator_aliases(tmp_path: Path) -> None:
 def test_dashboard_and_trust_pages_are_real_surfaces(client: TestClient) -> None:
     dashboard = client.get("/")
     assert dashboard.status_code == 200
-    # Landscape homepage: hero, conversion surfaces and the migration module
-    # stay real. The one-line base_url swap demonstrates migration without
-    # displacing the verification evidence lower down.
-    assert "Encrypt all your" in dashboard.text
-    assert "Create my API key" in dashboard.text
-    assert "No card required." in dashboard.text
-    assert "Move over with one" in dashboard.text
-    assert 'base_url="https://api.openai.com/v1"' in dashboard.text
-    assert f'base_url="{client.app.state.settings.api_base_url}"' in dashboard.text
-    assert "Three clouds, visible fallback" in dashboard.text
-    assert "world-map.svg" not in dashboard.text
-    assert "trustedrouter/auto" in dashboard.text  # routing model
-    assert "$25 USDC" not in dashboard.text
-    assert "Stripe Crypto" not in dashboard.text
-    assert "Quill Feather" not in dashboard.text
-    assert "https://quill.lorehex.co" not in dashboard.text
-    assert 'href="/status"' in dashboard.text
-    assert "https://github.com/Lore-Hex/trusted-router-py" in dashboard.text
-    assert 'href="/providers"' in dashboard.text
-    # The homepage features the open-weight leaders (the main use) by name.
-    assert "DeepSeek" in dashboard.text
-    assert "Qwen" in dashboard.text
-    assert "GLM" in dashboard.text
-    assert "Gemma" in dashboard.text
-    assert "Google" in dashboard.text
-    assert "Featured in" in dashboard.text
-    assert "Axios" in dashboard.text
-    assert "DeepSeek model in under 30 seconds" in dashboard.text
-    assert (
-        'href="https://www.axios.com/2026/08/25/'
-        'routing-is-coming-for-the-frontier-ai-labs"'
-    ) in dashboard.text
-    # Inline console is gone — these used to be rendered server-side here.
-    assert "Workspace Console" not in dashboard.text
-    assert 'id="signupForm"' not in dashboard.text
-    assert 'id="workspaceSelect"' not in dashboard.text
-    assert 'id="keyReveal"' not in dashboard.text
-    assert "Model Marketplace" not in dashboard.text
-    # The previous homepage's hero must not come back.
-    assert "600+ AI Models at your fingertips" not in dashboard.text
-    # Sign-in modal is present (MetaMask is always available; OAuth providers
-    # are conditional on settings, so we don't assert their buttons by default).
-    assert 'id="signinModal"' in dashboard.text
-    assert "Continue with MetaMask" in dashboard.text
-    assert 'data-action="open-signin"' in dashboard.text
+    page = BeautifulSoup(dashboard.text, "html.parser")
+    hrefs = {anchor["href"] for anchor in page.select("a[href]")}
+    # Landscape homepage: a headline, a sign-up call to action, and a
+    # migration module whose base_url swap uses the configured API base URL.
+    assert page.select_one("#top h1").get_text(strip=True)
+    assert page.select_one('#top [data-homepage-cta][data-action="open-signin"]')
+    migrate = page.select_one("section#migrate")
+    assert migrate is not None
+    assert f'base_url="{client.app.state.settings.api_base_url}"' in migrate.get_text()
+    # The evidence a visitor can check: live status, provider policies, the
+    # trust page and the public SDK source.
+    assert {"/status", "/providers", "/trust", "https://github.com/Lore-Hex/trusted-router-py"} <= hrefs
+    # Every routing alias the page offers is a model the router serves.
+    aliases = {element["data-alias"] for element in page.select("[data-alias]")}
+    assert aliases
+    assert all(canonical_model_id(alias) in MODELS for alias in aliases), aliases
+    # Press coverage: every logo is described and served, every story links
+    # out over https.
+    press = page.select_one("section#press")
+    assert press is not None and press.select_one("h2").get_text(strip=True)
+    logos = press.select("img")
+    assert logos and all(logo.get("alt") for logo in logos)
+    for logo in logos:
+        assert client.get(logo["src"]).status_code == 200, logo["src"]
+    stories = [anchor["href"] for anchor in press.select("a[href]")]
+    assert stories and all(href.startswith("https://") for href in stories)
+    # The public, cacheable homepage carries no account UI and no secret: the
+    # old inline console (signup form, workspace picker, key reveal) is gone.
+    assert not page.select("[data-copy-secret], #keyReveal, #signupForm, #workspaceSelect")
+    assert "sk-tr-v1-" not in dashboard.text
+    # Sign-in dialog: the wallet option needs no OAuth configuration, so it is
+    # always offered; OAuth buttons depend on settings (tested elsewhere).
+    assert page.select_one('#signinModal [data-action="metamask-signin"]')
+    assert page.select_one('[data-action="open-signin"]')
     # Static assets are release-cache-busted so a redeployed page does not
     # render with a day-old browser-cached CSS file.
-    assert '<script defer src="/static/dashboard.js?v=' in dashboard.text
-    assert 'href="/static/tokens.css?v=' in dashboard.text
-    assert 'href="/static/homepage/application.css?v=' in dashboard.text
-
-    providers_page = client.get("/providers", headers={"accept": "text/html"})
-    assert providers_page.status_code == 200
-    assert "Provider transparency" in providers_page.text
-    assert "Verified confidential inference" in providers_page.text
-    assert "Phala" in providers_page.text
-    assert "Tinfoil" in providers_page.text
-    assert "No provider claim" in providers_page.text
-    assert "Every label below describes the upstream provider" in providers_page.text
-    assert "Not verified" in providers_page.text
+    assert page.select_one('script[defer][src^="/static/dashboard.js?v="]')
+    for stylesheet in ("/static/tokens.css?v=", "/static/homepage/application.css?v="):
+        assert page.select_one(f'link[rel="stylesheet"][href^="{stylesheet}"]'), stylesheet
 
     providers_json = client.get("/providers", headers={"accept": "application/json"})
     assert providers_json.status_code == 200
     assert providers_json.headers["content-type"].startswith("application/json")
     provider_rows = providers_json.json()["data"]
+
+    # The providers page labels each provider from the same data the API
+    # publishes. "Verified confidential" needs provider compute, E2EE and ZDR
+    # together; the gateway itself is not an upstream provider and gets no card.
+    providers_page = client.get("/providers", headers={"accept": "text/html"})
+    assert providers_page.status_code == 200
+    providers_html = BeautifulSoup(providers_page.text, "html.parser")
+    # The page states that its labels describe the upstream provider, not the
+    # gateway, ahead of the cards.
+    disclaimer = providers_html.select_one("[data-upstream-provider-disclaimer]")
+    assert disclaimer is not None and disclaimer.get_text(strip=True)
+    assert providers_page.text.index("data-upstream-provider-disclaimer") < providers_page.text.index("data-provider-row")
+    cards = {card["data-provider-id"]: card for card in providers_html.select("[data-provider-row]")}
+    published = {row["id"]: row for row in provider_rows}
+    assert set(cards) == set(published) - {"trustedrouter"}
+    for provider_id, card in cards.items():
+        row = published[provider_id]
+        zdr = row["provider_zero_data_retention"] is True or row["prepaid_zero_data_retention"] is True
+        confidential = row["provider_confidential_compute"] is True and row["provider_e2ee"] is True and zdr
+        assert card["data-zdr"] == ("true" if zdr else "false"), provider_id
+        assert card["data-confidential"] == ("true" if confidential else "false"), provider_id
+    assert any(card["data-confidential"] == "true" for card in cards.values())
+    assert any(card["data-confidential"] == "false" for card in cards.values())
     assert [item["id"] for item in provider_rows[:2]] == ["trustedrouter", "tinfoil"]
     display_groups = [
         0
@@ -421,7 +359,7 @@ def test_dashboard_and_trust_pages_are_real_surfaces(client: TestClient) -> None
     assert google_ai_studio["provider_zero_data_retention"] is False
     assert google_ai_studio["supports_byok"] is True
     assert google_vertex["provider_zero_data_retention"] is False
-    assert google_vertex["supports_byok"] is False
+    assert google_vertex["supports_byok"] is True
     anthropic = next(item for item in provider_rows if item["id"] == "anthropic")
     assert anthropic["provider_zero_data_retention"] is False
     together = next(item for item in provider_rows if item["id"] == "together")
@@ -457,8 +395,8 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     assert data["email"] == "alpha@example.com"
     assert data["management"] is True
     assert data["user_id"] != "alpha@example.com"
-    assert data["trial_credit_microdollars"] == 300_000
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
+    assert data["trial_credit_microdollars"] == 30_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
 
     headers = {"authorization": f"Bearer {data['key']}"}
     workspaces = client.get("/v1/workspaces", headers=headers)
@@ -468,7 +406,7 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     duplicate = client.post("/v1/signup", json={"email": "alpha@example.com"})
     assert duplicate.status_code == 409
     assert duplicate.json()["error"]["type"] == "already_registered"
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
 
 
 def test_signup_validates_email(client: TestClient) -> None:
@@ -532,7 +470,7 @@ def test_secondary_workspace_does_not_repeat_signup_credit(
 
     assert created.status_code == 201, created.text
     second_id = created.json()["data"]["id"]
-    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 300_000
+    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 30_000
     assert live_credit_summary(second_id)["total_credits"] == 0
 
 
@@ -558,14 +496,16 @@ def test_production_dashboard_does_not_default_to_dev_user_header() -> None:
     assert "alpha@trustedrouter.local" not in html
 
 
-def test_dashboard_emits_open_graph_and_twitter_card(client: TestClient) -> None:
+def test_dashboard_emits_open_graph_and_twitter_card(
+    client: TestClient, previous_theme: None
+) -> None:
     dashboard = client.get("/")
     assert dashboard.status_code == 200
     assert '<link rel="icon" href="/favicon.ico" sizes="any">' in dashboard.text
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in dashboard.text
     assert '<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">' in dashboard.text
     title = "TrustedRouter: Encrypt all your AI chats"
-    description = "Access hundreds of models confidentially through a single OpenAI-compatible API."
+    description = "Access 600+ models confidentially through a single OpenAI-compatible API."
     social_card = "https://trustedrouter.com/static/homepage/social-card-v2.jpg"
     assert 'property="og:type" content="website"' in dashboard.text
     assert f'property="og:title" content="{title}"' in dashboard.text
@@ -587,7 +527,7 @@ def test_og_svg_copy_matches_current_positioning() -> None:
     svg = og_image_svg(Settings())
 
     assert "End-to-End Encrypted Router" in svg
-    assert "Hundreds of models. One verifiable prompt path." in svg
+    assert "600+ models. One verifiable prompt path." in svg
     assert "base_url=https://api.quillrouter.com/v1" in svg
     assert "api.trustedrouter.com" not in svg
 
@@ -710,6 +650,115 @@ def test_static_assets_are_memory_served_with_resilient_cdn_headers(
     )
     assert unchanged.status_code == 304
     assert unchanged.content == b""
+
+
+def _static_cache_control(release: str | None, query: bytes) -> str:
+    from trusted_router.routes.public import STATIC_DIR, _CachedStaticFiles
+
+    static = _CachedStaticFiles(directory=STATIC_DIR, release=release)
+    return static._cache_control({"query_string": query})
+
+
+def test_only_this_release_s_versioned_assets_are_immutable() -> None:
+    # During a deploy the control service renders /console pages with its
+    # release in ?v= while the public service, still on the previous release,
+    # serves /static. An immutable answer for a foreign ?v= would let Cloud CDN
+    # keep the previous release's bytes under the new release's URL for a year.
+    immutable = "public, max-age=31536000, immutable"
+    assert _static_cache_control("9ce6d79", b"v=9ce6d79&flow=console-navigation-v2") == immutable
+    assert _static_cache_control("9ce6d79", b"flow=x&v=9ce6d79") == immutable
+    assert _static_cache_control("6ab1d93", b"v=9ce6d79&flow=console-navigation-v2") == "no-store"
+    assert _static_cache_control("6ab1d93", b"v=6ab1d93&v=9ce6d79") == "no-store"
+    assert _static_cache_control("9ce6d79", b"v=%39ce6d79") == immutable
+    assert _static_cache_control("9ce6d79", b"v=") == "no-store"
+    # A local build's pages use a file-mtime version, so there is nothing to
+    # compare against and every ?v= stays immutable.
+    assert _static_cache_control("local", b"v=local-1700000000") == immutable
+    assert _static_cache_control(None, b"v=anything") == immutable
+    assert _static_cache_control("9ce6d79", b"").startswith("public, max-age=86400")
+
+
+def test_this_process_s_fingerprints_are_immutable_and_foreign_ones_are_not() -> None:
+    from trusted_router.homepage import homepage_assets_version
+    from trusted_router.views import _auth_styles_version
+
+    immutable = "public, max-age=31536000, immutable"
+    auth, home = _auth_styles_version(), homepage_assets_version()
+    assert len(auth) == 16 and len(home) == 12
+    assert _static_cache_control("9ce6d79", f"v={auth}".encode()) == immutable
+    assert _static_cache_control("9ce6d79", f"v={home}".encode()) == immutable
+    # The same shapes from another release (control renders /auth pages with
+    # its own fingerprint while public, still older, serves /static).
+    assert _static_cache_control("9ce6d79", b"v=0123456789abcdef") == "no-store"
+    assert _static_cache_control("9ce6d79", b"v=0123456789ab") == "no-store"
+    # A hand-written version in a static page keeps its immutable answer.
+    assert _static_cache_control("9ce6d79", b"v=2") == immutable
+    assert _static_cache_control("9ce6d79", b"v=5") == immutable
+    # AWS and Azure releases are `git rev-parse --short` (9 hex here): another
+    # release of the running release's own length is foreign too.
+    assert _static_cache_control("e2fdd0bcb", b"v=e2fdd0bcb") == immutable
+    assert _static_cache_control("e2fdd0bcb", b"v=3195bc529") == "no-store"
+
+
+def test_the_auth_fingerprint_covers_every_asset_it_versions() -> None:
+    import hashlib
+    import re
+
+    from trusted_router.brand_theme import brand_theme
+    from trusted_router.routes.public import STATIC_DIR
+    from trusted_router.views import TEMPLATES_DIR, _auth_styles_version
+
+    template = (TEMPLATES_DIR / "auth" / "_base.html").read_text(encoding="utf-8")
+    versioned = re.findall(r"/static/([^\"'?]+)\?v=\{\{ auth_styles_version\(\) \}\}", template)
+    assert {"content-layout.css", "content-layout.js", "auth.css"} <= set(versioned)
+    sheets = ["tokens.css", "brand.css", "auth.css", "charter.css", "content-layout.css", "content-layout.js"]
+    if brand_theme() == "nyte":
+        sheets += ["nyte-page.js", "nyte-theme.css"]
+    assert set(versioned) <= set(sheets)
+    _auth_styles_version.cache_clear()
+    expected = hashlib.sha256(b"".join((STATIC_DIR / name).read_bytes() for name in sheets)).hexdigest()[:16]
+    assert _auth_styles_version() == expected
+
+
+def test_every_versioned_asset_a_page_emits_is_immutable(test_settings: Settings) -> None:
+    import re
+
+    from trusted_router.main import create_app
+    from trusted_router.views import render_template
+
+    client = TestClient(
+        create_app(test_settings.model_copy(update={"release": "9ce6d79"}), init_observability=False)
+    )
+    pages = [
+        client.get("/").text,
+        render_template("auth/account_closed.html", page_title="Account closed"),
+        client.get("/static/choose-app.html").text,
+    ]
+    urls = {
+        url.replace("&amp;", "&")
+        for page in pages
+        for url in re.findall(r"(/static/[^\"'\s>]+\?v=[^\"'\s>]+)", page)
+    }
+    assert len(urls) >= 15, sorted(urls)
+    for url in sorted(urls):
+        response = client.get(url)
+        assert response.status_code == 200, url
+        assert response.headers["cache-control"] == "public, max-age=31536000, immutable", url
+
+
+def test_static_mount_compares_against_the_running_release(test_settings: Settings) -> None:
+    from starlette.routing import Mount
+
+    from trusted_router.main import create_app
+
+    app = create_app(test_settings.model_copy(update={"release": "9ce6d79"}), init_observability=False)
+    static = next(route.app for route in app.routes if isinstance(route, Mount) and route.path == "/static")
+    assert static._release == "9ce6d79"
+    client = TestClient(app)
+    assert client.get("/static/dashboard.js?v=9ce6d79").headers["cache-control"] == (
+        "public, max-age=31536000, immutable"
+    )
+    assert client.get("/static/dashboard.js?v=6ab1d93").headers["cache-control"] == "no-store"
 
 
 def test_read_only_blocks_writes_but_lets_reads_through() -> None:
@@ -1428,3 +1477,57 @@ def test_in_memory_rate_limit_cleanup_keeps_different_window_lengths_independent
     assert long_first.allowed is True
     assert short_next_window.allowed is True
     assert long_same_window.allowed is False
+
+
+def test_management_keys_cannot_remove_members(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    STORE.add_members(org["id"], ["bob@example.com"])
+    management_key = client.post(
+        "/v1/keys",
+        headers=org_headers,
+        json={"name": "org management", "management": True},
+    ).json()["key"]
+    management_headers = {"authorization": f"Bearer {management_key}"}
+
+
+    remove = client.post(
+        f"/v1/workspaces/{org['id']}/members/remove",
+        headers=management_headers,
+        json={"user_ids": ["bob@example.com"]},
+    )
+    assert remove.status_code == 403, remove.text
+    bob = STORE.find_user_by_email("bob@example.com")
+    assert bob is not None and STORE.user_is_member(bob.id, org["id"])
+
+    # The key still reads its own workspace.
+    assert client.get(f"/v1/workspaces/{org['id']}", headers=management_headers).status_code == 200
+
+
+@pytest.mark.parametrize("auth", ["user", "management_key"])
+def test_adding_members_by_email_is_not_supported(
+    client: TestClient, user_headers: dict[str, str], auth: str
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    if auth == "management_key":
+        key = client.post(
+            "/v1/keys", headers=headers, json={"name": "mgmt", "management": True}
+        ).json()["key"]
+        headers = {"authorization": f"Bearer {key}"}
+
+    response = client.post(
+        f"/v1/workspaces/{org['id']}/members/add",
+        headers=headers,
+        json={"emails": ["x'@example.com", "victim@example.com"], "role": "admin"},
+    )
+
+    assert response.status_code == 501, response.text
+    # No account or personal workspace is created for any address.
+    assert STORE.find_user_by_email("victim@example.com") is None
+    assert STORE.find_user_by_email("x'@example.com") is None
+    owner = STORE.find_user_by_email("alice@example.com")
+    assert owner is not None
+    assert [m.user_id for m in STORE.list_members(org["id"])] == [owner.id]

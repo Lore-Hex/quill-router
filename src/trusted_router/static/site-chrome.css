@@ -3,6 +3,63 @@
  * The signed-in console header is styled by console.css instead. Colours,
  * type and spacing come from tokens.css. */
 
+.model-promo {
+  background: var(--tr-legacy-e5f6ec, #e5f6ec);
+  color: var(--tr-legacy-153d29, #153d29);
+  border-bottom: 1px solid var(--tr-legacy-bfdfca, #bfdfca);
+  font-family: var(--tr-font-family-sans);
+}
+
+/* The whole strip is one link, like the homepage exchange banner */
+.model-promo-inner {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 24px;
+  max-width: 1280px;
+  min-height: 48px;
+  margin-inline: auto;
+  padding: 8px 24px;
+  color: inherit;
+  font-size: 15px;
+  line-height: 1.35;
+  text-decoration: none;
+}
+
+.model-promo-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 12px;
+  min-width: 0;
+}
+.model-promo-copy strong { font-weight: 600; }
+.model-promo-copy span { font-variant-numeric: tabular-nums; }
+.model-promo-copy small { font-size: inherit; opacity: .8; }
+.model-promo-action {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.model-promo-arrow { display: inline-block; transition: transform .15s ease; }
+.model-promo-inner:hover .model-promo-arrow { transform: translateX(3px); }
+.model-promo-inner:focus-visible { outline: 2px solid currentColor; outline-offset: -4px; }
+
+@media (max-width: 700px) {
+  .model-promo-inner { justify-content: space-between; padding: 6px 16px; font-size: 14px; }
+  .model-promo-copy { column-gap: 8px; }
+  .model-promo-copy small { flex-basis: 100%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .model-promo-arrow { transition: none; }
+}
+
 .skip-link {
   position: absolute;
   top: -90px;
@@ -300,26 +357,27 @@ html {
   .trnav .menu { margin-left: auto; }
   .trnav .search { gap: 8px; padding: 0 10px; font-size: 13px; }
   .trnav .search-verb { display: none; }
-  .trnav .search-noun { text-transform: capitalize; }
+  /* inline-block starts a new word for capitalize; inline, Chrome treats the hidden words before it as the start. */
+  .trnav .search-noun { display: inline-block; text-transform: capitalize; }
 }
 
-/* A real catalog input needs editing room on phones, unlike the dialog trigger. */
+/* The catalog's real input stays in the header row, like the search on every other page.
+   The input keeps 16px text (no iOS zoom); only the hint is smaller so it fits. */
+.trnav .tbar--catalog .search input { text-overflow: ellipsis; }
+
 @media (max-width: 600px) {
-  html:has(.tbar--catalog) { --sticky-header-height: 122px; }
-  .trnav .tbar--catalog {
-    height: 122px;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding-block: 12px;
-  }
-  .trnav .tbar--catalog .brand { margin-right: auto; }
-  .trnav .tbar--catalog .menu { margin-left: 0; }
-  .trnav .tbar--catalog .search {
-    order: 4;
-    flex: none;
-    width: 100%;
-    height: 44px;
-  }
+  .trnav .tbar--catalog .search { gap: 8px; padding: 0 10px; }
+  .trnav .tbar--catalog .search input::placeholder { font-size: 14px; }
+}
+
+@media (max-width: 360px) {
+  .trnav .tbar--catalog .search { gap: 6px; padding: 0 8px; }
+  .trnav .tbar--catalog .search input::placeholder { font-size: 13px; }
+}
+
+/* The smallest phones: tighter header gaps so the box still reads "Models" in full. */
+@media (max-width: 340px) {
+  .trnav .tbar--catalog { gap: 8px; padding-inline: 16px; }
 }
 
 /* Buttons shared with the homepage */
@@ -375,7 +433,7 @@ html {
 }
 
 #model-search::backdrop {
-  background: rgb(0 0 0 / 73%);
+  background: var(--tr-legacy-000000-ba, rgb(0 0 0 / 73%));
   backdrop-filter: blur(4px);
 }
 
@@ -677,8 +735,9 @@ html {
    mode switch. The dialog box itself is styled by dashboard.css (public
    pages) and homepage/application.css (homepage); these rules apply on both. */
 .signin-modal .signin-btn { width: 100%; font: inherit; font-size: 15px; text-align: left; text-decoration: none; cursor: pointer; }
-.signin-modal .signin-btn .signin-logo { display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 0; border-radius: 6px; background: #fff; }
+/* A literal white tile: the brand theme remaps the white token to ink, which hid the dark GitHub mark. */
+.signin-modal .signin-btn .signin-logo { display: inline-grid; place-items: center; flex-shrink: 0; width: 28px; height: 28px; border: 0; border-radius: var(--tr-square, 6px); background: #fff; }
 .signin-modal .signin-btn .signin-logo img { display: block; width: 18px; height: 18px; object-fit: contain; }
 .signin-modal .signin-switch { margin: 18px 0 0; color: var(--tr-color-text-secondary); font-size: 14px; }
 .signin-modal .signin-switch-btn { padding: 0; border: 0; background: none; color: var(--tr-color-text-primary); font: inherit; font-weight: var(--tr-font-weight-semibold); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
-.signin-modal .signin-switch-btn:focus-visible { border-radius: 2px; outline: 2px solid var(--tr-color-focus); outline-offset: 3px; }
+.signin-modal .signin-switch-btn:focus-visible { border-radius: var(--tr-square, 2px); outline: 2px solid var(--tr-color-focus); outline-offset: 3px; }

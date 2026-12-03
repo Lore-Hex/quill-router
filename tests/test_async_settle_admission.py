@@ -12,6 +12,7 @@ from tests.test_async_settle_ticket import authorization, endpoint, runtime, set
 from trusted_router.billing_snapshot import Eligibility
 from trusted_router.schemas import GatewayAuthorizeRequest
 from trusted_router.services.async_settle import (
+    ORDINARY_PARAMETERS,
     Admission,
     AdmissionCache,
     DrainHealth,
@@ -28,7 +29,7 @@ MATRIX = list(itertools.product([False, True], [1, 2, 3], [False, True], [False,
 def test_eligibility_matrix(enabled, tier, cohort, under, health):
     calls = []
     rt = runtime()
-    cap = {1: 0, 2: 25000000, 3: 100000000}[tier]
+    cap = {1: 100000, 2: 25000000, 3: 100000000}[tier]
     rt.admission = AdmissionCache(lambda ws: calls.append(ws) or Admission(cap + int(not under), tier),
                                   clock=lambda: 10.0)
     rt.admission.health = {'fresh': DrainHealth(10, 5), 'stale': DrainHealth(5, 0),
@@ -37,7 +38,7 @@ def test_eligibility_matrix(enabled, tier, cohort, under, health):
     config.async_settle_enabled = enabled
     result = projection(authorization=authorization(), endpoints=[endpoint()],
                         requested=Eligibility(typed=cohort), runtime=rt, settings=config)
-    assert result['async_eligible'] is (enabled and tier in {2, 3} and cohort and under and health == 'fresh')
+    assert result['async_eligible'] is (enabled and cohort and under and health == 'fresh')
     assert len(calls) == int(enabled and cohort)
     if not cohort:
         assert result == {'async_eligible': False}
@@ -107,13 +108,39 @@ def test_each_contract_exclusion(field, value):
                       settings=settings()) == {'async_eligible': False}
 
 
-@pytest.mark.parametrize('change', [dict(provider='google'), dict(usage_type='Payouts'),
-                                    dict(model_id='custom/model'), dict(request_price_microdollars=1),
+@pytest.mark.parametrize('change', [dict(usage_type='Payouts'), dict(request_price_microdollars=1),
                                     dict(prompt_price_microdollars_per_million_tokens=-1),
-                                    dict(prompt_price_microdollars_per_million_tokens=1 << 63)])
+                                    dict(prompt_price_microdollars_per_million_tokens=1 << 63),
+                                    dict(provider='not a slug'), dict(provider=''), dict(model_id='not a model')])
 def test_candidate_exclusions(change):
     assert projection(authorization=authorization(), endpoints=[endpoint(**change)],
                       requested=Eligibility(), runtime=runtime(), settings=settings()) == {'async_eligible': False}
+
+
+@pytest.mark.parametrize('change,convention', [
+    (dict(provider='google'), 'includes_cache'), (dict(model_id='custom/model'), 'includes_cache'),
+    # The two resellers relaying Anthropic-native usage for an anthropic/
+    # model are cache-exclusive, as the anthropic slug is; the same resellers
+    # serving another publisher's model are not.
+    (dict(provider='amazon-bedrock', model_id='anthropic/billing-v1'), 'excludes_cache'),
+    (dict(provider='google-vertex', model_id='anthropic/billing-v1'), 'excludes_cache'),
+    (dict(provider='amazon-bedrock', model_id='openai/billing-v1'), 'includes_cache'),
+    (dict(provider='together', model_id='anthropic/billing-v1'), 'includes_cache'),
+    (dict(provider='anthropic', model_id='anthropic/billing-v1'), 'excludes_cache'),
+    (dict(provider='anthropic'), 'excludes_cache')])
+def test_any_provider_and_any_publisher_is_a_candidate(change, convention):
+    """The snapshot takes every provider's Credits endpoint, whatever the
+    model's publisher; the prompt convention follows the provider slug and
+    the model id (provider_contracts.provider_input_excludes_cache).
+    (A custom or user-provided model is excluded by the authorization's own
+    facts, never by the candidate's model id: tests/test_async_settle_all_providers.py.)"""
+    result = projection(authorization=authorization(), endpoints=[endpoint(**change)],
+                        requested=Eligibility(), runtime=runtime(), settings=settings())
+    assert result['async_eligible'] is True
+    candidate, = result['billing_snapshot']['candidates']
+    expected = endpoint(**change)
+    assert (candidate['provider'], candidate['model_id']) == (expected.provider, expected.model_id)
+    assert candidate['prompt_convention'] == convention
 
 
 @pytest.mark.parametrize('authority', ['spend_lease', 'regional_lease', 'federated', 'deferred_home'])
@@ -135,7 +162,7 @@ def body(**changes):
                                    route_type='chat.completions', **changes)
 
 
-@pytest.mark.parametrize('change', ['receipt_zero_fee', 'unknown', 'tools', 'missing_route', 'federated',
+@pytest.mark.parametrize('change', ['receipt_zero_fee', 'unknown', 'unlisted_parameter', 'missing_route', 'federated',
                                    'legacy', 'replay', 'lease', 'missing_nonce', 'missing_reservation', 'image'])
 def test_route_fact_exclusions(change):
     auth = authorization()
@@ -144,8 +171,8 @@ def test_route_fact_exclusions(change):
         b.inference_receipt = True
     if change in {'unknown', 'lease'}:
         b = body(**{'unknown_feature' if change == 'unknown' else 'spend_lease_id': 'x'})
-    if change == 'tools':
-        b.requested_parameters = ['tools']
+    if change == 'unlisted_parameter':
+        b.requested_parameters = ['temperature', 'web_search_options']
     if change == 'image':
         b.input_modalities = ['text', 'image']
     if change == 'missing_route':
@@ -158,6 +185,74 @@ def test_route_fact_exclusions(change):
                               endpoints=[endpoint()], settings=settings(), typed=change != 'legacy',
                               federated=change == 'federated', replay=change == 'replay',
                               effective_at=None) == {'async_eligible': False}
+
+
+# The capability names the enclave's request validators report, copied as
+# literals from quill-cloud-proxy (enclave-go internal/adapter
+# chat_request.go, the values of endpointCapabilityFields; responses.go
+# responsesRequestedParameters reports a subset of them).
+ENCLAVE_CAPABILITY_NAMES = (
+    'frequency_penalty', 'logit_bias', 'logprobs', 'max_tokens', 'min_p', 'parallel_tool_calls',
+    'prediction', 'presence_penalty', 'prompt_cache_key', 'reasoning', 'repetition_penalty',
+    'response_format', 'seed', 'service_tier', 'stop', 'temperature', 'tool_choice', 'tools',
+    'top_a', 'top_k', 'top_logprobs', 'top_p',
+)
+
+
+def additions(b, auth=None):
+    return authorize_additions(request=request(runtime()), body=b, authorization=auth or authorization(),
+                               endpoints=[endpoint()], settings=settings(), typed=True,
+                               federated=False, replay=False, effective_at=None)
+
+
+@pytest.mark.parametrize('name', ENCLAVE_CAPABILITY_NAMES)
+def test_every_parameter_the_enclave_reports_is_ordinary(name):
+    """A request naming any one of them is answered as one naming none."""
+    assert name in ORDINARY_PARAMETERS
+    plain = additions(body())
+    assert plain['async_eligible'] is True
+    named = additions(body(requested_parameters=[name]))
+    assert named['async_eligible'] is True
+    assert named['billing_snapshot'] == plain['billing_snapshot']
+
+
+def test_all_the_enclaves_parameters_together_are_ordinary():
+    assert additions(body(requested_parameters=list(ENCLAVE_CAPABILITY_NAMES)))['async_eligible'] is True
+
+
+@pytest.mark.parametrize('case', ['cost_reservation', 'service_tier', 'web_search_planner_route',
+                                  'web_search_final_route', 'orchestration_route', 'image_input',
+                                  'unlisted_beside_them'])
+def test_what_carries_its_own_price_stays_out_whatever_parameters_are_named(case):
+    """Each exclusion holds beside the ordinary parameters, tools and a
+    reasoning setting among them: it is the request's own fact, never the
+    parameter list, that keeps it out."""
+    auth, b = authorization(), body(requested_parameters=list(ENCLAVE_CAPABILITY_NAMES))
+    if case == 'cost_reservation':
+        auth.additional_cost_reservation_microdollars = 7_000
+    if case == 'service_tier':
+        b.service_tier = 'flex'
+    # The enclave's hosted search authorizes its two calls as the route's
+    # .web_search.planner and .web_search.final.
+    if case == 'web_search_planner_route':
+        b.route_type = 'chat.completions.web_search.planner'
+    if case == 'web_search_final_route':
+        b.route_type = 'responses.web_search.final'
+    if case == 'orchestration_route':
+        b.route_type = 'advisor.worker'
+    if case == 'image_input':
+        b.input_modalities = ['text', 'image']
+    if case == 'unlisted_beside_them':
+        b.requested_parameters = [*ENCLAVE_CAPABILITY_NAMES, 'web_search_options']
+    assert additions(b, auth) == {'async_eligible': False}
+
+
+def test_the_authorization_row_carries_no_requested_parameter():
+    """Why a parameter cannot choose a price: authorize reads the list to
+    route and to answer here, and records none of it, so no settle,
+    synchronous or async, has one to price by."""
+    assert not [name for name in vars(authorization()) if 'parameter' in name]
+    assert 'requested_parameters' in GatewayAuthorizeRequest.model_fields
 
 
 def test_no_optin_no_metadata_or_admission():
@@ -286,12 +381,61 @@ def test_a_fastpath_workspace_gets_the_admission_off_answer(allowlist, overlap, 
         assert {k: on[k] for k in list(off)[1:]} == {k: off[k] for k in list(off)[1:]}
 
 
+EVERYONE = [(leased, overlap, reserved, exclude)
+            for leased in (False, True) for overlap in ('', 'other', 'ws-v1')
+            for reserved in ('', 'other', 'ws-v1') for exclude in ('', 'ws-v1')
+            # The combinations the settings accept: a reserved workspace is
+            # on neither the overlap list nor the exclude list.
+            if not (reserved and reserved == overlap) and not (reserved == 'ws-v1' and exclude == 'ws-v1')]
+
+
+@pytest.mark.parametrize('leased,overlap,reserved,exclude', EVERYONE)
+def test_every_workspace_is_ticketed_in_all_mode_but_the_reserved_list_and_leased_requests(
+        leased, overlap, reserved, exclude):
+    """All mode with an empty async pilot set
+    (docs/design/fast-admission-widening.md section 9.1): every workspace is
+    admitted, so an authorization the pilot did not lease is ticketed (shape
+    C) whether the fast path covers its workspace or its exclude list names
+    it. A workspace on the reserved list, and an authorization the pilot
+    leased (fastpath_envelope set) outside the overlap list, get Python's
+    admission-off answer byte for byte (shape B: no ticket, no status URL)
+    with no admission read; its settle goes through the lease."""
+    import dataclasses
+    import json
+
+    auth = dataclasses.replace(authorization(), fastpath_envelope='sealed-v1' if leased else None)
+
+    def answer(*, admission: bool, rt=None):
+        config = settings(async_settle_pilot_cap_micro=5000000, fastpath_pilot_all=True,
+                          storage_backend='spanner-clickhouse', fastpath_pilot_exclude=exclude,
+                          async_settle_fastpath_overlap_workspaces=overlap,
+                          async_settle_fastpath_reserved_workspaces=reserved)
+        config.async_settle_enabled = admission
+        return projection(authorization=auth, endpoints=[endpoint()], requested=Eligibility(),
+                          runtime=rt or runtime(), settings=config, now=1_800_000_000)
+
+    ticketed = reserved != 'ws-v1' and not (leased and overlap != 'ws-v1')
+    rt = runtime()
+    on, off = answer(admission=True, rt=rt), answer(admission=False)
+    assert list(off) == ['async_eligible', 'billing_snapshot', 'billing_snapshot_hash']
+    if ticketed:
+        assert list(on) == ['async_eligible', 'billing_snapshot', 'billing_snapshot_hash', 'settlement_ticket',
+                            'settlement_status_url']
+        assert on['async_eligible'] is True
+        assert {k: on[k] for k in list(off)[1:]} == {k: off[k] for k in list(off)[1:]}
+    else:
+        assert json.dumps(on) == json.dumps(off)
+        assert on['async_eligible'] is False
+        assert not rt.admission.entries
+
+
 @pytest.mark.parametrize('tier', [1, 2, 3])
-@pytest.mark.parametrize('amount', [5000000, 5000001])
+@pytest.mark.parametrize('amount', [100000, 100001, 5000000, 5000001])
 def test_pilot_authorize_cap_override(tier, amount):
     rt = runtime()
     rt.admission.read = lambda _: Admission(amount, tier)
     result = projection(authorization=authorization(), endpoints=[endpoint()],
                         requested=Eligibility(), runtime=rt,
                         settings=settings(async_settle_pilot_workspaces='ws-v1', async_settle_pilot_cap_micro=5000000))
-    assert result['async_eligible'] is (tier in {2, 3} and amount <= 5000000)
+    # The $5 override replaces the tier 2 and 3 thresholds; tier 1 keeps $0.10.
+    assert result['async_eligible'] is (amount <= {1: 100000, 2: 5000000, 3: 5000000}[tier])

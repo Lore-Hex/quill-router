@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Self, cast
@@ -69,10 +69,11 @@ from trusted_router.provider_contracts import (
     BEDROCK_GATEWAY_REGIONS,
     BEDROCK_RUNTIME_GATEWAY_REGIONS,
     BEDROCK_RUNTIME_PROFILES,
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
-    MAPLE_GATEWAY_REGIONS,
-    MAPLE_MODEL_ID,
     UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
+    maple_gateway_regions,
+    maple_managed_endpoint,
     qualified_gateway_origin_names,
 )
 from trusted_router.provider_lifecycle import provider_retirements
@@ -385,6 +386,13 @@ class RequestedModel(Frozen):
         return self
 
 
+class ModelWorkloadRanking(Frozen):
+    version: Literal[1]
+    measured_from_us: Int64
+    measured_through_us: Int64
+    workloads: dict[str, dict[str, dict[Identity, UInt]]]
+
+
 class Ranking(Frozen):
     measured_from_us: Int64
     measured_through_us: Int64
@@ -394,6 +402,7 @@ class Ranking(Frozen):
     throughput: dict[Identity, UInt]
     prepaid_min_rank: dict[Identity, UInt]
     model_provider_preference: dict[Identity, dict[Identity, Int64]]
+    model_workload: ModelWorkloadRanking
 
 
 class Fees(Frozen):
@@ -481,10 +490,11 @@ class CatalogInputs:
     ranking_evidence: Mapping[str, Any]
     prepaid_min_rank: Mapping[str, int]
     model_provider_preference: Mapping[str, Mapping[str, int]]
+    model_ranking_evidence: Mapping[str, Any] | None = None
 
     @classmethod
     def live(cls, settings: Settings) -> CatalogInputs:
-        from trusted_router import catalog_data, provider_ranking, routing
+        from trusted_router import catalog_data, model_ranking, provider_ranking, routing
         from trusted_router.catalog_registry import CATALOG_RESOLVED_AT, MODEL_ENDPOINTS, MODELS
 
         before = _floor_seconds(catalog_data._utc_now())
@@ -493,10 +503,11 @@ class CatalogInputs:
         evidence_path = Path(provider_ranking.__file__).with_name("data") / (
             "provider_routing_evidence.json"
         )
+        rerank_ids = {model.id for model in MODELS.values() if model.supports_rerank}
         return cls(
             providers=dict(catalog_data.PROVIDERS),
-            models=tuple(MODELS.values()),
-            endpoints=tuple(MODEL_ENDPOINTS.values()),
+            models=tuple(model for model in MODELS.values() if model.id not in rerank_ids),
+            endpoints=tuple(endpoint for endpoint in MODEL_ENDPOINTS.values() if endpoint.model_id not in rerank_ids),
             requested_models=requested,
             catalog_resolved_at=_floor_seconds(CATALOG_RESOLVED_AT),
             expansions_clock=(before, after),
@@ -504,6 +515,7 @@ class CatalogInputs:
             parameter_rules=live_parameter_rules(),
             decision_chains=dict(catalog_data.NAMED_DECISION_MODEL_PROVIDERS),
             ranking_evidence=json.loads(evidence_path.read_text()),
+            model_ranking_evidence=json.loads(model_ranking.EVIDENCE_PATH.read_text()),
             prepaid_min_rank=dict(routing._PREPAID_PROVIDER_MIN_RANK),
             model_provider_preference={
                 model: dict(preference)
@@ -521,7 +533,9 @@ def live_aliases() -> Aliases:
             for prefix, replacement in ROUTER_PREFIX_REWRITES
         ),
         router_base_rewrites=dict(ROUTER_BASE_REWRITES),
-        alias_targets=dict(ROUTING_MODEL_ALIAS_TARGETS),
+        # A native id is listed so the evaluator hands it to Python, as it does
+        # an alias; it is not a requested model and expands to nothing here.
+        alias_targets={**routing.native_model_id_targets(), **ROUTING_MODEL_ALIAS_TARGETS},
         dated_suffix_pattern=routing._DATED_SNAPSHOT_RE.pattern,
         bare_vendor_prefix=BARE_VENDOR_PREFIX,
         variant_suffixes=tuple(
@@ -701,7 +715,8 @@ def _retired_at(endpoint: ModelEndpoint) -> int | None:
 def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
     if endpoint.provider == "maple":
         return GatewayRegions(
-            only=tuple(sorted(qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS))) if endpoint.model_id == MAPLE_MODEL_ID else (),
+            only=tuple(sorted(qualified_gateway_origin_names(maple_gateway_regions(endpoint.model_id))))
+            if maple_managed_endpoint(endpoint.model_id, endpoint.upstream_id, endpoint.usage_type) else (),
             deny=(), requires_explicit_origin=True,
         )
     if endpoint.provider == BEDROCK_PROVIDER:
@@ -711,7 +726,9 @@ def _gateway_regions(endpoint: ModelEndpoint) -> GatewayRegions:
                 else BEDROCK_GATEWAY_REGIONS
             )), deny=(), requires_explicit_origin=True,
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((endpoint.provider, endpoint.model_id))
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (endpoint.provider, endpoint.model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(endpoint.provider),
+    )
     if required_regions is not None:
         return GatewayRegions(
             only=tuple(sorted(required_regions)), deny=(), requires_explicit_origin=True,
@@ -817,6 +834,8 @@ def _endpoint_entry(endpoint: ModelEndpoint, starts: list[int]) -> EndpointEntry
 
 
 def _ranking(inputs: CatalogInputs) -> Ranking:
+    from trusted_router.model_ranking import compile_ranks
+
     generated_at, ranks = validate_snapshot(inputs.ranking_evidence)
     return Ranking(
         measured_from_us=_micros(generated_at),
@@ -829,6 +848,11 @@ def _ranking(inputs: CatalogInputs) -> Ranking:
         model_provider_preference={
             model: dict(preference) for model, preference in inputs.model_provider_preference.items()
         },
+        model_workload=ModelWorkloadRanking.model_validate(compile_ranks(dict(
+            inputs.model_ranking_evidence or {
+                "version": 1, "window": "7d", "generated_at": generated_at.isoformat(), "routes": [],
+            }
+        ))),
     )
 
 
@@ -867,17 +891,27 @@ def publication_window(now: int, inputs: CatalogInputs) -> tuple[int, int]:
 def publication_window_as_of(now: int) -> tuple[int, int]:
     """``publication_window`` over events that do not depend on the process.
 
-    The retirements and every expiring provider manifest's deadline, read from
-    the bundled files rather than from this process's registry, which has
-    dropped what was retired when it was imported. A superset of the events
+    The retirements, every expiring provider manifest's deadline and each of
+    its rows' own price deadlines, read from the bundled files rather than
+    from this process's registry, which has dropped what was retired when it
+    was imported. A superset of the events
     any as-of catalog carries, so every window still ends where a compile at
     its start would clamp ``not_after``; an extra event only starts a window
     early. For compiles made as of the window's start
     (``routing_snapshot_worker``).
     """
-    from trusted_router.catalog_ingest import provider_manifest_deadlines
+    from trusted_router.catalog_ingest import (
+        provider_manifest_deadlines,
+        provider_manifest_model_deadlines,
+    )
 
-    deadlines = {_exact_seconds(deadline) for deadline in provider_manifest_deadlines().values()}
+    deadlines = {
+        _exact_seconds(deadline)
+        for deadline in (
+            *provider_manifest_deadlines().values(),
+            *provider_manifest_model_deadlines().values(),
+        )
+    }
     return _window(now, _retirement_instants() | deadlines)
 
 
@@ -938,6 +972,11 @@ def compile_routing_snapshot(
         raise SnapshotRefused("at and horizon must be integer seconds")
     if not 0 < horizon <= MAX_HORIZON_SECONDS:
         raise SnapshotRefused("horizon is out of range")
+    rerank_ids = {model.id for model in inputs.models if model.supports_rerank}
+    if rerank_ids:
+        inputs = replace(inputs, endpoints=tuple(
+            endpoint for endpoint in inputs.endpoints if endpoint.model_id not in rerank_ids
+        ))
     _require_global_providers(inputs)
     not_after = _not_after(at, horizon, inputs)
     starts = _epoch_starts(at, not_after)
@@ -966,7 +1005,7 @@ def compile_routing_snapshot(
                 supports_embeddings=model.supports_embeddings,
                 supports_decide=model.supports_decide, context_length=model.context_length,
             )
-            for model in inputs.models
+            for model in inputs.models if not model.supports_rerank
         ),
         endpoints=tuple(_endpoint_entry(endpoint, starts) for endpoint in inputs.endpoints),
         aliases=inputs.aliases,

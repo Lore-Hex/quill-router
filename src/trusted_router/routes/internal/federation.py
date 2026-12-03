@@ -40,6 +40,7 @@ from trusted_router.auth import SettingsDep
 from trusted_router.credit_transfer import validate_amount, validate_transfer_id
 from trusted_router.errors import api_error
 from trusted_router.oauth_app_policy import oauth_app_is_effectively_suspended
+from trusted_router.openai_safety import owner_digest
 from trusted_router.routes.helpers import json_body
 from trusted_router.routes.internal._shared import require_internal_gateway
 from trusted_router.security import constant_time_equal
@@ -178,6 +179,8 @@ def register(router: APIRouter) -> None:
             workspace = STORE.get_workspace(api_key.workspace_id)
             if workspace is None:
                 raise api_error(404, "Workspace is unavailable", ErrorType.NOT_FOUND)
+            if workspace.origin_policy != "unrestricted" and "workspace-origin-v1" not in declared_features:
+                raise api_error(404, "Unknown API key", ErrorType.NOT_FOUND)
 
             # An explicit allow-list. A field added to ApiKey later must be
             # opted in here deliberately — the alternative (serialize the
@@ -200,6 +203,7 @@ def register(router: APIRouter) -> None:
                 ),
                 "budget_alert_only": bool(getattr(api_key, "budget_alert_only", False)),
                 "budget_strict": bool(getattr(api_key, "budget_strict", False)),
+                "lenient": bool(getattr(api_key, "lenient", False)),
                 "workspace_billing_paused": workspace_billing_paused(workspace),
                 # Lets the peer detect a changed record without diffing every
                 # field, and lets a future revocation feed say "anything older
@@ -213,6 +217,13 @@ def register(router: APIRouter) -> None:
                 # suspended records carry the bit: every other record stays
                 # byte-identical, and old peers drop it harmlessly.
                 record["workspace_suspended"] = True
+            if "openai-safety-v1" in declared_features:
+                # Independent of origin support; peers advertise both separately.
+                record["openai_safety_identifier"] = owner_digest(
+                    api_key.creator_user_id or workspace.owner_user_id, workspace.id
+                )
+            if "workspace-origin-v1" in declared_features:
+                record["workspace_origin_policy"] = workspace.origin_policy
             if app_id:
                 # Attribution and its restrictive suspension bit travel together.
                 # Old peers drop both harmlessly; legacy records remain byte-identical.

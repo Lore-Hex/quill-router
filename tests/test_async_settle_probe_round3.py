@@ -43,7 +43,7 @@ REFLECTION_EXCEPTIONS = {('trusted_router/async_settle_shadow_v2_retained.py', '
     # Trusted pool prices use the same four caller-selected price attributes,
     # restricted to qualifying endpoints; no request-controlled import/name.
     ('trusted_router/catalog.py', '_meta_price_range', 'dynamic getattr'): 7,
- ('trusted_router/config.py', 'production_is_fail_closed', 'dynamic getattr'): 5,
+ ('trusted_router/config.py', 'production_is_fail_closed', 'dynamic getattr'): 4,
  ('trusted_router/config.py', 'validate_shadow_probe_key', 'dynamic getattr'): 1,
  ('trusted_router/credit_transfer.py', '_field', 'dynamic getattr'): 1,
  ('trusted_router/dashboard.py', '_endpoint_price_values', 'dynamic getattr'): 1,
@@ -480,8 +480,6 @@ def credential_setting(field, key):
         value = key
     if field == 'operator_token':
         extras['operator_identities'] = 'fixture@invalid.example'
-    if field == 'ops_chat_webhook_secret':
-        extras['ops_chat_webhook_urls'] = 'https://fixture.invalid/hooks'
     if field == 'federation_settlement_home_token':
         extras['federation_home_base_url'] = 'https://fixture.invalid'
     return {field: value, **extras}

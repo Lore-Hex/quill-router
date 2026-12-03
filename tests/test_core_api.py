@@ -13,6 +13,7 @@ from trusted_router.catalog import (
     MODELS,
     PROVIDER_JURISDICTION_US,
     PROVIDERS,
+    Model,
 )
 from trusted_router.provider_lifecycle import BASETEN_SEPTEMBER_2026_RETIREMENT_AT
 from trusted_router.spend_windows import KeyWindowLimitExceeded
@@ -89,6 +90,34 @@ def _price_llama_31_8b(monkeypatch: pytest.MonkeyPatch) -> None:
         price_tiers=(),
         published_price_tiers=(),
     ))
+
+
+KEY_LIMIT_MODEL = "fixture/key-limit"
+
+
+def _a_model_on_a_byok_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A key's limit needs a model and a bring-your-own-key route to ride on,
+    not today's catalog. These tests used Llama 3.1 8B, whose only such route
+    was one host's; that host delisting it (2026-11-26) turned "limit reached"
+    into "no route". The model here exists only in this fixture: $1/M input
+    and $3/M output, 1 and 3 microdollars a token. Its route is priced apart
+    from it, so usage billed at the route's price would not add up. It is
+    marked as sold prepaid too, as Llama 3.1 8B is: a request for a model
+    with no prepaid side is bring-your-own-key whatever it asks for, and
+    these tests are about the request's own "usage": "byok" being honoured."""
+    serve_on_fixture_route(
+        monkeypatch, KEY_LIMIT_MODEL, "deepinfra", author="deepinfra", usage_type="BYOK",
+        model=Model(
+            id=KEY_LIMIT_MODEL, name="Fixture Key Limit", provider="deepinfra", context_length=131_072,
+            prepaid_available=True,
+            prompt_price_microdollars_per_million_tokens=1_000_000,
+            completion_price_microdollars_per_million_tokens=3_000_000,
+            published_prompt_price_microdollars_per_million_tokens=1_000_000,
+            published_completion_price_microdollars_per_million_tokens=3_000_000,
+        ),
+        prompt_price_microdollars_per_million_tokens=7_000_000,
+        completion_price_microdollars_per_million_tokens=11_000_000,
+    )
 
 
 def test_inference_key_cannot_call_management_api(
@@ -742,7 +771,9 @@ def test_prepaid_insufficient_credits_blocks_before_provider_call(
 def test_api_key_limit_blocks_credit_and_byok_usage(
     client: TestClient,
     user_headers: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    _a_model_on_a_byok_route(monkeypatch)
     created = client.post(
         "/v1/keys",
         headers=user_headers,
@@ -753,7 +784,7 @@ def test_api_key_limit_blocks_credit_and_byok_usage(
         "/v1/chat/completions",
         headers=headers,
         json={
-            "model": "meta-llama/llama-3.1-8b-instruct",
+            "model": KEY_LIMIT_MODEL,
             "provider": {"usage": "byok"},
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "hello"}],
@@ -768,7 +799,7 @@ def test_api_key_limit_can_exclude_byok_usage(
     user_headers: dict[str, str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _price_llama_31_8b(monkeypatch)
+    _a_model_on_a_byok_route(monkeypatch)
     created = client.post(
         "/v1/keys",
         headers=user_headers,
@@ -779,7 +810,7 @@ def test_api_key_limit_can_exclude_byok_usage(
         "/v1/chat/completions",
         headers=headers,
         json={
-            "model": "meta-llama/llama-3.1-8b-instruct",
+            "model": KEY_LIMIT_MODEL,
             "provider": {"usage": "byok"},
             "max_tokens": 100,
             "messages": [{"role": "user", "content": "hello"}],
@@ -914,6 +945,7 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
         "trustedrouter/liberty-2.0",
         "trustedrouter/liberty-3.0",
         "trustedrouter/liberty-4.0",
+        "trustedrouter/liberty-4.1",
     }.issubset(model_ids)
     # Archimedes is offered exactly while the model behind it is.
     assert ("trustedrouter/archimedes-1.0" in model_ids) == (ARCHIMEDES_1_0_BACKING_MODEL_ID in MODELS)
@@ -1043,12 +1075,12 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
     assert models_by_id["trustedrouter/aristotle"]["context_length"] == 1_048_576
     assert aristotle_meta["canonical_model_id"] == "trustedrouter/aristotle-2.0"
     assert aristotle_11_meta["auto_candidates"] == _carried(
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         "trustedrouter/zeus-1.0",
     )
     assert aristotle_meta["auto_candidates"] == _carried(
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         "trustedrouter/zeus-2.0",
     )
@@ -1056,7 +1088,7 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
     assert socrates_pro_plus_meta["auto_candidates"] == _carried(
         "xiaomi/mimo-v2.5-pro-ultraspeed",
         "minimax/minimax-m3",
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "deepseek/deepseek-v4-flash",
         "trustedrouter/zeus-1.0",
     )
@@ -1067,7 +1099,7 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
     openpatcher_g1_meta = models_by_id["trustedrouter/openpatcher-g1"]["trustedrouter"]
     assert openpatcher_g1_meta["route_kind"] == "advisor_orchestration"
     assert openpatcher_g1_meta["auto_candidates"] == _carried(
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         "moonshotai/kimi-k2.7-code",
         "trustedrouter/prometheus-1.0-1m",
@@ -1149,6 +1181,16 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
         "nvidia/nemotron-3-ultra-550b-a55b",
         "reflection/beam-1.0",
         "meta-models/muse-spark-open",
+    )
+    liberty_4_1 = models_by_id["trustedrouter/liberty-4.1"]
+    assert liberty_4_1["context_length"] == 1_048_576
+    assert liberty_4_1["trustedrouter"]["route_kind"] == "fusion_panel"
+    assert liberty_4_1["trustedrouter"]["required_provider_jurisdiction"] == "US"
+    assert liberty_4_1["trustedrouter"]["auto_candidates"] == _carried(
+        "nvidia/nemotron-3-ultra-550b-a55b",
+        "reflection/beam-1.0",
+        "meta-models/muse-spark-open",
+        "thinkingmachines/inkling-2-small",
     )
     assert client.get("/v1/models/count").json()["data"]["count"] >= 5
     open_weight_models = client.get("/v1/models", params={"open_weights": "true"})
@@ -1240,7 +1282,7 @@ def test_models_providers_credits_and_zdr(client: TestClient, user_headers: dict
         provider_flags["google-vertex"]["zero_data_retention_scope"]
         == "trustedrouter_prepaid"
     )
-    assert provider_flags["google-vertex"]["supports_byok"] is False
+    assert provider_flags["google-vertex"]["supports_byok"] is True
     assert "Not currently marked ZDR" in provider_flags["anthropic"]["provider_policy"]
     assert "Contracted Zero Data Retention" in provider_flags["openai"]["provider_policy"]
     assert "July 28, 2026" in provider_flags["openai"]["provider_policy"]
@@ -1475,13 +1517,15 @@ def test_byok_provider_config_rejects_unsupported_and_raw_secret_refs(
     assert unsupported.status_code == 400
     assert unsupported.json()["error"]["type"] == "provider_not_supported"
 
-    explicit_vertex = client.put(
-        "/v1/byok/providers/google-vertex",
+    # Vertex takes BYOK with a native credential; a provider without BYOK
+    # is still refused.
+    no_byok = client.put(
+        "/v1/byok/providers/openrouter",
         headers=user_headers,
-        json={"secret_ref": "env://VERTEX_API_KEY"},
+        json={"secret_ref": "env://OPENROUTER_API_KEY"},
     )
-    assert explicit_vertex.status_code == 400
-    assert explicit_vertex.json()["error"]["type"] == "provider_not_supported"
+    assert no_byok.status_code == 400
+    assert no_byok.json()["error"]["type"] == "provider_not_supported"
 
     raw_ref = client.put(
         "/v1/byok/providers/openai",
@@ -1574,13 +1618,7 @@ def test_workspaces_and_members(client: TestClient, user_headers: dict[str, str]
     assert rename.status_code == 200
     assert rename.json()["data"]["name"] == "Renamed Org"
 
-    add = client.post(
-        f"/v1/workspaces/{workspace_id}/members/add",
-        headers={**user_headers, "x-trustedrouter-workspace": workspace_id},
-        json={"emails": ["bob@example.com"], "role": "admin"},
-    )
-    assert add.status_code == 200
-    assert add.json()["data"][0]["role"] == "admin"
+    STORE.add_members(workspace_id, ["bob@example.com"], role="admin")
 
     members = client.get(
         "/v1/organization/members",
@@ -1596,3 +1634,70 @@ def test_workspaces_and_members(client: TestClient, user_headers: dict[str, str]
     assert delete.status_code == 200
     assert delete.json()["data"] == {"deleted": True, "id": workspace_id}
     assert client.get(f"/v1/workspaces/{workspace_id}", headers=user_headers).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "name",
+    [{"a": 1}, 123, ["x"], True, "   ", "x" * 121, "bad\nname", "bad\x00name"],
+)
+def test_workspace_api_rejects_invalid_names(
+    client: TestClient, user_headers: dict[str, str], name: object
+) -> None:
+    create = client.post("/v1/workspaces", headers=user_headers, json={"name": name})
+    assert create.status_code == 400, create.text
+
+    ok = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"})
+    workspace_id = ok.json()["data"]["id"]
+    rename = client.patch(
+        f"/v1/workspaces/{workspace_id}",
+        headers={**user_headers, "x-trustedrouter-workspace": workspace_id},
+        json={"name": name},
+    )
+    assert rename.status_code == 400, rename.text
+    assert client.get(
+        f"/v1/workspaces/{workspace_id}", headers=user_headers
+    ).json()["data"]["name"] == "Org"
+
+
+def test_workspace_api_name_defaults_and_trims(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    for body in ({}, {"name": None}, {"name": ""}):
+        create = client.post("/v1/workspaces", headers=user_headers, json=body)
+        assert create.status_code == 201, create.text
+        assert create.json()["data"]["name"] == "Workspace"
+    trimmed = client.post("/v1/workspaces", headers=user_headers, json={"name": "  Org  "})
+    assert trimmed.json()["data"]["name"] == "Org"
+    exact = client.post("/v1/workspaces", headers=user_headers, json={"name": "x" * 120})
+    assert exact.status_code == 201
+
+
+def test_admin_cannot_remove_workspace_owner(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    create = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"})
+    workspace_id = create.json()["data"]["id"]
+    STORE.add_members(workspace_id, ["bob@example.com"], role="admin")
+    admin_scope = {"x-trustedrouter-user": "bob@example.com", "x-trustedrouter-workspace": workspace_id}
+    owner = STORE.find_user_by_email("alice@example.com")
+    assert owner is not None
+
+    for identifier in (owner.id, "alice@example.com"):
+        remove = client.post(
+            f"/v1/workspaces/{workspace_id}/members/remove",
+            headers=admin_scope,
+            json={"user_ids": [identifier]},
+        )
+        assert remove.status_code == 400, remove.text
+    assert STORE.user_can_manage(owner.id, workspace_id)
+    roles = {m.user_id: m.role for m in STORE.list_members(workspace_id)}
+    assert roles[owner.id] == "owner"
+
+    # Ordinary member management by the admin still works.
+    STORE.add_members(workspace_id, ["carol@example.com"], role="member")
+    removed = client.post(
+        f"/v1/workspaces/{workspace_id}/members/remove",
+        headers=admin_scope,
+        json={"user_ids": ["carol@example.com"]},
+    )
+    assert removed.status_code == 200

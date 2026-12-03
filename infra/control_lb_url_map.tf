@@ -14,6 +14,10 @@
 #
 # Path matchers are a list, so their order is the live map's: the control
 # plane's first, then each market's two. Host rules and paths are sets.
+#
+# A market with "forward_to" keeps both matchers and its hosts, but both
+# 301 to that domain (path and query kept) instead of serving the bucket,
+# so forwarding a market changes those two matchers and nothing else.
 
 locals {
   exchange_markets = jsondecode(file("${path.module}/../sites/token-exchange/markets.json"))
@@ -25,20 +29,30 @@ locals {
     { path = "/sitemap.xml", file = "sitemap.xml" },
   ]
   exchange_matchers = flatten([
-    for market in local.exchange_markets : [
+    for market in local.exchange_markets : concat([
       {
-        name     = "exchange-${market.slug}"
-        hosts    = [market.domain]
-        slug     = market.slug
-        redirect = null
+        name          = "exchange-${market.slug}"
+        hosts         = [market.domain]
+        slug          = market.slug
+        redirect      = try(market.forward_to, null)
+        redirect_code = "MOVED_PERMANENTLY_DEFAULT"
       },
       {
-        name     = "exchange-${market.slug}-aliases"
-        hosts    = concat(["www.${market.domain}"], market.aliases, [for alias in market.aliases : "www.${alias}"])
-        slug     = market.slug
-        redirect = market.domain
+        name = "exchange-${market.slug}-aliases"
+        hosts = concat(["www.${market.domain}"],
+          [for alias in market.aliases : alias if !contains(try(market.temporary_aliases, []), alias)],
+        [for alias in market.aliases : "www.${alias}" if !contains(try(market.temporary_aliases, []), alias)])
+        slug          = market.slug
+        redirect      = try(market.forward_to, market.domain)
+        redirect_code = "MOVED_PERMANENTLY_DEFAULT"
       },
-    ]
+      ], length(try(market.temporary_aliases, [])) == 0 ? [] : [{
+        name          = "exchange-${market.slug}-temporary-aliases"
+        hosts         = flatten([for alias in market.temporary_aliases : [alias, "www.${alias}"]])
+        slug          = market.slug
+        redirect      = market.domain
+        redirect_code = "FOUND"
+    }])
   ])
 }
 
@@ -76,7 +90,7 @@ resource "google_compute_url_map" "control" {
     path_rule {
       paths = [
         "/analytics/events", "/notify/texml", "/v1/health", "/v1/ready", "/v1/coverage/openrouter",
-        "/v1/analytics/events", "/v1/embeddings/models", "/images/models", "/images/models/*",
+        "/v1/analytics/events", "/v1/embeddings/models", "/v1/rerank/models", "/images/models", "/images/models/*",
         "/v1/images/models", "/v1/images/models/*", "/v1/models", "/v1/models/count", "/v1/models/picker",
         "/v1/models/*", "/v1/notify/texml", "/v1/endpoints/zdr", "/v1/regions", "/v1/providers",
       ]
@@ -88,12 +102,12 @@ resource "google_compute_url_map" "control" {
     }
     path_rule {
       paths = [
-        "/token-exchange/reservations",
+        "/token-exchange/reservations", "/trust/control-plane.json",
         "/v1", "/v1/*", "/models/user", "/v1/models/user", "/bedrock-group-buy", "/bedrock-group-buy/*",
         "/google_oauth_callback", "/github_oauth_callback", "/console", "/console/*", "/provider", "/provider/*",
         "/mcp", "/chat-proxy", "/chat-proxy/*", "/auth", "/auth/*", "/byok", "/byok/*", "/credits", "/credits/*",
         "/billing", "/billing/*", "/broadcast", "/broadcast/*", "/custom-models", "/custom-models/*",
-        "/user-models", "/user-models/*", "/earnings", "/earnings/*", "/key", "/keys", "/keys/*", "/activity", "/generation", "/generation/*",
+        "/user-models", "/user-models/*", "/earnings", "/earnings/*", "/key", "/keys", "/keys/*", "/activity", "/requests", "/requests/*", "/generation", "/generation/*",
         "/client-events", "/workspaces", "/workspaces/*", "/organization", "/organization/*", "/chat/completions",
         "/messages", "/embeddings", "/responses", "/audio", "/audio/*", "/rerank", "/videos", "/videos/*",
         "/private", "/private/*", "/guardrails", "/guardrails/*", "/analytics", "/analytics/*",
@@ -169,12 +183,39 @@ resource "google_compute_url_map" "control" {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
 
+      # Use a matcher-level error policy, not the shared bucket's website fallback.
+      dynamic "default_custom_error_response_policy" {
+        for_each = path_matcher.value.name == "exchange-new-york" && path_matcher.value.redirect == null ? [1] : []
+        content {
+          error_service = local.exchange_bucket
+          error_response_rule {
+            match_response_codes   = ["404"]
+            path                   = "/new-york/404.html"
+            override_response_code = 404
+          }
+        }
+      }
+
+      # Keep ad clicks on nytex.com. All other alias paths retain their 302.
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york-temporary-aliases" ? [1] : []
+        content {
+          paths   = ["/proofofgeography", "/proofofgeography/", "/proofofgeography.html"]
+          service = local.exchange_bucket
+          route_action {
+            url_rewrite {
+              path_prefix_rewrite = "/proofofgeography"
+            }
+          }
+        }
+      }
+
       dynamic "default_url_redirect" {
         for_each = path_matcher.value.redirect == null ? [] : [path_matcher.value.redirect]
         content {
           host_redirect          = default_url_redirect.value
           https_redirect         = true
-          redirect_response_code = "MOVED_PERMANENTLY_DEFAULT"
+          redirect_response_code = path_matcher.value.redirect_code
           strip_query            = false
         }
       }
