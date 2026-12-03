@@ -42,6 +42,7 @@ from trusted_router.config import Settings, parse_settlement_inbound_tokens
 from trusted_router.domains import (
     control_domain_for_hostname,
     is_status_hostname,
+    is_trust_hostname,
     is_www_hostname,
     request_hostname,
 )
@@ -118,6 +119,31 @@ STATUS_HOST_EXACT_PATHS = frozenset(
     }
 )
 STATUS_HOST_PATH_PREFIXES = ("/static/", "/status/")
+# The trust host serves the trust page, its release records, and what that
+# page itself loads: assets, the status badge, the header model picker and
+# analytics. Everything else, sign-in included, belongs to the apex: control
+# accepts OAuth and wallet sign-in only for an apex origin, so on the trust
+# host those answered 400 and 403, and the marketing site was duplicated.
+TRUST_HOST_EXACT_PATHS = frozenset(
+    {
+        "/",
+        "/analytics/events",
+        "/favicon.ico",
+        "/health",
+        "/healthz",
+        "/og.png",
+        "/ready",
+        "/robots.txt",
+        "/status.json",
+        "/trust",
+        "/v1/analytics/events",
+        "/v1/health",
+        "/v1/healthz",
+        "/v1/models/picker",
+        "/v1/ready",
+    }
+)
+TRUST_HOST_PATH_PREFIXES = ("/static/", "/trust/")
 COOKIE_FREE_PUBLIC_ANALYTICS_PATHS = frozenset(
     {
         "/leaderboard",
@@ -237,6 +263,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         crawlers discover the entire marketing site under the status host.
         Redirecting those escaped paths prevents duplicate pages and
         status-host 404s without changing the status API or static assets.
+        The trust hostname gets the same treatment, which also sends its
+        sign-in links to the apex, the only origin control signs in for.
         """
         hostname = request_hostname(request)
         path = request.url.path
@@ -246,6 +274,11 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
                 status_code=308,
             )
         if is_status_hostname(settings, hostname) and not _status_host_path(path):
+            return RedirectResponse(
+                url=_apex_public_url(settings, request, hostname),
+                status_code=308,
+            )
+        if is_trust_hostname(settings, hostname) and not _trust_host_path(path):
             return RedirectResponse(
                 url=_apex_public_url(settings, request, hostname),
                 status_code=308,
@@ -499,6 +532,10 @@ def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) 
 
 def _status_host_path(path: str) -> bool:
     return path in STATUS_HOST_EXACT_PATHS or path.startswith(STATUS_HOST_PATH_PREFIXES)
+
+
+def _trust_host_path(path: str) -> bool:
+    return path in TRUST_HOST_EXACT_PATHS or path.startswith(TRUST_HOST_PATH_PREFIXES)
 
 
 def _internal_auth_before_body(

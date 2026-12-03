@@ -346,7 +346,14 @@ def trust_html(
     aws_status: str = "embedded",
     azure_record: Mapping[str, Any] | None = None,
     azure_status: str = "embedded",
+    signin_origin: str | None = None,
 ) -> str:
+    """The trust page.
+
+    ``signin_origin`` is set when the page is served on a trust host: control
+    signs in only for an apex origin, so the MetaMask entry links to the
+    apex sign-in dialog there instead of running SIWE on the trust host.
+    """
     release = gcp_release(
         settings,
         release_metadata=release_metadata,
@@ -425,7 +432,9 @@ def trust_html(
         # The base layout's sign-in dialog reads these, as on every other page.
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
-        wallet_signin_href=settings.wallet_signin_href,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin" if signin_origin else settings.wallet_signin_href
+        ),
         agent_prompt=TRUST_AGENT_PROMPT,
         release_metadata_status=release_metadata_status,
         control_repo=CONTROL_PLANE_REPO,
