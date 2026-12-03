@@ -204,6 +204,25 @@ async def test_stream_error_frame_needs_the_masked_shape_too(error: dict[str, An
     assert (sample.error_type, sample.error_status) == ("provider_error", 503)
 
 
+@pytest.mark.asyncio
+async def test_stream_tap_judges_the_frame_the_error_came_from() -> None:
+    # The stream observer stops at the first error frame, so the shape check
+    # must read that frame's object, not a later one in the same chunk.
+    def frame(error: dict[str, Any]) -> bytes:
+        body = {"choices": [{"index": 0, "delta": {}, "finish_reason": "error"}], "error": error}
+        return b"data: " + json.dumps(body).encode() + b"\n\n"
+
+    later = {**GATEWAY_FUNDING_503["error"], "metadata": {"raw": "later frame"}}
+    content = frame(GATEWAY_FUNDING_503["error"]) + frame(later) + b"data: [DONE]\n\n"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=content)
+
+    sample = await _probe(handler)
+
+    assert (sample.error_type, sample.error_status) == ("provider_funding", 503)
+
+
 class _Store:
     """The in-memory backend's own route and refusal reads."""
 
@@ -250,8 +269,11 @@ async def test_an_out_of_funds_streak_is_configuration_not_availability() -> Non
 def _as(
     sample: ProviderBenchmarkSample, error_type: str, error_status: int | None,
 ) -> ProviderBenchmarkSample:
+    # A provider-side failure that counts toward uptime ("error"), at the
+    # same time as ``sample``.
     return dataclasses.replace(
-        sample, error_type=error_type, error_status=error_status, error_message="other failure",
+        sample, status="error", error_type=error_type, error_status=error_status,
+        error_message="other failure",
     )
 
 
@@ -292,7 +314,7 @@ async def test_new_out_of_funds_answers_over_older_plain_503s_never_page_availab
 
 @pytest.mark.asyncio
 async def test_a_real_outage_still_pages_availability_beside_funding_answers() -> None:
-    # Guard: only the newest answer decides. One old out-of-funds answer
+    # Guard: the newest answer decides first. One old out-of-funds answer
     # inside a run of plain 503s does not silence the outage...
     samples = await _streak(count=8)
     outage = [_as(sample, "provider_error", 503) for sample in samples]
@@ -304,6 +326,76 @@ async def test_a_real_outage_still_pages_availability_beside_funding_answers() -
     # between) pages availability as soon as its newest answer is not funding.
     after = [_as(samples[0], "provider_error", 503), *samples[1:]]
     assert _flags(after) == [("availability", "provider_error", 8)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("status", "body"), [
+    (503, {"error": {"message": "database contention, retry", "type": "server_error",
+                     "source": "router", "status": 503}}),
+    (402, {"error": {"message": "Insufficient credits", "type": "insufficient_credits",
+                     "source": "router", "status": 402}}),
+])
+async def test_a_router_origin_failure_inside_an_out_of_funds_streak_keeps_it_configuration(
+    status: int, body: dict[str, Any],
+) -> None:
+    # Our own failure (router- or monitor-origin) is stored as "unsupported":
+    # the availability rule drops it, so if it ended the configured-route
+    # streak nothing would page at all. It neither counts nor ends it.
+    ours = await _probe(_json(status, body))
+    assert ours.status == "unsupported"
+    assert ours.error_type in {"router_database_contention", "monitor_account_unavailable"}
+    samples = await _streak(count=8)
+    samples[2] = dataclasses.replace(ours, id="ours", created_at=samples[2].created_at)
+
+    assert _flags(samples) == [("configuration", "provider_funding", 7)]
+
+
+@pytest.mark.asyncio
+async def test_any_other_failure_ends_an_out_of_funds_streak() -> None:
+    # Only transients and our own failures are skipped. An empty stream is
+    # the provider failing in another way: it ends the configured-route
+    # streak (two funding answers are too few), and the route pages
+    # availability over all eight failures.
+    samples = await _streak(count=8)
+    samples[2] = _as(samples[2], "empty_stream", None)
+
+    assert _flags(samples) == [("availability", "provider_funding", 8)]
+
+
+@pytest.mark.asyncio
+async def test_a_timeout_still_ends_any_other_configuration_streak() -> None:
+    # The skip belongs to out-of-funds streaks only: other configured-route
+    # streaks keep their old rule, where a timeout ends the streak.
+    refused = await _streak(403, _passthrough(403, "Forbidden"), count=8)
+    assert refused[0].error_type == "provider_auth_config"
+    assert _flags(refused) == [("configuration", "provider_auth_config", 8)]
+
+    refused[2] = _as(refused[2], "ReadTimeout", None)
+    assert refused[2].status == "error"
+    assert _flags(refused) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("other", "status"), [("empty_stream", None), ("http_520", 520)])
+async def test_funding_answers_alternating_with_other_failures_page_availability(
+    other: str, status: int | None,
+) -> None:
+    # Out of funds and down in another way at once: the newest answer is
+    # out-of-funds, but the streak also holds failures that are neither
+    # funding nor transient, so the availability guard does not hold it back.
+    samples = await _streak(count=8)
+    for hours in (1, 3, 5, 7):
+        samples[hours] = _as(samples[hours], other, status)
+
+    assert _flags(samples) == [("availability", "provider_funding", 8)]
+
+
+@pytest.mark.asyncio
+async def test_one_funding_answer_over_other_failures_pages_availability() -> None:
+    samples = await _streak(count=6)
+    samples[1:] = [_as(sample, "empty_stream", None) for sample in samples[1:]]
+
+    assert _flags(samples) == [("availability", "provider_funding", 6)]
 
 
 @pytest.mark.asyncio

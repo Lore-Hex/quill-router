@@ -518,6 +518,8 @@ def _configuration_flag(
     # Exclusion from provider uptime is not exclusion from operational alerts.
     # Only current routable pairs reach this evaluator. Do not auto-quarantine:
     # auth and probe configuration must remain observable until recovery.
+    from trusted_router.synthetic.components import is_router_origin_error
+
     recent = sorted(
         (
             (created, sample) for sample in samples
@@ -538,15 +540,20 @@ def _configuration_flag(
         if (
             streak
             and streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE
-            and sample.status == "error"
-            and _is_transient_failure(sample)
+            and (
+                (sample.status == "error" and _is_transient_failure(sample))
+                or is_router_origin_error(sample.error_type)
+            )
         ):
-            # A timeout or a plain 429/5xx says nothing about the account.
-            # Inside a streak whose newest answer is out-of-funds it neither
-            # counts nor ends the streak; otherwise the availability rule,
-            # which counts every failure, would page this streak as an outage
-            # (and so would older provider_error 503s that predate funding
-            # classification). A success or any other failure still ends it.
+            # A timeout, a plain 429/5xx or a failure of our own (router- or
+            # monitor-origin, stored as "unsupported") says nothing about the
+            # account. Inside a streak whose newest answer is out-of-funds it
+            # neither counts nor ends the streak. The availability rule
+            # counts transients and drops router-origin samples, so ending
+            # the streak here would page it as an outage, or (with
+            # _availability_flag's funding guard) page nothing at all. Older
+            # provider_error 503s that predate funding classification are
+            # transients too. A success or any other failure still ends it.
             continue
         break
     if not _configuration_streak_qualifies(streak, now, min_samples):
@@ -766,12 +773,20 @@ def _availability_flag(
         and now - streak[0][0] <= dt.timedelta(hours=6)
         and streak[0][0] - streak[-1][0] >= dt.timedelta(minutes=30)
     ):
-        if streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE:
-            # The newest answer is the provider's out-of-funds answer, and the
-            # configured-route rule above has too few of them to page yet; it
-            # pages once it has enough. A recharge, not an outage: never page
-            # availability. Only the newest failure decides, so one old
-            # funding answer inside a real outage never silences it.
+        if streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE and all(
+            pair[1].error_type == PROVIDER_FUNDING_ERROR_TYPE or _is_transient_failure(pair[1])
+            for pair in streak
+        ):
+            # The newest answer is the provider's out-of-funds answer, every
+            # other failure is one too or a transient (which says nothing
+            # about the account), and the configured-route rule above has too
+            # few of them to page yet; it pages once it has enough. A
+            # recharge, not an outage: do not page availability. A newest
+            # failure that is not funding, or any other kind of failure in
+            # the streak (an empty stream, an HTTP 520), still pages: the
+            # route may be down as well as out of funds. Router-origin
+            # samples never reach this streak (evaluate_route_health keeps
+            # only "error" and "success").
             return None
         measured, errors, kind = streak, streak, "availability"
     else:
