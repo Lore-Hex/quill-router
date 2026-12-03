@@ -31,6 +31,16 @@ def canonical_model_id(native_id: str) -> str | None:
     return f"lyber/{native_id}"
 
 
+def eligible_checkpoint(row: dict[str, Any]) -> bool:
+    meta = row.get("lyber")
+    if not isinstance(meta, dict):
+        return False
+    repo = meta.get("hf_repo")
+    return (row.get("owned_by") == "lyber" and row.get("object") == "model"
+            and meta.get("ready") is True and meta.get("modified_weights") is True
+            and isinstance(repo, str) and bool(repo.strip()) and "kimi" not in repo.casefold())
+
+
 def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
     seen: set[str] = set()
@@ -44,11 +54,7 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         meta = row.get("lyber")
         if not isinstance(meta, dict) or type(meta.get("ready")) is not bool:
             raise ValueError("lyber: missing readiness")
-        if not meta["ready"]:
-            continue
-        repo = meta.get("hf_repo")
-        if (row.get("object") != "model" or meta.get("modified_weights") is not True
-                or not isinstance(repo, str) or not repo.strip() or "kimi" in repo.casefold()):
+        if not eligible_checkpoint(row):
             continue
         offering = meta.get("offering")
         policy = _OFFERING_POLICIES.get(offering) if isinstance(offering, str) else None

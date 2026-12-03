@@ -836,6 +836,8 @@ _STANDARD_GEMINI_TEXT_ID_RE = re.compile(r"^google/gemini-\d+(?:\.\d+)?-(?:pro|f
 
 
 def _required_discovery_model(slug: str, model_id: str) -> bool:
+    if slug == "lyber":
+        return model_id.startswith("lyber/")
     if slug == "google-ai-studio":
         return _STANDARD_GEMINI_TEXT_ID_RE.fullmatch(model_id) is not None
     return slug in {
@@ -1015,6 +1017,8 @@ def _model_discovery_audit(
         zro_bare_ids = {row.get("id") for row in catalog_rows if isinstance(row.get("id"), str)} if slug == "zro" else set()
         for row in catalog_rows:
             if not _active_discovery_row(row):
+                continue
+            if slug == "lyber" and not lyber.eligible_checkpoint(row):
                 continue
             raw_id = row.get("id") or row.get("name")
             if slug == "regolo":

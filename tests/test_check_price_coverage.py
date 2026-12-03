@@ -102,7 +102,9 @@ _NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIA
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
-        return {"data": [{"id": "hy4-abliterated"}]}
+        return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
+                          "lyber": {"ready": True, "modified_weights": True,
+                                    "hf_repo": "lyber-ai/hy4-uncensored"}}]}
     if "api.abliteration.ai" in url:
         return {"data": [{"id": "abliterated-model"}]}
     if "bedrock-mantle.us-east-1.api.aws" in url:
@@ -1102,6 +1104,26 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
+
+
+def test_lyber_audit_flags_new_eligible_checkpoint_but_not_offline_or_restricted() -> None:
+    def fetch(url, env_names):
+        payload = _known_provider_model_payload(url, env_names)
+        if url == "https://api.lyber.ai/v1/models":
+            base = payload["data"][0]
+            payload["data"].extend([
+                {**base, "id": "future-abliterated"},
+                {**base, "id": "offline-abliterated", "lyber": {**base["lyber"], "ready": False}},
+                {**base, "id": "other-abliterated", "lyber": {**base["lyber"], "hf_repo": "org/Kimi"}},
+            ])
+        return payload
+
+    warnings, _ = check_price_coverage._model_discovery_audit(
+        fetch_text=lambda _: "GLM-5.2", fetch_json=fetch, published_model_ids=set(),
+    )
+    lyber_warnings = " ".join(w for w in warnings if w.startswith("lyber:"))
+    assert "required unpublished model(s) lyber/future-abliterated" in lyber_warnings
+    assert "offline-abliterated" not in lyber_warnings and "other-abliterated" not in lyber_warnings
 
 
 def test_provider_model_discovery_warns_on_unpublished_manifest_model() -> None:
