@@ -200,10 +200,12 @@ def test_no_page_without_wallet_endpoints_offers_the_siwe_button(surface: str) -
     # falls back to the SIWE button, which 404s on an origin with no endpoint.
     from fastapi.testclient import TestClient
 
+    # Rate limiting off: about 380 requests from one client would otherwise
+    # turn the later routes into 429s that carry no dialog and pass unchecked.
     app = (
-        _app("observer")
+        _app("observer", rate_limit_enabled=False)
         if surface == "observer"
-        else _app("public", wallet_login_available=False)
+        else _app("public", wallet_login_available=False, rate_limit_enabled=False)
     )
     client = TestClient(app, raise_server_exceptions=False)
     pages_with_dialog = []
@@ -211,12 +213,13 @@ def test_no_page_without_wallet_endpoints_offers_the_siwe_button(surface: str) -
         if not isinstance(route, APIRoute) or "GET" not in route.methods or "{" in path:
             continue
         response = client.get(path, headers={"Host": "trustedrouter.com"}, follow_redirects=False)
+        assert response.status_code != 429, path
         if "id=\"signinModal\"" not in response.text:
             continue
         pages_with_dialog.append(path)
         assert _metamask_entry(response.text) == (False, [_CANONICAL_WALLET_SIGNIN]), path
 
-    assert {"/", "/trust"} <= set(pages_with_dialog)
+    assert {"/", "/trust", "/resources"} <= set(pages_with_dialog)
 
 
 @pytest.mark.parametrize(
