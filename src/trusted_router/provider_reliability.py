@@ -80,6 +80,10 @@ _ACCOUNT_FUNDING_MARKERS = (
     "top up your",
     "top-up",
 )
+# What the attested gateway reports for a funding failure on a
+# TrustedRouter-funded route once it has hidden the provider's text, and what
+# a configured-route probe records for the same answer.
+PROVIDER_FUNDING_ERROR_TYPE = "provider_funding"
 _ACCOUNT_FUNDING_TYPES = frozenset(
     {
         "billing_hard_limit_reached",
@@ -87,11 +91,15 @@ _ACCOUNT_FUNDING_TYPES = frozenset(
         "insufficient_quota",
         "payment_required",
         "prepaid_credit_exhausted",
-        # What the attested gateway reports for a funding failure on a
-        # TrustedRouter-funded route once it has hidden the provider's text.
-        "provider_funding",
+        PROVIDER_FUNDING_ERROR_TYPE,
     }
 )
+# What public surfaces (the leaderboard, /route-health/unserved.json) show for
+# a failure of TrustedRouter's own provider account. A funding type describes
+# that account, not the provider's service, so public surfaces show this
+# neutral label instead; stored samples, alerts and operator logs keep the
+# internal type.
+PUBLIC_ACCOUNT_FAILURE_LABEL = "trustedrouter_account_config"
 _ACCOUNT_QUOTA_MARKERS = (
     "account quota",
     "billing quota",
@@ -127,6 +135,14 @@ _CONFIG_TYPES = frozenset(
 )
 _TIMEOUT_MARKERS = ("timeout", "timed_out", "deadline", "readtimeout", "connecttimeout")
 _STREAM_MARKERS = ("empty_stream", "stream_error", "stream_interrupted", "incomplete_stream")
+
+
+def public_failure_label(label: str) -> str:
+    """The failure reason a public surface shows for an internal label."""
+    kind = label.strip().casefold()
+    if kind in _ACCOUNT_FUNDING_TYPES or kind == "http_402":
+        return PUBLIC_ACCOUNT_FAILURE_LABEL
+    return label
 
 
 def is_provider_funding_failure(

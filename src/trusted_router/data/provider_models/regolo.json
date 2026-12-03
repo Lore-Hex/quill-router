@@ -419,11 +419,43 @@
       "routable": true,
       "input_token_price_per_m": 488520,
       "output_token_price_per_m": 1954080
+    },
+    {
+      "display_name": "glm5.3",
+      "title": "glm5.3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "regolo/glm5.3",
+      "upstream_id": "glm5.3",
+      "context_length": 8192,
+      "max_output_tokens": 8192,
+      "supported_features": [
+        "streaming",
+        "function-calling",
+        "reasoning"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "max_tokens"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 2496880,
+      "output_token_price_per_m": 7490640
     }
   ],
   "source": "https://api.regolo.ai/model_group/info",
   "pricing_source": "https://docs.regolo.ai/models/catalog/",
-  "generated_at": "2026-12-03T08:28:55Z",
+  "generated_at": "2026-12-03T11:41:51Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 13
+  "model_count": 14
 }

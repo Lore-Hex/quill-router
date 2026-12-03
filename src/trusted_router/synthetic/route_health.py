@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.provider_error_detail import parse_error_message
+from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
@@ -32,6 +33,10 @@ _DEGRADATION_WINDOW_HOURS = 24
 DEGRADATION_DIGEST_HOUR_UTC = 14
 _CONFIGURATION_ERROR_TYPES = frozenset({
     "provider_auth_config", "unsupported_route", "probe_config_error",
+    # The route's upstream account is out of funds or quota
+    # (probes._provider_funding_error_type): a recharge or a higher quota
+    # fixes it, so it pages as configuration, not availability.
+    PROVIDER_FUNDING_ERROR_TYPE,
 })
 # A provider refusing OUR managed account (HTTP 401/403 on Credits traffic):
 # a revoked key, an exhausted plan allowance or billing, or withdrawn model
@@ -513,6 +518,8 @@ def _configuration_flag(
     # Exclusion from provider uptime is not exclusion from operational alerts.
     # Only current routable pairs reach this evaluator. Do not auto-quarantine:
     # auth and probe configuration must remain observable until recovery.
+    from trusted_router.synthetic.components import is_router_origin_error
+
     recent = sorted(
         (
             (created, sample) for sample in samples
@@ -522,14 +529,33 @@ def _configuration_flag(
         ),
         key=lambda pair: pair[0], reverse=True,
     )
-    streak = []
+    streak: list[tuple[dt.datetime, ProviderBenchmarkSample]] = []
     for pair in recent:
         sample = pair[1]
-        if sample.status not in {"unsupported", "error"} or (
-            sample.error_type not in _CONFIGURATION_ERROR_TYPES
+        if sample.status in {"unsupported", "error"} and (
+            sample.error_type in _CONFIGURATION_ERROR_TYPES
         ):
-            break
-        streak.append(pair)
+            streak.append(pair)
+            continue
+        if (
+            streak
+            and streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE
+            and (
+                (sample.status == "error" and _is_transient_failure(sample))
+                or is_router_origin_error(sample.error_type)
+            )
+        ):
+            # A timeout, a plain 429/5xx or a failure of our own (router- or
+            # monitor-origin, stored as "unsupported") says nothing about the
+            # account. Inside a streak whose newest answer is out-of-funds it
+            # neither counts nor ends the streak. The availability rule
+            # counts transients and drops router-origin samples, so ending
+            # the streak here would page it as an outage, or (with
+            # _availability_flag's funding guard) page nothing at all. Older
+            # provider_error 503s that predate funding classification are
+            # transients too. A success or any other failure still ends it.
+            continue
+        break
     if not _configuration_streak_qualifies(streak, now, min_samples):
         return None
     # The same streak as the previous sweep saw it: a success breaks a streak
@@ -747,6 +773,21 @@ def _availability_flag(
         and now - streak[0][0] <= dt.timedelta(hours=6)
         and streak[0][0] - streak[-1][0] >= dt.timedelta(minutes=30)
     ):
+        if streak[0][1].error_type == PROVIDER_FUNDING_ERROR_TYPE and all(
+            pair[1].error_type == PROVIDER_FUNDING_ERROR_TYPE or _is_transient_failure(pair[1])
+            for pair in streak
+        ):
+            # The newest answer is the provider's out-of-funds answer, every
+            # other failure is one too or a transient (which says nothing
+            # about the account), and the configured-route rule above has too
+            # few of them to page yet; it pages once it has enough. A
+            # recharge, not an outage: do not page availability. A newest
+            # failure that is not funding, or any other kind of failure in
+            # the streak (an empty stream, an HTTP 520), still pages: the
+            # route may be down as well as out of funds. Router-origin
+            # samples never reach this streak (evaluate_route_health keeps
+            # only "error" and "success").
+            return None
         measured, errors, kind = streak, streak, "availability"
     else:
         # Hourly route probes cannot meet the sample floor in a two-hour window.
@@ -875,11 +916,27 @@ def report_route_health(
                     "versus a request-specific policy rejection"
                 )
             else:
-                summary = (
-                    f"route-configuration: {flag.provider}/{flag.model} failed "
-                    f"{flag.failures} consecutive configured-route probes over at least 30 minutes "
-                    f"({flag.newest_error_type})"
-                )
+                if flag.newest_error_type == PROVIDER_FUNDING_ERROR_TYPE:
+                    # The provider answered TR's own account with an HTTP 402
+                    # or funding wording on another 4xx (probes.
+                    # _provider_funding_error_type). That wording includes
+                    # quota phrases ("exceeded your current quota") some
+                    # providers also use for plan limits, so the alert names
+                    # both causes. The provider's words never reach it.
+                    latest = None
+                    summary = (
+                        f"route-configuration: TR's account at {flag.provider} is out of "
+                        f"funds or quota; recharge it or raise its quota ({flag.model}: "
+                        f"{flag.failures} configured-route probes over at least 30 minutes got "
+                        "the provider's out-of-funds or quota answer and none succeeded, "
+                        f"{PROVIDER_FUNDING_ERROR_TYPE})"
+                    )
+                else:
+                    summary = (
+                        f"route-configuration: {flag.provider}/{flag.model} failed "
+                        f"{flag.failures} consecutive configured-route probes over at least "
+                        f"30 minutes ({flag.newest_error_type})"
+                    )
                 reminder = (
                     flag.fresh
                     and (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).hour
