@@ -2452,7 +2452,7 @@
   width: 100%;
   max-width: 1040px;
   margin: 0 auto;
-  padding: 72px 0 0;
+  padding: 56px 0 0; /* + the page grid's 24px gap = 80px, as on comparison pages */
 }
 
 :root[data-brand="nyte"] .pricing-page .pricing-section h2,
@@ -2547,7 +2547,7 @@
   width: 100%;
   max-width: 1040px;
   min-width: 0;
-  margin: 72px auto 96px !important;
+  margin: 56px auto 96px !important;
   padding: 0 !important;
   background: transparent !important;
   border: 0 !important;
@@ -2619,7 +2619,7 @@
 }
 
 @media (max-width: 760px) {
-  :root[data-brand="nyte"] .pricing-page .pricing-section { padding-top: var(--tr-phone-section-space); }
+  :root[data-brand="nyte"] .pricing-page .pricing-section { padding-top: calc(var(--tr-phone-section-space) - 24px); }
   :root[data-brand="nyte"] .pricing-page .public-hero + .pricing-section { padding-top: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-section h2,
 :root[data-brand="nyte"] .pricing-page #minimum-charges h2 { font-size: 30px; }
@@ -2631,7 +2631,7 @@
   :root[data-brand="nyte"] .pricing-page .pricing-rates tbody th { width: auto; padding: 16px 0 0; border-bottom: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-rates tr:first-child > td { border-top: 0; }
   :root[data-brand="nyte"] .pricing-page .pricing-rates td { padding: 4px 0 16px; }
-  :root[data-brand="nyte"] .pricing-page #minimum-charges { margin: var(--tr-phone-section-space) auto 72px !important; }
+  :root[data-brand="nyte"] .pricing-page #minimum-charges { margin: calc(var(--tr-phone-section-space) - 24px) auto 72px !important; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-summary { font-size: 18px; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges ol li { padding-left: 36px; }
   :root[data-brand="nyte"] .pricing-page #minimum-charges ol li::before { font-size: 24px; }
