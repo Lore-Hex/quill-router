@@ -10,6 +10,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Form, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
 
+from trusted_router import middleware
 from trusted_router.acquisition import request_attribution
 from trusted_router.auth import SESSION_COOKIE_NAME, SettingsDep, set_session_cookie
 from trusted_router.billing_policy import WALLET_EMAIL_ATTACH_PATH
@@ -132,7 +133,9 @@ def register_email_verify_routes(router: APIRouter) -> None:
             limit=_SENDS_PER_HOUR, window_seconds=3600,
         ).allowed:
             return _too_many_sends_page(session, user, settings)
-        refusal = send_guard.budget_refusal(source, settings, now)
+        refusal = send_guard.budget_refusal(
+            source, settings, now, trusted=lambda: send_guard.is_trusted_account(session, user),
+        )
         if refusal is not None:
             send_guard.log_refusal(refusal)
             return _too_many_sends_page(session, user, settings)
@@ -340,9 +343,11 @@ def _form_response(
     )
     response = HTMLResponse(page, status_code=status_code)
     if widget:
-        response.headers["Content-Security-Policy-Report-Only"] = content_security_policy(
-            current_csp_nonce(), extra_origins=(turnstile.ORIGIN,),
-        )
+        # Whichever header(s) the middleware writes the policy in; it keeps a
+        # header the route has already set.
+        policy = content_security_policy(current_csp_nonce(), extra_origins=(turnstile.ORIGIN,))
+        for header in middleware.CSP_HEADER_NAMES:
+            response.headers[header] = policy
     return response
 
 

@@ -416,10 +416,8 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # was exercised. Report-only lets real traffic prove those paths
             # before a blocked script can break a money path. Flip this to
             # "content-security-policy" once the violation reports are clean.
-            response.headers.setdefault(
-                "content-security-policy-report-only",
-                content_security_policy(nonce),
-            )
+            for header in CSP_HEADER_NAMES:
+                response.headers.setdefault(header, content_security_policy(nonce))
         return response
 
     # Registered last, therefore outermost in Starlette. It never rejects or
@@ -445,6 +443,12 @@ def current_csp_nonce() -> str:
     """
     return _CSP_NONCE.get()
 
+
+#: The header(s) every HTML response carries the policy in: report-only for
+#: now (see security_headers_middleware). A route that extends the policy for
+#: one page writes the same names, read from here at request time, so moving
+#: to an enforcing header cannot leave such a page without its origins.
+CSP_HEADER_NAMES: tuple[str, ...] = ("content-security-policy-report-only",)
 
 #: The policy the site would have to satisfy before CSP can be enforced.
 #: Chat libraries are served from 'self'. The credits page also uses Adyen.

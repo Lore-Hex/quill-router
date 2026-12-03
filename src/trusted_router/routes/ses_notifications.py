@@ -199,7 +199,12 @@ def _apply_feedback(
             recipients = []
         else:
             feedback_id = bounce.get("feedbackId") or _mail_message_id(feedback)
-            permanent = bool(bounce_type and bounce_type.lower() == "permanent")
+            # A bounce SES calls Permanent, and not one SES raised itself for
+            # an address already on its suppression list (nothing was sent).
+            permanent = bool(
+                bounce_type and bounce_type.lower() == "permanent"
+                and bounce.get("bounceSubType") != send_guard.SUPPRESSED_BOUNCE_SUBTYPE
+            )
             for recipient in recipients:
                 email = recipient.get("emailAddress") if isinstance(recipient, dict) else None
                 if isinstance(email, str) and email:
@@ -244,6 +249,8 @@ def _count_verification_bounce(kind: str, feedback: dict[str, Any], settings: Se
     raw_bounce = feedback.get("bounce")
     bounce = raw_bounce if isinstance(raw_bounce, dict) else {}
     if str(bounce.get("bounceType") or "").lower() != "permanent":
+        return
+    if bounce.get("bounceSubType") == send_guard.SUPPRESSED_BOUNCE_SUBTYPE:
         return
     if _mail_tags(feedback)["mail_class"] != send_guard.BREAKER_MAIL_CLASS:
         return

@@ -29,6 +29,7 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from tests.wallet_email_helpers import WalletMailbox
+from trusted_router import middleware
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import email_verify
@@ -197,6 +198,44 @@ def test_enforce_renders_the_widget_for_wallets_and_allows_its_origin_on_that_pa
     google_form = google_client.get("/auth/verify-email")
     assert "cf-turnstile" not in google_form.text and turnstile.ORIGIN not in _csp(google_form)
     assert turnstile.ORIGIN not in _csp(client.get("/"))
+
+
+def _csp_headers(response: httpx.Response) -> dict[str, str]:
+    return {name: value for name, value in response.headers.items() if name.startswith("content-security-policy")}
+
+
+def _allows_turnstile(policy: str) -> bool:
+    directives = dict(part.strip().split(" ", 1) for part in policy.split(";"))
+    return all(turnstile.ORIGIN in directives[name].split() for name in ("script-src", "frame-src"))
+
+
+@pytest.mark.parametrize(
+    "header_names",
+    [
+        ("content-security-policy-report-only",),
+        ("content-security-policy",),
+        ("content-security-policy", "content-security-policy-report-only"),
+    ],
+)
+def test_every_csp_header_on_the_widget_page_allows_turnstile_whichever_the_middleware_sets(
+    header_names: tuple[str, ...], siteverify: FakeSiteverify, mailbox: WalletMailbox,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the middleware moves to an enforcing header (or adds one), the widget
+    page carries the origin in that header too, and no other page gains it."""
+    monkeypatch.setattr(middleware, "CSP_HEADER_NAMES", header_names)
+    app = enforcing()
+    client, _session, _user = wallet(app)
+    widget_page = _csp_headers(client.get("/auth/wallet/email"))
+    other_page = _csp_headers(client.get("/"))
+    assert set(widget_page) == set(other_page) == set(header_names)
+    assert all(_allows_turnstile(policy) for policy in widget_page.values())
+    assert not any(turnstile.ORIGIN in policy for policy in other_page.values())
+
+
+def test_the_middleware_writes_the_policy_only_under_the_shared_header_names(siteverify: FakeSiteverify) -> None:
+    client, _session, _user = wallet(enforcing())
+    assert set(_csp_headers(client.get("/"))) == set(middleware.CSP_HEADER_NAMES)
 
 
 # ── Enforce: the check ──────────────────────────────────────────────────────

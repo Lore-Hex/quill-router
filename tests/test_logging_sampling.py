@@ -471,6 +471,8 @@ KEPT = {
         # infra/email_verification_alerts.tf
         run_line("WARNING trusted_router.services.verification_send_guard email_verify.breaker_tripped "
                  "threshold=5 window_seconds=3600 pause_seconds=3600"),
+        run_line("WARNING trusted_router.services.verification_send_guard email_verify.global_ceiling_reached "
+                 "limit=60 window_seconds=3600"),
         run_line("WARNING trusted_router.routes.ses_notifications ses_feedback.received kind=bounce "
                  "bounce_type=Permanent recipients=1 blocked=1 class=email_verification profile=unknown "
                  "source=unknown medium=unknown campaign=unknown message_id=m feedback_id=f"),

@@ -5,6 +5,7 @@ the formatter whose output Cloud Run keeps as textPayload."""
 
 from __future__ import annotations
 
+import datetime as dt
 import logging
 import re
 from collections.abc import Iterator
@@ -28,7 +29,9 @@ def _filters() -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
     for name, body in re.findall(r"\n  (email_verify_\w+_filter) = join\(\" AND \", \[\n(.*?)\n  \]\)", tf, re.S):
         found[name] = re.findall(r'"textPayload:\\"(.*?)\\""', body)
-    assert set(found) == {"email_verify_breaker_filter", "email_verify_bounce_filter"}, found
+    assert set(found) == {
+        "email_verify_breaker_filter", "email_verify_ceiling_filter", "email_verify_bounce_filter",
+    }, found
     return found
 
 
@@ -87,6 +90,35 @@ def test_the_breaker_filter_matches_the_breaker_line_and_no_other(rendered: _Lin
     assert not _matches(tripped[0].replace("WARNING", "INFO", 1), breaker)
 
 
+def test_the_ceiling_filter_matches_the_ceiling_line_and_no_other(rendered: _Lines) -> None:
+    ceiling = _filters()["email_verify_ceiling_filter"]
+    settings = Settings(environment="local", email_verify_sends_per_hour=1)
+    nobody = send_guard.ClientSource(None, None)
+    at = dt.datetime(2026, 12, 2, 10, 15, tzinfo=dt.UTC)
+    for _ in range(3):
+        send_guard.budget_refusal(nobody, settings, at, trusted=lambda: False)
+    reached = [line for line in rendered.lines if "global_ceiling_reached" in line]
+    assert reached == [
+        "WARNING trusted_router.services.verification_send_guard "
+        "email_verify.global_ceiling_reached limit=1 window_seconds=3600"
+    ]
+    assert _matches(reached[0], ceiling)
+    send_guard.log_refusal(send_guard.GLOBAL_RATE)
+    assert not _matches(rendered.lines[-1], ceiling)
+    assert not _matches(reached[0].replace("WARNING", "INFO", 1), ceiling)
+    assert not any(_matches(line, ceiling) for line in rendered.lines if "breaker_tripped" in line)
+
+
+def test_the_ceiling_policy_notifies_like_the_breaker() -> None:
+    tf = TERRAFORM.read_text(encoding="utf-8")
+    ceiling = tf.split('resource "google_monitoring_alert_policy" "email_verify_ceiling"', 1)[1].split("\nresource ", 1)[0]
+    breaker = tf.split('resource "google_monitoring_alert_policy" "email_verify_breaker"', 1)[1].split("\nresource ", 1)[0]
+    assert "filter = local.email_verify_ceiling_filter" in ceiling
+    for setting in ('period = "3600s"', 'auto_close = "3600s"',
+                    "notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]"):
+        assert setting in ceiling and setting in breaker
+
+
 def test_the_bounce_filter_counts_permanent_verification_bounces_only(rendered: _Lines) -> None:
     bounces = _filters()["email_verify_bounce_filter"]
     for bounce_type, mail_class in (
@@ -108,7 +140,7 @@ def test_the_bounce_policy_fires_at_five_in_any_hour_and_both_reach_a_channel() 
     assert 'alignment_period     = "3600s"' in threshold
     assert 'per_series_aligner   = "ALIGN_SUM"' in threshold
     assert "google_logging_metric.email_verify_permanent_bounces.name" in threshold
-    assert tf.count("notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]") == 2
+    assert tf.count("notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]") == 3
     # The channel is read, not managed, and declared once in the root.
     declarations = [
         path.name for path in (ROOT / "infra").glob("*.tf")

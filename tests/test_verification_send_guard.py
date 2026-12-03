@@ -164,11 +164,13 @@ def email_account(app: FastAPI, ip: str, email: str, *, verified: bool = False) 
 def ses_feedback(
     client: TestClient, recipient: str, *, bounce_type: str = "Permanent",
     mail_class: str = "email_verification", message_id: str | None = None,
+    subtype: str = "General",
 ) -> None:
     message = {
         "notificationType": "Bounce",
         "bounce": {
             "bounceType": bounce_type,
+            "bounceSubType": subtype,
             "feedbackId": "feedback-1",
             "bouncedRecipients": [{"emailAddress": recipient}],
         },
@@ -177,7 +179,9 @@ def ses_feedback(
     envelope = {
         "Type": "Notification",
         "MessageId": message_id or uuid.uuid4().hex,
-        "TopicArn": "arn:aws:sns:us-east-1:123:ses-feedback",
+        # The real ses-feedback topic (infra/ses_notices.tf), which the SNS
+        # topic allowlist in the companion change accepts.
+        "TopicArn": "arn:aws:sns:us-east-1:330422590279:ses-feedback",
         "Message": json.dumps(message),
         "Timestamp": "2026-12-02T10:15:00Z",
         "SignatureVersion": "1",
@@ -420,7 +424,14 @@ def test_the_service_wide_ceiling(
 # ── D. A permanent bounce locks out who asked ───────────────────────────────
 
 
-def test_a_permanent_bounce_locks_the_account_and_its_network_out_for_a_day(
+def moved(browser: Browser, app: FastAPI, ip: str) -> Browser:
+    """The same session from another client address."""
+    client = TestClient(app, client=(ip, 50000))
+    client.cookies.set("tr_session", browser.client.cookies["tr_session"])
+    return Browser(client, browser.user, browser.session)
+
+
+def test_a_permanent_bounce_locks_the_account_out_for_an_hour_and_its_network_for_a_day(
     clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
 ) -> None:
     app = make_app()
@@ -438,11 +449,79 @@ def test_a_permanent_bounce_locks_the_account_and_its_network_out_for_a_day(
     # Another network, and a trusted account on the same one, are not affected.
     assert elsewhere.ask("elsewhere@example.org").status_code == 200
     assert trusted_neighbour.ask("trusted@example.org").status_code == 200
-    clock.advance(hours=23, minutes=59)
+    clock.advance(minutes=59)
     assert asker.ask("still@example.org").status_code == 429
+    # The other accounts on the network stay locked out for the day.
+    clock.advance(hours=23)
+    assert neighbour.ask("neighbour@example.org").status_code == 429
     clock.advance(minutes=1, seconds=1)
-    assert asker.ask("next@example.org").status_code == 200
     assert neighbour.ask("neighbour@example.org").status_code == 200
+
+
+def test_the_account_that_bounced_can_ask_again_after_an_hour_from_the_same_network(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    """The page says "Try again in an hour"; one mistyped address costs that
+    much, not a day, even from the network it locked."""
+    app = make_app()
+    asker = wallet(app, "198.18.0.7")
+    assert asker.ask("typo@example.org").status_code == 200
+    ses_feedback(asker.client, "typo@example.org")
+    refused = asker.ask("right@example.org")
+    assert refused.status_code == 429 and TOO_MANY in refused.text
+    clock.advance(minutes=59, seconds=59)
+    assert asker.ask("right@example.org").status_code == 429
+    clock.advance(seconds=1)
+    assert asker.ask("right@example.org").status_code == 200
+    assert refusals(guard_log) == ["account_bounced", "account_bounced"]
+    # Its neighbours on that network are still held.
+    assert wallet(app, "198.18.0.8").ask("neighbour@example.org").status_code == 429
+
+
+def test_the_account_lock_holds_trusted_accounts_too(clock: Clock, mailbox: WalletMailbox) -> None:
+    app = make_app()
+    paying = wallet(app, "198.18.0.7", paypal=True)
+    assert paying.ask("typo@example.org").status_code == 200
+    ses_feedback(paying.client, "typo@example.org")
+    assert paying.ask("right@example.org").status_code == 429
+    clock.advance(hours=1)
+    assert paying.ask("right@example.org").status_code == 200
+
+
+def test_a_refused_request_does_not_spend_the_account_counter(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    app = make_app()
+    asker = wallet(app, "198.18.0.7")
+    assert asker.ask("gone@example.org").status_code == 200
+    ses_feedback(asker.client, "gone@example.org")
+    neighbour = wallet(app, "198.18.0.8")
+    for n in range(3):
+        assert neighbour.ask(f"held{n}@example.org").status_code == 429
+    assert refusals(guard_log) == ["network_bounced"] * 3
+    # Within the same hour, from another network, all five sends are left.
+    elsewhere = moved(neighbour, app, "198.18.1.8")
+    for n in range(5):
+        assert elsewhere.ask(f"free{n}@example.org").status_code == 200
+    assert elsewhere.ask("free9@example.org").status_code == 429
+
+
+def test_a_bounce_from_the_ses_suppression_list_locks_nobody_and_feeds_no_breaker(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    """SES refused the send itself: nothing was delivered and no reputation
+    was spent, and the person may own an address that once bounced."""
+    app = make_app()
+    asker = wallet(app, "198.18.0.7")
+    assert asker.ask("listed@example.org").status_code == 200
+    for n in range(5):
+        ses_feedback(asker.client, "listed@example.org", subtype="OnAccountSuppressionList",
+                     message_id=f"listed-{n}")
+    assert _breaker_lines(guard_log) == []
+    assert asker.ask("next@example.org").status_code == 200
+    assert wallet(app, "198.18.0.8").ask("neighbour@example.org").status_code == 200
+    # The address is still suppressed for every later send, as before.
+    assert STORE.is_email_blocked("listed@example.org")
 
 
 def test_the_in_use_notice_bouncing_locks_out_who_asked(clock: Clock, mailbox: WalletMailbox) -> None:
@@ -553,6 +632,99 @@ def test_the_breaker_threshold_is_a_setting(clock: Clock, mailbox: WalletMailbox
     ses_feedback(feed, "b@example.org")
     assert len(_breaker_lines(guard_log)) == 1
     assert wallet(app, "198.18.0.1").ask("paused@example.org").status_code == 429
+
+
+def test_the_breaker_counts_verification_codes_only_not_in_use_notices(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    app = make_app()
+    feed = TestClient(app)
+    for n in range(6):
+        ses_feedback(feed, f"owner{n}@example.org", mail_class="email_in_use_notice")
+    assert _breaker_lines(guard_log) == []
+    assert wallet(app, "198.18.0.1").ask("open@example.org").status_code == 200
+
+
+def _trip_breaker(app: FastAPI) -> None:
+    feed = TestClient(app)
+    for n in range(5):
+        ses_feedback(feed, f"made-up{n}@example.org")
+
+
+@pytest.mark.parametrize("signal", ["phone", "identity"])
+def test_a_verified_phone_or_identity_is_trusted_through_the_breaker(
+    signal: str, clock: Clock, mailbox: WalletMailbox,
+) -> None:
+    app = make_app()
+    _trip_breaker(app)
+    browser = wallet(app, "198.18.0.1")
+    assert browser.ask("before@example.org").status_code == 429
+    user = STORE.get_user(browser.user.id)
+    assert user is not None
+    if signal == "phone":
+        user.phone_verified = True
+    else:
+        user.identity_status = "approved"
+    assert browser.ask("after@example.org").status_code == 200
+
+
+def test_a_paypal_payer_mismatch_is_not_trust(clock: Clock, mailbox: WalletMailbox) -> None:
+    """A capture whose payer email did not match is a fraud tripwire."""
+    app = make_app()
+    _trip_breaker(app)
+    browser = wallet(app, "198.18.0.1")
+    assert STORE.set_user_paypal_payer_match(browser.user.id, False) is not None
+    assert browser.ask("mismatch@example.org").status_code == 429
+
+
+def test_a_purchase_counts_only_on_a_workspace_the_account_owns(clock: Clock, mailbox: WalletMailbox) -> None:
+    app = make_app()
+    _trip_breaker(app)
+    payer = wallet(app, "198.18.0.1", purchased=True)
+    assert payer.ask("payer@example.org").status_code == 200
+    # Another account whose session names the payer's workspace gains nothing.
+    address = "0x" + f"{next(_wallets):040x}"
+    borrower = STORE.create_wallet_user(address)
+    visitor = _browser(app, "198.18.1.1", borrower, "metamask", address, payer.session.workspace_id)
+    assert visitor.ask("borrowed@example.org").status_code == 429
+
+
+def _ceiling_lines(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        r for r in caplog.records
+        if r.name == GUARD_LOGGER and r.getMessage().startswith("email_verify.global_ceiling_reached")
+    ]
+
+
+def test_the_ceiling_logs_one_warning_per_clock_hour(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    app = make_app(email_verify_sends_per_hour=1)
+    assert wallet(app, "198.18.0.1").ask("first@example.org").status_code == 200
+    for n in range(3):
+        assert wallet(app, f"198.18.{n + 1}.1").ask(f"over{n}@example.org").status_code == 429
+    lines = _ceiling_lines(guard_log)
+    assert [r.getMessage() for r in lines] == ["email_verify.global_ceiling_reached limit=1 window_seconds=3600"]
+    assert lines[0].levelno == logging.WARNING
+    assert refusals(guard_log) == ["global_rate"] * 3
+    clock.advance(hours=1)
+    assert wallet(app, "198.18.9.1").ask("next-hour@example.org").status_code == 200
+    assert wallet(app, "198.18.10.1").ask("next-over@example.org").status_code == 429
+    assert len(_ceiling_lines(guard_log)) == 2
+
+
+def test_trusted_accounts_count_toward_the_ceiling_but_are_never_refused_by_it(
+    clock: Clock, mailbox: WalletMailbox, guard_log: pytest.LogCaptureFixture,
+) -> None:
+    app = make_app(email_verify_sends_per_hour=2)
+    # A trusted send spends the ceiling like any other...
+    assert wallet(app, "198.18.0.1", paypal=True).ask("paid@example.org").status_code == 200
+    assert wallet(app, "198.18.1.1").ask("new1@example.org").status_code == 200
+    assert wallet(app, "198.18.2.1").ask("new2@example.org").status_code == 429
+    # ...and passes once it is spent.
+    assert wallet(app, "198.18.3.1", paypal=True).ask("paid2@example.org").status_code == 200
+    assert wallet(app, "198.18.4.1", purchased=True).ask("bought@example.org").status_code == 200
+    assert refusals(guard_log) == ["global_rate"]
 
 
 # ── Every refusal reads like the page the route already gave ────────────────

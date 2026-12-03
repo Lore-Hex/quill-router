@@ -11,14 +11,17 @@ do not bound that on their own. These rules do, in the order the route asks:
 1. Address (invalid-address page): no code to the service's own domains or
    their subdomains, unless allowlisted; no code to a domain that cannot
    receive mail (services/mail_domain.py, which fails open).
-2. Account (rate-limit page, nothing counted): no code for 24 hours to an
-   account whose earlier code bounced permanently, nor, unless the account is
-   trusted, to the client network that asked for it; and while the bounce
-   breaker is open, no code to an account that is not trusted.
+2. Account (rate-limit page, nothing counted): no code for an hour to an
+   account whose earlier code bounced permanently (the page says "try again
+   in an hour", and a typo is the common cause), and none for 24 hours to the
+   other untrusted accounts on the client network that asked for it; and
+   while the bounce breaker is open, no code to an account that is not
+   trusted.
 3. Budget (rate-limit page): after the route's per-account cap, caps per
-   client address and per client network, then one ceiling for the service.
-   All are counted before the route's ownership check, so an address that
-   already has an account costs the same as a free one.
+   client address and per client network, then one ceiling for the service,
+   which trusted accounts count toward but are never refused by. All are
+   counted before the route's ownership check, so an address that already
+   has an account costs the same as a free one.
 
 The route answers every refusal with the page it already returns for that
 class, so the response never says which rule fired. Each refusal writes one
@@ -35,6 +38,7 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from ipaddress import IPv6Address, ip_address, ip_network
 from typing import Final
@@ -54,7 +58,11 @@ from trusted_router.storage_models import AuthSession, User, utcnow
 log = logging.getLogger(__name__)
 
 SEND_WINDOW_SECONDS: Final = 3600
-BOUNCE_LOCK_SECONDS: Final = 24 * 3600
+# The account that asked: as long as the page it is shown says ("Try again in
+# an hour"). One mistyped address must not cost a real person a day.
+ACCOUNT_LOCK_SECONDS: Final = 3600
+# The network that asked: a day, and never applied to trusted accounts.
+NETWORK_LOCK_SECONDS: Final = 24 * 3600
 # SES reports a bounce within minutes; a day covers any delay.
 SEND_LINK_SECONDS: Final = 24 * 3600
 BREAKER_WINDOW_SECONDS: Final = 3600
@@ -76,10 +84,16 @@ GLOBAL_RATE: Final = "global_rate"
 ROUTE_MAIL_CLASSES: Final = frozenset({"email_verification", "email_in_use_notice"})
 # The breaker and its alert count codes only.
 BREAKER_MAIL_CLASS: Final = "email_verification"
+# SES refused to send because the address is on the account's suppression
+# list: nothing was delivered, it costs no reputation, and the person asking
+# may be the real owner of an address that once bounced. It neither locks
+# anybody out nor feeds the breaker.
+SUPPRESSED_BOUNCE_SUBTYPE: Final = "OnAccountSuppressionList"
 
 _IP_NAMESPACE: Final = "email_verify_send_ip"
 _NETWORK_NAMESPACE: Final = "email_verify_send_network"
 _GLOBAL_NAMESPACE: Final = "email_verify_send_all"
+_GLOBAL_REFUSED_NAMESPACE: Final = "email_verify_send_all_refused"
 _GLOBAL_SUBJECT: Final = "all"
 _LINK_NAMESPACE: Final = "email_verify_sent_to"
 _ACCOUNT_LOCK_NAMESPACE: Final = "email_verify_bounced_account"
@@ -157,11 +171,17 @@ def address_refusal(email: str, settings: Settings) -> str | None:
 def account_refusal(
     session: AuthSession, user: User, source: ClientSource, at: dt.datetime,
 ) -> str | None:
-    if _marker(_ACCOUNT_LOCK_NAMESPACE, account_subject(user.id), at):
+    account = account_subject(user.id)
+    if _marker(_ACCOUNT_LOCK_NAMESPACE, account, at):
         return ACCOUNT_BOUNCED
-    network_locked = source.network_subject is not None and _marker(
-        _NETWORK_LOCK_NAMESPACE, source.network_subject, at,
+    # The network lock names the account whose send bounced. That account
+    # has its own (hour-long) lock above and is not held by its network's
+    # day-long one; every other untrusted account on the network is.
+    network_lock = (
+        STORE.get_ephemeral_marker(namespace=_NETWORK_LOCK_NAMESPACE, subject=source.network_subject, now=at)
+        if source.network_subject is not None else None
     )
+    network_locked = network_lock is not None and network_lock != account
     breaker_open = _marker(_BREAKER_NAMESPACE, _GLOBAL_SUBJECT, at)
     if not (network_locked or breaker_open) or is_trusted_account(session, user):
         return None
@@ -172,26 +192,39 @@ def is_trusted_account(session: AuthSession, user: User) -> bool:
     """The cheapest signs of a paying or verified account; keyed reads only.
 
     A verified email (which never reaches the send route), phone or identity
-    on the user row; a captured PayPal top-up, which is the only writer of
-    ``paypal_payer_email_matches``; or a purchase recorded on the session's
-    workspace attribution row. Anything else is treated as new.
+    on the user row; a captured PayPal top-up whose payer email matched the
+    account (only a capture writes ``paypal_payer_email_matches``, and a
+    mismatch is a fraud tripwire in services/abuse_tripwires.py, never trust);
+    or a purchase recorded for the session's workspace when this account owns
+    it (two keyed reads). Anything else is treated as new.
     """
     if (user.email and user.email_verified) or user.phone_verified or user.identity_verified:
         return True
-    if user.paypal_payer_email_matches is not None:
+    if user.paypal_payer_email_matches is True:
         return True
     if not session.workspace_id:
         return False
+    workspace = STORE.get_workspace(session.workspace_id)
+    if workspace is None or workspace.owner_user_id != user.id:
+        return False
     try:
-        attribution = STORE.get_acquisition_attribution(session.workspace_id)
+        attribution = STORE.get_acquisition_attribution(workspace.id)
     except NotImplementedError:
         # Postgres keeps no acquisition records.
         return False
     return bool(attribution is not None and attribution.first_purchase_at)
 
 
-def budget_refusal(source: ClientSource, settings: Settings, at: dt.datetime) -> str | None:
-    """Spend one send from each cap in turn; the first one that is spent refuses."""
+def budget_refusal(
+    source: ClientSource, settings: Settings, at: dt.datetime, *, trusted: Callable[[], bool],
+) -> str | None:
+    """Spend one send from each cap in turn; the first one that is spent refuses.
+
+    A trusted account still counts toward the service-wide ceiling but is
+    never refused by it (``trusted`` is asked only then). The first refusal
+    by the ceiling in each clock hour writes one WARNING line for the alert in
+    infra/email_verification_alerts.tf.
+    """
 
     def spend(namespace: str, subject: str, limit: int) -> bool:
         return STORE.hit_rate_limit(
@@ -208,6 +241,15 @@ def budget_refusal(source: ClientSource, settings: Settings, at: dt.datetime) ->
     ):
         return NETWORK_RATE
     if not spend(_GLOBAL_NAMESPACE, _GLOBAL_SUBJECT, settings.email_verify_sends_per_hour):
+        if trusted():
+            return None
+        # Exactly one refusal per clock hour is the first on this counter.
+        if spend(_GLOBAL_REFUSED_NAMESPACE, _GLOBAL_SUBJECT, 1):
+            log.warning(
+                "email_verify.global_ceiling_reached limit=%d window_seconds=%d",
+                settings.email_verify_sends_per_hour, SEND_WINDOW_SECONDS,
+                extra={"event": "email_verify.global_ceiling_reached"},
+            )
         return GLOBAL_RATE
     return None
 
@@ -232,8 +274,8 @@ def record_send(recipient: str, user_id: str, source: ClientSource, at: dt.datet
 
 
 def lock_out_requester(recipient: str, mail_class: str | None, at: dt.datetime | None = None) -> bool:
-    """A permanent bounce of mail this route sent: no codes for 24 hours to the
-    account (and the network) that asked for it. Idempotent."""
+    """A permanent bounce of mail this route sent: no codes for an hour to the
+    account, and for a day to the network, that asked for it. Idempotent."""
     if mail_class not in ROUTE_MAIL_CLASSES:
         return False
     at = at or current_time()
@@ -243,12 +285,17 @@ def lock_out_requester(recipient: str, mail_class: str | None, at: dt.datetime |
     if not link:
         return False
     account, _, network = link.partition("|")
-    for namespace, subject in ((_ACCOUNT_LOCK_NAMESPACE, account), (_NETWORK_LOCK_NAMESPACE, network)):
-        if subject:
-            STORE.put_ephemeral_marker(
-                namespace=namespace, subject=subject, value="bounced",
-                ttl_seconds=BOUNCE_LOCK_SECONDS, now=at,
-            )
+    if account:
+        STORE.put_ephemeral_marker(
+            namespace=_ACCOUNT_LOCK_NAMESPACE, subject=account, value="bounced",
+            ttl_seconds=ACCOUNT_LOCK_SECONDS, now=at,
+        )
+    if network:
+        # The value is the account that asked: it is not held by this lock.
+        STORE.put_ephemeral_marker(
+            namespace=_NETWORK_LOCK_NAMESPACE, subject=network, value=account,
+            ttl_seconds=NETWORK_LOCK_SECONDS, now=at,
+        )
     return True
 
 
