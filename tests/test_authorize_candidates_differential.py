@@ -347,6 +347,11 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
+                    if model == "amazon/ergo":
+                        # Managed Ergo (#3101): its own reviewed Maple front and
+                        # dedicated worker, qualified on the four GCP gateway
+                        # regions only; it never inherits DeepSeek's regions.
+                        return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
