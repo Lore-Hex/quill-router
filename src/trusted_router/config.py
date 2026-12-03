@@ -317,6 +317,7 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "twilio_account_sid": frozenset({"control"}),
     "twilio_auth_token": frozenset({"control"}),
     "twilio_api_key_secret": frozenset({"control"}),
+    "turnstile_secret_key": frozenset({"control"}),
     "aws_access_key_id": frozenset({"control", "actions"}),
     "aws_secret_access_key": frozenset({"control", "actions"}),
     "synthetic_monitor_api_key": frozenset({"internal", "observer"}),
@@ -956,6 +957,13 @@ class Settings(BaseSettings):
     ses_auth_from_email: str | None = "verify@auth.trustedrouter.com"
     ses_auth_from_name: str = "TrustedRouter"
     ses_auth_configuration_set: str | None = "trustedrouter-auth"
+    # The SNS topics whose signed messages /internal/ses/notifications acts on,
+    # comma-separated. A valid signature only proves AWS sent the message; any
+    # AWS account can create a topic and subscribe this endpoint to it. Every
+    # topic actually subscribed must be listed, or its feedback is refused and
+    # bounce suppression silently stops. Default: the ses-feedback topic every
+    # configuration set publishes to (infra/ses_notices.tf).
+    ses_feedback_topic_arns: str = "arn:aws:sns:us-east-1:330422590279:ses-feedback"
     # Operational alerts use a dedicated authenticated subdomain and
     # configuration set. This keeps their mailbox-domain reputation and
     # telemetry distinct from sign-in and support mail. EmailService refuses
@@ -973,6 +981,38 @@ class Settings(BaseSettings):
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
     # Falls back to the enterprise inbox when unset so the lead never drops.
     partner_inquiry_email: str | None = None
+    # Email verification sends (routes/email_verify.py and
+    # services/verification_send_guard.py). Every send leaves from the one SES
+    # account, so hard bounces from codes sent to made-up addresses count
+    # against receipts and alerts too.
+    # The service's own mail and product domains, comma-separated. No customer
+    # verifies an address at one of them or at a subdomain of one (support,
+    # alerts and notices mail all lives under them), so a code is never sent
+    # there. Addresses listed in the allowlist below (operator test accounts)
+    # are the only exception.
+    email_verify_own_domains: str = (
+        "trustedrouter.com,quillrouter.com,nytokenexchange.com,allyrouter.com,uptimerouter.com"
+    )
+    email_verify_own_domain_allowlist: str = ""
+    # Code sends per hour per client address and per client network (IPv4 /24,
+    # IPv6 /48). Counted only when the surface knows the client address
+    # (rate_limit_client_ip_mode=edge_header, or the peer in local/test).
+    email_verify_sends_per_ip_per_hour: int = Field(default=5, ge=1)
+    email_verify_sends_per_network_per_hour: int = Field(default=20, ge=1)
+    # Code sends per clock hour across the whole service. Organic volume is a
+    # handful a day, so this only binds during abuse.
+    email_verify_sends_per_hour: int = Field(default=60, ge=1)
+    # Permanent bounces of verification codes in one clock hour that pause
+    # sends for an hour to accounts with no sign of payment or verification.
+    email_verify_bounce_breaker_threshold: int = Field(default=5, ge=1)
+    # Cloudflare Turnstile human check before a wallet session can make the
+    # service send a verification code (services/turnstile.py). Off until a
+    # widget exists. "enforce" needs both keys, or these settings refuse to
+    # load: a missing key never quietly lets requests through. The site key
+    # is public (it is in the page); the secret comes from Secret Manager.
+    turnstile_mode: Literal["off", "enforce"] = "off"
+    turnstile_site_key: str = ""
+    turnstile_secret_key: str | None = Field(default=None, repr=False)
     # Durable post-signup activation reminders. Zero keeps the in-process
     # worker disabled in local/test environments. Production runs one bounded
     # pass per minute; an atomic milestone claim prevents duplicate sends when
@@ -1754,6 +1794,23 @@ class Settings(BaseSettings):
             raise ValueError("TR_RESALE_FEE_BPS must equal 500; a fee change needs a new terms version")
         return value
 
+    @field_validator("ses_feedback_topic_arns")
+    @classmethod
+    def ses_feedback_topics_are_sns_arns(cls, value: str) -> str:
+        # An empty or malformed list would refuse every SES feedback message
+        # and silently stop bounce suppression; refuse to start instead.
+        topics = [item.strip() for item in value.split(",") if item.strip()]
+        if not topics or any(
+            re.fullmatch(r"arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256}", topic) is None
+            for topic in topics
+        ):
+            raise ValueError("TR_SES_FEEDBACK_TOPIC_ARNS must list one or more SNS topic ARNs")
+        return value
+
+    @property
+    def ses_feedback_topic_arn_set(self) -> frozenset[str]:
+        return frozenset(item.strip() for item in self.ses_feedback_topic_arns.split(",") if item.strip())
+
     @field_validator("remediator_mode")
     @classmethod
     def remediator_mode_is_known(cls, value: str) -> str:
@@ -1767,6 +1824,18 @@ class Settings(BaseSettings):
         if mode not in {"off", "observe", "act"}:
             raise ValueError("TR_REMEDIATOR_MODE must be one of: off, observe, act")
         return mode
+
+    @model_validator(mode="after")
+    def turnstile_enforce_has_keys(self) -> Settings:
+        # Refuse to start rather than serve a check that cannot pass or,
+        # worse, one that is skipped because a key is missing.
+        if self.turnstile_mode == "enforce" and not (
+            self.turnstile_site_key.strip() and (self.turnstile_secret_key or "").strip()
+        ):
+            raise ValueError(
+                "TR_TURNSTILE_MODE=enforce requires TR_TURNSTILE_SITE_KEY and TR_TURNSTILE_SECRET_KEY"
+            )
+        return self
 
     @model_validator(mode="after")
     def drain_budget_within_lease(self) -> Settings:

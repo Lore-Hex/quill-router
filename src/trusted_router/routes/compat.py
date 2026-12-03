@@ -170,6 +170,9 @@ def _add_current_openrouter_stubs(router: APIRouter) -> None:
     routes = (
         ("/analytics/meta", "GET"),
         ("/analytics/query", "POST"),
+        # Adding members by email created an account and a personal
+        # workspace for any address, unverified. Not offered.
+        ("/workspaces/{id}/members/add", "POST"),
         ("/byok", "GET"),
         ("/byok", "POST"),
         ("/byok/{id}", "DELETE"),

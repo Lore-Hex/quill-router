@@ -17,6 +17,7 @@ from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router.provider_lifecycle import (
+    TENCENT_HY3_RETIREMENT_AT,
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
     TENCENT_HY4_PROMOTION_PRICE,
@@ -55,6 +56,12 @@ _SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4-flash 0731 ga", "deepsee
 # New in the November table, but not yet approved for Tencent scheduled billing.
 # Do not infer its runtime schedule from a similarly named DeepSeek route.
 _UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
+# The Singapore table labels these "Vendor Direct"; DescribeModelList omits
+# that label on their display names. Never borrow a Tencent-hosted tariff.
+_VENDOR_DIRECT_IDS = frozenset({
+    "deepseek/deepseek-flash", "deepseek-v4-pro-202606", "deepseek-v4-flash-202605",
+    "deepseek/deepseek-v4-flash-vision-exp",
+})
 _PRICE_HEADERS = [
     "Model Name", "Condition (token)", "Peak/Off-Peak Billing",
     "Input Tokens (USD / million tokens)", "Output Tokens (USD / million tokens)",
@@ -257,6 +264,10 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
+def _pre_offline_ids() -> frozenset[str]:
+    return frozenset({"hy3"}) if _now() < TENCENT_HY3_RETIREMENT_AT else frozenset()
+
+
 def _hy4_list_price(price: ModelPrice) -> ModelPrice:
     """HY4's manifest price is its list tariff; the runtime applies the promotion."""
     expected = TENCENT_HY4_LIST_PRICE
@@ -299,7 +310,8 @@ def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]]
     )
     specs, prices = tencent_cloud_api.parse_model_list(
         tencent_cloud_api.fetch_model_list(*credentials),
-        scheduled_ids=scheduled, excluded_ids=frozenset(_UNSUPPORTED_PRICE_NAMES),
+        scheduled_ids=scheduled, excluded_ids=_VENDOR_DIRECT_IDS.union(_UNSUPPORTED_PRICE_NAMES),
+        pre_offline_ids=_pre_offline_ids(),
     )
     if "hy4" in prices:
         prices["hy4"] = _hy4_list_price(prices["hy4"])
@@ -332,11 +344,13 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     else:
         documented = parse_models(_document(MODELS_DOC_URL))
     normalized: list[dict[str, Any]] = []
+    pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
         model_id = canonical_model_id(native_id)
         metadata = documented.get(native_id)
-        if source.get("status") != "online" or model_id is None or metadata is None:
+        available = source.get("status") == "online" or (source.get("status") == "pre-offline" and native_id in pre_offline)
+        if not available or model_id is None or metadata is None:
             continue
         _EXPLICIT_MAP[native_id] = model_id
         _MODEL_NAMES[model_id] = metadata["price_name"]
@@ -380,9 +394,13 @@ UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 
 def fetch() -> ProviderPricingResult:
     result = CATALOG.fetch()
+    if _API_PRICES is not None:
+        result.fetched_url = tencent_cloud_api.SOURCE_URL
+        result.notes.append("Singapore model tariffs from signed TokenHub DescribeModelList")
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
     return result
 
 
-write_provider_manifest = CATALOG.write_provider_manifest
+def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    return CATALOG.write_provider_manifest(result, pricing_source_url=result.fetched_url)

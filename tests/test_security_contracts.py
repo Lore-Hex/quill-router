@@ -868,13 +868,7 @@ def test_plain_workspace_member_cannot_manage_org_resources(
     user_headers: dict[str, str],
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
-    owner_org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=owner_org_headers,
-        json={"emails": ["bob@example.com"], "role": "member"},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], ["bob@example.com"], role="member")
     bob_org_headers = {"x-trustedrouter-user": "bob@example.com", "x-trustedrouter-workspace": org["id"]}
 
     cases = [
@@ -895,12 +889,7 @@ def _console_org_session(client: TestClient, user_headers: dict[str, str], role:
     console on it. Returns (workspace id, that user's id)."""
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     email = f"console-{role}@example.com"
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers={**user_headers, "x-trustedrouter-workspace": org["id"]},
-        json={"emails": [email], "role": role},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], [email], role=role)
     user = STORE.find_user_by_email(email)
     assert user is not None
     raw_session, _ = STORE.create_auth_session(
@@ -976,13 +965,7 @@ def test_workspace_admin_can_manage_org_resources(
     user_headers: dict[str, str],
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
-    owner_org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=owner_org_headers,
-        json={"emails": ["admin@example.com"], "role": "admin"},
-    )
-    assert add.status_code == 200
+    STORE.add_members(org['id'], ["admin@example.com"], role="admin")
     admin_org_headers = {
         "x-trustedrouter-user": "admin@example.com",
         "x-trustedrouter-workspace": org["id"],

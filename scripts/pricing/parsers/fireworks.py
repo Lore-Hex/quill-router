@@ -27,6 +27,8 @@ MODEL_LABELS = {
     "Kimi K2.5": "moonshotai/kimi-k2.5",
     "DeepSeek V4 Pro": "deepseek/deepseek-v4-pro",
     "DeepSeek V4 Pro 0813": "deepseek/deepseek-v4-pro-0813",
+    # The Ultra-fast row links to the standard 1017 page but bills at its own rate.
+    "DeepSeek V4.1 Flash 1017 Ultra-fast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "DeepSeek V4 Flash (0731)": "deepseek/deepseek-v4-flash-0731",
     "DeepSeek V4 Flash": "deepseek/deepseek-v4-flash",
     "GLM 5.2": "z-ai/glm-5.2",

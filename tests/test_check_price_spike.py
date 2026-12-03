@@ -235,6 +235,21 @@ def test_tencent_step5_verified_output_correction_is_exact():
                  {route: {"prompt": "0.0000027", "completion": "1"}})[0]
 
 
+def test_tencent_step5_preview_cache_price_review_is_exact():
+    route = "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input"
+
+    def failures(label, dimension="prompt", old="5E-8", new="1E-7"):
+        unchanged = {"prompt": "0", "completion": "0"}
+        return check({label: {**unchanged, dimension: old}}, {label: {**unchanged, dimension: new}})[0]
+
+    assert not failures(route)
+    assert failures(route, old="4E-8") and failures(route, new="1.1E-7")
+    assert failures(route, dimension="completion")
+    for other in (route.replace("tencent:tencent:", "other:other:"), route.removesuffix(" cached-input"),
+                  route.replace("step-5-preview", "step-5")):
+        assert failures(other)
+
+
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
     (
         "deepseek/deepseek-v4.1-flash [wafer:wafer:DeepSeek-V4.1-Flash]",
