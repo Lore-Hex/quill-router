@@ -570,7 +570,8 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
         service_tier=body.service_tier,
         app_markup=authorization.app_markup_basis_points,
         custom_markup=authorization.custom_model_markup_basis_points,
-        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points),
+        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points,
+                        authorization.rampart_fee_basis_points or 0),
         custom_model=bool(authorization.custom_model_id),
         user_model=bool(authorization.user_provided_model_id),
         tool_cost=(

@@ -340,6 +340,10 @@ def _frozen_generation(
         app_markup_microdollars=app_markup_microdollars,
         custom_model_markup_microdollars=custom_model_markup_microdollars,
         operator_cost_microdollars=operator_cost_microdollars,
+        rampart_byok_reference_microdollars=(
+            _operator_cost_microdollars(body_dict.get("rampart_byok_reference_microdollars"))
+            if auth.rampart_fee_basis_points and usage_type.is_byok() else None
+        ),
     )
 
 

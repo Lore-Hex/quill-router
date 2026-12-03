@@ -56,10 +56,12 @@ from trusted_router.openai_service_tiers import (
     openai_priority_pricing,
 )
 from trusted_router.partner_billing import PartnerBillingMode, partner_cost_microdollars
+from trusted_router.pricing import rampart_charge_microdollars
 from trusted_router.provider_contracts import (
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
+    provider_model_uses_passthrough_retail_price,
 )
 from trusted_router.routing import (
     NormalizedRoutingInputs,
@@ -401,6 +403,9 @@ def finish_candidates(
     user_model_prices: tuple[int, int] | None = None,
     partner_mode: PartnerBillingMode | None = None,
     rerank: Rerank | None = None,
+    rampart_bps: int = 0,
+    receipt_total_bps: int = 0,
+    include_byok_in_limit: bool = False,
 ) -> CandidateOutcome:
     """Admit, order and price the candidates.
 
@@ -483,20 +488,27 @@ def finish_candidates(
         )
         model_reservation = model_estimate
     else:
-        def priciest(priced_output_tokens: int) -> int:
+        def candidate_charge(endpoint: ModelEndpoint, priced_output_tokens: int, key_ceiling: bool) -> int:
+            retail = endpoint_cost_microdollars(
+                endpoint, input_tokens, priced_output_tokens,
+                effective_at=at, service_tier=service_tier, reserve_auto=True,
+            )
+            if not rampart_bps:
+                return retail
+            byok = UsageType.for_endpoint(endpoint).is_byok()
+            wallet = rampart_charge_microdollars(
+                retail, byok=byok, receipt_total_bps=receipt_total_bps, rampart_bps=rampart_bps,
+                passthrough=provider_model_uses_passthrough_retail_price(endpoint.provider, endpoint.model_id),
+            )
+            return wallet + (retail if byok and key_ceiling and include_byok_in_limit else 0)
+
+        def priciest(priced_output_tokens: int, *, key_ceiling: bool = False) -> int:
             return max(
-                endpoint_cost_microdollars(
-                    candidate_endpoint,
-                    input_tokens,
-                    priced_output_tokens,
-                    effective_at=at,
-                    service_tier=service_tier,
-                    reserve_auto=True,
-                )
+                candidate_charge(candidate_endpoint, priced_output_tokens, key_ceiling)
                 for _candidate_model, candidate_endpoint in endpoint_candidates
             )
 
-        model_estimate = priciest(output_tokens)
+        model_estimate = priciest(output_tokens, key_ceiling=True)
         # A video's output tokens are video tokens and its settle is held to
         # the ceiling: its reservation is the ceiling. A stream's is not: Stage
         # D cuts a stream at the estimate (storage_gcp_stage_d._cap_micro),
@@ -508,7 +520,8 @@ def finish_candidates(
             output_tokens if route_type == "videos" else hold_output_tokens(output_tokens)
         )
         model_reservation = (
-            model_estimate if reserved_output_tokens == output_tokens else priciest(reserved_output_tokens)
+            model_estimate if reserved_output_tokens == output_tokens and not (rampart_bps and include_byok_in_limit)
+            else priciest(reserved_output_tokens)
         )
     return CandidateOutcome(endpoint_candidates, service_tier, model_estimate, model_reservation)
 

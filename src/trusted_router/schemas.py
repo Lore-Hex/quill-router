@@ -471,6 +471,7 @@ class GatewayAuthorizeRequest(_Lenient):
     # Set only by the attested gateway after validating x-inference-receipt.
     # The control plane freezes the resulting total fee on the authorization.
     inference_receipt: bool = False
+    rampart_applied: bool = Field(default=False, strict=True, exclude_if=lambda applied: not applied)
     # Attested hosted tools may reserve a bounded non-token cost on the same
     # atomic hold as their planner model call. This is internal-only and is
     # accepted only for enclave-owned hosted tools and asynchronous media.

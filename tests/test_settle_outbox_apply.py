@@ -116,11 +116,13 @@ def _typed_authorization(
     workspace_id: str,
     key_hash: str,
     estimate: int = ESTIMATE,
+    rampart_bps: int = 0,
 ) -> GatewayAuthorization:
     outcome, auth = store.authorize_gateway_typed(
         workspace_id=workspace_id,
         key_hash=key_hash,
         estimate=estimate,
+        rampart_fee_basis_points=rampart_bps,
         has_credit_candidate=True,
         reservation_usage_type="Credits",
         model_id=MODEL_ID,
@@ -394,6 +396,24 @@ def test_typed_settle_applies_frozen_cost(fake_store: tuple[Any, Any]) -> None:
     assert generations[0]["total_cost_microdollars"] == 777_777
     assert generations[0]["tokens_prompt"] == 6_097
     assert store.get_gateway_authorization(auth.id).settled is True
+
+
+def test_scanned_byok_drain_requires_external_basis_and_debits_fee_once(fake_store):
+    store, db = fake_store
+    ws = "ws-scanned-drain"
+    _seed_credit(store, ws)
+    key = _make_key(store, ws)
+    auth = _typed_authorization(store, workspace_id=ws, key_hash=key.hash, rampart_bps=550)
+    row = replace(_row(auth, cost=55_000), selected_usage_type="BYOK")
+    assert apply_frozen_settle(row) == ApplyOutcome.INVALID_ROW
+    assert not store.get_gateway_authorization(auth.id).settled
+    payload = json.loads(row.settle_body)
+    payload["rampart_byok_reference_microdollars"] = 1_055_000
+    frozen = replace(row, settle_body=json.dumps(payload))
+    assert apply_frozen_settle(frozen) == ApplyOutcome.SETTLED_NOW
+    assert apply_frozen_settle(frozen) == ApplyOutcome.ALREADY_SETTLED_WITH_CHARGE
+    assert _typed_credit(db, ws)["total_usage"] == 55_000
+    assert _generation_bodies(db)[0]["rampart_byok_reference_microdollars"] == 1_055_000
 
 
 def test_partner_replay_preserves_public_model_and_provider(

@@ -227,8 +227,12 @@ COVERED: list[tuple[Statement, str]] = [
     # The identity for a route that is not a native Batch one, which no async route is.
     (Statement(("actual_cost",), ("not (not success)", "not (user_model_pair is not None)"),
                "_native_batch_cost_or_error(actual_cost, route_type=body.route_type, "), "native_batch"),
+    (Statement(("actual_cost",), ("success and authorization.rampart_fee_basis_points",),
+               "rampart_charge_microdollars(actual_cost, "),
+     "receipt_fee"),
     (Statement(("actual_cost",),
-               ("success and authorization.receipt_fee_basis_points > 0 and "
+               ("not (success and authorization.rampart_fee_basis_points)",
+                "success and authorization.receipt_fee_basis_points > 0 and "
                 "(UsageType.for_endpoint(selected_endpoint) == UsageType.CREDITS) and "
                 "(user_model_pair is None) and (partner_mode is None)",),
                "signed_receipt_price_microdollars(actual_cost, authorization.receipt_fee_basis_points)"),
@@ -263,6 +267,7 @@ AUTHORIZATION_READS: dict[str, str] = {
     "idempotency_key": "partner",
     "native_batch_eligible": "native_batch",
     "receipt_fee_basis_points": "receipt_fee",
+    "rampart_fee_basis_points": "receipt_fee",
     "additional_cost_reservation_microdollars": "tool_cost",
     # Fetch, transcription and speech are keyed on the authorized model.
     "model_id": "tool_cost",
@@ -444,7 +449,10 @@ def _witnesses() -> dict[str, list[Witness]]:
                     partner(_body(model, route_type=internal_route), internal)),
         ],
         "native_batch": [Witness(plain_body, replace(plain, native_batch_eligible=True), [ORDINARY], True)],
-        "receipt_fee": [Witness(plain_body, replace(plain, receipt_fee_basis_points=1), [ORDINARY], True)],
+        "receipt_fee": [
+            Witness(plain_body, replace(plain, receipt_fee_basis_points=1), [ORDINARY], True),
+            Witness(plain_body, replace(plain, rampart_fee_basis_points=550), [ORDINARY], True),
+        ],
         "tool_cost": [
             Witness(plain_body, replace(plain, additional_cost_reservation_microdollars=1), [ORDINARY], True),
             Witness(plain_body, replace(plain, model_id=FETCH_MODEL_ID), [ORDINARY], True),
