@@ -8,12 +8,13 @@ Reply-To that reaches a person; no form sends to the sender's own address.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from eth_account import Account
@@ -29,6 +30,7 @@ from trusted_router.routes import public as public_routes
 from trusted_router.services.email import (
     EmailMessage,
     EmailService,
+    SenderProfile,
     build_email_in_use_notice,
     build_verification_email,
 )
@@ -310,3 +312,63 @@ def test_rollout_sends_from_the_subdomains_and_never_the_bare_domain() -> None:
         if name.endswith("_FROM_EMAIL"):
             assert not value.endswith("@trustedrouter.com"), name
     assert '"TR_SUPPORT_EMAIL=help@trustedrouter.com"' in rollout
+
+
+def _terraform_senders() -> dict[str, dict[str, str]]:
+    """infra/ses_auth.tf's ses_account_senders map, comments dropped."""
+    text = "\n".join(
+        line for line in (ROOT / "infra/ses_auth.tf").read_text().splitlines() if not line.lstrip().startswith("#")
+    )
+    block = re.search(r"^  ses_account_senders = \{\n(.*?)^  \}$", text, re.M | re.S)
+    assert block
+    return {
+        name: dict(re.findall(r'^\s+(\w+)\s*=\s*"([^"]+)"$', body, re.M))
+        for name, body in re.findall(r"^    (\w+) = \{\n(.*?)^    \}$", block.group(1), re.M | re.S)
+    }
+
+
+def _policy(name: str) -> tuple[str, str, str]:
+    """(From address, identity, configuration set) one IAM policy file allows."""
+    [statement] = json.loads((ROOT / "scripts/ops/policies" / name).read_text())["Statement"]
+    identities = [arn.split(":identity/", 1)[1] for arn in statement["Resource"] if ":identity/" in arn]
+    sets = [arn.split(":configuration-set/", 1)[1] for arn in statement["Resource"] if ":configuration-set/" in arn]
+    assert len(identities) == 1 and len(sets) == 1 and len(statement["Resource"]) == 2
+    return statement["Condition"]["StringEquals"]["ses:FromAddress"], identities[0], sets[0]
+
+
+def test_sender_names_agree_across_settings_rollout_terraform_and_iam() -> None:
+    # A sender is named in four places: the settings defaults, rollout.sh,
+    # the Terraform that verifies its identity and creates its configuration
+    # set, and the IAM policy that lets the send-only user use both. Renaming
+    # it in one place alone either sends from an identity SES has not verified
+    # or one the user may not send from, and every send of that profile fails.
+    rollout = dict(
+        re.findall(r'^\s*"(TR_SES_[A-Z_]+)=([^"]*)"\s*$', (ROOT / "scripts/deploy/rollout.sh").read_text(), re.M)
+    )
+    defaults = {name: field.default for name, field in Settings.model_fields.items()}
+    terraform = _terraform_senders()
+    assert set(terraform) == {"auth", "account"}
+    places = {
+        "auth": {
+            "rollout": (rollout["TR_SES_AUTH_FROM_EMAIL"], rollout["TR_SES_AUTH_CONFIGURATION_SET"]),
+            "settings": (defaults["ses_auth_from_email"], defaults["ses_auth_configuration_set"]),
+            "policy": _policy("ses-auth-sender.json"),
+        },
+        "account": {
+            # The default profile's address is production configuration only;
+            # its settings default is unset, its configuration set is not.
+            "rollout": (rollout["TR_SES_FROM_EMAIL"], rollout["TR_SES_CONFIGURATION_SET"]),
+            "settings": (rollout["TR_SES_FROM_EMAIL"], defaults["ses_configuration_set"]),
+            "policy": _policy("ses-account-sender.json"),
+        },
+    }
+    assert defaults["ses_from_email"] is None
+    for sender, named in places.items():
+        domain, configuration_set = terraform[sender]["domain"], terraform[sender]["configuration"]
+        address = named["rollout"][0]
+        assert address.rpartition("@")[2] == domain, sender
+        assert named["rollout"] == named["settings"] == (address, configuration_set), sender
+        assert named["policy"] == (address, domain, configuration_set), sender
+        # The reputation metric's default sender_profile is a profile the
+        # application sends with.
+        assert terraform[sender]["sender_profile"] in get_args(SenderProfile), sender
