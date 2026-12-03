@@ -91,3 +91,90 @@ def test_configuration_sets_and_records_match_the_notices_sender() -> None:
         ), record
     assert 'ses_account_senders_dns_zone = "trustedrouter-com"' in TF
     assert 'notices_dns_zone       = "trustedrouter-com"' in NOTICES
+
+
+def _field(body: str, name: str) -> str:
+    values = re.findall(rf"^\s+{name}\s*=\s*(.+)$", body, re.M)
+    assert len(values) == 1, name
+    return values[0]
+
+
+def _render(expression: str, sender: str, index: int | None = None) -> str:
+    """Evaluate a record's name or target for one instance.
+
+    Knows only the interpolations these records may use; any other one fails.
+    A DKIM token renders as "<sender>-token<N>", N being the token it names.
+    """
+    domain, mail_from, _, _ = SENDERS[sender]
+    fields = {"domain": domain, "mail_from": mail_from}
+
+    def substitute(match: re.Match[str]) -> str:
+        inner = match.group(1)
+        own = re.fullmatch(r"(?:each\.value|local\.ses_account_senders\[each\.value\.sender\])\.(domain|mail_from)", inner)
+        if own:
+            return fields[own.group(1)]
+        token = re.fullmatch(
+            r"aws_sesv2_email_identity\.account_sender\[each\.value\.sender\]"
+            r"\.dkim_signing_attributes\[0\]\.tokens\[(each\.value\.index|\d+)\]",
+            inner,
+        )
+        if token:
+            number = index if token.group(1) == "each.value.index" else int(token.group(1))
+            return f"{sender}-token{number}"
+        raise AssertionError(f"unexpected interpolation: {inner}")
+
+    return re.sub(r"\$\{([^}]*)\}", substitute, expression)
+
+
+def _string(value: str) -> str:
+    assert value.startswith('"') and value.endswith('"'), value
+    return value[1:-1]
+
+
+def test_every_record_is_named_for_its_own_sender() -> None:
+    for record, expected in (
+        ("mail_from_mx", lambda domain, mail_from: f"{mail_from}."),
+        ("mail_from_spf", lambda domain, mail_from: f"{mail_from}."),
+        ("dmarc", lambda domain, mail_from: f"_dmarc.{domain}."),
+    ):
+        body = _resource(TF, "google_dns_record_set", f"account_sender_{record}")
+        assert _field(body, "for_each") == "local.ses_account_senders", record
+        for sender, (domain, mail_from, _, _) in SENDERS.items():
+            assert _render(_string(_field(body, "name")), sender) == expected(domain, mail_from), (record, sender)
+
+
+def test_each_dkim_record_publishes_its_own_token() -> None:
+    # One record per sender and token index 0, 1 and 2, each named
+    # <token N>._domainkey.<domain> and pointing at <token N>.dkim.amazonses.com.
+    assert re.search(
+        r"ses_account_senders_dkim = \{\n"
+        r"\s+for pair in setproduct\(keys\(local\.ses_account_senders\), \[0, 1, 2\]\) :\n"
+        r'\s+"\$\{pair\[0\]\}-\$\{pair\[1\]\}" => \{ sender = pair\[0\], index = pair\[1\] \}\n',
+        TF,
+    )
+    body = _resource(TF, "google_dns_record_set", "account_sender_dkim")
+    assert _field(body, "for_each") == "local.ses_account_senders_dkim"
+    rrdatas = re.fullmatch(r'\["([^"]+)"\]', _field(body, "rrdatas"))
+    assert rrdatas
+    for sender, (domain, _, _, _) in SENDERS.items():
+        for index in (0, 1, 2):
+            token = f"{sender}-token{index}"
+            assert _render(_string(_field(body, "name")), sender, index) == f"{token}._domainkey.{domain}."
+            assert _render(rrdatas.group(1), sender, index) == f"{token}.dkim.amazonses.com."
+
+
+def test_dkim_records_match_the_notices_dkim_records() -> None:
+    ours = _resource(TF, "google_dns_record_set", "account_sender_dkim")
+    theirs = _resource(NOTICES, "google_dns_record_set", "notices_dkim")
+    for name in ("type", "ttl"):
+        assert _field(ours, name) == _field(theirs, name), name
+    assert _field(ours, "type") == '"CNAME"'
+    # The target zone is hard-coded, as it is for notices: it must be the
+    # SigningHostedZone SES reports for the identity (dkim.amazonses.com).
+    target = r"\.dkim\.amazonses\.com\.\"\]$"
+    assert re.search(target, _field(ours, "rrdatas"))
+    assert re.search(target, _field(theirs, "rrdatas"))
+    assert re.sub(r"\$\{[^}]*\}", "TOKEN", _field(ours, "rrdatas")) == re.sub(
+        r"\$\{[^}]*\}", "TOKEN", _field(theirs, "rrdatas")
+    )
+    assert re.sub(r"\$\{[^}]*\}", "X", _field(ours, "name")) == re.sub(r"\$\{[^}]*\}", "X", _field(theirs, "name"))

@@ -161,6 +161,9 @@ resource "aws_sesv2_email_identity_mail_from_attributes" "account_sender" {
   ]
 }
 
+# The target zone is written out, as in ses_notices.tf. It must equal the
+# SigningHostedZone SES reports for the identity (dkim.amazonses.com for the
+# auth and notices identities); check the account identity's after it exists.
 resource "google_dns_record_set" "account_sender_dkim" {
   for_each     = local.ses_account_senders_dkim
   managed_zone = local.ses_account_senders_dns_zone
