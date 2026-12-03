@@ -938,6 +938,7 @@ class GatewayAuthorization:
     # Total TrustedRouter fee, not an additive surcharge. Zero means standard
     # catalog pricing. Signed receipts currently freeze 1,200 (12%).
     receipt_fee_basis_points: int = 0
+    rampart_fee_basis_points: int = field(default=0, metadata={"omit_default": True})
     custom_model_id: str | None = None
     custom_model_revision: int | None = None
     custom_model_markup_basis_points: int = 0
@@ -1027,6 +1028,17 @@ class GatewayAuthorization:
         if self.key_reserved_microdollars is None:
             return 0
         return max(0, int(self.key_reserved_microdollars))
+
+    def rampart_external_usage(
+        self, success: bool, selected_usage_type: UsageType | str, generation: Generation | None,
+    ) -> int | None:
+        """None is ordinary billing; zero is a scanned BYOK generation with no external usage."""
+        if not (success and self.rampart_fee_basis_points and UsageType.coerce(selected_usage_type).is_byok()):
+            return None
+        value = generation.rampart_byok_reference_microdollars if generation is not None else None
+        if type(value) is not int or value < 0:
+            raise ValueError("scanned BYOK settlement is missing its frozen external usage")
+        return value
 
     def record_finalization(
         self,
@@ -1120,6 +1132,8 @@ class Generation:
     # Registered OAuth app attribution, distinct from the free-form `app`
     # request metadata above.
     app_id: str = ""
+    # Only populated for scanned BYOK. External usage is never a workspace debit.
+    rampart_byok_reference_microdollars: int | None = None
     app_markup_microdollars: int = 0
     custom_model_markup_microdollars: int = 0
     usage_estimated: bool = True
@@ -1294,6 +1308,7 @@ class Generation:
         app_markup_microdollars: int = 0,
         custom_model_markup_microdollars: int = 0,
         operator_cost_microdollars: int | None = None,
+        rampart_byok_reference_microdollars: int | None = None,
     ) -> Generation:
         elapsed = max(float(body.get("elapsed_seconds") or 0.001), 0.001)
         first_token_raw = body.get("first_token_seconds") or body.get("time_to_first_token_seconds")
@@ -1318,6 +1333,7 @@ class Generation:
             provider_name=provider_name,
             app=app,
             app_id=authorization.app_id,
+            rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
             app_markup_microdollars=app_markup_microdollars,
             custom_model_markup_microdollars=custom_model_markup_microdollars,
             tokens_prompt=input_tokens,

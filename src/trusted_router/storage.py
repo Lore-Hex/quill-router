@@ -3425,6 +3425,7 @@ class InMemoryStore:
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -3497,6 +3498,7 @@ class InMemoryStore:
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,
@@ -3575,8 +3577,9 @@ class InMemoryStore:
             if authorization is None or authorization.settled:
                 return False
 
+            external = authorization.rampart_external_usage(success, actual_usage_type, generation)
             if authorization.credit_reservation_id is not None:
-                if success and actual_usage_type == UsageType.CREDITS:
+                if success and (actual_usage_type == UsageType.CREDITS or external is not None):
                     self.api_keys.settle(authorization.credit_reservation_id, actual_microdollars)
                 else:
                     self.api_keys.refund(authorization.credit_reservation_id)

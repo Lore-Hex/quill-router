@@ -92,6 +92,42 @@ def fixed_operation_catalog(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setitem(MODEL_ENDPOINTS, endpoint.id, endpoint)
 
 
+@pytest.mark.parametrize("mixed", [False, True])
+def test_rampart_byok_typed_wallet_receipt_and_external_usage(fixed_operation_catalog, mixed):
+    from fastapi.testclient import TestClient
+
+    from trusted_router.main import create_app
+    from trusted_router.storage_gcp_counters import KEY_LIMIT_TABLE
+
+    store, database, key = _seed_typed_gateway_store(
+        generation_records_enabled=True, operational_analytics_outbox_enabled=True,
+    )
+    store.upsert_byok_provider(
+        workspace_id=key.workspace_id, provider="anthropic",
+        secret_ref="fixture/provider", key_hint="fixture",  # noqa: S106 - fixture reference
+    )
+    settings = Settings(environment="test", settle_outbox_enabled=True, operational_analytics_outbox_enabled=True)
+    client = TestClient(create_app(settings, configure_store_arg=False, init_observability=False))
+    body = _lookup_body(key).model_dump(exclude_none=True)
+    body.update(rampart_applied=True, route_type="chat.completions", provider={} if mixed else {"usage": "byok"})
+    response = client.post("/internal/gateway/authorize", json=body)
+    assert response.status_code == 200, response.text
+    auth = response.json()["data"]
+    selected = next(e for e in auth["route_candidates"] if e["usage_type"] == "BYOK")
+    payload = {"authorization_id": auth["authorization_id"], "selected_endpoint": selected["endpoint_id"],
+               "actual_input_tokens": 100, "actual_output_tokens": 100}
+    for _ in range(2):
+        terminal = client.post("/internal/gateway/settle", json=payload)
+        assert terminal.status_code == 200, terminal.text
+    credit = database.typed[CREDIT_BALANCE_TABLE][(key.workspace_id, 0)]
+    counter = database.typed[KEY_LIMIT_TABLE][(key.hash, 0)]
+    assert (credit["total_usage"], credit["reserved"]) == (32, 0)
+    assert (counter["usage"], counter["byok_usage"], counter["reserved"]) == (32, 600, 0)
+    reservation = database.reservations[auth["credit_reservation_id"]]
+    assert (reservation["settled_usage_type"], reservation["actual_micro"]) == ("Credits", 32)
+    assert store.get_gateway_authorization(auth["authorization_id"]).finalized_usage_type == "BYOK"
+
+
 def test_typed_authorize_route_does_not_call_legacy_idempotency_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

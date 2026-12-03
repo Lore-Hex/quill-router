@@ -60,10 +60,13 @@ class InMemoryGenerations:
             self.generations[generation.id] = generation
             if generation.app != "TrustedRouter Synthetic":
                 self.provider_benchmarks.append(ProviderBenchmarkSample.from_generation(generation))
+        external = generation.rampart_byok_reference_microdollars
+        if external is not None:
+            self._add_usage_to_key(generation.key_hash, external, is_byok=True)
         self._add_usage_to_key(
             generation.key_hash,
             generation.total_cost_microdollars,
-            is_byok=_is_byok(generation.usage_type),
+            is_byok=external is None and _is_byok(generation.usage_type),
         )
 
     def record_benchmark(self, sample: ProviderBenchmarkSample) -> None:

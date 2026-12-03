@@ -143,7 +143,9 @@ from trusted_router.polyphemus import MODEL_ID as POLYPHEMUS_MODEL_ID
 from trusted_router.polyphemus import SELECT_ROUTE_TYPE as POLYPHEMUS_SELECT_ROUTE_TYPE
 from trusted_router.post_commit import defer_post_commit
 from trusted_router.pricing import (
+    RAMPART_FEE_BASIS_POINTS,
     SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS,
+    rampart_charge_microdollars,
     signed_receipt_price_microdollars,
 )
 from trusted_router.provider_compat import byok_storage_provider_candidates
@@ -1307,6 +1309,10 @@ def _authorize_gateway_sync_impl(
         route_type=body.route_type,
         idempotency_key=request_idempotency_key,
     )
+    if body.rampart_applied and (
+        body.route_type not in {"chat.completions", "responses", "messages"} or partner_mode is not None
+    ):
+        raise api_error(400, "Rampart requires a direct inference route", ErrorType.BAD_REQUEST)
 
     def prepare_live_routing() -> None:
         nonlocal route_model_id, native_retention_allowed
@@ -1617,6 +1623,8 @@ def _authorize_gateway_sync_impl(
         # its prepaid routes behind every other eligible candidate.
         return ROUTING_STATE.demote_funding_held(ranked)
 
+    rampart_bps = RAMPART_FEE_BASIS_POINTS if body.rampart_applied else 0
+    receipt_fee_basis_points = SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS if body.inference_receipt else 0
     try:
         candidate_outcome = finish_candidates(
             route_plan,
@@ -1632,6 +1640,9 @@ def _authorize_gateway_sync_impl(
             user_model_prices=None,
             partner_mode=partner_mode,
             rerank=rerank,
+            rampart_bps=rampart_bps,
+            receipt_total_bps=receipt_fee_basis_points,
+            include_byok_in_limit=api_key.include_byok_in_limit,
         )
     except NamedChainRefusal as refusal:
         if refusal.event == "filtered":
@@ -1666,7 +1677,7 @@ def _authorize_gateway_sync_impl(
     if (is_transcription_request and not transcription_spec.token_billed) or (is_speech_request and not speech_spec.token_billed):
         # Duration/characters are not tokens. The complete frozen quote is held below.
         model_estimate = model_reservation = 0
-    has_credit_candidate = any(
+    has_credit_candidate = bool(rampart_bps) or any(
         UsageType.for_endpoint(candidate_endpoint) == UsageType.CREDITS
         for _candidate_model, candidate_endpoint in endpoint_candidates
     )
@@ -1701,10 +1712,7 @@ def _authorize_gateway_sync_impl(
             request, workspace, body.session_id, settings,
             has_existing_authorization=_has_existing_authorization,
         )
-    receipt_fee_basis_points = (
-        SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS if body.inference_receipt else 0
-    )
-    if receipt_fee_basis_points and partner_mode is None:
+    if receipt_fee_basis_points and not rampart_bps and partner_mode is None:
         model_estimate = signed_receipt_price_microdollars(model_estimate, receipt_fee_basis_points)
         model_reservation = signed_receipt_price_microdollars(model_reservation, receipt_fee_basis_points)
     # Video candidates are either fixed-quote or output-token billed. Reserve
@@ -1747,6 +1755,7 @@ def _authorize_gateway_sync_impl(
     authorization_id = _new_gateway_authorization_id()
     standard_endpoint_pricing = (
         partner_mode is None
+        and not rampart_bps
         and additional_cost_reservation == 0
         and not native_batch_eligible
     )
@@ -1931,6 +1940,7 @@ def _authorize_gateway_sync_impl(
                     app_id=api_key.app_id,
                     app_markup_basis_points=app_markup_basis_points,
                     receipt_fee_basis_points=receipt_fee_basis_points,
+                    rampart_fee_basis_points=rampart_bps,
                     app_owner_user_id=app_owner_user_id,
                     key_usage_shards=key_usage_shards,
                     # The entity is already authenticated; a no-op reserve
@@ -2313,6 +2323,7 @@ def _authorize_gateway_sync_impl(
             app_id=api_key.app_id,
             app_markup_basis_points=app_markup_basis_points,
             receipt_fee_basis_points=receipt_fee_basis_points,
+            rampart_fee_basis_points=rampart_bps,
             app_owner_user_id=app_owner_user_id,
             custom_model_id=None,
             custom_model_revision=None,
@@ -2994,6 +3005,8 @@ def _gateway_authorize_body(body: GatewayAuthorizeRequest) -> tuple[dict[str, An
     if not body.inference_receipt:
         # Keep pre-receipt idempotency fingerprints stable for ordinary calls.
         body_dict.pop("inference_receipt", None)
+    if not body.rampart_applied:
+        body_dict.pop("rampart_applied", None)
     try:
         if body.tags is not None:
             body_dict["tags"] = validate_tags(body.tags)
@@ -3371,6 +3384,8 @@ def _gateway_authorize_response(
                 authorization.additional_cost_reservation_microdollars
             ),
             "receipt_fee_basis_points": authorization.receipt_fee_basis_points,
+            **({"rampart_fee_basis_points": authorization.rampart_fee_basis_points}
+               if authorization.rampart_fee_basis_points else {}),
             # Eligible requests bill the served endpoint's authorization-time
             # snapshot, including on retries after a catalog refresh.
             "candidate_cost_reporting": billing_pricing_snapshot(authorization) is not None,
@@ -4633,7 +4648,16 @@ def _settle_gateway_authorization(
             native_batch_eligible=authorization.native_batch_eligible,
             selected_usage_type=UsageType.for_endpoint(selected_endpoint),
         )
-    if (
+    rampart_byok_reference: int | None = None
+    if success and authorization.rampart_fee_basis_points:
+        byok = UsageType.for_endpoint(selected_endpoint).is_byok()
+        if byok:
+            rampart_byok_reference = actual_cost
+        actual_cost = rampart_charge_microdollars(
+            actual_cost, byok=byok, receipt_total_bps=authorization.receipt_fee_basis_points,
+            rampart_bps=authorization.rampart_fee_basis_points,
+        )
+    elif (
         success
         and authorization.receipt_fee_basis_points > 0
         and UsageType.for_endpoint(selected_endpoint) == UsageType.CREDITS
@@ -4845,6 +4869,7 @@ def _settle_gateway_authorization(
             app_markup_microdollars=app_markup_micro,
             custom_model_markup_microdollars=custom_model_markup_micro,
             operator_cost_microdollars=operator_cost,
+            rampart_byok_reference_microdollars=rampart_byok_reference,
         )
         generation_id = generation.id
 
@@ -4910,7 +4935,7 @@ def _settle_gateway_authorization(
         settings.service_surface == "internal"
         and success
         and is_customer_billing_event
-        and selected_usage_type == UsageType.CREDITS
+        and (selected_usage_type == UsageType.CREDITS or rampart_byok_reference is not None)
     )
     refill_attached = not refill_required
     # A refund's provider-error benchmark is pure computation; build it before
@@ -4932,6 +4957,8 @@ def _settle_gateway_authorization(
     if settings.settle_outbox_enabled:
         try:
             frozen_settle_body = _settle_repair_metadata(settle_body)
+            if rampart_byok_reference is not None:
+                frozen_settle_body["rampart_byok_reference_microdollars"] = rampart_byok_reference
             if operator_cost is not None:
                 frozen_settle_body[PARTNER_OPERATOR_COST_SETTLE_FIELD] = operator_cost
             if user_model_payout is not None:

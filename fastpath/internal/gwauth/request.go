@@ -158,6 +158,12 @@ func parseBody(body []byte, h Headers) (Request, pyjson.Object, Pass) {
 	if !ok {
 		return Request{}, nil, passFor(ReasonUnparseable)
 	}
+	for _, field := range object {
+		if field.Key == "rampart_applied" {
+			// The control plane prices and reserves both BYOK amounts.
+			return Request{}, nil, passFor(ReasonPricedExtra)
+		}
+	}
 	if passingFloat(object) {
 		// Located only once the request passes: the requests that do not
 		// pass here pay nothing for it.

@@ -2060,7 +2060,11 @@ def typed_finalize_atomic(
     )
     pt = param_types
     book_actual = actual_micro if success else 0
-    book_to_byok = settled_usage_type == "BYOK"
+    external = authorization.rampart_external_usage(success, settled_usage_type, generation) if authorization else None
+    book_to_byok = settled_usage_type == "BYOK" and external is None
+    # The reservation is the wallet auditor's receipt. The generation and
+    # authorization retain the actual provider funding type (BYOK).
+    wallet_usage_type = "Credits" if external is not None else settled_usage_type
     writes = generation_writes or []
     resolved_outbox_available = (
         _outbox_table_available(database, pt) if outbox_available is None else outbox_available
@@ -2121,7 +2125,7 @@ def typed_finalize_atomic(
         if include_claim:
             statements.append(claim_reservation_statement(
                 pt, reservation_id, actual_micro=book_actual,
-                settled_usage_type=settled_usage_type, terminal_at=now,
+                settled_usage_type=wallet_usage_type, terminal_at=now,
                 defer_retention=True, outbox_available=resolved_outbox_available,
                 async_fence=async_fence,
             ))
@@ -2268,7 +2272,7 @@ def typed_finalize_atomic(
                 pt,
                 reservation_id,
                 actual_micro=book_actual,
-                settled_usage_type=settled_usage_type,
+                settled_usage_type=wallet_usage_type,
                 terminal_at=now,
                 defer_retention=True,
                 outbox_available=resolved_outbox_available,
@@ -2412,7 +2416,7 @@ def typed_finalize_atomic(
         # The `!= 1` raises still abort the whole transaction.
         missing_key_releases = []
         if not fold_tail and res["credit_reserved_micro"] > 0:
-            credit_actual = book_actual if settled_usage_type == "Credits" else 0
+            credit_actual = book_actual if settled_usage_type == "Credits" or external is not None else 0
             credit_count = release_credit(
                 transaction,
                 pt,
@@ -2432,6 +2436,14 @@ def typed_finalize_atomic(
                 missing_key_releases.append(warning)
             if res["key_reserved_micro"] > 0 and key_count != 1:
                 raise _SettleError("key release row-count != 1")
+            if external:
+                count, warning = _release_key_or_skip_deleted(
+                    transaction, pt, {**res, "key_reserved_micro": 0}, external, book_to_byok=True,
+                )
+                if count != 1:
+                    raise _SettleError("BYOK reference booking row-count != 1")
+                if warning is not None:
+                    missing_key_releases.append(warning)
 
         return {
             "outcome": SettleOutcome.SETTLED,

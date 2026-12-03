@@ -7069,6 +7069,7 @@ class PostgresStore(OperationalAnalyticsReads):
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -7133,6 +7134,7 @@ class PostgresStore(OperationalAnalyticsReads):
             app_id=app_id,
             app_markup_basis_points=app_markup_basis_points,
             receipt_fee_basis_points=receipt_fee_basis_points,
+            rampart_fee_basis_points=rampart_fee_basis_points,
             app_owner_user_id=app_owner_user_id,
             custom_model_id=custom_model_id,
             custom_model_revision=custom_model_revision,
@@ -7344,6 +7346,19 @@ class PostgresStore(OperationalAnalyticsReads):
                 return False
 
             booked = max(0, int(actual_microdollars)) if success else 0
+            external = authorization.rampart_external_usage(success, selected_usage_type, generation)
+            book_to_byok = _is_byok(selected_usage_type) and external is None
+            if external:
+                # Same finalization marker and transaction as the fee; no second hold.
+                self._release_key_hold_tx(
+                    conn, authorization.key_hash, 0, usage_type=UsageType.BYOK,
+                    window_amount=external, window_is_byok=True,
+                )
+                conn.execute(
+                    "UPDATE tr_key_limit SET byok_usage = byok_usage + %s, updated_at = CURRENT_TIMESTAMP"
+                    " WHERE key_hash = %s AND shard = 0",
+                    (_int8_param(external), authorization.key_hash), prepare=False,
+                )
 
             # 0. DEFERRED settlement: the spend is debt to the home plane's
             #    ledger, not a debit against this plane's balance. The
@@ -7364,7 +7379,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 # the enclave was still free to pick a BYOK endpoint. Debiting
                 # home's ledger for spend the customer already paid a provider
                 # for would charge them twice.
-                owes_home = 0 if _is_byok(selected_usage_type) else booked
+                owes_home = 0 if book_to_byok else booked
                 if owes_home:
                     conn.execute(
                         "INSERT INTO tr_home_settlement_outbox"
@@ -7397,10 +7412,10 @@ class PostgresStore(OperationalAnalyticsReads):
                     # actually SELECTED.
                     usage_type=authorization.usage_type,
                     window_amount=booked,
-                    window_is_byok=_is_byok(selected_usage_type),
+                    window_is_byok=book_to_byok,
                 )
                 if booked:
-                    column = "byok_usage" if _is_byok(selected_usage_type) else "usage"
+                    column = "byok_usage" if book_to_byok else "usage"
                     conn.execute(
                         f"UPDATE tr_key_limit SET {column} = {column} + %s"  # noqa: S608
                         " , updated_at = CURRENT_TIMESTAMP"
@@ -7508,14 +7523,14 @@ class PostgresStore(OperationalAnalyticsReads):
                 self._recorded_key_hold(conn, authorization),
                 usage_type=authorization.usage_type,
                 window_amount=booked,
-                window_is_byok=_is_byok(selected_usage_type),
+                window_is_byok=book_to_byok,
             )
 
             # 3. Lifetime key usage. settle_key_limit deliberately does NOT
             #    book this (add_generation owns it on other backends); here
             #    the gateway finalize is that owner.
             if booked:
-                column = "byok_usage" if _is_byok(selected_usage_type) else "usage"
+                column = "byok_usage" if book_to_byok else "usage"
                 conn.execute(
                     f"UPDATE tr_key_limit SET {column} = {column} + %s"  # noqa: S608
                     " , updated_at = CURRENT_TIMESTAMP"
