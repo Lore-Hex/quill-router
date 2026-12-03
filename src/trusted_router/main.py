@@ -30,6 +30,7 @@ from trusted_router.catalog import validate_auto_model_order
 from trusted_router.catalog_ingest import report_refused_manifest_rows
 from trusted_router.config import Settings, get_settings, in_v2_cohort
 from trusted_router.dashboard import public_not_found_html, public_not_found_markdown
+from trusted_router.domains import request_hostname, trust_host_signin_origin
 from trusted_router.errors import error_response
 from trusted_router.gateway_timing import gateway_error_timing_fields
 from trusted_router.markdown_negotiation import (
@@ -692,7 +693,11 @@ def create_app(
             headers = dict(exc.headers or {})
             headers["vary"] = "Accept"
             return HTMLResponse(
-                public_not_found_html(settings, request.scope["path"]),
+                public_not_found_html(
+                    settings,
+                    request.scope["path"],
+                    signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
+                ),
                 status_code=404,
                 headers=headers,
             )

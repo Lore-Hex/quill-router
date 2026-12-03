@@ -130,6 +130,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    trust_host_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -1187,7 +1188,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def trust_response_status(status: str) -> int:
         return 200 if status in {"live", "embedded"} else 503
 
-    async def trust_page_response(*, public_domain: str, api_base_url: str) -> HTMLResponse:
+    async def trust_page_response(
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
+    ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
         The page takes the cache policy of its least cacheable record: a stale
@@ -1216,6 +1219,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1367,7 +1371,11 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         domain = request_control_domain(request, settings)
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
-            return await trust_page_response(public_domain=domain, api_base_url=api_base_url)
+            return await trust_page_response(
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=trust_host_signin_origin(settings, hostname),
+            )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
                 settings,
@@ -1397,6 +1405,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
+            signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
         )
 
     @public_html_route("/compare/openrouter")
