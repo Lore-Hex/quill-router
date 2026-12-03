@@ -515,6 +515,70 @@ def _default_secondary_traffic() -> str:
     )
 
 
+_OPERATOR_NAMED = "trusted-router-turnstile-enforce-20261203210646"
+
+
+def _operator_named_eu_traffic() -> str:
+    return (
+        f"europe-west4={_OPERATOR_NAMED}:100;"
+        "us-east4=trusted-router-01300-useold:100;"
+        "southamerica-east1=trusted-router-01300-saold:100"
+    )
+
+
+def test_secondary_ramp_orders_an_operator_named_serving_revision_by_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-03: a hand flip served trusted-router-turnstile-enforce-<ts>,
+    # whose name has no ordinal, and the ramp refused. Cloud Run's generation
+    # label orders it: 1301 is older than the 01302 candidate.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(
+            fixture,
+            responses=(
+                (
+                    rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+                    r".*configurationGeneration",
+                    "1301",
+                ),
+                *fixture.responses,
+            ),
+        ),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert _regional_traffic_updates(run, "europe-west4") == [
+        f"trusted-router-01302-eunew=10,{_OPERATOR_NAMED}=90",
+        f"trusted-router-01302-eunew=50,{_OPERATOR_NAMED}=50",
+        "trusted-router-01302-eunew=100",
+    ]
+
+
+def test_secondary_ramp_refuses_a_revision_whose_order_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    # No generation label answer: order unknown, so that region is refused
+    # with traffic untouched (never guessed).
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert "cannot parse Cloud Run revision ordinal from " + _OPERATOR_NAMED in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
 def test_secondary_hold_never_updates_held_region_while_siblings_ramp(
     tmp_path: Path,
 ) -> None:

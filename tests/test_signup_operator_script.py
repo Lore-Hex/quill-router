@@ -17,14 +17,39 @@ def _write_harness(
     traffic_failure_region: str = "",
     inherited_probe: dict[str, object] | None = None,
     regions: str = "region-a,region-b",
+    surface: str = "control",
+    bridge: str = "",
+    lease_refused: bool = False,
 ) -> tuple[Path, Path]:
     deploy = tmp_path / "deploy"
     deploy.mkdir()
     script = deploy / "set_new_signups.sh"
     shutil.copy2(ROOT / "scripts/deploy/set_new_signups.sh", script)
     # Exercise the real shared revision policy in every target region.
-    for helper in ("_lib.sh", "_active_revision.sh"):
+    for helper in ("_lib.sh", "_active_revision.sh", "deploy_mutex.sh"):
         shutil.copy2(ROOT / "scripts/deploy" / helper, deploy / helper)
+    # The real deploy_mutex.sh API over a recording coordinator: every lease
+    # call lands in the same log as the gcloud calls, so order is checkable.
+    coordinator = deploy / "cloud_rollout.py"
+    coordinator.write_text(
+        r'''import os
+import sys
+
+command = sys.argv[1]
+with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as log:
+    outcome = os.environ.get("TR_DEPLOY_OUTCOME", "")
+    log.write(f"lease {command} {outcome}".rstrip() + "\n")
+if command == "acquire":
+    if os.environ.get("FAKE_LEASE_REFUSED") == "1":
+        print("gcp/control-plane is blocked; recover it before any other gcp rollout", file=sys.stderr)
+        sys.exit(1)
+    print("TR_DEPLOY_MUTEX_OPERATION=harness-op")
+    print("TR_DEPLOY_MUTEX_GENERATION=0")
+    print("TR_DEPLOY_MUTEX_CREATED_AT=2026-12-03T00:00:00+00:00")
+    print("TR_DEPLOY_MUTEX_CLOUD=gcp")
+''',
+        encoding="utf-8",
+    )
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
     fake = fake_bin / "gcloud"
@@ -46,7 +71,7 @@ if [ "$1 $2 $3" = "run services describe" ]; then
   printf '{"status":{"traffic":[{"percent":100,"revisionName":"%s"}]}}\n' "$revision"
 elif [ "$1 $2 $3" = "run revisions describe" ]; then
   revision="$4"
-  surface=control
+  surface="${FAKE_SURFACE:-control}"
   if [ "$region" = "${FAKE_BAD_REGION:-}" ] && [ "$revision" = trusted-router-old ]; then
     surface=public
   fi
@@ -54,7 +79,7 @@ elif [ "$1 $2 $3" = "run revisions describe" ]; then
     surface=public
   fi
   gate="$(cat "$state/gate" 2>/dev/null || printf true)"
-  printf '{"spec":{"containers":[{"env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"}]}]}}\n' "$surface" "$gate"
+  printf '{"spec":{"containers":[{"env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}\n' "$surface" "$gate" "${FAKE_BRIDGE:-}"
 elif [ "$1 $2 $3" = "run services update" ]; then
   suffix="" desired=""
   probe="${FAKE_INHERITED_PROBE}"
@@ -146,6 +171,9 @@ else:
                 "FAKE_BAD_CANDIDATE_REGION": bad_candidate_region,
                 "FAKE_TRAFFIC_FAILURE_REGION": traffic_failure_region,
                 "FAKE_INHERITED_PROBE": json.dumps(inherited_probe),
+                "FAKE_SURFACE": surface,
+                "FAKE_BRIDGE": bridge,
+                "FAKE_LEASE_REFUSED": "1" if lease_refused else "0",
             }
         ),
         encoding="utf-8",
@@ -155,11 +183,14 @@ else:
 
 def _run(script: Path, env_file: Path, action: str) -> subprocess.CompletedProcess[str]:
     env = json.loads(env_file.read_text(encoding="utf-8"))
+    inherited = {
+        name: value for name, value in os.environ.items() if not name.startswith("TR_DEPLOY_")
+    }
     return subprocess.run(  # noqa: S603 - copied repo script under a fake CLI PATH.
         ["/bin/bash", str(script), action],
         text=True,
         capture_output=True,
-        env={**os.environ, **env},
+        env={**inherited, **env},
         check=False,
     )
 
@@ -247,3 +278,67 @@ def test_signup_operator_rolls_back_prior_regions_when_promotion_fails(
     assert (state / "region-a" / "serving").read_text(encoding="utf-8").strip() == (
         "trusted-router-old"
     )
+
+
+def _calls(tmp_path: Path) -> list[str]:
+    return (tmp_path / "gcloud.log").read_text(encoding="utf-8").splitlines()
+
+
+def test_signup_operator_mutates_only_under_the_deploy_lease(tmp_path: Path) -> None:
+    # A deploy ramping while the switch moves traffic (or the reverse) is the
+    # race the production lease exists to prevent.
+    script, env_file = _write_harness(tmp_path)
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode == 0, result.stderr
+    calls = _calls(tmp_path)
+    acquire = calls.index("lease acquire")
+    first_mutation = min(
+        index for index, call in enumerate(calls) if call.startswith("run services update")
+    )
+    assert acquire < first_mutation
+    assert calls[-1] == "lease release success"
+    assert calls.count("lease acquire") == 1
+
+
+def test_signup_operator_refused_lease_changes_nothing(tmp_path: Path) -> None:
+    script, env_file = _write_harness(tmp_path, lease_refused=True)
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "blocked" in result.stderr
+    calls = _calls(tmp_path)
+    assert not any(call.startswith("run services update") for call in calls)
+    assert not any(call.startswith("lease release") for call in calls)
+
+
+def test_signup_operator_refused_preflight_never_takes_the_lease(tmp_path: Path) -> None:
+    # A failure under the lease records it blocked; a fleet the script refuses
+    # outright must not cost an operator a lease recovery.
+    script, env_file = _write_harness(tmp_path, bad_region="region-b")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert not any(call.startswith("lease ") for call in _calls(tmp_path))
+
+
+def test_signup_operator_accepts_the_bridged_combined_service(tmp_path: Path) -> None:
+    script, env_file = _write_harness(tmp_path, surface="combined", bridge="true")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode == 0, result.stderr
+    assert "new account creation is off" in result.stderr
+
+
+def test_signup_operator_refuses_combined_without_its_bridge(tmp_path: Path) -> None:
+    script, env_file = _write_harness(tmp_path, surface="combined", bridge="")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "surface=combined-without-bridge" in result.stderr
+    assert not any(call.startswith("run services update") for call in _calls(tmp_path))

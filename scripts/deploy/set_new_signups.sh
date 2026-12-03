@@ -6,6 +6,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=_lib.sh
 source "${SCRIPT_DIR}/_lib.sh"
+# shellcheck source=deploy_mutex.sh
+source "${SCRIPT_DIR}/deploy_mutex.sh"
 
 case "${1:-}" in
   enable)
@@ -45,6 +47,28 @@ revision_env() {
       '[.spec.containers[0].env[]? | select(.name == $name) | .value] | first // ""'
 }
 
+# The signup authority is the split control surface, or the legacy combined
+# service while its deployed-combined bridge is on (the GCP fleet until the
+# six-service split replaces it). Any other surface is refused.
+authority_surface() {
+  local target="$1"
+  local revision="$2"
+  local surface
+  surface="$(revision_env "$target" "$revision" TR_SERVICE_SURFACE)"
+  if [ "$surface" = combined ] &&
+     [ "$(revision_env "$target" "$revision" TR_ALLOW_DEPLOYED_COMBINED_SURFACE)" != true ]; then
+    surface="combined-without-bridge"
+  fi
+  printf '%s\n' "${surface:-unset}"
+}
+
+is_signup_authority() {
+  case "$1" in
+    control|combined) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 # Validate the complete fleet before changing any region. This prevents a
 # misnamed service from turning a public or billing process into the signup
 # authority halfway through an emergency switch.
@@ -54,13 +78,43 @@ for target in "${targets[@]}"; do
   target="${target//[[:space:]]/}"
   [ -n "$target" ] || continue
   current_revision="$(serving_revision "$target")"
-  current_surface="$(revision_env "$target" "$current_revision" TR_SERVICE_SURFACE)"
-  if [ "$current_surface" != "control" ]; then
-    echo "ERROR: ${control_service}/${target} serves ${current_revision} with surface=${current_surface:-unset}, expected control" >&2
+  current_surface="$(authority_surface "$target" "$current_revision")"
+  if ! is_signup_authority "$current_surface"; then
+    echo "ERROR: ${control_service}/${target} serves ${current_revision} with surface=${current_surface}, expected control (or combined with its bridge)" >&2
     exit 1
   fi
   clean_targets+=("$target")
   original_revisions+=("$current_revision")
+done
+
+# Every revision and traffic change below happens under the production deploy
+# lease, like rollout.sh and staged_traffic.sh, so a deploy cannot ramp over
+# the switch and the switch cannot move traffic under a deploy. The read-only
+# preflight above runs first so a refused fleet never touches the lease; a
+# failure after this point records a blocked lease for an operator to recover.
+release_signup_deploy_mutex() {
+  local status=$?
+  trap '' INT TERM
+  trap - EXIT
+  if [ "${DEPLOY_MUTEX_SCOPE_OWNS_LOCK:-0}" -eq 1 ]; then
+    deploy_mutex_finish "$status" || status=1
+  fi
+  exit "$status"
+}
+trap release_signup_deploy_mutex EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TR_DEPLOY_MUTEX_CLOUD=gcp
+if [ -z "${TR_DEPLOY_MUTEX_OPERATION:-}" ]; then
+  deploy_mutex_acquire >/dev/null
+fi
+deploy_mutex_assert
+# A rollout may have finished between the preflight and the lease.
+for index in "${!clean_targets[@]}"; do
+  if [ "$(serving_revision "${clean_targets[$index]}")" != "${original_revisions[$index]}" ]; then
+    echo "ERROR: ${control_service}/${clean_targets[$index]} changed before the lease was held; rerun" >&2
+    exit 1
+  fi
 done
 
 # Stage every candidate at zero traffic, capture the revision returned by the
@@ -91,10 +145,10 @@ done
 for index in "${!clean_targets[@]}"; do
   target="${clean_targets[$index]}"
   revision="${candidate_revisions[$index]}"
-  candidate_surface="$(revision_env "$target" "$revision" TR_SERVICE_SURFACE)"
+  candidate_surface="$(authority_surface "$target" "$revision")"
   candidate_gate="$(revision_env "$target" "$revision" TR_NEW_SIGNUPS_ENABLED)"
-  if [ "$candidate_surface" != "control" ] || [ "$candidate_gate" != "$desired" ]; then
-    echo "ERROR: staged ${control_service}/${target}/${revision} has surface=${candidate_surface:-unset} signups=${candidate_gate:-unset}" >&2
+  if ! is_signup_authority "$candidate_surface" || [ "$candidate_gate" != "$desired" ]; then
+    echo "ERROR: staged ${control_service}/${target}/${revision} has surface=${candidate_surface} signups=${candidate_gate:-unset}" >&2
     exit 1
   fi
 done
@@ -146,10 +200,10 @@ done
 for index in "${!clean_targets[@]}"; do
   target="${clean_targets[$index]}"
   revision="$(serving_revision "$target")"
-  actual_surface="$(revision_env "$target" "$revision" TR_SERVICE_SURFACE)"
+  actual_surface="$(authority_surface "$target" "$revision")"
   actual_gate="$(revision_env "$target" "$revision" TR_NEW_SIGNUPS_ENABLED)"
-  if [ "$actual_surface" != "control" ] || [ "$actual_gate" != "$desired" ]; then
-    echo "ERROR: ${control_service}/${target}/${revision} verifies surface=${actual_surface:-unset} signups=${actual_gate:-unset}" >&2
+  if ! is_signup_authority "$actual_surface" || [ "$actual_gate" != "$desired" ]; then
+    echo "ERROR: ${control_service}/${target}/${revision} verifies surface=${actual_surface} signups=${actual_gate:-unset}" >&2
     rollback_promoted "$promoted"
     exit 1
   fi
