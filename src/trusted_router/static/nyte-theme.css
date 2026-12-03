@@ -2040,6 +2040,339 @@
   }
 }
 
+/* Guide pages (templates/public/seo_*.html, except /openrouter-alternative):
+   the comparison pages' shorter header with no buttons, the first block
+   unboxed, every body button as a plain link, and one sign-up in the closing
+   band (_compare_kit.closing_band, styled by compare.css). */
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+  padding-bottom: 64px;
+}
+
+:root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+  height: 48px;
+  background-size: 100% 60px;
+}
+
+/* The free-tokens line lives in the closing band, under the page's only
+   orange button. The old notes beside body buttons repeat it. */
+:root main.guide-page > :not(.compare-band) :is(.microcopy, .hero-free-note) {
+  display: none;
+}
+
+/* Buttons in the body read as links, one row per group. The closing band
+   keeps the page's only orange button. */
+:root main.guide-page > :not(.compare-band, .public-hero) .btn {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  box-shadow: none;
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  font: inherit;
+  font-size: 17px;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 4px;
+  cursor: pointer;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) .btn:hover {
+  color: var(--nyte-deep-purple, var(--tr-color-link-base));
+  background: none;
+  text-decoration-thickness: 2px;
+}
+
+:root main.guide-page > :not(.compare-band, .public-hero) :is(p, div):has(> .btn):not(:has(> :not(.btn))) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px 28px;
+}
+
+/* The band spans the guide's content column (compare.css caps it at the
+   comparison pages' 880px reading column). */
+:root main.guide-page > .compare-band {
+  max-width: none;
+  margin-top: 48px;
+}
+
+/* Whatever section comes before the band, the gap above it is the same. */
+:root main.guide-page > :has(+ .compare-band) {
+  margin-bottom: 0;
+}
+
+/* Body polish. One rhythm for every white section: 24px between sections
+   (the main grid's gap), 32px under the header, 28px inside each box, and
+   rules (never boxes) inside a box. */
+:root main.guide-page > .guide-header + section {
+  margin-top: 8px;
+}
+
+/* Panels (link lists, "Put these guides into practice", Questions): the same
+   inset and heading size as the copy boxes beside them. */
+:root main.guide-page > .panel {
+  padding: 28px;
+}
+
+:root main.guide-page > .panel > .panel-head {
+  padding: 0 0 20px;
+}
+
+:root main.guide-page > .panel > .panel-head h2 {
+  margin: 0;
+  font-size: 30px;
+  line-height: 1.12;
+}
+
+:root main.guide-page > .panel > .panel-head > a {
+  flex: none;
+  white-space: nowrap;
+}
+
+:root main.guide-page > .panel > .panel-body {
+  padding: 0;
+}
+
+:root main.guide-page > .panel > .panel-head + .panel-body {
+  padding-top: 20px;
+}
+
+:root main.guide-page > .panel > .panel-body > :first-child {
+  margin-top: 0;
+}
+
+:root main.guide-page > .panel > .panel-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Link lists: rows divided by rules inside the panel, not boxes in a box. */
+:root main.guide-page .link-list {
+  gap: 0;
+}
+
+:root main.guide-page .link-list li {
+  margin: 0;
+  padding: 16px 0;
+  border: 0;
+  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
+  background: none;
+  box-shadow: none;
+}
+
+:root main.guide-page .link-list li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* Link descriptions at the readable fine-print size, in body colour. */
+/* A mid-page sign-up strip reads as one more white box in the row of
+   boxes, with its link on the right. */
+:root main.guide-page > .cta-band {
+  padding: 28px;
+  border: 1px solid var(--nyte-stone, #DEDAD0);
+  background: var(--tr-color-surface, #fff);
+}
+
+:root main.guide-page > .cta-band strong {
+  font-size: 20px;
+}
+
+:root main.guide-page > .cta-band span {
+  font-size: 15px;
+  line-height: 1.45;
+}
+
+:root main.guide-page .link-list li > span {
+  display: block;
+  margin-top: 4px;
+  font-size: 15px;
+  line-height: 1.45;
+  color: var(--tr-color-text, var(--nyte-ink));
+}
+
+:root main.guide-page .link-list li:last-child {
+  padding-bottom: 0;
+}
+
+/* Plain bullet lists in panels sit on the copy's left edge. */
+:root main.guide-page > .panel .panel-body > ul:not(.link-list) {
+  margin: 16px 0;
+  padding-left: 20px;
+}
+
+:root main.guide-page > .panel .panel-body > ul:not(.link-list) li + li {
+  margin-top: 6px;
+}
+
+/* Questions: one rule between questions, room to tap. */
+:root main.guide-page > .faq-panel details {
+  border-top: 1px solid var(--nyte-stone-2, #F1EEE7);
+}
+
+:root main.guide-page > .faq-panel details:first-of-type {
+  border-top: 0;
+}
+
+:root main.guide-page > .faq-panel summary {
+  padding: 14px 0;
+  font-size: 17px;
+}
+
+:root main.guide-page > .faq-panel details:first-of-type > summary {
+  padding-top: 0;
+}
+
+:root main.guide-page > .faq-panel details:last-of-type:not([open]) > summary {
+  padding-bottom: 0;
+}
+
+/* Three-up cards: a white box like its neighbours, columns split by rules. */
+:root main.guide-page > .marketing-grid {
+  border: 1px solid var(--nyte-stone, #DEDAD0);
+  background: var(--tr-color-surface, #fff);
+}
+
+:root main.guide-page > .marketing-grid > .marketing-card {
+  padding: 28px;
+}
+
+/* Inline code in copy stays unboxed (the code standard); a setting name is
+   never split across two lines. */
+:root main.guide-page > section :is(p, li) > code {
+  white-space: nowrap;
+}
+
+:root main.guide-page > section :is(p, li) > code wbr {
+  display: none;
+}
+
+/* Live catalog evidence: heading with its note underneath (not a tall note
+   beside it), one stats row sized to its cells, room around the caption,
+   and the same gap above it as every other section, without loose rules. */
+:root main.guide-page > .seo-evidence {
+  margin-top: 0;
+  padding: 0;
+  border: 0;
+}
+
+:root main.guide-page .seo-evidence-head {
+  display: block;
+}
+
+:root main.guide-page .seo-evidence-head > p {
+  max-width: 760px;
+  margin: 12px 0 0;
+}
+
+/* dashboard.css lays the stats out for six cells; guides show five, which
+   left an empty cell. Wide screens: one row of equal cells. Narrower: the
+   last cell fills the rest of its row. */
+@media (min-width: 1041px) {
+  :root main.guide-page .seo-evidence-stats {
+    grid-template-columns: none;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+  }
+}
+
+@media (max-width: 1040px) {
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 2) {
+    grid-column: span 2;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(3n + 1) {
+    grid-column: span 3;
+  }
+}
+
+:root main.guide-page .seo-evidence-stats strong {
+  white-space: nowrap;
+}
+
+/* The site eyebrow keeps padding from its old pill style, so its bar sat
+   9px in from the text edge. Line it up with the heading below. */
+:root main.guide-page .eyebrow {
+  padding-left: 0;
+}
+
+/* Small print in the evidence block at a readable size. */
+:root main.guide-page .seo-evidence-stats span,
+:root main.guide-page .seo-provider-row > span,
+:root main.guide-page .seo-evidence-foot > span,
+:root main.guide-page .matrix-row > *,
+:root main.guide-page .card-link {
+  font-size: 15px;
+  line-height: 1.4;
+}
+
+:root main.guide-page .provider-identity-copy small {
+  font-size: 15px;
+}
+
+
+:root main.guide-page .seo-evidence .table-note {
+  margin: 24px 0;
+}
+
+:root main.guide-page .seo-evidence-foot {
+  margin-top: 20px;
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header {
+    padding-bottom: 40px;
+  }
+
+  :root[data-brand="nyte"] main > .public-hero.page-header.guide-header::after {
+    height: 32px;
+    background-size: 100% 40px;
+  }
+
+  :root main.guide-page > .compare-band {
+    margin-top: 32px;
+  }
+
+  :root main.guide-page > .panel,
+  :root main.guide-page > .marketing-grid > .marketing-card,
+  :root main.guide-page > .cta-band {
+    padding: 20px;
+  }
+
+  :root main.guide-page > .panel > .panel-head h2 {
+    font-size: 26px;
+  }
+
+  :root main.guide-page .seo-evidence-stats {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  :root main.guide-page .seo-evidence-stats > div {
+    border-right: 1px solid var(--line);
+    border-bottom: 1px solid var(--line);
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:nth-child(2n),
+  :root main.guide-page .seo-evidence-stats > div:last-child {
+    border-right: 0;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  :root main.guide-page .seo-evidence-stats > div:last-child,
+  :root main.guide-page .seo-evidence-stats > div:nth-last-child(2):nth-child(odd) {
+    border-bottom: 0;
+  }
+
+  :root main.guide-page .seo-evidence-stats strong {
+    font-size: 20px;
+  }
+}
+
 /* Model comparison pages: a shorter hero. The Band is half height and the
    bottom padding (which holds the Band) is tighter, so the table starts
    sooner. The hero has no button; the closing band carries Start building. */

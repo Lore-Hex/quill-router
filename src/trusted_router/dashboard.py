@@ -3971,6 +3971,10 @@ def _render_public_page(
             robots_meta=robots_meta,
             faq_items=page.faq_items,
             catalog_evidence=catalog_evidence,
+            # Guide pages share one layout: a header without buttons and the
+            # comparison pages' closing band. /openrouter-alternative keeps its
+            # own hero and buttons.
+            guide_page=page.template.startswith("public/seo_") and page_key != "openrouter-alternative",
             verified_on_label=verified_on_label,
             json_ld_blob=_json_ld_graph(
                 settings,
