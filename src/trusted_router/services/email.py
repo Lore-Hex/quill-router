@@ -26,7 +26,7 @@ from trusted_router.storage import STORE
 
 log = logging.getLogger(__name__)
 
-SenderProfile = Literal["default", "alerts", "notices"]
+SenderProfile = Literal["default", "alerts", "notices", "auth"]
 _SES_TAG_VALUE_RE = re.compile(r"[^A-Za-z0-9_-]+")
 # RFC 5321 path limits. Anything SES or a mail header could read as a
 # display name, a second address, a comment, or a new header line is refused.
@@ -155,8 +155,9 @@ class EmailService:
             },
             "Tags": _message_tags(message),
         }
-        if message.reply_to:
-            kwargs["ReplyToAddresses"] = [message.reply_to]
+        reply_to = _reply_to_for_message(self._settings, message)
+        if reply_to:
+            kwargs["ReplyToAddresses"] = [reply_to]
         # The configuration set wires bounce + complaint events to our SNS
         # topic so the suppression list above stays current. Skip on missing
         # config set so local dev with a half-set-up SES doesn't 400.
@@ -218,9 +219,34 @@ def _sender_for_message(
             settings.ses_notices_from_email,
             settings.ses_notices_configuration_set,
         )
+    if message.sender_profile == "auth":
+        # Verification codes go to addresses a stranger may have typed, so
+        # they bounce far more than other mail. They never borrow the default
+        # sender's identity or configuration set.
+        if not settings.ses_auth_from_email or not settings.ses_auth_configuration_set:
+            return None
+        return (
+            settings.ses_auth_from_name,
+            settings.ses_auth_from_email,
+            settings.ses_auth_configuration_set,
+        )
     if message.sender_profile != "default" or not settings.ses_from_email:
         return None
     return settings.ses_from_name, settings.ses_from_email, settings.ses_configuration_set
+
+
+def _reply_to_for_message(settings: Settings, message: EmailMessage) -> str | None:
+    """The message's own Reply-To, else the support inbox for default-profile mail.
+
+    The default sender's address receives no mail, so a reply to account or
+    form mail without a Reply-To of its own would bounce instead of reaching
+    a person.
+    """
+    if message.reply_to:
+        return message.reply_to
+    if message.sender_profile == "default":
+        return settings.support_email or None
+    return None
 
 
 def _recipient_fingerprint(email: str) -> str:
@@ -260,8 +286,9 @@ def build_verification_email(
             f"Enter it in the signed-in session where you requested it within {ttl_minutes} minutes. "
             "Do not share this code. If you did not request it, ignore this email; nothing has changed."
         ),
-        mail_class="email_verification", acquisition_source=acquisition_source,
-        acquisition_medium=acquisition_medium, acquisition_campaign=acquisition_campaign,
+        mail_class="email_verification", sender_profile="auth",
+        acquisition_source=acquisition_source, acquisition_medium=acquisition_medium,
+        acquisition_campaign=acquisition_campaign,
     )
 
 
@@ -292,6 +319,7 @@ def build_email_in_use_notice(*, to: str, from_name: str = "TrustedRouter") -> E
         text_body=text,
         html_body=html,
         mail_class="email_in_use_notice",
+        sender_profile="auth",
     )
 
 

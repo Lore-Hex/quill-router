@@ -631,8 +631,16 @@ ENV_VARS=(
   "TR_GITHUB_OAUTH_REDIRECT_URL=https://trustedrouter.com/github_oauth_callback"
   "TR_SIWE_DOMAIN=trustedrouter.com"
   "TR_AWS_REGION=us-east-1" # SES region only; hosted compute is GCP-only.
-  "TR_SES_FROM_EMAIL=noreply@trustedrouter.com"
+  # Each sender profile sends from its own authenticated subdomain
+  # (infra/ses_auth.tf, infra/ses_notices.tf), never the bare domain. Account
+  # and form mail carries a Reply-To of TR_SUPPORT_EMAIL; verification codes
+  # and address-in-use notices send from auth, apart from everything else.
+  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
   "TR_SES_FROM_NAME=TrustedRouter"
+  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
   "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
   "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
   "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
@@ -665,8 +673,7 @@ ENV_VARS=(
   "TR_ROUTABLE_API_BASE_URL=https://api.routable.com"
   "TR_CHECKOUT_CARD_FEE_MINIMUM_CENTS=80"
   # /trustedos partner-inquiry form leads. Plain env (an address, not a
-  # secret); without it the handler falls back to TR_SES_FROM_EMAIL, which
-  # is send-only and effectively a black hole.
+  # secret); without it the handler falls back to the enterprise inbox.
   "TR_PARTNER_INQUIRY_EMAIL=joseph@jperla.com"
   # Axiom log shipping. Token comes from Secret Manager via the
   # add_secret_env_if_exists block above; dataset name is plain config.
