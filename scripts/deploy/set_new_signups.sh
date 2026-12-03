@@ -151,11 +151,12 @@ if [ -z "${TR_DEPLOY_MUTEX_OPERATION:-}" ]; then
   if ! deploy_mutex_acquire >/dev/null; then
     cat >&2 <<'MSG'
 ERROR: the production deploy lease is not available, so nothing was changed.
-A running or queued control-plane deploy holds it (deploys copy the live
-signup switch, so the switch must not race one). Options: wait for the deploy
-and rerun; rerun with TR_DEPLOY_WAIT_SECONDS=<seconds> to queue behind it; or,
-in an emergency, cancel the running deploy, recover its lease
-(infra-apply.yml operation=recover), and rerun.
+The coordinator's reason is printed above. Usually a control-plane deploy
+holds or is queued for the lease (deploys copy the live signup switch, so the
+switch must not race one). Options: wait for the deploy and rerun; rerun with
+TR_DEPLOY_WAIT_SECONDS=<seconds> to queue behind every queued deploy; or, in
+an emergency, cancel the running deploy and any queued deploy runs, recover
+the lease (infra-apply.yml operation=recover), and rerun.
 MSG
     exit 1
   fi

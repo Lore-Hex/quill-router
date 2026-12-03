@@ -144,7 +144,8 @@ cannot race a rollout (which copies the live value when it starts). If a
 control-plane deploy holds or is queued for the lease, the command changes
 nothing and says so. Then wait for the deploy, rerun with
 `TR_DEPLOY_WAIT_SECONDS=<seconds>` to queue behind it, or, in an emergency,
-cancel the running deploy, recover its lease
+cancel the running deploy and any queued deploy runs (a waiting deploy takes
+the lease first), recover the lease
 (`gh workflow run infra-apply.yml -f operation=recover -f cloud=gcp
 -f operation_id=<lease op id> -f confirmation=APPLY`), and rerun. A failure
 before the first revision is created releases the lease normally; a failure
