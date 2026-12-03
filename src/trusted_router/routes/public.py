@@ -159,6 +159,7 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
+from trusted_router.provider_reliability import public_failure_label
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
@@ -3128,7 +3129,7 @@ def _unserved_routes_json_body() -> bytes:
                 "samples": route.samples,
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
-                "error_types": list(route.error_types),
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
                 "kind": route.kind,
             }
             for route in routes

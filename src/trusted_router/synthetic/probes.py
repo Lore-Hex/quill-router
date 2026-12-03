@@ -13,10 +13,10 @@ import socket
 import ssl
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import cbor2
@@ -33,7 +33,11 @@ from trusted_router.provider_error_detail import (
     detail_from_error,
     format_error_message,
 )
-from trusted_router.provider_reliability import model_deadlines
+from trusted_router.provider_reliability import (
+    PROVIDER_FUNDING_ERROR_TYPE,
+    is_provider_funding_failure,
+    model_deadlines,
+)
 from trusted_router.regions import choose_region, region_payload
 from trusted_router.security import lookup_hash_api_key
 from trusted_router.storage_models import (
@@ -2374,6 +2378,98 @@ def _rotation_error_type(
     return error_type
 
 
+# The attested gateway's fixed answer when a provider says the upstream account
+# of a prepaid route is out of funds (quill-cloud-proxy cmd/enclave/http_io.go
+# providerFundingUnavailableMessage, #848). The gateway hides the provider's
+# status and words behind an HTTP 503 provider_error, so without this a probe
+# records an ordinary outage and route health pages route-availability when
+# the fix is a recharge. The gateway's refund says provider_funding, but a
+# synthetic refund records no sample.
+_GATEWAY_PROVIDER_FUNDING_MESSAGE = "The provider for this model is temporarily unavailable. Retry later or choose another model."
+
+
+def _is_gateway_masked_error(error: dict[str, Any] | None) -> bool:
+    """Whether an error object has the shape of the gateway's funding mask.
+
+    The gateway's masked body (providerErrorBody) has a null code and param
+    and no metadata. A provider 5xx the gateway passes through always carries
+    the provider's raw body in metadata.raw, so a provider that copies the
+    public message text into its own 503 does not match.
+    """
+    return (
+        error is not None
+        and "metadata" not in error
+        and error.get("code") is None
+        and error.get("param") is None
+    )
+
+
+def _provider_funding_error_type(
+    error_type: str,
+    status: int | None,
+    message: str | None,
+    error: dict[str, Any] | None,
+) -> str:
+    """provider_funding when the answer says the route's provider account is out of funds.
+
+    Two shapes: the gateway's fixed 503 above (exact message and the masked
+    body shape), and a provider's own reply that a gateway passed through (an
+    HTTP 402, or funding wording on another 4xx such as a 429 "Insufficient
+    balance ... Please recharge"). Like the gateway
+    (upstreamerror.FundingExhausted), wording under a 5xx stays an outage.
+    Configured-route probes always run on TrustedRouter's account.
+    _rotation_error_type is left alone: the public provider-check contract
+    mirrors it byte for byte.
+    """
+    if is_router_origin_error(error_type) or status is None:
+        return error_type
+    # Gateway message: providerFundingUnavailableMessage, quill-cloud-proxy cmd/enclave/http_io.go
+    if (
+        status == 503
+        and (message or "").strip() == _GATEWAY_PROVIDER_FUNDING_MESSAGE
+        and _is_gateway_masked_error(error)
+    ):
+        return PROVIDER_FUNDING_ERROR_TYPE
+    if 400 <= status < 500 and is_provider_funding_failure(
+        error_status=status, error_type=error_type, error_message=message,
+    ):
+        return PROVIDER_FUNDING_ERROR_TYPE
+    return error_type
+
+
+class _StreamErrorTap:
+    """Passes a response's bytes to _observe_provider_stream and keeps the
+    first SSE error object among them, the one that stream error came from.
+
+    _observe_provider_stream and _sse_line_error are mirrored byte for byte by
+    the public provider-check contract and keep only an error's type, status
+    and message; _provider_funding_error_type also needs the object's shape.
+    Lines are split and decoded exactly as _observe_provider_stream does.
+    """
+
+    def __init__(self, response: httpx.Response) -> None:
+        self._response = response
+        self.error: dict[str, Any] | None = None
+
+    async def aiter_bytes(self) -> AsyncIterator[bytes]:
+        tail = ""
+        async for chunk in self._response.aiter_bytes():
+            tail += chunk.decode("utf-8", "ignore")
+            *lines, tail = tail.split("\n")
+            self._keep_first_error(lines)
+            yield chunk
+        self._keep_first_error([tail])
+
+    def _keep_first_error(self, lines: list[str]) -> None:
+        for line in lines:
+            if self.error is not None:
+                return
+            payload = _sse_line_payload(line)
+            error = payload.get("error") if payload is not None else None
+            if isinstance(error, dict):
+                self.error = error
+
+
 def _rotation_prompt(provider: str, model: str) -> str:
     if (provider, model) not in INPUT_ONLY_PROVIDER_MODELS:
         return PONG_PROMPT
@@ -2448,12 +2544,16 @@ async def provider_rotation_probe(
                         region=monitor_region,
                         elapsed_ms=_elapsed_ms(started),
                         error_status=error_status,
-                        error_type=error_type,
+                        error_type=_provider_funding_error_type(
+                            error_type, error_status, message, _response_error_object(response),
+                        ),
                         error_message=message,
                         error_detail=_response_error_detail(response),
                     )
+                tap = _StreamErrorTap(response)
                 observation = await _observe_provider_stream(
-                    response,
+                    # _observe_provider_stream reads only aiter_bytes, which the tap has.
+                    cast(httpx.Response, tap),
                     started=started,
                     on_first_token=lambda: request_deadline.reschedule(completion_deadline),
                 )
@@ -2465,7 +2565,7 @@ async def provider_rotation_probe(
                         region=monitor_region,
                         elapsed_ms=observation.elapsed_milliseconds,
                         error_status=status or 502,
-                        error_type=error_type,
+                        error_type=_provider_funding_error_type(error_type, status, message, tap.error),
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )
