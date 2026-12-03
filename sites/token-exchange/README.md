@@ -9,6 +9,11 @@ The global site is **thetokenexchange.com**; New York is **nytokenexchange.com**
 `nytex.com` and `www.nytex.com` temporarily redirect (302) to New York, preserving
 the request path and query string. DNS remains in `exchange-nytex-com`;
 retain the Google verification TXT and certificate authorization CNAME there.
+The ad destination `https://nytex.com/proofofgeography` is an exact-path exception:
+the alias directly serves the NYTE page object and keeps campaign parameters.
+Its embedded map runs on proofofgeography.com so the signed registry, verifier,
+and opt-in latency probes use their original origin. Publish both the extensionless
+and HTML objects before enabling the URL map rule. No other alias path changes.
 New York continues serving from `nytokenexchange.com`; its HTML canonical tags and sitemap URLs use `nytex.com`. This is a search preference, not a guarantee that Google selects the redirecting domain.
 `markets.json` separates the serving `domain`, optional search `canonical_domain`, and `temporary_aliases` from ordinary permanent aliases.
 Its `scope` field records a city, region or global audience. The header market

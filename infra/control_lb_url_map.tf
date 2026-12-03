@@ -196,6 +196,20 @@ resource "google_compute_url_map" "control" {
         }
       }
 
+      # Keep ad clicks on nytex.com. All other alias paths retain their 302.
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york-temporary-aliases" ? [1] : []
+        content {
+          paths   = ["/proofofgeography", "/proofofgeography/", "/proofofgeography.html"]
+          service = local.exchange_bucket
+          route_action {
+            url_rewrite {
+              path_prefix_rewrite = "/proofofgeography"
+            }
+          }
+        }
+      }
+
       dynamic "default_url_redirect" {
         for_each = path_matcher.value.redirect == null ? [] : [path_matcher.value.redirect]
         content {
