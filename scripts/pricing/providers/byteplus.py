@@ -95,6 +95,9 @@ def _table(section: str, columns: int) -> list[list[str]]:
         if not line.startswith("|"):
             continue
         cells = [c.strip().replace("\\-", "-") for c in line.strip()[1:-1].split("|")]
+        # The December tariff wraps individual values for presentation. Never
+        # join text across an interior line break (it may be a second rate).
+        cells = [re.sub(r"^<br>([^<>]+)<br>$", r"\1", c) for c in cells]
         if cells[0].startswith("**Model") or all(c == "---" for c in cells):
             continue
         if len(cells) != columns:
