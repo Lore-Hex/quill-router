@@ -2330,6 +2330,7 @@ def test_azure_observer_executes_single_revision_bounded_http_scaling(
         assert "TR_FEDERATION_" not in mutation_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in mutation_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in mutation_text
         remove_index = mutation.index("--remove-env-vars")
         retired = set(mutation[remove_index + 1 : mutation.index("--min-replicas")])
         assert {
@@ -2472,8 +2473,10 @@ def test_azure_observer_initial_create_is_bounded_too(
         assert "TR_FEDERATION_" not in create_text
         assert "TR_GOOGLE_OAUTH_LOGIN_AVAILABLE=false" in create_text
         assert "TR_GITHUB_OAUTH_LOGIN_AVAILABLE=false" in create_text
+        assert "TR_WALLET_LOGIN_AVAILABLE=false" in create_text
         settings = _settings_from_containerapp_mutation(create)
         assert settings.service_surface == "public"
+        assert settings.wallet_signin_href == "https://trustedrouter.com/?reason=signin"
         assert settings.google_oauth_login_available is False
         assert settings.github_oauth_login_available is False
     else:
@@ -2869,6 +2872,35 @@ def test_azure_canary_fails_closed_if_an_oauth_capability_flag_drifts_true(
         call[:3] == ["az", "containerapp", "show"] and "ingress.fqdn" in " ".join(call)
         for call in run.calls
     )
+
+
+@pytest.mark.parametrize("drifted", ["true", ""])
+def test_azure_canary_fails_closed_unless_the_wallet_button_points_at_the_canonical_site(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    drifted: str,
+) -> None:
+    script = "scripts/deploy/azure_canary_app.sh"
+    fixture = SCRIPT_FIXTURES[script]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        script,
+        replace(
+            fixture,
+            responses=(
+                (r"TR_WALLET_LOGIN_AVAILABLE.*value", drifted),
+                *(response for response in fixture.responses if "WALLET" not in response[0]),
+            ),
+        ),
+    )
+    isolated = DeployScriptHarness(tmp_path / f"azure-canary-wallet-drift-{drifted or 'unset'}")
+
+    run = isolated.run(script, verifier_rc=0)
+
+    assert run.returncode != 0
+    assert "public canary wallet capability verification failed" in run.stderr
+    assert f"wallet={drifted or 'unset'}" in run.stderr
+    assert not any(call[:4] == ["az", "containerapp", "revision", "set-mode"] for call in run.calls)
 
 
 def test_azure_observer_rejects_a_live_legacy_private_env_after_update(

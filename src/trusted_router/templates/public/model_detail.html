@@ -454,6 +454,27 @@ print(response.choices[0].message.content)
 </section>
 {% endif %}
 
+{% if model.id in ('amazon/ergo', 'z-ai/glm-5.4') %}
+<section class="panel" aria-labelledby="model-guides-heading">
+  <div class="panel-head"><h2 id="model-guides-heading">Guides for {{ name }}</h2></div>
+  <div class="panel-body">
+    <ul>
+      <li><a href="/notes/amazon-ergo-vs-glm-5-4">Amazon Ergo vs GLM 5.4 for coding</a></li>
+      <li><a href="/notes/amazon-ergo-api-quickstart">Amazon Ergo API quickstart</a></li>
+      <li><a href="/notes/glm-5-4-api-quickstart">GLM 5.4 API quickstart</a></li>
+      <li><a href="/notes/ergo-glm-5-4-token-pricing">Worked token pricing examples</a></li>
+      <li><a href="/notes/amazon-ergo-bedrock-or-self-host">Ergo on Bedrock, via an API or self-hosted</a></li>
+      <li><a href="/notes/glm-5-4-vision-ui-testing">UI screenshot testing with GLM 5.4</a></li>
+      <li><a href="/notes/glm-5-4-amazon-ergo-million-token-context">Test both million-token context windows</a></li>
+      {% if model.id == 'amazon/ergo' %}
+      <li><a href="/notes/amazon-ergo-maple-private-inference">Call Ergo on Maple’s confidential route</a> · <a href="https://maple.ai/blog/amazon-ergo-guide">Maple’s Amazon Ergo guide</a></li>
+      <li><a href="/notes/amazon-ergo-code-review">Review a pagination bug with Ergo</a></li>
+      <li><a href="/notes/amazon-ergo-release-notes">Draft customer release notes with Ergo</a></li>
+      {% endif %}
+    </ul>
+  </div>
+</section>
+{% endif %}
 {% endblock %}
 
 {% block faq %}
