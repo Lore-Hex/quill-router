@@ -91,10 +91,18 @@ def test_vendored_list_loads_and_carries_local_additions() -> None:
     # Their parents may be unrelated organisations; only the hosts are listed.
     ("someone@malam.or.id", False),
     ("someone@unduhin.my.id", False),
-    # Privacy forwarders people use for real mail are not throwaway.
-    ("alias@anonaddy.me", False),
-    ("alias@simplelogin.co", False),
-    ("alias@33mail.com", False),
+    # The alias forwarders the campaign probed, including per-user subdomains.
+    ("alias@anonaddy.me", True),
+    ("alias@user.anonaddy.com", True),
+    ("alias@addy.io", True),
+    ("alias@simplelogin.co", True),
+    ("alias@aleeas.com", True),
+    ("alias@slmail.me", True),
+    ("alias@user.33mail.com", True),
+    # Forwarders the campaign did not use are not listed.
+    ("alias@mozmail.com", False),
+    ("alias@duck.com", False),
+    ("alias@privaterelay.appleid.com", False),
     ("", False),
     (None, False),
     ("no-at-sign", False),
