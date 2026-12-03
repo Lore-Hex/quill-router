@@ -307,10 +307,17 @@ resource "google_compute_global_forwarding_rule" "gateway_tls" {
 # failed check is a warning on the plan and the apply, not an error. It reads
 # the resource as refreshed, which with the backend set ignored is the live
 # set, and compares group paths, not whole URLs.
+#
+# The try() keeps it a warning. regex() raises when a group is not a regional
+# instance group (a zonal group, a network endpoint group: whatever someone
+# added by hand), and an error in a condition fails the plan of this whole
+# root, which blocks every apply. With try(), such a group is compared as its
+# whole URL: it matches nothing in the map, the condition is false, and the
+# plan warns.
 check "gateway_backends_are_the_gateway_groups" {
   assert {
     condition = (
-      toset([for backend in google_compute_backend_service.gateway.backend : regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group)])
+      toset([for backend in google_compute_backend_service.gateway.backend : try(regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group), backend.group)])
       == toset([for group in values(local.gateway_groups) : "regions/${group.region}/instanceGroups/${group.name}"])
     )
     error_message = "The gateway load balancer's live backends are not the groups of local.gateway_groups (infra/gateway_lb.tf). Terraform ignores the backend set: bring the two together by hand, as that file's header says."

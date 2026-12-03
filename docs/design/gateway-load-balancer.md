@@ -390,6 +390,20 @@ the state it read, so it fails if the rollout changed capacity in between.
 The second half is inferred from the provider's source and the API's
 documentation, not observed.
 
+Two applies get round the rule, and both are made by hand. An apply of
+`infra/` from a checkout older than this change knows neither the rule nor
+the marker: in one update it takes the marker off and sends the backends as
+that checkout writes them, every capacity back at 1. And a replacement of the
+backend service, which only an operator's own plan can carry out, creates it
+again from the map with every backend at capacity 1. CI does neither: it
+applies this root from main only, and its plan guard refuses a replacement.
+The way to avoid both is never to apply `infra/` locally.
+
+The check block cannot fail a plan. A backend that is not a regional instance
+group, such as a zonal group or a network endpoint group added by hand, is a
+difference like any other: the check warns, and every other change of the
+root still applies.
+
 ### The image floor
 
 Step 2 says the cutover waits until the image a rollback would restore reads

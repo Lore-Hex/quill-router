@@ -127,6 +127,25 @@ def backend_check(text: str) -> str:
     return match.group(1)
 
 
+# What the check asserts, as terraform fmt writes it: the live groups equal
+# the map's. Each live group is reduced to its regional path inside try(), so
+# a group of another kind is compared whole and fails the comparison; without
+# the try() it would raise, and an error in a check's condition fails every
+# plan of the root.
+BACKEND_CHECK_CONDITION = [
+    "toset([for backend in google_compute_backend_service.gateway.backend : "
+    'try(regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group), backend.group)])',
+    '== toset([for group in values(local.gateway_groups) : "regions/${group.region}/instanceGroups/${group.name}"])',
+]
+
+
+def backend_check_condition(text: str) -> list[str]:
+    """The lines of the check's one condition, as written."""
+    conditions = re.findall(r"^    condition = \(\n(.*?)^    \)$", backend_check(text), re.MULTILINE | re.DOTALL)
+    assert len(conditions) == 1, "the check has one parenthesised condition"
+    return [line.strip() for line in conditions[0].splitlines()]
+
+
 def health_sources(text: str) -> str:
     rule = resource(text, "google_compute_firewall", "gateway_health")
     match = re.search(r"^\s*source_ranges\s*=\s*(.+)$", rule, re.MULTILINE)
@@ -260,12 +279,22 @@ def test_a_plan_says_when_the_live_backends_are_not_the_map() -> None:
     # check block warns on every plan while the two differ. It reads the
     # resource (refreshed, so live) and not a second lookup, and it compares
     # membership only: capacity is the rollout's.
-    check = backend_check(source())
+    text = source()
+    check = backend_check(text)
     assert len(re.findall(r"^\s*assert \{$", check, re.MULTILINE)) == 1
     assert "for backend in google_compute_backend_service.gateway.backend : " in check
     assert "for group in values(local.gateway_groups) : " in check
     assert not re.search(r"^\s*data ", check, re.MULTILINE)
     assert "capacity_scaler" not in check
+    # The comparison itself: the two sets are EQUAL. A condition that is
+    # always true, or that asks for a difference, would never warn or always
+    # warn. And every regex() is inside a try(): a backend that is not a
+    # regional instance group must make the check warn, not make the plan of
+    # the whole root fail.
+    assert backend_check_condition(text) == BACKEND_CHECK_CONDITION
+    assert check.count("regex(") == check.count("try(regex(") == 1
+    assert len(re.findall(r"^\s*condition\s*=", check, re.MULTILINE)) == 1
+    assert len(re.findall(r"^\s*error_message\s*=", check, re.MULTILINE)) == 1
 
 
 def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
@@ -416,5 +445,18 @@ def test_the_checks_find_what_they_guard_against() -> None:
     assert ignored(on_the_proxy)["google_compute_target_tcp_proxy.gateway"] == ["[proxy_header]"]
     assert capacity_owner(on_the_proxy) == (True, False)
     assert capacity_owner(text.replace(rule, "")) == (True, False)
+    # The check: its comparison turned round or made always true, and a
+    # regex() that can raise again.
+    compared = "      == toset([for group in values(local.gateway_groups)"
+    assert text.count(compared) == 1
+    assert backend_check_condition(text.replace(compared, compared.replace("==", "!="))) != BACKEND_CHECK_CONDITION
+    assert backend_check_condition(text.replace(compared, "      || true || toset([for group in values(local.gateway_groups)")) != BACKEND_CHECK_CONDITION
+    bare = text.replace(
+        'try(regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group), backend.group)',
+        'regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group)',
+    )
+    assert bare != text
+    assert backend_check_condition(bare) != BACKEND_CHECK_CONDITION
+    assert backend_check(bare).count("try(regex(") == 0
     assert capacity_owner(text.replace(" " + CAPACITY_OWNER_MARKER, "")) == (False, True)
     assert capacity_owner(text + f'\nlocals {{\n  second = "x {CAPACITY_OWNER_MARKER}"\n}}\n') == (False, True)

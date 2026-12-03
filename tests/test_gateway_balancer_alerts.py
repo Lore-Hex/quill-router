@@ -107,10 +107,16 @@ def test_a_withdrawal_notifies_only_when_it_lasts() -> None:
     assert re.findall(r"^\s*filter\s*=\s*(.+)$", metric, re.MULTILINE) == ['local.gateway_balancer_filters["withdrawn"]']
     policy = resource(text, "google_monitoring_alert_policy", "gateway_balancer_withdrawn")
     assert "condition_matched_log" not in policy
-    assert (
-        '"metric.type = \\"logging.googleapis.com/user/${google_logging_metric.gateway_balancer_withdrawn.name}\\"",'
-        in policy
-    )
+    # The series it reads: this metric, as the Cloud Run job writes it. A
+    # log-based metric carries the monitored resource of its log entries;
+    # another resource type here would match no series and never fire.
+    filters = re.search(r'^      filter = join\(" AND ", \[\n(.*?)^      \]\)$', policy, re.MULTILINE | re.DOTALL)
+    assert filters is not None
+    assert [line.strip() for line in filters.group(1).splitlines()] == [
+        '"resource.type = \\"cloud_run_job\\"",',
+        '"metric.type = \\"logging.googleapis.com/user/${google_logging_metric.gateway_balancer_withdrawn.name}\\"",',
+    ]
+    assert len(re.findall(r"^\s*condition_threshold \{$", policy, re.MULTILINE)) == 1
     # More than three of the five passes the job makes in ten minutes: one
     # failed read of the balancer's state withdraws a single pass and is not
     # this.
@@ -120,6 +126,17 @@ def test_a_withdrawal_notifies_only_when_it_lasts() -> None:
     assert re.search(r'^\s*per_series_aligner\s*=\s*"ALIGN_SUM"$', policy, re.MULTILINE)
     assert re.search(r'^\s*cross_series_reducer\s*=\s*"REDUCE_SUM"$', policy, re.MULTILINE)
     assert re.search(r'^\s*severity\s*=\s*"WARNING"$', policy, re.MULTILINE)
+    # It fires on the first ten-minute sum over the threshold: the window is
+    # the wait, so no further duration is asked for.
+    assert re.findall(r'^\s*duration\s*=\s*"(\d+)s"$', policy, re.MULTILINE) == ["0"]
+    assert re.search(r"trigger \{\n\s*count = 1\n\s*\}", policy)
+    # It is on (the provider's default, so nothing switches it off) and it
+    # reaches someone.
+    assert "enabled" not in policy
+    assert re.findall(r"^\s*notification_channels\s*=\s*(.+)$", policy, re.MULTILINE) == [
+        "[data.google_monitoring_notification_channel.security_alerts.name]"
+    ]
+    assert re.search(r'alert_strategy \{\n\s*auto_close = "1800s"\n\s*\}', policy)
 
 
 def test_the_file_declares_these_three_and_names_no_address() -> None:
