@@ -4713,6 +4713,21 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "the cerebras PROVIDER jurisdiction, not as a model origin."
         ),
     ),
+    "coralbricks": ModelOrigin(
+        country=None,
+        lab_name="Coral Bricks (serving namespace)",
+        source_url="https://www.coralbricks.ai/models",
+        note=(
+            "Not a creator prefix: the coralbricks ingest namespaces Coral "
+            "Bricks' unqualified upstream ids under its own slug. Checked "
+            "coralbricks.ai and its models page on 2026-12-03: the ids are "
+            "Value, Standard and Fast serving tiers of DeepSeek V4.1 Flash "
+            "and a Value tier of Amazon Ergo 1.0, and Coral Bricks claims no "
+            "training or fine-tuning of them. Origin varies per model and is "
+            "read from those labs' rows. Coral Bricks AI Inc.'s US home is "
+            "the coralbricks PROVIDER jurisdiction, not a model origin."
+        ),
+    ),
     **{
         slug: ModelOrigin(
             country=None,
