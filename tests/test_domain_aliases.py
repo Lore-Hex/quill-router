@@ -313,7 +313,13 @@ def test_status_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient
         assert found is not None, (host, path, response.status_code)
         return found
 
-    for host, path in ((f"status.{domain}", "/"), (f"status.{domain}", "/healthz")):
+    status_host = f"status.{domain}"
+    for host, path in (
+        (status_host, "/"),
+        (status_host, "/status"),
+        (status_host, "/status/history"),
+        (status_host, "/healthz"),
+    ):
         dialog = modal(host, path)
         assert dialog.select_one("[data-action=\"metamask-signin\"]") is None, (host, path)
         assert [a["href"] for a in dialog.select("a.signin-metamask")] == [

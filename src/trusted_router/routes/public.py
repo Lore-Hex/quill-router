@@ -3226,7 +3226,11 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
-        wallet_signin_href=settings.wallet_signin_href,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
