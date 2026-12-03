@@ -21,11 +21,15 @@ from typing import Any
 import httpx
 import pytest
 
+from trusted_router.config import Settings
+from trusted_router.dashboard import public_leaderboard_html
 from trusted_router.provider_reliability import FailureOwner, classify_provider_failure
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_models import ProviderBenchmarkSample
+from trusted_router.synthetic.leaderboard import aggregate_leaderboard
 from trusted_router.synthetic.probes import SyntheticTarget, provider_rotation_probe
 from trusted_router.synthetic.route_health import (
+    UnservedRoute,
     evaluate_route_health,
     evaluate_unserved_routes,
     report_route_health,
@@ -239,3 +243,46 @@ async def test_a_dry_account_is_not_held_one_route_at_a_time() -> None:
         _Store(samples + sibling + [served]), routes=routes,
     )
     assert ((held.provider, held.model), held.kind) == (ROUTE, "unavailable")
+
+
+@pytest.mark.asyncio
+async def test_public_leaderboard_never_says_funding() -> None:
+    # Saying "provider_funding" publicly announces that one of TR's provider
+    # accounts ran dry. The public page and its JSON show a neutral
+    # account-side label; the stored sample keeps the internal type.
+    probe = await _probe(_json(503, GATEWAY_FUNDING_503))
+    legacy = [
+        dataclasses.replace(probe, id="legacy-quota", error_type="insufficient_quota",
+                            error_status=429),
+        dataclasses.replace(probe, id="legacy-402", error_type=None, error_status=402),
+    ]
+    assert probe.error_type == "provider_funding"
+
+    snapshot = aggregate_leaderboard([probe, *legacy])
+    snapshot["generated_at"] = "2026-12-02T00:00:00Z"
+    html = public_leaderboard_html(Settings(environment="test"), snapshot)
+
+    assert "funding" not in json.dumps(snapshot).lower()
+    assert "funding" not in html.lower()
+    for row in (*snapshot["models"], *snapshot["providers"]):
+        assert row["excluded_reasons"] == {"trustedrouter_account_config": 3}
+        assert row["top_excluded"] == "trustedrouter_account_config"
+    assert "trustedrouter_account_config: 3" in html
+
+
+def test_public_unserved_routes_json_never_says_funding(monkeypatch: pytest.MonkeyPatch) -> None:
+    from trusted_router.routes import public
+    from trusted_router.synthetic import route_health
+
+    held = UnservedRoute(
+        *ROUTE, samples=8, first_failure_at="2026-12-02T00:00:00Z",
+        last_failure_at="2026-12-02T07:00:00Z",
+        error_types=("provider_error", "provider_funding"), kind="unavailable",
+    )
+    monkeypatch.setattr(route_health, "evaluate_unserved_routes", lambda *a, **k: [held])
+
+    body = public._unserved_routes_json_body()
+
+    assert b"funding" not in body.lower()
+    [route] = json.loads(body)["routes"]
+    assert route["error_types"] == ["provider_error", "trustedrouter_account_config"]

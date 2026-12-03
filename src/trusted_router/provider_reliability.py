@@ -94,6 +94,11 @@ _ACCOUNT_FUNDING_TYPES = frozenset(
         PROVIDER_FUNDING_ERROR_TYPE,
     }
 )
+# What public surfaces (the leaderboard, /route-health/unserved.json) show for
+# a failure of TrustedRouter's own provider account. The internal funding
+# types would tell the world one of TR's provider accounts ran dry; stored
+# samples, alerts and operator logs keep them.
+PUBLIC_ACCOUNT_FAILURE_LABEL = "trustedrouter_account_config"
 _ACCOUNT_QUOTA_MARKERS = (
     "account quota",
     "billing quota",
@@ -129,6 +134,14 @@ _CONFIG_TYPES = frozenset(
 )
 _TIMEOUT_MARKERS = ("timeout", "timed_out", "deadline", "readtimeout", "connecttimeout")
 _STREAM_MARKERS = ("empty_stream", "stream_error", "stream_interrupted", "incomplete_stream")
+
+
+def public_failure_label(label: str) -> str:
+    """The failure reason a public surface shows for an internal label."""
+    kind = label.strip().casefold()
+    if kind in _ACCOUNT_FUNDING_TYPES or kind == "http_402":
+        return PUBLIC_ACCOUNT_FAILURE_LABEL
+    return label
 
 
 def is_provider_funding_failure(

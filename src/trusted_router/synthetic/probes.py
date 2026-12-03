@@ -2385,10 +2385,7 @@ def _rotation_error_type(
 # probes recorded an ordinary outage and route health paged route-availability
 # for zai and abliterate (2026-12-02) when the fix was a recharge. Its refund
 # says provider_funding, but a synthetic refund records no sample.
-_GATEWAY_PROVIDER_FUNDING_MESSAGE = (
-    "The provider for this model is temporarily unavailable. "
-    "Retry later or choose another model."
-)
+_GATEWAY_PROVIDER_FUNDING_MESSAGE = "The provider for this model is temporarily unavailable. Retry later or choose another model."
 
 
 def _provider_funding_error_type(error_type: str, status: int | None, message: str | None) -> str:
@@ -2404,6 +2401,7 @@ def _provider_funding_error_type(error_type: str, status: int | None, message: s
     """
     if is_router_origin_error(error_type) or status is None:
         return error_type
+    # Gateway message: providerFundingUnavailableMessage, quill-cloud-proxy cmd/enclave/http_io.go
     if status == 503 and (message or "").strip() == _GATEWAY_PROVIDER_FUNDING_MESSAGE:
         return PROVIDER_FUNDING_ERROR_TYPE
     if 400 <= status < 500 and is_provider_funding_failure(
