@@ -630,30 +630,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,

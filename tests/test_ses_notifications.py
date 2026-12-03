@@ -314,8 +314,11 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
             aws_access_key_id="AKIA_TEST",
             aws_secret_access_key="secret",  # noqa: S106 - test fixture secret.
             aws_region="us-west-2",
-            ses_from_email="noreply@example.com",
-            ses_from_name="TrustedRouter Test",
+            ses_from_email="hello@account.example.com",
+            ses_from_name="TrustedRouter Account Test",
+            ses_auth_from_email="verify@auth.example.com",
+            ses_auth_from_name="TrustedRouter Test",
+            ses_auth_configuration_set="example-auth",
         )
     )
 
@@ -334,7 +337,8 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
     # name, the recipient in the To line, the right subject, and the message
     # body to actually carry the verification code. Don't lock in the literal
     # boto3 kwarg shape — that would re-fail every time AWS adds a parameter.
-    assert call["Source"] == "TrustedRouter Test <noreply@example.com>"
+    # Verification codes leave from the auth sender, never the default one.
+    assert call["Source"] == "TrustedRouter Test <verify@auth.example.com>"
     assert call["Destination"]["ToAddresses"] == ["user@example.com"]
     assert call["Message"]["Subject"]["Data"] == "Your TrustedRouter Test email verification code"
     body = call["Message"]["Body"]["Text"]["Data"]
@@ -342,10 +346,11 @@ def test_email_service_sends_expected_ses_payload(monkeypatch) -> None:
     assert "http" not in body and "Html" not in call["Message"]["Body"]
     # Routes the send through the configuration set so SES emits bounce +
     # complaint events to the SNS topic our /internal/ses/notifications owns.
-    assert call.get("ConfigurationSetName") == "trustedrouter-default"
+    assert call.get("ConfigurationSetName") == "example-auth"
+    assert "ReplyToAddresses" not in call
     assert {tag["Name"]: tag["Value"] for tag in call["Tags"]} == {
         "mail_class": "email_verification",
-        "sender_profile": "default",
+        "sender_profile": "auth",
     }
 
 

@@ -939,11 +939,23 @@ class Settings(BaseSettings):
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None
     aws_region: str = "us-east-1"
+    # The default sender profile: account and form mail. Production sends it
+    # from the account.trustedrouter.com subdomain (infra/ses_auth.tf), never
+    # the bare domain; a message without its own Reply-To gets support_email,
+    # because this address receives no mail.
     ses_from_email: str | None = None
     ses_from_name: str = "TrustedRouter"
     # Configuration set used on every SendEmail call so SES emits bounce +
     # complaint events to our SNS topic (subscribed at /internal/ses/notifications).
-    ses_configuration_set: str | None = "trustedrouter-default"
+    ses_configuration_set: str | None = "trustedrouter-account"
+    # Email verification codes and address-in-use notices: the only mail sent
+    # to addresses a stranger chose, and the mail that bounces most. They send
+    # from their own authenticated subdomain and configuration set so their
+    # bounces never weigh on account mail, and like alerts and notices they
+    # never fall back to the default sender.
+    ses_auth_from_email: str | None = "verify@auth.trustedrouter.com"
+    ses_auth_from_name: str = "TrustedRouter"
+    ses_auth_configuration_set: str | None = "trustedrouter-auth"
     # Operational alerts use a dedicated authenticated subdomain and
     # configuration set. This keeps their mailbox-domain reputation and
     # telemetry distinct from sign-in and support mail. EmailService refuses
@@ -959,7 +971,7 @@ class Settings(BaseSettings):
     ses_notices_from_name: str = "TrustedRouter"
     ses_notices_configuration_set: str | None = "trustedrouter-notices"
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
-    # Falls back to ses_from_email when unset so the lead never silently drops.
+    # Falls back to the enterprise inbox when unset so the lead never drops.
     partner_inquiry_email: str | None = None
     # Durable post-signup activation reminders. Zero keeps the in-process
     # worker disabled in local/test environments. Production runs one bounded
@@ -3042,6 +3054,9 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "ses_notices_from_email",
     "ses_notices_from_name",
     "ses_notices_configuration_set",
+    "ses_auth_from_email",
+    "ses_auth_from_name",
+    "ses_auth_configuration_set",
     "attribution_cookie_key",
     "attribution_cookie_secret",
     "internal_gateway_token",
