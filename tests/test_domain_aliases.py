@@ -203,7 +203,8 @@ def test_trust_host_sends_sign_in_and_site_paths_to_its_apex(
         "/",
         "/trust",
         "/trust/gcp-release.json",
-        "/trust/accepted-image-digests-gcp.txt",
+        "/trust/image-digest-gcp.txt",
+        "/trust/control-plane.json",
         "/status.json",
         "/v1/models/picker",
         "/robots.txt",
@@ -215,8 +216,7 @@ def test_trust_host_keeps_serving_the_trust_page_and_its_records(
 ) -> None:
     response = client.get(path, headers={"host": "trust.allyrouter.com"}, follow_redirects=False)
 
-    assert response.status_code != 308, path
-    assert response.status_code < 500, path
+    assert response.status_code == 200, path
 
 
 def test_trust_host_redirect_runs_on_control_where_the_balancer_sends_auth() -> None:
@@ -257,9 +257,55 @@ def test_trust_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient,
     assert on_apex.select("a.signin-metamask") == []
 
 
+def test_trust_host_not_found_page_also_signs_in_on_the_apex(client: TestClient) -> None:
+    # Allowlisted paths that do not exist (an unknown /trust/* record) 404 on
+    # the trust host itself; that page carries the same sign-in dialog.
+    from bs4 import BeautifulSoup
+
+    missing = client.get(
+        "/trust/no-such-record.txt",
+        headers={"host": "trust.allyrouter.com", "accept": "text/html"},
+    )
+    apex_missing = client.get(
+        "/no-such-page",
+        headers={"host": "allyrouter.com", "accept": "text/html"},
+    )
+
+    assert missing.status_code == 404
+    modal = BeautifulSoup(missing.text, "html.parser").select_one("#signinModal")
+    assert modal is not None
+    assert modal.select_one("[data-action=\"metamask-signin\"]") is None
+    assert [a["href"] for a in modal.select("a.signin-metamask")] == [
+        "https://allyrouter.com/?reason=signin"
+    ]
+    assert apex_missing.status_code == 404
+    assert "data-action=\"metamask-signin\"" in apex_missing.text
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("uptimerouter.com", "uptimerouter.com"),
+        ("trust.uptimerouter.com", None),
+        ("status.uptimerouter.com", None),
+        ("www.uptimerouter.com", None),
+    ],
+)
+def test_oauth_domain_is_apex_only_even_for_hosts_that_map_to_an_alias(
+    host: str, expected: str | None
+) -> None:
+    # The middleware redirects www/status/trust before OAuth runs; this pins
+    # the apex-only check itself so it never adopts the alias mapping.
+    from trusted_router.routes.oauth import _request_oauth_domain
+
+    assert _request_oauth_domain(_request(host), Settings(environment="test")) == expected
+
+
 def test_everything_the_trust_page_loads_stays_on_the_trust_host(client: TestClient) -> None:
-    # A stylesheet, script or script fetch that the redirect sent to the apex
-    # would break the trust page, so each one must be a trust-host path.
+    # A stylesheet, script, preload or string-literal fetch/sendBeacon target
+    # that the redirect sent to the apex would break the trust page, so each
+    # must be a trust-host path. (The SIWE POSTs are covered by the MetaMask
+    # tests: the trust host renders a link there instead.)
     import re
     from pathlib import Path
 

@@ -130,6 +130,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    trust_host_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -1188,7 +1189,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return 200 if status in {"live", "embedded"} else 503
 
     async def trust_page_response(
-        *, public_domain: str, api_base_url: str, on_trust_host: bool = False
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
     ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
@@ -1218,7 +1219,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
-                signin_origin=f"https://{public_domain}" if on_trust_host else None,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1371,7 +1372,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
             return await trust_page_response(
-                public_domain=domain, api_base_url=api_base_url, on_trust_host=True
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=trust_host_signin_origin(settings, hostname),
             )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
@@ -1402,7 +1405,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
-            on_trust_host=is_trust_hostname(settings, request_hostname(request)),
+            signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
         )
 
     @public_html_route("/compare/openrouter")
