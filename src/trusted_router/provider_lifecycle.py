@@ -2724,7 +2724,7 @@ def provider_pricing_schedule(
     """Public timing metadata for a provider's variable token pricing."""
     effective_at = _effective_time(at)
 
-    if (provider_slug, model_id) == ("scaledown", "scaledown/toolcall"):
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return {
             "kind": "limited_time_discount", "timezone": "America/Los_Angeles",
             "starts_at": SCALEDOWN_TOOLCALL_PROMOTION_START_AT.isoformat().replace("+00:00", "Z"),
@@ -2847,7 +2847,7 @@ def provider_price_microdollars(
     early and makes the exact advertised transition deterministic.
     """
     effective_at = _effective_time(at)
-    if (provider_slug, model_id) == ("scaledown", "scaledown/toolcall"):
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
         return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":
         return (
