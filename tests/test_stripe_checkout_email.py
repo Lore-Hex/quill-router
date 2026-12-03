@@ -307,18 +307,28 @@ def test_payment_method_setup_leaves_out_an_unusable_email(stripe_http, email):
     assert "email" not in stripe_http.sent("/v1/customers")
 
 
-def test_payment_method_setup_maps_stripe_email_rejection_to_400(stripe_http):
+@pytest.mark.parametrize("param,code", [
+    ("email", "email_invalid"),
+    ("email", None),
+    (None, "email_invalid"),
+    (None, None),
+])
+def test_payment_method_setup_maps_stripe_email_rejection_to_400(stripe_http, param, code):
     address = "buyer@example.com"
-    stripe_http.responses["/v1/customers"] = (400, email_rejection(address, "email"))
+    stripe_http.responses["/v1/customers"] = (400, email_rejection(address, param, code))
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
         response = _payment_method_setup(client, address)
+    assert stripe_http.sent("/v1/customers")["email"] == [address]
     _assert_clean_email_refusal(response, address)
 
 
-def test_payment_method_setup_configuration_error_still_500(stripe_http):
-    stripe_http.responses["/v1/customers"] = (
-        400, stripe_error_body("Invalid string", "metadata[workspace_id]", None),
-    )
+@pytest.mark.parametrize("message,param,code", [
+    ("Invalid string", "metadata[workspace_id]", None),
+    ("No such tax rate: 'txr_gone'", "tax_rate", "resource_missing"),
+    ("Received unknown parameter: email", "email", "parameter_unknown"),
+])
+def test_payment_method_setup_configuration_error_still_500(stripe_http, message, param, code):
+    stripe_http.responses["/v1/customers"] = (400, stripe_error_body(message, param, code))
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
         response = _payment_method_setup(client, "buyer@example.com")
     assert response.status_code == 500, response.text

@@ -40,9 +40,12 @@ def _stripe_prefill_email(account_email: str | None) -> str | None:
     payer only types an email at Stripe. A usable address is passed through
     unchanged.
 
-    A disposable-domain address is deliberately still sent. Stripe accepts it,
-    Radar scores it as a risk signal, and a fraud report blocks the account's
-    own address instead of whatever the payer would type.
+    A disposable-domain address is deliberately still sent. Where Stripe
+    accepts it, Radar scores it as a risk signal and a fraud report blocks the
+    account's own address instead of whatever the payer would type. Stripe
+    refuses some well-formed disposable addresses outright; those get the 400
+    below, so such an account cannot reach a Checkout page by having the
+    address left out.
     """
     if not account_email:
         return None
