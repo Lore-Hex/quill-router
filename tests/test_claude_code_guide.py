@@ -267,7 +267,7 @@ def test_copy_and_links(client: TestClient) -> None:
         assert phrase not in text
     assert not re.search(r"\b\d+(?:\.\d+)?\s*(?:ms|milliseconds?|seconds?|tokens/s)\b", text)
     assert "5.5% fee" in text
-    assert soup.h1.get_text() == "Claude Code router with TrustedRouter: API key and setup"
+    assert soup.h1.get_text() == "Use Claude Code through TrustedRouter"
     for link in ("/docs/opencode", "/docs/spend-controls", "/docs/prompt-caching", "/who-can-see-your-data"):
         assert soup.select_one(f'.content-document a[href="{link}"]')
     assert [h.get_text() for h in soup.select(".content-document h2")] == [

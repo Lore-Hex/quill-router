@@ -1603,10 +1603,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "docs/claude-code": PublicPage(
         template="public/claude_code_docs.html",
-        title="Claude Code router with TrustedRouter: API key and setup",
+        title="Use Claude Code through TrustedRouter",
         description=(
-            "Use TrustedRouter as your Claude Code router: one API key, Claude models from multiple providers "
-            "and per-key spend caps, set up with two environment variables."
+            "Keep the same Claude Code with one TrustedRouter key, Claude models from multiple providers, "
+            "and per-key spend caps. Connect through the Anthropic Messages API with two environment variables."
         ),
         faq_items=(
             ("How do I point Claude Code at a gateway, proxy or router?",
@@ -5772,7 +5772,7 @@ def llms_txt(settings: Settings) -> str:
 def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
-        f"- [Claude Code router with TrustedRouter: API key and setup](https://{domain}/docs/claude-code): "
+        f"- [Use Claude Code through TrustedRouter](https://{domain}/docs/claude-code): "
         "ANTHROPIC_BASE_URL, Claude model prices, session costs and per-key spend limits.",
         f"- [Use OpenCode with TrustedRouter](https://{domain}/docs/opencode): "
         "API key setup, model selectors, DeepSeek configuration, and OpenRouter setup comparison.",
