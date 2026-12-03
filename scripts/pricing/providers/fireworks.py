@@ -67,6 +67,7 @@ EXPECTED_MODELS = [
 ]
 
 _DISPLAY_NAMES = {
+    "deepseek/deepseek-v4-1-flash-1017-ultrafast": "DeepSeek V4.1 Flash 1017 Ultra-fast",
     "deepseek/deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731",
     "deepseek/deepseek-v4-pro": "DeepSeek V4 Pro",
     "deepseek/deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
@@ -96,6 +97,7 @@ _DISPLAY_NAMES = {
 }
 
 _NATIVE_TO_CANONICAL = {
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "accounts/fireworks/models/kimi-k3": "moonshotai/kimi-k3",
     "accounts/fireworks/models/kimi-k2p6": "moonshotai/kimi-k2.6",
     "accounts/fireworks/models/kimi-k2p7-code": "moonshotai/kimi-k2.7-code",
@@ -140,6 +142,7 @@ UPSTREAM_ID_MAP = {canonical: native for native, canonical in _NATIVE_TO_CANONIC
 VERIFIED_PRICED_LAUNCH_MODELS = frozenset({"moonshotai/kimi-k3"})
 _VISION_MODEL_IDS = frozenset(
     {
+        "deepseek/deepseek-v4-1-flash-1017-ultrafast",
         "moonshotai/kimi-k3",
         "moonshotai/kimi-k3-fast",
         "qwen/qwen3.8-max",
