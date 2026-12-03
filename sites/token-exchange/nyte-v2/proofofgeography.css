@@ -1,0 +1,13 @@
+.pog-heading, .pog-about { padding: 12px var(--gutter); }
+.pog-heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 24px; }
+.pog-heading h1 { font: 600 1.125rem/1.3 system-ui, sans-serif; letter-spacing: 0; margin: 0; }
+.pog-heading nav { display: flex; flex-wrap: wrap; gap: 0 20px; }
+.pog-heading a, .pog-about a { color: inherit; text-decoration: underline; text-underline-offset: .2em; }
+.pog-heading a { padding: 6px 0; font-size: .9375rem; }
+.pog-map { display: block; border: 0; width: 100%; height: calc(100vh - var(--header) - 56px); height: calc(100dvh - var(--header) - 56px); min-height: 400px; background: #050914; }
+.pog-about { margin: 28px 0; }
+.pog-about h2 { font-size: 1.5rem; }
+.pog-about p { max-width: 68ch; margin-top: .75rem; }
+@media (max-width: 600px) {
+  .pog-map { height: calc(100dvh - var(--header) - 84px); }
+}
