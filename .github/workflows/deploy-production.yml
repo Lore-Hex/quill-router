@@ -747,17 +747,18 @@ jobs:
             exit 1
           fi
           echo "us-central1 ramp baseline: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}"
-          # Name first, then the generation label: an operator-named
-          # revision (--revision-suffix) has no ordinal in its name.
-          source scripts/deploy/_revision_ordinal.sh
-          current_ordinal="$(revision_ordinal "${current_revision}" us-central1)"
-          new_ordinal="$(revision_ordinal "${NEW_REVISION}" us-central1)"
           if [ "${current_revision}" != "${SNAPSHOT_REVISION}" ] && \
              [ "${current_revision}" != "${NEW_REVISION}" ]; then
             echo "::warning::us-central1 operator intervention: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}; traffic untouched"
             echo "action=held" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Name first, then the generation label: an operator-named
+          # revision (--revision-suffix) has no ordinal in its name. Only a
+          # ramp needs the order, so a hold above never depends on it.
+          source scripts/deploy/_revision_ordinal.sh
+          current_ordinal="$(revision_ordinal "${current_revision}" us-central1)"
+          new_ordinal="$(revision_ordinal "${NEW_REVISION}" us-central1)"
           if [ "${new_ordinal}" -lt "${current_ordinal}" ]; then
             echo "::error::us-central1 ramp refused: new revision ${NEW_REVISION} is older than current serving revision ${current_revision}"
             exit 1

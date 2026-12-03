@@ -20,6 +20,9 @@ def _write_harness(
     surface: str = "control",
     bridge: str = "",
     lease_refused: bool = False,
+    lease_assert_fails: bool = False,
+    template_image: str = "img-serving",
+    candidate_image: str = "",
 ) -> tuple[Path, Path]:
     deploy = tmp_path / "deploy"
     deploy.mkdir()
@@ -38,7 +41,11 @@ import sys
 command = sys.argv[1]
 with open(os.environ["FAKE_GCLOUD_LOG"], "a", encoding="utf-8") as log:
     outcome = os.environ.get("TR_DEPLOY_OUTCOME", "")
-    log.write(f"lease {command} {outcome}".rstrip() + "\n")
+    component = os.environ.get("TR_DEPLOY_COMPONENT", "")
+    log.write(f"lease {command} {component} {outcome}".rstrip() + "\n")
+if command == "assert" and os.environ.get("FAKE_LEASE_ASSERT_FAILS") == "1":
+    print("lease fence lost", file=sys.stderr)
+    sys.exit(1)
 if command == "acquire":
     if os.environ.get("FAKE_LEASE_REFUSED") == "1":
         print("gcp/control-plane is blocked; recover it before any other gcp rollout", file=sys.stderr)
@@ -68,7 +75,9 @@ state="$FAKE_GCLOUD_STATE/$region"
 mkdir -p "$state"
 if [ "$1 $2 $3" = "run services describe" ]; then
   revision="$(cat "$state/serving" 2>/dev/null || printf 'trusted-router-old')"
-  printf '{"status":{"traffic":[{"percent":100,"revisionName":"%s"}]}}\n' "$revision"
+  # The template a `services update` builds from: the serving config unless a
+  # staged or rejected deploy left another image there.
+  printf '{"spec":{"template":{"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}},"status":{"traffic":[{"percent":100,"revisionName":"%s"}]}}\n' "${FAKE_TEMPLATE_IMAGE:-img-serving}" "${FAKE_SURFACE:-control}" "${FAKE_BRIDGE:-}" "$revision"
 elif [ "$1 $2 $3" = "run revisions describe" ]; then
   revision="$4"
   surface="${FAKE_SURFACE:-control}"
@@ -79,7 +88,11 @@ elif [ "$1 $2 $3" = "run revisions describe" ]; then
     surface=public
   fi
   gate="$(cat "$state/gate" 2>/dev/null || printf true)"
-  printf '{"spec":{"containers":[{"env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}\n' "$surface" "$gate" "${FAKE_BRIDGE:-}"
+  image=img-serving
+  if [ "$revision" != trusted-router-old ]; then
+    image="$(cat "$state/candidate_image" 2>/dev/null || printf img-serving)"
+  fi
+  printf '{"spec":{"containers":[{"image":"%s","env":[{"name":"TR_SERVICE_SURFACE","value":"%s"},{"name":"TR_NEW_SIGNUPS_ENABLED","value":"%s"},{"name":"TR_ALLOW_DEPLOYED_COMBINED_SURFACE","value":"%s"}]}]}}\n' "$image" "$surface" "$gate" "${FAKE_BRIDGE:-}"
 elif [ "$1 $2 $3" = "run services update" ]; then
   suffix="" desired=""
   probe="${FAKE_INHERITED_PROBE}"
@@ -105,6 +118,7 @@ print(json.dumps(probe))
     previous="$arg"
   done
   revision="trusted-router-${suffix}"
+  printf '%s\n' "${FAKE_CANDIDATE_IMAGE:-${FAKE_TEMPLATE_IMAGE:-img-serving}}" >"$state/candidate_image"
   printf '%s\n' "$desired" >"$state/gate"
   printf '%s\n' "$probe" >"$state/probe"
   printf '%s\n' "$revision"
@@ -174,6 +188,9 @@ else:
                 "FAKE_SURFACE": surface,
                 "FAKE_BRIDGE": bridge,
                 "FAKE_LEASE_REFUSED": "1" if lease_refused else "0",
+                "FAKE_LEASE_ASSERT_FAILS": "1" if lease_assert_fails else "0",
+                "FAKE_TEMPLATE_IMAGE": template_image,
+                "FAKE_CANDIDATE_IMAGE": candidate_image,
             }
         ),
         encoding="utf-8",
@@ -293,13 +310,13 @@ def test_signup_operator_mutates_only_under_the_deploy_lease(tmp_path: Path) -> 
 
     assert result.returncode == 0, result.stderr
     calls = _calls(tmp_path)
-    acquire = calls.index("lease acquire")
+    acquire = calls.index("lease acquire control-plane")
     first_mutation = min(
         index for index, call in enumerate(calls) if call.startswith("run services update")
     )
     assert acquire < first_mutation
-    assert calls[-1] == "lease release success"
-    assert calls.count("lease acquire") == 1
+    assert calls[-1] == "lease release control-plane success"
+    assert calls.count("lease acquire control-plane") == 1
 
 
 def test_signup_operator_refused_lease_changes_nothing(tmp_path: Path) -> None:
@@ -309,6 +326,9 @@ def test_signup_operator_refused_lease_changes_nothing(tmp_path: Path) -> None:
 
     assert result.returncode != 0
     assert "blocked" in result.stderr
+    # The operator is told the way out instead of a bare refusal.
+    assert "TR_DEPLOY_WAIT_SECONDS" in result.stderr
+    assert "operation=recover" in result.stderr
     calls = _calls(tmp_path)
     assert not any(call.startswith("run services update") for call in calls)
     assert not any(call.startswith("lease release") for call in calls)
@@ -342,3 +362,61 @@ def test_signup_operator_refuses_combined_without_its_bridge(tmp_path: Path) -> 
     assert result.returncode != 0
     assert "surface=combined-without-bridge" in result.stderr
     assert not any(call.startswith("run services update") for call in _calls(tmp_path))
+
+
+def test_signup_operator_refuses_a_template_ahead_of_the_serving_revision(tmp_path: Path) -> None:
+    # After a rejected deploy the template keeps that deploy's image, and
+    # `services update` builds from the template: this switch would promote
+    # the rejected image to 100% everywhere with no canary.
+    script, env_file = _write_harness(tmp_path, template_image="img-rejected")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "template differs from serving" in result.stderr
+    calls = _calls(tmp_path)
+    assert not any(call.startswith("run services update") for call in calls)
+    assert not any(call.startswith("lease ") for call in calls)
+
+
+def test_signup_operator_never_promotes_a_candidate_unlike_the_serving_revision(
+    tmp_path: Path,
+) -> None:
+    # A deploy that staged between the preflight and the update would make
+    # the candidate differ; it is refused before any traffic moves.
+    script, env_file = _write_harness(tmp_path, candidate_image="img-other")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    assert "does not match serving" in result.stderr
+    calls = _calls(tmp_path)
+    assert any(call.startswith("run services update ") for call in calls)
+    assert not any(call.startswith("run services update-traffic ") for call in calls)
+    # Revisions were created under the lease: it is recorded blocked.
+    assert calls[-1] == "lease release control-plane failure"
+
+
+def test_signup_operator_failure_before_any_change_releases_the_lease_normally(
+    tmp_path: Path,
+) -> None:
+    script, env_file = _write_harness(tmp_path, lease_assert_fails=True)
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode != 0
+    calls = _calls(tmp_path)
+    assert not any(call.startswith("run services update") for call in calls)
+    assert calls[-1] == "lease release control-plane success"
+
+
+def test_signup_operator_pins_the_control_plane_lease_component(tmp_path: Path) -> None:
+    script, env_file = _write_harness(tmp_path)
+    env = json.loads(env_file.read_text(encoding="utf-8"))
+    env["TR_DEPLOY_COMPONENT"] = "gateway"
+    env_file.write_text(json.dumps(env), encoding="utf-8")
+
+    result = _run(script, env_file, "disable")
+
+    assert result.returncode == 0, result.stderr
+    assert "lease acquire control-plane" in _calls(tmp_path)

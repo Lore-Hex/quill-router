@@ -98,12 +98,16 @@ rollback_region() {
     echo "no prior ${region} revision recorded; cannot rollback"
     return 1
   fi
-  if ! target_ordinal="$(revision_ordinal "$target" "$region")" ||
-     ! baseline_ordinal="$(revision_ordinal "$RAMP_BASELINE" "$region")"; then
+  # Rolling back to the ramp-time baseline itself needs no ordering, and must
+  # not depend on a fresh lookup succeeding (an operator-named baseline is
+  # ordered by a gcloud call).
+  if [ "$target" != "$RAMP_BASELINE" ] && {
+     ! target_ordinal="$(revision_ordinal "$target" "$region")" ||
+     ! baseline_ordinal="$(revision_ordinal "$RAMP_BASELINE" "$region")"; }; then
     echo "::error::${region} rollback refused because revision order is unknown" >&2
     return 1
   fi
-  if [ "$target_ordinal" -lt "$baseline_ordinal" ]; then
+  if [ "$target" != "$RAMP_BASELINE" ] && [ "$target_ordinal" -lt "$baseline_ordinal" ]; then
     echo "::error::${region} rollback refused: ${target} is older than ramp-time serving revision ${RAMP_BASELINE}" >&2
     return 1
   fi
@@ -156,15 +160,16 @@ ramp_secondary() {
   RAMP_NEW_REVISION="$revision"
   echo "${region} ramp baseline: snapshot=${snapshot} current=${RAMP_BASELINE} new=${revision}"
 
+  if [ "$RAMP_BASELINE" != "$snapshot" ] && [ "$RAMP_BASELINE" != "$revision" ]; then
+    echo "::warning::${region} operator intervention: snapshot=${snapshot} current=${RAMP_BASELINE} new=${revision}; traffic untouched"
+    REGION_OUTCOME="held"
+    return 0
+  fi
+  # Only a ramp needs the order, so a hold above never depends on it.
   if ! current_ordinal="$(revision_ordinal "$RAMP_BASELINE" "$region")" ||
      ! new_ordinal="$(revision_ordinal "$revision" "$region")"; then
     echo "::error::${region} ramp refused because revision order is unknown" >&2
     REGION_OUTCOME="refused"
-    return 0
-  fi
-  if [ "$RAMP_BASELINE" != "$snapshot" ] && [ "$RAMP_BASELINE" != "$revision" ]; then
-    echo "::warning::${region} operator intervention: snapshot=${snapshot} current=${RAMP_BASELINE} new=${revision}; traffic untouched"
-    REGION_OUTCOME="held"
     return 0
   fi
   if [ "$new_ordinal" -lt "$current_ordinal" ]; then

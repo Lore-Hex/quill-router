@@ -20,8 +20,8 @@ revision_ordinal() {
   if [ -n "$region" ] && [ -n "$revision" ]; then
     generation="$(gcloud run revisions describe "$revision" \
       --region="$region" --project="${PROJECT_ID:?PROJECT_ID is required}" \
-      --format='value(metadata.labels."serving.knative.dev/configurationGeneration")' \
-      2>/dev/null)" || generation=""
+      --format='value(metadata.labels."serving.knative.dev/configurationGeneration")')" \
+      || generation=""
   fi
   if [[ ! "$generation" =~ ^[0-9]{1,9}$ ]]; then
     echo "::error::cannot parse Cloud Run revision ordinal from ${revision}" >&2

@@ -69,11 +69,39 @@ is_signup_authority() {
   esac
 }
 
+# `services update` builds the candidate from the service TEMPLATE, not from
+# the serving revision. After a staged or rejected deploy the template still
+# holds that deploy's image and config (rollout.sh notes the same), and this
+# switch promotes straight to 100% with no canary. So the template, and then
+# every candidate, must serve exactly what is serving now apart from the two
+# fields this switch sets: the signup gate and the liveness probe.
+config_fingerprint() {
+  python3 -c '
+import json, sys
+doc = json.load(sys.stdin)
+spec = doc["spec"] if sys.argv[1] == "revision" else doc["spec"]["template"]["spec"]
+container = dict(spec["containers"][0])
+container.pop("livenessProbe", None)
+container.pop("name", None)
+container["env"] = [e for e in container.get("env", []) if e.get("name") != "TR_NEW_SIGNUPS_ENABLED"]
+print(json.dumps({"container": container, "volumes": spec.get("volumes", [])}, sort_keys=True))
+' "$1"
+}
+
+revision_fingerprint() {
+  gc run revisions describe "$2" --region="$1" --format=json | config_fingerprint revision
+}
+
+template_fingerprint() {
+  gc run services describe "$control_service" --region="$1" --format=json | config_fingerprint template
+}
+
 # Validate the complete fleet before changing any region. This prevents a
 # misnamed service from turning a public or billing process into the signup
 # authority halfway through an emergency switch.
 clean_targets=()
 original_revisions=()
+original_fingerprints=()
 for target in "${targets[@]}"; do
   target="${target//[[:space:]]/}"
   [ -n "$target" ] || continue
@@ -83,21 +111,34 @@ for target in "${targets[@]}"; do
     echo "ERROR: ${control_service}/${target} serves ${current_revision} with surface=${current_surface}, expected control (or combined with its bridge)" >&2
     exit 1
   fi
+  current_fingerprint="$(revision_fingerprint "$target" "$current_revision")"
+  if [ "$(template_fingerprint "$target")" != "$current_fingerprint" ]; then
+    echo "ERROR: ${control_service}/${target} template differs from serving ${current_revision}: a deploy is staged, running, or was rejected, and this switch would promote its image with no canary. Let the deploy finish (or roll forward), then rerun." >&2
+    exit 1
+  fi
   clean_targets+=("$target")
   original_revisions+=("$current_revision")
+  original_fingerprints+=("$current_fingerprint")
 done
 
 # Every revision and traffic change below happens under the production deploy
 # lease, like rollout.sh and staged_traffic.sh, so a deploy cannot ramp over
-# the switch and the switch cannot move traffic under a deploy. The read-only
-# preflight above runs first so a refused fleet never touches the lease; a
-# failure after this point records a blocked lease for an operator to recover.
+# the switch and the switch cannot move traffic under a deploy (a rollout
+# copies TR_NEW_SIGNUPS_ENABLED from the serving revision when it starts). The
+# read-only preflight above runs first. A failure before the first revision
+# change releases the lease normally; after it, the lease is recorded blocked
+# for an operator to recover, as for any deploy.
+signup_mutated=0
 release_signup_deploy_mutex() {
   local status=$?
   trap '' INT TERM
   trap - EXIT
   if [ "${DEPLOY_MUTEX_SCOPE_OWNS_LOCK:-0}" -eq 1 ]; then
-    deploy_mutex_finish "$status" || status=1
+    if [ "$signup_mutated" -eq 1 ]; then
+      deploy_mutex_finish "$status" || status=1
+    else
+      deploy_mutex_finish 0 || status=1
+    fi
   fi
   exit "$status"
 }
@@ -105,8 +146,19 @@ trap release_signup_deploy_mutex EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 export TR_DEPLOY_MUTEX_CLOUD=gcp
+export TR_DEPLOY_COMPONENT=control-plane
 if [ -z "${TR_DEPLOY_MUTEX_OPERATION:-}" ]; then
-  deploy_mutex_acquire >/dev/null
+  if ! deploy_mutex_acquire >/dev/null; then
+    cat >&2 <<'MSG'
+ERROR: the production deploy lease is not available, so nothing was changed.
+A running or queued control-plane deploy holds it (deploys copy the live
+signup switch, so the switch must not race one). Options: wait for the deploy
+and rerun; rerun with TR_DEPLOY_WAIT_SECONDS=<seconds> to queue behind it; or,
+in an emergency, cancel the running deploy, recover its lease
+(infra-apply.yml operation=recover), and rerun.
+MSG
+    exit 1
+  fi
 fi
 deploy_mutex_assert
 # A rollout may have finished between the preflight and the lease.
@@ -123,6 +175,7 @@ done
 # Establish the router liveness policy even if the inherited template predates
 # it or has drifted. Keep the existing startup probe unchanged.
 candidate_revisions=()
+signup_mutated=1
 for target in "${clean_targets[@]}"; do
   log "setting new_signups=${desired} on ${control_service}/${target}"
   revision="$(gc_router_revision run services update "$control_service" \
@@ -145,6 +198,10 @@ done
 for index in "${!clean_targets[@]}"; do
   target="${clean_targets[$index]}"
   revision="${candidate_revisions[$index]}"
+  if [ "$(revision_fingerprint "$target" "$revision")" != "${original_fingerprints[$index]}" ]; then
+    echo "ERROR: staged ${control_service}/${target}/${revision} does not match serving ${original_revisions[$index]} apart from the signup gate; refusing to promote" >&2
+    exit 1
+  fi
   candidate_surface="$(authority_surface "$target" "$revision")"
   candidate_gate="$(revision_env "$target" "$revision" TR_NEW_SIGNUPS_ENABLED)"
   if ! is_signup_authority "$candidate_surface" || [ "$candidate_gate" != "$desired" ]; then

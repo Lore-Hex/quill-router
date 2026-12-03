@@ -432,6 +432,7 @@ def _run_secondary_ramp(
     traffic: str,
     holds: str = "",
     overrides: dict[str, str] | None = None,
+    billing_fails_in: str = "",
 ) -> HarnessRun:
     isolated = DeployScriptHarness(tmp_path / "secondary-ramp")
     isolated.write_script(
@@ -457,7 +458,8 @@ if "--baseline-output" in sys.argv:
         "record='assert_no_billing_5xx.sh'\n"
         "for argument in \"$@\"; do "
         "printf -v record '%s\\t%s' \"$record\" \"$argument\"; done\n"
-        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n",
+        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n"
+        + (f'[ "$1" != {billing_fails_in!r} ]\n' if billing_fails_in else ""),
     )
 
     env = {
@@ -577,6 +579,56 @@ def test_secondary_ramp_refuses_a_revision_whose_order_cannot_be_read(
 
     assert "cannot parse Cloud Run revision ordinal from " + _OPERATOR_NAMED in run.stdout + run.stderr
     assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_operator_named_intervention_is_held_without_reading_order(
+    tmp_path: Path,
+) -> None:
+    # A revision the deploy did not expect is a hold, which needs no order:
+    # an unreadable generation label must not turn it into a refusal.
+    run = _run_secondary_ramp(tmp_path, traffic=_operator_named_eu_traffic())
+
+    assert run.returncode == 0, summarise(run)
+    assert "held=europe-west4" in run.stdout
+    assert "cannot parse Cloud Run revision ordinal" not in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_rollback_to_an_operator_named_baseline_needs_no_fresh_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The billing gate fails after the ramp: rolling back to the ramp-time
+    # baseline must not hinge on a second label lookup succeeding.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    label = (
+        rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+        r".*configurationGeneration"
+    )
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(fixture, responses=((label, "1301"), *fixture.responses)),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        holds="us-east4,southamerica-east1",
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+        billing_fails_in="europe-west4",
+    )
+
+    assert run.returncode != 0
+    assert _regional_traffic_updates(run, "europe-west4")[-1] == f"{_OPERATOR_NAMED}=100"
+    lookups = [
+        call
+        for call in run.calls
+        if call[:4] == ["gcloud", "run", "revisions", "describe"]
+        and _OPERATOR_NAMED in call
+        and any("configurationGeneration" in argument for argument in call)
+    ]
+    assert len(lookups) == 1
 
 
 def test_secondary_hold_never_updates_held_region_while_siblings_ramp(
