@@ -402,20 +402,20 @@ def _env_values(script: str, name: str) -> list[str]:
     return re.findall(rf'^\s*"{name}=([^"]*)"\s*$', script, re.M)
 
 
-def test_deploy_wires_the_real_widget_but_leaves_it_off() -> None:
+def test_deploy_wires_the_real_widget_and_enforces_it() -> None:
     rollout = (ROOT / "scripts/deploy/rollout.sh").read_text(encoding="utf-8")
     secrets = (ROOT / "scripts/deploy/secrets.sh").read_text(encoding="utf-8")
-    assert _env_values(rollout, "TR_TURNSTILE_MODE") == ["off"]
+    assert _env_values(rollout, "TR_TURNSTILE_MODE") == ["enforce"]
     # The widget's public site key; the secret is never in the repository.
     assert _env_values(rollout, "TR_TURNSTILE_SITE_KEY") == ["0x4AAAAAAGdYmybjI4WSNJeh"]
     assert "TR_TURNSTILE_SECRET_KEY=" not in rollout
     # The secret is bound by the optional helper, so a deploy cannot fail on it.
     assert 'add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"' in rollout
     assert "trustedrouter-turnstile-secret:" not in rollout
-    # The settings the deploy renders load: off, with a site key and a secret.
-    settings = Settings(environment="local", turnstile_mode="off",
+    # The settings the deploy renders load: enforce, with a site key and a secret.
+    settings = Settings(environment="local", turnstile_mode="enforce",
                         turnstile_site_key="0x4AAAAAAGdYmybjI4WSNJeh", turnstile_secret_key=SECRET)
-    assert settings.turnstile_mode == "off"
+    assert settings.turnstile_mode == "enforce"
     # Re-creatable from the local keys file, under either name; the runtime
     # reads it through its project-level accessor role, so no grant.
     assert re.search(
