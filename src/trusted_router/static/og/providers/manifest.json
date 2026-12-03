@@ -496,10 +496,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
