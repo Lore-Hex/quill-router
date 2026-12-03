@@ -14,7 +14,10 @@ How this hangs together:
    email out and call `STORE.block_email_sending(...)` so the EmailService
    skips future sends to that address.
 
-Signature verification is mandatory — see `sns_verify.py`.
+Signature verification is mandatory (see `sns_verify.py`). So is the topic:
+a signed message is acted on only when its TopicArn is in
+`settings.ses_feedback_topic_arns`, because any AWS account can subscribe
+this endpoint to a topic of its own and publish signed fake feedback.
 """
 
 from __future__ import annotations
@@ -43,6 +46,8 @@ _SNS_CONFIRM_SLOTS = threading.BoundedSemaphore(_SNS_CONFIRM_MAX_CONCURRENT)
 
 
 def register_ses_notification_routes(router: APIRouter, settings: Settings) -> None:
+    allowed_topics = settings.ses_feedback_topic_arn_set
+
     @router.post("/internal/ses/notifications")
     async def ses_notification(request: Request) -> JSONResponse:
         raw = await request.body()
@@ -81,9 +86,22 @@ def register_ses_notification_routes(router: APIRouter, settings: Settings) -> N
             )
             raise api_error(403, "SNS signature verification failed", ErrorType.FORBIDDEN) from exc
 
+        msg_type = envelope.get("Type")
+        # A valid signature proves only that AWS sent the message: any AWS
+        # account can create a topic, subscribe this endpoint and publish
+        # signed fake feedback. Act only on our own topics, and never confirm
+        # a subscription to anyone else's. Checked after the signature, so the
+        # TopicArn is the one AWS signed. The line names the type (one of
+        # three after verification) and never the attacker-chosen topic.
+        if envelope.get("TopicArn") not in allowed_topics:
+            log.warning(
+                "ses_notification.topic_refused reason=topic_not_allowed type=%s", msg_type,
+                extra={"event": "ses_notification.topic_refused"},
+            )
+            raise api_error(403, "SNS topic is not allowed", ErrorType.FORBIDDEN)
+
         message_id = str(envelope.get("MessageId") or "")
 
-        msg_type = envelope.get("Type")
         if msg_type == "SubscriptionConfirmation":
             subscribe_url = envelope.get("SubscribeURL")
             if not isinstance(subscribe_url, str):

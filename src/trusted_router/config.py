@@ -944,6 +944,13 @@ class Settings(BaseSettings):
     # Configuration set used on every SendEmail call so SES emits bounce +
     # complaint events to our SNS topic (subscribed at /internal/ses/notifications).
     ses_configuration_set: str | None = "trustedrouter-default"
+    # The SNS topics whose signed messages /internal/ses/notifications acts on,
+    # comma-separated. A valid signature only proves AWS sent the message; any
+    # AWS account can create a topic and subscribe this endpoint to it. Every
+    # topic actually subscribed must be listed, or its feedback is refused and
+    # bounce suppression silently stops. Default: the ses-feedback topic every
+    # configuration set publishes to (infra/ses_notices.tf).
+    ses_feedback_topic_arns: str = "arn:aws:sns:us-east-1:330422590279:ses-feedback"
     # Operational alerts use a dedicated authenticated subdomain and
     # configuration set. This keeps their mailbox-domain reputation and
     # telemetry distinct from sign-in and support mail. EmailService refuses
@@ -1741,6 +1748,23 @@ class Settings(BaseSettings):
         if value != 500:
             raise ValueError("TR_RESALE_FEE_BPS must equal 500; a fee change needs a new terms version")
         return value
+
+    @field_validator("ses_feedback_topic_arns")
+    @classmethod
+    def ses_feedback_topics_are_sns_arns(cls, value: str) -> str:
+        # An empty or malformed list would refuse every SES feedback message
+        # and silently stop bounce suppression; refuse to start instead.
+        topics = [item.strip() for item in value.split(",") if item.strip()]
+        if not topics or any(
+            re.fullmatch(r"arn:aws[a-z-]*:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]{1,256}", topic) is None
+            for topic in topics
+        ):
+            raise ValueError("TR_SES_FEEDBACK_TOPIC_ARNS must list one or more SNS topic ARNs")
+        return value
+
+    @property
+    def ses_feedback_topic_arn_set(self) -> frozenset[str]:
+        return frozenset(item.strip() for item in self.ses_feedback_topic_arns.split(",") if item.strip())
 
     @field_validator("remediator_mode")
     @classmethod
