@@ -85,7 +85,8 @@ for (const { viewport, firstRow } of [
   });
 }
 
-// Comparison pages have no hero button, and the header keeps Sign in. Phones
+// Comparison pages have no hero button, so the header's Orange Sign up is the
+// first-screen sign-up, coloured like the closing band's button. Phones
 // show the short Practical read, laptops the full sentence.
 for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }, { width: 1440, height: 900 }]) {
   test(`comparison hero reads at ${viewport.width}px`, async ({ page }) => {
@@ -99,7 +100,11 @@ for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }
     await expect(hero.locator(".compare-verdict-short")).toBeVisible({ visible: phone });
     await expect(hero.locator(".compare-verdict-full")).toBeVisible({ visible: !phone });
     await expect(hero.locator(".compare-verdict-full")).toHaveText(/One API key runs both\.$/);
-    await expect(page.locator(".trnav .signin")).toHaveText("Sign in");
+    const signup = page.locator(".trnav .signin");
+    await expect(signup).toHaveText("Sign up");
+    const bandColour = await page.locator(".compare-band [data-action='open-signin']").first()
+      .evaluate(el => getComputedStyle(el).backgroundColor);
+    await expect(signup).toHaveCSS("background-color", bandColour);
   });
 }
 

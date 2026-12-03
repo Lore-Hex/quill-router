@@ -1646,7 +1646,7 @@ def test_comparison_hero_short_verdict_flips_with_the_full_one(
     assert "One API key" not in short
 
 
-def test_comparison_hero_has_no_button_and_header_keeps_sign_in(
+def test_comparison_hero_has_no_button_and_header_says_sign_up(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from bs4 import BeautifulSoup
@@ -1658,10 +1658,11 @@ def test_comparison_hero_has_no_button_and_header_keeps_sign_in(
     hero = page.select_one(".compare-hero")
     assert hero is not None
     assert hero.select("button, .compare-cta-note") == []
-    # The header keeps the site-wide Sign in.
+    # The header keeps the site-wide Sign up, which opens sign-up mode.
     header_button = page.select_one(".trnav .signin")
     assert header_button is not None
-    assert header_button.get_text(strip=True) == "Sign in"
+    assert header_button.get_text(strip=True) == "Sign up"
+    assert header_button.get("data-signin-mode") == "signup"
 
 
 def test_comparison_table_tints_each_rows_better_value(

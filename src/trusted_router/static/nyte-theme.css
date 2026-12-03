@@ -1442,22 +1442,10 @@
   outline-color: var(--nyte-ink);
 }
 
-/* On the homepage the hero's button is the one Orange button in view
-   (COL-05): the header Sign in is outlined, and the header has no lead band
-   because the Ink hero follows it. */
+/* On the homepage the header has no lead band because the Ink hero follows
+   it. The header Sign up stays Orange on every page. */
 :root[data-brand="nyte"]:has(#top .hero) .trnav .tbar {
   box-shadow: inset 0 -1.5px 0 var(--nyte-dark-rule);
-}
-
-:root[data-brand="nyte"]:has(#top .hero) .trnav .signin.button.button-primary {
-  border-color: var(--nyte-cream);
-  background: transparent;
-  color: var(--nyte-cream);
-}
-
-:root[data-brand="nyte"]:has(#top .hero) .trnav .signin.button.button-primary:hover {
-  background: var(--nyte-cream);
-  color: var(--nyte-ink);
 }
 
 /* Press: the outlet logos read Ink on the white list (they are drawn white
@@ -2465,21 +2453,9 @@
   z-index: 1;
 }
 
-/* With an Ink hero the hero's button is the one Orange button in view:
-   the header Sign in is outlined, as on the homepage. */
+/* With an Ink hero the header has no lead band, as on the homepage. */
 :root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .tbar {
   box-shadow: inset 0 -1.5px 0 var(--nyte-dark-rule);
-}
-
-:root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .signin.button.button-primary {
-  border-color: var(--nyte-cream);
-  background: transparent;
-  color: var(--nyte-cream);
-}
-
-:root[data-brand="nyte"]:has(:is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)) .trnav .signin.button.button-primary:hover {
-  background: var(--nyte-cream);
-  color: var(--nyte-ink);
 }
 
 /* Links in prose on Ink use the kit's light link colour */

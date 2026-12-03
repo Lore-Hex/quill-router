@@ -54,6 +54,15 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   await expect(page.locator("#signinError")).toContainText("MetaMask is not installed");
 });
 
+test("app sign-in flow keeps the header on Sign in", async ({ page }) => {
+  // Visitors sent by another app's "Sign in with TrustedRouter" button are signing in.
+  await page.goto("/pricing?next=%2Fauth%3Fclient_id%3Dexample");
+  const headerButton = page.locator(".trnav [data-action='open-signin']");
+  await expect(headerButton).toHaveText("Sign in");
+  await headerButton.click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
+});
+
 test("paid search quickstart copies runnable code and opens key creation", async ({
   context,
   page,
