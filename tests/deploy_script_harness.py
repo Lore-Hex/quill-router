@@ -1913,6 +1913,7 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
             (r"secret-name attribution-cookie-secret", "a" * 64),
             (r"TR_GOOGLE_OAUTH_LOGIN_AVAILABLE.*value", "false"),
             (r"TR_GITHUB_OAUTH_LOGIN_AVAILABLE.*value", "false"),
+            (r"TR_WALLET_LOGIN_AVAILABLE.*value", "false"),
             (r"activeRevisionsMode", "Single"),
             (r"template\.scale\.maxReplicas", "2"),
             (r"concurrentRequests", "10"),

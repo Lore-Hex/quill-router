@@ -935,6 +935,12 @@ class Settings(BaseSettings):
     # MetaMask uses public-key crypto (no shared secret). The SIWE message
     # carries this domain so wallet UIs show the right hostname.
     siwe_domain: str | None = None
+    # Wallet sign-in runs only where the same origin reaches a control
+    # service's /auth/wallet/*: the GCP load balancer does that for a public
+    # service. A public service with no control service behind it (the Azure
+    # canary) sets this false; its MetaMask button then links to the canonical
+    # site, as an observer's always does. Unset keeps the button on public.
+    wallet_login_available: bool | None = None
 
     # Amazon SES — used for optional wallet email attach/verification.
     aws_access_key_id: str | None = None
@@ -2930,6 +2936,21 @@ class Settings(BaseSettings):
         if self.service_surface == "observer":
             return False
         return self.github_oauth_credentials_configured
+
+    @property
+    def wallet_signin_href(self) -> str | None:
+        """Where the MetaMask button goes instead of signing in on this origin.
+
+        ``None`` means this origin serves the wallet endpoints (GCP), so the
+        button runs the SIWE handshake here. The AWS and Azure observers
+        register no wallet route, so wallet sign-in and sign-up happen only on
+        the canonical site, and the button links there.
+        """
+        if self.service_surface == "observer" or (
+            self.service_surface == "public" and self.wallet_login_available is False
+        ):
+            return f"https://{self.trusted_domain}/?reason=signin"
+        return None
 
     @property
     def google_oauth_credentials_configured(self) -> bool:
