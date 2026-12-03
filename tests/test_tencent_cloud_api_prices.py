@@ -31,20 +31,14 @@ def model(native_id: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     return next(row for row in rows if row["ModelId"] == native_id)
 
 
-def committed_prices() -> dict[str, ModelPrice]:
-    """The last known-good documentation refresh, as committed."""
-    result = {}
-    for row in json.loads(MANIFEST.read_text())["models"]:
-        tiers = row.get("price_tiers") or [{
-            "max_prompt_tokens": None, **{key: row.get(key) for key in (
-                "input_token_price_per_m", "output_token_price_per_m", "cached_input_token_price_per_m",
-            )},
-        }]
-        result[row["upstream_id"]] = ModelPrice(tiers=[PriceTier(
-            tier["max_prompt_tokens"], tier["input_token_price_per_m"],
-            tier["output_token_price_per_m"], tier["cached_input_token_price_per_m"],
-        ) for tier in tiers])
-    return result
+def historical_prices() -> dict[str, ModelPrice]:
+    """Compare the frozen API sample to an independent, contemporaneous Singapore table."""
+    published = tencent.parse_prices((FIXTURES / "tencent_singapore_prices_2026-11-10.html").read_text())
+    return {
+        m["ModelId"]: published[name] for m in models()
+        if (name := ("deepseek-v4-pro 0813 ga" if m["ModelId"] == "deepseek-v4-pro-0813"
+                     else m["DisplayName"].lower())) in published
+    }
 
 
 def test_tc3_signature_matches_the_official_sdk() -> None:
@@ -66,7 +60,7 @@ def test_tc3_signature_matches_the_official_sdk() -> None:
 
 def test_api_prices_match_the_last_known_good_documentation_prices() -> None:
     _, prices = tencent_cloud_api.parse_model_list(models(), scheduled_ids=SCHEDULED)
-    committed = committed_prices()
+    committed = historical_prices()
     assert prices
     for native_id, price in prices.items():
         assert price == committed[native_id], native_id
@@ -191,7 +185,7 @@ def test_refresh_uses_the_signed_api_instead_of_challenged_docs(
     rows = [{"id": row["ModelId"], "status": "online"} for row in api_mode["Response"]["ModelSet"]]
     monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": rows})
     result = tencent.fetch()
-    committed = committed_prices()
+    committed = historical_prices()
     assert {"tencent/hy3", "z-ai/glm-5.3-flash", "tencent/hy4", "deepseek/deepseek-v4.1-flash"} <= set(result.prices)
     for model_id, price in result.prices.items():
         assert price == committed[tencent.UPSTREAM_ID_MAP[model_id]], model_id
@@ -200,12 +194,53 @@ def test_refresh_uses_the_signed_api_instead_of_challenged_docs(
     assert hy3["context_length"] > 0
     tencent.write_provider_manifest(result)
     manifest = (tencent.CATALOG.manifest_path).read_text()
+    assert result.fetched_url == json.loads(manifest)["pricing_source"] == tencent_cloud_api.SOURCE_URL
     assert "test-secret" not in manifest and "test-key" not in manifest
 
 
 def _set_hy4(body: dict[str, Any], prices: tuple[str, str, str]) -> None:
     for item, price in zip(model("hy4", body["Response"]["ModelSet"])["ModelChargingInfo"][0]["ChargingItems"], prices, strict=True):
         item["Price"] = price
+
+
+def test_live_scheduled_alias_rows_do_not_block_or_inherit_approved_prices(
+    api_mode: dict[str, Any],
+) -> None:
+    source = api_mode["Response"]["ModelSet"]
+    approved = model("deepseek-v4-pro-0813", source)
+    held = {
+        "deepseek/deepseek-flash": [],
+        "deepseek-v4-pro-202606": ["deepseek/deepseek-v4-pro-0813", "deepseek/deepseek-v4-pro"],
+    }
+    for native, aliases in held.items():
+        source.append({**approved, "ModelId": native, "ExtraModelIds": aliases})
+    api_mode["Response"]["TotalCount"] = len(source)
+    approved["ExtraModelIds"] = ["deepseek-unreviewed-alias"]
+    specs, prices = tencent._api_models(("id", "key"))
+    assert prices["deepseek-v4-pro-0813"] == historical_prices()["deepseek-v4-pro-0813"]
+    for native in [*held, *held["deepseek-v4-pro-202606"], "deepseek-unreviewed-alias"]:
+        assert native not in specs and native not in prices
+
+
+@pytest.mark.parametrize(("now", "expected"), [
+    (datetime(2026, 12, 29, 15, 59, 59, tzinfo=UTC), True),
+    (datetime(2026, 12, 29, 16, 0, tzinfo=UTC), False),
+])
+def test_pre_offline_hy3_is_eligible_only_before_announced_cutoff(
+    monkeypatch: pytest.MonkeyPatch, api_mode: dict[str, Any], now: datetime, expected: bool,
+) -> None:
+    rows = api_mode["Response"]["ModelSet"]
+    model("hy3", rows).update(Status="pre-offline", ExtraModelIds=["hy3-extra"])
+    model("kimi-k2.7-code", rows)["Status"] = "pre-offline"
+    model("glm-5.3", rows)["Status"] = "discontinued"
+    monkeypatch.setattr(tencent, "_now", lambda: now)
+    feed = [{"id": row["ModelId"], "status": row["Status"]} for row in rows]
+    feed.append({"id": "hy3-extra", "status": "pre-offline"})
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *a, **kw: {"data": feed})
+    result = tencent.fetch()
+    assert ("tencent/hy3" in result.prices) is expected
+    assert {"tencent/hy3-extra", "moonshotai/kimi-k2.7-code", "z-ai/glm-5.3"}.isdisjoint(result.prices)
+    assert "z-ai/glm-5.3-flash" in result.prices
 
 
 def test_hy4_promotion_price_stores_the_list_tariff_inside_its_window(
