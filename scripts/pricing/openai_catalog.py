@@ -200,6 +200,7 @@ def probe_openai_chat(
     extra_headers: dict[str, str] | None = None,
     expected_content: str | None = None,
     require_message: bool = False,
+    require_model_match: bool = False,
     require_usage: bool = False,
     max_tokens: int = 4,
     max_tokens_field: str = "max_tokens",
@@ -239,13 +240,15 @@ def probe_openai_chat(
         return False
     if response.status_code != 200:
         return False
-    if expected_content is None and not require_message and not require_usage:
+    if expected_content is None and not require_message and not require_usage and not require_model_match:
         return True
     try:
         payload = response.json()
     except (TypeError, ValueError):
         return False
     if not isinstance(payload, dict):
+        return False
+    if require_model_match and payload.get("model") != model:
         return False
     if require_usage:
         usage = payload.get("usage")

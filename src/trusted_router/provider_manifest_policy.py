@@ -46,6 +46,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
         "coralbricks",
         "boundless",
         "zro",

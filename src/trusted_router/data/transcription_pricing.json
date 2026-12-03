@@ -2,9 +2,9 @@
   "checked_on": "2026-12-03",
   "minute_prices": {
     "mistralai/voxtral-mini-2602": 3000,
-    "mistralai/voxtral-mini-3b-2507": 4560,
+    "mistralai/voxtral-mini-3b-2507": 4548,
     "openai/whisper-1": 6000,
-    "openai/whisper-large-v3": 15959
+    "openai/whisper-large-v3": 15916
   },
   "request_prices": {
     "openai/whisper-large-v3-turbo": 10000

@@ -750,7 +750,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "documentation": {
         "description": "DeepSeek V4 Flash 0731 chat served by Neurometric on Azure in South Central US.",
         "input_format": "OpenAI-compatible chat messages with text content.",
@@ -779,9 +779,70 @@
       },
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 90000,
+      "cached_input_token_price_per_m": 8000,
+      "missing_since": "2026-12-03",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1017",
+      "title": "deepseek/deepseek-v4.1-flash-1017",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1017",
+      "context_length": 1048576,
+      "max_output_tokens": 32000,
+      "supported_features": [
+        "chat",
+        "completion",
+        "json_mode",
+        "structured_outputs"
+      ],
+      "lifecycle_status": "active",
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "routable": true,
+      "documentation": {
+        "description": "DeepSeek V4.1 Flash 1017 with 3-bit EXL3 quantization, served by Neurometric.",
+        "input_format": "Send a messages array to the chat completions endpoint. Each message contains a role and text content.",
+        "output_format": "The assistant reply is returned in choices[0].message.content for non-streaming requests.",
+        "example_input": "{\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23? Reply with the number only.\"}]}",
+        "example_output": "391"
+      },
+      "reliability": {
+        "first_token_timeout_seconds": 60.0,
+        "completion_timeout_seconds": 300.0,
+        "stream_idle_timeout_seconds": 60.0,
+        "capacity_scope": "global"
+      },
+      "provider_reliability": {
+        "provider_id": "neurometric",
+        "status_url": "https://status.neurometric.ai",
+        "support_contact": "mailto:support@neurometric.ai",
+        "incident_contact": "mailto:support@neurometric.ai",
+        "regions": [
+          "us-west"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "account_quota_exceeded"
+        ]
+      },
+      "input_token_price_per_m": 24000,
+      "output_token_price_per_m": 96000,
       "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-12-03T00:30:02Z",
-  "model_count": 14
+  "generated_at": "2026-12-03T19:37:09Z",
+  "model_count": 15
 }

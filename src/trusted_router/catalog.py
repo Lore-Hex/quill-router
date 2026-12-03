@@ -257,6 +257,7 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
     customer_fixed_price_microdollars,
     select_price_tier,
 )
+from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_lifecycle import (
     ProviderPrice,
     provider_long_context_price,
@@ -411,7 +412,8 @@ def effective_endpoint(
     )
     if provider_price is None:
         return endpoint
-    (base_tier,) = _announced_customer_tier(provider_price)
+    input_only = (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+    (base_tier,) = _announced_customer_tier(provider_price, input_only=input_only)
     prompt_price = base_tier.prompt_price_microdollars_per_million_tokens
     completion_price = base_tier.completion_price_microdollars_per_million_tokens
     tiers: tuple[PriceTier, ...] = (base_tier,)
@@ -425,7 +427,7 @@ def effective_endpoint(
         # billed at the short-context rate just because a price is pinned.
         tiers = (
             replace(base_tier, max_prompt_tokens=long_context.above_prompt_tokens),
-            *_announced_customer_tier(long_context.price),
+            *_announced_customer_tier(long_context.price, input_only=input_only),
         )
     return replace(
         endpoint,
@@ -438,11 +440,11 @@ def effective_endpoint(
     )
 
 
-def _announced_customer_tier(price: ProviderPrice) -> tuple[PriceTier, ...]:
+def _announced_customer_tier(price: ProviderPrice, *, input_only: bool) -> tuple[PriceTier, ...]:
     cached = price.prompt_cached_microdollars_per_million_tokens
     return _flat_tier(
         _customer_price(price.prompt_microdollars_per_million_tokens),
-        _customer_price(price.completion_microdollars_per_million_tokens),
+        0 if input_only else _customer_price(price.completion_microdollars_per_million_tokens),
         prompt_cached=_customer_price(cached) if cached is not None else None,
     )
 

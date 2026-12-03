@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Z.AI models available ahead of the OpenRouter snapshot. GLM-5.2 is documented in Z.AI's Coding Plan docs with model id glm-5.2, 1M context, and 131072 max output tokens. Z.AI has not listed GLM-5.2 on the public token pricing table yet, so this manifest uses the current GLM-5.1 token price until a GLM-5.2 API price is published.",
   "provider": "zai",
   "source": "https://api.z.ai/api/paas/v4/models",
-  "generated_at": "2026-12-03T00:30:03Z",
+  "generated_at": "2026-12-03T19:37:09Z",
   "model_count": 13,
   "models": [
     {
@@ -187,7 +187,12 @@
       "created": 1774620000,
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-03T19:37:10Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "glm-5.3",
@@ -208,7 +213,12 @@
       "created": 1786636800,
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-03T19:37:10Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "glm-5.3-flash",
@@ -239,7 +249,12 @@
       ],
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 30000
+      "cached_input_token_price_per_m": 30000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-03T19:37:10Z",
+      "unserved_hold_count": 1
     },
     {
       "display_name": "glm-5.3-flashx",
@@ -302,7 +317,12 @@
       "created": 1795406400,
       "input_token_price_per_m": 1400000,
       "output_token_price_per_m": 4400000,
-      "cached_input_token_price_per_m": 260000
+      "cached_input_token_price_per_m": 260000,
+      "unserved_prior_routable": true,
+      "routable": false,
+      "routable_reason": "provider-route-unserved",
+      "unserved_held_at": "2026-12-03T19:37:10Z",
+      "unserved_hold_count": 1
     }
   ],
   "price_scale": "microdollars_per_million"

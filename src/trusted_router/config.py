@@ -935,16 +935,34 @@ class Settings(BaseSettings):
     # MetaMask uses public-key crypto (no shared secret). The SIWE message
     # carries this domain so wallet UIs show the right hostname.
     siwe_domain: str | None = None
+    # Wallet sign-in runs only where the same origin reaches a control
+    # service's /auth/wallet/*: the GCP load balancer does that for a public
+    # service. A public service with no control service behind it (the Azure
+    # canary) sets this false; its MetaMask button then links to the canonical
+    # site, as an observer's always does. Unset keeps the button on public.
+    wallet_login_available: bool | None = None
 
     # Amazon SES — used for optional wallet email attach/verification.
     aws_access_key_id: str | None = None
     aws_secret_access_key: str | None = None
     aws_region: str = "us-east-1"
+    # The default sender profile: account and form mail. Production sends it
+    # from the account.trustedrouter.com subdomain (infra/ses_auth.tf), never
+    # the bare domain; a message without its own Reply-To gets support_email,
+    # because this address receives no mail.
     ses_from_email: str | None = None
     ses_from_name: str = "TrustedRouter"
     # Configuration set used on every SendEmail call so SES emits bounce +
     # complaint events to our SNS topic (subscribed at /internal/ses/notifications).
-    ses_configuration_set: str | None = "trustedrouter-default"
+    ses_configuration_set: str | None = "trustedrouter-account"
+    # Email verification codes and address-in-use notices: the only mail sent
+    # to addresses a stranger chose, and the mail that bounces most. They send
+    # from their own authenticated subdomain and configuration set so their
+    # bounces never weigh on account mail, and like alerts and notices they
+    # never fall back to the default sender.
+    ses_auth_from_email: str | None = "verify@auth.trustedrouter.com"
+    ses_auth_from_name: str = "TrustedRouter"
+    ses_auth_configuration_set: str | None = "trustedrouter-auth"
     # The SNS topics whose signed messages /internal/ses/notifications acts on,
     # comma-separated. A valid signature only proves AWS sent the message; any
     # AWS account can create a topic and subscribe this endpoint to it. Every
@@ -967,7 +985,7 @@ class Settings(BaseSettings):
     ses_notices_from_name: str = "TrustedRouter"
     ses_notices_configuration_set: str | None = "trustedrouter-notices"
     # Destination for TrustedOS partner-inquiry form submissions (/trustedos).
-    # Falls back to ses_from_email when unset so the lead never silently drops.
+    # Falls back to the enterprise inbox when unset so the lead never drops.
     partner_inquiry_email: str | None = None
     # Email verification sends (routes/email_verify.py and
     # services/verification_send_guard.py). Every send leaves from the one SES
@@ -2920,6 +2938,21 @@ class Settings(BaseSettings):
         return self.github_oauth_credentials_configured
 
     @property
+    def wallet_signin_href(self) -> str | None:
+        """Where the MetaMask button goes instead of signing in on this origin.
+
+        ``None`` means this origin serves the wallet endpoints (GCP), so the
+        button runs the SIWE handshake here. The AWS and Azure observers
+        register no wallet route, so wallet sign-in and sign-up happen only on
+        the canonical site, and the button links there.
+        """
+        if self.service_surface == "observer" or (
+            self.service_surface == "public" and self.wallet_login_available is False
+        ):
+            return f"https://{self.trusted_domain}/?reason=signin"
+        return None
+
+    @property
     def google_oauth_credentials_configured(self) -> bool:
         return bool(self.google_client_id and self.google_client_secret)
 
@@ -3111,6 +3144,9 @@ _LOCAL_KEY_FALLBACKS: tuple[str, ...] = (
     "ses_notices_from_email",
     "ses_notices_from_name",
     "ses_notices_configuration_set",
+    "ses_auth_from_email",
+    "ses_auth_from_name",
+    "ses_auth_configuration_set",
     "attribution_cookie_key",
     "attribution_cookie_secret",
     "internal_gateway_token",

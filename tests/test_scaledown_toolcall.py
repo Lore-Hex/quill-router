@@ -13,10 +13,12 @@ from scripts.pricing.refresh import (
     _write_provider_manifests,
 )
 from tests.fixture_routes import bypass_catalog_caches
+from tests.test_authorize_one_clock_reading import _authorize_at
 from trusted_router import catalog_ingest as ingest
 from trusted_router import catalog_registry
 from trusted_router.money import token_cost_microdollars
 from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+from trusted_router.provider_lifecycle import provider_price_microdollars, provider_pricing_schedule
 from trusted_router.routing_candidates import _is_regular_chat_model
 from trusted_router.storage import STORE
 
@@ -183,12 +185,30 @@ def test_toolcall_price_hold_does_not_hold_legacy_or_vice_versa():
     assert _held_route({"id": "scaledown/extract"}, endpoint, {"scaledown_toolcall": []}) is None
 
 
-@pytest.mark.parametrize("output", [1, 128, 500])
-def test_pinned_credits_settles_real_output_for_zero(client, manifests, monkeypatch, output):
+@pytest.mark.parametrize(("at", "rate"), [
+    ("2026-12-01T07:59:59Z", 50_000),
+    ("2026-12-01T08:00:00Z", 10_000),
+    ("2027-01-01T07:59:59Z", 10_000),
+    ("2027-01-01T08:00:00Z", 50_000),
+])
+@pytest.mark.parametrize("output", [1, 500])
+def test_pinned_credits_settles_real_output_for_zero(client, manifests, monkeypatch, output, at, rate):
+    from trusted_router.catalog import effective_endpoint
+
     models, endpoints = ingest._supplemental_provider_models_and_endpoints()
     monkeypatch.setitem(catalog_registry.MODELS, tool.MODEL, models[tool.MODEL])
     monkeypatch.setitem(catalog_registry.MODEL_ENDPOINTS, ROUTE, endpoints[ROUTE])
     bypass_catalog_caches(monkeypatch)
+    instant = datetime.fromisoformat(at)
+    _authorize_at(monkeypatch, instant)
+    endpoint = effective_endpoint(endpoints[ROUTE], at=instant)
+    assert endpoint.published_prompt_price_microdollars_per_million_tokens == rate
+    assert endpoint.published_completion_price_microdollars_per_million_tokens == 0
+    schedule = provider_pricing_schedule("scaledown", tool.MODEL, at=instant)
+    assert schedule["ends_at"] == "2027-01-01T08:00:00Z"
+    assert schedule["current_period"] == ("promotion" if rate == 10_000 else "list")
+    assert provider_price_microdollars("scaledown", "scaledown/classify", at=instant) is None
+    assert provider_price_microdollars("other", tool.MODEL, at=instant) is None
     key = client.post("/v1/keys", headers={"x-trustedrouter-user": "toolcall@example.com"},
                       json={"name": "test"}).json()["data"]
     auth = client.post("/v1/internal/gateway/authorize", json={
@@ -197,12 +217,13 @@ def test_pinned_credits_settles_real_output_for_zero(client, manifests, monkeypa
     assert auth.status_code == 200, auth.text
     selected = auth.json()["data"]
     assert selected["provider"] == "scaledown" and endpoints[ROUTE].upstream_id == "toolcall"
+    _authorize_at(monkeypatch, instant + timedelta(seconds=2))
     payload = {"authorization_id": selected["authorization_id"], "actual_input_tokens": 394,
                "actual_output_tokens": output, "request_id": "toolcall-test", "elapsed_seconds": 0.5}
     settled = client.post("/v1/internal/gateway/settle", json=payload)
     assert settled.status_code == 200, settled.text
     result = settled.json()["data"]
-    assert result["cost_microdollars"] == token_cost_microdollars(394, 50_000)
+    assert result["cost_microdollars"] == token_cost_microdollars(394, rate)
     generation = STORE.get_generation(result["generation_id"])
     assert (generation.tokens_prompt, generation.tokens_completion) == (394, output)
     repeated = client.post("/v1/internal/gateway/settle", json=payload).json()["data"]

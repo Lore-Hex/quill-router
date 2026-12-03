@@ -64,10 +64,10 @@
   },
   "arcee": {
     "card_version": 2,
-    "model_count": 6,
+    "model_count": 5,
     "name": "Arcee AI",
     "privacy": "Policy documented",
-    "route_count": 6,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "arcee"
   },
@@ -181,10 +181,10 @@
   },
   "coralbricks": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 4,
     "name": "CoralBricks",
     "privacy": "TR-funded ZDR",
-    "route_count": 3,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "coralbricks"
   },
@@ -307,10 +307,10 @@
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 17,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 32,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -494,6 +494,15 @@
     "route_mode": "Prepaid",
     "slug": "ltx"
   },
+  "lyber": {
+    "card_version": 2,
+    "model_count": 4,
+    "name": "Lyber",
+    "privacy": "Policy documented",
+    "route_count": 4,
+    "route_mode": "Prepaid",
+    "slug": "lyber"
+  },
   "lyceum": {
     "card_version": 2,
     "model_count": 9,
@@ -505,10 +514,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 8,
+    "model_count": 7,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 15,
+    "route_count": 14,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -721,10 +730,10 @@
   },
   "phala": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "Phala",
     "privacy": "Zero retention",
-    "route_count": 2,
+    "route_count": 4,
     "route_mode": "Prepaid + BYOK",
     "slug": "phala"
   },
@@ -757,10 +766,10 @@
   },
   "regolo": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "Regolo",
     "privacy": "Zero retention",
-    "route_count": 22,
+    "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "regolo"
   },
@@ -892,10 +901,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 19,
+    "model_count": 21,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 33,
+    "route_count": 35,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
@@ -955,10 +964,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 53,
+    "model_count": 50,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 98,
+    "route_count": 92,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
@@ -982,10 +991,10 @@
   },
   "wafer": {
     "card_version": 2,
-    "model_count": 12,
+    "model_count": 11,
     "name": "Wafer",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 22,
     "route_mode": "Prepaid + BYOK",
     "slug": "wafer"
   },
@@ -1012,7 +1021,7 @@
     "model_count": 13,
     "name": "Z.AI",
     "privacy": "Policy documented",
-    "route_count": 24,
+    "route_count": 20,
     "route_mode": "Prepaid + BYOK",
     "slug": "zai"
   },

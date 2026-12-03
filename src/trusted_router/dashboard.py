@@ -3141,6 +3141,7 @@ def dashboard_html(
             tr_config=json.dumps(tr_config),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             paypal_enabled=settings.paypal_enabled,
             primary_region=settings.primary_region,
             static_version=_static_version(settings),
@@ -3165,6 +3166,7 @@ def public_apps_html(settings: Settings, *, apps: dict[str, object]) -> str:
             og_image=_og_image_url(settings, page.og_card),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             apps=apps,
         )
@@ -3187,6 +3189,7 @@ def public_encrypted_ai_html(settings: Settings, *, view: dict[str, object]) -> 
             og_image=_og_image_url(settings, page.og_card),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             view=view,
         )
@@ -3832,6 +3835,7 @@ def public_competitor_compare_index_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3887,6 +3891,7 @@ def public_competitor_compare_html(settings: Settings, slug: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -3977,6 +3982,7 @@ def _render_public_page(
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             provider_catalog_example_json=json.dumps(
                 PROVIDER_CATALOG_EXAMPLE,
@@ -4062,6 +4068,7 @@ def public_blog_index_html(settings: Settings) -> str:
             json_ld_blob=_blog_index_json_ld(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4087,6 +4094,7 @@ def public_blog_post_html(settings: Settings, slug: str) -> str | None:
             json_ld_blob=_blog_post_json_ld(settings, post),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4115,6 +4123,7 @@ def public_legal_html(settings: Settings) -> str:
             subprocessors=subprocessor_packet(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4152,6 +4161,7 @@ def public_about_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4190,6 +4200,7 @@ def public_contact_html(settings: Settings) -> str:
             support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4224,6 +4235,7 @@ def public_privacy_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4252,6 +4264,7 @@ def public_sms_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4273,6 +4286,7 @@ def public_terms_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4298,6 +4312,7 @@ def public_support_html(settings: Settings) -> str:
             support_email=settings.support_email,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4359,6 +4374,7 @@ def public_bedrock_group_buy_html(
             share_after_commit=share_after_commit,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4380,6 +4396,7 @@ def public_dpa_html(settings: Settings) -> str:
             subprocessors=subprocessor_packet(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4401,6 +4418,7 @@ def public_baa_html(settings: Settings) -> str:
             entity=legal_entity(settings),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4424,6 +4442,7 @@ def public_soc2_readiness_html(settings: Settings) -> str:
             packet=packet,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4447,6 +4466,7 @@ def public_hipaa_readiness_html(settings: Settings) -> str:
             packet=packet,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4470,6 +4490,7 @@ def public_subprocessors_html(settings: Settings) -> str:
             provider_subprocessors=provider_subprocessor_rows(),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4630,6 +4651,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4676,6 +4698,7 @@ def public_benchmarks_html(settings: Settings) -> str:
             ],
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4722,6 +4745,7 @@ def public_benchmark_reports_index_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4773,6 +4797,7 @@ def public_benchmark_report_html(settings: Settings, period: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4813,6 +4838,7 @@ def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> 
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4859,6 +4885,7 @@ def public_video_leaderboard_html(settings: Settings, snapshot: dict[str, object
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4884,6 +4911,7 @@ def public_rankings_html(settings: Settings) -> str:
             benchmark_links=list(_BENCHMARK_INDEX_LINKS),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4918,6 +4946,7 @@ def public_chat_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
             storage_key="tr_chat_state_v1",
         )
@@ -4942,6 +4971,7 @@ def public_fusion_html(settings: Settings) -> str:
             og_image_alt="TrustedRouter Synth compares a model panel and returns one answer",
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -4983,6 +5013,7 @@ def public_providers_html(settings: Settings) -> str:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5054,6 +5085,7 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5118,6 +5150,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5208,6 +5241,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5310,6 +5344,7 @@ def public_model_compare_html(settings: Settings, left_id: str, right_id: str) -
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5381,6 +5416,7 @@ def public_model_compare_index_html(settings: Settings, *, page: int = 1) -> str
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5429,6 +5465,7 @@ def public_model_section_html(settings: Settings, model_id: str, section: str) -
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )
@@ -5450,6 +5487,7 @@ def public_model_not_found_html(settings: Settings, model_id: str) -> str:
             requested_model_id=model_id,
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
+            wallet_signin_href=settings.wallet_signin_href,
             static_version=_static_version(settings),
         )
     )

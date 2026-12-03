@@ -290,6 +290,10 @@ BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europ
 # attestation and would return 502. Remove when AWS/Azure gateways run
 # quill-cloud-proxy >= 4a17b292 (QCP #755).
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+# Lyber requires both the new gateway adapter and a cloud-local credential.
+EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
+    "lyber": frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
+}
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
@@ -452,7 +456,9 @@ def provider_model_available_from_gateway_region(
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES
             else BEDROCK_GATEWAY_REGIONS
         )
-    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get((provider_slug, model_id))
+    required_regions = EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(
+        (provider_slug, model_id), EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER.get(provider_slug),
+    )
     if required_regions is not None:
         return gateway_region in required_regions
     unsupported = UNSUPPORTED_GATEWAY_REGIONS_BY_PROVIDER_MODEL.get(

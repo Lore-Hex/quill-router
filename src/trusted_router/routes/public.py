@@ -159,6 +159,7 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
+from trusted_router.provider_reliability import public_failure_label
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
@@ -630,30 +631,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,
@@ -675,6 +656,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         sent = get_email_service(settings).send(
             EmailMessage(
                 to=recipient,
+                reply_to=email,
                 subject=subject,
                 text_body=text_body,
                 mail_class="partner_inquiry",
@@ -3167,7 +3149,7 @@ def _unserved_routes_json_body() -> bytes:
                 "samples": route.samples,
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
-                "error_types": list(route.error_types),
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
                 "kind": route.kind,
             }
             for route in routes
@@ -3255,6 +3237,7 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -4126,6 +4109,7 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

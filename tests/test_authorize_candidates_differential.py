@@ -347,13 +347,18 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
+                    if model == "amazon/ergo":
+                        # Managed Ergo (#3101): its own reviewed Maple front and
+                        # dedicated worker, qualified on the four GCP gateway
+                        # regions only; it never inherits DeepSeek's regions.
+                        return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
                         "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
                     }
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
-                if (provider, model) in {
+                if provider == "lyber" or (provider, model) in {
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Baseten System One decisions (#2388): the adapter ships
@@ -556,6 +561,14 @@ def test_native_decision_origin_contract_is_byte_identical(
     serve_committed_route(monkeypatch, tmp_path, "cloudflare/clef-flash@regolo/prepaid")
     case = {"model": "cloudflare/clef-flash", "route_type": "decide", "region": region}
     assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
+
+
+@pytest.mark.parametrize("region,expected", [(None, 400), ("eu-west-1", 400), ("us-central1", 200)])
+def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, region, expected):
+    serve_committed_route(monkeypatch, tmp_path, "lyber/ergo-abliterated@lyber/prepaid")
+    case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
+    assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
 
 
 def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog, tmp_path) -> None:

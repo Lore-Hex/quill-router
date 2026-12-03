@@ -55,6 +55,15 @@ The rollout also sets the non-secret
 render the control-owned login links without copying either OAuth client secret
 into the public process; a deployed public process rejects an omitted flag and
 control rejects any supplied value that disagrees with its credentials.
+
+Wallet (MetaMask) sign-in and sign-up run only on the canonical GCP site. The
+`/auth/wallet/*` endpoints are registered on `control` and `combined` only, and
+the GCP load balancer routes them for the public pages on the same origin. An
+`observer` (the AWS and Azure planes) has no wallet endpoint, so its MetaMask
+button is a link to `https://<TR_TRUSTED_DOMAIN>/?reason=signin`, which opens
+the sign-in dialog there. A public process with no control service behind it
+sets `TR_WALLET_LOGIN_AVAILABLE=false` for the same link (the Azure public
+canary does); left unset, a public process keeps the button.
 The public `/openapi.json` is a deterministic, pre-serialized build asset made
 from a credential-free combined route inventory, with all `/internal/*` RPCs
 and unreachable components removed. Its drift test runs the generator in an

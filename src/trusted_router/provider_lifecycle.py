@@ -104,6 +104,9 @@ DEEPINFRA_LING_31_FLASH_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy4-preview from 00:00:00 Beijing Time (UTC+8) on
 # 7 Dec 2026, i.e. 2026-12-06 16:00 UTC; the notice recommends migrating to hy4.
 TENCENT_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
+# Atlas Cloud retires tencent/hy4-preview on 6 Dec 2026 at 16:00 UTC (the notice's
+# own time zone); the notice names tencent/hy4 as the replacement.
+ATLAS_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy3 from 00:00:00 Beijing Time (UTC+8) on
 # 30 Dec 2026, i.e. 2026-12-29 16:00 UTC; the notice recommends hy4-flash.
 TENCENT_HY3_RETIREMENT_AT = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
@@ -188,6 +191,8 @@ DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # 2027-01-19 10:00 UTC+8: Model Studio stops serving legacy Qwen3.5 models.
 ALIBABA_QWEN35_RETIREMENT_AT = datetime(2027, 1, 19, 2, 0, tzinfo=UTC)
+# 2027-03-01 00:00 UTC+8: Model Studio stops inference for selected legacy models.
+ALIBABA_MARCH_2027_RETIREMENT_AT = datetime(2027, 2, 28, 16, 0, tzinfo=UTC)
 # 2026-10-14 18:00 UTC+8: Xiaomi starts serving V2.6 weights at V2.6 prices.
 XIAOMI_MIMO_V25_RETIREMENT_AT = datetime(2026, 10, 14, 10, 0, tzinfo=UTC)
 GOOGLE_VERTEX_GEMINI_36_FLASH_RETIREMENT_AT = datetime(2026, 11, 19, 0, 0, tzinfo=UTC)
@@ -292,6 +297,15 @@ TENCENT_HY4_PROMOTION_START_AT = datetime(2026, 11, 4, tzinfo=_BEIJING_TIME).ast
 TENCENT_HY4_PROMOTION_END_AT = datetime(2027, 1, 1, tzinfo=_BEIJING_TIME).astimezone(UTC)
 TENCENT_HY4_LIST_PRICE = ProviderPrice(834_000, 2_501_000, 42_000)
 TENCENT_HY4_PROMOTION_PRICE = ProviderPrice(417_000, 1_250_500, 21_000)
+
+# Midnight Pacific on December 1 and January 1 (both PST). The reviewed
+# Toolcall manifest keeps its list rate; only authorizations in this window change.
+SCALEDOWN_TOOLCALL_PROMOTION_START_AT = datetime(2026, 12, 1, 8, tzinfo=UTC)
+SCALEDOWN_TOOLCALL_PROMOTION_END_AT = datetime(2027, 1, 1, 8, tzinfo=UTC)
+
+
+def _toolcall_promotion(at: datetime) -> bool:
+    return SCALEDOWN_TOOLCALL_PROMOTION_START_AT <= at < SCALEDOWN_TOOLCALL_PROMOTION_END_AT
 
 
 def _tencent_period(at: datetime) -> str:
@@ -1646,6 +1660,18 @@ _RETIREMENTS = (
         effective_at=TENCENT_HY4_PREVIEW_RETIREMENT_AT,
         replacement_model_ids=("tencent/hy4",),
     ),
+    # Atlas Cloud's December 3 notice (news@mail.atlascloud.ai): Hunyuan 4
+    # Preview (tencent/hy4-preview) "will be retired on Atlas Cloud on December
+    # 6 at 16:00 UTC", after which the id no longer accepts requests; switch to
+    # tencent/hy4. Same instant as Tencent's own TokenHub cutover. Retire only
+    # Atlas's route; SiliconFlow, GMI and io.net's hy4-preview routes stay.
+    _Retirement(
+        provider="atlas-cloud",
+        model_ids=frozenset({"tencent/hy4-preview"}),
+        upstream_ids=frozenset({"tencent/hy4-preview"}),
+        effective_at=ATLAS_HY4_PREVIEW_RETIREMENT_AT,
+        replacement_model_ids=("tencent/hy4",),
+    ),
     # Tencent Cloud's November 30 TokenHub notice decommissions Hy3 (model
     # parameter hy3) from 00:00:00 Beijing Time on December 30, 2026 (UTC+8, so
     # 2026-12-29 16:00 UTC) and recommends Hy4 flash (hy4-flash). Postpaid
@@ -2258,6 +2284,89 @@ _RETIREMENTS = (
         effective_at=ALIBABA_QWEN35_RETIREMENT_AT,
         replacement_model_ids=("qwen/qwen3.8-flash",),
     ),
+    # Alibaba Model Studio's December 3 notice on the decommissioning of
+    # selected legacy models: end of sale 2026-12-30, inference terminated
+    # 2027-03-01 (UTC+8), i.e. 2027-02-28 16:00 UTC. One entry per
+    # recommended replacement. Retire only Alibaba's routes; other providers'
+    # routes for the same models stay. Not encoded: qwen-plus-character and
+    # the dated qwen3.6-flash snapshot (not on the notice), and the notice's
+    # US-East-only qwen3.6-flash retirement (this provider serves the
+    # Frankfurt workspace, and retirements here are not region-scoped).
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset(
+            {
+                "qwen/qwen-flash",
+                "qwen/qwen-flash-2025-07-28",
+                "qwen/qwen3-coder-flash",
+                "qwen/qwen3-coder-flash-2025-07-28",
+                "qwen/qwen3.5-122b-a10b",
+                "qwen/qwen3.5-35b-a3b",
+                "qwen/qwen3.5-flash",
+                "qwen/qwen3.5-flash-2026-02-23",
+            }
+        ),
+        upstream_ids=frozenset(
+            {
+                "qwen-flash",
+                "qwen-flash-2025-07-28",
+                "qwen3-coder-flash",
+                "qwen3-coder-flash-2025-07-28",
+                "qwen3.5-122b-a10b",
+                "qwen3.5-35b-a3b",
+                "qwen3.5-flash",
+                "qwen3.5-flash-2026-02-23",
+            }
+        ),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.8-flash",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset(
+            {
+                "qwen/qwen-plus",
+                "qwen/qwen-plus-2025-12-01",
+            }
+        ),
+        upstream_ids=frozenset(
+            {
+                "qwen-plus",
+                "qwen-plus-2025-12-01",
+            }
+        ),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.7-plus",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"qwen/qwen3.5-27b"}),
+        upstream_ids=frozenset({"qwen3.5-27b"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.8-27b",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"moonshotai/kimi-k2.5"}),
+        upstream_ids=frozenset({"kimi-k2.5"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k3.1-pro",),
+    ),
+    # The notice names no replacement for Qwen3 VL Plus.
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"qwen/qwen3-vl-plus"}),
+        upstream_ids=frozenset({"qwen3-vl-plus"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+    ),
+    # Wan 2.7 text-to-video falls under the notice's wan2.7-* video family.
+    # Its suggested Wan 3.0 video model is not in TrustedRouter's catalog.
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"alibaba/wan-2.7"}),
+        upstream_ids=frozenset({"wan2.7-t2v"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+    ),
     # Scaleway's October 16 notice: GLM 5.2 reaches end of life on
     # 2026-11-16 and later requests are redirected to the different GLM 5.3
     # weights. Retire Scaleway's route at 00:00 UTC (date only) instead of
@@ -2715,6 +2824,15 @@ def provider_pricing_schedule(
     """Public timing metadata for a provider's variable token pricing."""
     effective_at = _effective_time(at)
 
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return {
+            "kind": "limited_time_discount", "timezone": "America/Los_Angeles",
+            "starts_at": SCALEDOWN_TOOLCALL_PROMOTION_START_AT.isoformat().replace("+00:00", "Z"),
+            "ends_at": SCALEDOWN_TOOLCALL_PROMOTION_END_AT.isoformat().replace("+00:00", "Z"),
+            "current_period": "promotion" if _toolcall_promotion(effective_at) else "list",
+            "discount_percent": 80, "rate_locked_at": "authorization",
+        }
+
     if provider_slug == "tencent" and model_id == "tencent/hy4":
         return {
             "kind": "limited_time_discount", "timezone": "Asia/Shanghai",
@@ -2829,6 +2947,8 @@ def provider_price_microdollars(
     early and makes the exact advertised transition deterministic.
     """
     effective_at = _effective_time(at)
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return ProviderPrice(0, 0) if _toolcall_promotion(effective_at) else None
     if provider_slug == "tencent" and model_id == "tencent/hy4":
         return (
             TENCENT_HY4_PROMOTION_PRICE

@@ -93,11 +93,21 @@ def test_modern_layout_matches_standard_and_resolution_tariffs():
     assert byteplus.video_resolution_prices(MODERN_MD) == byteplus.video_resolution_prices(MD)
 
 
+def test_wrapped_tariff_cells_preserve_rates_and_video_resolutions():
+    wrapped = MODERN_MD
+    for cell in ("Input", "Cached input", "Cache storage", "Output", "$0.50", "$3.00",
+                 "Online inference", "480p and 720p", "1080p", "$10.70", "Not supported"):
+        wrapped = wrapped.replace(f"|{cell} |", f"|<br>{cell}<br> |")
+    assert byteplus.parse_prices(wrapped) == byteplus.parse_prices(MODERN_MD)
+    assert byteplus.video_resolution_prices(wrapped) == byteplus.video_resolution_prices(MODERN_MD)
+
+
 @pytest.mark.parametrize("old,new", [
     ("USD per million tokens", "USD per thousand tokens"),
     ("**Standard**\n|Provider", "**Other**\n|Provider"),
     ("|Input |Cached input |Cache storage |Output |", "|Input |Output |Cache storage |Cached input |"),
     ("|$0.50 |$0.10", "|$0.50 or $0.25 |$0.10"),
+    ("|$0.50 |$0.10", "|<br>$0.50<br>$0.25<br> |$0.10"),
     ("|$0.50 |$0.10", "|EUR0.50 |$0.10"),
     ("|(128, 256]", "|Unknown tier"),
     ("**Input without video**\n|Model", "**Other input**\n|Model"),
