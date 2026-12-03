@@ -21,7 +21,6 @@ from trusted_router.services.checkout_fees import (
 from trusted_router.services.email import sendable_address
 from trusted_router.services.paused_topup import refuse_topup_if_abuse_paused
 from trusted_router.services.stripe_radar import payment_account_signals
-from trusted_router.signup_gate import is_disposable_email
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
 
@@ -34,16 +33,20 @@ INVALID_CHECKOUT_EMAIL_MESSAGE = (
 def _stripe_prefill_email(account_email: str | None) -> str | None:
     """The account email to hand Stripe, or None to let Stripe ask the payer.
 
-    Stored emails were not all checked by us: OAuth profiles from before the
-    disposable-address gate, and older wallet emails written unverified as
-    free text. Stripe refuses some of them. Omitting the address takes the
-    same path as an account with no email, so an address these stricter
-    checks wrongly flag still pays; the payer only types an email at Stripe.
-    A usable address is passed through unchanged.
+    Stored emails were not all checked by us: older wallet emails were written
+    unverified as free text, and Stripe refuses an address that is not one
+    bare addr-spec. Omitting it takes the same path as an account with no
+    email, so an address this stricter check wrongly flags still pays; the
+    payer only types an email at Stripe. A usable address is passed through
+    unchanged.
+
+    A disposable-domain address is deliberately still sent. Stripe accepts it,
+    Radar scores it as a risk signal, and a fraud report blocks the account's
+    own address instead of whatever the payer would type.
     """
     if not account_email:
         return None
-    if sendable_address(account_email) is None or is_disposable_email(account_email):
+    if sendable_address(account_email) is None:
         return None
     return account_email
 
@@ -51,11 +54,20 @@ def _stripe_prefill_email(account_email: str | None) -> str | None:
 def _is_email_rejection(
     exc: stripe.InvalidRequestError, sent_args: dict[str, Any], email_param: str
 ) -> bool:
-    """True only when Stripe refused the email we actually sent as email_param."""
+    """True only when Stripe refused the email we actually sent as email_param.
+
+    A different code on our email field (for example ``parameter_unknown``) is
+    a configuration error, and an email message about a different field is not
+    ours either; both must keep raising so they reach Sentry as 500s.
+    """
     if email_param not in sent_args:
         return False
-    if exc.code == "email_invalid" or exc.param == email_param:
+    if exc.code == "email_invalid":
         return True
+    if exc.param == email_param:
+        return exc.code is None
+    if exc.param or exc.code:
+        return False
     # Stripe has returned this one without param/code; match it narrowly.
     return (exc.user_message or "").lower().startswith("invalid email address")
 
