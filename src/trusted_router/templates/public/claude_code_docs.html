@@ -47,5 +47,14 @@ export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
 <p><a href="/docs/spend-controls">Cap what an agent can spend</a> with a dedicated key and daily, weekly or monthly USD limits. Set <code>budget_strict: true</code> and <code>budget_alert_only: false</code> when creating the key to include outstanding estimates in enforcement; actual charges can exceed estimates.</p>
 <p><a href="/docs/prompt-caching">Prompt caching</a> preserves Anthropic content blocks and <code>cache_control</code> on <code>/v1/messages</code>. Read <a href="/who-can-see-your-data">who can see your data</a> for the data-access boundaries.</p>
 </section>
+<section class="content-section" id="troubleshooting">
+<h2>Troubleshooting</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Symptom</th><th scope="col">Fix</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Authentication fails</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Put the key in <code>ANTHROPIC_AUTH_TOKEN</code>, which Claude Code sends as a Bearer token. Run <code>/status</code> to check for a conflicting login or <code>ANTHROPIC_API_KEY</code>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Model not found</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Use a listed ID from <a href="#models">Which Claude models</a>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>Unexpected model or cost</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Check <code>ANTHROPIC_MODEL</code> and the alias variables, then confirm the model with <code>/status</code>.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Symptom</span>You want DeepSeek, GLM or Kimi</td><td><span class="reference-cell-label" aria-hidden="true">Fix</span>Connect <a href="/docs/opencode">OpenCode</a> with the same TrustedRouter key.</td></tr>
+</tbody></table></div>
+</section>
 </div>
 {% endblock %}

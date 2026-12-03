@@ -209,8 +209,6 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/gpt-vs-gemini",
     "/gemini-vs-claude",
     "/best-llm-for-coding",
-    "/claude-code-router",
-    "/opencode-models",
     "/coding-agent-api-keys",
 
     "/abliterated-deepseek",
@@ -1506,36 +1504,6 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
         ),
     ),
-    "claude-code-router": PublicPage(
-        template="public/seo_claude_code_router.html",
-        title="Claude Code Router: API Keys, Proxy Setup and Model Choice",
-        description="Connect Claude Code to TrustedRouter with a gateway API key. Copy the Messages endpoint setup, verify your model and test a tool call in a small project.",
-        faq_items=(
-            (
-                "Is a Claude Code proxy the same as an HTTP proxy?",
-                "No. An LLM gateway routes model API requests. A general network proxy controls network connectivity; its settings and responsibilities differ.",
-            ),
-            (
-                "Can Claude Code officially use other model families?",
-                "Anthropic does not support non-Claude models through gateways. Compatible endpoints still require separate testing of agent features, and alternative clients may fit multi-model use better.",
-            ),
-        ),
-    ),
-    "opencode-models": PublicPage(
-        template="public/seo_opencode_models.html",
-        title="OpenCode Models: API Keys, DeepSeek and Gateway Setup",
-        description="Set up OpenCode models with a TrustedRouter API key. Copy a custom provider configuration, choose DeepSeek or Kimi and test a complete coding interaction.",
-        faq_items=(
-            (
-                "Where do I put an OpenCode API key?",
-                "Use the selected provider connection or the environment variable named by your configuration. Keep the secret out of committed project files.",
-            ),
-            (
-                "Can I use an OpenRouter key with TrustedRouter?",
-                "No. Each gateway issues its own credentials. Change the key, endpoint and model configuration together when switching connections.",
-            ),
-        ),
-    ),
     "coding-agent-api-keys": PublicPage(
         template="public/seo_coding_agent_api_keys.html",
         title="Codex and Cursor API Keys: Model Gateway Setup",
@@ -1635,10 +1603,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
     "docs/claude-code": PublicPage(
         template="public/claude_code_docs.html",
-        title="Use Claude Code through TrustedRouter",
+        title="Claude Code router with TrustedRouter: API key and setup",
         description=(
-            "Keep the same Claude Code with one TrustedRouter key, Claude models from multiple providers, "
-            "and per-key spend caps. Connect through the Anthropic Messages API with two environment variables."
+            "Use TrustedRouter as your Claude Code router: one API key, Claude models from multiple providers "
+            "and per-key spend caps, set up with two environment variables."
         ),
         faq_items=(
             ("How do I point Claude Code at a gateway, proxy or router?",
@@ -1661,6 +1629,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "price per million. The guide works an example of 50 requests at current prices for the cheapest "
              "listed Claude model and the newest Opus; listed prices already include the 5.5% fee. "
              "Usage is metered against the key set in ANTHROPIC_AUTH_TOKEN."),
+            ("Can Claude Code use DeepSeek, GLM or Kimi through TrustedRouter?",
+             "Claude Code runs Claude models: set ANTHROPIC_MODEL to a listed Claude ID. For DeepSeek, GLM "
+             "or Kimi in a coding agent, connect OpenCode with the same TrustedRouter key."),
         ),
     ),
     "docs/opencode": PublicPage(
@@ -5800,7 +5771,7 @@ def llms_txt(settings: Settings) -> str:
 def _llms_agent_cost_guides(domain: str) -> list[str]:
     return [
         "## Agent setup and gateway costs",
-        f"- [Use Claude Code through TrustedRouter](https://{domain}/docs/claude-code): "
+        f"- [Claude Code router with TrustedRouter: API key and setup](https://{domain}/docs/claude-code): "
         "ANTHROPIC_BASE_URL, Claude model prices, session costs and per-key spend limits.",
         f"- [Use OpenCode with TrustedRouter](https://{domain}/docs/opencode): "
         "API key setup, model selectors, DeepSeek configuration, and OpenRouter setup comparison.",

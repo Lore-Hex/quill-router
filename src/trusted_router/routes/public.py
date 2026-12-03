@@ -1433,14 +1433,6 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def seo_best_llm_for_coding() -> str:
         return public_page_html(settings, "best-llm-for-coding")
 
-    @public_html_route("/claude-code-router")
-    def seo_claude_code_router() -> str:
-        return public_page_html(settings, "claude-code-router")
-
-    @public_html_route("/opencode-models")
-    def seo_opencode_models() -> str:
-        return public_page_html(settings, "opencode-models")
-
     @public_html_route("/coding-agent-api-keys")
     def seo_coding_agent_api_keys() -> str:
         return public_page_html(settings, "coding-agent-api-keys")

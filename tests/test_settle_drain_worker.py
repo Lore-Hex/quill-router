@@ -137,8 +137,6 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/gpt-vs-gemini", "seo_gpt_vs_gemini"),
                           ("/gemini-vs-claude", "seo_gemini_vs_claude"),
                           ("/best-llm-for-coding", "seo_best_llm_for_coding"),
-                          ("/claude-code-router", "seo_claude_code_router"),
-                          ("/opencode-models", "seo_opencode_models"),
                           ("/coding-agent-api-keys", "seo_coding_agent_api_keys")):
         for path in (base, base + "/"):
             docs_route = [path, ["GET", "HEAD"],

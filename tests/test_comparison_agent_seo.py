@@ -12,8 +12,6 @@ PATHS = (
     "/gpt-vs-gemini",
     "/gemini-vs-claude",
     "/best-llm-for-coding",
-    "/claude-code-router",
-    "/opencode-models",
     "/coding-agent-api-keys",
 )
 
@@ -59,16 +57,6 @@ def test_guide_internal_links_resolve(client: TestClient) -> None:
 
 
 def test_client_examples_keep_protocols_and_secrets_separate(client: TestClient) -> None:
-    opencode = client.get("/opencode-models").text
-    config_text = re.search(r'<pre><code>(\{.*?\})</code></pre>', opencode, re.S)
-    assert config_text
-    config = json.loads(config_text.group(1))
-    provider = config["providers"]["trustedrouter"]
-    assert provider["env"] == ["TRUSTEDROUTER_API_KEY"]
-    assert provider["settings"]["baseURL"].endswith("/v1")
-    claude = client.get("/claude-code-router").text
-    assert 'ANTHROPIC_BASE_URL="https://api.trustedrouter.com"' in claude
-    assert "does not support routing Claude Code to non-Claude models" in claude
     keys = client.get("/coding-agent-api-keys").text
     assert 'wire_api = "responses"' in keys
     assert 'env_key = "TRUSTEDROUTER_API_KEY"' in keys
