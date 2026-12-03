@@ -2,7 +2,9 @@
 # own address, and no DNS name points at it. Clients still reach the gateways
 # through the per-instance A records quill-cloud-proxy's reconciler publishes.
 # This file exists so the path can be proven against the serving fleet before
-# anything is moved onto it (docs/design/gateway-load-balancer.md).
+# anything is moved onto it (docs/design/gateway-load-balancer.md). Whether a
+# name points here is not decided in this file: it is the reconciler's
+# setting in quill-cloud-proxy (off, mixed, only), and it is off.
 #
 # WHY A PROXY AND NOT A PASSTHROUGH BALANCER
 #
@@ -30,9 +32,10 @@
 # creates and rolls (tools/gcp-enclave-migs.txt there). They are looked up, not
 # managed: the measured release and the groups' size stay with that tooling.
 # A group must carry the named port below: it is the port the balancer sends
-# that group's connections to. It was set by hand on the four groups, and
-# nothing in the deploy tooling changes it; step 3 of the design note makes
-# that tooling assert it.
+# that group's connections to. It was set by hand on the four groups. From
+# step 3 of the design note the gateway's deploy script keeps it: it gives the
+# port to a new group and to a group that lacks it, and refuses to roll a
+# group whose port of that name is another number.
 #
 # The firewall: quill-allow-public-tls already admits 443 from everywhere,
 # which includes Google's proxy ranges, so client traffic needs no new rule.
@@ -49,24 +52,61 @@
 # against Google's proxy addresses and callers here share buckets with each
 # other. One thing still differs from a gateway's own address once the path
 # serves again: during a rollout the balancer can hand a caller a new
-# instance before the rollout's gates have passed it. That is accepted for
-# the dark stage and is why no name may point here before steps 2 and 3 are
-# done.
+# instance before the rollout's gates have passed it. That is accepted while
+# the reconciler's setting is off, when the only callers are the proof's own
+# and whoever scans the address. With the setting on, the rollout takes a
+# region's backend to capacity 0 before it replaces anything there and puts
+# it back after the region's gates (WHO OWNS THE BACKENDS, below).
+#
+# WHO OWNS THE BACKENDS
+#
+# This file creates the backend service with the four groups as backends.
+# After that the backend set is not Terraform's: the backend service ignores
+# changes to it (lifecycle, below). The gateway rollout drains a region by
+# setting its backend's capacity to 0 and restores it to 1 after the region's
+# gates, and an apply of this root in between must not put the capacity back.
+# Capacity is one field of an element of a set, and Terraform cannot ignore
+# one field of a set's element, so the whole set is ignored. What that costs:
+#
+#   - Editing local.gateway_groups, or a backend's balancing mode or
+#     utilization here, changes nothing that is live. The `check` block at
+#     the end of this file warns, on every plan, while the live backends are
+#     not the groups of the map.
+#   - Adding a region is an operator's
+#     `gcloud compute backend-services add-backend` at capacity 0, with the
+#     balancing mode and utilization of the others, and then the map edit.
+#     With the reconciler's setting on, the clear at the end of the region's
+#     next rollout restores its capacity; turning the setting on brings every
+#     backend's capacity in line with the drains.
+#   - Removing one is `gcloud compute backend-services remove-backend`, then
+#     the map edit.
+#
+# The backend service's description carries the marker
+# [gateway-rollout-owns-capacity]. The gateway tooling reads it at run time
+# and refuses to turn the reconciler's setting on, or to publish the
+# balancer's address, on a backend service without it: that is how it knows
+# this file's lifecycle rule has been applied. The marker and the rule go
+# together (tests/test_gateway_lb_terraform.py); never write one without the
+# other.
 #
 # SWITCHING IT OFF, AND CHANGING THE GROUPS
 #
-# Through CI, the switch is local.gateway_groups: emptied (`= {}`), the
-# backend service keeps no backend (an in-place update), nothing is probed and
-# nothing is served. tests/test_gateway_lb_terraform.py accepts the empty map
-# as that state. Reverting this file instead plans deletions, which infra-apply's
-# plan guard refuses, and that blocks every later apply; deleting these
-# resources is an operator's plan and apply. A hand-removed backend comes back
-# on the next apply.
+# For clients the switch is the reconciler's setting in quill-cloud-proxy:
+# off publishes the instances' own addresses within one pass and one record
+# lifetime, and it needs nothing from this root
+# (docs/runbooks/gateway-balancer.md there). The balancer stays up either
+# way.
 #
-# Before a gateway group is deleted or renamed, take it out of
-# local.gateway_groups and apply: GCP refuses to delete a group a backend
-# service names, and the lookup below fails every plan of this root for a
-# group that is gone.
+# To take the balancer itself out of service, remove its backends by hand
+# (above); emptying local.gateway_groups no longer does that. Reverting this
+# file plans deletions, which infra-apply's plan guard refuses, and that
+# blocks every later apply; deleting these resources is an operator's plan
+# and apply.
+#
+# Before a gateway group is deleted or renamed, remove its backend by hand,
+# take it out of local.gateway_groups and apply: GCP refuses to delete a
+# group a backend service names, and the lookup below fails every plan of
+# this root for a group that is gone.
 
 locals {
   gateway_tls_port      = 443
@@ -164,10 +204,13 @@ resource "google_compute_health_check" "gateway" {
   }
 }
 
+# The marker in brackets in the description is read by the gateway tooling
+# (WHO OWNS THE BACKENDS, above). It says this resource ignores its backend
+# set, so it stays exactly as long as the lifecycle block below does.
 resource "google_compute_backend_service" "gateway" {
   project               = local.gcp_project_id
   name                  = "tr-gateway-backend"
-  description           = "The GCP gateway fleet behind the gateway load balancer (TCP; TLS ends in the workload)"
+  description           = "The GCP gateway fleet behind the gateway load balancer (TCP; TLS ends in the workload) [gateway-rollout-owns-capacity]"
   load_balancing_scheme = "EXTERNAL_MANAGED"
   protocol              = "TCP"
   port_name             = local.gateway_tls_port_name
@@ -180,16 +223,20 @@ resource "google_compute_backend_service" "gateway" {
   # first.
   timeout_sec = 3600
 
-  # Zero while the balancer is dark, on purpose. Once a group is a backend,
-  # the group waits this long before it deletes ANY instance it removes, the
-  # old instances of a gateway rollout included, whether or not a connection
-  # is open. The rollout's waits (deploy-enclave-gcp.yml and
-  # tools/roll-secondary-region.sh in quill-cloud-proxy) are budgeted for
-  # today's deletions; ten minutes more per replaced instance would run them
-  # past their timeouts and into a rollback. Raising this is step 3 of the
-  # design note and ships with those budgets.
+  # Zero, on purpose. Once a group is a backend, the group waits this long
+  # before it deletes ANY instance it removes, the old instances of a gateway
+  # rollout included, whether or not a connection is open. The rollout's
+  # waits (deploy-enclave-gcp.yml and tools/roll-secondary-region.sh in
+  # quill-cloud-proxy) are budgeted for today's deletions: the rollout job's
+  # modelled worst case is 354.5 of its 355 minutes, and ten minutes more per
+  # replaced instance takes it to 434.5. Until scale-in (step 5 of the design
+  # note) nothing needs this: every instance a rollout deletes is in a region
+  # whose backend is already at capacity 0. The note has the plan for raising
+  # it, and what has to be proven first.
   connection_draining_timeout_sec = 0
 
+  # What the backend service is created with. Ignored afterwards (lifecycle,
+  # below): the live set is the rollout's and the operator's.
   dynamic "backend" {
     for_each = data.google_compute_region_instance_group.gateway
     content {
@@ -210,6 +257,14 @@ resource "google_compute_backend_service" "gateway" {
   log_config {
     enable      = true
     sample_rate = 1.0
+  }
+
+  lifecycle {
+    # The backend set, and nothing else. See WHO OWNS THE BACKENDS at the top
+    # of this file before widening or removing this: without it, an apply
+    # during a gateway rollout sends balancer traffic to a region the rollout
+    # has drained, onto instances no gate has passed.
+    ignore_changes = [backend]
   }
 }
 
@@ -244,6 +299,29 @@ resource "google_compute_global_forwarding_rule" "gateway_tls" {
   ip_address            = google_compute_global_address.gateway.id
   port_range            = tostring(local.gateway_tls_port)
   target                = google_compute_target_tcp_proxy.gateway.id
+}
+
+# The live backends against local.gateway_groups. Terraform no longer corrects
+# a difference (WHO OWNS THE BACKENDS, above), so this says there is one: a
+# backend added or removed by hand without the map edit, or the reverse. A
+# failed check is a warning on the plan and the apply, not an error. It reads
+# the resource as refreshed, which with the backend set ignored is the live
+# set, and compares group paths, not whole URLs.
+#
+# The try() keeps it a warning. regex() raises when a group is not a regional
+# instance group (a zonal group, a network endpoint group: whatever someone
+# added by hand), and an error in a condition fails the plan of this whole
+# root, which blocks every apply. With try(), such a group is compared as its
+# whole URL: it matches nothing in the map, the condition is false, and the
+# plan warns.
+check "gateway_backends_are_the_gateway_groups" {
+  assert {
+    condition = (
+      toset([for backend in google_compute_backend_service.gateway.backend : try(regex("regions/[^/]+/instanceGroups/[^/]+$", backend.group), backend.group)])
+      == toset([for group in values(local.gateway_groups) : "regions/${group.region}/instanceGroups/${group.name}"])
+    )
+    error_message = "The gateway load balancer's live backends are not the groups of local.gateway_groups (infra/gateway_lb.tf). Terraform ignores the backend set: bring the two together by hand, as that file's header says."
+  }
 }
 
 output "gateway_lb_address" {
