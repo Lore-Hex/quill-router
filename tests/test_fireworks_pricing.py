@@ -435,6 +435,41 @@ def test_fireworks_fetch_publishes_flex_and_spot_under_their_own_native_ids(
     assert rows["z-ai/glm-5.3-flash"]["upstream_id"] == "accounts/fireworks/models/glm-5p3-flash"
 
 
+@pytest.mark.parametrize("listed", [True, False])
+def test_fireworks_deepseek_ultrafast_requires_its_own_price_and_native_router(
+    monkeypatch: pytest.MonkeyPatch, listed: bool,
+) -> None:
+    model = "deepseek/deepseek-v4-1-flash-1017-ultrafast"
+    native = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast"
+    link = "https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash-1017"
+    standard = f"| [DeepSeek V4.1 Flash 1017]({link}) | $0.30 / $0.006 / $1.20 |"
+    ultra = f"| [DeepSeek V4.1 Flash 1017 Ultra-fast]({link}) | $1.20 / $0.024 / $4.80 |"
+    assert model not in fireworks_parser.parse(standard)
+    parsed = fireworks_parser.parse(ultra + "\n" + standard)
+    assert parsed["deepseek/deepseek-v4p1-flash-1017"]["prompt_micro_per_m"] == 300_000
+    assert parsed[model] == {
+        "prompt_micro_per_m": 1_200_000, "prompt_cached_micro_per_m": 24_000,
+        "completion_micro_per_m": 4_800_000,
+    }
+    prices = {mid: _price() for mid in fireworks.EXPECTED_MODELS}
+    prices[model] = ModelPrice(**parsed[model])
+    live = [{"id": fireworks.UPSTREAM_ID_MAP[mid]} for mid in fireworks.EXPECTED_MODELS]
+    if listed:
+        live.append({"id": native, "supports_tools": True})
+    monkeypatch.setattr(fireworks, "_live_model_rows", lambda: live)
+    monkeypatch.setattr(fireworks, "UPSTREAM_ID_MAP", dict(fireworks.UPSTREAM_ID_MAP))
+    monkeypatch.setattr(fireworks, "fetch_provider", lambda **kw: ProviderPricingResult(
+        slug="fireworks", prices=prices, source="deterministic",
+    ))
+    result = fireworks.fetch()
+    rows = fireworks._DISCOVERED_MANIFEST_ROWS
+    assert (model in rows) == (model in result.prices) == listed
+    if listed:
+        assert rows[model]["upstream_id"] == native
+        assert rows[model]["supported_features"] == ["tools"]
+        assert rows[model]["input_modalities"] == ["text", "image"]
+
+
 def test_fireworks_parser_auto_discovers_linked_standard_family_rows() -> None:
     parsed = fireworks_parser.parse(
         """
