@@ -240,8 +240,9 @@ add_secret_env_if_exists \
   "trustedrouter-veriff-shared-secret-key"
 # Cloudflare Turnstile secret for the wallet email-verification human check.
 # Bound through the optional helper, so a deploy never fails on it; read
-# through the runtime account's project-level secret accessor role, and
-# unused while TR_TURNSTILE_MODE below is off.
+# through the runtime account's project-level secret accessor role. Needed
+# while TR_TURNSTILE_MODE below is enforce: without it the service refuses
+# to start, so the deploy's readiness gate catches a missing secret.
 add_secret_env_if_exists "TR_TURNSTILE_SECRET_KEY" "trustedrouter-turnstile-secret"
 add_secret_env_if_exists "TR_TWILIO_ACCOUNT_SID" "trustedrouter-twilio-account-sid"
 add_secret_env_if_exists "TR_TWILIO_API_KEY_SID" "trustedrouter-twilio-api-key-sid"
@@ -592,10 +593,11 @@ ENV_VARS=(
   "TR_VERIFF_BASE_URL=https://stationapi.veriff.com"
   # Turnstile human check on wallet email-verification requests. The widget
   # (managed mode) and its secret, trustedrouter-turnstile-secret, exist; the
-  # site key is public. Off until a real wallet sign-up has been tried by
-  # hand on this deploy; turning it on is this one line set to enforce.
+  # site key is public. Enforced: scripted wallet accounts were using the
+  # code-request routes to probe which disposable domains receive mail.
+  # Setting this back to off removes the widget and the check.
   # Enforce without both keys refuses to start.
-  "TR_TURNSTILE_MODE=off"
+  "TR_TURNSTILE_MODE=enforce"
   "TR_TURNSTILE_SITE_KEY=0x4AAAAAAGdYmybjI4WSNJeh"
   "TR_TELNYX_FROM_NUMBER=+17869471547"
   "TR_TELNYX_TEXML_ACCOUNT_ID=1eea716a-02e0-4d4f-96fa-36d1f556edca"
