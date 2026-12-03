@@ -110,6 +110,27 @@ type KeyFacts struct {
 	// (storage_gcp_counters.key_usage_shard_count raises, a 500), so a
 	// limitless strict key with another count passes (edge/decide.go).
 	Shards int
+	// Cap is the key's lifetime cap, nil for a key with none, and for one
+	// with a cap that stays out of the cohort as key_limit: a budget_strict
+	// key, a limit Go does not read exactly, or windows Go does not read
+	// exactly (docs/design/fast-admission-e2-soft-caps.md section 4.2). A
+	// key with a Cap is Eligible: the edge policy's fastpath_pilot_soft_caps
+	// keeps it out, at key_limit's place in the fact order
+	// (edge/decide.go), and under enforce the room its tr_key_limit rows
+	// leave decides each request (keycap.Check). It may carry Windows
+	// too, which gate it as they gate any key.
+	Cap *KeyCap
+}
+
+// KeyCap is a key's lifetime cap as its stored body carries it: Limit is
+// limit_microdollars, a JSON integer from 0 to int64's largest, and Shards
+// the usage_shard_count, the tr_key_limit rows the cap is partitioned over
+// (docs/design/key-usage-row-sharding.md). The edge compares Limit with what
+// the rows add up to, so a cap changed since the body was read passes
+// (key_cap.config_drift); the room is the rows' alone.
+type KeyCap struct {
+	Limit  int64
+	Shards int
 }
 
 // KeyWindows are a key's configured spend windows as Python's authorize
@@ -156,10 +177,15 @@ func (k KeyFacts) At(now time.Time) (bool, string) {
 // fact order (after key_limit, before key_budget_strict), as Python's pilot
 // reads them while no mode of fastpath_pilot_key_windows covers them, and a
 // limitless strict key an exclusion at key_budget_strict's, as Python's
-// pilot keeps every strict key out: the reason gateway_key_vectors_v1.json
-// gives, and the edge's under both modes off.
+// pilot keeps every strict key out, and a key with a lifetime cap an
+// exclusion at key_limit's, before its windows, as Python's pilot keeps
+// every capped key out (pilot_key_capped): the reason
+// gateway_key_vectors_v1.json gives, and the edge's under every mode off.
 func (k KeyFacts) PilotAt(now time.Time) (bool, string) {
 	ok, reason := k.At(now)
+	if ok && k.Cap != nil {
+		return false, ReasonKeyLimit
+	}
 	if k.Windows != nil && (ok || reason == ReasonKeyBudgetStrict) {
 		return false, k.Windows.Reason()
 	}
@@ -256,7 +282,26 @@ func ParseKey(body string) KeyFacts {
 	case app != "":
 		k.Reason = ReasonKeyApp
 	case f.set("limit_microdollars"):
+		// A lifetime cap keeps the key out, as it always has, unless every
+		// part of it is one the soft-cap rule reads exactly: the limit a
+		// JSON integer from 0 to int64's largest (Python reserves against
+		// the row's mirror of whatever the body holds), the key not strict
+		// (a strict key's reserve also counts its windows, in its own
+		// transaction), and its windows, if any, ones keyWindows reads. Then
+		// it is in the cohort with its Cap, which the edge policy's
+		// fastpath_pilot_soft_caps gates (edge/decide.go). Anything else is
+		// key_limit, whatever else is wrong with it, as before.
 		k.Reason = ReasonKeyLimit
+		limit, ok := f.integer("limit_microdollars")
+		if !ok || limit < 0 || strict {
+			break
+		}
+		windows, field := keyWindows(f, int(shards))
+		if field != "" {
+			break
+		}
+		k.Reason, k.Eligible, k.Tags, k.Shards = "", true, tags, int(shards)
+		k.Cap, k.Windows = &KeyCap{Limit: limit, Shards: int(shards)}, windows
 	default:
 		// spend_windows.key_window_limits: the configured windows, alert-only
 		// or not, read at their place in the fact order. They keep the key
@@ -347,9 +392,9 @@ var consultedKeyFields = map[string]string{
 	"expires_at":                 "ExpiresAt, key_expired",
 	"federated_home":             "key_federated",
 	"hash":                       "Hash",
-	"include_byok_in_limit":      "not read: truthiness never raises, and only a BYOK request, never Go's, uses it",
+	"include_byok_in_limit":      "not read: truthiness never raises, and only a BYOK request, never Go's, uses it; the cap check reads the row's include_byok, as Python's reserve does",
 	"limit_daily_microdollars":   "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
-	"limit_microdollars":         "key_limit",
+	"limit_microdollars":         "key_limit; Cap.Limit when a JSON integer from 0 on a key that is not strict",
 	"limit_monthly_microdollars": "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"limit_weekly_microdollars":  "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"lookup_hash":                "LookupHash",

@@ -180,6 +180,12 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000027"),
             Decimal("0.0000027"),
         ),
+        # TokenHub DescribeModelList and the Singapore console agree (2026-12-02):
+        # $0.10/M cache read; the public table still shows $0.05/M.
+        (
+            "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input",
+            "prompt", Decimal("0.00000005"), Decimal("0.00000010"),
+        ),
         # Featherless's authenticated GET https://api.featherless.ai/v1/models,
         # verified 2026-10-11: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B reports
         # prompt=0.0000004312 and completion=0.00000112 USD/token (4x), with

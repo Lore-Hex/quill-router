@@ -287,7 +287,7 @@ func TestTheShadowCountsAStrictKeysComparisonsApart(t *testing.T) {
 		}
 	}
 	sh.flush()
-	if len(lines) != 1 || !strings.HasSuffix(lines[0], " strict=%s") {
+	if len(lines) != 1 || !strings.Contains(lines[0], " strict=%s ") {
 		t.Fatalf("the period's line: %q", lines)
 	}
 	if got := (&Edge{full: sh}).DecideShadowCounts(); got.Strict == nil {

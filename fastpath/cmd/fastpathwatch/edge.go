@@ -16,6 +16,7 @@ import (
 	"google.golang.org/api/option"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/edge"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 )
 
 // The edge report (fastpathwatch edge, G12 of
@@ -146,6 +147,45 @@ type i2 struct {
 	StrictAgreeFull  int64 `json:"strict_agree_full"`
 	StrictWouldAdmit int64 `json:"strict_would_admit_python_refused"`
 	StrictPythonBusy int64 `json:"strict_python_busy"`
+	// The gate of fastpath_pilot_soft_caps
+	// (docs/design/fast-admission-e2-soft-caps.md section 6). From the
+	// shadow's soft_cap map, the classes of the capped keys' decisions:
+	// SoftCapCompared their comparable requests (agree_full and differ),
+	// SoftCapAgreeFull those that agreed, SoftCapWouldAdmit Python's
+	// refusals of one Go would admit (the gate's zero), SoftCapNear the
+	// requests Go would pass as near the cap, whatever Python answered,
+	// SoftCapWouldPass every request Go would pass for a key_cap.* reason
+	// (near among them) and SoftCapUnchecked Python's cap refusals of a
+	// decision whose rows the shadow did not read. SoftCapRace are Python's
+	// cap refusals of a request Go would admit that a re-read confirmed as
+	// a race (cap_race.*: counted, each one read, never paged), and
+	// SoftCapRaceUnconfirmed those no re-read settled
+	// (cap_race_unconfirmed.*: paged, and against the gate's zero as a
+	// would-admit is). From its caps map, the cap checks: SoftCapReads the
+	// reads made, SoftCapAdmits the checks that would admit whose answer
+	// from Python arrived (admit.answered, the gate's count: a refusal of
+	// one would have been seen), SoftCapNearPythonRefused the checks that
+	// passed as key_cap.near where Python answered the cap's 402
+	// (near.cap_refused, the gate's floor: Python's cap refusals seen on
+	// checked requests), SoftCapNearPythonRefusedKeys the distinct keys
+	// among those (soft_cap_near_refused_keys: a node's figure since its
+	// set began, taken as distinct_keys is, the largest of a set begun at
+	// or after the span's start and never a sum, so the floor is not one
+	// spent key retried) and SoftCapUnread the reads that failed or ran
+	// late.
+	SoftCapCompared              int64 `json:"soft_cap_compared"`
+	SoftCapAgreeFull             int64 `json:"soft_cap_agree_full"`
+	SoftCapWouldAdmit            int64 `json:"soft_cap_would_admit_python_refused"`
+	SoftCapRace                  int64 `json:"soft_cap_race"`
+	SoftCapRaceUnconfirmed       int64 `json:"soft_cap_race_unconfirmed"`
+	SoftCapNear                  int64 `json:"soft_cap_near"`
+	SoftCapWouldPass             int64 `json:"soft_cap_would_pass"`
+	SoftCapUnchecked             int64 `json:"soft_cap_unchecked"`
+	SoftCapReads                 int64 `json:"soft_cap_reads"`
+	SoftCapAdmits                int64 `json:"soft_cap_admits"`
+	SoftCapNearPythonRefused     int64 `json:"soft_cap_near_python_refused"`
+	SoftCapNearPythonRefusedKeys int64 `json:"soft_cap_near_python_refused_keys"`
+	SoftCapUnread                int64 `json:"soft_cap_unread"`
 }
 
 // i3 are the I3 gate's figures (docs/design/fast-admission-e2-g15-async.md
@@ -189,8 +229,10 @@ type edgeReport struct {
 
 	seen map[string]bool
 	// distinctKeys is the largest distinct_keys taken, distinctExcluded
-	// the lines whose figure was not (i2's DistinctKeys).
+	// the lines whose figure was not (i2's DistinctKeys). capRefusedKeys is
+	// the largest soft_cap_near_refused_keys, taken from the same lines.
 	distinctKeys, distinctExcluded int64
+	capRefusedKeys                 int64
 }
 
 // add counts one entry's line; a count line that does not read fails the
@@ -228,7 +270,13 @@ func (r *edgeReport) add(e logEntry) error {
 // the period's to sum and this is not: the node's figure since its set
 // began (distinct_keys_since), taken as the span's when it is the largest
 // of a set begun at or after the span's start, else counted excluded.
+//
+// soft_cap_near_refused_keys is a figure of the same kind, on the same line
+// and since the same instant: it is taken out and kept on the same terms,
+// never summed.
 func (r *edgeReport) distinct(l edge.CountsLine) {
+	refused := l.Counts["soft_cap_near_refused_keys"]
+	delete(l.Counts, "soft_cap_near_refused_keys")
 	keys, ok := l.Counts["distinct_keys"]
 	if !ok {
 		return
@@ -241,6 +289,7 @@ func (r *edgeReport) distinct(l edge.CountsLine) {
 		return
 	}
 	r.distinctKeys = max(r.distinctKeys, keys)
+	r.capRefusedKeys = max(r.capRefusedKeys, refused)
 }
 
 // gates fills the I2 figures from the sums.
@@ -307,6 +356,34 @@ func (r *edgeReport) gates() {
 			g.StrictWouldAdmit += n
 		}
 	}
+	for class, n := range sh.ByName["soft_cap"] {
+		switch {
+		case class == edge.ClassAgreeFull:
+			g.SoftCapAgreeFull += n
+			g.SoftCapCompared += n
+		case class == edge.ClassDifferAny:
+			g.SoftCapCompared += n
+		case strings.HasPrefix(class, edge.ClassWouldAdmit+"."):
+			g.SoftCapWouldAdmit += n
+		case strings.HasPrefix(class, edge.ClassCapRace+"."):
+			g.SoftCapRace += n
+		case strings.HasPrefix(class, edge.ClassCapRaceUnconfirmed+"."):
+			g.SoftCapRaceUnconfirmed += n
+		case strings.HasPrefix(class, edge.ClassCapUnchecked+"."):
+			g.SoftCapUnchecked += n
+		case strings.HasPrefix(class, edge.ClassPythonAnsweredGoPassed+".key_cap."),
+			strings.HasPrefix(class, edge.ClassGoPassed+".key_cap."):
+			g.SoftCapWouldPass += n
+			if strings.HasSuffix(class, "."+keycap.PassNear) {
+				g.SoftCapNear += n
+			}
+		}
+	}
+	caps := sh.ByName["caps"]
+	g.SoftCapReads, g.SoftCapAdmits, g.SoftCapUnread = caps["read.made"], caps["admit.answered"],
+		caps["verdict."+keycap.PassUnread]
+	g.SoftCapNearPythonRefused = caps["near.cap_refused"]
+	g.SoftCapNearPythonRefusedKeys = r.capRefusedKeys
 	r.I2 = g
 	r.I3 = r.asyncGates(g.Followed)
 }

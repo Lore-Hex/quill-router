@@ -343,7 +343,7 @@ def test_every_section_3_reason_records_pythons_answer() -> None:
             # Composed by the edge for the shadow alone: Python's leased
             # answer recorded beside it (streams section 8.4).
             assert expect["shadow"]["status"] == 200, case["name"]
-        assert ("shadow" in expect) <= (expect["reason"] in {"body.stream", "key.budget_strict"}), case["name"]
+        assert ("shadow" in expect) <= (expect["reason"] in {"body.stream", "key.budget_strict", "key.key_cap"}), case["name"]
     # Each cause of body.unparseable and each tags.merged_invalid has a case.
     names = {case["name"] for case in passes}
     for name in ("body.unparseable:bom", "body.unparseable:depth_129", "body.unparseable:int_4001_digits",
@@ -393,6 +393,76 @@ def test_the_strict_key_cases_record_pythons_strict_path() -> None:
     # Only strict keys carry the row.
     assert all(("key_limit_row" in case) == json.loads(case["key"]["key_body"])["budget_strict"]
                for case in _cases("pass") + _cases("answer") if case["key"]["key_body"] is not None)
+
+
+def test_the_capped_key_cases_record_pythons_key_hold() -> None:
+    """docs/design/fast-admission-e2-soft-caps.md section 7: Python's route
+    answers a key with a lifetime cap on today's path, unleased, holding the
+    estimate on the key; its 200 is recorded for the edge to match byte for
+    byte under fastpath_pilot_soft_caps, with the key's tr_key_limit rows as
+    Python's world held them before the request. The room those rows leave is
+    what Python's own reserve statement reads: the cases either side of one
+    hold answer 200 and 402."""
+    cases = {case["name"]: case for case in _cases("pass") if case["name"].startswith("pass:key.key_cap")}
+    assert len(cases) == 16
+    capped = {name: case for name, case in cases.items() if name != "pass:key.key_cap:strict"}
+    for name, case in capped.items():
+        expect, rows = case["expect"], case["key_cap_rows"]
+        assert expect["reason"] == "key.key_cap", name
+        key = json.loads(case["key"]["key_body"])
+        assert key["limit_microdollars"] == 10_000_000 and not key["budget_strict"], name
+        assert [row["shard"] for row in rows] == list(range(len(rows))), name
+        python = expect["python"]
+        assert not python["leased"], name
+        if python["status"] != 200:
+            assert python == {"leased": False, "status": 402, "type": "key_limit_exceeded"}, name
+            assert "shadow" not in expect, name
+            continue
+        shadow = expect["shadow"]
+        estimate = shadow["estimate_microdollars"]
+        assert estimate == 2_640, name
+        reservation = shadow["reservation_row"]
+        # Python's hold on the key is the estimate, on the row it reserved
+        # from; none where that row carries no limit.
+        held = reservation["key_reserved_micro"]
+        row = rows[reservation["key_shard"]]
+        assert held == (0 if row["limit_micro"] is None else estimate), name
+        if held:
+            room = row["limit_micro"] - row["usage"] - (row["byok_usage"] if row["include_byok"] else 0) - row["reserved"]
+            assert room >= estimate, name
+    # Each side of one hold, and of ten.
+    def room(name: str) -> int:
+        row = capped[name]["key_cap_rows"][0]
+        return int(row["limit_micro"] - row["usage"] - row["reserved"])
+
+    assert room("pass:key.key_cap:one_hold") == 2_640 and capped["pass:key.key_cap:one_hold"]["expect"]["python"]["status"] == 200
+    assert room("pass:key.key_cap:under_one_hold") == 2_639
+    assert capped["pass:key.key_cap:under_one_hold"]["expect"]["python"]["status"] == 402
+    assert room("pass:key.key_cap:ten_holds") == 26_400 and room("pass:key.key_cap:under_ten_holds") == 26_399
+    assert room("pass:key.key_cap:held") == 26_399 and capped["pass:key.key_cap:held"]["key_cap_rows"][0]["reserved"] > 0
+    # No row is Python's KEY_MISSING, a 402 of the same type.
+    assert capped["pass:key.key_cap:no_row"]["key_cap_rows"] == []
+    assert capped["pass:key.key_cap:no_row"]["expect"]["python"]["status"] == 402
+    # BYOK usage counts only when the row says so.
+    assert capped["pass:key.key_cap:byok_counted"]["key_cap_rows"][0]["include_byok"] is True
+    excluded = capped["pass:key.key_cap:byok_excluded"]["key_cap_rows"][0]
+    assert excluded["include_byok"] is False and excluded["byok_usage"] > excluded["limit_micro"]
+    # Two shards: the store's own partition of the cap, and Python finds
+    # room on the other row when one is spent.
+    two = capped["pass:key.key_cap:two_shards"]["key_cap_rows"]
+    assert [row["limit_micro"] for row in two] == [5_000_000, 5_000_000]
+    spent = capped["pass:key.key_cap:two_shards:one_spent"]
+    assert spent["key_cap_rows"][0]["usage"] == 5_000_000
+    assert spent["expect"]["shadow"]["reservation_row"]["key_shard"] == 1
+    # Windows ride on the same rows.
+    assert capped["pass:key.key_cap:windows"]["key_cap_rows"][0]["day_limit_micro"] == 5_000_000
+    # Only capped keys that are not strict carry the rows.
+    for case in _cases("pass") + _cases("answer"):
+        if case["key"]["key_body"] is None:
+            continue
+        key = json.loads(case["key"]["key_body"])
+        soft_capped = key.get("limit_microdollars") is not None and not key.get("budget_strict")
+        assert ("key_cap_rows" in case) == soft_capped, case["name"]
 
 
 def test_affinity_cases_record_pythons_cold_and_warm_orders() -> None:

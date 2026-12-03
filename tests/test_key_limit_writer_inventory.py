@@ -146,8 +146,8 @@ LIMIT_COLUMN_EXCEPTIONS = {
         "(tests/test_key_limit_writer_exceptions.py::test_the_shard_expansion_reader_only_reads_tr_key_limit)"
     ),
     ('scripts/fastpath/authorize_vectors.py', 'stored'): (
-        "records the world the Go edge reads from the in-memory fake, the table's name a key of its rows; run on "
-        "read-only mappings (escape) "
+        "records the world the Go edge reads from the in-memory fake (a strict key's shard 0, a capped key's rows), "
+        "the table's name a key of its rows; run on read-only mappings (escape) "
         "(tests/test_key_limit_writer_exceptions.py::test_the_authorize_vectors_record_only_reads_tr_key_limit)"
     ),
     ('scripts/deploy/replay_orphan_writes.py', 'key_traces'): (
@@ -173,7 +173,15 @@ LIMIT_COLUMN_EXCEPTIONS = {
     # Review round 11: a value naming the table given to code it calls (a
     # container's __getitem__, a parameter's __eq__).
     ('scripts/fastpath/authorize_vectors.py', 'build_world'): (
-        "builds a golden-vector world in the in-memory fake it makes, indexing the fake's rows by the table's name, and on purpose changes a strict key's mirrored limit behind the entity's back (a golden case); never a database (escape) (tests/test_key_limit_writer_exceptions.py::test_the_authorize_vectors_world_is_built_in_the_fake)"
+        "builds a golden-vector world in the in-memory fake it makes, indexing the fake's rows by the table's name; on purpose it changes a strict or a capped key's shard 0 behind the entity's back, and gives a capped key a row for each usage shard, the cap split by partition_key_limit (golden cases); never a database (escape) (tests/test_key_limit_writer_exceptions.py::test_the_authorize_vectors_world_is_built_in_the_fake)"
+    ),
+    # The soft cap vectors (docs/design/fast-admission-e2-soft-caps.md
+    # section 7).
+    ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): (
+        "makes an in-memory SQLite table of the key-limit table's name and inserts the case's one row, limit "
+        "column included: a scratch copy on which the generator runs Python's own reserve statement, which assigns "
+        "reserved alone; never a database of ours (backstop) "
+        "(tests/test_key_limit_writer_exceptions.py::test_the_key_cap_vectors_scratch_table_is_in_memory_sqlite)"
     ),
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): (
         'a read-only test double that compares the statement it is given with the SELECT it expects (escape) (tests/test_key_limit_writer_exceptions.py::test_the_key_window_vectors_snapshot_only_answers_its_select)'
@@ -206,14 +214,15 @@ REVIEWED_FINGERPRINTS = {
     ('scripts/backfill_leased_key_usage.py', 'read_key_counters'): "1442b6c8270aa5edb722f0eb6c045c1d403d9aadb0bed1b74301cdffc99919b5",
     ('src/trusted_router/storage_gcp_key_escrow.py', 'rebalance_key_limit_headroom.read_counters'): "81f77a1f338a4affda0c3e180de41e555d5a596b5cfb8c95630616ce0f74f55a",
     ('scripts/expand_billing_shards.py', 'Reader.plan'): "ec1bca6cb2f5a7765c27eef7755a48f0158758c955780c9c43fa117259d67574",
-    ('scripts/fastpath/authorize_vectors.py', 'stored'): "23e565091797ad8103a639591981567d2861811882c34973a5253d49b84ef1e4",
+    ('scripts/fastpath/authorize_vectors.py', 'stored'): "fadd51a8866b4fc23ed1c510109ddf425040d8c793e8c0a5c7cd02ebf3ddbecc",
     ('scripts/deploy/replay_orphan_writes.py', 'key_traces'): "27328581f49a9af1d57da7abb551dea3f11158f4987d09f72bfbb62865282c2e",
     ('src/trusted_router/storage_gcp_authorize.py', '_log_missing_key_releases'): "2c5e263b4ca1cdccc63a67355478346cfd84ff3a4dc6ee767c2beac30f1b40c1",
     ('src/trusted_router/storage_gcp_counters.py', 'key_limit_mirror_rows'): "6b6ce28598f6101740c081d57350b0253df69eb4e0963f56a93f95b6438c605c",
     ('src/trusted_router/storage_key_usage.py', 'api_key_usage_snapshot'): "4683ac05c272a0173e6130b0d375e609e238bfa8ed38495620fc3fef3011a542",
     ('src/trusted_router/storage_gcp_authorize.py', 'key_window_limit_decision'): "f53e6c86d4f78f815b7caf7d2f5fa87a2d11f3b1def5b846f5a6fc3e2c45cdeb",
     ('src/trusted_router/storage_gcp.py', 'SpannerStore.typed_key_usage'): "532ba62a4fdfcd1ce6b0b30adcdcb8701dcfe2865b90df6bf8b366ca3b01911a",
-    ('scripts/fastpath/authorize_vectors.py', 'build_world'): "b7aed4af6bcc827a638706e1e127f8d7075206db8e02319a6099b4523711fe5f",
+    ('scripts/fastpath/authorize_vectors.py', 'build_world'): "02bae8644493a3797807596564153ccab72c192ff19e8f0553286b40d8d30484",
+    ('scripts/fastpath/key_cap_vectors.py', '_scratch_table'): "4ba4859868f1230fe662e28d5efe2d487bcd3fa8d7139d06143c9cd008b2d5dc",
     ('scripts/fastpath/key_window_vectors.py', '_Snapshot.execute_sql'): "2147f0aeee09c61d52aa69bd1663ba11eabed6f548320f961aa40fd0b0f127bb",
     ('scripts/stress_credit_shards.py', 'run_stress'): "7bd0e15ab3a45a4e9601fac8b804d76cb52fc1ed50ef01187dac8f76a3c50017",
     ('fastpath/schema/fastpath.sql', '<file>'): "ea907766c7fcad450405fa2499164b874ab95a31f9c3b0dbf738ee6cadb7b5ff",
@@ -352,12 +361,18 @@ KEY_LIMIT_WRITERS: dict[tuple[str, str, str], str] = {
     ("key_limit.escape", 'scripts/stress_credit_shards.py', 'run_stress'): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('scripts/stress_credit_shards.py', 'run_stress')]
     ),
+    ("key_limit.sql", 'scripts/fastpath/key_cap_vectors.py', '_scratch_table'): (
+        "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('scripts/fastpath/key_cap_vectors.py', '_scratch_table')]
+    ),
     # Other files.
     ("key_limit.text", "fastpath/internal/store/gatewaykey.go", "<file>"): (
         "the edge's read of a strict key's shard 0 (ReadRowWithOptions)"
     ),
     ("key_limit.text", "fastpath/internal/store/keywindows.go", "<file>"): (
         "the edge's read of a key's window rows (ReadWithOptions)"
+    ),
+    ("key_limit.text", "fastpath/internal/store/keycap.go", "<file>"): (
+        "the edge's read of a capped key's rows for its cap check (ReadWithOptions); it writes nothing"
     ),
     ("key_limit.text", "fastpath/schema/fastpath.sql", "<file>"): (
         "a limit-column exception: " + LIMIT_COLUMN_EXCEPTIONS[('fastpath/schema/fastpath.sql', '<file>')]

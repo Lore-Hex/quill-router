@@ -249,8 +249,9 @@ func TestTheAttributionNeverFillsTheCache(t *testing.T) {
 }
 
 // noCache is the decide line's cache counts, which follow the pass mix, for
-// a period whose lookups found every key fresh, or that looked none up.
-const noCache = ` cache_miss={} cache_wait={} cache_wait_ms_sum=0 cache_wait_ms_max=0`
+// a period whose lookups found every key fresh, or that looked none up, and
+// its cap checks' counts after them, for a period that made none.
+const noCache = ` cache_miss={} cache_wait={} cache_wait_ms_sum=0 cache_wait_ms_max=0 caps={}`
 
 // TestTheDecideLineCarriesThePassMix: the period's line carries the pass
 // mix after every field the line carried before it (a reader of the older

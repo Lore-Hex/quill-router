@@ -1331,6 +1331,18 @@ class Settings(BaseSettings):
     # branch reads no tr_key_limit row, so it could not keep the strict
     # path's 402 for a missing one. Any other spelling refuses to start.
     fastpath_pilot_strict_keys: Literal["off", "shadow", "enforce"] = "off"
+    # Whether the Go edge decides a key with a lifetime cap that is not
+    # budget_strict while the key is far from its cap
+    # (docs/design/fast-admission-e2-soft-caps.md section 5): `off` passes
+    # every capped key to Python, `shadow` has the edge compose and check such
+    # a key's request for its decide shadow to compare and still pass it,
+    # `enforce` has it answer the request when the room under the cap is at
+    # least ten of the request's holds, with no key hold, and pass it
+    # otherwise. Published in the edge policy only when not off. Python's own
+    # pilot keeps every capped key out whatever this says (pilot_key_capped):
+    # its leased branch reads no tr_key_limit row. Any other spelling refuses
+    # to start.
+    fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only

@@ -145,14 +145,9 @@ def test_users_have_uuid_ids_not_email_identifiers(
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    add = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=org_headers,
-        json={"emails": ["bob@example.com"], "role": "member"},
-    )
-    assert add.status_code == 200
-    member = add.json()["data"][0]
-    assert member["email"] == "bob@example.com"
+    STORE.add_members(org["id"], ["bob@example.com"], role="member")
+    members = client.get("/v1/organization/members", headers=org_headers).json()["data"]
+    member = next(item for item in members if item["email"] == "bob@example.com")
     assert member["user_id"] != "bob@example.com"
 
     remove = client.post(
@@ -167,7 +162,7 @@ def test_users_have_uuid_ids_not_email_identifiers(
 
 @pytest.mark.parametrize(
     ("suffix", "field_name"),
-    [("add", "emails"), ("remove", "user_ids")],
+    [("remove", "user_ids")],
 )
 def test_workspace_member_mutations_reject_oversized_batches_before_member_store_work(
     client: TestClient,
@@ -214,18 +209,7 @@ def test_workspace_member_mutations_deduplicate_before_store(
         json={"name": "Deduplicated membership"},
     ).json()["data"]
     headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    added: list[str] = []
     removed: list[str] = []
-
-    def capture_add(
-        _store: InMemoryStore,
-        _workspace_id: str,
-        emails: list[str],
-        role: str = "member",
-    ) -> list[object]:
-        assert role == "member"
-        added.extend(emails)
-        return []
 
     def capture_remove(
         _store: InMemoryStore,
@@ -234,68 +218,17 @@ def test_workspace_member_mutations_deduplicate_before_store(
     ) -> None:
         removed.extend(identifiers)
 
-    monkeypatch.setattr(InMemoryStore, "add_members", capture_add)
     monkeypatch.setattr(InMemoryStore, "remove_members", capture_remove)
 
-    add_response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={
-            "emails": [
-                " Carol@Example.com ",
-                "carol@example.com",
-                "BOB@example.com",
-            ]
-        },
-    )
     remove_response = client.post(
         f"/v1/workspaces/{workspace['id']}/members/remove",
         headers=headers,
         json={"user_ids": [" User-1 ", "user-1", "User-2"]},
     )
 
-    assert add_response.status_code == 200
-    assert added == ["carol@example.com", "bob@example.com"]
     assert remove_response.status_code == 200
     assert removed == ["User-1", "User-2"]
     assert remove_response.json()["data"]["removed"] == 2
-
-
-@pytest.mark.parametrize(
-    "role",
-    ["owner", "x" * 100_000],
-    ids=["privilege-escalation", "oversized"],
-)
-def test_workspace_member_add_rejects_invalid_role_before_member_store_work(
-    client: TestClient,
-    user_headers: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-    role: str,
-) -> None:
-    workspace = client.post(
-        "/v1/workspaces",
-        headers=user_headers,
-        json={"name": "Role validation"},
-    ).json()["data"]
-    headers = {**user_headers, "x-trustedrouter-workspace": workspace["id"]}
-    member_store_calls: list[str] = []
-
-    def unexpected_member_store_work(*_args: object, **_kwargs: object) -> None:
-        member_store_calls.append("called")
-        raise AssertionError("invalid role reached member Store work")
-
-    monkeypatch.setattr(InMemoryStore, "find_user_by_email", unexpected_member_store_work)
-    monkeypatch.setattr(InMemoryStore, "add_members", unexpected_member_store_work)
-
-    response = client.post(
-        f"/v1/workspaces/{workspace['id']}/members/add",
-        headers=headers,
-        json={"emails": ["member@example.com"], "role": role},
-    )
-
-    assert response.status_code == 400
-    assert response.json()["error"]["type"] == "bad_request"
-    assert member_store_calls == []
 
 
 def test_api_key_secrets_are_salted(client: TestClient, user_headers: dict[str, str]) -> None:
@@ -1546,17 +1479,12 @@ def test_in_memory_rate_limit_cleanup_keeps_different_window_lengths_independent
     assert long_same_window.allowed is False
 
 
-def test_management_keys_cannot_add_or_remove_members(
+def test_management_keys_cannot_remove_members(
     client: TestClient, user_headers: dict[str, str]
 ) -> None:
     org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
     org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
-    seeded = client.post(
-        f"/v1/workspaces/{org['id']}/members/add",
-        headers=org_headers,
-        json={"emails": ["bob@example.com"]},
-    )
-    assert seeded.status_code == 200
+    STORE.add_members(org["id"], ["bob@example.com"])
     management_key = client.post(
         "/v1/keys",
         headers=org_headers,
@@ -1564,15 +1492,6 @@ def test_management_keys_cannot_add_or_remove_members(
     ).json()["key"]
     management_headers = {"authorization": f"Bearer {management_key}"}
 
-    for role in ("admin", "member"):
-        add = client.post(
-            f"/v1/workspaces/{org['id']}/members/add",
-            headers=management_headers,
-            json={"emails": ["mallory@example.com"], "role": role},
-        )
-        assert add.status_code == 403, add.text
-        assert add.json()["error"]["type"] == "forbidden"
-    assert STORE.find_user_by_email("mallory@example.com") is None
 
     remove = client.post(
         f"/v1/workspaces/{org['id']}/members/remove",
@@ -1585,3 +1504,30 @@ def test_management_keys_cannot_add_or_remove_members(
 
     # The key still reads its own workspace.
     assert client.get(f"/v1/workspaces/{org['id']}", headers=management_headers).status_code == 200
+
+
+@pytest.mark.parametrize("auth", ["user", "management_key"])
+def test_adding_members_by_email_is_not_supported(
+    client: TestClient, user_headers: dict[str, str], auth: str
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    if auth == "management_key":
+        key = client.post(
+            "/v1/keys", headers=headers, json={"name": "mgmt", "management": True}
+        ).json()["key"]
+        headers = {"authorization": f"Bearer {key}"}
+
+    response = client.post(
+        f"/v1/workspaces/{org['id']}/members/add",
+        headers=headers,
+        json={"emails": ["x'@example.com", "victim@example.com"], "role": "admin"},
+    )
+
+    assert response.status_code == 501, response.text
+    # No account or personal workspace is created for any address.
+    assert STORE.find_user_by_email("victim@example.com") is None
+    assert STORE.find_user_by_email("x'@example.com") is None
+    owner = STORE.find_user_by_email("alice@example.com")
+    assert owner is not None
+    assert [m.user_id for m in STORE.list_members(org["id"])] == [owner.id]
