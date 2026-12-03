@@ -1,19 +1,26 @@
-"""Stripe checkout must answer 4xx, not 500, for an email Stripe refuses.
+"""Stripe calls must never turn a bad account email into a 500.
 
-Two layers: addresses that are obviously not a single bare addr-spec are
-refused before Stripe is called (same validator as the SES verification
-route), and a Stripe ``InvalidRequestError`` about the ``customer_email`` we
-sent is mapped to 400 as a backstop. Every other ``InvalidRequestError`` keeps
+Two layers. Before Stripe is called, a stored email that is not one bare
+addr-spec (the SES verification route's validator) or is at a disposable
+domain (the sign-up gate's list) is left out, so Stripe Checkout asks the payer
+for an address, exactly as it does for an account with no email. A usable
+address is sent unchanged. Then, as a backstop, Stripe's own refusal of the
+email we sent is mapped to 400. Every other ``InvalidRequestError`` keeps
 raising, so customer, currency, URL and configuration errors still surface as
 500s instead of being blamed on the user.
+
+The Stripe side is a fake HTTP client under the real stripe-python request
+path, so the request body is what would go on the wire and every error is the
+exception stripe-python itself builds from Stripe's JSON error body.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from typing import Any
-from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import stripe
@@ -21,7 +28,11 @@ from fastapi.testclient import TestClient
 
 from trusted_router.config import Settings
 from trusted_router.main import create_app
-from trusted_router.services.stripe_billing import INVALID_CHECKOUT_EMAIL_MESSAGE
+from trusted_router.services.stripe_billing import (
+    INVALID_CHECKOUT_EMAIL_MESSAGE,
+    _stripe_prefill_email,
+)
+from trusted_router.signup_gate import LOCAL_DISPOSABLE_EMAIL_DOMAINS
 from trusted_router.storage import STORE
 
 STRIPE_SETTINGS = {"environment": "test", "stripe_secret_key": "sk_test_email"}  # noqa: S105
@@ -35,6 +46,76 @@ INVALID_ADDRESSES = [
     "buyer@",
     "buyer@example.invalid",
 ]
+DISPOSABLE_DOMAIN = sorted(LOCAL_DISPOSABLE_EMAIL_DOMAINS)[0]
+DISPOSABLE_ADDRESSES = [f"buyer@{DISPOSABLE_DOMAIN}", f"buyer@inbox.{DISPOSABLE_DOMAIN}"]
+SESSION_URL = "https://checkout.stripe.test/cs_test_email"
+
+
+def stripe_error_body(message: str, param: str | None, code: str | None) -> dict[str, Any]:
+    """A Stripe v1 API error body.
+
+    Fields per https://docs.stripe.com/api/errors (type, code, param, message,
+    doc_url). ``email_invalid`` is the code https://docs.stripe.com/error-codes
+    lists for a badly formed address, and ``param`` names the request field
+    Stripe refused. stripe-python (15.5.1, ``_APIRequestor.specific_v1_api_error``)
+    turns a 400 with this body into ``InvalidRequestError(message, param, code)``.
+    """
+    error: dict[str, Any] = {"type": "invalid_request_error", "message": message}
+    if param is not None:
+        error["param"] = param
+    if code is not None:
+        error["code"] = code
+        error["doc_url"] = f"https://stripe.com/docs/error-codes/{code.replace('_', '-')}"
+    return {"error": error}
+
+
+def email_rejection(address: str, param: str | None, code: str | None = "email_invalid") -> dict[str, Any]:
+    # Message text as the production event showed it ("Invalid email address:
+    # <...>"), with an example address.
+    return stripe_error_body(f"Invalid email address: <{address}>", param, code)
+
+
+class FakeStripeHTTP(stripe.HTTPClient):
+    """Answers stripe-python's requests by path and records each form body."""
+
+    name = "fake-stripe-http"
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.responses: dict[str, tuple[int, dict[str, Any]]] = {
+            "/v1/checkout/sessions": (
+                200,
+                {"id": "cs_test_email", "object": "checkout.session", "url": SESSION_URL},
+            ),
+            "/v1/customers": (200, {"id": "cus_test_email", "object": "customer"}),
+        }
+        self.requests: list[tuple[str, dict[str, list[str]]]] = []
+
+    def request(
+        self,
+        method: str,
+        url: str,
+        headers: Any,
+        post_data: Any = None,
+        *,
+        _usage: Any = None,
+    ) -> tuple[str, int, dict[str, str]]:
+        path = urlsplit(url).path
+        self.requests.append((path, parse_qs(post_data or "")))
+        status, body = self.responses[path]
+        return json.dumps(body), status, {"request-id": "req_test_email"}
+
+    def sent(self, path: str) -> dict[str, list[str]]:
+        bodies = [body for sent_path, body in self.requests if sent_path == path]
+        assert bodies, f"no request to {path}"
+        return bodies[-1]
+
+
+@pytest.fixture
+def stripe_http(monkeypatch: pytest.MonkeyPatch) -> FakeStripeHTTP:
+    fake = FakeStripeHTTP()
+    monkeypatch.setattr(stripe, "default_http_client", fake)
+    return fake
 
 
 def _stripe_app() -> Any:
@@ -49,6 +130,13 @@ def _checkout(client: TestClient, email: str, **body: Any) -> Any:
     )
 
 
+def _payment_method_setup(client: TestClient, email: str) -> Any:
+    return client.post(
+        "/v1/billing/payment-methods/setup",
+        headers={"x-trustedrouter-user": email},
+    )
+
+
 def _save_stripe_customer(client: TestClient, email: str, customer_id: str) -> None:
     workspaces = client.get("/v1/workspaces", headers={"x-trustedrouter-user": email})
     assert workspaces.status_code == 200, workspaces.text
@@ -59,80 +147,142 @@ def _save_stripe_customer(client: TestClient, email: str, customer_id: str) -> N
     )
 
 
-@pytest.mark.parametrize("email", INVALID_ADDRESSES)
-def test_invalid_customer_email_is_refused_before_stripe(monkeypatch, email):
-    calls: list[dict[str, Any]] = []
-    monkeypatch.setattr(stripe.checkout.Session, "create", lambda **kw: calls.append(kw))
-    with TestClient(_stripe_app()) as client:
-        response = _checkout(client, email)
+def _assert_clean_email_refusal(response: Any, address: str) -> None:
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
-    assert not calls
+    assert address not in response.text
 
 
-def test_invalid_email_is_not_checked_when_it_is_not_sent(monkeypatch):
-    """A saved Stripe customer means no customer_email is sent, so no refusal."""
-    email = "<saved@example.com>"
-    calls: list[dict[str, Any]] = []
+# The prefill filter.
 
-    def create_session(**kwargs: Any) -> dict[str, str]:
-        calls.append(kwargs)
-        return {"id": "cs_saved", "url": "https://checkout.stripe.test/saved"}
 
-    monkeypatch.setattr(stripe.checkout.Session, "create", create_session)
+@pytest.mark.parametrize("email", ["buyer@example.com", "Buyer.Name+topup@example.com"])
+def test_usable_email_is_prefilled_unchanged(email):
+    assert _stripe_prefill_email(email) == email
+
+
+@pytest.mark.parametrize("email", [None, "", *INVALID_ADDRESSES, *DISPOSABLE_ADDRESSES])
+def test_unusable_email_is_not_prefilled(email):
+    assert _stripe_prefill_email(email) is None
+
+
+# POST /v1/billing/checkout
+
+
+def test_checkout_sends_a_usable_email_unchanged(stripe_http):
     with TestClient(_stripe_app()) as client:
-        _save_stripe_customer(client, email, "cus_saved")
+        response = _checkout(client, "buyer+topup@example.com")
+    assert response.status_code == 201, response.text
+    sent = stripe_http.sent("/v1/checkout/sessions")
+    assert sent["customer_email"] == ["buyer+topup@example.com"]
+    assert sent["customer_creation"] == ["always"]
+
+
+@pytest.mark.parametrize("email", INVALID_ADDRESSES + DISPOSABLE_ADDRESSES)
+def test_checkout_leaves_out_an_unusable_email(stripe_http, email):
+    with TestClient(_stripe_app()) as client:
         response = _checkout(client, email)
     assert response.status_code == 201, response.text
-    assert calls[-1]["customer"] == "cus_saved"
-    assert "customer_email" not in calls[-1]
+    assert response.json()["data"]["url"] == SESSION_URL
+    sent = stripe_http.sent("/v1/checkout/sessions")
+    assert "customer_email" not in sent
+    assert sent["customer_creation"] == ["always"]
 
 
-@pytest.mark.parametrize("message,param,code", [
-    ("Invalid email address: buyer@example.com", "customer_email", "email_invalid"),
-    ("Invalid email address: buyer@example.com", "customer_email", None),
-    ("Invalid email address: buyer@example.com", None, "email_invalid"),
-    ("Invalid email address: buyer@example.com", None, None),
+def test_stablecoin_checkout_leaves_out_an_unusable_email(stripe_http):
+    with TestClient(_stripe_app()) as client:
+        response = _checkout(client, DISPOSABLE_ADDRESSES[0], payment_method="stablecoin")
+    assert response.status_code == 201, response.text
+    assert "customer_email" not in stripe_http.sent("/v1/checkout/sessions")
+
+
+def test_saved_customer_sends_no_email(stripe_http):
+    with TestClient(_stripe_app()) as client:
+        _save_stripe_customer(client, "<saved@example.com>", "cus_saved")
+        response = _checkout(client, "<saved@example.com>")
+    assert response.status_code == 201, response.text
+    sent = stripe_http.sent("/v1/checkout/sessions")
+    assert sent["customer"] == ["cus_saved"]
+    assert "customer_email" not in sent
+
+
+@pytest.mark.parametrize("param,code", [
+    ("customer_email", "email_invalid"),
+    ("customer_email", None),
+    (None, "email_invalid"),
+    (None, None),
 ])
-def test_stripe_customer_email_rejection_becomes_400(monkeypatch, message, param, code):
-    def create_session(**kwargs: Any) -> dict[str, str]:
-        assert kwargs["customer_email"] == "buyer@example.com"
-        raise stripe.InvalidRequestError(message, param, code=code)
-
-    monkeypatch.setattr(stripe.checkout.Session, "create", create_session)
+def test_checkout_maps_stripe_email_rejection_to_400(stripe_http, param, code):
+    address = "buyer@example.com"
+    stripe_http.responses["/v1/checkout/sessions"] = (400, email_rejection(address, param, code))
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
-        response = _checkout(client, "buyer@example.com")
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+        response = _checkout(client, address)
+    assert stripe_http.sent("/v1/checkout/sessions")["customer_email"] == [address]
+    _assert_clean_email_refusal(response, address)
 
 
 @pytest.mark.parametrize("message,param,code", [
-    ("No such customer", "customer", "resource_missing"),
-    ("Invalid currency", "line_items[0][price_data][currency]", None),
-    ("Invalid URL", "success_url", "url_invalid"),
-    ("Invalid API key", None, None),
+    ("No such customer: 'cus_gone'", "customer", "resource_missing"),
+    ("Invalid currency: usdx", "line_items[0][price_data][currency]", None),
+    ("Not a valid URL", "success_url", "url_invalid"),
+    ("Your account cannot currently make live charges.", None, None),
 ])
-def test_unrelated_stripe_errors_still_500(monkeypatch, message, param, code):
-    def create_session(**kwargs: Any) -> dict[str, str]:
-        raise stripe.InvalidRequestError(message, param, code=code)
-
-    monkeypatch.setattr(stripe.checkout.Session, "create", create_session)
+def test_checkout_configuration_errors_still_500(stripe_http, message, param, code):
+    stripe_http.responses["/v1/checkout/sessions"] = (400, stripe_error_body(message, param, code))
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
         response = _checkout(client, "buyer@example.com")
     assert response.status_code == 500, response.text
 
 
-def test_email_message_without_customer_email_sent_still_500(monkeypatch):
+def test_email_message_without_customer_email_sent_still_500(stripe_http):
     """The message fallback only applies when we sent customer_email."""
-    def create_session(**kwargs: Any) -> dict[str, str]:
-        assert "customer_email" not in kwargs
-        raise stripe.InvalidRequestError("Invalid email address: x", None)
-
-    monkeypatch.setattr(stripe.checkout.Session, "create", create_session)
+    stripe_http.responses["/v1/checkout/sessions"] = (
+        400, stripe_error_body("Invalid email address: <x>", None, None),
+    )
     with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
         _save_stripe_customer(client, "buyer@example.com", "cus_existing")
         response = _checkout(client, "buyer@example.com")
+    assert "customer_email" not in stripe_http.sent("/v1/checkout/sessions")
     assert response.status_code == 500, response.text
+
+
+# POST /v1/billing/payment-methods/setup (stripe.Customer.create)
+
+
+def test_payment_method_setup_sends_a_usable_email_unchanged(stripe_http):
+    with TestClient(_stripe_app()) as client:
+        response = _payment_method_setup(client, "buyer+card@example.com")
+    assert response.status_code == 201, response.text
+    assert stripe_http.sent("/v1/customers")["email"] == ["buyer+card@example.com"]
+    assert stripe_http.sent("/v1/checkout/sessions")["customer"] == ["cus_test_email"]
+
+
+@pytest.mark.parametrize("email", ["<buyer@example.com>", DISPOSABLE_ADDRESSES[0]])
+def test_payment_method_setup_leaves_out_an_unusable_email(stripe_http, email):
+    with TestClient(_stripe_app()) as client:
+        response = _payment_method_setup(client, email)
+    assert response.status_code == 201, response.text
+    assert "email" not in stripe_http.sent("/v1/customers")
+
+
+def test_payment_method_setup_maps_stripe_email_rejection_to_400(stripe_http):
+    address = "buyer@example.com"
+    stripe_http.responses["/v1/customers"] = (400, email_rejection(address, "email"))
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        response = _payment_method_setup(client, address)
+    _assert_clean_email_refusal(response, address)
+
+
+def test_payment_method_setup_configuration_error_still_500(stripe_http):
+    stripe_http.responses["/v1/customers"] = (
+        400, stripe_error_body("Invalid string", "metadata[workspace_id]", None),
+    )
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        response = _payment_method_setup(client, "buyer@example.com")
+    assert response.status_code == 500, response.text
+
+
+# POST /auth/fund
 
 
 def _consent(client: TestClient) -> str:
@@ -154,33 +304,45 @@ def _signed_in(client: TestClient, email: str) -> None:
     client.cookies.set("tr_session", raw_session)
 
 
-def test_oauth_fund_with_invalid_email_is_400_not_500(client: TestClient) -> None:
-    _signed_in(client, "<buyer@example.com>")
+def _fund(client: TestClient, email: str) -> Any:
+    _signed_in(client, email)
     client.app.state.settings.stripe_secret_key = "sk_test_oauth_email"  # noqa: S105
-    with patch(
-        "trusted_router.services.stripe_billing.stripe.checkout.Session.create",
-        side_effect=AssertionError("Stripe must not be called"),
-    ):
-        response = client.post(
-            "/auth/fund",
-            data={"consent": _consent(client), "fund_amount": "20"},
-            follow_redirects=False,
-        )
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+    return client.post(
+        "/auth/fund",
+        data={"consent": _consent(client), "fund_amount": "20"},
+        follow_redirects=False,
+    )
 
 
-def test_oauth_fund_maps_stripe_email_rejection_to_400(client: TestClient) -> None:
-    _signed_in(client, "buyer@example.com")
-    client.app.state.settings.stripe_secret_key = "sk_test_oauth_email"  # noqa: S105
-    with patch(
-        "trusted_router.services.stripe_billing.stripe.checkout.Session.create",
-        side_effect=stripe.InvalidRequestError("Invalid email address: buyer@example.com", None),
-    ):
-        response = client.post(
-            "/auth/fund",
-            data={"consent": _consent(client), "fund_amount": "20"},
-            follow_redirects=False,
-        )
-    assert response.status_code == 400, response.text
-    assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
+def test_oauth_fund_sends_a_usable_email_unchanged(client: TestClient, stripe_http) -> None:
+    response = _fund(client, "buyer+fund@example.com")
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    assert stripe_http.sent("/v1/checkout/sessions")["customer_email"] == ["buyer+fund@example.com"]
+
+
+@pytest.mark.parametrize("email", ["<buyer@example.com>", DISPOSABLE_ADDRESSES[0]])
+def test_oauth_fund_leaves_out_an_unusable_email(client: TestClient, stripe_http, email) -> None:
+    response = _fund(client, email)
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == SESSION_URL
+    assert "customer_email" not in stripe_http.sent("/v1/checkout/sessions")
+
+
+def test_oauth_fund_maps_stripe_email_rejection_to_400(client: TestClient, stripe_http) -> None:
+    address = "buyer@example.com"
+    stripe_http.responses["/v1/checkout/sessions"] = (
+        400, email_rejection(address, "customer_email"),
+    )
+    _assert_clean_email_refusal(_fund(client, address), address)
+
+
+def test_oauth_fund_configuration_error_still_500(test_settings: Settings, stripe_http) -> None:
+    stripe_http.responses["/v1/checkout/sessions"] = (
+        400, stripe_error_body("Not a valid URL", "success_url", "url_invalid"),
+    )
+    with TestClient(
+        create_app(test_settings, init_observability=False), raise_server_exceptions=False
+    ) as client:
+        response = _fund(client, "buyer@example.com")
+    assert response.status_code == 500, response.text
