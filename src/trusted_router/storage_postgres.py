@@ -7348,7 +7348,9 @@ class PostgresStore(OperationalAnalyticsReads):
             booked = max(0, int(actual_microdollars)) if success else 0
             external = authorization.rampart_external_usage(success, selected_usage_type, generation)
             book_to_byok = _is_byok(selected_usage_type) and external is None
-            if external:
+            def book_external_usage() -> None:
+                if not external:
+                    return
                 # Same finalization marker and transaction as the fee; no second hold.
                 self._release_key_hold_tx(
                     conn, authorization.key_hash, 0, usage_type=UsageType.BYOK,
@@ -7424,6 +7426,7 @@ class PostgresStore(OperationalAnalyticsReads):
                         prepare=False,
                     )
                 if generation is not None:
+                    book_external_usage()
                     self._write_entity_tx(conn, "generation", generation.id, generation)
                     if self._operational_analytics_outbox is not None:
                         self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)
@@ -7546,6 +7549,7 @@ class PostgresStore(OperationalAnalyticsReads):
             #    both commit or neither does. ClickHouse is never in this
             #    transaction — only the durable intent to deliver to it.
             if generation is not None:
+                book_external_usage()
                 self._write_entity_tx(conn, "generation", generation.id, generation)
                 if self._operational_analytics_outbox is not None:
                     self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)

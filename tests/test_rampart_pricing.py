@@ -25,6 +25,8 @@ def test_rampart_never_bills_zero_usage_or_accepts_negative_input(byok):
 def test_rampart_byok_rounds_only_the_fee_to_whole_microdollars():
     assert rampart_charge_microdollars(1, byok=True) == 1
     assert rampart_charge_microdollars(10_550, byok=True) == 550
+    assert rampart_charge_microdollars(1_000_000, byok=True, passthrough=True) == 55_000
+    assert rampart_charge_microdollars(1_000_000, byok=False, passthrough=True) == 1_055_000
 
 
 @pytest.mark.parametrize("byok", [True, False])

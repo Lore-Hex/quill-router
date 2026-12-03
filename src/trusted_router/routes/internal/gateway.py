@@ -151,6 +151,7 @@ from trusted_router.pricing import (
 from trusted_router.provider_compat import byok_storage_provider_candidates
 from trusted_router.provider_contracts import (
     provider_model_has_private_price_tier_basis,
+    provider_model_uses_passthrough_retail_price,
 )
 from trusted_router.provider_locations import inference_location_metadata
 from trusted_router.provider_reliability import is_provider_funding_failure
@@ -4656,6 +4657,7 @@ def _settle_gateway_authorization(
         actual_cost = rampart_charge_microdollars(
             actual_cost, byok=byok, receipt_total_bps=authorization.receipt_fee_basis_points,
             rampart_bps=authorization.rampart_fee_basis_points,
+            passthrough=provider_model_uses_passthrough_retail_price(selected_endpoint.provider, selected_endpoint.model_id),
         )
     elif (
         success

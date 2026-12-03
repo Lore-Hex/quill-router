@@ -2220,6 +2220,42 @@ def test_finalize_gateway_authorization_is_exactly_once(
     assert settled.finalized_usage_type == "Credits"
 
 
+def test_rampart_byok_wallet_capacity_after_replayed_settle(store: Store, workspace_id: str, unique: str) -> None:
+    kh = _credit_and_key(store, workspace_id, unique, 100_000)
+    if hasattr(store, "authorize_gateway_typed"):
+        def reserve(amount):
+            return store.authorize_gateway_typed(
+                workspace_id=workspace_id, key_hash=kh, estimate=amount, has_credit_candidate=True,
+                reservation_usage_type="Credits", rampart_fee_basis_points=550, model_id="test/model",
+                provider="test", requested_model_id="test/model", candidate_model_ids=["test/model"],
+                region="us", endpoint_id="test/model@test/byok", candidate_endpoint_ids=["test/model@test/byok"],
+                idempotency_key=None, idempotency_fingerprint=None, expires_at=dt.datetime(2099, 1, 1, tzinfo=dt.UTC),
+            )
+        outcome, auth = reserve(55_000)
+        assert auth is not None, outcome
+        finalize = store.typed_finalize_gateway_authorization
+    else:
+        hold = store.reserve(workspace_id, kh, 55_000)
+        auth = _authorize(store, workspace_id, kh, rampart_fee_basis_points=550,
+                          credit_reservation_id=hold.id, estimated_microdollars=55_000)
+        finalize = store.finalize_gateway_authorization
+    generation = Generation.from_settle_body(
+        authorization=auth, provider_name="Test", provider="test", usage_type=UsageType.BYOK,
+        body={}, input_tokens=1, output_tokens=1, actual_cost_microdollars=55_000,
+        rampart_byok_reference_microdollars=1_055_000,
+    )
+    for won in (True, False):
+        assert finalize(
+            auth.id, success=True, actual_microdollars=55_000, selected_usage_type=UsageType.BYOK,
+            generation=generation,
+        ) is won
+    if hasattr(store, "authorize_gateway_typed"):
+        assert reserve(45_000)[1] is not None
+        assert reserve(1)[0] == "insufficient_credits"
+    else:
+        _assert_exact_available_capacity(store, workspace_id, kh, 45_000, unique)
+
+
 def test_finalize_unknown_authorization_is_false_not_error(store: Store, unique: str) -> None:
     assert (
         store.finalize_gateway_authorization(

@@ -220,6 +220,7 @@ def signed_receipt_price_microdollars(
 def rampart_charge_microdollars(
     retail: int, *, byok: bool, receipt_total_bps: int = 0,
     rampart_bps: int = RAMPART_FEE_BASIS_POINTS,
+    passthrough: bool = False,
 ) -> int:
     """TR debit for scanned inference; retail already includes the standard fee.
 
@@ -228,11 +229,15 @@ def rampart_charge_microdollars(
     """
     if type(rampart_bps) is not int or rampart_bps <= 0:
         raise ValueError("Rampart fee must be a positive integer in basis points")
-    if byok:
-        denominator = 10_000 + STANDARD_PRICE_MARKUP_BASIS_POINTS
-        if type(retail) is not int or retail < 0:
-            raise ValueError("standard price must be a non-negative integer")
-        return (retail * rampart_bps + denominator - 1) // denominator
+    if type(retail) is not int or retail < 0:
+        raise ValueError("standard price must be a non-negative integer")
+    if byok or passthrough:
+        denominator = 10_000 if passthrough else 10_000 + STANDARD_PRICE_MARKUP_BASIS_POINTS
+        fee = (retail * rampart_bps + denominator - 1) // denominator
+        if byok:
+            return fee
+        ordinary = signed_receipt_price_microdollars(retail, receipt_total_bps) if receipt_total_bps else retail
+        return ordinary + fee
     base_fee = receipt_total_bps or STANDARD_PRICE_MARKUP_BASIS_POINTS
     return signed_receipt_price_microdollars(retail, base_fee + rampart_bps)
 

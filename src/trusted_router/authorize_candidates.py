@@ -61,6 +61,7 @@ from trusted_router.provider_contracts import (
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
+    provider_model_uses_passthrough_retail_price,
 )
 from trusted_router.routing import (
     NormalizedRoutingInputs,
@@ -497,6 +498,7 @@ def finish_candidates(
             byok = UsageType.for_endpoint(endpoint).is_byok()
             wallet = rampart_charge_microdollars(
                 retail, byok=byok, receipt_total_bps=receipt_total_bps, rampart_bps=rampart_bps,
+                passthrough=provider_model_uses_passthrough_retail_price(endpoint.provider, endpoint.model_id),
             )
             return wallet + (retail if byok and key_ceiling and include_byok_in_limit else 0)
 
