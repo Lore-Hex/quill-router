@@ -37,12 +37,15 @@ def _checkout_email(customer_email: str) -> str:
 
 
 def _is_customer_email_rejection(
-    exc: stripe.InvalidRequestError, session_args: dict[str, Any]
+    exc: stripe.InvalidRequestError,
+    session_args: dict[str, Any],
+    *,
+    field: str = "customer_email",
 ) -> bool:
-    """True only when Stripe refused the customer_email we actually sent."""
-    if "customer_email" not in session_args:
+    """True only when Stripe refused the email we actually sent in ``field``."""
+    if field not in session_args:
         return False
-    if exc.code == "email_invalid" or exc.param == "customer_email":
+    if exc.code == "email_invalid" or exc.param == field:
         return True
     # Stripe has returned this one without param/code; match it narrowly.
     return (exc.user_message or "").lower().startswith("invalid email address")
@@ -210,8 +213,15 @@ def create_payment_method_session(
                 }
             }
             if customer_email:
-                customer_args["email"] = customer_email
-            customer = stripe.Customer.create(**customer_args)
+                customer_args["email"] = _checkout_email(customer_email)
+            try:
+                customer = stripe.Customer.create(**customer_args)
+            except stripe.InvalidRequestError as exc:
+                if _is_customer_email_rejection(exc, customer_args, field="email"):
+                    raise api_error(
+                        400, INVALID_CHECKOUT_EMAIL_MESSAGE, ErrorType.BAD_REQUEST
+                    ) from exc
+                raise
             checkout_customer_id = str(customer["id"])
         session_args: dict[str, Any] = {
             "mode": "setup",
