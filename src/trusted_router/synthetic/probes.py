@@ -33,7 +33,11 @@ from trusted_router.provider_error_detail import (
     detail_from_error,
     format_error_message,
 )
-from trusted_router.provider_reliability import model_deadlines
+from trusted_router.provider_reliability import (
+    PROVIDER_FUNDING_ERROR_TYPE,
+    is_provider_funding_failure,
+    model_deadlines,
+)
 from trusted_router.regions import choose_region, region_payload
 from trusted_router.security import lookup_hash_api_key
 from trusted_router.storage_models import (
@@ -2374,6 +2378,41 @@ def _rotation_error_type(
     return error_type
 
 
+# The attested gateway's fixed answer when a provider says TrustedRouter's own
+# account is out of funds on a prepaid route (quill-cloud-proxy
+# cmd/enclave/http_io.go providerFundingUnavailableMessage, #848). The gateway
+# hides the provider's status and words behind an HTTP 503 provider_error, so
+# probes recorded an ordinary outage and route health paged route-availability
+# for zai and abliterate (2026-12-02) when the fix was a recharge. Its refund
+# says provider_funding, but a synthetic refund records no sample.
+_GATEWAY_PROVIDER_FUNDING_MESSAGE = (
+    "The provider for this model is temporarily unavailable. "
+    "Retry later or choose another model."
+)
+
+
+def _provider_funding_error_type(error_type: str, status: int | None, message: str | None) -> str:
+    """provider_funding when the answer says TrustedRouter's provider account is out of funds.
+
+    Two shapes: the gateway's fixed 503 above, and a provider's own reply that
+    a gateway passed through (an HTTP 402, or funding wording on another 4xx
+    such as Z.ai's 429 code 1113 "Insufficient balance ... Please recharge").
+    Like the gateway (upstreamerror.FundingExhausted), wording under a 5xx
+    stays an outage. Configured-route probes always run on TrustedRouter's
+    account. _rotation_error_type is left alone: the public provider-check
+    contract mirrors it byte for byte.
+    """
+    if is_router_origin_error(error_type) or status is None:
+        return error_type
+    if status == 503 and (message or "").strip() == _GATEWAY_PROVIDER_FUNDING_MESSAGE:
+        return PROVIDER_FUNDING_ERROR_TYPE
+    if 400 <= status < 500 and is_provider_funding_failure(
+        error_status=status, error_type=error_type, error_message=message,
+    ):
+        return PROVIDER_FUNDING_ERROR_TYPE
+    return error_type
+
+
 def _rotation_prompt(provider: str, model: str) -> str:
     if (provider, model) not in INPUT_ONLY_PROVIDER_MODELS:
         return PONG_PROMPT
@@ -2448,7 +2487,7 @@ async def provider_rotation_probe(
                         region=monitor_region,
                         elapsed_ms=_elapsed_ms(started),
                         error_status=error_status,
-                        error_type=error_type,
+                        error_type=_provider_funding_error_type(error_type, error_status, message),
                         error_message=message,
                         error_detail=_response_error_detail(response),
                     )
@@ -2465,7 +2504,7 @@ async def provider_rotation_probe(
                         region=monitor_region,
                         elapsed_ms=observation.elapsed_milliseconds,
                         error_status=status or 502,
-                        error_type=error_type,
+                        error_type=_provider_funding_error_type(error_type, status, message),
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )

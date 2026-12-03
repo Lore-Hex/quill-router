@@ -80,6 +80,10 @@ _ACCOUNT_FUNDING_MARKERS = (
     "top up your",
     "top-up",
 )
+# What the attested gateway reports for a funding failure on a
+# TrustedRouter-funded route once it has hidden the provider's text, and what
+# a configured-route probe records for the same answer.
+PROVIDER_FUNDING_ERROR_TYPE = "provider_funding"
 _ACCOUNT_FUNDING_TYPES = frozenset(
     {
         "billing_hard_limit_reached",
@@ -87,9 +91,7 @@ _ACCOUNT_FUNDING_TYPES = frozenset(
         "insufficient_quota",
         "payment_required",
         "prepaid_credit_exhausted",
-        # What the attested gateway reports for a funding failure on a
-        # TrustedRouter-funded route once it has hidden the provider's text.
-        "provider_funding",
+        PROVIDER_FUNDING_ERROR_TYPE,
     }
 )
 _ACCOUNT_QUOTA_MARKERS = (

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from trusted_router.catalog_data import ModelEndpoint
 from trusted_router.provider_error_detail import parse_error_message
+from trusted_router.provider_reliability import PROVIDER_FUNDING_ERROR_TYPE
 from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
@@ -32,6 +33,9 @@ _DEGRADATION_WINDOW_HOURS = 24
 DEGRADATION_DIGEST_HOUR_UTC = 14
 _CONFIGURATION_ERROR_TYPES = frozenset({
     "provider_auth_config", "unsupported_route", "probe_config_error",
+    # TR's own provider account is out of funds (probes._provider_funding_error_type):
+    # a recharge fixes it, so it pages as configuration, not availability.
+    PROVIDER_FUNDING_ERROR_TYPE,
 })
 # A provider refusing OUR managed account (HTTP 401/403 on Credits traffic):
 # a revoked key, an exhausted plan allowance or billing, or withdrawn model
@@ -875,11 +879,24 @@ def report_route_health(
                     "versus a request-specific policy rejection"
                 )
             else:
-                summary = (
-                    f"route-configuration: {flag.provider}/{flag.model} failed "
-                    f"{flag.failures} consecutive configured-route probes over at least 30 minutes "
-                    f"({flag.newest_error_type})"
-                )
+                if flag.newest_error_type == PROVIDER_FUNDING_ERROR_TYPE:
+                    # The gateway recognized the provider's out-of-funds answer
+                    # (an HTTP 402, or funding wording such as Z.ai's 429 code
+                    # 1113) on TR's own account. The diagnosis is the action;
+                    # the provider's words never reach the alert.
+                    latest = None
+                    summary = (
+                        f"route-configuration: TR's account at {flag.provider} is out of "
+                        f"balance; recharge it ({flag.model} failed {flag.failures} consecutive "
+                        "configured-route probes over at least 30 minutes with the provider's "
+                        f"out-of-funds answer, {PROVIDER_FUNDING_ERROR_TYPE})"
+                    )
+                else:
+                    summary = (
+                        f"route-configuration: {flag.provider}/{flag.model} failed "
+                        f"{flag.failures} consecutive configured-route probes over at least "
+                        f"30 minutes ({flag.newest_error_type})"
+                    )
                 reminder = (
                     flag.fresh
                     and (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).hour
