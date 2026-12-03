@@ -179,6 +179,24 @@ def test_the_default_is_the_topic_the_infra_publishes_to() -> None:
     assert Settings(environment="local").ses_feedback_topic_arn_set == frozenset({match[1]}) == frozenset({OURS})
 
 
+def test_every_ses_event_destination_in_infra_publishes_to_an_allowed_topic() -> None:
+    """A configuration set that sends feedback to a topic outside the
+    allowlist would have its bounces refused and stop suppressing."""
+    infra = {path.name: path.read_text(encoding="utf-8") for path in (ROOT / "infra").glob("*.tf")}
+    local = re.search(r'ses_feedback_topic_arn\s*=\s*"([^"]+)"', infra["ses_notices.tf"])
+    assert local is not None
+    allowed = Settings(environment="local").ses_feedback_topic_arn_set
+    destinations = [
+        (name, value.strip())
+        for name, text in infra.items()
+        for value in re.findall(r"sns_destination\s*\{\s*topic_arn\s*=\s*([^\n]+)", text)
+    ]
+    assert destinations, "no SES SNS destinations found"
+    for name, value in destinations:
+        topic = local[1] if value == "local.ses_feedback_topic_arn" else value.strip('"')
+        assert topic in allowed, (name, value)
+
+
 @pytest.mark.parametrize("value", ["", " , ", "ses-feedback", "arn:aws:sqs:us-east-1:330422590279:q",
                                    f"{OURS},not-an-arn"])
 def test_an_empty_or_malformed_allowlist_refuses_to_start(value: str) -> None:
