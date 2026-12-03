@@ -2565,6 +2565,7 @@
 }
 
 :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-summary { max-width: 46ch; font-size: 20px; line-height: 1.5; margin: 0 0 24px; }
+:root[data-brand="nyte"] .pricing-page #api-comparison p { max-width: 70ch; }
 
 :root[data-brand="nyte"] .pricing-page #minimum-charges .mc-rules { border-block: 1px solid var(--nyte-stone, #DEDAD0); }
 
