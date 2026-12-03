@@ -36,6 +36,12 @@ def test_daily_video_profiles_rotate_all_direct_providers_at_minimum_cost(monkey
         "trusted_router.synthetic.video_generation.provider_model_operator_held",
         lambda *_args: False,
     )
+    # Rotation order with every route served; held routes are absent from the
+    # catalog, so the catalog lookup is stubbed alongside the holds.
+    monkeypatch.setattr(
+        "trusted_router.synthetic.video_generation.endpoint_for_id",
+        lambda _endpoint_id: object(),
+    )
     # MiniMax Hailuo 3 / H3 Max routed only through resellers (atlas-cloud,
     # fal) and has no route under the closed-weight rule, so it is not probed.
     assert len(DAILY_VIDEO_PROFILES) == 6
@@ -64,13 +70,35 @@ def test_daily_video_profiles_rotate_all_direct_providers_at_minimum_cost(monkey
         PREPAID_PROVIDER_HOLD_REASONS,
         provider_model_operator_held,
     )
+    from trusted_router.provider_lifecycle import provider_model_retired
 
+    # Every profile that is neither held nor past a scheduled lifecycle
+    # retirement must name a route the catalog serves.
     assert all(
         endpoint_for_id(f"{profile.model}@{profile.provider}/prepaid") is not None
         for profile in DAILY_VIDEO_PROFILES
         if profile.provider not in PREPAID_PROVIDER_HOLD_REASONS
         and not provider_model_operator_held(profile.provider, profile.model)
+        and not provider_model_retired(profile.provider, profile.model)
     )
+
+
+def test_daily_video_canary_skips_lifecycle_retired_wan_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Alibaba's Wan 2.7 route retires at 2027-02-28 16:00 UTC; once the catalog
+    # drops it, the canary must rotate past it instead of probing a dead route.
+    from trusted_router.synthetic import video_generation
+
+    monkeypatch.setattr(video_generation, "PREPAID_PROVIDER_HOLD_REASONS", {})
+    monkeypatch.setattr(video_generation, "provider_model_operator_held", lambda *_args: False)
+    monkeypatch.setattr(video_generation, "endpoint_for_id", lambda _endpoint_id: object())
+    alibaba_day = date(2026, 8, 5)
+    assert daily_video_profile(alibaba_day).provider == "alibaba"
+    monkeypatch.setattr(
+        video_generation,
+        "endpoint_for_id",
+        lambda endpoint_id: None if endpoint_id == "alibaba/wan-2.7@alibaba/prepaid" else object(),
+    )
+    assert daily_video_profile(alibaba_day).provider == "kling"
 
 
 @pytest.mark.asyncio
