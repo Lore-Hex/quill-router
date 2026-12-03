@@ -194,6 +194,31 @@ def test_observer_sends_wallet_sign_in_to_the_canonical_site(path: str) -> None:
     assert not any(p.startswith(("/auth/wallet", "/v1/auth/wallet")) for p in _paths(app))
 
 
+@pytest.mark.parametrize("surface", ["observer", "public"])
+def test_no_page_without_wallet_endpoints_offers_the_siwe_button(surface: str) -> None:
+    # Every parameter-free GET page: a render that forgets wallet_signin_href
+    # falls back to the SIWE button, which 404s on an origin with no endpoint.
+    from fastapi.testclient import TestClient
+
+    app = (
+        _app("observer")
+        if surface == "observer"
+        else _app("public", wallet_login_available=False)
+    )
+    client = TestClient(app, raise_server_exceptions=False)
+    pages_with_dialog = []
+    for path, route in effective_routes(app):
+        if not isinstance(route, APIRoute) or "GET" not in route.methods or "{" in path:
+            continue
+        response = client.get(path, headers={"Host": "trustedrouter.com"}, follow_redirects=False)
+        if "id=\"signinModal\"" not in response.text:
+            continue
+        pages_with_dialog.append(path)
+        assert _metamask_entry(response.text) == (False, [_CANONICAL_WALLET_SIGNIN]), path
+
+    assert {"/", "/trust"} <= set(pages_with_dialog)
+
+
 @pytest.mark.parametrize(
     ("available", "expected"),
     [

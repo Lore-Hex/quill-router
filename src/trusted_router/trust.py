@@ -422,6 +422,10 @@ def trust_html(
         json_ld_blob=trust_json_ld,
         api_base_url=resolved_api_base_url,
         static_version=_static_version(settings),
+        # The base layout's sign-in dialog reads these, as on every other page.
+        google_enabled=settings.google_oauth_enabled,
+        github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         agent_prompt=TRUST_AGENT_PROMPT,
         release_metadata_status=release_metadata_status,
         control_repo=CONTROL_PLANE_REPO,
