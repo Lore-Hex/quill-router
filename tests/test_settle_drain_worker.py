@@ -132,7 +132,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/docs/openapi", "legacy_openapi_spec"),
                           ("/openapi.yaml", "legacy_openapi_spec"),
                           ("/docs/migrate-from-openai", "migrate_from_openai"),
-                          ("/free-llm-api", "free_llm_api")):
+                          ("/free-llm-api", "free_llm_api"),
+                          ("/claude-vs-chatgpt", "seo_claude_vs_chatgpt"),
+                          ("/gpt-vs-gemini", "seo_gpt_vs_gemini"),
+                          ("/gemini-vs-claude", "seo_gemini_vs_claude"),
+                          ("/best-llm-for-coding", "seo_best_llm_for_coding"),
+                          ("/claude-code-router", "seo_claude_code_router"),
+                          ("/opencode-models", "seo_opencode_models"),
+                          ("/coding-agent-api-keys", "seo_coding_agent_api_keys")):
         for path in (base, base + "/"):
             docs_route = [path, ["GET", "HEAD"],
                           f"register_public_routes.<locals>.{handler}"]
