@@ -2,7 +2,6 @@
 {% block body_attributes %}data-docs-code{% endblock %}
 
 {% block body %}
-<section class="content-section"><h2>Choose the setup for your coding agent</h2><p>Use <a href="/docs/claude-code">Claude Code router and API key setup</a>, <a href="/docs/opencode">OpenCode models and providers</a>, or <a href="/coding-agent-api-keys">Codex and Cursor API keys</a>. These clients use different configuration and API formats; a common gateway does not make their setup interchangeable.</p></section>
 {% include "public/_sdk_choice.html" %}
 <section class="public-section docs-section agent-setup">
   <section class="public-proof-strip" aria-label="Sixty second agent setup">
@@ -22,6 +21,7 @@
           <thead><tr><th>Client</th><th>Base URL</th><th>Use when</th></tr></thead>
           <tbody>
             <tr><td><a href="/docs/opencode">OpenCode</a></td><td><code>{{ api_base_url }}</code></td><td>Connect TrustedRouter with /connect, then select a model with /models. See the setup guide for specific models.</td></tr>
+            <tr><td><a href="/coding-agent-api-keys">Codex and Cursor</a></td><td><code>{{ api_base_url }}</code></td><td>Add a custom provider that reads your TrustedRouter key. See the setup guide for the config.</td></tr>
             <tr><td><a href="/docs/deepseek-harness">DeepSeek Harness</a></td><td><code>{{ api_base_url }}</code></td><td>Add a Custom model API with the OpenAI Chat Completions protocol, then fetch models. See the setup guide for privacy pools.</td></tr>
             <tr><td>OpenAI compatible</td><td><span class="mono">{{ api_base_url }}</span></td><td>Chat Completions, Responses, models, and most agents</td></tr>
             <tr><td><a href="/docs/claude-code">Claude Code</a></td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Set <span class="mono">ANTHROPIC_BASE_URL</span> to this URL and <span class="mono">ANTHROPIC_AUTH_TOKEN</span> to your TrustedRouter key.</td></tr>
