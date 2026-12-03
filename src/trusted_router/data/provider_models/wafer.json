@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Wafer serverless API. Refreshed hourly from Wafer's OpenAI-compatible /v1/models feed.",
   "provider": "wafer",
   "source": "https://pass.wafer.ai/v1/models",
-  "generated_at": "2026-12-03T06:24:49Z",
+  "generated_at": "2026-12-03T08:28:55Z",
   "price_scale": "microdollars_per_million",
   "zdr_header": "Wafer-ZDR: required",
   "model_count": 19,
@@ -146,7 +146,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "moonshotai/kimi-k3",
@@ -172,7 +173,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "moonshotai/kimi-k3-fast",
@@ -224,7 +226,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "z-ai/glm-5.3",
@@ -264,7 +267,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash",
@@ -290,7 +294,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "deepseek/deepseek-v4-pro",
@@ -309,7 +314,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "qwen/qwen3.8-27b",
@@ -335,7 +341,8 @@
         "json-mode",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "missing_since": "2026-12-03"
     },
     {
       "id": "deepseek/deepseek-v4.1-flash-1017",
@@ -361,7 +368,8 @@
       ],
       "input_token_price_per_m": 130000,
       "output_token_price_per_m": 500000,
-      "cached_input_token_price_per_m": 8000
+      "cached_input_token_price_per_m": 8000,
+      "missing_since": "2026-12-03"
     },
     {
       "id": "minimax/minimax-m3.1-flash",
@@ -388,7 +396,8 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 15000,
-      "routable": true
+      "routable": true,
+      "missing_since": "2026-12-03"
     },
     {
       "id": "moonshotai/kimi-k3.1-pro",
@@ -414,7 +423,8 @@
       ],
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "missing_since": "2026-12-03"
     },
     {
       "id": "moonshotai/kimi-k3.1-pro-us",
@@ -440,7 +450,8 @@
       ],
       "input_token_price_per_m": 2000000,
       "output_token_price_per_m": 10000000,
-      "cached_input_token_price_per_m": 200000
+      "cached_input_token_price_per_m": 200000,
+      "missing_since": "2026-12-03"
     }
   ]
 }

@@ -750,7 +750,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "documentation": {
         "description": "DeepSeek V4 Flash 0731 chat served by Neurometric on Azure in South Central US.",
         "input_format": "OpenAI-compatible chat messages with text content.",
@@ -780,7 +780,8 @@
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 90000,
       "cached_input_token_price_per_m": 8000,
-      "missing_since": "2026-12-03"
+      "missing_since": "2026-12-03",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek V4.1 Flash 1017",
@@ -842,6 +843,6 @@
       "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-12-03T06:24:49Z",
+  "generated_at": "2026-12-03T08:28:54Z",
   "model_count": 15
 }
