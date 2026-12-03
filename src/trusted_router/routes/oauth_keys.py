@@ -897,6 +897,7 @@ def _signin_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=settings.wallet_signin_href,
         # Use the same urllib.parse.quote shape the test asserts against —
         # Jinja's `urlencode` filter has different `safe=` defaults.
         next_path_encoded=urlencode({"next": next_path})[len("next=") :],

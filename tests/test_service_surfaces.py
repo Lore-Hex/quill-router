@@ -167,6 +167,76 @@ def test_public_surface_renders_non_secret_oauth_availability_flags(host: str) -
     assert settings.google_client_secret is None
 
 
+_CANONICAL_WALLET_SIGNIN = "https://trustedrouter.com/?reason=signin"
+
+
+def _metamask_entry(response_text: str) -> tuple[bool, list[str]]:
+    """(SIWE button present, hrefs of MetaMask links) in the sign-in modal."""
+    from bs4 import BeautifulSoup
+
+    modal = BeautifulSoup(response_text, "html.parser").select_one("#signinModal")
+    assert modal is not None
+    button = modal.select_one('[data-action="metamask-signin"]') is not None
+    links = [str(link.get("href")) for link in modal.select("a.signin-metamask")]
+    return button, links
+
+
+@pytest.mark.parametrize("path", ["/", "/pricing"])
+def test_observer_sends_wallet_sign_in_to_the_canonical_site(path: str) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _app("observer")
+    response = TestClient(app).get(path)
+
+    assert response.status_code == 200
+    assert _metamask_entry(response.text) == (False, [_CANONICAL_WALLET_SIGNIN])
+    # The link is the only wallet entry: this surface has no endpoint to call.
+    assert not any(p.startswith(("/auth/wallet", "/v1/auth/wallet")) for p in _paths(app))
+
+
+@pytest.mark.parametrize(
+    ("available", "expected"),
+    [
+        (None, (True, [])),
+        (True, (True, [])),
+        (False, (False, [_CANONICAL_WALLET_SIGNIN])),
+    ],
+)
+def test_public_surface_wallet_button_follows_its_availability_flag(
+    available: bool | None,
+    expected: tuple[bool, list[str]],
+) -> None:
+    from fastapi.testclient import TestClient
+
+    settings = Settings(
+        environment="canary",
+        service_surface="public",
+        attribution_cookie_secret="public-attribution-" + "a" * 32,
+        google_oauth_login_available=False,
+        github_oauth_login_available=False,
+        wallet_login_available=available,
+    )
+    response = TestClient(
+        create_app(settings, configure_store_arg=False, init_observability=False)
+    ).get("/", headers={"Host": "trustedrouter.com"})
+
+    assert response.status_code == 200
+    assert _metamask_entry(response.text) == expected
+
+
+@pytest.mark.parametrize("surface", ["combined", "control"])
+def test_surfaces_that_serve_the_wallet_endpoints_keep_the_siwe_button(surface: str) -> None:
+    from fastapi.testclient import TestClient
+
+    app = _app(surface)
+    assert "/auth/wallet/challenge" in _paths(app)
+    assert Settings(environment="test", service_surface=surface).wallet_signin_href is None
+    if surface == "combined":
+        response = TestClient(app).get("/")
+        assert response.status_code == 200
+        assert _metamask_entry(response.text) == (True, [])
+
+
 def test_deployed_public_surface_requires_explicit_oauth_availability() -> None:
     with pytest.raises(ValueError, match="TR_GOOGLE_OAUTH_LOGIN_AVAILABLE"):
         Settings(
