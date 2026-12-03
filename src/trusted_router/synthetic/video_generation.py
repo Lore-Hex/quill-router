@@ -9,6 +9,7 @@ from datetime import UTC, date, datetime
 
 import httpx
 
+from trusted_router.catalog import endpoint_for_id
 from trusted_router.config import get_settings
 from trusted_router.provider_contracts import (
     PREPAID_PROVIDER_HOLD_REASONS,
@@ -54,9 +55,13 @@ _VIDEO_ROTATION_EPOCH = date(2026, 8, 3)
 
 def daily_video_profile_held(profile: DailyVideoProfile) -> bool:
     """A held provider or a held route is not in the catalog, so probing it
-    would only report the hold as an outage."""
-    return profile.provider in PREPAID_PROVIDER_HOLD_REASONS or provider_model_operator_held(
-        profile.provider, profile.model,
+    would only report the hold as an outage. The same goes for a route the
+    provider lifecycle has retired (e.g. Alibaba's Wan 2.7 on 2027-02-28),
+    which the catalog drops at its cutover."""
+    return (
+        profile.provider in PREPAID_PROVIDER_HOLD_REASONS
+        or provider_model_operator_held(profile.provider, profile.model)
+        or endpoint_for_id(f"{profile.model}@{profile.provider}/prepaid") is None
     )
 
 

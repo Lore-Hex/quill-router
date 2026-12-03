@@ -191,6 +191,8 @@ DEEPINFRA_LLAMA_31_70B_TURBO_RETIREMENT_AT = datetime(2026, 11, 3, 0, 0, tzinfo=
 DEEPINFRA_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # 2027-01-19 10:00 UTC+8: Model Studio stops serving legacy Qwen3.5 models.
 ALIBABA_QWEN35_RETIREMENT_AT = datetime(2027, 1, 19, 2, 0, tzinfo=UTC)
+# 2027-03-01 00:00 UTC+8: Model Studio stops inference for selected legacy models.
+ALIBABA_MARCH_2027_RETIREMENT_AT = datetime(2027, 2, 28, 16, 0, tzinfo=UTC)
 # 2026-10-14 18:00 UTC+8: Xiaomi starts serving V2.6 weights at V2.6 prices.
 XIAOMI_MIMO_V25_RETIREMENT_AT = datetime(2026, 10, 14, 10, 0, tzinfo=UTC)
 GOOGLE_VERTEX_GEMINI_36_FLASH_RETIREMENT_AT = datetime(2026, 11, 19, 0, 0, tzinfo=UTC)
@@ -2281,6 +2283,89 @@ _RETIREMENTS = (
         ),
         effective_at=ALIBABA_QWEN35_RETIREMENT_AT,
         replacement_model_ids=("qwen/qwen3.8-flash",),
+    ),
+    # Alibaba Model Studio's December 3 notice on the decommissioning of
+    # selected legacy models: end of sale 2026-12-30, inference terminated
+    # 2027-03-01 (UTC+8), i.e. 2027-02-28 16:00 UTC. One entry per
+    # recommended replacement. Retire only Alibaba's routes; other providers'
+    # routes for the same models stay. Not encoded: qwen-plus-character and
+    # the dated qwen3.6-flash snapshot (not on the notice), and the notice's
+    # US-East-only qwen3.6-flash retirement (this provider serves the
+    # Frankfurt workspace, and retirements here are not region-scoped).
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset(
+            {
+                "qwen/qwen-flash",
+                "qwen/qwen-flash-2025-07-28",
+                "qwen/qwen3-coder-flash",
+                "qwen/qwen3-coder-flash-2025-07-28",
+                "qwen/qwen3.5-122b-a10b",
+                "qwen/qwen3.5-35b-a3b",
+                "qwen/qwen3.5-flash",
+                "qwen/qwen3.5-flash-2026-02-23",
+            }
+        ),
+        upstream_ids=frozenset(
+            {
+                "qwen-flash",
+                "qwen-flash-2025-07-28",
+                "qwen3-coder-flash",
+                "qwen3-coder-flash-2025-07-28",
+                "qwen3.5-122b-a10b",
+                "qwen3.5-35b-a3b",
+                "qwen3.5-flash",
+                "qwen3.5-flash-2026-02-23",
+            }
+        ),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.8-flash",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset(
+            {
+                "qwen/qwen-plus",
+                "qwen/qwen-plus-2025-12-01",
+            }
+        ),
+        upstream_ids=frozenset(
+            {
+                "qwen-plus",
+                "qwen-plus-2025-12-01",
+            }
+        ),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.7-plus",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"qwen/qwen3.5-27b"}),
+        upstream_ids=frozenset({"qwen3.5-27b"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("qwen/qwen3.8-27b",),
+    ),
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"moonshotai/kimi-k2.5"}),
+        upstream_ids=frozenset({"kimi-k2.5"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k3.1-pro",),
+    ),
+    # The notice names no replacement for Qwen3 VL Plus.
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"qwen/qwen3-vl-plus"}),
+        upstream_ids=frozenset({"qwen3-vl-plus"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
+    ),
+    # Wan 2.7 text-to-video falls under the notice's wan2.7-* video family.
+    # Its suggested Wan 3.0 video model is not in TrustedRouter's catalog.
+    _Retirement(
+        provider="alibaba",
+        model_ids=frozenset({"alibaba/wan-2.7"}),
+        upstream_ids=frozenset({"wan2.7-t2v"}),
+        effective_at=ALIBABA_MARCH_2027_RETIREMENT_AT,
     ),
     # Scaleway's October 16 notice: GLM 5.2 reaches end of life on
     # 2026-11-16 and later requests are redirected to the different GLM 5.3
