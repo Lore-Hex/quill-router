@@ -112,6 +112,8 @@ _CASES = [
          datetime(2026, 11, 20, tzinfo=UTC), "google/gemma-4-26b-a4b-it"),
     Case("tencent", "tencent/hy4-preview", "hy4-preview",
          datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
+    Case("atlas-cloud", "tencent/hy4-preview", "tencent/hy4-preview",
+         datetime(2026, 12, 6, 16, tzinfo=UTC), "tencent/hy4"),
     Case("tencent", "tencent/hy3", "hy3",
          datetime(2026, 12, 29, 16, tzinfo=UTC), "tencent/hy4-flash"),
     Case("databricks", "z-ai/glm-5.2", "databricks-glm-5-2",
