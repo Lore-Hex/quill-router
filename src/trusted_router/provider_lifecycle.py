@@ -104,6 +104,9 @@ DEEPINFRA_LING_31_FLASH_RETIREMENT_AT = datetime(2026, 11, 15, 0, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy4-preview from 00:00:00 Beijing Time (UTC+8) on
 # 7 Dec 2026, i.e. 2026-12-06 16:00 UTC; the notice recommends migrating to hy4.
 TENCENT_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
+# Atlas Cloud retires tencent/hy4-preview on 6 Dec 2026 at 16:00 UTC (the notice's
+# own time zone); the notice names tencent/hy4 as the replacement.
+ATLAS_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy3 from 00:00:00 Beijing Time (UTC+8) on
 # 30 Dec 2026, i.e. 2026-12-29 16:00 UTC; the notice recommends hy4-flash.
 TENCENT_HY3_RETIREMENT_AT = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
@@ -1655,6 +1658,18 @@ _RETIREMENTS = (
         model_ids=frozenset({"tencent/hy4-preview"}),
         upstream_ids=frozenset({"hy4-preview"}),
         effective_at=TENCENT_HY4_PREVIEW_RETIREMENT_AT,
+        replacement_model_ids=("tencent/hy4",),
+    ),
+    # Atlas Cloud's December 3 notice (news@mail.atlascloud.ai): Hunyuan 4
+    # Preview (tencent/hy4-preview) "will be retired on Atlas Cloud on December
+    # 6 at 16:00 UTC", after which the id no longer accepts requests; switch to
+    # tencent/hy4. Same instant as Tencent's own TokenHub cutover. Retire only
+    # Atlas's route; SiliconFlow, GMI and io.net's hy4-preview routes stay.
+    _Retirement(
+        provider="atlas-cloud",
+        model_ids=frozenset({"tencent/hy4-preview"}),
+        upstream_ids=frozenset({"tencent/hy4-preview"}),
+        effective_at=ATLAS_HY4_PREVIEW_RETIREMENT_AT,
         replacement_model_ids=("tencent/hy4",),
     ),
     # Tencent Cloud's November 30 TokenHub notice decommissions Hy3 (model
