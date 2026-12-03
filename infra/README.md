@@ -29,6 +29,13 @@ backends, and each one's capacity, are the gateway rollout's and the
 operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
 gateway's DNS reconciler says about the balancer.
 
+This root also owns the SES sending subdomains `notices.trustedrouter.com`
+(`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
+(`ses_auth.tf`): their identities, configuration sets with feedback and
+reputation destinations, and DKIM, MAIL FROM and DMARC records. The send-only
+IAM user's permission to send from them is operator-managed (see
+`docs/runbooks/ses-notices.md`).
+
 The Token Exchange certificate domains are listed in
 `token_exchange_certificate_domains.json`; see "Control load balancer
 certificates" below.
