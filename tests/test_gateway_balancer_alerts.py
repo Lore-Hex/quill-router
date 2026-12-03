@@ -33,6 +33,8 @@ OTHER = [
     "reconcile: balancer setting is mixed; verified with 8 attested instance(s) behind it",
     "reconcile: balancer setting is only; verified with 8 attested instance(s) behind it",
     "balancer: eu stays OUT of the balancer (backend at capacity 0): an instance is not attested",
+    "reconcile: floor: withdrawing the balancer's address from canonical api.trustedrouter.com.;"
+    " the last-good instance addresses ['192.0.2.10', '192.0.2.11'] stay",
     "reconcile: api.trustedrouter.com. unchanged",
     "reconcile: EMERGENCY",
     "reconcile: BALANCER WITHDRAWN",

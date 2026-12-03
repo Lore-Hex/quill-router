@@ -225,10 +225,13 @@ The gateway change proves it against the code before it: the reconciler from
 before the change runs beside the new one over the same scenarios and has to
 produce the same commands, log and exit code; the rollout scripts' command
 logs have to equal captures from the commit before, apart from a named list
-of read-only calls; and the suites that pinned the old behaviour pass
-unedited. What `off` does add: those read-only calls in a roll (a group's
-named ports, whether it has an autoscaler, the drain record), a tag on each
-released image, and a standing probe of the balancer's path in the
+of read-only calls; and the suites that pinned the old behaviour pass. Two
+existing test files are edited, and only these: the hint string that
+`tools/tests/test-enclave-rollout-drains.sh` expects (the hint now names the
+host and zone), and the list of files `tools/check_a2_mutations.py` copies
+(one module added). What `off` does add: those read-only calls in a roll (a
+group's named ports, whether it has an autoscaler, the drain record), a tag on
+each released image, and a standing probe of the balancer's path in the
 five-minute DNS workflow.
 
 Changing it: an operator-dispatched workflow in the deploy's concurrency
@@ -239,9 +242,9 @@ carry an image that reads the PROXY line, and GEO routing is off. It then
 brings every backend's capacity in line with the drain set, requires the
 balancer to be publishable at that moment, writes the setting, makes one
 pass, and waits for the scheduled job to report the new setting; a failure
-after the write sets `off` again. The way back needs none of that: `off` is
-never refused, takes no lease, and can be written from any checkout by anyone
-who can write the zone.
+after the write, or a cancelled run, sets `off` again. The way back needs
+none of that: `off` is never refused, takes no lease, and can be written from
+any checkout by anyone who can write the zone.
 
 `only` cannot be set by anything in step 3. The workflow refuses it before it
 authenticates, and the reconciler's flag refuses it unless an override is
@@ -302,6 +305,15 @@ means the balancer was not verified in that pass, so it is not published in
 that pass. A flaky read therefore moves the names to VM addresses for a pass
 and back.
 
+Below the floor. With fewer than two attested VMs a pass has always refused
+to shrink the canonical record: it leaves the last-good record and fails,
+before it reaches the canonical writes. With the setting on, that last-good
+record can hold the balancer's address with nothing verified behind it, so
+such a pass first rewrites the canonical record and its mirror without the
+balancer's address, keeping the VM addresses that were there, and then fails
+as before. Two cases are left open, one for each later setting: step 4 lists
+both.
+
 ### The caller's line ("B7")
 
 A gateway believes the PROXY line on a connection from the balancer because
@@ -336,10 +348,13 @@ The existing drain flag does it, because every place in the tooling that
 means "take this region out" already calls that flag. With the setting on:
 
 - Set: capacity 0, read back, wait a settle time (90 s, a guess until it is
-  measured), then record the drain.
+  measured), then read the record again and record the drain in it. The
+  second read matters: the wait is long enough for an operator to set `off`
+  or another drain, and a write from the first read would undo either.
 - Clear: clear the drain, then capacity 1, but only if every running instance
-  of the region attests on an image that reads the PROXY line. Otherwise the
-  region stays at capacity 0, served by VM address, with a warning that says
+  of the region attests on an image that reads the PROXY line, and only if
+  the record, read again after that check, does not show the region drained
+  again. Otherwise the region stays at capacity 0, with a warning that says
   why.
 
 The order is chosen so that an interruption leaves "capacity 0, not marked
@@ -492,9 +507,20 @@ Before `mixed`, also:
   until they stop; then restores it. For the page: one synthetic log entry.
   The standing probe has reported no finding for days.
 - The decision on connection logs (below).
+- **The backup domains below the floor.** The Route 53 copy runs after a pass
+  that succeeds. A pass below the floor fails, so the backup names keep their
+  last copy, the balancer's address included, while the canonical record
+  loses it. The copy has to follow that withdrawal before the setting is
+  turned on.
 
 Before `only`, also. Nothing in step 3 can set it, and lifting that refusal
 is a reviewed change:
+
+- **The floor.** Below the floor a record that also holds VM addresses loses
+  the balancer's address (step 3). Under `only` the record is the balancer's
+  address alone, nothing attested can take its place, and the pass leaves it
+  as it is. Whether that is right, or what should be published instead, has
+  to be decided before `only` can be set.
 
 - **Receipt keys.** The control plane's collector resolves the canonical name
   and fetches one receipt key per address. With the balancer's address alone
