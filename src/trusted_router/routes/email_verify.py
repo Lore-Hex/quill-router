@@ -122,7 +122,7 @@ def register_email_verify_routes(router: APIRouter) -> None:
             # Return the same form without minting a usable challenge.
             message = build_email_in_use_notice(
                 to=email_normalized,
-                from_name=settings.ses_from_name,
+                from_name=settings.ses_auth_from_name,
             )
         else:
             code = f"{secrets.randbelow(100_000_000):08d}"
@@ -138,7 +138,7 @@ def register_email_verify_routes(router: APIRouter) -> None:
                 to=email_normalized,
                 code=code,
                 ttl_minutes=VERIFICATION_TTL_SECONDS // 60,
-                from_name=settings.ses_from_name,
+                from_name=settings.ses_auth_from_name,
                 acquisition_source=touch.get("utm_source"),
                 acquisition_medium=touch.get("utm_medium"),
                 acquisition_campaign=touch.get("utm_campaign"),

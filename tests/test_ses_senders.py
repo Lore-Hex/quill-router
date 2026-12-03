@@ -10,14 +10,21 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 import pytest
+from eth_account import Account
+from eth_account.messages import encode_defunct
 from fastapi.testclient import TestClient
 
+from tests.test_wallet_email_attach import _csrf
+from tests.wallet_email_helpers import WalletMailbox
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.routes import email_verify
 from trusted_router.routes import public as public_routes
 from trusted_router.services.email import (
     EmailMessage,
@@ -25,6 +32,7 @@ from trusted_router.services.email import (
     build_email_in_use_notice,
     build_verification_email,
 )
+from trusted_router.storage import STORE
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -144,7 +152,7 @@ def test_auth_mail_never_falls_back_to_the_default_sender(
 
 @pytest.mark.parametrize(
     "mail_class",
-    ["nyte_holder", "reserved_tokens", "nyte_resale", "partner_inquiry", "transactional"],
+    ["nyte_holder", "reserved_tokens", "nyte_resale", "transactional"],
 )
 def test_default_mail_without_its_own_reply_to_replies_to_support(
     monkeypatch: pytest.MonkeyPatch, mail_class: str
@@ -213,6 +221,8 @@ def _partner_inquiry_recipient(monkeypatch: pytest.MonkeyPatch, settings: Settin
     assert response.status_code == 200, response.text
     [message] = sent
     assert message.mail_class == "partner_inquiry"
+    # Replies reach the person who asked, as on the support and enterprise forms.
+    assert message.reply_to == "ada@example.com"
     return message.to
 
 
@@ -227,6 +237,44 @@ def test_partner_inquiries_without_an_inbox_go_to_the_enterprise_inbox_not_the_s
 def test_partner_inquiries_go_to_the_configured_inbox(monkeypatch: pytest.MonkeyPatch) -> None:
     settings = Settings(environment="test", ses_from_email="hello@account.example.com", partner_inquiry_email="leads@example.com")
     assert _partner_inquiry_recipient(monkeypatch, settings) == "leads@example.com"
+
+
+@contextmanager
+def _wallet_session(settings: Settings) -> Iterator[TestClient]:
+    private_key = "0x" + "5" * 64
+    with TestClient(create_app(settings, init_observability=False)) as client:
+        address = Account.from_key(private_key).address
+        challenge = client.post("/v1/auth/wallet/challenge", json={"address": address})
+        assert challenge.status_code == 200, challenge.text
+        data = challenge.json()["data"]
+        signature = Account.sign_message(encode_defunct(text=data["message"]), private_key=private_key).signature.hex()
+        verify = client.post(
+            "/v1/auth/wallet/verify",
+            json={"address": address, "signature": "0x" + signature, "nonce": data["nonce"]},
+        )
+        assert verify.status_code == 200, verify.text
+        yield client
+
+
+def test_the_verification_route_names_auth_mail_after_the_auth_sender(monkeypatch: pytest.MonkeyPatch) -> None:
+    box = WalletMailbox()
+    monkeypatch.setattr(email_verify, "get_email_service", lambda _settings: box)
+    settings = Settings(
+        environment="local",
+        wallet_signup_enabled=True,
+        ses_from_name="Account Brand",
+        ses_auth_from_name="Auth Brand",
+    )
+    with _wallet_session(settings) as client:
+        STORE.ensure_user("taken-brand@example.com", email="taken-brand@example.com", email_verified=True)
+        for address in ("new-brand@example.com", "taken-brand@example.com"):
+            response = client.post("/auth/wallet/email", data={"email": address, "csrf_token": _csrf(client)})
+            assert response.status_code == 200, response.text
+
+    assert [(message.mail_class, message.sender_profile, message.subject) for message in box.sent] == [
+        ("email_verification", "auth", "Your Auth Brand email verification code"),
+        ("email_in_use_notice", "auth", "Your email address and Auth Brand"),
+    ]
 
 
 def test_no_code_sends_mail_to_a_sender_address() -> None:

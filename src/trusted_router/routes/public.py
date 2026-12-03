@@ -655,6 +655,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         sent = get_email_service(settings).send(
             EmailMessage(
                 to=recipient,
+                reply_to=email,
                 subject=subject,
                 text_body=text_body,
                 mail_class="partner_inquiry",
