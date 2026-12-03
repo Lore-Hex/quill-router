@@ -5,6 +5,7 @@ monitor pages, find the matching section and follow the steps. Every entry
 came from a real incident; the linked commits are the receipts.
 
 Index:
+- [Ship a critical fix to the GCP control plane](design/ci-deploy-latency.md#emergency-gcp-control-plane-release)
 - [Router-core four-nines page fires](#router-core-page)
 - [Drain or disable one gateway region](#region-drain)
 - [Spanner or ClickHouse is degraded](#storage-degraded)
@@ -340,10 +341,31 @@ carries it. The dispatch therefore comes at the first refresh run that reaches
 its last step after those four hours. (From `65ceb7c`, 2026-05-13,
 until this rule, every snapshot push dispatched a rollout of its own.)
 
+**Protective snapshots skip the four hours.** When the route history
+(`src/trusted_router/data/model_changes.jsonl`) gained, beyond the delivered
+release, a net removal of an endpoint or model (how a `routable: false` hold
+of any reason, or a dropped endpoint, shows up) or a retirement whose
+effective time has passed, the check dispatches on the first refresh run that
+reaches its last step, usually the run that published the hold. A snapshot
+that mixes a hold with price changes or new routes counts as protective;
+price-only snapshots, additions and re-admissions keep the four-hour rule, as
+does a range the check cannot classify (the compare omitted the history's
+patch). The fast path dispatches only when no deploy run of main's head
+exists (one dispatch per head still holds), no `deploy.yml` run on main is in
+flight (later protective snapshots coalesce into the next rollout instead of
+queueing a storm), and main's head has a green `ci.yml` run, the one
+`gate-on-ci` reads. The deploy's own CI gate, mutex, FIFO leases and bake
+rules are unchanged. Expected hold-to-live: about one rollout (1 to 1.5 h)
+after the hold reaches main, or one more rollout when another deploy is
+already in flight, instead of 3 to 7 h. Its `wait` lines say which condition
+held it (`coalesces into the next rollout`, `already had its one automatic
+deploy`, `no dispatch before CI is green`).
+
 If the deployed catalog stays stale for longer than that:
 1. Read that step's log in the latest `refresh-prices.yml` run. It prints the
    decision and the reason. `wait` names what the snapshot waits for: it is
-   younger than the limit, or a deploy run that has not completed carries it.
+   younger than the limit and not protective, or a deploy run that has not
+   completed carries it, or (protective) one of the fast path's conditions.
    `dispatch` is followed by the `dispatched deploy.yml for a waiting
    snapshot` log line.
 2. A failed step whose log says `stuck` means the snapshot is past the limit,
@@ -782,6 +804,17 @@ The accepted values are `off`, `observe` and `act`; case and surrounding
 whitespace do not matter. Anything else (`disabled`, `false`, an empty value)
 refuses to start, so a misspelling is an error in front of you and the previous
 revision keeps serving, instead of a remediator that silently kept running.
+
+A pass that outlives `TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS` (15 s) answers
+202 with `"deadline_exceeded": true` and `"worker": "continuing"` (the worker
+thread finishes on its own and keeps the process's single-flight slot, so the
+next tick gets 429 "already in progress" and skips) or `"abandoned"` (it never
+started and was cancelled). One overrun logs
+`synthetic.remediator_deadline_exceeded` at WARNING; the third in a row in one
+process logs it at ERROR with `repeated=true`, which reaches Sentry. Each
+analytics read inside a pass is capped at
+`TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS` (5 s), so repeated overruns mean
+ClickHouse is unreachable or very slow; check the analytics cluster first.
 
 Until 2026-09-21 `off` covered only the in-process loop. Both AWS observers ran
 with it set and a scheduled pass still read about 309 MB from DSQL every two
@@ -1437,6 +1470,61 @@ Find the previous pinned revision with `gcloud run revisions list`. Pending
 and dead rows left behind keep their holds frozen; they are safe and resolve on
 the next flip or via `release_approved`.
 
+### <a id="holds-released-without-a-terminal"></a>Holds released without a terminal
+
+Every gateway request ends in a settle or a refund. A hold with neither is
+released by the reaper at the reservation's expiry, two hours after the
+authorization, with nothing booked. Each one is nearly always a gateway exit
+that authorized and then sent no terminal. Until the release the customer's
+credit is locked: a small balance can be held whole by a handful of stranded
+requests, and its later requests are refused.
+
+The drain writes one WARNING line for each hold released, naming the counter
+and nothing else (no workspace, key, authorization or amount):
+
+`WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total `
+
+**Alert `TR Holds: released at expiry`** (`infra/hold_release_alerts.tf`)
+notifies at most once an hour while lines keep coming. The count of holds is
+the log-based metric `gateway_hold_release_expired`. Expect tens a week
+today; the policy notifies on them on purpose, since each is a hold a
+customer waited two hours for, and the count should fall to none as the
+gateway's exits are fixed.
+
+What is counted: holds given back with nothing booked. A stream that had
+started (heartbeats on its row) and then lost its gateway is ended by the
+reaper at its last heartbeat's snapshot and charged that snapshot; it is not
+counted here, and the reaper's own line says how many
+(`gateway.reaped ... snapshot_bookings=N`).
+
+What to do: find the gateway exit. The line names no customer on purpose, so
+start from the class of the released rows, an aggregate over the last hour by
+the reservation's terminal index (never a table read):
+
+```bash
+gcloud spanner databases execute-sql trusted-router \
+  --instance=trusted-router-nam6 --project=quill-cloud-proxy --priority=low \
+  --sql="SELECT IFNULL(JSON_VALUE(a.payload,'\$.stage_d_reason'),'null') reason,
+         a.started_at IS NOT NULL started, COUNT(*) n
+         FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_terminal} r
+         JOIN tr_gateway_authorization a ON a.authorization_id = r.authorization_id
+         WHERE r.settled=true AND r.actual_micro=0
+           AND r.terminal_at > TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 1 HOUR)
+           AND a.finalization_outcome='refunded'
+           AND TIMESTAMP_DIFF(r.terminal_at, r.created_at, SECOND) >= 7000
+         GROUP BY 1,2"
+```
+
+`reason=ok` with `started=false` is a stream that died between its authorize
+and its provider's first byte (2026-11: a request rejected while it was being
+translated, after its authorize, with no refund). `not_streaming` is a request
+that does not stream; the other reasons say why a request was outside the
+heartbeat class (for example its service tier or its boot) and can be streams
+too. Then read the gateway's logs
+for requests that answered an error after `authorize` with no `refund` line,
+and fix the exit in quill-cloud-proxy. A burst of 20 or more in one pass
+also raises `ALERT gateway reaper burst`.
+
 ---
 
 ## <a id="credit-ledger"></a>Credit ledger operations (single typed book)
@@ -2030,9 +2118,23 @@ representable in UTC, keeps a NULL `indexed_at` and is skipped.
 
 ### Decide async settlement
 
-To disable decide async admission, set the config-as-code pin
-`TR_ASYNC_SETTLE_DECIDE_ROUTE=false`. Rows already accepted keep draining;
-snapshot-sync retries retain their frozen price. Do not roll the router or
-the drain worker back to a release older than decide async support while
-decide rows are pending: older releases do not support the decide async
-ticket and terminal-envelope contract.
+A router release from before decide async support answers 400 to a decide
+terminal envelope, on the async route and on the snapshot-sync retry alike.
+The enclave does not fall back to the ordinary settle after that answer, so
+the call fails and its hold waits for expiry. Three rules follow.
+
+To turn it on: set the config-as-code pin `TR_ASYNC_SETTLE_DECIDE_ROUTE=true`
+only once every router region already runs a release with decide async
+support. A region that runs such a release with the pin still off answers
+`sync_required` and takes the snapshot-sync retry at the frozen price, so the
+pin itself may roll out region by region.
+
+To turn it off: set the pin to `false`. Rows already accepted keep draining,
+and snapshot-sync retries keep their frozen price.
+
+To roll the router back past decide async support: first turn the pin off in
+every region, then wait until every decide call authorized before the pin
+went off has finished and until the pending decide rows have drained. The
+ticket's lifetime does not bound that wait: a call that outlives its ticket
+still presents it on the snapshot-sync retry. The drain worker's apply path does not read the route, so
+an older drain worker applies decide rows correctly; the limit is the router.

@@ -6,9 +6,9 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Encrypt all your AI chats");
   await expect(page.locator("#top .hero-promises li")).toHaveCount(4);
   await expect(page.locator("#top .hero .sub")).toHaveText(
-    "Access hundreds of models confidentially through a single OpenAI-compatible API.",
+    "Access 600+ models confidentially through a single OpenAI-compatible API.",
   );
-  await expect(page.locator("#top .hero .button-primary")).toHaveText("Create my API key");
+  await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
   await expect(page.locator("#top .cta-note")).toContainText("No card required");
   await expect(page.locator("body")).toHaveCSS("font-size", "16px");
 
@@ -69,7 +69,7 @@ test("paid search quickstart copies runnable code and opens key creation", async
   expect(copied).toContain("import os");
   expect(copied).toContain('model="trustedrouter/cheap"');
 
-  await page.getByRole("button", { name: "Create my API key" }).first().click();
+  await page.getByRole("button", { name: "Start building" }).first().click();
   await expect(page.locator("#signinModal")).toBeVisible();
 });
 
@@ -282,18 +282,19 @@ test("homepage exposes confidentiality, free-start, migration and open-source cl
   ).toBeVisible();
 });
 
-test("homepage press section leads with VentureBeat and links every story", async ({ page }) => {
+test("homepage press section leads with Bloomberg and links every story", async ({ page }) => {
   await page.goto("/");
 
   const press = page.locator("#press");
+  await expect(press).not.toContainText("Our catalog:");
   await expect(press).toBeVisible();
   await expect(press.getByRole("heading", { name: "In the press" })).toBeVisible();
   await expect(press.getByRole("link", { name: "Read the story" })).toHaveAttribute(
     "href",
-    /^https:\/\/venturebeat\.com\//,
+    /^https:\/\/www\.bloomberg\.com\//,
   );
   for (const href of [
-    "https://www.axios.com/2026/08/25/routing-is-coming-for-the-frontier-ai-labs",
+    "https://venturebeat.com/technology/trustedrouter-launches-three-new-encrypted-fusion-models-that-combine-multiple-llms-including-one-exclusively-with-u-s-model-providers",
     "https://semafor.com/article/10/16/2026/openrouter-challenger-closes-seed-round",
     "https://www.theinformation.com/newsletters/the-briefing/anthropic-miss-peak-ipo-moment/",
   ]) {
@@ -415,6 +416,35 @@ test("model picker triangle is keyboard adjustable", async ({ page }) => {
   await expect(page.locator("#qualityWeight")).toHaveText("33");
   await expect(page.locator("#costWeight")).toHaveText("33");
   await expect(page.locator("#speedWeight")).toHaveText("33");
+});
+
+test("model picker keeps catalog claims stable and evaluated and matching counts exact", async ({ page }) => {
+  let matchingCount;
+  await page.route("**/choose/catalog.json", async (route) => {
+    const response = await route.fetch();
+    const payload = await response.json();
+    matchingCount = payload.models.length;
+    Object.assign(payload, {
+      catalog_model_count: 466,
+      catalog_provider_count: 84,
+      catalog_route_count: 1722,
+      evaluated_model_count: 37,
+    });
+    await route.fulfill({ json: payload });
+  });
+  await page.goto("/static/choose-app.html");
+  await expect(page.locator("#liveCount")).toHaveText("600+");
+  await expect(page.locator("#providerCount")).toHaveText("100+");
+  await expect(page.locator("#evaluatedCount")).toHaveText("37");
+  await expect(page.locator("#loadText")).toHaveText(
+    "37 independently scored models matched against a catalog of 600+ models across 100+ providers.",
+  );
+  await page.getByRole("button", { name: /Simple/ }).click();
+  await page.getByRole("button", { name: /Any/ }).click();
+  await expect(page.locator(".model-card").first()).toBeVisible();
+  await expect(page.locator("#resultsTitle")).toHaveText(
+    `Matches · ${matchingCount} independently scored model${matchingCount === 1 ? "" : "s"}`,
+  );
 });
 
 test("model picker Confidential requires ZDR even when compute and E2EE are verified", async ({ page }) => {

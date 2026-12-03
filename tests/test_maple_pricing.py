@@ -184,7 +184,7 @@ def test_reviewed_maple_refresh_publishes_only_exact_text_workload(monkeypatch, 
 EXPANDED_MODELS = [
     ("glm-5-3-flash", "z-ai/glm-5.3-flash", "GLM-5.3 Flash", "1,048,576", "0.34", "0.08", "1.09"),
     ("glm-5-3", "z-ai/glm-5.3", "GLM 5.3", "262,144", "2.61", "0.25", "9.66"),
-    ("kimi-k3-1-pro", "moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro", "262,144", "6.00", "0.60", "25.00"),
+    ("kimi-k3-1-pro", "moonshotai/kimi-k3.1-pro", "Kimi K3.1 Pro", "262,144", "4.00", "0.60", "20.00"),
     ("deepseek-v4-1-flash", "deepseek/deepseek-v4.1-flash", "DeepSeek V4.1 Flash", "1,048,576", "0.65", "0.13", "1.45"),
     ("gpt-oss-120b", "openai/gpt-oss-120b", "OpenAI GPT-OSS 120B", "131,072", "0.23", None, "0.90"),
     ("gemma4-31b", "google/gemma-4-31b-it", "Gemma 4 31B", "262,144", "0.60", None, "1.50"),
@@ -253,25 +253,28 @@ def test_new_identity_or_ambiguous_capabilities_fail_closed(before, after):
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pricing"
 
 
-def live_pages_2026_11_19():
-    # Trimmed captures of maple.ai/docs/proxy/models and maple.ai/pricing after
-    # Maple added Inkling 2 Small (model list reviewed 16 November 2026).
+def live_maple_pages():
+    # Trimmed first-party captures after Maple listed its dedicated Ergo route.
     return {
-        maple.MODEL_DOCS_URL: (FIXTURE_DIR / "maple_proxy_models_2026-11-19.html").read_text(encoding="utf-8"),
-        maple.PRICING_URL: (FIXTURE_DIR / "maple_pricing_2026-11-19.html").read_text(encoding="utf-8"),
+        maple.MODEL_DOCS_URL: (FIXTURE_DIR / "maple_proxy_models_2026-12-01.html").read_text(encoding="utf-8"),
+        maple.PRICING_URL: (FIXTURE_DIR / "maple_pricing_2026-12-01.html").read_text(encoding="utf-8"),
     }
 
 
 def live_pricing_page():
-    return live_pages_2026_11_19()[maple.PRICING_URL]
+    return live_maple_pages()[maple.PRICING_URL]
 
 
 def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp_path):
+    from trusted_router import provider_contracts
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset())
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
     monkeypatch.setattr(maple, "_DISCOVERED", {})
-    monkeypatch.setattr(maple, "fetch_html", live_pages_2026_11_19().__getitem__)
+    monkeypatch.setattr(maple, "fetch_html", live_maple_pages().__getitem__)
     result = maple.fetch()
-    assert len(result.prices) == 10
+    assert len(result.prices) == 11
+    assert result.prices["amazon/ergo"] == ModelPrice(1_000_000, 3_000_000, prompt_cached_micro_per_m=100_000)
     assert result.prices["thinkingmachines/inkling-2-small"] == ModelPrice(
         450_000, 1_500_000, prompt_cached_micro_per_m=50_000
     )
@@ -279,7 +282,11 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
 
     maple.write_provider_manifest(result)
     rows = {row["id"]: row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"]}
-    assert len(rows) == 11
+    assert len(rows) == 12
+    ergo = rows["amazon/ergo"]
+    assert ergo["upstream_id"] == "ergo" and ergo["context_length"] == 1_048_576
+    assert ergo["supports_reasoning"] and ergo["supports_tools"] and ergo["input_modalities"] == ["text"]
+    assert ergo["routable"] is False and ergo["routable_reason"] == "attested-enclave-qualification-pending"
     # Inventory only: the qualified uncensored workload stays the sole route.
     assert {key for key, row in rows.items() if row["routable"]} == {maple.MODEL_ID}
     inkling = rows["thinkingmachines/inkling-2-small"]
@@ -294,6 +301,17 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
         inkling["cached_input_token_price_per_m"],
         inkling["output_token_price_per_m"],
     ) == (450_000, 50_000, 1_500_000)
+
+
+def test_qualifying_ergo_promotes_only_text_chat_and_does_not_release_other_workers(monkeypatch):
+    from trusted_router import provider_contracts
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset({"us-central1"}))
+    rows = maple.parse_catalog(live_maple_pages()[maple.MODEL_DOCS_URL])
+    assert {model for model, row in rows.items() if row["routable"]} == {maple.MODEL_ID, "amazon/ergo"}
+    ergo = rows["amazon/ergo"]
+    assert ergo["upstream_id"] == "ergo" and ergo["endpoints"] == ["chat/completions"]
+    assert ergo["input_modalities"] == ["text"] and not ergo["supports_tools"] and not ergo["supports_reasoning"]
 
 
 INKLING_PRICE = ModelPrice(450_000, 1_500_000, prompt_cached_micro_per_m=50_000)
@@ -348,7 +366,7 @@ def test_a_price_value_change_alone_still_parses(monkeypatch, tmp_path):
     assert maple.parse_prices(page, "Gemma 4 31B") == ModelPrice(600_000, 1_500_000, prompt_cached_micro_per_m=300_000)
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
     monkeypatch.setattr(maple, "_DISCOVERED", {})
-    pages = {**live_pages_2026_11_19(), maple.PRICING_URL: page}
+    pages = {**live_maple_pages(), maple.PRICING_URL: page}
     monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
     assert maple.fetch().prices["thinkingmachines/inkling-2-small"].prompt_micro_per_m == 400_000
 
@@ -463,7 +481,7 @@ def test_ordinary_copy_outside_a_table_passes(extra):
 def test_extra_tier_table_fails_the_whole_refresh(monkeypatch, tmp_path):
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
     monkeypatch.setattr(maple, "_DISCOVERED", {})
-    pages = live_pages_2026_11_19()
+    pages = live_maple_pages()
     pages[maple.PRICING_URL] += ABOVE_128K_TABLE
     monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
     with pytest.raises(RuntimeError, match="unexpected table on the pricing page"):
@@ -489,7 +507,7 @@ def test_unpriced_mentions_and_plan_prices_elsewhere_are_not_model_prices():
 
 @pytest.mark.parametrize("after", ["inkling-2-medium", "auto:quick"])
 def test_live_catalog_still_fails_closed_on_an_unreviewed_identity(after):
-    html = live_pages_2026_11_19()[maple.MODEL_DOCS_URL]
+    html = live_maple_pages()[maple.MODEL_DOCS_URL]
     assert maple.parse_catalog(html)["thinkingmachines/inkling-2-small"]["upstream_id"] == "inkling-2-small"
     with pytest.raises(RuntimeError, match="new or ambiguous model identity"):
         maple.parse_catalog(html.replace("<code>inkling-2-small</code>", f"<code>{after}</code>", 1))
@@ -502,8 +520,8 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
     maple.fetch()
     # A $0 rate keeps the pinned section text (prices are placeholders) and
     # fails only price parsing, after discovery has already run.
-    assert pages[maple.PRICING_URL].count("<span>$6.00</span>") == 1
-    pages[maple.PRICING_URL] = pages[maple.PRICING_URL].replace("<span>$6.00</span>", "<span>$0</span>")
+    pages[maple.PRICING_URL] = _edit_row(pages[maple.PRICING_URL], "Kimi K3.1 Pro",
+                                         "<span>$4.00</span>", "<span>$0</span>")
     maple.verify_pricing_page(pages[maple.PRICING_URL])
     with pytest.raises(RuntimeError, match="maple: invalid token prices"):
         maple.fetch()
@@ -511,14 +529,20 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
 
 
 @pytest.mark.parametrize("uncached,cached,output", [(36, 0, 4), (81, 12_288, 19), (0, 1_000_000, 100_000)])
-def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output):
+@pytest.mark.parametrize("model,native,tariff", [
+    (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
+    ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
+])
+def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output, model, native, tariff):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars
     from trusted_router.catalog import MODEL_ENDPOINTS
 
-    endpoint, = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    assert endpoint.model_id == maple.MODEL_ID and endpoint.upstream_id == maple.NATIVE_ID
+    maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
+    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
+    endpoint, = [row for row in maple_rows if row.model_id == model]
+    assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-                   for count, rate in zip((uncached, cached, output), (685_750, 137_150, 1_529_750), strict=True))
+                   for count, rate in zip((uncached, cached, output), tariff, strict=True))
     assert endpoint_cost_microdollars(endpoint, uncached, output, cache_read_tokens=cached) == expected
 
 
@@ -526,14 +550,18 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
     (0, 0, 0), (1, 0, 1), (36, 0, 4), (81, 12_288, 19),
     (1_000_000, 0, 100_000), (0, 1_000_000, 100_000),
 ])
-def test_maple_bills_actual_cache_meters_without_provider_credit_rounding(uncached, cached, output):
+@pytest.mark.parametrize("model,native,display,rates", [
+    (maple.MODEL_ID, maple.NATIVE_ID, maple.DISPLAY_NAME, (650_000, 130_000, 1_450_000)),
+    ("amazon/ergo", "ergo", "Amazon Ergo", (1_000_000, 100_000, 3_000_000)),
+])
+def test_maple_bills_actual_cache_meters_without_provider_credit_rounding(uncached, cached, output, model, native, display, rates):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars
     from trusted_router.catalog_data import ModelEndpoint, PriceTier
 
-    price = maple.parse_prices(PRICES)
+    price = maple.parse_prices(live_pricing_page(), display)
     endpoint = ModelEndpoint(
-        id="maple-cache-oracle", model_id=maple.MODEL_ID,
-        upstream_id=maple.NATIVE_ID, provider="maple", usage_type="Credits",
+        id="maple-cache-oracle", model_id=model,
+        upstream_id=native, provider="maple", usage_type="Credits",
         price_tiers=tuple(PriceTier(t.max_prompt_tokens, t.prompt_micro_per_m,
                                    t.completion_micro_per_m, t.prompt_cached_micro_per_m)
                           for t in price.tiers),
@@ -541,5 +569,5 @@ def test_maple_bills_actual_cache_meters_without_provider_credit_rounding(uncach
     # Independent public-tariff oracle; cache reads replace, never add to,
     # uncached prompt tokens. Preserve the ledger's microdollar rounding.
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
-                   for count, rate in zip((uncached, cached, output), (650_000, 130_000, 1_450_000), strict=True))
+                   for count, rate in zip((uncached, cached, output), rates, strict=True))
     assert endpoint_cost_microdollars(endpoint, uncached, output, cache_read_tokens=cached) == expected

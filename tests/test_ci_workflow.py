@@ -187,6 +187,18 @@ def test_ci_shards_record_durations_using_existing_split_weights() -> None:
         assert upload["with"]["retention-days"] == 7
 
 
+def test_default_oracle_uses_its_own_weights() -> None:
+    from scripts.ci.commit_scope import ORACLE_INPUTS
+
+    job = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]["proof-oracle"]
+    steps = job["steps"]
+    index = next(i for i, step in enumerate(steps) if "uv run pytest" in step.get("run", ""))
+    path = "durations-${{ matrix.shard }}.json"
+    assert steps[index - 1]["run"] == f"cp .test_durations-oracle {path}"
+    assert ".test_durations-oracle" in ORACLE_INPUTS
+    assert f"--durations-path={path}" in steps[index]["run"]
+
+
 def test_the_heavy_lane_and_the_shards_partition_the_suite() -> None:
     # Every test of the default suite runs once at the default clock: the
     # eight shards ignore exactly the files the heavy lane runs, both lists
@@ -469,12 +481,12 @@ def test_proof_oracle_ci_split(request, tmp_path):
     assert command == ['uv', 'run', 'pytest', '-q', '-n', '4', '--dist', 'loadgroup',
                        '-m', 'proof_oracle', 'tests/test_async_settle_proof_oracle.py',
                        'tests/test_async_settle_shadow_v2_gate_window.py',
-                       '--splits', '6', '--group', '${{', 'matrix.shard', '}}',
+                       '--splits', '8', '--group', '${{', 'matrix.shard', '}}',
                        '--splitting-algorithm', 'least_duration', '--store-durations',
                        '--durations-path=durations-${{', 'matrix.shard', '}}.json', '--clean-durations']
     assert job['runs-on'] == 'ubuntu-24.04'
     assert job['timeout-minutes'] == 45
-    assert job['strategy']['matrix'] == {'clock': ORACLE_CLOCKS, 'shard': [1, 2, 3, 4, 5, 6]}
+    assert job['strategy']['matrix'] == {'clock': ORACLE_CLOCKS, 'shard': [1, 2, 3, 4, 5, 6, 7, 8]}
     # The test files on its command are the roots commit_scope.py reads the
     # oracle's imports from.
     from scripts.ci.commit_scope import ORACLE_TESTS
@@ -562,7 +574,7 @@ def test_coverage_releases_cancelled_runs_without_accepting_partial_tests():
     assert "coverage-heavy-*) lane=$((lane + 1)) ;;" in command
 
 
-ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "test", "browser", "ci"}
+ALWAYS_RUN_JOBS = {"scope", "lint", "production-import", "test", "browser", "browser-post-cutover", "ci"}
 
 
 def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
@@ -585,7 +597,11 @@ def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
     # The post-cutover suite reads the data: it is path-scoped, never skipped
     # for a data-only commit, and every data path sets its flag
     # (tests/test_commit_scope.py).
-    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"test-post-cutover", "test-heavy"}
+    assert set(jobs) - skipped == ALWAYS_RUN_JOBS | {"test-post-cutover", "test-heavy", "base-ci"}
+    # base-ci runs only when the data-only skips rest on a base whose own
+    # push run had not concluded (test_base_ci_*).
+    assert jobs["base-ci"]["needs"] == "scope"
+    assert jobs["base-ci"]["if"] == "needs.scope.outputs.base_pending == 'true'"
     for name in skipped:
         needs = jobs[name]["needs"]
         assert "scope" in ([needs] if isinstance(needs, str) else needs), name
@@ -613,6 +629,31 @@ def test_data_only_commits_skip_only_the_jobs_that_read_no_catalog_data():
     assert "update_model_changes.py --check" in commands["lint"]
     assert "import trusted_router.main" in commands["production-import"]
     assert "npm run test:browser" in commands["browser"]
+    assert "npm run test:browser" in commands["browser-post-cutover"]
+
+
+def test_the_browser_smoke_also_runs_past_every_scheduled_cutover():
+    # A spec that expects the near side of a scheduled suspension fails on the
+    # day it arrives (#2852): browser-post-cutover is `browser` with
+    # test-post-cutover's own clock pin before the specs, and nothing else.
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    browser, post = jobs["browser"], jobs["browser-post-cutover"]
+    pin = next(step for step in jobs["test-post-cutover"]["steps"]
+               if "TR_LIFECYCLE_CLOCK_OVERRIDE=" in step.get("run", ""))
+    assert {key: value for key, value in post.items() if key != "steps"} == \
+        {key: value for key, value in browser.items() if key != "steps"}
+    assert post["steps"].index(pin) < next(
+        index for index, step in enumerate(post["steps"]) if step.get("run") == "npm run test:browser"
+    )
+    without_pin = [step for step in post["steps"] if step != pin]
+    assert [step.get("run") or step.get("uses") for step in without_pin] == \
+        [step.get("run") or step.get("uses") for step in browser["steps"]]
+    assert [{k: v for k, v in step.items() if k != "name"} for step in without_pin] == \
+        [{k: v for k, v in step.items() if k != "name"} for step in browser["steps"]]
+    assert "browser-post-cutover" in jobs["ci"]["needs"]
+    # The specs read the same pin (tests/browser/lifecycle_clock.js).
+    clock = (ROOT / "tests/browser/lifecycle_clock.js").read_text()
+    assert "process.env.TR_LIFECYCLE_CLOCK_OVERRIDE" in clock
 
 
 def test_path_scoped_jobs_skip_only_on_their_own_flag():
@@ -635,6 +676,8 @@ def test_path_scoped_jobs_skip_only_on_their_own_flag():
     assert workflow.count("needs.scope.outputs.run_") == len(PATH_SCOPED_JOBS)
     assert jobs["scope"]["outputs"] == {
         "data_only": "${{ steps.scope.outputs.data_only }}",
+        "base": "${{ steps.scope.outputs.base }}",
+        "base_pending": "${{ steps.scope.outputs.base_pending }}",
         "post_cutover_tests": "${{ steps.scope.outputs.post_cutover_tests }}",
         **{flag: f"${{{{ steps.scope.outputs.{flag} }}}}" for flag in PATH_FLAGS}}
     # Run unless the flag is exactly false: a missing output runs the job.
@@ -672,11 +715,15 @@ def test_the_complete_matrix_is_one_dispatch_or_one_label_away():
             "\\ --jq '.[].name'); then full=\"the pull request's labels could not be read\"") in flat
     assert "elif grep -qxF 'ci:full' <<< \"${labels}\"; then" in script
     refresh = (ROOT / ".github/workflows/refresh-prices.yml").read_text()
-    assert refresh.count("gh workflow run ci.yml") == 1
-    dispatch = refresh[refresh.index("gh workflow run ci.yml"):]
-    assert dispatch[:dispatch.index("echo")].split() == [
-        "gh", "workflow", "run", "ci.yml", "\\", "--ref", '"${BRANCH}"', "\\",
-        "--repo", '"${GITHUB_REPOSITORY}"', "\\", "-f", "scope=paths"]
+    # The snapshot's round dispatch and an accepted snapshot's own run: both
+    # on the refresh branch, both scope=paths.
+    starts = [i for i in range(len(refresh)) if refresh.startswith("gh workflow run ci.yml", i)]
+    assert len(starts) == 2
+    expected = ["gh", "workflow", "run", "ci.yml", "--ref", '"${BRANCH}"',
+                "--repo", '"${GITHUB_REPOSITORY}"', "-f", "scope=paths"]
+    for start in starts:
+        words = [w for w in refresh[start:].split() if w != "\\"]
+        assert [w.rstrip(";") for w in words[:len(expected)]] == expected
 
 
 def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
@@ -684,7 +731,7 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
 
     jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
     scope = jobs["scope"]
-    assert set(scope["outputs"]) == {"data_only", "post_cutover_tests", *PATH_FLAGS}
+    assert set(scope["outputs"]) == {"data_only", "base", "base_pending", "post_cutover_tests", *PATH_FLAGS}
     assert scope["permissions"] == {"contents": "read", "actions": "read", "pull-requests": "read"}
     assert "needs" not in scope
     step = next(step for step in scope["steps"] if step.get("id") == "scope")
@@ -711,8 +758,14 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
                  '(.event == "push" or .event == "workflow_dispatch"))')
     assert script.count(validated) == 2
     assert 'if [ "${validated:-0}" -gt 0 ]; then' in script
-    assert script.count("data_only=true") == 1
+    # Twice: a validated base, or a dispatch whose base's own push run is
+    # still running (base_pending, which base-ci then requires to succeed).
+    assert script.count("data_only=true") == 2
     assert script.index("classify < changed-paths.txt") < script.index("data_only=true")
+    assert script.count("base_pending=true") == 1
+    assert ('[.workflow_runs[] | select(.status != "completed" and .event == "push")] | length'
+            in script)
+    assert 'if [ "${base_validated}" != true ] && [ "${EVENT_NAME}" = workflow_dispatch ]; then' in script
     assert script.count("data_only=false") == 1
     assert 'echo "data_only=${data_only}" >> "$GITHUB_OUTPUT"' in script
     # Every path that cannot be classified runs the complete matrix.
@@ -723,7 +776,8 @@ def test_scope_classifies_the_commit_against_the_commit_it_supersedes():
     # base when its own run passed, otherwise the newest of the latest
     # validated commits that is an ancestor of the base; none found, or REF
     # unfetchable, runs them all.
-    assert 'if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ]; then' in script
+    assert ('if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ] '
+            '|| [ "${base_pending}" = true ]; then') in script
     assert '"repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=success&per_page=50"' in script
     assert '| .head_sha] | .[:10] | .[]' in script
     assert 'relation=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${candidate}...${base}" --jq \'.status\' || true)' in script

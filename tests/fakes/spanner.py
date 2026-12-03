@@ -368,6 +368,14 @@ class FakeSpannerDatabase:
         self.transaction_batch_update_calls = 0
         self.rollback_calls = 0
         self.begin_calls = 0
+        # Times lock_credit_release_statement ran (hinted or not).
+        self.credit_release_locks = 0
+        # Releases of a credit or key row their transaction had not taken with
+        # an exclusive scan: the shared lock and upgrade that makes
+        # simultaneous settles of one row abort each other. The fake's own
+        # conflict model is optimistic and does not act on it; tests of the
+        # current statements require zero.
+        self.releases_without_exclusive_lock = 0
         self.now = now
 
     def current_timestamp(self) -> dt.datetime:
@@ -626,6 +634,17 @@ class _FakeTransaction:
         # read of the column itself); the fake refuses any later statement on
         # the table, the stricter rule.
         self._commit_timestamp_tables: set[str] = set()
+        # Whether the statement being executed carried the exclusive-scan
+        # hint, and the counter rows this transaction took with one.
+        self._scan_hinted = False
+        self._exclusive_rows: set[tuple[str, tuple]] = set()
+
+    def _note_release(self, table: str, pk: tuple) -> None:
+        """Count a release whose row this transaction does not hold exclusively."""
+        if self._scan_hinted:
+            self._exclusive_rows.add((table, pk))
+        elif (table, pk) not in self._exclusive_rows:
+            self.db.releases_without_exclusive_lock += 1
 
     @_holds_commit_lock
     def execute_sql(
@@ -642,6 +661,7 @@ class _FakeTransaction:
             assert rpc_options["request_options"] == {"priority": "PRIORITY_LOW"}
         self.db.transaction_execute_sql_calls += 1
         self._refuse_after_commit_timestamp(sql)
+        self._scan_hinted = sql.startswith(_EXCLUSIVE_SCAN_HINT)
         sql = _without_scan_hint(sql)
         if sql.startswith("UPDATE tr_credit_balance SET reserved = reserved + @est"):
             if not sql.endswith(" THEN RETURN billing_pause_causes, pause_epoch"):
@@ -913,6 +933,9 @@ class _FakeTransaction:
             )
         self._did_dml = True
         self._refuse_after_commit_timestamp(sql)
+        if not getattr(self, "_in_returning", False):
+            # A THEN RETURN statement arrives here already stripped of its hint.
+            self._scan_hinted = sql.startswith(_EXCLUSIVE_SCAN_HINT)
         sql = _without_scan_hint(sql)
         p = params or {}
         if sql.startswith("UPDATE tr_credit_balance SET total_credits = total_credits + @delta"):
@@ -1350,10 +1373,30 @@ class _FakeTransaction:
                 )
             )
             return 1
+        if sql.startswith(
+            "UPDATE tr_credit_balance SET reserved = reserved, total_usage = total_usage "
+        ):
+            # lock_credit_release_statement: takes the row's lock for the
+            # release that follows it and writes the row back unchanged. It
+            # matches exactly the rows that release can match, apart from the
+            # release's own tr_trust_event condition.
+            what = "credit-release-lock"
+            _require_pred(sql, "WHERE workspace_id=@ws AND shard=@shard AND reserved >= @hold", what)
+            _require_pred(sql, _CREDIT_NOT_MARKED, what)
+            if set(p) != {"hold", "ws", "shard"}:
+                raise AssertionError(f"{what}: unexpected parameters {sorted(p)}")
+            self.db.credit_release_locks += 1
+            if self._scan_hinted:
+                self._exclusive_rows.add(("tr_credit_balance", (p["ws"], p["shard"])))
+            rec = self._typed_current("tr_credit_balance", (p["ws"], p["shard"]))
+            if rec is None or rec["reserved"] < p["hold"] or _credit_marked(rec):
+                return 0
+            return 1
         if "UPDATE tr_credit_balance SET reserved = reserved - @hold" in sql:
             _require_pred(
                 sql, "workspace_id=@ws AND shard=@shard AND reserved >= @hold", "credit-release"
             )
+            self._note_release("tr_credit_balance", (p["ws"], p["shard"]))
             if "NOT EXISTS" in sql:
                 _require_pred(
                     sql,
@@ -1558,6 +1601,7 @@ class _FakeTransaction:
         if "UPDATE tr_key_limit " in sql and "reserved = reserved - @hold" in sql:
             _require_pred(sql, "key_hash=@kh AND shard=@shard AND reserved >= @hold", "key-release")
             pk = (p["kh"], p["shard"])
+            self._note_release("tr_key_limit", pk)
             rec = self._typed_current("tr_key_limit", pk)
             if rec is None:
                 return 0
@@ -2400,6 +2444,28 @@ class _FakeTransaction:
                     ("upsert_typed", table, *_with_emulator_resets(table, columns, value_tuple, existing))
                 )
 
+    def insert(
+        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+    ) -> None:
+        """An INSERT mutation on a typed table: new rows only. Real Spanner
+        fails the commit with ALREADY_EXISTS when a row is there; the fake
+        reads each row (recording its version, so a concurrent insert aborts
+        this transaction and the retry sees the row) and raises here."""
+        if self._did_dml:
+            raise RuntimeError("mutation after DML in the same transaction")
+        key_columns = _TYPED_PRIMARY_KEYS[table]
+        seen: set[tuple] = set()
+        for value in values:
+            record = dict(zip(columns, value, strict=True))
+            pk = tuple(record[column] for column in key_columns)
+            if pk in seen or self._typed_current(table, pk) is not None:
+                raise FakeAlreadyExists(f"{table}/{pk}")
+            seen.add(pk)
+        self._did_mutation = True
+        self.pending_writes.extend(
+            ("upsert_typed", table, columns, value) for value in values
+        )
+
     def update(
         self, *, table: str, columns: tuple[str, ...], values: list[tuple]
     ) -> None:
@@ -2473,16 +2539,23 @@ class _FakeSnapshot:
             # reviewed one-second budget. Money reads retain their 500 ms cap.
             runtime_stop = (sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                             and params == {"kind": "async_settle_shadow_control_v2", "id": "stop-v2"})
-            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 0.5)
+            # The health publisher's backlog read crosses the unresolved
+            # index's retained deletes and has its own reviewed 1.5 s budget.
+            backlog = rpc_options["request_options"].get("request_tag") == "tr_async_drain_backlog"
+            assert 0 < rpc_options["timeout"] <= (1.0 if runtime_stop else 1.5 if backlog else 0.5)
             assert rpc_options["retry"] is None
             options = dict(rpc_options["request_options"])
             tag = options.pop("request_tag", None)
             assert options == {"priority": "PRIORITY_LOW"}
             # The frozen billing oracle still issues untagged reads. New
-            # diagnostics may tag only these two fixed admission query shapes.
+            # diagnostics may tag only these three fixed query shapes.
             if tag is not None:
                 if sql.startswith("SELECT pending.n, pending.amount, trust.trust_tier"):
                     assert tag == "tr_async_admission"
+                elif tag == "tr_async_drain_backlog":
+                    assert sql == ("SELECT unresolved_at, actual_cost_micro, status FROM tr_settle_outbox"
+                                   "@{FORCE_INDEX=tr_settle_outbox_unresolved} "
+                                   "WHERE unresolved_at IS NOT NULL ORDER BY unresolved_at LIMIT @limit")
                 else:
                     assert sql == "SELECT body FROM tr_entities WHERE kind=@kind AND id=@id"
                     assert params == {"kind": "settle_drain_control", "id": "fleet-v1"}
@@ -2518,6 +2591,16 @@ class _FakeBatch:
         if exc_type is not None:
             return None
         with self.db._commit_lock:
+            inserted: set[tuple] = set()
+            for op in self.pending_writes:
+                if op[0] != "insert_typed":
+                    continue
+                _, table, columns, value_tuple = op
+                record = dict(zip(columns, value_tuple, strict=True))
+                pk = tuple(record[column] for column in _TYPED_PRIMARY_KEYS[table])
+                if (table, pk) in inserted or pk in self.db.typed.get(table, {}):
+                    raise FakeAlreadyExists(f"{table}/{pk}")
+                inserted.add((table, pk))
             self.db._global_version += 1
             new_version = self.db._global_version
             for op in self.pending_writes:
@@ -2532,7 +2615,7 @@ class _FakeBatch:
                     _, _table, kind, entity_id = op
                     self.db.rows.pop((kind, entity_id), None)
                     self.db.entity_kind_versions[kind] = new_version
-                elif op[0] == "upsert_typed":
+                elif op[0] in ("upsert_typed", "insert_typed"):
                     _, table, columns, value_tuple = op
                     _apply_upsert_typed(
                         self.db.typed,
@@ -2565,6 +2648,16 @@ class _FakeBatch:
                 self.pending_writes.append(
                     ("upsert_typed", table, *_with_emulator_resets(table, columns, value_tuple, existing))
                 )
+
+    def insert(
+        self, *, table: str, columns: tuple[str, ...], values: list[tuple]
+    ) -> None:
+        """An INSERT mutation on a typed table, checked at commit: a row
+        already there fails the whole batch with ALREADY_EXISTS."""
+        _TYPED_PRIMARY_KEYS[table]  # a typed table, or KeyError
+        self.pending_writes.extend(
+            ("insert_typed", table, tuple(columns), tuple(value)) for value in values
+        )
 
     def delete(self, table: str, keyset: _KeySet) -> None:
         for entry in keyset.keys:

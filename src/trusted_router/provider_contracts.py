@@ -2,6 +2,9 @@
 
 MAPLE_MODEL_ID = "dealignai/deepseek-v4.1-flash-1017-uncensored"
 MAPLE_NATIVE_ID = "deepseek-v4-1-flash-1017-uncensored"
+MAPLE_ERGO_MODEL_ID = "amazon/ergo"
+MAPLE_ERGO_NATIVE_ID = "ergo"
+MAPLE_NATIVE_IDS = {MAPLE_MODEL_ID: MAPLE_NATIVE_ID, MAPLE_ERGO_MODEL_ID: MAPLE_ERGO_NATIVE_ID}
 BASETEN_SYSTEMONE_PREFIX = "decision-models/"
 BASETEN_SYSTEMONE_HOLD_REASON = "systemone-adapter-not-implemented"
 CONFIDENTIAL_AI_RETIRED_MODEL_IDS = frozenset({
@@ -16,6 +19,22 @@ MAPLE_GATEWAY_REGIONS: frozenset[str] = frozenset({
     "us-central1", "us-east4", "europe-west4", "us-west1",
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 })
+# Separate release and worker; never inherit DeepSeek's qualified regions.
+MAPLE_ERGO_GATEWAY_REGIONS: frozenset[str] = frozenset({
+    "us-central1", "us-east4", "europe-west4", "us-west1",
+})
+
+
+def maple_gateway_regions(model_id: str) -> frozenset[str]:
+    if model_id == MAPLE_MODEL_ID:
+        return MAPLE_GATEWAY_REGIONS
+    if model_id == MAPLE_ERGO_MODEL_ID:
+        return MAPLE_ERGO_GATEWAY_REGIONS
+    return frozenset()
+
+
+def maple_managed_endpoint(model_id: str, native_id: str | None, usage_type: str) -> bool:
+    return native_id is not None and MAPLE_NATIVE_IDS.get(model_id) == native_id and usage_type == "Credits"
 
 # AWS BootstrapData.Region and Azure QUILL_AZURE_REGION carry native names.
 # These are alternate wire names for reviewed fleets, not additional locations.
@@ -52,6 +71,8 @@ PEARL_GEMMA_4_31B_MODEL_ID = "google/gemma-4-31b-it"
 PEARL_GEMMA_4_31B_HOLD_REASON = "provider-model-not-found"
 MAKORA_MUSE_SPARK_OPEN_816B_MODEL_ID = "meta-models/muse-spark-open-816b-a42b-nvfp4"
 MAKORA_MUSE_SPARK_OPEN_816B_HOLD_REASON = "provider-model-not-found"
+GROK_IMAGINE_VIDEO_MODEL_ID = "x-ai/grok-imagine-video"
+GROK_IMAGINE_VIDEO_HOLD_REASON = "provider-access-unavailable"
 THIRD_PARTY_PASSTHROUGH_HOLD_REASON = "third-party-passthrough-disabled"
 # These providers also advertise third-party API wrappers. Only their native
 # hosted namespaces may route here; the original providers serve passthroughs.
@@ -86,6 +107,13 @@ PREPAID_PROVIDER_HOLD_REASONS: dict[str, str] = {
     # Keep managed billing dark until a reviewed adapter accounts for them.
     # https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview
     "perplexity": "billing-contract-unverified",
+    # November 29-30, 2026: every Muna route is refused with HTTP 429
+    # rate_limit_error on every probe, hourly for at least a day (Sentry
+    # QUILL-ROUTER-M3, -FX, -HZ). Route health does not hold a provider-wide
+    # failure one route at a time, so prepaid traffic is held here. To lift:
+    # confirm the account's limits with Muna, pass a paid-path recovery
+    # canary, and delete this line.
+    "muna": "provider-access-unavailable",
 }
 # Lightning revoked platform access during its October 16 security incident.
 # This applies to both managed and customer keys. Require reviewed recovery,
@@ -155,6 +183,43 @@ OPERATOR_HELD_PROVIDER_MODELS = frozenset(
         # hung for the full 90 s with no response, while its other routes
         # serve. Require a reviewed live recovery before re-enabling.
         ("sail-research", "google/gemma-4-12b-it"),
+        # November 27-28, 2026: Phala answers HTTP 502 to every probe of GLM
+        # OCR and GLM 5.3 Uncensored while its other routes serve (Sentry
+        # QUILL-ROUTER-KH and -KV). Each was held by the price refresh as
+        # provider-route-unserved for 24 h, failed again as soon as the hold
+        # lifted, and is now on its second, 48 h hold (QUILL-ROUTER-KY and
+        # -KZ, which ask for this). Require a reviewed live recovery before
+        # re-enabling.
+        ("phala", "z-ai/glm-ocr"),
+        ("phala", "z-ai/glm-5.3-uncensored"),
+        # November 25, 2026: held as GROK_IMAGINE_VIDEO_HOLD_REASON
+        # (provider-access-unavailable). TR's xAI team turned on zero data
+        # retention on November 2 (#2264). Under ZDR xAI stores no outputs, so
+        # a video generation must name a caller-owned output.upload_url for
+        # xAI to PUT the result to (https://docs.x.ai/developers/faq/security).
+        # The gateway's xAI video adapter (quill-cloud-proxy
+        # enclave-go/internal/video/xai.go) sends no output object and reads
+        # xAI's hosted video.url, so every prepaid request is refused with
+        # HTTP 400 naming output.upload_url. The daily video canary failed on
+        # every grok day since ZDR (November 7, 15 and 25, Sentry
+        # QUILL-ROUTER-F9) after passing on October 30. The request is
+        # otherwise valid, and the model is neither renamed nor retired. This
+        # is the model's only route, so it leaves the catalog. To lift: ship
+        # TR-owned upload storage (a short-lived signed PUT URL per job, sent
+        # as output.upload_url, with /content served from it) on every gateway
+        # fleet, or move video to an xAI team without ZDR and narrow the grok
+        # ZDR claim. Then delete this entry after a paid-path canary passes.
+        ("grok", GROK_IMAGINE_VIDEO_MODEL_ID),
+        # November 21, 2026: Chutes lists both Qwen3.5 TEE routes, but its
+        # probes answered HTTP 502 (the 397B on all but one day from
+        # November 11 to 21, the 27B on every day since November 18; Sentry
+        # QUILL-ROUTER-HR, -BS). The refresh has held them since then as
+        # provider-route-unavailable (scripts/pricing/providers/chutes.py
+        # _OPERATOR_HOLD_REASONS, #2835); they are recorded here too so that
+        # freshness reports read the hold as a decision, not as drift. To
+        # lift: remove both entries after a paid-path canary passes.
+        ("chutes", "qwen/qwen3.5-397b-a17b"),
+        ("chutes", "qwen/qwen3.5-27b"),
     }
 )
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
@@ -167,12 +232,14 @@ EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS = frozenset(
 # reported input count, and do not apply the generic output-token price floor.
 INPUT_ONLY_PROVIDER_MODELS = frozenset(
     ("scaledown", f"scaledown/{task}")
-    for task in ("compress", "summarize", "extract", "classify")
+    # Input-only refers to pricing: Toolcall still reports generated tokens.
+    for task in ("compress", "summarize", "extract", "classify", "toolcall")
 )
 INPUT_ONLY_PROVIDER_MODELS |= {("cloudflare-workers-ai", "cloudflare/clairic")}
 EXACT_GLOBAL_SETTLEMENT_PROVIDER_MODELS |= INPUT_ONLY_PROVIDER_MODELS
 PASSTHROUGH_RETAIL_PROVIDER_MODELS = frozenset(
     {
+        ("scaledown", "scaledown/toolcall"),
         # Match the public Fugu price used by other router marketplaces while
         # preserving Sakana's exact first-party cost in its manifest.
         ("sakana", SAKANA_FUGU_MODEL_ID),
@@ -226,6 +293,8 @@ NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", 
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    # Publish only after the normal QCP #968 rollout completes on these fleets.
+    ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
     ("regolo", "cloudflare/clef-flash"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("baseten", model_id): BASETEN_SYSTEMONE_GATEWAY_REGIONS for model_id in BASETEN_SYSTEMONE_MODEL_IDS},
@@ -377,7 +446,7 @@ def provider_model_available_from_gateway_region(
     gateway_region: str,
 ) -> bool:
     if provider_slug == "maple":
-        return model_id == MAPLE_MODEL_ID and gateway_region in qualified_gateway_origin_names(MAPLE_GATEWAY_REGIONS)
+        return gateway_region in qualified_gateway_origin_names(maple_gateway_regions(model_id))
     if provider_slug == "amazon-bedrock":
         return gateway_region in (
             qualified_gateway_origin_names(BEDROCK_RUNTIME_GATEWAY_REGIONS) if model_id in BEDROCK_RUNTIME_PROFILES

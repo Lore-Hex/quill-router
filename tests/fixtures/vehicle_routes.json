@@ -233,6 +233,333 @@
    ],
    "upstream_id": "claude-sonnet-4-6",
    "usage_type": "BYOK"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 31650000,
+   "completion_timeout_seconds": null,
+   "context_length": 1050000,
+   "first_token_timeout_seconds": null,
+   "id": "openai/gpt-5.5@openai/prepaid",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "max_completion_tokens": 128000,
+   "model_id": "openai/gpt-5.5",
+   "output_token_price_per_m_by_resolution": null,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 5275000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 31650000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 5275000,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [
+    "tools",
+    "max_tokens",
+    "reasoning_effort"
+   ],
+   "upstream_id": "gpt-5.5",
+   "usage_type": "Credits"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 31650000,
+   "completion_timeout_seconds": null,
+   "context_length": 1050000,
+   "first_token_timeout_seconds": null,
+   "id": "openai/gpt-5.5@openai/byok",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "max_completion_tokens": 128000,
+   "model_id": "openai/gpt-5.5",
+   "output_token_price_per_m_by_resolution": null,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 5275000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 31650000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 5275000,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [
+    "tools",
+    "max_tokens",
+    "reasoning_effort"
+   ],
+   "upstream_id": "gpt-5.5",
+   "usage_type": "BYOK"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 8440000,
+   "completion_timeout_seconds": null,
+   "context_length": 1047576,
+   "first_token_timeout_seconds": null,
+   "id": "openai/gpt-4.1@openai/prepaid",
+   "input_modalities": [
+    "text"
+   ],
+   "max_completion_tokens": 32768,
+   "model_id": "openai/gpt-4.1",
+   "output_token_price_per_m_by_resolution": null,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 8440000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 2110000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 2110000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 8440000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 8440000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 2110000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 2110000,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [
+    "tools",
+    "max_tokens"
+   ],
+   "upstream_id": "gpt-4.1",
+   "usage_type": "Credits"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 1688000,
+   "completion_timeout_seconds": null,
+   "context_length": 1047576,
+   "first_token_timeout_seconds": null,
+   "id": "openai/gpt-4.1-mini@openai/prepaid",
+   "input_modalities": [
+    "text"
+   ],
+   "max_completion_tokens": 32768,
+   "model_id": "openai/gpt-4.1-mini",
+   "output_token_price_per_m_by_resolution": null,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 1688000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 105500,
+     "prompt_price_microdollars_per_million_tokens": 422000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 422000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 1688000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 1688000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 105500,
+     "prompt_price_microdollars_per_million_tokens": 422000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 422000,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [
+    "tools",
+    "max_tokens"
+   ],
+   "upstream_id": "gpt-4.1-mini",
+   "usage_type": "Credits"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 11288500,
+   "completion_timeout_seconds": null,
+   "context_length": 0,
+   "first_token_timeout_seconds": null,
+   "id": "bytedance/seedance-2.5@byteplus/prepaid",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "max_completion_tokens": null,
+   "model_id": "bytedance/seedance-2.5",
+   "output_token_price_per_m_by_resolution": {
+    "1080p": 12343500,
+    "480p": 11288500,
+    "720p": 11288500
+   },
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 11288500,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "byteplus",
+   "published_completion_price_microdollars_per_million_tokens": 11288500,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 11288500,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [],
+   "upstream_id": "dreamina-seedance-2-5-260628",
+   "usage_type": "Credits"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 7385000,
+   "completion_timeout_seconds": null,
+   "context_length": 0,
+   "first_token_timeout_seconds": null,
+   "id": "bytedance/seedance-2.0@byteplus/prepaid",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "max_completion_tokens": null,
+   "model_id": "bytedance/seedance-2.0",
+   "output_token_price_per_m_by_resolution": {
+    "1080p": 8123500,
+    "480p": 7385000,
+    "720p": 7385000
+   },
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 7385000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "byteplus",
+   "published_completion_price_microdollars_per_million_tokens": 7385000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 7385000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [],
+   "upstream_id": "dreamina-seedance-2-0-260128",
+   "usage_type": "Credits"
+  },
+  {
+   "catalog_valid_until": null,
+   "completion_price_microdollars_per_million_tokens": 5908000,
+   "completion_timeout_seconds": null,
+   "context_length": 0,
+   "first_token_timeout_seconds": null,
+   "id": "bytedance/seedance-2.0-fast@byteplus/prepaid",
+   "input_modalities": [
+    "text",
+    "image"
+   ],
+   "max_completion_tokens": null,
+   "model_id": "bytedance/seedance-2.0-fast",
+   "output_token_price_per_m_by_resolution": {
+    "480p": 5908000,
+    "720p": 5908000
+   },
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 5908000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "byteplus",
+   "published_completion_price_microdollars_per_million_tokens": 5908000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 5908000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": null,
+     "prompt_price_microdollars_per_million_tokens": 0
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "stream_idle_timeout_seconds": null,
+   "supported_parameters": [],
+   "upstream_id": "dreamina-seedance-2-0-fast-260128",
+   "usage_type": "Credits"
   }
  ],
  "models": [
@@ -408,6 +735,303 @@
    "supports_embeddings": false,
    "supports_messages": true,
    "supports_video": false,
+   "upstream_id": null
+  },
+  {
+   "byok_available": true,
+   "completion_price_microdollars_per_million_tokens": 31650000,
+   "context_length": 1050000,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "openai/gpt-5.5",
+   "input_modalities": [
+    "image",
+    "text"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": 128000,
+   "minimum_charge_microdollars": 0,
+   "name": "OpenAI: GPT-5.5",
+   "output_modalities": [
+    "text"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 5275000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 31650000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 31650000,
+     "max_prompt_tokens": 272000,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 5275000
+    },
+    {
+     "completion_price_microdollars_per_million_tokens": 47475000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 1055000,
+     "prompt_price_microdollars_per_million_tokens": 10550000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 5275000,
+   "request_price_microdollars": 0,
+   "supported_parameters": [
+    "tools",
+    "tool_choice",
+    "max_tokens",
+    "reasoning",
+    "reasoning_effort",
+    "include_reasoning",
+    "structured_outputs",
+    "response_format",
+    "verbosity"
+   ],
+   "supports_chat": true,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": false,
+   "upstream_id": null
+  },
+  {
+   "byok_available": true,
+   "completion_price_microdollars_per_million_tokens": 8440000,
+   "context_length": 1047576,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "openai/gpt-4.1",
+   "input_modalities": [
+    "image",
+    "text"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": 32768,
+   "minimum_charge_microdollars": 0,
+   "name": "OpenAI: GPT-4.1",
+   "output_modalities": [
+    "text"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 8440000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 2110000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 2110000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 8440000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 8440000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 527500,
+     "prompt_price_microdollars_per_million_tokens": 2110000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 2110000,
+   "request_price_microdollars": 0,
+   "supported_parameters": [
+    "tools",
+    "tool_choice",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "structured_outputs",
+    "response_format",
+    "seed"
+   ],
+   "supports_chat": true,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": false,
+   "upstream_id": null
+  },
+  {
+   "byok_available": true,
+   "completion_price_microdollars_per_million_tokens": 1688000,
+   "context_length": 1047576,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "openai/gpt-4.1-mini",
+   "input_modalities": [
+    "image",
+    "text"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": 32768,
+   "minimum_charge_microdollars": 0,
+   "name": "OpenAI: GPT-4.1 Mini",
+   "output_modalities": [
+    "text"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 1688000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 105500,
+     "prompt_price_microdollars_per_million_tokens": 422000
+    }
+   ],
+   "prompt_price_microdollars_per_million_tokens": 422000,
+   "provider": "openai",
+   "published_completion_price_microdollars_per_million_tokens": 1688000,
+   "published_price_tiers": [
+    {
+     "completion_price_microdollars_per_million_tokens": 1688000,
+     "max_prompt_tokens": null,
+     "prompt_cached_price_microdollars_per_million_tokens": 105500,
+     "prompt_price_microdollars_per_million_tokens": 422000
+    }
+   ],
+   "published_prompt_price_microdollars_per_million_tokens": 422000,
+   "request_price_microdollars": 0,
+   "supported_parameters": [
+    "tools",
+    "tool_choice",
+    "max_tokens",
+    "temperature",
+    "top_p",
+    "structured_outputs",
+    "response_format",
+    "seed"
+   ],
+   "supports_chat": true,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": false,
+   "upstream_id": null
+  },
+  {
+   "byok_available": false,
+   "completion_price_microdollars_per_million_tokens": 0,
+   "context_length": 15000,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "bytedance/seedance-2.5",
+   "input_modalities": [
+    "text",
+    "image",
+    "audio"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": null,
+   "minimum_charge_microdollars": 0,
+   "name": "ByteDance Seedance 2.5",
+   "output_modalities": [
+    "video"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "venice",
+   "published_completion_price_microdollars_per_million_tokens": 0,
+   "published_price_tiers": [],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "supported_parameters": [],
+   "supports_chat": false,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": true,
+   "upstream_id": null
+  },
+  {
+   "byok_available": false,
+   "completion_price_microdollars_per_million_tokens": 0,
+   "context_length": 10000,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "bytedance/seedance-2.0",
+   "input_modalities": [
+    "text",
+    "image",
+    "audio",
+    "video"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": null,
+   "minimum_charge_microdollars": 0,
+   "name": "ByteDance Seedance 2.0",
+   "output_modalities": [
+    "video"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "venice",
+   "published_completion_price_microdollars_per_million_tokens": 0,
+   "published_price_tiers": [],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "supported_parameters": [],
+   "supports_chat": false,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": true,
+   "upstream_id": null
+  },
+  {
+   "byok_available": false,
+   "completion_price_microdollars_per_million_tokens": 0,
+   "context_length": 10000,
+   "documentation": null,
+   "hidden_public_metadata": false,
+   "id": "bytedance/seedance-2.0-fast",
+   "input_modalities": [
+    "text",
+    "image",
+    "audio",
+    "video"
+   ],
+   "internal_only": false,
+   "max_completion_tokens": null,
+   "minimum_charge_microdollars": 0,
+   "name": "ByteDance Seedance 2.0 Fast",
+   "output_modalities": [
+    "video"
+   ],
+   "prepaid_available": true,
+   "price_tiers": [],
+   "prompt_price_microdollars_per_million_tokens": 0,
+   "provider": "venice",
+   "published_completion_price_microdollars_per_million_tokens": 0,
+   "published_price_tiers": [],
+   "published_prompt_price_microdollars_per_million_tokens": 0,
+   "request_price_microdollars": 0,
+   "supported_parameters": [],
+   "supports_chat": false,
+   "supports_decide": false,
+   "supports_embeddings": false,
+   "supports_messages": false,
+   "supports_rerank": false,
+   "supports_video": true,
    "upstream_id": null
   }
  ],

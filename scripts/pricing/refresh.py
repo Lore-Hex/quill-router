@@ -60,6 +60,7 @@ from scripts.pricing.base import (
     safe_exception_message,
     safe_exception_summary,
 )
+from scripts.pricing.quarantine import quarantined_providers
 
 # Reuse the existing OR-ingest code so the cross-check runs against
 # exactly the same snapshot format that catalog.py reads.
@@ -96,9 +97,6 @@ PROVIDER_SLUGS = [
     # Meta Muse is served through OpenRouter, so OpenRouter is the provider API
     # and billing source for this one explicitly labelled downstream route.
     "meta",
-    # Laguna S 2.1 is an explicit one-model OpenRouter route: the module
-    # name and the runtime slug are both "openrouter".
-    "openrouter",
     "anthropic",
     "openai",
     "gemini",
@@ -192,6 +190,7 @@ PROVIDER_SLUGS = [
     "nscale",
     "confidential_ai",
     "scaledown",
+    "scaledown_toolcall",
     "perplexity",
     "krea",
     "fal",
@@ -265,12 +264,6 @@ _NO_SYNTHETIC_ENDPOINT_PROVIDER_SLUGS = frozenset({"google-vertex"})
 # OR. Above this, we log a note. Provider-direct still wins.
 CROSS_CHECK_DISAGREE_THRESHOLD = 0.02  # 2%
 
-# OpenRouter is the actual serving and billing API for this deliberately
-# labelled downstream provider. Keep its provenance distinct from both direct
-# provider prices and emergency OpenRouter fallback prices.
-_OPENROUTER_BACKED_PROVIDER_SLUGS = frozenset({"openrouter"})
-
-
 def _endpoint_pricing_source(slug: str, healed_slugs: set[str]) -> str:
     source_slug = next(
         (
@@ -282,8 +275,6 @@ def _endpoint_pricing_source(slug: str, healed_slugs: set[str]) -> str:
     )
     if source_slug in healed_slugs:
         return "self_healed_provider"
-    if slug in _OPENROUTER_BACKED_PROVIDER_SLUGS:
-        return "openrouter_provider"
     return "provider_direct"
 
 
@@ -330,10 +321,13 @@ def _spiking_results(
         return {}
     hold: dict[str, list[str]] = {}
     for provider, routes in spiking.items():
-        slug = _result_slug_for_provider(provider) if provider else None
-        result = results.get(slug) if slug else None
-        if result is not None and slug not in held and not result.source.startswith("stale_"):
-            hold.setdefault(slug, []).extend(routes)
+        if provider is None:
+            continue
+        for route in routes:
+            slug = _result_slug_for_provider(provider, route.partition(" [")[0])
+            result = results.get(slug)
+            if result is not None and slug not in held and not result.source.startswith("stale_"):
+                hold.setdefault(slug, []).append(route)
     return hold
 
 
@@ -342,7 +336,7 @@ def _held_route(model: dict[str, Any], endpoint: Any, held: dict[str, list[str]]
     if not isinstance(endpoint, dict):
         return None
     provider = endpoint.get("tr_provider_slug")
-    if not isinstance(provider, str) or _result_slug_for_provider(provider) not in held:
+    if not isinstance(provider, str) or _result_slug_for_provider(provider, model.get("id")) not in held:
         return None
     return f"{model.get('id')} [{provider}:{endpoint.get('tag') or ''}:{endpoint.get('model_id')}]"
 
@@ -396,7 +390,7 @@ def _published_disabled_held_routes(
             raw = json.loads((baseline / PROVIDER_MANIFEST_DIR.name / Path(manifest).name).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (slug,))
+        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (getattr(_import_provider(slug), "MANIFEST_PROVIDER", slug),))
         rows = raw.get("models") if isinstance(raw, dict) and raw.get("provider") in provider_slugs else None
         if isinstance(rows, list):
             disabled_models[slug] = {
@@ -413,7 +407,7 @@ def _published_disabled_held_routes(
             if route is None:
                 continue
             provider = endpoint["tr_provider_slug"]
-            if model["id"] in disabled_models.get(_result_slug_for_provider(provider), set()) or provider_model_retired(
+            if model["id"] in disabled_models.get(_result_slug_for_provider(provider, model["id"]), set()) or provider_model_retired(
                 provider, model["id"], endpoint.get("model_id")
             ):
                 disabled_routes.add(route)
@@ -585,7 +579,9 @@ def _hold_inexact_snapshot_models(
     return held_models
 
 
-def _result_slug_for_provider(provider_slug: str) -> str:
+def _result_slug_for_provider(provider_slug: str, model_id: str | None = None) -> str:
+    if provider_slug == "scaledown" and model_id == "scaledown/toolcall":
+        return "scaledown_toolcall"
     return next(
         (
             result_slug
@@ -848,6 +844,10 @@ def _index_provider_prices(
 SNAPSHOT_EXCLUDED_HOLD_REASONS: frozenset[str] = frozenset(
     {
         "provider-access-unavailable",
+        # An operator-confirmed route the provider itself cannot serve (Chutes
+        # TEE rows answering HTTP 502 for every caller): a customer's key
+        # reaches the same dead route, so it is not a BYOK route either.
+        "provider-route-unavailable",
         *PREPAID_PROVIDER_HOLD_REASONS.values(),
         *PROVIDER_INCIDENT_HOLD_REASONS.values(),
     }
@@ -863,14 +863,15 @@ def _manifest_held_routes() -> dict[str, frozenset[str]]:
     """
     held: dict[str, set[str]] = {}
     for slug in PROVIDER_SLUGS:
-        manifest = getattr(_import_provider(slug), "MANIFEST_PATH", None)
+        module = _import_provider(slug)
+        manifest = getattr(module, "MANIFEST_PATH", None)
         if manifest is None:
             continue
         try:
             raw = json.loads(Path(manifest).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (slug,))
+        provider_slugs = _PRICING_RESULT_PROVIDER_ALIASES.get(slug, (getattr(module, "MANIFEST_PROVIDER", slug),))
         if not isinstance(raw, dict) or raw.get("provider") not in provider_slugs:
             continue
         rows = raw.get("models")
@@ -1588,6 +1589,17 @@ def _write_provider_manifests(
     return notes, failures
 
 
+def _price_review_holds(
+    results: dict[str, ProviderPricingResult], held: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Rows and provider holds share the section copied by the price alert."""
+    review = {slug: list(routes) for slug, routes in held.items()}
+    for slug, result in results.items():
+        if result.price_holds:
+            review.setdefault(slug, []).extend(result.price_holds.values())
+    return review
+
+
 def _summary_lines(
     results: dict[str, ProviderPricingResult],
     healed: list[str],
@@ -1662,6 +1674,25 @@ def main(argv: list[str] | None = None) -> int:
             _restore_all_published_files(baseline)
 
 
+def _apply_quarantine(
+    results: dict[str, ProviderPricingResult], failures: list[tuple[str, str]],
+) -> None:
+    """Treat each quarantined provider as a provider whose refresh failed.
+
+    scripts/pricing/quarantine.py quarantines a provider whose fresh data
+    failed a snapshot's exact-SHA CI. Its fetched result is discarded, so the
+    failed-provider path below keeps its committed manifest, parser and
+    snapshot endpoints exactly and lists it under HELD_FOR_REVIEW_HEADING.
+    """
+    for slug, reason in sorted(quarantined_providers().items()):
+        if slug not in PROVIDER_SLUGS:
+            continue
+        log.warning("pricing.provider_quarantined slug=%s reason=%s", slug, reason)
+        results.pop(slug, None)
+        failures[:] = [(name, error) for name, error in failures if name != slug]
+        failures.append((slug, f"quarantined: {reason}"))
+
+
 def _refresh(*, summary_only: bool, baseline: Path) -> int:
     log.info("pricing.refresh.openrouter_ingest")
     or_snapshot = build_openrouter_snapshot()
@@ -1677,6 +1708,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
     log.info("pricing.refresh.start providers=%d", len(PROVIDER_SLUGS))
     results, failures = _fetch_all_providers()
+    _apply_quarantine(results, failures)
 
     unrecovered_failures = _apply_stale_fallbacks(
         results,
@@ -1787,10 +1819,11 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         print("Supplemental provider manifests:")
         for note in manifest_notes:
             print(f"  {note}")
-    if held:
+    review_holds = _price_review_holds(results, held)
+    if review_holds:
         print()
         print(HELD_FOR_REVIEW_HEADING)
-        for slug, routes in sorted(held.items()):
+        for slug, routes in sorted(review_holds.items()):
             print(f"  {slug}:")
             for route in routes:
                 print(f"    {route}")
@@ -1800,7 +1833,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
                     print(f"      {reason}")
         print(
             "::warning title=Provider prices held for review::"
-            f"{', '.join(sorted(held))} kept their committed state. Repair refresh "
+            f"{', '.join(sorted(review_holds))} kept committed prices. Repair refresh "
             "failures; verified price changes use APPROVED_ENDPOINT_PRICE_TRANSITIONS."
         )
     if held_models:

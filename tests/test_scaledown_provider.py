@@ -853,7 +853,7 @@ def test_live_manifest_publishes_four_credits_routes_with_free_output():
     raw = json.loads(scaledown.MANIFEST_PATH.read_text())
     routable = [row["id"] for row in raw["models"] if row.get("routable") is not False]
     models, endpoints = _supplemental_provider_models_and_endpoints()
-    routes = [e for e in endpoints.values() if e.provider == "scaledown"]
+    routes = [e for e in endpoints.values() if e.provider == "scaledown" and e.model_id != "scaledown/toolcall"]
     assert sorted(e.model_id for e in routes) == sorted(routable)
     for e in routes:
         assert e.usage_type == "Credits"
@@ -880,7 +880,7 @@ def test_scaledown_still_charges_its_input_price():
     # Live provider state: provider-catalog-health.yml reports it hourly, and
     # the price refresh does not wait on it.
     _models, endpoints = _supplemental_provider_models_and_endpoints()
-    routes = [e for e in endpoints.values() if e.provider == "scaledown"]
+    routes = [e for e in endpoints.values() if e.provider == "scaledown" and e.model_id != "scaledown/toolcall"]
     for e in routes:
         assert e.prompt_price_microdollars_per_million_tokens == _customer_price(50_000)
 

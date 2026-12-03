@@ -1,0 +1,26 @@
+name: Qualify concentrated growth workspace
+
+on:
+  workflow_dispatch:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'qualify-growth-workspace'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [10, 100]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - name: Verify retained workspace, oldest correction and unchanged replay
+        run: uv run --frozen python -m scripts.axiom_growth.partition_hot_bench --scale "${{ matrix.scale }}"

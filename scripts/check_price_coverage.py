@@ -912,6 +912,14 @@ _REVIEWED_UNPRICED_PROVIDER_GLM_IDS: frozenset[tuple[str, str]] = frozenset({
     # the GLM-5.3 Flash Parasail already serves; its pricing page lists no rate
     # for it (2026-11-02). It blocked every provider's catalog publication.
     ("parasail", "z-ai/glm-5.3-flash-fast"),
+    # GLM-5.4 at Z.AI itself: listed by the account's model API, but sold only
+    # inside the GLM Coding Plan subscription. Z.AI's model page says "The
+    # Model API will be made available upon completion of the security
+    # assessment" (docs.z.ai/guides/llm/glm-5.4), and its pricing page has no
+    # GLM-5.4 row (docs.z.ai/guides/overview/pricing), both checked
+    # 2026-11-28. There is no per-token price to publish. When the pricing
+    # page gains the row, the Z.AI parser reads it and the model publishes.
+    ("zai", "z-ai/glm-5.4"),
 })
 
 
@@ -1283,6 +1291,15 @@ def _run_audit(
             if (public_models == {MODEL_ID} and len(public_routes) == 1
                     and launch_tariff_matches(MODELS[MODEL_ID], public_routes[0])):
                 info.append("fortanix: exact operator-confirmed zero-cost launch tariff (2026-11-10); customer $0.01/M input and output; not a live supplier quote")
+                continue
+            from trusted_router.fortanix_launch import NATIVE_ID
+            from trusted_router.provider_lifecycle import provider_model_retired
+
+            # Fortanix's temporary GLM-5.3-Flash suspension (from 2026-11-27,
+            # expected back around early January 2027) leaves nothing to bill.
+            if (public_models == {MODEL_ID} and not public_routes
+                    and provider_model_retired(slug, MODEL_ID, NATIVE_ID)):
+                info.append("fortanix: GLM-5.3-Flash suspended by the provider from 2026-11-27; no public route to price")
                 continue
             warning = "fortanix: public routes differ from the exact operator-approved launch tariff; price review required"
             warnings.append(warning)

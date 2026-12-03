@@ -1,21 +1,23 @@
+{% from "public/_docs_topic.html" import topic with context %}
 <section id="two-hosts" class="routing-feature-section" style="margin-top:40px">
-  <h2>Two hosts: inference and account management</h2>
+  <h2 id="two-hosts-inference-and-account-management">{{ topic("two-hosts", "Two hosts: inference and account management") }}</h2>
   <p>Use the attested gateway for inference and the control plane for key management. Both accept <code>Authorization: Bearer &lt;API key&gt;</code>; key management requires a management key.</p>
   <div class="model-table-wrap"><table data-reference-table>
     <thead><tr><th>Host</th><th>What it serves</th></tr></thead>
     <tbody>
-      <tr><td><code>{{ api_base_url }}</code></td><td>Inference: <code>POST /v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code>, <code>/v1/embeddings</code>, images, and videos. Also <code>GET /v1/models</code> and <code>GET /v1/key</code> (inspect the current key).</td></tr>
+      <tr><td><code>{{ api_base_url }}</code></td><td>Inference: <code>POST /v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code>, <code>/v1/embeddings</code>, <a href="/docs#rerank"><code>/v1/rerank</code></a> (GCP only), images, and videos. Also <code>GET /v1/models</code> and <code>GET /v1/key</code> (inspect the current key).</td></tr>
       <tr><td><code>{{ control_plane_api_base_url }}</code></td><td>Account management: <code>POST /v1/keys</code> and <code>GET /v1/keys</code>; <code>GET</code>, <code>PATCH</code>, and <code>DELETE /v1/keys/{hash}</code>; credits, activity, and workspaces. <code>GET /v1/key</code> also works here.</td></tr>
     </tbody>
   </table></div>
   <p><strong>Management calls to the inference host return <code>404</code>.</strong> For example, list your keys on the control plane:</p>
   <pre><code>curl {{ control_plane_api_base_url }}/keys \
   -H "Authorization: Bearer $TR_MANAGEMENT_KEY"</code></pre>
+  <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
   <p>Keep management keys on your server. Use an inference key in your model client.</p>
 </section>
 
 <section id="nyte-api" class="routing-feature-section" style="margin-top:40px">
-  <h2>New York Token Exchange API</h2>
+  <h2 id="new-york-token-exchange-api">{{ topic("nyte-api", "New York Token Exchange API") }}</h2>
   <p>Use <code>https://api.nytokenexchange.com/v1</code> as an alternate inference base URL. It accepts the same TrustedRouter API keys, request arguments, provider controls and streaming formats. Requests use your existing balance and key limits. Key creation and account management remain at <code>{{ control_plane_api_base_url }}</code>.</p>
   <p>Every <code>trustedrouter/</code> model also accepts the <code>nyte/</code> prefix: <code>nyte/auto</code>, <code>nyte/fast</code>, <code>nyte/zdr</code>, <code>nyte/confidential</code> and named combination models. These are alternate names, with identical routing and billing. The catalog keeps one entry per model and lists aliases in <code>trustedrouter.aliases</code>.</p>
   <p>For confidential-only inference, use <code>https://api.confidential.nytokenexchange.com/v1</code> and include <code>provider.min_privacy: "confidential"</code>. This endpoint rejects missing or weaker privacy settings and unsupported operations. It requires verified provider-side confidential compute, end-to-end encryption and explicit zero retention, and fails closed when no qualifying route is available. The ordinary endpoint does not impose this privacy floor.</p>

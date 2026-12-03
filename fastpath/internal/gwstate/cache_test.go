@@ -36,14 +36,15 @@ func (c *clock) advance(d time.Duration) time.Time {
 // credit states by workspace, changed by the test, each read counted. A
 // read waits on gate while it is set.
 type fakeReader struct {
-	mu       sync.Mutex
-	keys     map[string]store.KeyContext
-	credits  map[string]store.CreditState
-	keyErr   error
-	gate     chan struct{}
-	started  chan string
-	keyReads map[string]int
-	creditN  map[string]int
+	mu        sync.Mutex
+	keys      map[string]store.KeyContext
+	credits   map[string]store.CreditState
+	keyErr    error
+	creditErr error
+	gate      chan struct{}
+	started   chan string
+	keyReads  map[string]int
+	creditN   map[string]int
 	// delay lengthens every read, widening the windows reads run across.
 	delay time.Duration
 }
@@ -94,6 +95,9 @@ func (r *fakeReader) ReadCreditState(ctx context.Context, workspace string) (sto
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.creditN[workspace]++
+	if r.creditErr != nil {
+		return store.CreditState{}, r.creditErr
+	}
 	state, ok := r.credits[workspace]
 	if !ok {
 		return store.CreditState{}, store.ErrCreditRowsIncomplete
@@ -204,10 +208,11 @@ func TestAMissPassesColdAndOneReadFillsIt(t *testing.T) {
 }
 
 // TestCreditRowsAreReadOnlyForAKeyInTheCohort: a key the facts put outside
-// the cohort, or no key, never costs a credit read.
+// the cohort (a budget_strict key with a lifetime cap, key_limit under every
+// mode), or no key, never costs a credit read.
 func TestCreditRowsAreReadOnlyForAKeyInTheCohort(t *testing.T) {
 	r, c := newFakeReader(), start()
-	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5`)
+	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5,"budget_strict":true`)
 	r.credits["ws"] = funded
 	cache := newTestCache(t, r, c)
 	for _, hash := range []string{"capped", "nobody"} {
@@ -226,6 +231,32 @@ func TestCreditRowsAreReadOnlyForAKeyInTheCohort(t *testing.T) {
 	}
 	if got := cache.Counters(); got.KeyMissing != 1 {
 		t.Fatalf("the counters: %+v", got)
+	}
+}
+
+// TestASoftCappedKeyIsInTheCachesCohort
+// (docs/design/fast-admission-e2-soft-caps.md section 4.2): a key with a
+// lifetime cap that is not strict is eligible with its Cap, whatever the
+// edge policy's mode (the cache knows none), so its workspace's credit rows
+// are read and kept as for any key in the cohort, as a windowed key's and a
+// limitless strict key's are. The mode gates it in the decide pipeline.
+func TestASoftCappedKeyIsInTheCachesCohort(t *testing.T) {
+	r, c := newFakeReader(), start()
+	r.keys["capped"] = keyContext("capped", "ws", `,"limit_microdollars":5`)
+	r.credits["ws"] = funded
+	cache := newTestCache(t, r, c)
+	cache.Lookup("capped", c.Now())
+	cache.settle()
+	got := cache.Lookup("capped", c.Now())
+	if got.Key != Fresh || !got.Facts.Key.Eligible || got.Facts.Key.Cap == nil || got.Facts.Key.Cap.Limit != 5 ||
+		got.Credit != Fresh || !got.Usable() {
+		t.Fatalf("a soft-capped key: %+v", got)
+	}
+	if ok, reason := got.Facts.Key.PilotAt(c.Now()); ok || reason != ReasonKeyLimit {
+		t.Fatalf("its pilot reason: %v %q", ok, reason)
+	}
+	if n := r.creditReads("ws"); n != 1 {
+		t.Fatalf("%d credit reads", n)
 	}
 }
 
@@ -762,6 +793,7 @@ func TestUsable(t *testing.T) {
 		"credit cold":          func(r *Read) { r.Credit = Cold },
 		"credit unneeded":      func(r *Read) { r.Credit = Unneeded },
 		"no credit rows":       func(r *Read) { r.CreditRows = false },
+		"a wait timed out":     func(r *Read) { r.Wait = WaitTimedOut },
 	} {
 		r := usable
 		change(&r)

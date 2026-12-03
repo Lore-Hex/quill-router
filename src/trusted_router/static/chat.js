@@ -31,13 +31,7 @@
     const KEY_STORAGE_PREFIX = "tr_chat_key";
     const KEY_COOKIE =
         CHAT_CONFIG.keyCookieName || "tr_chat_key";
-    // Inference endpoints (chat/completions, messages, responses) go
-    // through the same-origin chat-proxy because direct cross-origin
-    // fetch to api.trustedrouter.com is CORS-blocked by the attested
-    // gateway. Server-side template renders this as "/chat-proxy/v1".
-    const API_BASE =
-        CHAT_CONFIG.apiBaseUrl ||
-        "/chat-proxy/v1";
+    const API_BASE = CHAT_CONFIG.apiBaseUrl || "https://api.trustedrouter.com/v1";
     // Public catalog endpoint on the canonical API origin. The attested
     // gateway serves GET /v1/models anonymously with public CORS headers,
     // so the picker and SDKs use the same documented hostname.
@@ -1690,8 +1684,7 @@
                     : "";
                 // Routing provenance — TR's transparency story is that
                 // each request says exactly which provider served it.
-                // Populated from the x-trustedrouter-provider header
-                // when the gateway exposes it via CORS.
+                // Populated from gateway routing metadata or an exposed header.
                 const viaProvider = resp.selected_provider
                     ? "  ·  via " + resp.selected_provider
                     : "";
@@ -2300,9 +2293,7 @@
 
     function renderMarkdown(text) {
         if (!text) return "";
-        // marked + DOMPurify are loaded from CDN in chat.html (chunk 4
-        // pins these to vendored copies once we choose specific
-        // versions). If absent, render plain text with line breaks.
+        // If the renderer or sanitizer is unavailable, show escaped plain text.
         if (typeof window.marked === "undefined" || typeof window.DOMPurify === "undefined") {
             const escaped = String(text)
                 .replace(/&/g, "&amp;")
@@ -2310,21 +2301,15 @@
                 .replace(/>/g, "&gt;");
             return escaped.replace(/\n/g, "<br>");
         }
-        if (typeof window.hljs !== "undefined" && window.marked.setOptions) {
-            window.marked.setOptions({
-                highlight: function (code, lang) {
-                    try {
-                        return lang && window.hljs.getLanguage(lang)
-                            ? window.hljs.highlight(code, { language: lang }).value
-                            : window.hljs.highlightAuto(code).value;
-                    } catch (_) {
-                        return code;
-                    }
-                },
-                breaks: true,
-            });
-        }
-        const html = window.marked.parse(String(text));
+        const renderer = new window.marked.Renderer();
+        const plainCode = renderer.code.bind(renderer);
+        renderer.code = token => {
+            const language = (token.lang || "").split(/\s+/, 1)[0];
+            if (!window.hljs || !language || !window.hljs.getLanguage(language)) return plainCode(token);
+            const highlighted = window.hljs.highlight(token.text, { language }).value;
+            return plainCode({ ...token, text: highlighted, escaped: true });
+        };
+        const html = window.marked.parse(String(text), { renderer, breaks: true });
         return window.DOMPurify.sanitize(html, {
             ADD_ATTR: ["target", "rel"],
         });
@@ -3074,9 +3059,12 @@
         async function _sendOnce(bearer) {
             return fetch(API_BASE + "/chat/completions", {
                 method: "POST",
+                credentials: "omit",
+                redirect: "error",
                 signal: abort.signal,
                 headers: {
                     "Content-Type": "application/json",
+                    "X-OpenRouter-Metadata": "enabled",
                     Authorization: "Bearer " + bearer,
                 },
                 body: JSON.stringify(body),
@@ -3101,11 +3089,8 @@
                 const errText = await resp.text();
                 throw new Error(errText.slice(0, 240));
             }
-            // Capture routing provenance from response headers when the
-            // gateway exposes them via Access-Control-Expose-Headers.
-            // Falls back gracefully if browsers don't see them (cross-
-            // origin without explicit expose) — meta line will just
-            // omit "via …" until the gateway is reconfigured.
+            // Cross-origin fetch may not expose the optional routing headers.
+            // The gateway also supplies the selected route in its final SSE metadata.
             const respSlot = assistantMsg.responses[respIdx] || assistantMsg.responses[0];
             const headerProvider = resp.headers.get("x-trustedrouter-provider");
             const headerServedModel = resp.headers.get("x-trustedrouter-served-model");
@@ -3157,6 +3142,15 @@
                             ? ev.error.message : "Upstream provider error");
                     }
                     try {
+                        const available = ev.openrouter_metadata?.endpoints?.available;
+                        const selected = Array.isArray(available)
+                            && available.find(route => route?.selected === true);
+                        if (selected && typeof selected.provider === "string") {
+                            respSlot.selected_provider = selected.provider;
+                        }
+                        if (selected && typeof selected.model === "string") {
+                            respSlot.selected_model_id = selected.model;
+                        }
                         const delta =
                             ev.choices && ev.choices[0] && ev.choices[0].delta;
                         if (delta && typeof delta.content === "string") {
@@ -3766,7 +3760,7 @@
                     const bytes = new Uint8Array(bin.length);
                     for (let i = 0; i < bin.length; i++)
                         bytes[i] = bin.charCodeAt(i);
-                    json = window.pako.inflate(bytes, { to: "string" });
+                    json = window.pako.inflate(bytes, { toText: true });
                 } catch (_) {
                     json = decodeURIComponent(escape(atob(encoded)));
                 }

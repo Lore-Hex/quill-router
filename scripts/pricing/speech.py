@@ -282,22 +282,77 @@ def parse_character_price(model: str, html: str) -> int:
     return found.pop()
 
 
+# Mistral has printed lifecycle dates as "10/31/2026" and, since 2026-11-28,
+# as "Oct 31, 2026". Anything date-shaped in another form is rejected.
+_MISTRAL_DATE_SHAPE = re.compile(r"\b\d{1,2}/\d{1,2}/\d{4}\b|\b[A-Z][a-z]+\.? \d{1,2}, \d{4}\b")
+_MISTRAL_DATE_FORMATS = ("%m/%d/%Y", "%b %d, %Y", "%B %d, %Y")
+
+
+def _mistral_lifecycle_dates(text: str, upstream_id: str) -> list[date]:
+    dates: list[date] = []
+    for match in _MISTRAL_DATE_SHAPE.findall(text):
+        for fmt in _MISTRAL_DATE_FORMATS:
+            try:
+                dates.append(datetime.strptime(match.replace(".", ""), fmt).date())
+                break
+            except ValueError:
+                continue
+        else:
+            raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+    return dates
+
+
+def _mistral_lifecycle_columns(table: Tag | None) -> tuple[int, int, int] | None:
+    """(column count, deprecation index, retirement index) from a header row."""
+    header = table.find("tr") if table else None
+    if not isinstance(header, Tag) or not header.find("th"):
+        return None
+    names = [
+        cell.get_text(" ", strip=True).lower()
+        for cell in header.find_all(["td", "th"], recursive=False)
+    ]
+    if names.count("deprecation") != 1 or names.count("retirement") != 1:
+        raise ValueError("Unrecognized Mistral lifecycle table columns")
+    return len(names), names.index("deprecation"), names.index("retirement")
+
+
 def parse_mistral_lifecycle(html: str, upstream_id: str) -> tuple[date, date]:
-    """Return (deprecated_on, retires_on) from Mistral's deprecated-models table."""
+    """Return (deprecated_on, retires_on) from Mistral's deprecated-models table.
+
+    A row matches when one of its cells lists ``upstream_id`` as a whole
+    token: the API cell can also carry aliases ("voxtral-mini-2602
+    voxtral-mini-latest"). A headed table must put exactly one date in each of
+    its Deprecation and Retirement columns; the legacy headerless table must
+    carry exactly two dates across the row.
+    """
     soup = BeautifulSoup(html, "html.parser")
     found: list[tuple[date, date]] = []
     for row in soup.select("table tr"):
         cells = row.find_all(["td", "th"], recursive=False)
-        if not any(cell.get_text(" ", strip=True) == upstream_id for cell in cells):
+        if not any(upstream_id in cell.get_text(" ", strip=True).split() for cell in cells):
             continue
         heading = row.find_previous(["h2", "h3"])
         if heading is None or "deprecated" not in heading.get_text(" ", strip=True).lower():
             continue
-        dates = [
-            datetime.strptime(match, "%m/%d/%Y").date()
-            for cell in cells
-            for match in re.findall(r"\b\d{1,2}/\d{1,2}/\d{4}\b", cell.get_text(" ", strip=True))
-        ]
+        columns = _mistral_lifecycle_columns(row.find_parent("table"))
+        if columns is None:
+            dates = [
+                when
+                for cell in cells
+                for when in _mistral_lifecycle_dates(cell.get_text(" ", strip=True), upstream_id)
+            ]
+        else:
+            width, deprecation, retirement = columns
+            if len(cells) != width:
+                raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+            dates = []
+            for index in (deprecation, retirement):
+                cell_dates = _mistral_lifecycle_dates(
+                    cells[index].get_text(" ", strip=True), upstream_id
+                )
+                if len(cell_dates) != 1:
+                    raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
+                dates.extend(cell_dates)
         if len(dates) != 2 or dates[0] >= dates[1]:
             raise ValueError(f"Unrecognized Mistral lifecycle dates for {upstream_id}")
         found.append((dates[0], dates[1]))

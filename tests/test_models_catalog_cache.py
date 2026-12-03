@@ -53,15 +53,16 @@ def test_v1_models_is_publicly_cacheable_and_revalidates_with_etag(client: TestC
         headers={"if-none-match": f"W/{etag}"},
     )
     assert weak_validator.status_code == 304
-    schema = client.get("/openapi.json").json()["paths"]["/v1/models"]["get"]
+    document = client.get("/openapi.json").json()
+    schema = document["paths"]["/v1/models"]["get"]
     assert schema["responses"]["200"]["content"]["application/json"]["schema"] == {
-        "additionalProperties": {
-            "items": {"additionalProperties": True, "type": "object"},
-            "type": "array",
-        },
-        "type": "object",
-        "title": "Response Models V1 Models Get",
+        "$ref": "#/components/schemas/ModelListResponse",
     }
+    # OpenAI's list envelope: strict OpenAI-compatible clients require `object`.
+    envelope = document["components"]["schemas"]["ModelListResponse"]
+    assert envelope["required"] == ["object", "data"]
+    assert envelope["properties"]["object"] == {"type": "string", "const": "list", "title": "Object"}
+    assert envelope["properties"]["data"]["type"] == "array"
 
 
 def test_v1_models_varies_strong_etag_by_content_encoding(client: TestClient) -> None:

@@ -3,6 +3,12 @@
 <section class="routing-feature-section">
   <h2>Which APIs support programmable spend controls?</h2>
   <p>TrustedRouter supports programmable spend controls through its API key management API. Create a separate key for each application, customer or agent, set USD spending limits, and use that key for inference through the OpenAI-compatible API. You can configure daily, weekly, monthly and lifetime budgets.</p>
+  <ul>
+    <li><strong>TrustedRouter</strong> lets one key carry several USD spending windows. Enable strict admission when you want an incoming request checked against both settled spend and estimates for requests still running. <a href="/docs/spend-controls">Management API</a></li>
+    <li><strong>OpenRouter</strong> accepts a credit <code>limit</code> and a <code>limit_reset</code> interval when creating a key. For a monthly allowance, set the interval to <code>monthly</code>. <a href="https://openrouter.ai/docs/api/api-reference/api-keys/create-a-new-api-key" rel="nofollow noopener">OpenRouter key API</a></li>
+    <li><strong>LiteLLM Proxy</strong> supports a virtual key with <code>max_budget</code> and <code>budget_duration</code>. Its separate <code>max_parallel_requests</code> setting caps simultaneous requests by count. <a href="https://docs.litellm.ai/docs/proxy/virtual_keys" rel="nofollow noopener">LiteLLM virtual keys</a></li>
+  </ul>
+  <p>When comparing providers, ask what happens if two requests arrive with only one dollar left. A reset interval tells you when the allowance renews. To predict whether both requests start, you also need the provider’s admission rules for outstanding work.</p>
   <p>Choose approximate budget checks for ordinary workloads, or opt into <code>budget_strict</code> when concurrent requests need their in-flight cost estimates counted before admission. This is estimated-cost admission, not a guarantee that final provider charges cannot exceed the budget. <a href="/docs/spend-controls">See the management API request, reset rules and retry handling</a>.</p>
 </section>
 <section class="routing-feature-section routing-feature-columns">
@@ -12,10 +18,10 @@
   "limit_daily": 5,
   "limit_monthly": 100,
   "budget_strict": true
-}</code></pre><p>Create this key with a management key. Strict mode is off by default and fixed when the key is created.</p></div>
+}</code></pre><p>Create this key with a management key. Strict mode is off by default and fixed when the key is created. Set a strict key's limits at creation: a strict key with no limit cannot gain one later.</p></div>
 </section>
 <section class="routing-feature-section routing-feature-columns">
   <div><h2>Account for work already in flight.</h2><p>Strict admission counts reserved estimates alongside settled spend in enforced windows. Settlement and refunds release the corresponding holds. A window reset keeps outstanding holds counted until the request finishes.</p><p>This controls estimated-cost admission. Final provider usage can exceed an estimate, so an absolute final-charge ceiling would be the wrong promise.</p></div>
-  <div><h2>Choose the tradeoff deliberately.</h2><p>Strict mode can be much slower: authorization goes through a shared counter rather than approximate snapshots or local leases. Admission concurrency and database work are bounded to protect the service.</p><p>Exhausted windows return <code>429</code>. Busy strict admission returns retryable <code>503</code>. The guide explains reset headers and backoff.</p></div>
+  <div><h2>Choose the tradeoff deliberately.</h2><p>Strict mode can be much slower: authorization goes through a shared counter rather than approximate snapshots or local leases (a strict key with no limit may skip it). Admission concurrency and database work are bounded to protect the service.</p><p>Exhausted windows return <code>429</code>. Busy strict admission returns retryable <code>503</code>. The guide explains reset headers and backoff.</p></div>
 </section>
 {% endblock %}

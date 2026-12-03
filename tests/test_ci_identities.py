@@ -23,6 +23,8 @@ from tests.test_spanner_schema_audit_workflow import _gcp_wif_identities
 ROOT = Path(__file__).resolve().parents[1]
 GCP_WIF = ROOT / "infra/gcp_wif.tf"
 CI_IDENTITIES = ROOT / "infra/ci_identities.tf"
+DIRECT_PROVIDER_SECRETS = ROOT / "infra/direct_provider_secrets.tf"
+GATEWAY_ROLLOUT_ROLE = ROOT / "infra/aws_gateway_rollout_role.tf"
 REFRESH_WORKFLOW = ROOT / ".github/workflows/refresh-prices.yml"
 # The attribute condition with every list of workflow refs emptied. Apart from
 # the lists, this one string is everything that decides who may exchange a
@@ -241,6 +243,56 @@ def test_prices_secret_list_matches_the_workflow() -> None:
     assert "for_each = toset(local.ci_prices_described_secret_ids)" in identities
 
 
+def test_direct_provider_secret_list_is_well_formed() -> None:
+    secrets = wif_tiers.string_lists(DIRECT_PROVIDER_SECRETS)["direct_provider_secret_ids"]
+    assert secrets == sorted(set(secrets)), "direct_provider_secret_ids must be sorted and free of duplicates"
+    assert all(re.fullmatch(r"(trustedrouter|quill)-[a-z0-9-]+", secret) for secret in secrets), secrets
+    # The enclave's rollout preflight failed on this key when its grant was
+    # forgotten (it was added to the enclave by hand, without one).
+    assert "trustedrouter-lyber-api-key" in secrets
+    # Provider credentials only: no prompt, device key, gateway token or ACME key.
+    assert not [secret for secret in secrets if re.search(r"prompt|device-keys|internal-gateway|acme", secret)]
+
+
+def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
+    """quill-workload and tr-deploy are granted every provider key by one
+    resource iterating one list, so neither can lack a key the other has."""
+    text = DIRECT_PROVIDER_SECRETS.read_text()
+    resources = re.findall(r'^resource "(\w+)" "(\w+)"', text, re.MULTILINE)
+    assert resources == [("google_secret_manager_secret_iam_member", "direct_provider_secret_reader")]
+    readers = re.search(r"^  direct_provider_secret_readers = \{\n(.*?)^  \}$", text, re.MULTILINE | re.DOTALL)
+    assert readers is not None
+    assert dict(re.findall(r"^\s*(\w+)\s*=\s*(.+)$", readers[1], re.MULTILINE)) == {
+        "enclave_workload": 'local.secret_readers["enclave_workload"]',
+        "deploy": 'local.secret_readers["deploy"]',
+    }
+    block = _resource_blocks(DIRECT_PROVIDER_SECRETS, "google_secret_manager_secret_iam_member")["direct_provider_secret_reader"]
+    assert (
+        "for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :" in block
+    )
+    assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']
+    assert re.findall(r"^  secret_id\s*=\s*(.+)$", block, re.MULTILINE) == ["each.value.secret_id"]
+    # Additive only: an authoritative binding or policy would drop the other
+    # readers of the same secret.
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert not re.search(r"_iam_(binding|policy)\b|google_project_", code)
+
+
+def test_prices_provider_keys_come_from_the_one_provider_list() -> None:
+    lists = wif_tiers.string_lists(CI_IDENTITIES)
+    prices, non_provider = lists["ci_prices_secret_ids"], lists["ci_prices_non_provider_secret_ids"]
+    providers = wif_tiers.string_lists(DIRECT_PROVIDER_SECRETS)["direct_provider_secret_ids"]
+    assert set(non_provider) <= set(prices)
+    missing = sorted(set(prices) - set(non_provider) - set(providers))
+    assert not missing, f"refresh-prices reads provider keys the enclave is not granted: {missing}"
+    # The same rule is a precondition, so a plan fails before CI's tests run.
+    block = _resource_blocks(CI_IDENTITIES, "google_secret_manager_secret_iam_member")["ci_prices_secret"]
+    assert (
+        "condition     = contains(local.direct_provider_secret_ids, each.key) "
+        "|| contains(local.ci_prices_non_provider_secret_ids, each.key)" in block
+    )
+
+
 def test_probe_project_role_reads_configuration_only() -> None:
     permissions = wif_tiers.string_lists(CI_IDENTITIES)["ci_probe_project_permissions"]
     assert permissions == sorted(set(permissions))
@@ -444,3 +496,93 @@ def test_owner_only_resources_are_exactly_what_the_targeted_apply_creates() -> N
     assert all(kind.endswith("_iam_member") or kind == "google_project_iam_custom_role" for kind in iam), iam
     code = "\n".join(line for line in identities.splitlines() if not line.lstrip().startswith("#"))
     assert not re.search(r'"roles/(viewer|editor|owner)"', code)
+
+
+def test_gateway_rollout_role_owner_apply_reaches_everything_ci_cannot() -> None:
+    """infra-apply's AWS role cannot make an IAM role, and its plan cannot even
+    refresh one that its own policy does not list. The one command in the
+    role file's header must therefore reach the role, its inline policy and
+    the deploy role's policy that carries the read; a target left out fails
+    the merge's plan after the owner apply, not before it."""
+    rollout = GATEWAY_ROLLOUT_ROLE.read_text()
+    resources = set(re.findall(r'^resource "(\w+)" "(\w+)"', rollout, re.MULTILINE))
+    assert resources == {
+        ("aws_iam_role", "trustedrouter_github_gateway_rollout"),
+        ("aws_iam_role_policy", "trustedrouter_github_gateway_rollout"),
+    }
+    header = rollout[: rollout.index("\nlocals {")]
+    assert all(line.startswith("#") for line in header.splitlines())
+    targets = re.findall(r"-target=(\w+)\.(\w+)", header)
+    assert sorted(targets) == sorted([*resources, ("aws_iam_role_policy", "tr_eu_role_writes")])
+    assert len(targets) == len(set(targets))
+
+    deploy = (ROOT / "infra/aws_deploy_role.tf").read_text()
+    policy = deploy[deploy.index('resource "aws_iam_role_policy" "tr_eu_role_writes"') :]
+    read = policy[policy.index('Sid    = "ReadGitHubOidcRoles"') :].split("\n      },\n", 1)[0]
+    assert re.findall(r'"(iam:\w+)"', read) == [
+        "iam:GetRole",
+        "iam:GetRolePolicy",
+        "iam:ListRolePolicies",
+        "iam:ListAttachedRolePolicies",
+    ]
+    assert '"arn:aws:iam::${local.aws_account_id}:role/trustedrouter-github-gateway-rollout"' in read
+
+
+def test_gateway_rollout_role_is_assumable_by_its_one_workflow_only() -> None:
+    rollout = GATEWAY_ROLLOUT_ROLE.read_text()
+    ref = '"${local.github_owner}/quill-cloud-proxy/.github/workflows/rollout-aws-gateway.yml@refs/heads/main"'
+    assert f"gateway_rollout_workflow_ref = {ref}" in rollout
+    trust = rollout[rollout.index("assume_role_policy = jsonencode(") :].split("\n  })\n", 1)[0]
+    assert trust.count("Effect") == 1 and "StringLike" not in trust and "*" not in trust
+    assert 'Action    = "sts:AssumeRoleWithWebIdentity"' in trust
+    assert (
+        'StringEquals = merge(local.github_oidc_trust_conditions["quill-cloud-proxy"], {\n'
+        '          "token.actions.githubusercontent.com:job_workflow_ref" = local.gateway_rollout_workflow_ref\n'
+        "        })"
+    ) in trust
+    # The same workflow is the only AWS gateway entry the Google provider admits.
+    deploy_tier = wif_tiers.tier_refs(ROOT)["quill-cloud-proxy"]["deploy"]
+    assert [entry for entry in deploy_tier if "rollout-aws-gateway" in entry] == [ref.strip('"')]
+
+
+def test_gateway_rollout_role_has_no_key_secret_or_identity_write() -> None:
+    """The statements that would let the rollout admit its own measurement,
+    read a bundle or widen itself are absent, and the session data channel is
+    bound to sessions the same principal started."""
+    rollout = GATEWAY_ROLLOUT_ROLE.read_text()
+    code = "\n".join(line for line in rollout.splitlines() if not line.lstrip().startswith("#"))
+    policy = code.split("\n  policy = jsonencode(", 1)[1]
+    lists = re.findall(r"^\s+Action\s*=\s*\[(.*?)\]", policy, re.MULTILINE | re.DOTALL)
+    assert len(lists) == policy.count("Effect ") == policy.count("Sid ")
+    actions = {action for body in lists for action in re.findall(r'"([^"]+)"', body)}
+    assert {action for action in actions if action.startswith("kms:")} == {
+        "kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"}
+    # ListGrants only on the two TLS cache key copies, never the bootstrap keys.
+    tls = code[code.index('Sid      = "ReadTlsCacheKeyPolicies"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["kms:DescribeKey", "kms:GetKeyPolicy", "kms:ListGrants"]' in tls
+    assert "Resource = local.gateway_tls_cache_keys" in tls
+    # ...and that local is exactly the two copies of the one recorded key.
+    keys = code[code.index("  gateway_tls_cache_keys = [") :].split("\n  ]\n", 1)[0]
+    assert keys == (
+        "  gateway_tls_cache_keys = [\n"
+        '    for region in ["eu-west-1", "eu-west-3"] :\n'
+        '    "arn:aws:kms:${region}:${local.aws_account_id}:key/mrk-1e7e58415672499ba5b418da9ad86ee9"'
+    )
+    assert policy.count("kms:ListGrants") == 1
+    assert {action for action in actions if action.startswith("iam:")} == {"iam:PassRole", "iam:GetInstanceProfile"}
+    assert not {action for action in actions if action.startswith(("secretsmanager:", "route53:", "sts:"))}
+    assert not {action for action in actions if "*" in action}
+    assert "autoscaling:UpdateAutoScalingGroup" not in actions and "ec2:ModifyLaunchTemplate" not in actions
+    channel = code[code.index('Sid      = "OpenOwnSessionDataChannel"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["ssmmessages:OpenDataChannel"]' in channel
+    assert 'Resource = [for region in local.gateway_rollout_regions : "arn:aws:ssm:${region}:${local.aws_account_id}:session/*"]' in channel
+    assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in channel
+    # ResumeSession, likewise only on sessions this principal started; no
+    # other session-level SSM action (TerminateSession, SendCommand, ...).
+    resume = code[code.index('Sid      = "ResumeOwnSession"') :].split("\n      },\n", 1)[0]
+    assert 'Action   = ["ssm:ResumeSession"]' in resume
+    assert 'Resource = [for region in local.gateway_rollout_regions : "arn:aws:ssm:${region}:${local.aws_account_id}:session/*"]' in resume
+    assert 'StringEquals = { "ssm:resourceTag/aws:ssmmessages:session-id" = "$${aws:userid}" }' in resume
+    assert policy.count("ssm:ResumeSession") == 1
+    assert {action for action in actions if action.startswith("ssm:")} == {
+        "ssm:DescribeInstanceInformation", "ssm:StartSession", "ssm:ResumeSession"}

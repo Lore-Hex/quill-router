@@ -1,19 +1,24 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
+from scripts.pricing import unserved_route_holds
 from scripts.pricing.base import ModelPrice, ProviderPricingResult
 from scripts.pricing.providers import chutes, cloudflare_workers_ai, digitalocean
 from tests import catalog_vehicles
+from tests.provider_holds import row_taken_down_by_refresh
 from trusted_router.catalog import (
     GATEWAY_PREPAID_PROVIDER_SLUGS,
     MODEL_ENDPOINTS,
     PROVIDERS,
 )
 from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
+from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
 
 
 def test_digitalocean_official_pricing_uses_integer_microdollars() -> None:
@@ -69,26 +74,150 @@ def test_cloudflare_pricing_parses_input_cache_and_output_units() -> None:
     )
 
 
+def _cloudflare_row_state_is_accepted(row: dict[str, object]) -> bool:
+    # A row is routable, awaiting a price, held unroutable after the refresh's
+    # live canary failed (it recovers on a passing canary), held by the
+    # refresh because Cloudflare refuses every probe while serving its other
+    # models (provider-route-unserved, re-probed after the hold), or
+    # tombstoned by the refresh after the provider delisted it.
+    reason = row.get("routable_reason")
+    return bool(
+        row.get("routable") is True and reason is None
+        or row.get("routable") is False and (
+            reason in {"awaiting-price", "account-unfunded", "provider-canary-failed"}
+            or row_taken_down_by_refresh(row)
+            or reason == "delisted-upstream" and row.get("missing_since")
+        )
+    )
+
+
 def test_cloudflare_committed_manifest_exposes_only_funded_priced_routes() -> None:
     manifest = json.loads(cloudflare_workers_ai.MANIFEST_PATH.read_text(encoding="utf-8"))
     rows = manifest["models"]
 
     assert rows
-    # A row is routable, awaiting a price, held unroutable after the refresh's
-    # live canary failed (it recovers on a passing canary), or tombstoned by
-    # the refresh after the provider delisted it.
-    assert all(
-        row.get("routable") is True
-        or row.get("routable_reason") == "awaiting-price"
-        or (row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed")
-        or (row.get("routable_reason") == "delisted-upstream" and row.get("missing_since"))
-        for row in rows
-    )
+    for row in rows:
+        assert _cloudflare_row_state_is_accepted(row), (row["id"], row.get("routable"), row.get("routable_reason"))
     assert all(
         row["upstream_id"].startswith("@cf/")
         or row["upstream_id"] == "moonshotai/kimi-k3"
         for row in rows
     )
+
+
+@pytest.mark.parametrize(("reason", "priced", "age_hours", "source", "prior", "expected"), [
+    (None, True, 25, "api", None, None),
+    (None, True, 25, "api", False, "provider-canary-failed"),
+    ("account-unfunded", True, 25, "api", True, "account-unfunded"),
+    ("provider-canary-failed", True, 25, "api", None, "provider-canary-failed"),
+    ("awaiting-price", False, 25, "api", None, "awaiting-price"),
+    (None, False, 25, "api", None, "awaiting-price"),
+    (None, True, 1, "api", None, "provider-route-unserved"),
+    (None, True, 25, "cache", None, "provider-route-unserved"),
+])
+def test_cloudflare_unserved_recovery_needs_fresh_provider_disposition(
+    tmp_path, monkeypatch, reason, priced, age_hours, source, prior, expected,
+):
+    from scripts.pricing.unserved_route_holds import apply_unserved_route_holds
+
+    now = datetime.now(UTC)
+    model = "meta-llama/llama-3.2-11b-vision-instruct"
+    manifest = tmp_path / "cloudflare-workers-ai.json"
+    held = {"id": model, "model_type": "chat", "upstream_id": "@cf/meta/llama-3.2-11b-vision-instruct",
+            "routable": False, "routable_reason": "provider-route-unserved", "unserved_hold_count": 1,
+            "unserved_held_at": (now - timedelta(hours=age_hours)).isoformat(),
+            "input_token_price_per_m": 48500, "output_token_price_per_m": 676000}
+    if prior is not None:
+        held["unserved_prior_routable"] = prior
+        if not prior:
+            held["unserved_prior_routable_reason"] = "provider-canary-failed"
+    manifest.write_text(json.dumps({"models": [held]}))
+    if prior is not False:
+        apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=now)
+        assert json.loads(manifest.read_text())["models"] == [held]  # A timer is not a funding check.
+
+    observed = {"id": model, "upstream_id": held["upstream_id"], "routable": reason is None}
+    if reason:
+        observed["routable_reason"] = reason
+    monkeypatch.setattr(cloudflare_workers_ai, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(cloudflare_workers_ai, "_DISCOVERED_MANIFEST_ROWS", {model: observed})
+    result = ProviderPricingResult(
+        slug=cloudflare_workers_ai.SLUG, source=source, fetched_url="https://example.test/prices",
+        prices={model: ModelPrice(prompt_micro_per_m=48500, completion_micro_per_m=676000)} if priced else {},
+    )
+    cloudflare_workers_ai.write_provider_manifest(result)
+    apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=datetime.now(UTC))
+    row, = json.loads(manifest.read_text())["models"]
+    assert row["routable"] is (expected is None)
+    assert row.get("routable_reason") == expected
+    assert ("unserved_lifted_at" in row) is (expected != "provider-route-unserved")
+    assert row["unserved_hold_count"] == 1
+
+
+def test_cloudflare_refuses_ambiguous_candidate_before_writing(tmp_path, monkeypatch):
+    model = "example/model"
+    path = tmp_path / "cloudflare-workers-ai.json"
+    path.write_text(json.dumps({"models": [
+        {"id": model, "upstream_id": "@cf/example/model", "model_type": "chat", "routable": True,
+         "input_token_price_per_m": 1, "output_token_price_per_m": 2},
+    ]}))
+    original = path.read_bytes()
+    monkeypatch.setattr(cloudflare_workers_ai, "MANIFEST_PATH", path)
+    monkeypatch.setattr(cloudflare_workers_ai, "_DISCOVERED_MANIFEST_ROWS", {model: {"id": model, "routable": None}})
+    with pytest.raises(ValueError, match="routing disposition for 'example/model'"):
+        cloudflare_workers_ai.write_provider_manifest(ProviderPricingResult(
+            slug=cloudflare_workers_ai.SLUG, source="api", fetched_url="https://example.test/prices",
+            prices={model: ModelPrice(prompt_micro_per_m=1, completion_micro_per_m=2)},
+        ))
+    assert path.read_bytes() == original
+
+
+def test_a_lifted_unserved_hold_leaves_a_cloudflare_row_in_an_accepted_state(tmp_path: Path, monkeypatch) -> None:
+    # 2026-11-28 00:24Z refresh: the expired hold on this row was lifted by
+    # popping `routable`, which left a row that is neither routable=true nor
+    # any accepted unroutable state, and the snapshot failed the test above.
+    # The row is exactly as main held it (a hold placed before holds recorded
+    # the row's prior routability); its siblings are funded, priced routes.
+    def priced(model_id: str, **extra: object) -> dict[str, object]:
+        return {
+            "id": model_id, "upstream_id": f"@cf/{model_id}", "model_type": "chat",
+            "endpoints": ["chat/completions"], "status": 1, "context_length": 128000,
+            "input_token_price_per_m": 48500, "output_token_price_per_m": 676000, **extra,
+        }
+
+    held = priced(
+        "meta-llama/llama-3.2-11b-vision-instruct", routable=False,
+        routable_reason=UNSERVED_ROUTE_HOLD_REASON,
+        unserved_held_at="2026-11-26T23:28:44Z", unserved_hold_count=1,
+    )
+    siblings = [priced(f"meta/sibling-{index}", routable=True) for index in range(3)]
+    path = tmp_path / f"{cloudflare_workers_ai.MANIFEST_PATH.stem}.json"
+    path.write_text(json.dumps({"provider": "cloudflare-workers-ai", "models": [held, *siblings]}) + "\n",
+                    encoding="utf-8")
+
+    # The expiry may restore the funded route, but the timer cannot attest to
+    # funding. Use the normal provider writer first, as the workflow does.
+    now = datetime(2026, 11, 28, 0, 28, 36, tzinfo=UTC)
+    clock = Mock(wraps=datetime)
+    clock.now.return_value = now
+    monkeypatch.setattr(cloudflare_workers_ai, "datetime", clock)
+    fresh = {str(r["id"]): {"id": r["id"], "upstream_id": r["upstream_id"], "routable": True}
+             for r in [held, *siblings]}
+    monkeypatch.setattr(cloudflare_workers_ai, "MANIFEST_PATH", path)
+    monkeypatch.setattr(cloudflare_workers_ai, "_DISCOVERED_MANIFEST_ROWS", fresh)
+    cloudflare_workers_ai.write_provider_manifest(ProviderPricingResult(
+        slug=cloudflare_workers_ai.SLUG, source="api",
+        prices=dict.fromkeys(fresh, ModelPrice(prompt_micro_per_m=48500, completion_micro_per_m=676000)),
+    ))
+    unserved_route_holds.apply_unserved_route_holds(
+        set(), manifest_dir=tmp_path, now=now,
+    )
+
+    rows = {row["id"]: row for row in json.loads(path.read_text(encoding="utf-8"))["models"]}
+    lifted = rows["meta-llama/llama-3.2-11b-vision-instruct"]
+    assert lifted["routable"] is True
+    assert "routable_reason" not in lifted
+    assert all(_cloudflare_row_state_is_accepted(row) for row in rows.values())
 
 
 @pytest.mark.provider_health
@@ -154,7 +283,17 @@ def test_new_provider_manifests_create_only_eligible_routes() -> None:
         manifest = json.loads(provider.MANIFEST_PATH.read_text(encoding="utf-8"))
         routable = {row["id"] for row in manifest["models"] if row.get("routable") is not False}
         routed = {endpoint.model_id for endpoint in endpoints if endpoint.provider == provider.SLUG}
-        assert routed <= routable, provider.SLUG
+        # The refresh's own unserved-route hold ends the route on TrustedRouter's
+        # credentials. The snapshot that refresh wrote before the hold still
+        # lists the route, so a customer's own key keeps it (BYOK), as for any
+        # Credits-only manifest hold.
+        held_unserved = {row["id"] for row in manifest["models"] if row_taken_down_by_refresh(row)}
+        on_credits = {
+            endpoint.model_id for endpoint in endpoints
+            if endpoint.provider == provider.SLUG and endpoint.usage_type == "Credits"
+        }
+        assert on_credits <= routable, provider.SLUG
+        assert routed <= routable | held_unserved, provider.SLUG
     cloudflare = [
         endpoint
         for endpoint in endpoints

@@ -503,6 +503,11 @@ def test_gemini_tariff_manifest_spike_gate_and_publication(
 GEMINI_MARKDOC = Path(__file__).parent / "fixtures/pricing/gemini_aistudio_markdoc_2026-11-07.md"
 MISTRAL_AUDIO_PRICING = Path(__file__).parent / "fixtures/pricing/mistral_audio_pricing_2026-11-07.html"
 MISTRAL_DEPRECATED_MODELS = Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-07.html"
+# Redesigned table (2026-11-28): Deprecation/Retirement header columns, "Oct 31,
+# 2026" dates, and aliases beside the dated id in the API cell.
+MISTRAL_DEPRECATED_MODELS_HEADED = (
+    Path(__file__).parent / "fixtures/pricing/mistral_deprecated_models_2026-11-28.html"
+)
 
 
 @pytest.mark.parametrize("today, expected", [
@@ -565,23 +570,69 @@ def test_mistral_deprecated_voxtral_table_dates() -> None:
         speech.parse_mistral_lifecycle(MISTRAL_DEPRECATED_MODELS.read_text(), "voxtral-mini-tts-9999")
 
 
+@pytest.mark.parametrize(
+    "upstream_id", ["voxtral-mini-tts-2603", "voxtral-mini-2602", "voxtral-mini-latest"],
+)
+def test_mistral_headed_lifecycle_table_dates(upstream_id: str) -> None:
+    # Refresh runs 46198885213 and 46199960467 held Mistral on this layout.
+    assert speech.parse_mistral_lifecycle(
+        MISTRAL_DEPRECATED_MODELS_HEADED.read_text(), upstream_id,
+    ) == (date(2026, 10, 31), date(2027, 4, 30))
+
+
+def test_mistral_headed_lifecycle_table_matches_whole_ids_only() -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text()
+    # "voxtral-mini" is a prefix of listed ids, never an id of its own.
+    for upstream_id in ("voxtral-mini", "voxtral-mini-tts-9999"):
+        with pytest.raises(ValueError, match="Missing or conflicting Mistral lifecycle row"):
+            speech.parse_mistral_lifecycle(html, upstream_id)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        ("Apr 30, 2027", "Apr 31, 2027"),  # not a calendar date
+        ("Apr 30, 2027", "Soon 30, 2027"),  # date-shaped, unknown month
+        ("Apr 30, 2027", "-"),  # no retirement date
+        ("Apr 30, 2027", "Apr 30, 2027 Jun 30, 2027"),  # two dates in one column
+        ("Apr 30, 2027", "Oct 1, 2026"),  # retires before it is deprecated
+    ],
+)
+def test_mistral_headed_lifecycle_table_rejects_unreadable_dates(old: str, new: str) -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text()
+    row_start = html.index("voxtral-mini-tts-2603")
+    row_end = html.index("</tr>", row_start)
+    html = html[:row_start] + html[row_start:row_end].replace(old, new) + html[row_end:]
+    with pytest.raises(ValueError, match="Unrecognized Mistral lifecycle dates"):
+        speech.parse_mistral_lifecycle(html, "voxtral-mini-tts-2603")
+
+
+def test_mistral_headed_lifecycle_table_needs_both_date_columns() -> None:
+    html = MISTRAL_DEPRECATED_MODELS_HEADED.read_text().replace(">Retirement<", ">Retired<", 1)
+    with pytest.raises(ValueError, match="Unrecognized Mistral lifecycle table columns"):
+        speech.parse_mistral_lifecycle(html, "voxtral-mini-tts-2603")
+
+
 def test_mistral_price_page_without_voxtral_tts_row_is_a_missing_tariff() -> None:
     # Only "Voxtral TTS 3" remains; never bind its $13 tariff to 26.03.
     with pytest.raises(speech.MissingSpeechTariff):
         speech.parse_character_price("mistralai/voxtral-mini-tts-2603", MISTRAL_AUDIO_PRICING.read_text())
 
 
-def _mistral_deprecated_pages(pages: dict[str, str]) -> None:
+def _mistral_deprecated_pages(pages: dict[str, str], lifecycle: Path = MISTRAL_DEPRECATED_MODELS) -> None:
     pages[speech.SOURCES["mistralai/voxtral-mini-tts-2603"]] = MISTRAL_AUDIO_PRICING.read_text()
-    pages[speech.MISTRAL_MODELS_URL] = MISTRAL_DEPRECATED_MODELS.read_text()
+    pages[speech.MISTRAL_MODELS_URL] = lifecycle.read_text()
 
 
+@pytest.mark.parametrize(
+    "lifecycle", [MISTRAL_DEPRECATED_MODELS, MISTRAL_DEPRECATED_MODELS_HEADED], ids=["legacy", "headed"],
+)
 def test_refresh_keeps_deprecated_voxtral_price_while_mistral_schedules_retirement(
     refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
+    capsys: pytest.CaptureFixture[str], lifecycle: Path,
 ) -> None:
     snapshot, pages = refresh_sources
-    _mistral_deprecated_pages(pages)
+    _mistral_deprecated_pages(pages, lifecycle)
     previous = json.loads(snapshot.read_text())
     _freeze_today(monkeypatch, date(2026, 12, 30))
     assert speech.refresh() == 0
@@ -655,3 +706,21 @@ def test_voxtral_tts_retirement_is_scheduled_without_substitution(monkeypatch: p
     assert len(catalog.endpoints_for_model(model)) == 2
     monkeypatch.setattr(provider_lifecycle, "_utc_now", lambda: cutoff)
     assert [row.provider for row in catalog.endpoints_for_model(model)] == ["unaffected-provider"]
+
+
+def test_refresh_holds_voxtral_when_the_headed_table_moves_its_retirement(
+    refresh_sources: tuple[Path, dict[str, str]], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    snapshot, pages = refresh_sources
+    _mistral_deprecated_pages(pages, MISTRAL_DEPRECATED_MODELS_HEADED)
+    pages[speech.MISTRAL_MODELS_URL] = pages[speech.MISTRAL_MODELS_URL].replace(
+        "Apr 30, 2027", "Jan 31, 2027",
+    )
+    _freeze_today(monkeypatch, date(2026, 12, 30))
+    previous = json.loads(snapshot.read_text())
+    assert speech.refresh() == 0
+    assert json.loads(snapshot.read_text())["prices"] == previous["prices"]
+    held = _held_section(capsys.readouterr().out)
+    assert held[0] == "  mistral:"
+    assert "retirement to 2027-01-31" in held[1]

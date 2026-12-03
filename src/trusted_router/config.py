@@ -279,6 +279,7 @@ SERVICE_SURFACE_SECRET_OWNERS: dict[str, frozenset[str]] = {
     "attribution_cookie_key": frozenset({"public", "control"}),
     "attribution_cookie_secret": frozenset({"public", "control"}),
     "internal_gateway_token": frozenset({"internal"}),
+    "managed_key_funding_token": frozenset({"internal"}),
     "operator_token": frozenset({"internal"}),
     # Internal owns this only for synthetic/Sentry routes; its billing routes
     # still select internal_gateway_token by path.
@@ -456,6 +457,12 @@ class Settings(BaseSettings):
     )
 
     environment: str = "local"
+    managed_key_generations: dict[str, str] = Field(default_factory=dict)
+    # Arm only after every serving gateway has the exact fal pair loaded.
+    fal_primary_402_enabled: bool = False
+    managed_key_receipt_public_key: str = ""
+    managed_key_receipt_audience: str = ""
+    managed_key_funding_token: str | None = Field(default=None, repr=False)
     release: str = "local"
     source_revision: str = Field(default="", pattern=r"^(?:[0-9a-f]{40})?$")
     service_name: str = "trusted-router"
@@ -590,8 +597,7 @@ class Settings(BaseSettings):
     # Starter credit granted exactly once with a new email/social OAuth account's
     # first workspace. Wallet-only and secondary workspaces receive no grant.
     # This default is the deployed value in every cloud (rollout.sh does not
-    # override it). It is the base allowance when social rewards do not apply;
-    # enrolled accounts receive $0.15 plus fixed rewards, at most $0.30 total.
+    # override it). Social enrollment never increases the starter amount.
     # The value lives in money.py, which the stores' default grant also reads.
     signup_trial_credit_microdollars: int = DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
     # Enabled explicitly in the primary deployment configuration.
@@ -629,6 +635,55 @@ class Settings(BaseSettings):
     # default. Wallets that already have an account still sign in; this
     # switch and ``new_signups_enabled`` must both be on to create one.
     wallet_signup_enabled: bool = False
+
+    # Hourly abuse tripwires (services/abuse_tripwires.py): shared client
+    # sessions across workspaces and first-week single-model spend. Alert
+    # only unless abuse_tripwire_auto_latch_linked is on. Needs the
+    # ClickHouse reader.
+    abuse_tripwires_enabled: bool = True
+    # When a funded shared-session ring includes an abuse-latched workspace,
+    # also latch its unpaused siblings. Off: the sweep only names them in the
+    # alert as would_latch, so an operator can review the first findings.
+    abuse_tripwire_auto_latch_linked: bool = False
+
+    # PayPal top-up guard (services/paypal_topup_guard.py). PayPal buyers can
+    # reverse a payment weeks after the credit was spent, so new workspaces
+    # get tighter limits. "enforce" refuses on the enforced rules, "log" only
+    # logs what it would refuse, "off" skips the guard. Rules named in
+    # paypal_topup_guard_log_only_rules are logged instead of enforced.
+    paypal_topup_guard_mode: str = "enforce"
+    paypal_topup_guard_log_only_rules: str = ""
+    # Largest single PayPal top-up (credit amount) for a workspace that is not
+    # yet established.
+    paypal_new_workspace_max_topup_cents: int = 2_500
+    # Per-rule switches for workspaces not yet established; off means the rule
+    # is not evaluated (an unverified phone is still logged). To log a rule
+    # without enforcing it, name it in paypal_topup_guard_log_only_rules.
+    # No PayPal until the workspace has a completed top-up on another rail.
+    paypal_require_prior_topup: bool = True
+    # Refuse a payer PayPal reports UNVERIFIED (checked before capture).
+    paypal_require_verified_payer: bool = True
+    # Refuse when the PayPal payer email is not the owner's or the payer's
+    # account email (checked before capture).
+    paypal_require_payer_email_match: bool = True
+    # Refuse when the owner has not verified a phone number.
+    paypal_require_phone_verified: bool = True
+    # Refuse account or payer emails at a typo TLD or misspelled big-provider
+    # domain (services/email_typos.py).
+    paypal_reject_impossible_email: bool = True
+    # PayPal captures per rolling day for a workspace / owner not established.
+    paypal_new_workspace_daily_captures: int = 2
+    paypal_new_owner_daily_captures: int = 3
+    # Established: the owner is identity-verified, or the owner account is at
+    # least this old AND has topped up at least this much in total.
+    paypal_established_min_owner_age_days: int = 30
+    paypal_established_min_lifetime_topup_cents: int = 5_000
+    # Latch a non-established workspace when PayPal reports a dispute or a
+    # reversal on one of its captures. Established workspaces only alert.
+    paypal_adverse_auto_latch: bool = True
+    # Refuse a never-funded new workspace's request whose client session_id
+    # another never-funded workspace already used (services/starter_session_gate.py).
+    starter_session_gate_enabled: bool = True
 
     sentry_dsn: str | None = None
     sentry_traces_sample_rate: float = 0.05
@@ -735,13 +790,42 @@ class Settings(BaseSettings):
     rate_limit_ip_per_window: int = 240
     rate_limit_key_per_window: int = 1200
     rate_limit_internal_per_window: int = 6000
+    # GET /status.json's own source bucket (middleware.STATUS_DOCUMENT_PATH).
+    # Its readers are the fleet's peer monitors, a few fetches a minute per
+    # cloud, and status-page viewers; the response is cached.
+    rate_limit_status_document_per_window: int = 240
     # A contended Spanner authorize can occupy a worker for the full RPC
     # budget. Keep one API key from filling every worker in a service instance
     # while still allowing ordinary low-latency traffic to scale horizontally.
-    gateway_authorize_max_in_flight_per_key: int = 4
+    # 12 of an instance's 16 request slots (TR_CLOUD_RUN_CONCURRENCY): a heavy
+    # key no longer meets 429s at ordinary batch rates (4 refused about 0.3% of
+    # one customer's ~3.5 req/s), and other keys keep a quarter of the instance.
+    gateway_authorize_max_in_flight_per_key: int = 12
+    # Only synchronous Spanner reserves that bypass their own crowded row gate.
+    gateway_authorize_reserve_backpressure: bool = False
     # Settlement has a wider gate because it closes already-issued holds, but
     # one hot key must not consume every Spanner session in an instance.
     settle_per_key_inflight_limit: int = 16
+    # A workspace with one credit shard writes one tr_credit_balance row on
+    # every synchronous authorize, settle and refund. This many of its
+    # credit-row transactions from one process may be inside Spanner at a
+    # time; the rest wait in the process, settles and refunds ahead of
+    # reserves and otherwise in arrival order, then start ungated. It changes
+    # when a transaction starts, and so how much of its deadline is left, and
+    # nothing else about it (workspace_billing_gate.py). 0 is off.
+    workspace_billing_gate_width: int = Field(default=0, ge=0, le=4)
+    # One wait is at most a quarter of the Spanner budget the caller has
+    # left (five seconds of a reserve's twenty, a second and a quarter of a
+    # one-commit settle's five, half a second of the snapshot settle's two),
+    # and all of one request's waits together are at most this. Not lower:
+    # a reserve that reaches it goes around into Spanner and competes with
+    # the settles for the row, and in the storm model every step below five
+    # seconds cost snapshot settles once the row was saturated
+    # (docs/spanner-reliability.md, "One workspace on one credit row").
+    workspace_billing_gate_wait_ms: int = Field(default=5000, ge=1, le=5000)
+    # Callers of one workspace parked at the gate in one process; one more
+    # starts at once. It bounds the queue, not the instance's request slots.
+    workspace_billing_gate_max_waiters: int = Field(default=8, ge=1, le=8)
     # Only front doors that overwrite X-TrustedRouter-Client-IP may opt into
     # edge_header. Public origins that cannot perform that overwrite must stay
     # on the safe default and aggregate into the untrusted_lb bucket.
@@ -1192,6 +1276,21 @@ class Settings(BaseSettings):
     # the request let through once headroom is back. Off, no lease is read and
     # every authorize answer is today's. Activation (PR 8) turns it on before WS6.
     fastpath_lease_headroom_503: bool = False
+    # The fast path nodes' floor, in microdollars (infra/fastpath.tf
+    # fastpath_floor, the node's -floor), for the 503 above: it is answered
+    # only for a workspace whose headroom, counting what its live leases
+    # hold, is at least this. Under it no lease can be topped up (a node
+    # refuses one unless the headroom outside leases is at least the floor
+    # plus the amount asked), what the leases hold comes back only when they
+    # close, and the workspace can spend the rest before that, so a retry
+    # cannot help: the answer is the insufficient_credits 402, as with the
+    # 503 off (2026-11-21: after the floor went from $20 to $2, a workspace
+    # within cents of empty was answered the 503 until it bought credit).
+    # It changes which refusal is returned, never whether a request is
+    # refused. 0, the default, compares nothing: every answer is as before
+    # this setting. Not read with the 503 off. rollout.sh carries the value;
+    # tests/test_fastpath_lease_headroom_floor.py holds it to the nodes'.
+    fastpath_lease_headroom_503_floor_micro: int = Field(default=0, ge=0)
     # The enabler (docs/design/fast-admission-widening.md section 5): a
     # Cloud Run job, trusted_router.fastpath_enabler, which turns the
     # switch (tr_fastpath_workspace) on for eligible workspaces and off for
@@ -1222,6 +1321,28 @@ class Settings(BaseSettings):
     # in the edge policy for the Go edge. A lifetime cap or a strict budget
     # still keeps a key out. Any other spelling refuses to start.
     fastpath_pilot_key_windows: Literal["off", "alert", "enforce"] = "off"
+    # Whether the Go edge decides a budget_strict key with no lifetime limit
+    # and no spend window (docs/design/fast-admission-e2-strict-keys.md
+    # section 5): `off` passes every strict key to Python, `shadow` has the
+    # edge compose such a key's answer for its decide shadow to compare and
+    # still pass it, `enforce` has it decide the key as an uncapped one, with
+    # no key hold. Published in the edge policy only when not off. Python's
+    # own pilot keeps every strict key out whatever this says: its leased
+    # branch reads no tr_key_limit row, so it could not keep the strict
+    # path's 402 for a missing one. Any other spelling refuses to start.
+    fastpath_pilot_strict_keys: Literal["off", "shadow", "enforce"] = "off"
+    # Whether the Go edge decides a key with a lifetime cap that is not
+    # budget_strict while the key is far from its cap
+    # (docs/design/fast-admission-e2-soft-caps.md section 5): `off` passes
+    # every capped key to Python, `shadow` has the edge compose and check such
+    # a key's request for its decide shadow to compare and still pass it,
+    # `enforce` has it answer the request when the room under the cap is at
+    # least ten of the request's holds, with no key hold, and pass it
+    # otherwise. Published in the edge policy only when not off. Python's own
+    # pilot keeps every capped key out whatever this says (pilot_key_capped):
+    # its leased branch reads no tr_key_limit row. Any other spelling refuses
+    # to start.
+    fastpath_pilot_soft_caps: Literal["off", "shadow", "enforce"] = "off"
     # Streams on the lease (docs/design/fast-admission-streams.md section
     # 5.4). `fastpath_pilot_streams`: this process's pilot admits a stream the
     # enclave heartbeats under a lease (section 5.1's rule). It moves only
@@ -1232,6 +1353,11 @@ class Settings(BaseSettings):
     # on, and turned on only after gate E. Both off by default.
     fastpath_pilot_streams: bool = False
     fastpath_edge_streams: bool = False
+    # The Go edge may answer exact hosted decision models on route decide.
+    # Published as optional fastpath_edge_hosted_decide and, when Python
+    # supports decide tickets, async_settle.decide_route. Keep off until
+    # every node reads both members; then shadow until agreement, then on.
+    fastpath_edge_hosted_decide: Literal["off", "shadow", "on"] = "off"
     # A stream's ceiling beside its hold (docs/design/fast-admission-streams.md
     # section 12.4, PR 4): a stream whose reservation is below its estimate is
     # admitted under a lease with the estimate as its Ceiling, so its owner
@@ -1355,6 +1481,9 @@ class Settings(BaseSettings):
     # federation serving entirely (403), so a plane cannot become a user
     # directory by accident.
     federation_peer_token: str = ""
+    # Expose writes only after every inference/edge plane enforces the policy.
+    workspace_origin_controls_enabled: bool = False
+    workspace_origin_peer_checks_enabled: bool = False
     # PEER side: the home plane this deployment resolves unknown keys from,
     # and the token it presents. Both empty = no federation, unknown key is
     # simply unknown.
@@ -1516,6 +1645,13 @@ class Settings(BaseSettings):
     # the general synthetic pass budget so an unavailable analytics replica
     # cannot occupy control-plane request capacity for minutes.
     synthetic_remediator_deadline_seconds: float = 15.0
+    # Ceiling on each analytics read inside one remediator pass. A healthy
+    # pass makes ~13 small ClickHouse reads of ~0.1 s each (whole pass
+    # 1.6-2.0 s). The reads run concurrently in at most two dependent rounds,
+    # so a pass whose reads all hit this cap still ends near 2x it, inside the
+    # request deadline above. Without it each read kept the client's 20 s
+    # default and one slow answer outlived the whole 15 s deadline.
+    synthetic_remediator_read_timeout_seconds: float = 5.0
     # Monthly self-funding for the monitor workspace, applied lazily on its
     # own gateway-authorize path (synthetic/funding.py). Each deployment has
     # its own database, so each cloud's monitor funds itself from config —
@@ -2103,6 +2239,8 @@ class Settings(BaseSettings):
             raise ValueError("TR_SYNTHETIC_RUN_DEADLINE_SECONDS must be positive")
         if self.synthetic_remediator_deadline_seconds <= 0:
             raise ValueError("TR_SYNTHETIC_REMEDIATOR_DEADLINE_SECONDS must be positive")
+        if self.synthetic_remediator_read_timeout_seconds <= 0:
+            raise ValueError("TR_SYNTHETIC_REMEDIATOR_READ_TIMEOUT_SECONDS must be positive")
         if self.max_in_flight_request_body_bytes < self.max_request_body_bytes:
             raise ValueError(
                 "TR_MAX_IN_FLIGHT_REQUEST_BODY_BYTES must be at least TR_MAX_REQUEST_BODY_BYTES"
@@ -2118,6 +2256,10 @@ class Settings(BaseSettings):
             ("TR_RATE_LIMIT_KEY_PER_WINDOW", self.rate_limit_key_per_window),
             ("TR_RATE_LIMIT_INTERNAL_PER_WINDOW", self.rate_limit_internal_per_window),
             (
+                "TR_RATE_LIMIT_STATUS_DOCUMENT_PER_WINDOW",
+                self.rate_limit_status_document_per_window,
+            ),
+            (
                 "TR_GATEWAY_AUTHORIZE_MAX_IN_FLIGHT_PER_KEY",
                 self.gateway_authorize_max_in_flight_per_key,
             ),
@@ -2131,6 +2273,20 @@ class Settings(BaseSettings):
             raise ValueError("TR_SIGNUP_TRIAL_CREDIT_MICRODOLLARS cannot be negative")
         if self.stripe_paypal_fee_multiplier_basis_points < 10_000:
             raise ValueError("TR_STRIPE_PAYPAL_FEE_MULTIPLIER_BASIS_POINTS must be at least 10000")
+        if self.paypal_topup_guard_mode not in {"off", "log", "enforce"}:
+            raise ValueError("TR_PAYPAL_TOPUP_GUARD_MODE must be 'off', 'log' or 'enforce'")
+        for name, value in (
+            ("TR_PAYPAL_NEW_WORKSPACE_MAX_TOPUP_CENTS", self.paypal_new_workspace_max_topup_cents),
+            ("TR_PAYPAL_NEW_WORKSPACE_DAILY_CAPTURES", self.paypal_new_workspace_daily_captures),
+            ("TR_PAYPAL_NEW_OWNER_DAILY_CAPTURES", self.paypal_new_owner_daily_captures),
+        ):
+            if value <= 0:
+                raise ValueError(f"{name} must be positive")
+        if (
+            self.paypal_established_min_owner_age_days < 0
+            or self.paypal_established_min_lifetime_topup_cents < 0
+        ):
+            raise ValueError("TR_PAYPAL_ESTABLISHED_* thresholds cannot be negative")
         for name, value in (
             ("TR_STRIPE_CARD_FEE_BASIS_POINTS", self.stripe_card_fee_basis_points),
             (
@@ -2231,7 +2387,7 @@ class Settings(BaseSettings):
         settlement_tokens = parse_settlement_inbound_tokens(
             self.federation_settlement_inbound_tokens
         )
-        if self.operator_token:
+        if self.operator_token or self.managed_key_funding_token:
             for field_name in sorted(operator_credential_setting_names(type(self))):
                 raw_value = getattr(self, field_name)
                 values: tuple[str, ...]
@@ -2241,11 +2397,16 @@ class Settings(BaseSettings):
                     values = (raw_value,) if raw_value else ()
                 else:
                     values = ()
-                if any(value and hmac.compare_digest(self.operator_token, value) for value in values):
+                if self.operator_token and any(value and hmac.compare_digest(self.operator_token, value) for value in values):
                     raise ValueError(
                         "TR_OPERATOR_TOKEN must differ from "
                         f"TR_{field_name.upper()}"
                     )
+                if (
+                    self.managed_key_funding_token and field_name != "managed_key_funding_token"
+                    and any(value and hmac.compare_digest(self.managed_key_funding_token, value) for value in values)
+                ):
+                    raise ValueError(f"TR_MANAGED_KEY_FUNDING_TOKEN must differ from TR_{field_name.upper()}")
         if self.federation_settlement_home_token and not self.federation_home_base_url:
             raise ValueError(
                 "TR_FEDERATION_SETTLEMENT_HOME_TOKEN is set but "
@@ -2783,6 +2944,14 @@ class Settings(BaseSettings):
     def adyen_webhook_ready(self) -> bool:
         return bool(
             self.adyen_hmac_key and self.adyen_reference_key and self.adyen_merchant_account
+        )
+
+    @property
+    def paypal_topup_guard_log_only_rule_set(self) -> frozenset[str]:
+        return frozenset(
+            rule.strip().lower()
+            for rule in self.paypal_topup_guard_log_only_rules.split(",")
+            if rule.strip()
         )
 
     @property

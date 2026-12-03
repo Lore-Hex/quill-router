@@ -6,6 +6,8 @@ from dataclasses import asdict
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.provider_holds import committed_route_taken_down
+from tests.video_vehicles import archived_video_routes  # noqa: F401 - fixture
 from trusted_router.catalog import (
     MODELS,
     PRIVACY_TIER_STANDARD,
@@ -17,7 +19,10 @@ from trusted_router.catalog import (
 from trusted_router.catalog_ingest import _PROVIDER_MODELS_DIR
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
 from trusted_router.config import Settings
-from trusted_router.provider_contracts import PREPAID_PROVIDER_HOLD_REASONS
+from trusted_router.provider_contracts import (
+    PREPAID_PROVIDER_HOLD_REASONS,
+    provider_model_operator_held,
+)
 from trusted_router.provider_lifecycle import provider_model_retired
 from trusted_router.routing import video_route_endpoint_candidates
 from trusted_router.security import lookup_hash_api_key
@@ -39,8 +44,6 @@ VIDEO_MODELS = {
     "pixverse/c1",
     "lightricks/ltx-2.3",
     "lightricks/ltx-2.3-fast",
-    "minimax/hailuo-3",
-    "minimax/h3-max",
     "x-ai/grok-imagine-video",
     "decart/lucy-2.5",
     "decart/lucy-vton-3.5",
@@ -123,16 +126,17 @@ def _manifest_dark_routes() -> set[tuple[str, str]]:
     return dark
 
 
+@pytest.mark.catalog_as_built
 def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     # The launch routes are an explicit list. One leaves the catalog only when
     # its own provider's committed manifest marks the row dark, or the
-    # operator explicitly holds that provider's managed billing routes.
+    # operator explicitly holds that provider's managed billing routes or
+    # that one route (xAI video under ZDR).
     dark = _manifest_dark_routes()
     for model_id in VIDEO_MODELS:
         model = MODELS[model_id]
         assert model.supports_video is True
         assert model.supports_chat is False
-        assert model.prepaid_available is True
         assert model.byok_available is False
         endpoints = endpoints_for_model(model_id)
         hosts = list(NATIVE_VIDEO_PROVIDERS.get(model_id, ("venice",)))
@@ -142,9 +146,12 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
             host for host in hosts
             if (host, model_id) not in dark and not provider_model_retired(host, model_id)
             and host not in PREPAID_PROVIDER_HOLD_REASONS
+            and not provider_model_operator_held(host, model_id)
             and not closed_weight_route_disallowed(host, model_id)
         ]
         assert [endpoint.provider for endpoint in endpoints] == expected
+        # A model whose every host is held claims no availability.
+        assert model.prepaid_available is bool(expected)
         assert all(endpoint.usage_type == "Credits" for endpoint in endpoints)
         assert all(endpoint.upstream_id for endpoint in endpoints)
 
@@ -159,6 +166,7 @@ def test_launch_video_catalog_is_explicit_and_credits_only() -> None:
     assert MODELS["minimax/h3-max"].input_modalities == ("text", "image")
 
 
+@pytest.mark.catalog_as_built
 def test_closed_video_models_route_only_through_their_makers() -> None:
     for model_id in ("openai/sora-2", "openai/sora-2-pro"):
         direct = endpoint_for_id(f"{model_id}@openai/prepaid")
@@ -171,8 +179,24 @@ def test_closed_video_models_route_only_through_their_makers() -> None:
     omni = MODELS["google/gemini-omni-flash"]
     assert not endpoints_for_model(omni.id)
     assert omni.prepaid_available is False and omni.byok_available is False
+    # Seedance routes only through BytePlus, Runway only through Runway, and
+    # MiniMax Hailuo (Venice, Atlas Cloud, fal) has no first-party route.
+    # An operator hold on BytePlus leaves Seedance with no route at all.
+    # So does the hourly refresh taking BytePlus's row for the model down.
+    for model_id in ("bytedance/seedance-2.5", "bytedance/seedance-2.0", "bytedance/seedance-2.0-fast"):
+        seedance_hosts = [] if (
+            "byteplus" in PREPAID_PROVIDER_HOLD_REASONS
+            or committed_route_taken_down(f"{model_id}@byteplus/prepaid")
+        ) else ["byteplus"]
+        assert [endpoint.provider for endpoint in endpoints_for_model(model_id)] == seedance_hosts
+        assert MODELS[model_id].prepaid_available is bool(seedance_hosts)
+    assert [endpoint.provider for endpoint in endpoints_for_model("runway/gen-4.5")] == ["runway"]
+    for model_id in ("minimax/hailuo-3", "minimax/h3-max"):
+        assert not endpoints_for_model(model_id)
+        assert MODELS[model_id].prepaid_available is False
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_router_rejects_text_models_and_honors_provider_filters() -> None:
     candidates = video_route_endpoint_candidates(
         {
@@ -196,6 +220,7 @@ def test_video_router_rejects_text_models_and_honors_provider_filters() -> None:
     ]
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 @pytest.mark.parametrize(
     ("model_id", "provider", "resolution"),
     [("minimax/hailuo-3", "atlas-cloud", "2K"), ("bytedance/seedance-2.5", "venice", "480p")],
@@ -253,6 +278,7 @@ def test_video_authorize_and_settle_bill_exact_fixed_microdollars(
     assert benchmark.video_resolution == resolution
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_settlement_cannot_exceed_content_free_quote(
     client: TestClient,
     inference_key: str,
@@ -275,6 +301,7 @@ def test_video_settlement_cannot_exceed_content_free_quote(
     assert authorization.settled is False
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_idempotency_binds_request_not_fresh_provider_quote(
     client: TestClient,
     inference_key: str,
@@ -312,6 +339,7 @@ def test_video_idempotency_binds_request_not_fresh_provider_quote(
     assert mismatch.status_code == 409
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_job_state_is_content_free_idempotent_and_key_scoped(
     client: TestClient,
     inference_key: str,
@@ -413,6 +441,7 @@ def test_video_job_state_is_content_free_idempotent_and_key_scoped(
     assert lookup.status_code == 404
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_failed_video_job_records_one_public_safe_benchmark_sample(
     client: TestClient,
     inference_key: str,
@@ -462,6 +491,7 @@ def test_failed_video_job_records_one_public_safe_benchmark_sample(
     assert "private prompt" not in repr(rows[0])
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_job_prepare_rejects_mismatched_quote(
     client: TestClient,
     inference_key: str,
@@ -482,6 +512,7 @@ def test_video_job_prepare_rejects_mismatched_quote(
     assert response.status_code == 400
 
 
+@pytest.mark.usefixtures("archived_video_routes")
 def test_video_job_can_persist_an_authorized_fallback_route_and_exact_charge(
     client: TestClient,
     inference_key: str,

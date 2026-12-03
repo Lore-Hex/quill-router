@@ -177,6 +177,7 @@ from trusted_router.catalog_ingest import (  # noqa: F401 - used by import-time 
     _filter_unserved_provider_endpoints,
     _ingested_models_and_endpoints,
     _is_provider_deprecated_model,
+    _rerank_models,
     _supplemental_provider_models_and_endpoints,
 )
 from trusted_router.closed_weight_routes import closed_weight_route_disallowed
@@ -1806,6 +1807,13 @@ for _closed_model_id in {
         MODELS[_closed_model_id] = replace(
             MODELS[_closed_model_id], prepaid_available=False, byok_available=False,
         )
+# Likewise a launch video model whose every route is held (x-ai/grok-imagine-
+# video under xAI ZDR) stays known but claims no availability.
+for _video_model_id in frozenset(_VIDEO_MODELS) - _routed_model_ids:
+    if _video_model_id in MODELS:
+        MODELS[_video_model_id] = replace(
+            MODELS[_video_model_id], prepaid_available=False, byok_available=False,
+        )
 _settle_deepseek_v4_pro_0423_leaf(_DEEPSEEK_V4_PRO_0423_HOST_WINDOWS)
 
 # Apply gateway rollout holds after every catalog source has merged and before
@@ -1951,7 +1959,13 @@ _fortanix_endpoint = ModelEndpoint(
     price_tiers=_fortanix_tiers,
     published_price_tiers=_fortanix_tiers,
 )
-MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
+# Like video and speech routes, these honor scheduled lifecycle entries at
+# import (Fortanix's temporary GLM-5.3-Flash suspension from 2026-11-27);
+# endpoints_for_model applies the same entry at request time.
+if not provider_model_retired(
+    "fortanix", _fortanix_endpoint.model_id, _fortanix_endpoint.upstream_id, at=CATALOG_RESOLVED_AT
+):
+    MODEL_ENDPOINTS[_fortanix_endpoint.id] = _fortanix_endpoint
 
 # A separate public ID keeps historical operator-only requests and benchmarks private.
 _fortanix_public_model = replace(
@@ -1970,10 +1984,10 @@ _fortanix_public_model = replace(
     documentation=ModelDocumentation(
         description=(
             "GLM 5.3 Flash hosted by Fortanix in Santa Clara, California "
-            "(operator-declared location). Managed-route ZDR. Introductory pricing: "
+            "(operator-declared location). Managed-route ZDR. "
+            f"Introductory pricing through {fortanix_launch.OFFER_END_LABEL}: "
             "$0.01 per million input tokens and $0.01 per million output tokens. "
-            "The standard $0.000001 minimum per billed request and rounding apply. "
-            "Limited-time offer; no end date announced. Pricing may change."
+            "The standard $0.000001 minimum per billed request and rounding apply."
         ),
         input_format="OpenAI-compatible chat completions with text messages; JSON or streaming.",
         output_format="Chat completion or server-sent events with token usage.",
@@ -1994,4 +2008,16 @@ _fortanix_public_endpoint = replace(
     price_tiers=fortanix_launch.TIERS,
     published_price_tiers=fortanix_launch.TIERS,
 )
-MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+if not provider_model_retired(
+    "fortanix",
+    _fortanix_public_endpoint.model_id,
+    _fortanix_public_endpoint.upstream_id,
+    at=CATALOG_RESOLVED_AT,
+):
+    MODEL_ENDPOINTS[_fortanix_public_endpoint.id] = _fortanix_public_endpoint
+
+# Rerank inference uses its dedicated authorization resolver.
+_RERANK_MODELS = {key: model for key, model in _rerank_models().items() if key not in MODELS}
+if _RERANK_MODELS:
+    MODELS.update(_RERANK_MODELS)
+    MODEL_ENDPOINTS.update(_apply_provider_manifest_expiry(_build_endpoints(_RERANK_MODELS)))

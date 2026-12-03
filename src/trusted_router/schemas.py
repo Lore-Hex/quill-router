@@ -171,7 +171,13 @@ class CreateKeyRequest(_Lenient):
     limit_monthly: Decimal | None = None
     # False = hard-limit (429, default); True = alert by email without blocking.
     budget_alert_only: bool = False
-    budget_strict: bool = False
+    budget_strict: bool = Field(
+        default=False,
+        description=(
+            "Strict estimated-cost admission, fixed for the key's lifetime. Set the key's "
+            "limits here: a strict key created with no limit can never gain one."
+        ),
+    )
     include_byok_in_limit: bool = True
     # Drop unknown and unsupported request parameters instead of refusing.
     lenient: bool = False
@@ -211,57 +217,13 @@ class PatchKeyRequest(_Lenient):
         return _validate_dollars(value)
 
 
-def _validate_byok_models(value: list[str] | None) -> list[str] | None:
-    if value is None:
-        return None
-    if len(value) > 100:
-        raise ValueError("models holds at most 100 patterns")
-    patterns = []
-    for pattern in value:
-        pattern = str(pattern).strip()
-        if not pattern or len(pattern) > 200:
-            raise ValueError("each models pattern must be 1 to 200 characters")
-        patterns.append(pattern)
-    return patterns
-
-
-class _ByokKeyPolicy(_Strict):
-    """Routing policy of one BYOK key. None leaves a field as it is."""
-
-    label: str | None = Field(default=None, max_length=80)
-    # Model-id patterns this key serves; "*" matches any run of characters.
-    # An empty list serves every model of the provider.
-    models: list[str] | None = None
-    # Lower runs first among a provider's keys.
-    priority: int | None = Field(default=None, ge=-1000, le=1000)
-    # False: a request this key can serve never falls back to Credits.
-    fallback_to_credits: bool | None = None
-    disabled: bool | None = None
-
-    @field_validator("models")
-    @classmethod
-    def _check_models(cls, value: list[str] | None) -> list[str] | None:
-        return _validate_byok_models(value)
-
-
-class UpsertByokRequest(_ByokKeyPolicy):
+class UpsertByokRequest(_Strict):
     api_key: str | None = None
     key: str | None = None
     # A native credential object, for amazon-bedrock, google-vertex and azure.
     credential: dict[str, Any] | None = None
     secret_ref: str | None = None
     key_hint: str | None = Field(default=None, max_length=80)
-
-
-class CreateByokKeyRequest(UpsertByokRequest):
-    pass
-
-
-class PatchByokKeyRequest(_ByokKeyPolicy):
-    # Rotating the secret keeps the key's id and policy.
-    api_key: str | None = None
-    key: str | None = None
-    credential: dict[str, Any] | None = None
 
 
 class BroadcastDestinationCreateRequest(_Strict):
@@ -695,6 +657,7 @@ class GatewaySettleRequest(_Lenient):
     # and Gemini prompt counts INCLUDE the cached subset.
     cache_read_input_tokens: int | None = Field(default=None, ge=0)
     cache_creation_input_tokens: int | None = Field(default=None, ge=0)
+    cache_creation_1h_input_tokens: int | None = Field(default=None, ge=0)
     # Provider-reported initial context used only to choose a context-priced
     # tier. actual_input_tokens remains the complete billable input count.
     price_tier_input_tokens: int | None = Field(default=None, ge=0)
@@ -750,6 +713,10 @@ class GatewaySettleRequest(_Lenient):
     @property
     def cache_creation_count(self) -> int:
         return self.cache_creation_input_tokens or 0
+
+    @property
+    def cache_creation_1h_count(self) -> int:
+        return min(self.cache_creation_1h_input_tokens or 0, self.cache_creation_count)
 
     @property
     def selected_model_id(self) -> str | None:

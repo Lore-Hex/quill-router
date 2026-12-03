@@ -46,6 +46,19 @@ def test_github_account_of_unknown_or_impossible_age_is_not_old_enough(created_a
     ("farm@outlook.com", 0),
     ("farm@OUTLOOK.fr", 0),
     ("farm@notoutlook.com", 300_000),
+    # Only .com domains receive starter credit.
+    ("real@Example.COM", 300_000),
+    ("real@sub.example.com", 300_000),
+    ("real@example.com.", 300_000),
+    ("real@proton.me", 0),
+    ("real@uqu.me", 0),
+    ("real@example.co.uk", 0),
+    ("real@example.org", 0),
+    ("real@example.io", 0),
+    ("real@example.edu", 0),
+    ("real@example.com.br", 0),
+    ("real@examplecom", 0),
+    ("not-an-email", 0),
 ])
 def test_starter_credit_for_email(email: str, credit: int) -> None:
     assert starter_credit_for_email(email, 300_000) == credit

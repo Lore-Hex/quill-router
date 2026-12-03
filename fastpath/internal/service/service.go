@@ -195,7 +195,12 @@ func Defaults() Config {
 			// (docs/design/fast-admission-streams.md section 12.4; pinned
 			// as RecordReapFloor was). No gateway sends a ceiling until
 			// PR 4, so no hold has one until then.
-			RecordCeiling: true},
+			RecordCeiling: true,
+			// Shadow mode for closing a starved shard's leases
+			// (docs/design/billing-503-reduction-2026-11.md, option A):
+			// each starved shard is logged, nothing is closed. -starved-leases
+			// close turns it on once the lines are read.
+			StarvedLeases: owner.StarvedLog},
 		// The control plane gives a call to a front door 1.5 s
 		// (fastpath_front_door_timeout_seconds), the connection's 0.25 s
 		// included, so the front door answers within 1.2 s, in which a
@@ -204,9 +209,17 @@ func Defaults() Config {
 		// append's 0.15 s all fit, with 50 ms to spare; an authorize's two
 		// owners fit too (2026-11-02: an owner past its second, then a
 		// peer's 0.8 s, answered after the control plane had stopped
-		// waiting).
+		// waiting). A publish may run past its share to 0.7 s
+		// (PublishMax), taking the spare and the peer's wait, and past
+		// 0.55 s the owner's, which keeps at least 0.35 s, past the
+		// owner's own 0.25 s settle log hedge (SettleHedge); a call left
+		// less than its wait is no evidence (2026-11-23: the record
+		// topic's tail passed 0.25 s for minutes at a time, and each such
+		// settle was answered Failed though its publish succeeded and its
+		// owner answered in milliseconds).
 		FrontDoor: frontdoor.Config{OwnerWait: 500 * time.Millisecond, PublishWait: 250 * time.Millisecond,
-			PeerWait: 250 * time.Millisecond, AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
+			PublishMax: 700 * time.Millisecond, PeerWait: 250 * time.Millisecond,
+			AnswerWithin: 1200 * time.Millisecond, AppendWithin: 150 * time.Millisecond,
 			WithdrawWithin: 5 * time.Second, ProbeEvery: 2 * time.Second, RevokeAfter: 15 * time.Second,
 			RevokeEvery: time.Second},
 		Runtime: auditor.Config{CommitEvery: time.Second, MaxBatch: 100, Retry: time.Second, ForgetAfter: 10 * time.Minute,
@@ -269,6 +282,11 @@ type EdgeConfig struct {
 	// inserts their rows and answers them. It needs SnapshotURL and
 	// PolicyURL. Off (the default), the edge answers nothing.
 	Decide bool
+	// DecideCacheWait is the decide path's read-through
+	// (edge.DecideConfig.CacheWait): how long a request whose cached key or
+	// credit entry is cold or stale waits for the read that fills it, 0 to
+	// edge.MaxCacheWait. 0, the default, waits for none. It needs Decide.
+	DecideCacheWait time.Duration
 }
 
 func (c Config) valid() error {
@@ -290,6 +308,10 @@ func (c Config) valid() error {
 	case (c.Edge.DecideShadow || c.Edge.Decide) && (c.Edge.SnapshotURL == "" || c.Edge.PolicyURL == ""):
 		return errors.New("service: the edge's decide shadow and decide path decide from the routing snapshot and " +
 			"the edge policy, which need their URLs")
+	case c.Edge.DecideCacheWait < 0 || c.Edge.DecideCacheWait > edge.MaxCacheWait:
+		return fmt.Errorf("service: the edge's decide cache wait is 0 to %v", edge.MaxCacheWait)
+	case c.Edge.DecideCacheWait > 0 && !c.Edge.Decide:
+		return errors.New("service: the edge's decide cache wait is the decide path's, which needs -edge-decide")
 	case c.Edge.Address != "" && !c.Admission:
 		// The edge leaves with the admission node, whose Leave it follows; a
 		// process without one would answer the balancer serving for ever.
@@ -510,6 +532,27 @@ func (p *parts) start(ctx context.Context, cfg Config, c Clients, s *store.Store
 	}
 }
 
+// edgeDecide is the configuration of the edge's decide shadow and of its
+// decide path, each only with its flag, over the node's store: the store is
+// the reader of everything either reads, the cap check's rows among them
+// (docs/design/fast-admission-e2-soft-caps.md section 4.3). Without that
+// reader the decide path passes every capped key (key_cap.unread) and the
+// shadow checks none, so TestTheDecidePathAndItsShadowReadCapsFromTheStore
+// holds it.
+func edgeDecide(cfg EdgeConfig, cache *gwstate.Cache, s *store.Store,
+	edgeAlert func(kind, subject, what string)) (decideShadow *edge.DecideShadowConfig, decide *edge.DecideConfig) {
+	if cfg.DecideShadow {
+		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
+		decideShadow.Caps = s
+	}
+	if cfg.Decide {
+		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
+		decide.CacheWait = cfg.DecideCacheWait
+		decide.Caps = s
+	}
+	return decideShadow, decide
+}
+
 // edge starts the edge's server: the enclave's control-plane calls, checked
 // and passed to Python with the edge's verdict (edge.Edge). It reads boots
 // from the store and nothing else of the node's; it stops as the node's
@@ -547,8 +590,6 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	}
 	// The key and workspace cache and its reads exist only with the decide
 	// shadow or the decide path on; the two share it.
-	var decideShadow *edge.DecideShadowConfig
-	var decide *edge.DecideConfig
 	var cache *gwstate.Cache
 	if cfg.Edge.DecideShadow || cfg.Edge.Decide {
 		if cache, err = gwstate.NewCache(gwstate.CacheConfig{Reader: s}); err != nil {
@@ -560,12 +601,7 @@ func (p *parts) edge(cfg Config, s *store.Store) (err error) {
 	// as the auditor's are, each kind with a policy of its own
 	// (docs/runbooks/fastpath-alerts.md).
 	edgeAlert := func(kind, subject, what string) { writeAlertOf(alertOutput, subject, what, kind) }
-	if cfg.Edge.DecideShadow {
-		decideShadow = &edge.DecideShadowConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Credit: s, Alert: edgeAlert}
-	}
-	if cfg.Edge.Decide {
-		decide = &edge.DecideConfig{Cache: cache, Decides: s, Rows: s, Windows: s, Alert: edgeAlert}
-	}
+	decideShadow, decide := edgeDecide(cfg.Edge, cache, s, edgeAlert)
 	e, err := edge.New(edge.Config{Token: cfg.Edge.Token, Upstream: upstream, Boots: storeBoots{s}, BootWait: cfg.Edge.BootWait,
 		Clock: cfg.edgeClock, Transport: transport, Serving: p.serving, Snapshot: snapshot, Policy: policy,
 		Admitter:     &p.admitter,
@@ -1063,6 +1099,19 @@ func (p *parts) admission(cfg Config, s *store.Store, settle *settlelog.Log,
 		return err
 	}
 	p.run("front door", door.Run)
+	p.run("front door tally", func(ctx context.Context) error {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				log.Print(frontDoorTallyLine(door.TakeTally()))
+				return nil
+			case <-t.C:
+				log.Print(frontDoorTallyLine(door.TakeTally()))
+			}
+		}
+	})
 	if cfg.FleetAudit {
 		fc := cfg.Fleet
 		fc.Store, fc.Members, fc.Self, fc.Clock = s, members, cfg.Address, time.Now
@@ -1471,4 +1520,21 @@ func ownerTallyLine(t owner.Tally, c settlelog.Calls) string {
 		t.Acks, avg.Milliseconds(), t.AckMax.Milliseconds(), t.AcksSlow, t.DepthMax, t.PublishFailures, t.Heartbeats,
 		t.HeartbeatMax.Milliseconds(), t.HeartbeatsSlow, t.Terminals, t.TerminalMax.Milliseconds(), t.TerminalsSlow,
 		c.Batches, c.Hedges, c.Won, c.Withheld)
+}
+
+// frontDoorTallyLine is the front door's period line: the settles whose
+// full record was acknowledged, the longest wait for one, and those past
+// the publish's share, which took from the owner's and the peer's waits;
+// the calls to owners and peers the budget left less than their wait that
+// did not answer, kept as no evidence; and the terminals answered Failed,
+// by why: the publish not acknowledged in time or failed, the gateway's
+// request ended, the owner answered Failed, the drain log's append failed,
+// or a refused append's disposition read failed.
+func frontDoorTallyLine(t frontdoor.Tally) string {
+	f := t.Failed
+	return fmt.Sprintf("fastpath front door: published=%d publish_max_ms=%d published_late=%d calls_short=%d "+
+		"failed_publish_timeout=%d failed_publish_error=%d failed_gone=%d failed_owner=%d failed_append=%d "+
+		"failed_disposition=%d",
+		t.Published, t.PublishMax.Milliseconds(), t.PublishedLate, t.Short, f.PublishTimeout, f.PublishError, f.Gone,
+		f.Owner, f.Append, f.Disposition)
 }

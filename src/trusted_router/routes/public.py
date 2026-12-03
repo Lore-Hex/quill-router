@@ -170,6 +170,7 @@ from trusted_router.receipt_keys import (
 )
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
+from trusted_router.routes.notes import register_notes
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service
 from trusted_router.services.reserved_tokens import (
@@ -1097,7 +1098,40 @@ def register_public_action_routes(app: FastAPI, settings: Settings) -> None:
         return await _handle_enterprise_brief_preflight(request)
 
 
+def register_control_plane_evidence(app: FastAPI, settings: Settings) -> None:
+    @app.get("/trust/control-plane.json")
+    def trust_control_plane() -> JSONResponse:
+        """What commit THIS control plane is running.
+
+        The enclave release records answer "which gateway build is serving".
+        Nothing answered the same question about the control plane, and two of
+        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
+        and Azure "azure", both constants, so every deploy reported the same
+        string and a fresh plane was indistinguishable from a stale one. That
+        is why Azure ran for an unknown length of time on a deploy script that
+        could no longer deploy it, with nothing able to notice.
+
+        Deliberately per-plane and unauthenticated: the staleness check reads
+        this from outside, the same way the trust-drift check reads
+        attestations, so it measures what is SERVING rather than what some
+        deploy job believed it shipped.
+        """
+        return JSONResponse(
+            {
+                # trusted_domain is what already differs per plane
+                # (trustedrouter.com / aws. / azure.), so it identifies the
+                # plane without adding a setting that could be set wrong.
+                "plane": settings.trusted_domain,
+                "release": settings.release,
+                "api_base_url": settings.api_base_url,
+            },
+            headers={"cache-control": "no-store",
+                     "link": f'<{canonical_public_url(settings, "/trust/control-plane.json")}>; rel="canonical"'},
+        )
+
+
 def register_public_routes(app: FastAPI, settings: Settings) -> None:
+    register_notes(app)
     app.mount(
         "/static",
         _CachedStaticFiles(directory=STATIC_DIR, release=settings.release),
@@ -1321,6 +1355,30 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def legacy_api_reference() -> RedirectResponse:
         return RedirectResponse(url="/api/reference", status_code=301)
 
+    for base in (
+        "/api/docs",
+        "/docs/api",
+        "/docs/api-reference",
+        "/api-docs",
+        "/api-reference",
+        "/reference",
+        "/swagger",
+        "/docs/reference",
+    ):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_api_reference
+            )
+
+    def legacy_openapi_spec() -> RedirectResponse:
+        return RedirectResponse(url="/openapi.json", status_code=301)
+
+    for base in ("/docs/openapi", "/openapi.yaml"):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_openapi_spec
+            )
+
     @public_html_route("/", include_slash=False)
     async def dashboard(request: Request, background_tasks: BackgroundTasks) -> Any:
         hostname = request_hostname(request)
@@ -1413,6 +1471,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def migrate_from_openrouter() -> str:
         return public_page_html(settings, "docs/migrate-from-openrouter")
 
+    @public_html_route("/docs/migrate-from-openai")
+    def migrate_from_openai() -> str:
+        return public_page_html(settings, "docs/migrate-from-openai")
+
     @public_html_route("/docs/agent-setup")
     def agent_setup() -> str:
         return public_page_html(settings, "docs/agent-setup")
@@ -1420,6 +1482,48 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/tagging")
     def tagging_docs() -> str:
         return public_page_html(settings, "docs/tagging")
+
+    @public_html_route("/docs/byok")
+    def byok_docs_page() -> str:
+        return public_page_html(settings, "docs/byok")
+
+    @public_html_route("/who-can-see-your-data")
+    def who_can_see_your_data() -> str:
+        return public_page_html(settings, "who-can-see-your-data")
+
+    @public_html_route("/docs/claude-code")
+    def claude_code_docs() -> str:
+        return public_page_html(settings, "docs/claude-code")
+
+    @public_html_route("/docs/opencode")
+    def opencode_docs() -> str:
+        return public_page_html(settings, "docs/opencode")
+
+    @public_html_route("/docs/opencode-deepseek")
+    def opencode_deepseek_docs() -> str:
+        return public_page_html(settings, "docs/opencode-deepseek")
+
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
+    @public_html_route("/docs/cut-llm-api-costs")
+    def cut_llm_api_costs_docs() -> str:
+        return public_page_html(settings, "docs/cut-llm-api-costs")
+
+    @public_html_route("/llm-gateway-pricing")
+    def llm_gateway_pricing() -> str:
+        return public_page_html(settings, "llm-gateway-pricing")
+
+    @public_html_route("/docs/simple-start")
+    def simple_start_docs() -> str:
+        return public_page_html(settings, "docs/simple-start")
+
+    @app.api_route("/docs/routing", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/docs/routing/", methods=["GET", "HEAD"], include_in_schema=False)
+    def legacy_routing_guide(request: Request) -> RedirectResponse:
+        query = request.url.query
+        return RedirectResponse("/docs/provider-routing" + (f"?{query}" if query else ""), status_code=301)
 
     @public_html_route("/docs/provider-routing")
     def provider_routing_docs() -> str:
@@ -1777,6 +1881,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/sign-in-as-vc")
     def company_signin_guide(request: Request) -> str:
         return public_page_html(settings, request.url.path.strip("/"))
+
+    @public_html_route("/free-llm-api")
+    def free_llm_api() -> str:
+        return public_page_html(settings, "free-llm-api")
 
     @public_html_route("/openai-compatible-llm-api")
     def seo_openai_compatible_llm_api() -> str:
@@ -2624,34 +2732,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             headers={"cache-control": "max-age=86400, public"},
         )
 
-    @app.get("/trust/control-plane.json")
-    def trust_control_plane() -> JSONResponse:
-        """What commit THIS control plane is running.
-
-        The enclave release records answer "which gateway build is serving".
-        Nothing answered the same question about the control plane, and two of
-        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
-        and Azure "azure", both constants, so every deploy reported the same
-        string and a fresh plane was indistinguishable from a stale one. That
-        is why Azure ran for an unknown length of time on a deploy script that
-        could no longer deploy it, with nothing able to notice.
-
-        Deliberately per-plane and unauthenticated: the staleness check reads
-        this from outside, the same way the trust-drift check reads
-        attestations, so it measures what is SERVING rather than what some
-        deploy job believed it shipped.
-        """
-        return JSONResponse(
-            {
-                # trusted_domain is what already differs per plane
-                # (trustedrouter.com / aws. / azure.), so it identifies the
-                # plane without adding a setting that could be set wrong.
-                "plane": settings.trusted_domain,
-                "release": settings.release,
-                "api_base_url": settings.api_base_url,
-            },
-            headers=public_document_headers("/trust/control-plane.json"),
-        )
+    register_control_plane_evidence(app, settings)
 
     @app.get("/.well-known/inference-receipt-keys", include_in_schema=False)
     @app.get("/trust/receipt-keys.json", include_in_schema=False)
@@ -3065,6 +3146,7 @@ def _json_body(payload: dict[str, Any]) -> bytes:
 
 def _unserved_routes_json_body() -> bytes:
     from trusted_router.synthetic.route_health import (
+        UNAVAILABLE_MIN_SPAN,
         UNSERVED_MAX_AGE,
         UNSERVED_MAX_PROBE_GAP,
         UNSERVED_MIN_SAMPLES,
@@ -3081,6 +3163,7 @@ def _unserved_routes_json_body() -> bytes:
         "policy": {
             "min_consecutive_samples": UNSERVED_MIN_SAMPLES,
             "min_span_seconds": int(UNSERVED_MIN_SPAN.total_seconds()),
+            "min_unavailable_span_seconds": int(UNAVAILABLE_MIN_SPAN.total_seconds()),
             "max_age_seconds": int(UNSERVED_MAX_AGE.total_seconds()),
             "max_probe_gap_seconds": int(UNSERVED_MAX_PROBE_GAP.total_seconds()),
             "sibling_success_window_seconds": int(UNSERVED_SIBLING_SUCCESS_WINDOW.total_seconds()),
@@ -3093,6 +3176,7 @@ def _unserved_routes_json_body() -> bytes:
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
                 "error_types": list(route.error_types),
+                "kind": route.kind,
             }
             for route in routes
         ],

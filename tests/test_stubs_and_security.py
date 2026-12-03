@@ -29,8 +29,8 @@ TEST_BYOK_KMS_KEY_NAME = (
 
 
 def test_signup_credit_defaults_stay_aligned() -> None:
-    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 300_000
-    assert Settings(environment="test").signup_trial_credit_microdollars == 300_000
+    assert DEFAULT_SIGNUP_CREDIT_MICRODOLLARS == 30_000
+    assert Settings(environment="test").signup_trial_credit_microdollars == 30_000
 
 
 TEST_SES_SETTINGS = {
@@ -242,8 +242,8 @@ def test_workspace_member_mutations_deduplicate_before_store(
         headers=headers,
         json={
             "emails": [
-                " Alice@Example.com ",
-                "alice@example.com",
+                " Carol@Example.com ",
+                "carol@example.com",
                 "BOB@example.com",
             ]
         },
@@ -255,7 +255,7 @@ def test_workspace_member_mutations_deduplicate_before_store(
     )
 
     assert add_response.status_code == 200
-    assert added == ["alice@example.com", "bob@example.com"]
+    assert added == ["carol@example.com", "bob@example.com"]
     assert remove_response.status_code == 200
     assert removed == ["User-1", "User-2"]
     assert remove_response.json()["data"]["removed"] == 2
@@ -462,8 +462,8 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     assert data["email"] == "alpha@example.com"
     assert data["management"] is True
     assert data["user_id"] != "alpha@example.com"
-    assert data["trial_credit_microdollars"] == 300_000
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
+    assert data["trial_credit_microdollars"] == 30_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
 
     headers = {"authorization": f"Bearer {data['key']}"}
     workspaces = client.get("/v1/workspaces", headers=headers)
@@ -473,7 +473,7 @@ def test_signup_creates_management_key_and_rejects_duplicate_email(client: TestC
     duplicate = client.post("/v1/signup", json={"email": "alpha@example.com"})
     assert duplicate.status_code == 409
     assert duplicate.json()["error"]["type"] == "already_registered"
-    assert live_credit_summary(data["workspace_id"])["total_credits"] == 300_000
+    assert live_credit_summary(data["workspace_id"])["total_credits"] == 30_000
 
 
 def test_signup_validates_email(client: TestClient) -> None:
@@ -537,7 +537,7 @@ def test_secondary_workspace_does_not_repeat_signup_credit(
 
     assert created.status_code == 201, created.text
     second_id = created.json()["data"]["id"]
-    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 300_000
+    assert live_credit_summary(signup_data["workspace_id"])["total_credits"] == 30_000
     assert live_credit_summary(second_id)["total_credits"] == 0
 
 
@@ -572,7 +572,7 @@ def test_dashboard_emits_open_graph_and_twitter_card(
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in dashboard.text
     assert '<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">' in dashboard.text
     title = "TrustedRouter: Encrypt all your AI chats"
-    description = "Access hundreds of models confidentially through a single OpenAI-compatible API."
+    description = "Access 600+ models confidentially through a single OpenAI-compatible API."
     social_card = "https://trustedrouter.com/static/homepage/social-card-v2.jpg"
     assert 'property="og:type" content="website"' in dashboard.text
     assert f'property="og:title" content="{title}"' in dashboard.text
@@ -594,7 +594,7 @@ def test_og_svg_copy_matches_current_positioning() -> None:
     svg = og_image_svg(Settings())
 
     assert "End-to-End Encrypted Router" in svg
-    assert "Hundreds of models. One verifiable prompt path." in svg
+    assert "600+ models. One verifiable prompt path." in svg
     assert "base_url=https://api.quillrouter.com/v1" in svg
     assert "api.trustedrouter.com" not in svg
 
@@ -1544,3 +1544,44 @@ def test_in_memory_rate_limit_cleanup_keeps_different_window_lengths_independent
     assert long_first.allowed is True
     assert short_next_window.allowed is True
     assert long_same_window.allowed is False
+
+
+def test_management_keys_cannot_add_or_remove_members(
+    client: TestClient, user_headers: dict[str, str]
+) -> None:
+    org = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"}).json()["data"]
+    org_headers = {**user_headers, "x-trustedrouter-workspace": org["id"]}
+    seeded = client.post(
+        f"/v1/workspaces/{org['id']}/members/add",
+        headers=org_headers,
+        json={"emails": ["bob@example.com"]},
+    )
+    assert seeded.status_code == 200
+    management_key = client.post(
+        "/v1/keys",
+        headers=org_headers,
+        json={"name": "org management", "management": True},
+    ).json()["key"]
+    management_headers = {"authorization": f"Bearer {management_key}"}
+
+    for role in ("admin", "member"):
+        add = client.post(
+            f"/v1/workspaces/{org['id']}/members/add",
+            headers=management_headers,
+            json={"emails": ["mallory@example.com"], "role": role},
+        )
+        assert add.status_code == 403, add.text
+        assert add.json()["error"]["type"] == "forbidden"
+    assert STORE.find_user_by_email("mallory@example.com") is None
+
+    remove = client.post(
+        f"/v1/workspaces/{org['id']}/members/remove",
+        headers=management_headers,
+        json={"user_ids": ["bob@example.com"]},
+    )
+    assert remove.status_code == 403, remove.text
+    bob = STORE.find_user_by_email("bob@example.com")
+    assert bob is not None and STORE.user_is_member(bob.id, org["id"])
+
+    # The key still reads its own workspace.
+    assert client.get(f"/v1/workspaces/{org['id']}", headers=management_headers).status_code == 200

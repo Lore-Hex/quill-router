@@ -67,10 +67,38 @@ def inventory_settings(surface, enabled):
 
 
 def inventory(app, retired_route_delta=None, *, abliterated_page=False, management_key=False, console_support=False,
-              wallet_email_verify=False, routing_evidence=False, request_billing=False, byok_keys=False):
+              wallet_email_verify=False, routing_evidence=False, request_billing=False,
+              byok_docs=False, notes=False, activity_tags=False, rerank_catalog=False, rerank_gateway=False,
+              evidence_surface=None):
     routes = sorted([path, sorted(getattr(route, "methods", []) or []),
                      getattr(getattr(route, "endpoint", None), "__qualname__", "")]
                     for path, route in effective_routes(app))
+    if evidence_surface:
+        evidence = ["/trust/control-plane.json", ["GET"], "register_control_plane_evidence.<locals>.trust_control_plane"]
+        exists = evidence_surface in {"control", "public", "observer", "combined"}
+        assert routes.count(evidence) == int(exists)
+        if exists:
+            routes.remove(evidence)
+        if evidence_surface in {"public", "observer", "combined"}:
+            routes.append([evidence[0], evidence[1], "register_public_routes.<locals>.trust_control_plane"])
+    for prefix in ("", "/v1"):
+        growth = [prefix + "/internal/gateway/growth-attempts", ["POST"], "register.<locals>.growth_attempts"]
+        has_receiver = evidence_surface in {"combined", "internal"}
+        assert routes.count(growth) == int(has_receiver)
+        if has_receiver:
+            routes.remove(growth)
+        catalog_route = [f"{prefix}/rerank/models", ["GET"],
+                         "register_catalog_routes.<locals>.rerank_models"]
+        assert routes.count(catalog_route) == int(rerank_catalog)
+        if rerank_catalog:
+            routes.remove(catalog_route)
+        gateway_route = [f"{prefix}/rerank", ["POST"],
+                         "register_gateway_compat_stub_routes.<locals>.rerank"]
+        assert routes.count(gateway_route) == int(rerank_gateway)
+        if rerank_gateway:
+            routes.remove(gateway_route)
+            routes.append([f"{prefix}/rerank", ["POST"], "register_compat_stub_routes.<locals>.rerank"])
+    routes.sort()
     # Only the two reviewed billing-lookup aliases may extend this inventory;
     # keep the frozen lifecycle and all other route identities unchanged.
     for prefix in ("", "/v1"):
@@ -79,19 +107,44 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(billing_route) == int(request_billing)
         if request_billing:
             routes.remove(billing_route)
-    # Account for exactly the reviewed BYOK key routes (several keys per
-    # provider) and their /v1 aliases, only where the BYOK API is served.
-    for prefix in ("", "/v1"):
-        for path, method, name in (
-            ("/byok/providers/{provider}/keys", "GET", "list_byok_keys"),
-            ("/byok/providers/{provider}/keys", "POST", "create_byok_key"),
-            ("/byok/providers/{provider}/keys/{key_id}", "PATCH", "patch_byok_key"),
-            ("/byok/providers/{provider}/keys/{key_id}", "DELETE", "delete_byok_key"),
-        ):
-            key_route = [prefix + path, [method], f"register_byok_routes.<locals>.{name}"]
-            assert routes.count(key_route) == int(byok_keys)
-            if byok_keys:
-                routes.remove(key_route)
+    # The BYOK documentation page and its slash alias are public HTML only.
+    # Pin their identities and absence on other surfaces; retain every frozen
+    # API, lifecycle, and state assertion below.
+    # The data-access, simple-start, OpenAI migration and free LLM API pages follow the same rule.
+    for base, handler in (("/docs/byok", "byok_docs_page"),
+                          ("/docs/routing", "legacy_routing_guide"),
+                          ("/who-can-see-your-data", "who_can_see_your_data"),
+                          ("/docs/simple-start", "simple_start_docs"),
+                          ("/docs/opencode", "opencode_docs"),
+                          ("/docs/claude-code", "claude_code_docs"),
+                          ("/docs/opencode-deepseek", "opencode_deepseek_docs"),
+                          ("/docs/deepseek-harness", "deepseek_harness_docs"),
+                          ("/docs/cut-llm-api-costs", "cut_llm_api_costs_docs"),
+                          ("/llm-gateway-pricing", "llm_gateway_pricing"),
+                          ("/api/docs", "legacy_api_reference"),
+                          ("/docs/api", "legacy_api_reference"),
+                          ("/docs/api-reference", "legacy_api_reference"),
+                          ("/api-docs", "legacy_api_reference"),
+                          ("/api-reference", "legacy_api_reference"),
+                          ("/reference", "legacy_api_reference"),
+                          ("/swagger", "legacy_api_reference"),
+                          ("/docs/reference", "legacy_api_reference"),
+                          ("/docs/openapi", "legacy_openapi_spec"),
+                          ("/openapi.yaml", "legacy_openapi_spec"),
+                          ("/docs/migrate-from-openai", "migrate_from_openai"),
+                          ("/free-llm-api", "free_llm_api")):
+        for path in (base, base + "/"):
+            docs_route = [path, ["GET", "HEAD"],
+                          f"register_public_routes.<locals>.{handler}"]
+            assert routes.count(docs_route) == int(byok_docs)
+            if byok_docs:
+                routes.remove(docs_route)
+    for path, handler in (("/openrouter", "openrouter_notice"), ("/notes", "notes_archive"), ("/notes/{slug}", "note"),
+                          ("/sitemap-notes.xml", "notes_sitemap")):
+        note_route = [path, ["GET", "HEAD"], f"register_notes.<locals>.{handler}"]
+        assert routes.count(note_route) == int(notes)
+        if notes:
+            routes.remove(note_route)
     evidence_route = ["/routing-evidence.json", ["GET"],
                       "register_public_routes.<locals>.model_routing_evidence"]
     assert routes.count(evidence_route) == int(routing_evidence)
@@ -104,13 +157,25 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(unserved_route) == int(routing_evidence)
     if routing_evidence:
         routes.remove(unserved_route)
-    # Account for exactly the wallet email-attach link target (and its /v1
-    # alias), only on surfaces that serve the wallet auth routes.
-    for path in ("/auth/wallet/email/verify", "/v1/auth/wallet/email/verify"):
-        verify_route = [path, ["GET"], "register_wallet_oauth_routes.<locals>.wallet_email_verify"]
-        assert routes.count(verify_route) == int(wallet_email_verify)
-        if wallet_email_verify:
-            routes.remove(verify_route)
+    # Pin the provider-neutral verifier and its wallet-only aliases to the control
+    # surface. Map the two moved wallet form handlers back to the frozen names.
+    for prefix in ("", "/v1"):
+        for path, method, fn in (
+            ("/auth/wallet/email/verify", "GET", "wallet_email_legacy_link"),
+            ("/auth/wallet/email/verify", "POST", "confirm_email_code"),
+            ("/auth/verify-email", "POST", "confirm_email_code"),
+            ("/auth/verify-email/request", "POST", "request_email_code"),
+            ("/auth/wallet/email", "POST", "request_email_code"),
+            ("/auth/wallet/email", "GET", "wallet_email_form"),
+        ):
+            route = [prefix + path, [method], f"register_email_verify_routes.<locals>.{fn}"]
+            assert routes.count(route) == int(wallet_email_verify)
+            if wallet_email_verify:
+                routes.remove(route)
+                if path == "/auth/wallet/email":
+                    old = "wallet_email_form" if method == "GET" else "wallet_email_submit"
+                    routes.append([prefix + path, [method], f"register_wallet_oauth_routes.<locals>.{old}"])
+    routes.sort()
     # Account for exactly the new guarded console POST, only on console surfaces.
     # All other routes, lifecycle hooks and state remain pinned to the baseline.
     management_route = ["/console/api-keys/management", ["POST"],
@@ -122,6 +187,14 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
     assert routes.count(support_route) == int(console_support)
     if console_support:
         routes.remove(support_route)
+    # Account for exactly the two request-tag reads of the Observability page,
+    # only on console surfaces and absent everywhere else.
+    for path, handler in (("/console/activity/tags.json", "console_activity_tags"),
+                          ("/console/activity/requests.json", "console_activity_tagged_requests")):
+        tag_route = [path, ["POST"], f"register.<locals>.{handler}"]
+        assert routes.count(tag_route) == int(activity_tags)
+        if activity_tags:
+            routes.remove(tag_route)
     if abliterated_page:
         # Account for exactly the reviewed landing page and its slash alias.
         # Keep the frozen inventory's other routes and lifecycle pins intact.
@@ -163,13 +236,18 @@ def test_existing_surfaces_match_main_inventory(surface, enabled):
     assert delta["base_revision"] == "43f8cf6e73c999bc2140147e854f2ff96b2f124b"
     app = create_app(inventory_settings(surface, enabled), configure_store_arg=False, init_observability=False)
     assert inventory(app, delta["surfaces"][surface],
+                     evidence_surface=surface,
+                     rerank_catalog=surface in {"combined", "public", "observer"},
+                     rerank_gateway=surface in {"combined", "control"},
                      abliterated_page=surface in {"combined", "public", "observer"},
+                     byok_docs=surface in {"combined", "public", "observer"},
+                     notes=surface in {"combined", "public", "observer"},
                      routing_evidence=surface in {"combined", "public", "observer"},
                      management_key=surface in {"combined", "control"},
                      console_support=surface in {"combined", "control"},
+                     activity_tags=surface in {"combined", "control"},
                      request_billing=surface in {"combined", "control"},
-                     wallet_email_verify=surface in {"combined", "control"},
-                     byok_keys=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
+                     wallet_email_verify=surface in {"combined", "control"}) == frozen[f"{surface}/{enabled}"]
 
 
 def test_worker_surface_excludes_every_other_starter(monkeypatch):
@@ -438,6 +516,15 @@ def test_existing_factory_code_matches_frozen_main_below_worker_branch():
     node = ast.parse(inspect.getsource(create_app)).body[0]
     node.body = [statement for statement in node.body if not (
         isinstance(statement, ast.If) and ast.unparse(statement.test) == "surface == 'settle-drain'")]
+    # Remove only this exact reviewed addition; hash every other factory node
+    # against the original fixture, including the public registration branch.
+    branch, = [s for s in node.body if isinstance(s, ast.If)
+               and ast.unparse(s.test) == "surface in {'combined', 'public', 'observer'}"
+               and ast.unparse(s.body[0]) == "register_public_routes(app, settings)"]
+    extra, = branch.orelse
+    assert ast.dump(extra) == ast.dump(ast.parse(
+        "if surface == 'control': register_control_plane_evidence(app, settings)").body[0])
+    branch.orelse.clear()
     assert hashlib.sha256(ast.dump(node).encode()).hexdigest() == frozen["factory_ast_sha256"]
 
 

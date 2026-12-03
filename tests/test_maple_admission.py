@@ -68,6 +68,7 @@ def test_control_plane_alias_does_not_admit_unqualified_fleet(monkeypatch, regio
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", qualified)
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "BEDROCK_RUNTIME_GATEWAY_REGIONS", qualified)
     monkeypatch.delenv("TR_SERVING_REGION", raising=False)
     monkeypatch.setenv("TR_PRIMARY_REGION", region)
@@ -122,29 +123,42 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 @pytest.mark.parametrize("origin,admitted", [
     (None, False), ("", False), ("unknown-region", False), ("southamerica-east1", False),
     ("eu-west-1", True), ("eu-west-3", True), ("uaenorth", True), ("australiaeast", True),
-    ("us-central1", True), ("aws-eu-west-3", True), ("azure-uaenorth", True),
+    ("us-central1", True), ("us-west1", True), ("us-east4", True), ("europe-west4", True),
+    ("aws-eu-west-3", True), ("azure-uaenorth", True),
 ])
-def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted):
+@pytest.mark.parametrize("privacy", ["confidential", "trusted"])
+@pytest.mark.parametrize("model,native", [(MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo")])
+def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted, privacy, model, native):
+    from fastapi import HTTPException
+
     from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
     from trusted_router.config import Settings
 
     request = CandidateRequest(
-        route_type="chat.completions", route_model_id=MAPLE_MODEL_ID,
-        routing_body={"model": MAPLE_MODEL_ID, "provider": {
-            "only": ["maple"], "allow_fallbacks": False, "min_privacy": "confidential",
+        route_type="chat.completions", route_model_id=model,
+        routing_body={"model": model, "provider": {
+            "only": ["maple"], "allow_fallbacks": False, "min_privacy": privacy,
         }},
         body_region=origin,
     )
     plan = plan_route(request, Settings(environment="test"), region="us-central1")
+    if privacy == "trusted":
+        with pytest.raises(HTTPException) as rejected:
+            resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
+        assert rejected.value.status_code == 400
+        assert rejected.value.detail["error"]["type"] == "model_not_supported"
+        return
     resolved = resolve_candidates(
         plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC),
     )
+    if model == "amazon/ergo":
+        admitted = origin in {"us-central1", "us-east4", "europe-west4", "us-west1"}
     assert bool(resolved.candidates) is admitted
     if admitted:
         assert len(resolved.candidates) == 1
         endpoint = resolved.candidates[0][1]
         assert (endpoint.provider, endpoint.upstream_id, endpoint.usage_type) == (
-            "maple", MAPLE_NATIVE_ID, "Credits",
+            "maple", native, "Credits",
         )
 
 
@@ -154,10 +168,9 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted
     "eu-west-1", "eu-west-3", "uaenorth", "australiaeast",
 ])
 def test_maple_requires_qualified_gateway_region(monkeypatch, region):
-    from trusted_router import provider_contracts, routing_snapshot
+    from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", frozenset())
-    monkeypatch.setattr(routing_snapshot, "MAPLE_GATEWAY_REGIONS", frozenset())
     endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider="maple",
                        model_id=MAPLE_MODEL_ID, upstream_id=MAPLE_NATIVE_ID, usage_type="Credits")
     assert not provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, region)
@@ -170,10 +183,9 @@ def test_maple_requires_qualified_gateway_region(monkeypatch, region):
 
 
 def test_maple_unknown_model_never_inherits_qualified_regions(monkeypatch):
-    from trusted_router import provider_contracts, routing_snapshot
+    from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", frozenset({"us-central1"}))
-    monkeypatch.setattr(routing_snapshot, "MAPLE_GATEWAY_REGIONS", frozenset({"us-central1"}))
     endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider="maple",
                        model_id="deepseek/deepseek-v4.1-flash", usage_type="Credits")
     assert not provider_model_available_from_gateway_region("maple", endpoint.model_id, "us-central1")
@@ -189,11 +201,10 @@ def test_maple_unknown_model_never_inherits_qualified_regions(monkeypatch):
     "aws-eu-west-1", "aws-eu-west-3", "azure-uaenorth", "azure-australiaeast",
 ])
 def test_qualified_maple_region_admits_only_reviewed_workload(monkeypatch, region):
-    from trusted_router import provider_contracts, routing_snapshot
+    from trusted_router import provider_contracts
 
     qualified = frozenset({region})
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", qualified)
-    monkeypatch.setattr(routing_snapshot, "MAPLE_GATEWAY_REGIONS", qualified)
     endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider="maple",
                        model_id=MAPLE_MODEL_ID, upstream_id=MAPLE_NATIVE_ID, usage_type="Credits")
     assert provider_model_available_from_gateway_region("maple", MAPLE_MODEL_ID, region)
@@ -223,7 +234,8 @@ def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(m
     contract = "MAPLE_GATEWAY_REGIONS" if provider == "maple" else "BEDROCK_RUNTIME_GATEWAY_REGIONS"
     for qualified in (frozenset({fleet}), frozenset({"us-central1"}), frozenset()):
         monkeypatch.setattr(provider_contracts, contract, qualified)
-        monkeypatch.setattr(routing_snapshot, contract, qualified)
+        if provider == "amazon-bedrock":
+            monkeypatch.setattr(routing_snapshot, contract, qualified)
         snapshot = _gateway_regions(endpoint)
         assert snapshot.requires_explicit_origin
         for origin in (fleet, native, None, "", "southamerica-east1", "eu-west-2", "westus", "future-region"):
@@ -246,3 +258,22 @@ def test_native_gateway_origin_authorization_and_snapshot_follow_qualification(m
 def test_native_origin_aliases_do_not_qualify_mantle_or_unreviewed_models(origin):
     assert not provider_model_available_from_gateway_region("amazon-bedrock", "unknown/model", origin)
     assert not provider_model_available_from_gateway_region("maple", "deepseek/deepseek-v4.1-flash", origin)
+
+
+@pytest.mark.parametrize("qualified", [frozenset(), frozenset({"aws-eu-west-1"})])
+@pytest.mark.parametrize("native,usage", [("ergo", "Credits"), (MAPLE_NATIVE_ID, "Credits"), ("ergo", "BYOK"), (None, "Credits")])
+def test_ergo_snapshot_catalog_and_privacy_require_own_qualification(monkeypatch, qualified, native, usage):
+    from trusted_router import provider_contracts
+    from trusted_router.catalog_privacy import endpoint_confidential_compute
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", qualified)
+    monkeypatch.setenv("TR_SERVING_REGION", "eu-west-1")
+    endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider="maple",
+                       model_id="amazon/ergo", upstream_id=native, usage_type=usage)
+    admitted = bool(qualified) and native == "ergo" and usage == "Credits"
+    endpoints = {endpoint.id: endpoint}
+    apply_gateway_admission_holds({}, endpoints)
+    assert bool(endpoints) is admitted
+    assert endpoint_confidential_compute(endpoint) is admitted
+    assert _gateway_regions(endpoint).only == (("aws-eu-west-1", "eu-west-1") if admitted else ())
+    assert not provider_model_available_from_gateway_region("maple", "amazon/ergo", "us-central1")

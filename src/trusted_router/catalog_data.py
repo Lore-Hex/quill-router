@@ -29,6 +29,7 @@ class Provider:
     supports_chat: bool = True
     supports_messages: bool = False
     supports_embeddings: bool = False
+    supports_rerank: bool = False
     supports_prepaid: bool = False
     supports_byok: bool = True
     attested_gateway: bool = True
@@ -216,12 +217,6 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
             "tencent",
         )
     },
-    "openrouter": (
-        "Checked OpenRouter's published privacy and logging documentation. "
-        "Downstream operators are selected by OpenRouter and their legal "
-        "entity and country are not published per-route, so jurisdiction "
-        "filters conservatively exclude these routes."
-    ),
     "phala": (
         "Checked phala.com/terms (names Hashforest Technology LLC, California "
         "law) and redpill.ai/terms for api.redpill.ai, the endpoint TrustedRouter "
@@ -245,6 +240,14 @@ PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
         "Checked recraft.ai legal terms and privacy pages. They publish a US "
         "mailing address and New York governing law, but do not identify the "
         "API operator's legal entity or incorporation country."
+    ),
+    "novita": (
+        "Checked Novita's terms (Delaware law, no operating entity named) and, on "
+        "2026-11-21, Novita's own incident notice: from 2026-05-28 to 2026-11-11 a "
+        "routing configuration issue forwarded MiniMax requests to MiniMax's "
+        "official API instead of Novita-hosted infrastructure. Where Novita "
+        "processes a request is therefore not trusted as US; jurisdiction "
+        "filters conservatively exclude this route."
     ),
     "typesafe": (
         "Checked docs.typesafe.ai/legal, the privacy policy and the data "
@@ -424,6 +427,7 @@ class Model:
     supports_chat: bool = True
     supports_messages: bool = False
     supports_embeddings: bool = False
+    supports_rerank: bool = False
     supports_video: bool = False
     # Decision ("System One") models: state + typed questions in, typed
     # answers with probabilities out. No text generation, so output is free
@@ -544,23 +548,6 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.trustedrouter.com",
         provider_headquarters_country=PROVIDER_JURISDICTION_US,
-    ),
-    "openrouter": Provider(
-        slug="openrouter",
-        name="OpenRouter",
-        supports_prepaid=True,
-        supports_byok=False,
-        stores_content=True,
-        provider_zero_data_retention=False,
-        provider_confidential_compute=False,
-        provider_e2ee=False,
-        provider_policy=(
-            "TrustedRouter sends requests through its attested gateway to "
-            "OpenRouter, which routes them to a downstream operator. Routes "
-            "here are Standard privacy and are excluded from ZDR, "
-            "confidential-compute, and E2EE routing."
-        ),
-        provider_policy_url="https://openrouter.ai/docs/features/privacy-and-logging",
     ),
     "meta": Provider(
         slug="meta",
@@ -822,13 +809,18 @@ PROVIDERS: dict[str, Provider] = {
             "processing is governed by customer agreements."
         ),
         provider_policy_url="https://novita.ai/legal/privacy-policy",
-        # United States. Novita's terms select Delaware law with exclusive
-        # jurisdiction in Wilmington and publish no operating entity, so this is
-        # not read from a public document: it is recorded from TrustedRouter's
-        # own account relationship with the provider (operator knowledge,
-        # 2026-08-17). Kept distinct in the comment from the entries that cite a
-        # published policy, so the basis is never overstated.
-        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        # No country recorded, so jurisdiction filters conservatively exclude
+        # this route (see PROVIDER_JURISDICTION_UNVERIFIED). Until 2026-11-21
+        # this was US from TrustedRouter's account relationship (operator
+        # knowledge, 2026-08-17; Novita's terms only select Delaware law). On
+        # 2026-11-21 Novita disclosed that, from 2026-05-28 to 2026-11-11, a
+        # routing configuration issue forwarded MiniMax requests sent through
+        # Novita to MiniMax's official API instead of Novita-hosted
+        # infrastructure, and that MiniMax may have accessed or retained the
+        # contents. Novita suspended the affected endpoints. Its processing
+        # location therefore cannot be trusted as US, and Novita is kept out of
+        # US-only routing, the US presets, Liberty and every US badge.
+        provider_headquarters_country=None,
     ),
     # Phala publishes Intel TDX / NVIDIA Confidential Compute evidence and
     # signed request receipts. TrustedRouter does not yet verify that evidence
@@ -1583,8 +1575,16 @@ PROVIDERS: dict[str, Provider] = {
             "Marked ZDR via TrustedRouter's arrangement — Nebius RETAINS inputs/"
             "outputs by default (for speculative decoding); zero retention is an "
             "opt-in control, which the deployed Nebius account has enabled. Nebius "
-            "does not train on customer data."
+            "does not train on customer data. In a rollout from 2026-11-27 to "
+            "2026-12-01, Nebius adds an invisible statistical watermark to text "
+            "from all its text-generation endpoints (EU AI Act marking); Nebius "
+            "says request and response formats are unchanged but output variety "
+            "and generation speed may be reduced."
         ),
+        # Output watermarking is disclosed in the policy text only. It changes
+        # what the model emits, not what Nebius retains, so it does not move
+        # stores_content / ZDR or the privacy tier. Source: Nebius Token
+        # Factory product notice dated 2026-11-26.
         provider_policy_url="https://docs.studio.nebius.com/legal/legal-quick-guide",
         # Nebius's own legal guide for Token Factory, the service whose
         # api.tokenfactory.nebius.com endpoint is routed to here, says the
@@ -2490,6 +2490,7 @@ PROVIDERS: dict[str, Provider] = {
         slug="voyage",
         name="Voyage AI",
         supports_embeddings=True,
+        supports_rerank=True,
         supports_prepaid=True,
         stores_content=False,
         provider_zero_data_retention=True,
@@ -2530,10 +2531,11 @@ PROVIDERS: dict[str, Provider] = {
         provider_confidential_compute=True,
         provider_e2ee=True,
         provider_policy=(
-            "The managed uncensored DeepSeek route uses Maple Transport V2 from "
-            "inside TrustedRouter's measured enclave. Each request verifies a "
-            "pinned Nitro image, which enforces the reviewed dedicated GPU worker "
-            "and immutable model weights. Unexpected measurements fail closed; "
+            "On qualified gateways, the managed uncensored DeepSeek and Amazon Ergo "
+            "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
+            "Each request verifies the Maple front against that model's measurement "
+            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
             "Account and billing metadata are separate from prompt/response content. "
@@ -2679,9 +2681,6 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "xiaomi",
         # Direct Meta Model API, Standard tier only. No ZDR claim.
         "meta",
-        # OpenRouter as a transport in its own right: prepaid credits only,
-        # no provider-direct key. Models are added as routes are enabled.
-        "openrouter",
     }
 )
 
@@ -2822,7 +2821,7 @@ class NamedDecisionModel(NamedTuple):
     # rate limited, hence a chain rather than one host (measured medians, in
     # order: 353, 522, 941, 1125 ms). A host joins a chain only after it has been
     # measured there, and only if it is fast enough to be the same product:
-    # zev is Fireworks 340-468 ms then Baseten 616 ms; lev is SambaNova 371-450
+    # zev (on GLM 5.2 Fast) was Fireworks 340-468 ms then Baseten 616 ms; lev was SambaNova 371-450
     # ms, Parasail 927 ms, Together 1576 ms. dev is Wafer 1371 ms, DeepInfra
     # 1858 ms, W&B 1987 ms: measured end to end through TrustedRouter's
     # /api/alpha/decide on 2026-09-25, each provider pinned with fallbacks off.
@@ -2840,6 +2839,17 @@ class NamedDecisionModel(NamedTuple):
     # Makora, Scaleway and Cloudflare think by default (about 1,000 output tokens
     # a decision, 5-15x the cost) and were excluded; Gemma 4 31B Turbo scored
     # 84/87.
+    # lev moved to W&B, Parasail, IO Intelligence on 2026-11-28: SambaNova
+    # delisted Llama 3.3 70B (retired 2026-11-26) and Together's leg retired
+    # on 2026-10-22, which left Parasail alone. The same 8 tickets and 29
+    # checks were run that day through /api/alpha/decide, each host pinned
+    # with fallbacks off. W&B, IO Intelligence, Scaleway and Parasail each
+    # scored 58/58 in client-side timing. W&B was fastest or near fastest
+    # with the tightest tail: its host-time median, from the gateway's
+    # request_end records, was 805 ms over 13 joined samples, 853 ms at
+    # most. Parasail had a 3.4 s p90 in one run. Scaleway would raise lev's
+    # price by about 45%; Telnyx (1803 ms) and AkashML (2088 ms) were too
+    # slow, and Tinfoil answered 502 to every call.
     # The rest are pinned to the single host they were measured on. The
     # attested gateway asks for exactly this chain and authorize enforces it,
     # so neither side can widen it alone.
@@ -2859,14 +2869,22 @@ NAMED_DECISION_MODELS: tuple[NamedDecisionModel, ...] = (
     NamedDecisionModel(
         MEV_1_0_MODEL_ID, "TrustedRouter Mev 1.0", "inception/mercury-3", ("inception",)
     ),
+    # GLM 5.3 Fast since 2026-11-25: Baseten, GLM 5.2 Fast's last host, retires
+    # it on 2026-12-24 01:00 UTC and names GLM 5.3 Fast as the successor.
+    # Fireworks and Baseten both serve 5.3 Fast at 5.2 Fast's list price, with
+    # the same 1M window, tools and reasoning, so the name and chain stay.
+    # Fireworks refuses reasoning OFF for 5.3 Fast, so the attested gateway
+    # drives it at "low" effort: 29/29, 8/8 valid, 0.7-1.1 s end to end
+    # through /api/alpha/decide with Fireworks pinned. Baseten answered 529
+    # (overloaded) at any effort that day, so its leg is not yet measured.
     NamedDecisionModel(
-        ZEV_1_0_MODEL_ID, "TrustedRouter Zev 1.0", "z-ai/glm-5.2-fast", ("fireworks", "baseten")
+        ZEV_1_0_MODEL_ID, "TrustedRouter Zev 1.0", "z-ai/glm-5.3-fast", ("fireworks", "baseten")
     ),
     NamedDecisionModel(
         LEV_1_0_MODEL_ID,
         "TrustedRouter Lev 1.0",
         "meta-llama/llama-3.3-70b-instruct",
-        ("sambanova", "parasail", "together"),
+        ("wandb", "parasail", "io-net"),
     ),
     NamedDecisionModel(
         GEV_1_0_MODEL_ID,
@@ -3569,7 +3587,7 @@ SOCRATES_CATALOG_MODEL_ORDER = (
 SOCRATES_1_1_WORKER_MODEL_ORDER = (
     "xiaomi/mimo-v2.5-pro-ultraspeed",
     "minimax/minimax-m3",
-    "z-ai/glm-5.2-fast",
+    "z-ai/glm-5.3-fast",
     "deepseek/deepseek-v4-flash",
 )
 
@@ -3581,7 +3599,7 @@ SOCRATES_1_1_CATALOG_MODEL_ORDER = (
 SOCRATES_2_0_WORKER_MODEL_ORDER = (
     "xiaomi/mimo-v2.5-pro-ultraspeed",
     "minimax/minimax-m3",
-    "z-ai/glm-5.2-fast",
+    "z-ai/glm-5.3-fast",
     DEEPSEEK_V4_PRO_0813_MODEL_ID,
 )
 
@@ -3636,17 +3654,17 @@ ADVISOR_CATALOG_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
         *SYNTH_FRONTIER_1_MODEL_ORDER,
     ),
     ARISTOTLE_1_1_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_1_0_MODEL_ID,
     ),
     ARISTOTLE_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_2_0_MODEL_ID,
     ),
     ARISTOTLE_2_0_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_2_0_MODEL_ID,
     ),
@@ -3690,11 +3708,11 @@ ADVISOR_CATALOG_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
         PROMETHEUS_1_0_MODEL_ID,
     ),
     OPEN_PATCHER_FAST1_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         OPEN_PATCHER_A1_MODEL_ID,
     ),
     OPEN_PATCHER_G1_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         "moonshotai/kimi-k2.7-code",
         PROMETHEUS_1_0_1M_MODEL_ID,
@@ -3710,21 +3728,21 @@ ADVISOR_CATALOG_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
         PROMETHEUS_3_0_MODEL_ID,
     ),
     ATHENA_1_0_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_1_0_MINI_MODEL_ID,
         "moonshotai/kimi-k2.7-code",
         "moonshotai/kimi-k2.6",
     ),
     ATHENA_2_0_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_2_0_MODEL_ID,
         "moonshotai/kimi-k2.7-code",
         "moonshotai/kimi-k2.6",
     ),
     ATHENA_MODEL_ID: (
-        "z-ai/glm-5.2-fast",
+        "z-ai/glm-5.3-fast",
         "z-ai/glm-5.2",
         ZEUS_2_0_MODEL_ID,
         "moonshotai/kimi-k2.7-code",
@@ -3812,7 +3830,7 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
     # The chat models behind the names stay callable under their own ids, tuned
     # the same way: a name is a convenience, not a gate.
     "inception/mercury-3",
-    "z-ai/glm-5.2-fast",
+    "z-ai/glm-5.3-fast",
     "meta-llama/llama-3.3-70b-instruct",
     "google/gemini-3.1-flash-lite",
     "openai/gpt-oss-20b",
@@ -3831,8 +3849,8 @@ NATIVE_DECISION_MODEL_IDS: tuple[str, ...] = (
 NATIVE_DECISION_MODEL_PROVIDERS: dict[str, str] = {
     **{named.id: named.chain[0] for named in NAMED_DECISION_MODELS},
     "inception/mercury-3": "inception",
-    "z-ai/glm-5.2-fast": "fireworks",
-    "meta-llama/llama-3.3-70b-instruct": "sambanova",
+    "z-ai/glm-5.3-fast": "fireworks",
+    "meta-llama/llama-3.3-70b-instruct": "wandb",
     "google/gemini-3.1-flash-lite": "google-ai-studio",
     "openai/gpt-oss-20b": "deepinfra",
     "google/gemma-4-26b-a4b-it": "nextbit",
@@ -4286,6 +4304,16 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
+    "voyage": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Voyage AI",
+        source_url="https://www.voyageai.com/privacy",
+        note=(
+            "Voyage AI Innovations, Inc. owns and operates the service. Its February 20, 2025 "
+            "privacy policy says information from users outside the United States may be "
+            "transferred to and processed in the United States."
+        ),
+    ),
     "reflection": ModelOrigin(
         country=PROVIDER_JURISDICTION_US,
         lab_name="Reflection AI",
@@ -4525,15 +4553,6 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "without naming a headquarters."
         ),
     ),
-    "baidu": ModelOrigin(
-        country=PROVIDER_JURISDICTION_CN,
-        lab_name="Baidu (ERNIE)",
-        source_url="https://www.sec.gov/Archives/edgar/data/1329099/000119312524068527/d584913d20f.htm",
-        note=(
-            "Baidu, Inc.'s Form 20-F gives principal executive offices at Baidu "
-            "Campus, No. 10 Shangdi 10th Street, Haidian District, Beijing, PRC."
-        ),
-    ),
     "tencent": ModelOrigin(
         country=PROVIDER_JURISDICTION_CN,
         lab_name="Tencent (Hunyuan)",
@@ -4610,6 +4629,23 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
             "These are Abliterate's API model names. The origin country and "
             "underlying model creators are not verified; the serving namespace "
             "does not establish where the model weights were built."
+        ),
+    ),
+    "zero-g": ModelOrigin(
+        country=None,
+        lab_name="0G (0GM fine-tunes of Qwen weights)",
+        source_url="https://huggingface.co/0G-AI/0GM-1.0-35B-A3B-0427",
+        note=(
+            "The zero-g ingest assigns this prefix only to 0G's own 0GM ids; "
+            "other models 0G hosts keep their makers' prefixes. The model card "
+            "lists Qwen/Qwen3.6-35B-A3B as the base of these fine-tunes, so "
+            "the weights start at a Chinese lab. 0G's model page credits the "
+            "0G Foundation, a Cayman Islands foundation company, while the "
+            "page footer and the 0g.ai privacy policy name 0G Labs (Zero "
+            "Gravity Labs, Inc., Delaware). With the base weights from one "
+            "country and the fine-tuner's entity split across two others, no "
+            "single creator country is recorded. 0G's serving jurisdiction "
+            "is on the zero-g provider row and is not read as model origin."
         ),
     ),
     "aion-labs": ModelOrigin(
@@ -4793,9 +4829,8 @@ MAKER_PROVIDER_BY_AUTHOR: dict[str, str] = {
 
 # Author prefixes that name no maker: a host's namespace for other labs' weights
 # (cerebras/gpt-oss-120b is OpenAI's model, fal/flux-1-schnell Black Forest
-# Labs', lightning-ai/glm-5.3 Z.ai's; phala/* ids select Phala's hosted tier),
-# and stealth/*, whose maker is unannounced.
-AUTHORS_NAMING_NO_MAKER = frozenset({"cerebras", "fal", "lightning-ai", "phala", "stealth"})
+# Labs', lightning-ai/glm-5.3 Z.ai's; phala/* ids select Phala's hosted tier).
+AUTHORS_NAMING_NO_MAKER = frozenset({"cerebras", "fal", "lightning-ai", "phala"})
 
 
 def maker_provider_slug(model_id: str) -> str | None:

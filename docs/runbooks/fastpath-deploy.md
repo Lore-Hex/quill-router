@@ -614,6 +614,220 @@ The script refuses any value but `0` or `1ms` to `9999ms` before writing the
 unit. The attribute is set only with a pinned release that takes
 `-settle-hedge` ("A flag the unit passes"); `""` leaves it off.
 
+## Starved leases
+
+A shard is starved when a request finds no room under any lease that still
+admits, just after the store refused the shard a top-up for the floor or the
+allowance, that refusal read a headroom outside leases under the
+request's hold, and what the leases hold beyond what they consumed would
+make up the difference. The
+money it needs is split between a lease
+too small for it and the headroom outside leases, so the synchronous path
+answers it the
+lease-headroom 503 (`billing.lease_headroom_unavailable`), and every retry
+meets the same answer until the lease stops admitting: idle ten minutes, which
+any admission that still fits restarts, or an hour old
+(`docs/design/billing-503-reduction-2026-11.md`, option A).
+
+`-starved-leases` says what the owner does (`fastpath/internal/owner/starved.go`):
+
+- `log`, the release default: closes nothing, and writes
+  `fastpath: owner starved shard workspace=... region=... shard=... mode=log
+  leases=N free=F kept=P need=E headroom=H asked=A refused="..." admissions=K`
+  at most once a minute per shard: `free` what the leases would return now,
+  `kept` their allocation less what they consumed (open holds included),
+  `need`
+  the request's estimate and buffer, `headroom` what the refusal read outside
+  leases, `asked` the refused top-up, and `admissions` the starved requests
+  since the shard's last line.
+- `close`: the same line with `mode=close`, and the leases that refused the
+  request for room stop admitting (`Lease.Close`, the transition idleness and
+  age take). Each keeps serving its holds; its next checkpoint returns its
+  free room, and its final one ends it once no hold is open.
+- `off`: neither.
+
+**Before turning it on**, read a week of `log` lines beside the control
+plane's `billing.lease_headroom_unavailable` lines for the same workspace and
+minute. Expect every lease-headroom 503 episode to have starved lines, and
+few starved lines outside one. Starved lines with no 503s are shards where a
+close would move traffic to the synchronous path for nothing worse than a
+lease taken again.
+
+Turning it on, on a node created from the script that reads
+`fastpath-starved-leases` (check: `gcloud compute instances describe NODE
+--zone=ZONE --project=quill-cloud-proxy
+--format='value(metadata.items.startup-script)' | grep -c starved-leases` is
+not 0), with a pinned release that takes the flag
+("Taking a pinned release"): in `infra/fastpath.tf` set
+
+```hcl
+fastpath_starved_leases = "close"
+```
+
+and apply (metadata, in place), then take each node by the unit rewrite, one
+at a time, the other serving, as "The settle log's hedge" does: mark it
+leaving, wait for its leases and the balancer, stop the unit, run
+`sudo google_metadata_script_runner startup`, and read `-starved-leases close`
+back from the running process. A reset is not enough. The way back is `"log"`
+written there and each node taken the same way; `""` leaves the attribute off
+and the release's default holds.
+
+A node keeps the script it was created with (`ignore_changes =
+[metadata_startup_script]`), so one created before the script read
+`fastpath-starved-leases` never passes the flag and runs the release's
+default, `log`: it takes `close` only once replaced ("For each node
+replaced").
+
+## The decide cache's wait
+
+The decide path reads a key's facts and its workspace's credit rows from
+the edge's cache (`gwstate.Cache`). An entry not used for a minute is not
+refreshed, and 15 s later it is stale, so a key whose requests reach a node
+more than about 75 s apart finds it stale every time and passes as
+`cache.key`, as does a key the node has never seen or whose entry Python's
+refusal evicted. `-edge-decide-cache-wait` (0 by default, at most 250ms)
+has such a request wait for the strong read the miss starts anyway, and be
+decided on what it read, rather than pass
+(`docs/design/fast-admission-e2-decide.md` decision 2). The wait is a timer
+of that length (`gwstate.Cache.LookupWithin`), started after the request's
+first look at the cache and cancelled by nothing else, as the lookup has no
+request context. A read seen at or past the wait's deadline, counted from
+before that first look, is never taken. A wait that times out is counted
+when its timer fires, so its time, and `cache_wait_ms_max`, can pass the
+setting slightly. The wait is spent inside the decide path's 1.5 s budget
+from the request's arrival (`DecideBudget`) and never extends it. It adds no read and
+never widens what the edge decides on: the read began after the request
+arrived, or within the facts' 15 s of it, and an eviction during the wait
+discards it. A read slower than the wait passes the request as before.
+
+The decide line counts it (`fastpath edge decide:`): `cache_miss` is the
+period's lookups whose key entry was cold or stale, by why
+(`cold.new`, `cold.evicted`, `cold.displaced`, `cold.negative`,
+`cold.read_failed`, `cold.read_timeout`, `stale.idle`, `stale.unrefreshed`,
+`stale.read_failed`, `stale.read_timeout`); with no wait each of them is a
+`cache.key` pass. `cache_wait` counts the waits by what they came to
+(`filled`, `unfilled`, `timed_out`), `cache_wait_ms_sum` and
+`cache_wait_ms_max` their time. With the wait on, `passed["cache.key"]`
+should fall to about `cache_wait["timed_out"]` plus `cache_wait["unfilled"]`,
+and `answered` rise by part of `cache_wait["filled"]` (a filled request may
+still pass a later gate, such as `key.budget_strict`). The decide shadow's
+line carries `cache_read_timeouts` beside `cache_read_failures`.
+
+Turning it on, one node first:
+
+1. Pin a release that takes `-edge-decide-cache-wait` ("Pinning a
+   release"). The decide line's `cache_miss` reads from then, with the wait
+   still off: a week of it says how many `cache.key` passes the wait could
+   take.
+2. On a node created from the script that reads
+   `fastpath-edge-decide-cache-wait` (17 and later; check: `gcloud compute
+   instances describe NODE --zone=ZONE --project=quill-cloud-proxy
+   --format='value(metadata.items.startup-script)' | grep -c
+   decide-cache-wait` is not 0), set it for that node alone: in
+   `infra/fastpath.tf`, the node's `for_each` entry takes
+   `cache_wait = "100ms"`, every other entry keeps `cache_wait = ""`, and
+   `fastpath_edge_decide_cache_wait` stays `""`.
+   `tests/test_fastpath_edge_decide_cache_wait.py` holds the value to the
+   script's rule, to a node from 17 on and to the decide path being on.
+   Apply: the plan is one change, that node's metadata, in place. Then take
+   the node by the unit rewrite, the other nodes serving:
+   1. Mark it leaving: `sudo systemctl kill -s USR1 fastpath`.
+   2. Wait for its leases (`fastpathctl node` exits 0, "For each node
+      replaced" step 3) and for the balancer: `UNHEALTHY` for it in
+      `gcloud compute backend-services get-health tr-fastpath-edge-backend --global`,
+      then the authorize route's 24 s ("Turning the edge on").
+   3. Stop the unit: `sudo systemctl stop fastpath`.
+   4. Run the startup script again, which writes and starts the unit with
+      the flag: `sudo google_metadata_script_runner startup`.
+   5. Read `-edge-decide-cache-wait 100ms` back from the running process
+      (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`),
+      and check `fastpathctl node` says it serves again.
+
+   A reset is not enough: systemd starts the unit from disk with its old
+   arguments before the script runs. For every node at once, set
+   `fastpath_edge_decide_cache_wait = "100ms"` instead and take each node
+   the same way, one at a time.
+3. Over an hour, compare the node's `passed["cache.key"]` share of its
+   authorizes with the other node's, and check `cache_wait_ms_max` (about
+   the wait; a little over it is the timer starting after the first look,
+   above, while well over it is not), `slow` (no new `at_edge.decide`) and
+   `unavailable`.
+
+Turning it off. A node's own `cache_wait` comes after the fleet value in
+its metadata and takes its place, so `fastpath_edge_decide_cache_wait`
+alone turns nothing off where a node carries one: with the fleet value
+`"0"` or `""`, a node whose `cache_wait` is `"100ms"` still carries
+`100ms`. Either:
+
+- **The values.** In `infra/fastpath.tf`, `cache_wait = ""` (or
+  `cache_wait = "0"`) in every node's `for_each` entry, and
+  `fastpath_edge_decide_cache_wait = ""` (or
+  `fastpath_edge_decide_cache_wait = "0"`) if it was set. Apply, and take
+  each node that carried a wait by the unit rewrite of step 2, one at a
+  time, the other nodes serving. Read back from its process that
+  `-edge-decide-cache-wait` is gone, or reads `0`.
+- **The release before it.** Pin the release before #2903 ("Taking a
+  pinned release") only with the attribute absent on every node: every
+  node's `cache_wait` and `fastpath_edge_decide_cache_wait` `""`, never
+  `"0"`. `"0"` still passes `-edge-decide-cache-wait 0`, a flag that release
+  does not take, and its unit then stops before either role starts ("A flag
+  the unit passes"). Each node takes the pin by a reset whose script run
+  writes the unit, so it writes none of the flag once the attribute is
+  absent.
+
+The script refuses any value but `0` or `1ms` to `250ms`, and the attribute
+without `fastpath-edge-decide` `"true"`, before writing the unit.
+
+## The front door's publish wait and its minute line
+
+A settle's full record goes to the record topic, and the front door waits
+for its acknowledgement before it sends the settle to the owner or the
+drain log (`docs/design/fast-admission-and-batched-settlement.md` §4.9).
+Until the release that added `PublishMax`, that wait was 0.25 s: a publish
+acknowledged later answered the settle `failed`, though the publish had
+succeeded, and the control plane logged `fastpath pilot terminal undecided,
+left to the drain ... why=settle: failed`. An async settle was then finished
+by the drain; a settle on the synchronous fallback answered 503
+(`async_settle.unavailable reason=finish_unconfirmed`), which pages as
+"TR Gateway: billing path 5xx". It happened whenever the record topic's p99
+publish latency passed 0.25 s, for minutes at a time, while the owners
+answered terminals in milliseconds.
+
+Since that release a publish may take up to 0.7 s, inside the same 1.2 s
+answer budget and the control plane's unchanged 1.5 s
+(`docs/design/fast-admission-pilot.md`). Past 0.25 s it takes the peer's
+wait, then part of the owner's; a call left less than its wait that does not
+answer is no evidence for a withdrawal or a revocation, and its terminal is
+appended to the drain log with the cause `budget`.
+
+Each node writes the front door's line once a minute, beside the owner's:
+
+```
+fastpath front door: published=N publish_max_ms=N published_late=N calls_short=N failed_publish_timeout=N failed_publish_error=N failed_gone=N failed_owner=N failed_append=N failed_disposition=N
+```
+
+`published` counts settles whose full record was acknowledged,
+`publish_max_ms` the longest wait for one, and `published_late` those past
+0.25 s, each a settle the release before answered `failed`. `calls_short`
+counts calls to owners and peers left less than their wait that did not
+answer. The `failed_*` fields are the terminals answered `failed`, by why: a
+publish not acknowledged within 0.7 s (`publish_timeout`) or failed
+(`publish_error`), the control plane's request ended first (`gone`), the
+owner's own `failed` (`owner`), the drain log append failed (`append`), or a
+refused append's disposition read failed (`disposition`). So the next
+`why=settle: failed` names its cause in the node's journal:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath front door:"' \
+  --project=quill-cloud-proxy --freshness=30m --limit=20 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+`failed_publish_timeout` climbing with `publish_max_ms` near 700 means the
+record topic is slower than any wait the budget allows; compare its
+`topic_send_request_latencies`. There is no flag: going back to the 0.25 s
+wait is pinning the release before it ("Pinning a release").
+
 ## The money settings: required tier, allowance and floor
 
 `docs/design/fast-admission-widening.md`, (b) and step WS0 of section
@@ -621,12 +835,16 @@ unit. The attribute is set only with a pinned release that takes
 last two in microdollars, and the startup script passes each only when
 the instance's metadata names it: `fastpath-required-tier`,
 `fastpath-allowance`, `fastpath-floor`. With none of them a node runs
-the release's defaults, today's values: tier 1, the allowance `1 << 50`,
-no floor. The script refuses a value the release would refuse (the tier
+the release's defaults: tier 1, the allowance `1 << 50`, no floor, which
+is why no attribute is removed to go back (the end of this section). The
+script refuses a value the release would refuse (the tier
 0 to 3; the allowance 10000000 to 1125899906842624; the floor 0 or
 1000000 to 1125899906842624), so the unit keeps what it had. The design's
-values are tier 3, an allowance of 1000000000 ($1,000) and a floor of
-20000000 ($20). In this order, each step done before the next starts:
+values at WS0 were tier 3, an allowance of 1000000000 ($1,000) and a floor
+of 20000000 ($20), and the steps below are WS0's, with those values. The
+tier is 1 since 2026-11-13 ("Lowering the required tier") and the floor
+2000000 ($2) since 2026-11-20 ("Lowering the floor"). In this order, each
+step done before the next starts:
 
 1. **The release and the script.** A release that takes `-allowance` and
    `-floor` is pinned and every node runs it ("Taking a pinned release");
@@ -694,8 +912,12 @@ values are tier 3, an allowance of 1000000000 ($1,000) and a floor of
    may still be made at today's values, so WS0's gate (section 8.2 of the
    design) counts from the last node's restart.
 
-The way back is the attributes removed and each node taken the same way,
-which returns it to today's values.
+The way back is each value written back as it was before the change and
+each node taken the same way, never an attribute removed: a node without
+`fastpath-floor` runs with no floor at all, and one without
+`fastpath-allowance` with the release's `1 << 50`, which bounds nothing.
+(When this section was written the nodes ran the release's defaults, so
+removing the three was the way back to them. It is not since.)
 
 ## Lowering the required tier: the lower tiers' allowances
 
@@ -723,7 +945,8 @@ Tier 0 never takes a lease. In this order, each step done before the next:
    script stops at the download. On each new node, read the running arguments
    back (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`);
    they must end in
-   `-required-tier 1 -allowance 1000000000 -floor 20000000 -allowance-tier2 250000000 -allowance-tier1 100000000 -fleet-audit`.
+   `-required-tier 1 -allowance 1000000000 -floor 2000000 -allowance-tier2 250000000 -allowance-tier1 100000000 -fleet-audit`
+   (`-floor 20000000` until the floor was lowered on 2026-11-20, below).
    Then run the infrastructure apply once more so the edge instance groups
    list them, and wait for `HEALTHY` in
    `gcloud compute backend-services get-health tr-fastpath-edge-backend --global`.
@@ -736,7 +959,7 @@ Tier 0 never takes a lease. In this order, each step done before the next:
    workspace reads as refused (`RefusedTierAllowance`):
 
    ```bash
-   /opt/fastpath/fastpathctl -database $DB ready $WS -required-tier 1 -floor 20000000 -allowance-tier2 250000000 -allowance-tier1 100000000
+   /opt/fastpath/fastpathctl -database $DB ready $WS -required-tier 1 -floor 2000000 -allowance-tier2 250000000 -allowance-tier1 100000000
    ```
 
 4. **Only then the enabler.** A separate change lowers
@@ -747,6 +970,148 @@ Tier 0 never takes a lease. In this order, each step done before the next:
 
 The way back is the required tier at 3 again (the lower allowances are then
 not read), taken by each node the same way, and the enabler's tier first.
+
+## Lowering the floor
+
+`docs/design/fast-admission-widening.md` (b), amended 2026-11-20. The floor
+is the headroom a grant leaves outside leases for the same workspace's
+synchronous requests. It is not a fraud control: the required tier and the
+allowances are. A grant is all or nothing, refused (`RefusedFloor`) unless
+the workspace's headroom is at least the floor plus the lease asked, and an
+ask is about a minute of the shard's spend, at least $0.01 and at most $10.
+At $20 no balance under about $20 was ever leased. Since 2026-11-20 the
+floor is $2, 2000000. It needs no release: the pinned release takes
+`-floor` and nodes 15 and 16 ran the script that reads `fastpath-floor`, as
+every node since does.
+In this order, each step done before the next:
+
+1. **The value.** One change in `infra/fastpath.tf` sets
+   `fastpath_floor = "2000000"`. `tests/test_fastpath_money_settings.py`
+   holds it to the catalog: the largest ordinary hold's output (16,384
+   tokens at the highest credit rate, about $1.30 on 2026-11-20) fits under
+   it once. The infrastructure apply changes the instances' metadata only:
+   no node restarts, and each keeps the arguments its unit started with.
+   The same change writes the value to
+   `TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO` in
+   `scripts/deploy/rollout.sh`, which holds the authorize 503 for headroom
+   in leases to the floor (below);
+   `tests/test_fastpath_lease_headroom_floor.py` fails until the two are
+   equal. The control plane takes it at its next deploy, and either one
+   running ahead of the other is safe: it decides only which refusal a
+   request already refused is answered.
+2. **Each node, one at a time, the other serving**, as the money settings'
+   step 5 says: mark it leaving, wait for its leases and the balancer, stop
+   the unit, run `sudo google_metadata_script_runner startup`, and read
+   the running arguments from the process
+   (`tr '\0' ' ' < /proc/$(systemctl show -p MainPID --value fastpath)/cmdline`).
+   They must end in
+
+   ```
+   -required-tier 1 -allowance 1000000000 -floor 2000000 -allowance-tier2 250000000 -allowance-tier1 100000000 -fleet-audit
+   ```
+
+   before the next node is touched. Until both nodes are taken a grant is
+   made at whichever floor its owner runs, $20 or $2, which is safe either
+   way.
+3. **Readiness at the new floor**, for a workspace about to join, from a
+   node:
+
+   ```bash
+   /opt/fastpath/fastpathctl -database $DB ready $WS -required-tier 1 -floor 2000000 -allowance-tier2 250000000 -allowance-tier1 100000000
+   ```
+
+   `ready` takes the floor it is given, not the nodes': at `-floor 20000000`
+   it reports a workspace under $20 as refused that the nodes now lease.
+4. **Only then the enabler's balances.** A separate change lowers
+   `TR_FASTPATH_ENABLER_ENABLE_BALANCE_MICRO` and
+   `TR_FASTPATH_ENABLER_DISABLE_BALANCE_MICRO` in
+   `scripts/deploy/fastpath_enabler_job.sh`: the join balance to the floor
+   and a dollar ($3), the leave balance to the floor ($2), which removes
+   the band under the floor where a workspace that is on can never lease.
+   A lease is still not promised just above the floor: the floor plus the
+   whole amount asked must fit in the headroom, which reservations lower.
+   `tests/test_fastpath_enabler_deploy.py` holds both to the nodes' floor:
+   the join balance at least a dollar above it, the leave balance no lower
+   than it. Lowered before the nodes, the enabler would turn on workspaces
+   every grant still refuses, which costs each of their requests a
+   front door hop. The same change raises `TR_FASTPATH_ENABLER_MAX_RANK`
+   past the workspaces that become eligible: the rank is by lifetime
+   usage, and a rank short of them leaves the smaller ones out and, past
+   its margin, turns off workspaces already on. Read the enabler's next
+   report: a run enables up to 500, so the first run after the deploy
+   should turn on every eligible workspace (a dry run on 2026-11-20
+   counted 114 to enable). That report's `enabled` is counted before its
+   writes, so it still shows the old figure: read `writes.enabled` there,
+   or `eligible` equal to `enabled` in the run after it, with nothing
+   under `would_disable` for `rank`.
+   Workspaces whose trust watermark is stale that run are counted
+   `frozen` and join at a later one.
+
+What to watch once the enabler's balances are down: the authorize 503s for
+headroom in leases (`trustedrouter_gateway_lease_headroom_503`,
+`docs/spanner-reliability.md`), the edge's `owner.busy` passes
+(`fastpath-edge-decide.md`), and the enabler's report (`eligible`,
+`would_enable`, `excluded.balance`). A synchronous hold above the headroom
+a grant left, while leases hold the rest, is answered that 503 with
+`Retry-After: 1`. A lease gives its unused allocation back only once it
+stops admitting (ten minutes idle, an hour old, or its workspace off), so
+the 503 can outlast the enclave's authorize retries and reach the client,
+which may retry it.
+
+The floor is also what gives a stale lease time to close before a balance
+runs out, and with a $2 floor a fast spender can reach the bottom first
+(2026-11-21: 13 requests of one workspace answered the 503 over three
+minutes, until it bought credit). So the 503 is answered only while the
+workspace's headroom, counting what its leases hold, is at least the floor
+(`TR_FASTPATH_LEASE_HEADROOM_503_FLOOR_MICRO` in `rollout.sh`). Under it no
+lease is topped up, a retry cannot help, and the answer is the
+insufficient-credits 402, as with the 503 off. Each such 402 has a line
+beside its `billing.insufficient_credits` one, which counts them and
+carries the amounts read together (the headroom outside leases, what the
+leases hold, and the floor their sum is under):
+
+```
+INFO trusted_router.routes.internal.gateway billing.lease_under_floor_402 workspace_id=WS key_id=K request_id=R reserved_microdollars=N estimated_microdollars=N available_microdollars=N lease_held_microdollars=N floor_microdollars=2000000
+```
+
+A workspace answered the 503 for minutes with its balance under the floor
+means that setting is 0 or the control plane predates it. Setting it to 0
+answers every such refusal the 503 again.
+
+To take the first run's enables back, the enabler is no help: for a
+changed fact it disables at most the larger of 20 and a tenth of the
+enabled set in a run, and past that it disables none and alerts. So:
+`fastpathctl enabler pause`, then `fastpathctl disable WS` for each
+workspace on that run's own log line,
+
+```
+INFO trusted_router.fastpath_enabler fastpath_enabler.list enable=WS,WS,...
+```
+
+which names every workspace the run set out to enable. The same run's
+`fastpath_enabler.report` line counts under `writes` how many of them it
+did enable; one it did not is only held by the `disable`. Each `disable`
+revokes the workspace's leases and holds it, reason `operator`, so the
+enabler leaves it off; once the enabler is resumed, `fastpathctl release
+WS` hands one back.
+
+The way back, in this order. First `fastpathctl enabler pause`, so the
+enabler writes nothing while its balances move. Then the enabler's
+`TR_FASTPATH_ENABLER_DISABLE_BALANCE_MICRO` and
+`TR_FASTPATH_ENABLER_ENABLE_BALANCE_MICRO` back up, the leave balance in
+steps: a run that finds more workspaces to disable for their balance than
+its guard allows (the larger of 20 and a tenth of the enabled set) disables
+none of them and alerts `fastpath_enabler_mass_disable`, so raise the line
+far enough for at most that many each run, resume, and repeat. Only then
+`fastpath_floor = "20000000"` written out again in `infra/fastpath.tf`, by
+reverting the change that lowered it (the tests that hold the enabler's
+balances to the floor go back with it: at $20 the leave balance cannot be
+both at the floor and under the least auto-refill threshold), and each
+node taken as in step 2. Never the attribute removed: a node without
+`fastpath-floor` runs with no floor at all. Raising the floor alone is
+safe for money at any time, since a higher floor only refuses more grants,
+and costs each affected request a front door hop until the enabler's
+balances follow.
 
 ## Streams on the lease: the release order
 

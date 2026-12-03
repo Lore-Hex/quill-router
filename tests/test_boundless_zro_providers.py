@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from scripts.pricing.providers import boundless, zro
+from tests.provider_holds import row_taken_down_by_refresh
 
 
 def boundless_product(native="mimo-v2.6-pro"):
@@ -292,7 +293,7 @@ def _manifest_rows(slug: str) -> list[dict]:
     return [row for row in rows if isinstance(row, dict)]
 
 
-def _published_route_disagreements(module, endpoints, rows) -> list[str]:
+def _published_route_disagreements(module, endpoints, rows, *, settlement_only=False) -> list[str]:
     """The prepaid routes a discovered provider publishes, against its manifest.
 
     The hourly refresh withholds (canary failure) or delists (two fresh API
@@ -301,7 +302,12 @@ def _published_route_disagreements(module, endpoints, rows) -> list[str]:
     live model: every published route is a routable manifest row, served by
     that row's upstream ID, billed in Credits with a cached-input rate, and
     no withheld or retired row is ever published. At least one route must be
-    published, so the check cannot pass vacuously."""
+    published, so the check cannot pass vacuously.
+
+    `settlement_only` endpoints are a provider-held provider's retained
+    tariffs, never routed. They are built from the snapshot the refresh wrote
+    before its unserved-route step ran, so a row that step has just held still
+    has its tariff there; a row unroutable for any other reason must not."""
     slug = module.SLUG
     by_id = {row["id"]: row for row in rows if isinstance(row.get("id"), str)}
     published = [e for e in endpoints if e.provider == slug]
@@ -313,7 +319,7 @@ def _published_route_disagreements(module, endpoints, rows) -> list[str]:
         if row is None:
             problems.append(f"{slug}: {e.model_id} published without a manifest row")
             continue
-        if row.get("routable") is False:
+        if row.get("routable") is False and not (settlement_only and row_taken_down_by_refresh(row)):
             problems.append(f"{slug}: {e.model_id} published while {row.get('routable_reason')}")
         if e.upstream_id != row.get("upstream_id"):
             problems.append(f"{slug}: {e.model_id} upstream {e.upstream_id} != manifest {row.get('upstream_id')}")
@@ -345,8 +351,17 @@ def test_published_route_check_follows_the_manifest():
     assert not _published_route_disagreements(zro, both, rows)
     retired = [rows[0], dict(rows[1], routable=False, routable_reason="provider-retired")]
     assert not _published_route_disagreements(zro, both[:1], retired)
-    # A retired route that is still published.
+    # A retired route that is still published, as a route or a retained tariff.
     assert _published_route_disagreements(zro, both, retired)
+    assert _published_route_disagreements(zro, both, retired, settlement_only=True)
+    # A route the refresh has just held as unserved: never published as a
+    # route; its retained settlement tariff is still in that refresh's snapshot.
+    held_unserved = [rows[0], dict(
+        rows[1], routable=False, routable_reason="provider-route-unserved",
+        unserved_held_at="2026-11-26T07:32:00Z",
+    )]
+    assert _published_route_disagreements(zro, both, held_unserved)
+    assert not _published_route_disagreements(zro, both, held_unserved, settlement_only=True)
     # Nothing published at all.
     assert _published_route_disagreements(zro, [], rows)
     # A route with no manifest row, a different upstream, a prefixed upstream,
@@ -391,11 +406,16 @@ def test_registration_and_published_pricing(client):
             # tariffs must still agree with the manifest.
             assert not endpoints
             held = [e for key, e in HELD_PREPAID_SETTLEMENT_ENDPOINTS.items() if key.endswith(f"@{slug}/prepaid")]
-            assert not _published_route_disagreements(module, held, _manifest_rows(slug))
+            assert not _published_route_disagreements(
+                module, held, _manifest_rows(slug), settlement_only=True,
+            )
         else:
             assert not _published_route_disagreements(module, endpoints, _manifest_rows(slug))
         page = client.get(f"/providers/{slug}")
-        assert page.status_code == 200 and "Cached" in page.text
+        assert page.status_code == 200
+        # The model table (with its "Cached input" column) shows only when the
+        # provider serves models; a held provider's page has none to list.
+        assert ("Cached" in page.text) == bool(endpoints)
         assert all(e.model_id in page.text for e in endpoints)
         assert not PROVIDERS[slug].provider_e2ee
     assert not PROVIDERS["boundless"].provider_zero_data_retention
@@ -490,3 +510,79 @@ def test_boundless_abliterated_legacy_id_never_becomes_the_inference_target(list
     else:
         assert sku not in prices
         assert rows[sku]["routable"] is False
+
+
+GPT_OSS_120B = "openai/gpt-oss-120b"
+# A healthy Boundless route outside the 2026-11-26 retirement, so it stays served.
+BOUNDLESS_CONTROL = "deepseek/deepseek-v4.1-flash-1017"
+
+
+def test_boundless_gpt_oss_120b_is_held_while_the_provider_rejects_it():
+    # Since 2026-11-22 every configured-route probe fails with HTTP 400 code 404
+    # (Sentry QUILL-ROUTER-J1) although Boundless's public catalog still lists
+    # this exact id as serving. Only this route is held; the others serve.
+    from tests import catalog_vehicles
+
+    assert boundless._OPERATOR_HOLD_REASONS == {GPT_OSS_120B: "provider-access-unavailable"}
+    rows = {row["id"]: row for row in _manifest_rows("boundless")}
+    # The upstream id is the catalog id verbatim: no mapping drift to fix.
+    assert rows[GPT_OSS_120B]["upstream_id"] == GPT_OSS_120B
+    assert rows[GPT_OSS_120B]["routable"] is False
+    assert rows[GPT_OSS_120B]["routable_reason"] == "provider-access-unavailable"
+    # The control serves, unless the refresh itself holds it as unserved.
+    control_held = row_taken_down_by_refresh(rows[BOUNDLESS_CONTROL])
+    assert rows[BOUNDLESS_CONTROL].get("routable") is not False or control_held
+    built = catalog_vehicles.registry_endpoints()
+    assert f"{GPT_OSS_120B}@boundless/prepaid" not in built
+    assert f"{BOUNDLESS_CONTROL}@boundless/prepaid" in built or control_held
+
+
+def test_boundless_gpt_oss_hold_survives_refresh_canary_and_price_index(monkeypatch, tmp_path):
+    # Neither a fresh serving listing with a price nor a passing canary may
+    # re-admit the route, and its price stays out of the index: only deleting
+    # the hold entry does.
+    from scripts.pricing import refresh
+
+    manifest = tmp_path / "boundless.json"
+    committed = {row["id"]: row for row in _manifest_rows("boundless")}
+    models = [dict(committed[model_id]) for model_id in (GPT_OSS_120B, BOUNDLESS_CONTROL)]
+    for row in models:
+        row["routable"] = True
+        row.pop("routable_reason", None)
+    manifest.write_text(json.dumps({"provider": "boundless", "models": models}))
+    catalog = {"data": [
+        {"id": model_id, "context_length": 131072, "pricing": {"input": .435, "output": .87}}
+        for model_id in (GPT_OSS_120B, BOUNDLESS_CONTROL)
+    ]}
+    monkeypatch.setattr(boundless, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(boundless, "_DISCOVERED_ROWS", {})
+    monkeypatch.setattr(boundless, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setenv("BOUNDLESS_API_KEY", "fake-key")
+    monkeypatch.setattr(boundless, "fetch_json", lambda *_a, **_kw: catalog)
+    monkeypatch.setattr(boundless, "fetch_html", lambda *_a, **_kw: boundless_html(
+        boundless_product(GPT_OSS_120B), boundless_product(BOUNDLESS_CONTROL)))
+    monkeypatch.setattr(boundless, "models_requiring_canary",
+                        lambda *_a, **_kw: frozenset({GPT_OSS_120B, BOUNDLESS_CONTROL}))
+    monkeypatch.setattr(boundless, "probe_openai_chat", lambda **_kw: True)
+
+    result = boundless.fetch()
+    assert boundless._DISCOVERED_ROWS[GPT_OSS_120B]["routable"] is True
+    assert GPT_OSS_120B in result.prices
+    assert result.price_index_model_ids == frozenset({BOUNDLESS_CONTROL})
+    boundless.write_provider_manifest(result)
+
+    by_id = {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
+    assert by_id[GPT_OSS_120B]["routable"] is False
+    assert by_id[GPT_OSS_120B]["routable_reason"] == "provider-access-unavailable"
+    assert by_id[GPT_OSS_120B]["upstream_id"] == GPT_OSS_120B
+    assert "routable_reason" not in by_id[BOUNDLESS_CONTROL]
+    # The hourly refresh keeps held rows out of snapshot endpoints (#2777).
+    assert GPT_OSS_120B in refresh._manifest_held_routes()["boundless"]
+
+
+def test_boundless_gpt_oss_120b_is_out_of_the_committed_snapshot():
+    snapshot = json.loads((_MANIFEST_DIR.parent / "openrouter_snapshot.json").read_text(encoding="utf-8"))
+    model = next(model for model in snapshot["models"] if model["id"] == GPT_OSS_120B)
+    providers = {e.get("tr_provider_slug") for e in model["endpoints"]}
+    assert "boundless" not in providers
+    assert providers  # Other hosts still serve it.

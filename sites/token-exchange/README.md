@@ -186,8 +186,9 @@ The separate card panel below uses the authoritative discounted quote and fixed
 
 The call wizard never submits contact fields to TrustedRouter or writes request data to browser storage. Card checkout submits only grade, lots and explicit terms acceptance.
 Only step, unit, grade and the allowlisted facility ID are written to page history. Contact details and the
-request summary go directly to Calendly's iframe/link prefill, without its widget
-script. Without JavaScript, the offer, editable model/provider text fields and
+request summary go directly to Calendly only when the visitor continues to scheduling;
+opening or reloading a step URL does not load the iframe. The embed uses Calendly's
+default cookie banner settings and no widget script. Without JavaScript, the offer, editable model/provider text fields and
 direct booking link remain available; the start month is optional. With JavaScript,
 it defaults to next month in local time and remains editable. At 1000 px and below, CSS
 places the wizard before the brand panel; the DOM retains the introduction and
@@ -701,6 +702,23 @@ references via the build step; invalidate the CDN only if an urgent correction
 requires it.
 
 ## Rollback and Content Rules
+
+For New York's branded 404, publish the built `assets/nyte-v2/not-found.css`
+first with the normal asset cache policy, then publish the built `404.html`
+as **`new-york/404.html`** with `Content-Type: text/html; charset=utf-8` and
+**`Cache-Control: private,no-store,max-age=0`**. The two markets share a CDN
+backend: a cacheable error body served on a missing New York URL can otherwise
+be served on the same path on the global host. Use the generation preconditions
+above. Do not publish either root `404` alias or
+set an error document on the shared bucket. The Terraform rule belongs only
+to the serving New York matcher. Include `[nyte-404-only]` in the squash
+merge title for a 404 routing release: the apply workflow rejects any other
+resource write or URL map change in its saved plan. Verify shallow and nested
+missing paths with GET (status 404, branded HTML, noindex), known paths with
+200, and an unchanged missing response on the global market. For the cache
+check, GET one fresh identical missing path on New York, global, then New York;
+use a second fresh path in reverse order. All six responses must be 404, with
+the branded, non-cacheable HTML only on New York.
 
 Rebuild a prior reviewed revision and sync its assets for content rollback.
 For routing rollback, remove only `exchange-*` matchers/host rules from a fresh

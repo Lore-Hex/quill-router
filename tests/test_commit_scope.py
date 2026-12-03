@@ -147,7 +147,7 @@ def needs(outputs: dict[str, str] | None = None, **results: str) -> dict[str, di
     """The summary job's NEEDS. The scope job's flags default to `true`, so
     only the data-only rule can excuse a skip unless a test sets one."""
     base: dict[str, dict[str, object]] = {name: {"result": "success"} for name in
-                                          ("lint", "production-import", "test", "test-post-cutover", "browser",
+                                          ("lint", "production-import", "test", "test-post-cutover", "browser", "browser-post-cutover",
                                            *SKIPPED_FOR_DATA_ONLY)}
     base["scope"] = {"result": "success",
                      "outputs": {"data_only": "false", **dict.fromkeys(PATH_FLAGS, "true"), **(outputs or {})}}
@@ -182,6 +182,18 @@ def test_the_post_cutover_suite_reads_the_data_and_skips_only_on_its_flag() -> N
     assert "test-post-cutover" not in SKIPPED_FOR_DATA_ONLY
     assert summarize(needs(test_post_cutover="skipped"), "true") == ["test-post-cutover: skipped"]
     assert summarize(needs({"run_post_cutover": "false"}, test_post_cutover="skipped"), "false") == []
+
+
+def test_base_ci_may_skip_only_when_the_skips_do_not_rest_on_a_running_base() -> None:
+    # base-ci waits for the base's own push run when the scope job took the
+    # data-only skips before it concluded (base_pending). Its skip is a
+    # failure then: the induction the skips rely on was never checked.
+    assert summarize(needs({"base_pending": "false"}, base_ci="skipped"), "true") == []
+    assert summarize(needs(base_ci="skipped"), "true") == []  # an older scope job sets no flag
+    assert summarize(needs({"base_pending": "true"}, base_ci="skipped"), "true") == ["base-ci: skipped"]
+    assert summarize(needs({"base_pending": "true"}, base_ci="success"), "true") == []
+    for result in ("failure", "cancelled", None):
+        assert summarize(needs({"base_pending": "true"}, base_ci=result), "true") == [f"base-ci: {result}"]
 
 
 @pytest.mark.parametrize("result", ["failure", "cancelled", "skipped", None])

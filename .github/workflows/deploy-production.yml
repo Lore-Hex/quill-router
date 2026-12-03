@@ -16,6 +16,9 @@ on:
       track_main:
         type: boolean
         default: false
+      emergency_incident:
+        type: string
+        default: ""
 
 # Active production work is never interrupted. Retain prepared runs even when
 # preparation finishes out of commit order; admission selects a green successor.
@@ -70,6 +73,7 @@ jobs:
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       image: ${{ steps.verify.outputs.image }}
+      source: ${{ steps.verify.outputs.source }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Verify prepared immutable release identity
@@ -77,8 +81,14 @@ jobs:
         env:
           PREPARED_SHA: ${{ inputs.sha }}
           PREPARED_IMAGE: ${{ inputs.image }}
+          EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          if [ -n "${EMERGENCY_INCIDENT:-}" ]; then
+            python3 -m scripts.deploy.release_train incident-preflight
+            exit 0
+          fi
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || exit 1
           [[ "$(git rev-parse --short HEAD)" == "$PREPARED_SHA" ]] || exit 1
           [[ "$PREPARED_IMAGE" =~ ^us-central1-docker.pkg.dev/quill-cloud-proxy/trusted-router/trusted-router@sha256:[a-f0-9]{64}$ ]] || exit 1
@@ -106,7 +116,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          sparse-checkout: scripts/deploy/superseded_deploy.py
+          sparse-checkout: |
+            scripts/deploy/superseded_deploy.py
+            scripts/deploy/release_train.py
           sparse-checkout-cone-mode: false
       - name: Confirm this release is still eligible on main
         id: current
@@ -118,6 +130,11 @@ jobs:
             exit 0
           fi
           latest_sha="$(python3 scripts/deploy/superseded_deploy.py --mode main-head --repo "${GITHUB_REPOSITORY}")"
+          if python3 -m scripts.deploy.release_train yield-to-incident --head "$latest_sha"; then
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Yielding before cloud admission to a verified, queued incident promotion."
+            exit 0
+          fi
           if [ "${latest_sha}" = "${GITHUB_SHA}" ]; then
             echo "proceed=true" >> "$GITHUB_OUTPUT"
             echo "${GITHUB_SHA} is still current main"
@@ -150,11 +167,11 @@ jobs:
       TR_DEPLOY_MUTEX_CREATED_AT: ${{ steps.acquire_mutex.outputs.TR_DEPLOY_MUTEX_CREATED_AT }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:
@@ -180,11 +197,17 @@ jobs:
       proceed: ${{ steps.train.outputs.proceed }}
     env:
       GH_TOKEN: ${{ github.token }}
-      PREPARED_TAG: ${{ inputs.sha }}
-      PREPARED_IMAGE: ${{ inputs.image }}
+      PREPARED_TAG: ${{ needs.build-image.outputs.sha }}
+      PREPARED_IMAGE: ${{ needs.build-image.outputs.image }}
+      EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
+      INCIDENT_SOURCE: ${{ needs.build-image.outputs.source }}
       TR_TRAIN_HOTFIX: ${{ inputs.hotfix == true }}
+      TR_TRAIN_LOCAL_ANCESTRY: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none
       - name: Freeze newest compatible prepared green release
         id: train
         run: python3 -m scripts.deploy.release_train select
@@ -216,11 +239,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select-release.outputs.commit }}
-      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: No region still carries an earlier rollout's drain tag
         run: bash scripts/deploy/confirm_regions_ready.sh us-central1 europe-west4 us-east4 southamerica-east1
 
@@ -232,17 +255,19 @@ jobs:
     needs: [gate-on-ci, admit-cloud, select-release]
     if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' }}
     runs-on: ubuntu-latest
+    env:
+      TR_BATCH_SCHEMA_CHECKS: "true"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select-release.outputs.commit }}
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Install migration runtime
         run: uv sync --frozen --no-dev
       - name: Apply idempotent Spanner schema prerequisites
@@ -280,12 +305,18 @@ jobs:
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/migrate_receipt_key_versions.sh
       - name: Backfill legacy receipt attestation version projections
+        # Normally one empty page in seconds. On 2026-11-24 a run's first page
+        # read never returned and this step held the deploy lease for hours.
+        # The command now bounds each page read (30 s) and itself (600 s, then
+        # exit 3 with the resume cursor); the step timeout is the backstop.
+        # Each page commits on its own, so a rerun resumes where this stopped.
+        timeout-minutes: 15
         env:
           TR_STORAGE_BACKEND: spanner-clickhouse
           TR_GCP_PROJECT_ID: quill-cloud-proxy
           TR_SPANNER_INSTANCE_ID: trusted-router-nam6
           TR_SPANNER_DATABASE_ID: trusted-router
-        run: uv run python -m trusted_router.receipt_key_backfill_cli
+        run: uv run python -m trusted_router.receipt_key_backfill_cli --deadline-seconds 600
       - name: Apply bounded generation-record schema
         run: scripts/deploy/migrate_generation_records.sh --apply
       - name: Apply provider analytics outbox schema
@@ -330,6 +361,28 @@ jobs:
           SPANNER_INSTANCE_ID: trusted-router-nam6
           SPANNER_DATABASE_ID: trusted-router
         run: scripts/deploy/migrate_clickhouse_node_role.sh
+
+  sync-public-snapshots:
+    # The snapshot worker needs the migrated schema, not the API rollout.
+    # Start beside the primary after admission; finalize joins both branches.
+    needs: [admit-cloud, select-release, confirm-regions-ready, confirm-still-on-main]
+    if: ${{ github.repository == 'Lore-Hex/quill-router' && needs.select-release.outputs.proceed == 'true' && needs.confirm-still-on-main.outputs.on_main == 'true' }}
+    runs-on: ubuntu-latest
+    env:
+      TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
+      TR_DEPLOY_MUTEX_CLOUD: gcp
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Verify production cloud reservation before snapshot publication
+        run: bash scripts/deploy/deploy_mutex.sh assert
       - name: Sync shared public analytics snapshots
         id: snapshot-sync
         # Publishing the public snapshot builder MUST NOT gate the control
@@ -377,11 +430,11 @@ jobs:
         with:
           ref: ${{ needs.select-release.outputs.commit }}
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Validate required SES credentials
         run: |
           set -euo pipefail
@@ -416,6 +469,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_COMMIT: ${{ needs.select-release.outputs.commit }}
+      EMERGENCY_INCIDENT: ${{ inputs.emergency_incident }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -426,7 +480,7 @@ jobs:
         id: ancestry
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "push" ] && [ "${{ inputs.track_main }}" != "true" ]; then
+          if [ -z "${EMERGENCY_INCIDENT:-}" ] && [ "${{ github.event_name }}" != "push" ] && [ "${{ inputs.track_main }}" != "true" ]; then
             echo "on_main=true" >> "$GITHUB_OUTPUT"
             echo "manual dispatch: deploying requested revision ${RELEASE_COMMIT}"
             exit 0
@@ -485,13 +539,13 @@ jobs:
           fetch-depth: 2
 
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Verify production cloud reservation
         run: bash scripts/deploy/deploy_mutex.sh assert
@@ -951,13 +1005,13 @@ jobs:
           fetch-depth: 2
 
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Compute watchdog args (hotfix vs normal)
         id: wd_args
@@ -1337,13 +1391,13 @@ jobs:
           filter: blob:none
 
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Resolve fail-closed public deployment stage
         id: public_stage
@@ -1364,7 +1418,27 @@ jobs:
             echo "public backend is not live; deploying smokeable companion only"
           fi
 
+      # Observations have no deploy outputs and cannot gate or suppress a mutation.
+      - name: Observe public fleet before deployment
+        if: steps.public_stage.outputs.stage == 'routed'
+        continue-on-error: true
+        run: python3 -m scripts.deploy.public_rollout_report before
+
+      - name: Verify independent website release for worker-only changes
+        id: website
+        if: steps.public_stage.outputs.stage == 'routed' && github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: |
+          bash scripts/deploy/deploy_mutex.sh assert
+          python3 -m scripts.deploy.public_reuse plan
+
       - name: Deploy isolated T1 public service
+        if: steps.website.outcome != 'success' || steps.website.outputs.reuse != 'true'
         run: bash scripts/deploy/public_surface.sh "${{ steps.public_stage.outputs.stage }}"
 
       - name: Smoke isolated T1 public service
@@ -1387,6 +1461,32 @@ jobs:
               curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
             done
           done
+
+      - name: Report whether the public deployment changed the fleet
+        if: success() && steps.public_stage.outputs.stage == 'routed'
+        continue-on-error: true
+        env:
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: python3 -m scripts.deploy.public_rollout_report after
+
+      - name: Certify full website publication after smoke tests
+        id: website_receipt
+        if: success() && steps.public_stage.outputs.stage == 'routed' && github.event_name == 'push' && steps.website.outputs.reuse != 'true'
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_IMAGE: ${{ needs.select-release.outputs.image }}
+          EXPECTED_COMMIT: ${{ needs.select-release.outputs.commit }}
+        run: python3 -m scripts.deploy.public_reuse record
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() && steps.website_receipt.outputs.certified == 'true'
+        continue-on-error: true
+        with:
+          name: website-release-${{ github.run_attempt }}
+          path: website-receipt/release.json
+          retention-days: 7
 
   settle-drain-worker:
     # Follow every successful router rollout with the same serving image/SA.
@@ -1413,13 +1513,13 @@ jobs:
           ref: ${{ needs.select-release.outputs.commit }}
 
       - name: Authenticate to GCP via WIF
-        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
 
       - name: Setup gcloud
-        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+        uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Deploy and verify dedicated settle-drain worker
         run: bash scripts/deploy/settle_drain_worker.sh
@@ -1478,7 +1578,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.select-release.outputs.commit }}
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Install runtime
         run: uv sync --frozen
 
@@ -1489,17 +1589,17 @@ jobs:
         run: bash scripts/deploy/verify_gcp_complete.sh
 
   finalize-cloud:
-    needs: [admit-cloud, confirm-regions-ready, migrate-schema, sync-runtime-secrets, confirm-current-main, confirm-still-on-main, deploy, rollout-secondaries, public-surface-companion, settle-drain-worker, verify-cloud-complete, select-release]
+    needs: [admit-cloud, confirm-regions-ready, migrate-schema, sync-runtime-secrets, sync-public-snapshots, confirm-current-main, confirm-still-on-main, deploy, rollout-secondaries, public-surface-companion, settle-drain-worker, verify-cloud-complete, select-release]
     if: ${{ always() && github.repository == 'Lore-Hex/quill-router' && needs.admit-cloud.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
         with:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
-      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Finalize cloud reservation
         env:
           TR_DEPLOY_MUTEX_OPERATION: ${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}
@@ -1512,13 +1612,13 @@ jobs:
             TR_DEPLOY_OUTCOME=success
           elif jq -e '."select-release".result == "success" and
             ."select-release".outputs.proceed == "false" and
-            ([."migrate-schema", ."sync-runtime-secrets", .deploy, ."rollout-secondaries",
+            ([."migrate-schema", ."sync-runtime-secrets", ."sync-public-snapshots", .deploy, ."rollout-secondaries",
               ."public-surface-companion", ."settle-drain-worker", ."verify-cloud-complete"] |
               all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
             # An earlier train already delivered this batch. Nothing mutated.
             TR_DEPLOY_OUTCOME=success
           elif jq -e '(."select-release".result == "failure" or ."select-release".result == "cancelled") and
-            ([."confirm-regions-ready", ."migrate-schema", ."sync-runtime-secrets", ."confirm-still-on-main",
+            ([."confirm-regions-ready", ."migrate-schema", ."sync-runtime-secrets", ."sync-public-snapshots", ."confirm-still-on-main",
               .deploy, ."rollout-secondaries", ."public-surface-companion", ."settle-drain-worker",
               ."verify-cloud-complete"] | all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
             # Selection only reads GitHub. Its failure stays red, but must not
@@ -1527,7 +1627,7 @@ jobs:
           elif jq -e '."confirm-still-on-main".result == "success" and
             ."confirm-still-on-main".outputs.on_main == "false" and
             ."migrate-schema".result == "success" and ."sync-runtime-secrets".result == "success" and
-            .deploy.result == "skipped"' <<< "$RESULTS" >/dev/null; then
+            ."sync-public-snapshots".result == "skipped" and .deploy.result == "skipped"' <<< "$RESULTS" >/dev/null; then
             # The commit left main during the lease wait and nothing shipped: a
             # clean skip, so the reservation is released rather than blocked.
             # (A superseded run never holds the lease: confirm-current-main runs
@@ -1535,7 +1635,7 @@ jobs:
             TR_DEPLOY_OUTCOME=success
           elif jq -e '."confirm-regions-ready".result == "failure" and
             ."migrate-schema".result == "success" and ."sync-runtime-secrets".result == "success" and
-            ([.deploy, ."rollout-secondaries", ."public-surface-companion", ."settle-drain-worker",
+            ([."sync-public-snapshots", .deploy, ."rollout-secondaries", ."public-surface-companion", ."settle-drain-worker",
               ."verify-cloud-complete"] | all(.result == "skipped"))' <<< "$RESULTS" >/dev/null; then
             # The read-only region check failed (a region was refused, or could
             # not be read) before the first revision rolled out: every job that
@@ -1549,3 +1649,24 @@ jobs:
             echo '::error::Cloud reservation retained. Verify rollback and owner termination before recovery.'
             exit 1
           fi
+
+  sync-provider-dashboard-viewers:
+    needs: [select-release, public-surface-companion, finalize-cloud]
+    if: >-
+      github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' &&
+      needs.select-release.outputs.proceed == 'true' &&
+      needs.public-surface-companion.result == 'success' && needs.finalize-cloud.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.select-release.outputs.commit }}
+          persist-credentials: false
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60
+      - run: uv sync --frozen --no-dev
+      - uses: Lore-Hex/quill-router/.github/actions/gcp-auth@b4a639784c65566218e0018ad1552d5fa1d85c60
+        with:
+          workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
+          service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
+      - run: uv run --no-sync python -m scripts.sync_provider_ops_access --apply

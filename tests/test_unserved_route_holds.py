@@ -11,8 +11,11 @@ from typing import Any
 import pytest
 
 from scripts.pricing import unserved_route_holds as holds
+from tests.provider_holds import row_on_unserved_route_hold
 from trusted_router.provider_manifest_policy import (
     UNSERVED_ROUTE_HOLD_REASON,
+    UNSERVED_ROUTE_PRIOR_REASON_FIELD,
+    UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
     provider_manifest_canary_quarantine_valid_until,
 )
 from trusted_router.storage_models import ProviderBenchmarkSample
@@ -374,6 +377,44 @@ def test_listed_but_unserved_route_is_held_after_the_threshold(tmp_path: Path) -
     assert any("held z-ai/glm-5.1" in note for note in notes)
 
 
+def test_release_tests_recognise_this_hold_and_no_other(tmp_path: Path) -> None:
+    # A release test that expects a committed row to route accepts, in its
+    # place, tests/provider_holds.row_on_unserved_route_hold. That must be the
+    # hold this step writes and nothing else that leaves a row unroutable.
+    stamp = {holds.HELD_AT_FIELD: "2026-11-11T17:00:00Z"}
+    other_reasons = [
+        "provider-canary-failed", "delisted-upstream", "awaiting-price", "price-unavailable",
+        "provider-access-unavailable", "operator-hold",
+    ]
+    others = [
+        *[_row(f"vendor/{reason}", routable=False, routable_reason=reason) for reason in other_reasons],
+        _row("vendor/curated", routable=False),
+        # This step's reason without its stamp, and a lifted hold's record.
+        _row("vendor/unstamped", routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON),
+        _row("vendor/lifted", **{holds.HOLD_COUNT_FIELD: 1, holds.LIFTED_AT_FIELD: "2026-11-11T12:00:00Z"}),
+    ]
+    # Not this hold either: its stamp on a row that is unroutable for another
+    # reason, and its reason and stamp on a row that routes.
+    never_written = [
+        *[_row(f"vendor/{reason}", routable=False, routable_reason=reason, **stamp) for reason in other_reasons],
+        _row("vendor/curated", routable=False, **stamp),
+        _row("vendor/routes", routable=True, routable_reason=UNSERVED_ROUTE_HOLD_REASON, **stamp),
+        # A row with no "routable" key routes.
+        _row("vendor/routes-by-default", routable_reason=UNSERVED_ROUTE_HOLD_REASON, **stamp),
+    ]
+    assert not any(row_on_unserved_route_hold(row) for row in (*others, *never_written))
+    phala = _manifest(tmp_path, "phala", [_row("z-ai/glm-5.1"), _row("z-ai/glm-5.2"), *others])
+
+    holds.apply_unserved_route_holds({("phala", "z-ai/glm-5.1")}, manifest_dir=tmp_path, now=NOW)
+
+    rows = _rows(phala)
+    assert {model for model, row in rows.items() if row_on_unserved_route_hold(row)} == {"z-ai/glm-5.1"}
+    # Once the step lifts it, the row is expected to route again.
+    holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW + dt.timedelta(hours=25))
+    lifted = _rows(phala)["z-ai/glm-5.1"]
+    assert lifted.get("routable") is not False and not row_on_unserved_route_hold(lifted)
+
+
 def test_hold_survives_the_next_refresh_until_it_expires(tmp_path: Path) -> None:
     held = _row("z-ai/glm-5.1", routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON,
                 **{holds.HELD_AT_FIELD: "2026-11-11T06:00:00Z"})
@@ -393,10 +434,67 @@ def test_recovered_route_is_lifted_when_the_hold_expires(tmp_path: Path) -> None
     notes = holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW)
 
     rows = _rows(phala)
-    assert {"routable", "routable_reason", holds.HELD_AT_FIELD}.isdisjoint(rows["z-ai/glm-5.1"])
+    # Routable again, explicitly: an absent key would leave the row ambiguous.
+    assert rows["z-ai/glm-5.1"]["routable"] is True
+    assert {"routable_reason", holds.HELD_AT_FIELD}.isdisjoint(rows["z-ai/glm-5.1"])
     # Other hold reasons are never this step's to lift.
     assert rows["z-ai/glm-5.0"]["routable_reason"] == "provider-access-unavailable"
     assert any("lifted expired" in note for note in notes)
+
+
+@pytest.mark.parametrize("before", [{"routable": True}, {}], ids=["explicit-true", "absent"])
+def test_a_lift_restores_the_routability_the_hold_recorded(tmp_path: Path, before: dict[str, Any]) -> None:
+    phala = _manifest(tmp_path, "phala", [
+        _row("z-ai/glm-5.1", **before), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    holds.apply_unserved_route_holds({("phala", "z-ai/glm-5.1")}, manifest_dir=tmp_path, now=NOW)
+    held = _rows(phala)["z-ai/glm-5.1"]
+    assert (held["routable"], held[UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD]) == (False, True)
+    assert UNSERVED_ROUTE_PRIOR_REASON_FIELD not in held
+
+    holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW + dt.timedelta(hours=25))
+
+    lifted = _rows(phala)["z-ai/glm-5.1"]
+    # Routable again with an explicit value, and the record is gone.
+    assert lifted["routable"] is True
+    assert {"routable_reason", holds.HELD_AT_FIELD, UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
+            UNSERVED_ROUTE_PRIOR_REASON_FIELD}.isdisjoint(lifted)
+
+
+@pytest.mark.parametrize("prior_reason", ["provider-access-unavailable", None])
+def test_a_lift_never_makes_routable_a_row_that_was_not_routable_before_the_hold(
+    tmp_path: Path, prior_reason: str | None,
+) -> None:
+    # The planner only holds routable rows, but a hold placed by hand (or by a
+    # future caller) on an unroutable row must not lift it into a route.
+    row = _row("z-ai/glm-5.1", routable=False, routable_reason="provider-access-unavailable")
+    if prior_reason is None:
+        row.pop("routable_reason")
+    holds.record_routability_before_hold(row)
+    row.update(routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON,
+               **{holds.HELD_AT_FIELD: "2026-11-10T17:00:00Z", holds.HOLD_COUNT_FIELD: 1})
+    phala = _manifest(tmp_path, "phala", [row, _row("z-ai/glm-5.2"), _row("qwen/qwen3")])
+
+    notes = holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW)
+
+    lifted = _rows(phala)["z-ai/glm-5.1"]
+    assert any("lifted expired" in note for note in notes)
+    assert lifted["routable"] is False
+    assert lifted.get("routable_reason") == prior_reason
+    assert {holds.HELD_AT_FIELD, UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD,
+            UNSERVED_ROUTE_PRIOR_REASON_FIELD}.isdisjoint(lifted)
+
+
+def test_a_replaced_holds_routability_record_is_cleared(tmp_path: Path) -> None:
+    # A failed canary replaces an unserved hold; the record is meaningful only
+    # under the unserved hold, so the next pass drops it.
+    row = _row("z-ai/glm-5.1", routable=False, routable_reason="provider-canary-failed",
+               **{UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD: True})
+    phala = _manifest(tmp_path, "phala", [row, _row("z-ai/glm-5.2"), _row("qwen/qwen3")])
+    holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW)
+    after = _rows(phala)["z-ai/glm-5.1"]
+    assert (after["routable"], after["routable_reason"]) == (False, "provider-canary-failed")
+    assert UNSERVED_ROUTE_PRIOR_ROUTABLE_FIELD not in after
 
 
 def test_a_route_still_unserved_at_expiry_is_held_again(tmp_path: Path) -> None:
@@ -466,7 +564,7 @@ def test_the_provider_cap_cannot_ratchet_across_runs(tmp_path: Path) -> None:
     # Five held of ten already; one more would make a majority.
     notes = holds.apply_unserved_route_holds({("wide", "m/5")}, manifest_dir=tmp_path, now=NOW)
     assert path.read_bytes() == before
-    assert any("6 of 10 rows unserved" in note for note in notes)
+    assert any("6 of 10 routes unserved" in note for note in notes)
 
 
 def test_lift_never_publishes_an_unpriced_or_delisted_row(tmp_path: Path) -> None:
@@ -579,7 +677,9 @@ def test_a_future_dated_hold_stamp_is_lifted_not_kept_forever(tmp_path: Path) ->
                 **{holds.HELD_AT_FIELD: "2099-01-01T00:00:00Z"})
     path = _manifest(tmp_path, "phala", [held, _row("z-ai/glm-5.2"), _row("qwen/qwen3")])
     holds.apply_unserved_route_holds(set(), manifest_dir=tmp_path, now=NOW)
-    assert {"routable", "routable_reason", holds.HELD_AT_FIELD}.isdisjoint(_rows(path)["z-ai/glm-5.1"])
+    lifted = _rows(path)["z-ai/glm-5.1"]
+    assert lifted["routable"] is True
+    assert {"routable_reason", holds.HELD_AT_FIELD}.isdisjoint(lifted)
 
 
 def test_the_route_cap_counts_holds_already_in_place(tmp_path: Path) -> None:
@@ -675,3 +775,46 @@ def test_unserved_evidence_never_overwrites_an_existing_canary_hold(tmp_path: Pa
     notes = holds.apply_unserved_route_holds({("phala", "z-ai/glm-5.1")}, manifest_dir=tmp_path, now=NOW)
     assert path.read_bytes() == before
     assert any("z-ai/glm-5.1 is not a routable manifest row; not held" in note for note in notes)
+
+
+def test_a_quarantined_providers_manifest_is_left_exactly_as_published(tmp_path: Path) -> None:
+    # A quarantine keeps the provider's committed manifest byte for byte
+    # (scripts/pricing/quarantine.py): no lift of an expired hold, no new hold.
+    held = _row("z-ai/glm-5.1", routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON,
+                **{holds.HELD_AT_FIELD: "2026-11-10T17:00:00Z"})
+    phala = _manifest(tmp_path, "phala", [held, _row("z-ai/glm-5.2"), _row("qwen/qwen3")])
+    before = phala.read_bytes()
+    evidence = holds.parse_evidence(_payload([("phala", "z-ai/glm-5.2")]), now=NOW)
+
+    notes = holds.apply_unserved_route_holds(evidence, manifest_dir=tmp_path, now=NOW,
+                                             frozen=frozenset({"phala"}))
+
+    assert phala.read_bytes() == before
+    assert "phala: quarantined; manifest left as published" in notes
+
+
+def test_quarantined_manifests_come_from_the_runs_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from scripts.pricing import quarantine
+
+    state = tmp_path / "q.json"
+    until = dt.datetime.now(dt.UTC) + dt.timedelta(hours=1)
+    quarantine.dump_state(state, [quarantine.Entry("phala", "r", until), quarantine.Entry("no_such_module", "r", until)])
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    assert holds.quarantined_manifests() == frozenset({"phala", "no_such_module"})
+    monkeypatch.delenv("TR_PRICE_QUARANTINE")
+    assert holds.quarantined_manifests() == frozenset()
+
+
+def test_a_quarantined_manifests_holds_still_count_against_the_route_cap(tmp_path: Path) -> None:
+    held = [_row(f"m/{i}", routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON,
+                 **{holds.HELD_AT_FIELD: "2026-11-11T06:00:00Z"}) for i in range(holds.MAX_ROUTES)]
+    _manifest(tmp_path, "phala", held)
+    other = _manifest(tmp_path, "makora", [_row(f"x/{i}") for i in range(10)])
+    before = other.read_bytes()
+    evidence = holds.parse_evidence(_payload([("makora", "x/1")]), now=NOW)
+    notes = holds.apply_unserved_route_holds(evidence, manifest_dir=tmp_path, now=NOW,
+                                             frozen=frozenset({"phala"}))
+    assert other.read_bytes() == before
+    assert any("route cap; holding nothing new" in note for note in notes)

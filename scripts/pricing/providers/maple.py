@@ -16,7 +16,13 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.manifest import write_discovered_chat_manifest
-from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
+from trusted_router.provider_contracts import (
+    MAPLE_ERGO_MODEL_ID,
+    MAPLE_ERGO_NATIVE_ID,
+    MAPLE_MODEL_ID,
+    MAPLE_NATIVE_ID,
+    maple_gateway_regions,
+)
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -30,6 +36,7 @@ MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/p
 MANIFEST_STALE_FALLBACK = True
 INCLUDE_IN_PRICE_INDEX = True
 _CHAT_MODELS = {
+    MAPLE_ERGO_NATIVE_ID: (MAPLE_ERGO_MODEL_ID, "Amazon Ergo"),
     NATIVE_ID: (MODEL_ID, DISPLAY_NAME),
     "glm-5-3-flash": ("z-ai/glm-5.3-flash", "GLM-5.3 Flash"),
     "glm-5-3": ("z-ai/glm-5.3", "GLM 5.3"),
@@ -60,7 +67,7 @@ _USD_PER_M_UNIT_PHRASES = (
 _UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
 _PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
 _PRICE_CELL = "{price}"
-# Reviewed 2026-11-19: the visible text of the section that holds the price
+# Reviewed 2026-12-01: the visible text of the section that holds the price
 # table (section#prices), whitespace-normalized, with each price cell's value
 # replaced by {price}. Its lead and caption state USD per one million tokens.
 # Any other text change in that section (a unit, footnote, qualifier, new row
@@ -78,6 +85,7 @@ _REVIEWED_PRICING_SECTION = " ".join((
         for model in (
             "DeepSeek V4.1 Flash",
             "DeepSeek V4.1 Flash Uncensored",
+            "Amazon Ergo",
             "Inkling 2 Small",
             "GLM-5.3 Flash",
             "GLM 5.3",
@@ -258,7 +266,7 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
             }
             # Vendor capabilities are not proof of TR's encrypted adapter or
             # downstream privacy. Existing qualified scope remains text-only.
-            if native == NATIVE_ID:
+            if native in {NATIVE_ID, MAPLE_ERGO_NATIVE_ID} and maple_gateway_regions(canonical):
                 row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
                 row.pop("routable_reason")
                 if not row["routable"]:

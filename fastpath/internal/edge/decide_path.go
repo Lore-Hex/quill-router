@@ -18,6 +18,7 @@ import (
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/keycap"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/keywindow"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -69,6 +70,12 @@ const (
 	// also ends with the decide budget: past either the request passes
 	// (key_window.unread), so the budgets above are unchanged.
 	WindowReadBudget = 300 * time.Millisecond
+	// MaxCacheWait bounds DecideConfig.CacheWait, the read-through's wait
+	// for a cold or stale cache entry's read (decision 2): it is spent
+	// before the admit, out of the decide budget, so with it the admit
+	// keeps at least 1.25 s, and a pass slow only by it stays under
+	// SlowAtEdge.
+	MaxCacheWait = 250 * time.Millisecond
 )
 
 // The decide path's alert kinds (the fastpath_alert label of the service's
@@ -132,10 +139,11 @@ const (
 // at_edge, as at_edge.<phase>: the body's read; the boot check, whose boot
 // is read from the store on a cache miss (a cold boot, or one past BootTTL)
 // for up to BootWait; the decide pipeline, which reads only what the edge
-// holds; and the admission after the decision (the in-flight count, an
-// enforcing windowed key's window read, the owner's admit and the insert,
-// whose passed counts of the same period, key_window.unread, budget.spent,
-// owner.* and insert.*, say which). A request the edge passes before reading its body
+// holds; and the admission after the decision (the in-flight count, a
+// capped key's cap read or an enforcing windowed key's window read, the
+// owner's admit and the insert, whose passed counts of the same period,
+// key_cap.unread, key_window.unread, budget.spent, owner.* and insert.*, say
+// which). A request the edge passes before reading its body
 // whole is never counted slow, so it has no phase.
 const (
 	SlowPhaseBody   = "body"
@@ -167,12 +175,33 @@ type DecideConfig struct {
 	// Windows reads an enforcing windowed key's tr_key_limit rows; nil
 	// passes every such key (key_window.unread).
 	Windows KeyWindowReader
+	// Caps reads a capped key's tr_key_limit rows for its cap check
+	// (docs/design/fast-admission-e2-soft-caps.md section 4.3); nil passes
+	// every such key (key_cap.unread).
+	Caps KeyCapReader
 	// Mint makes the ids the edge mints; nil funcs are gwauth's random
 	// ones. A test pins them.
 	Mint Mint
 	// Alert raises an alert of a kind (the service's alert line, labelled
 	// fastpath_alert); nil logs it.
 	Alert func(kind, subject, what string)
+	// CacheWait is the read-through (docs/design/fast-admission-e2-decide.md
+	// decision 2, -edge-decide-cache-wait): how long a request whose key
+	// entry, or the credit entry its facts need, is cold or stale waits for
+	// the read that fills it (KeyCacheWaiter, gwstate.Cache.LookupWithin)
+	// before the pipeline reads the cache, at most MaxCacheWait. The read is
+	// the one the miss starts anyway, and what it found is decided on only
+	// as a fresh entry is; a read slower than the wait passes the request
+	// (cache.key) as before. 0, the default, waits for none: a cold or stale
+	// entry passes at once. The decide shadow never waits.
+	CacheWait time.Duration
+}
+
+// KeyCacheWaiter is a KeyCache that can wait a bounded time for the read
+// that fills a cold or stale entry (gwstate.Cache.LookupWithin): the decide
+// path's read-through (DecideConfig.CacheWait).
+type KeyCacheWaiter interface {
+	LookupWithin(lookupHash string, now time.Time, wait time.Duration) gwstate.Read
 }
 
 // KeyPeeker is a KeyCache that says which workspace a key it holds names
@@ -216,6 +245,12 @@ type decider struct {
 	mixQuit    chan struct{}
 	mixMu      sync.Mutex
 	mixStopped bool
+	// capPending are the estimates this process answered on each capped key
+	// lately (cappending.go), which a capped key's cap check counts on top
+	// of ten holds. capCheck is checkCap; a test replaces it to hand the
+	// decide path a check of its own making.
+	capPending *capPending
+	capCheck   func(ctx context.Context, d *Decision, at, budget time.Time) (capRead, capCharge)
 
 	mu sync.Mutex
 	// total is the counts since the edge started, period the period's;
@@ -234,7 +269,8 @@ type decider struct {
 // passed by §3 reason, the forwarded passes slow at the edge (at_edge, and
 // at_edge.<phase> by the phase each spent the most time in) or in all
 // (in_all), and the window checks (windows: reads made, unread,
-// latency.<bucket>, verdict.<outcome>), and every answer (answered and
+// latency.<bucket>, verdict.<outcome>) and the cap checks (caps, the same
+// names), and every answer (answered and
 // unavailable) by where its decide row's answer came from (via: own or
 // wildcard, Decided.Via; logged as decided_via, docs/design/
 // fast-admission-widening.md section 6.1). slowOwn, not logged, counts the
@@ -255,6 +291,14 @@ type decider struct {
 // reason in one line and its mix in the next. mixDropped counts the mixes
 // not counted because the worker's queue was full (or the decide path had
 // stopped).
+//
+// cacheMiss counts the requests whose key entry the pipeline's lookup found
+// cold or stale, by why (gwstate's Miss* names, Read.KeyMiss), whatever the
+// request then came to: with no wait each is a cache.key pass, so the map
+// says why those passed. cacheWait counts the read-through's waits by what
+// they came to (gwstate's Wait* names, Read.Wait), and cacheWaitTime their
+// time: a filled wait's request went on to be decided where it would have
+// passed cache.key.
 type decideTally struct {
 	answered, readBack, refunded, refundFailed, slowOwn int64
 	unavailable, passed, slow, windows, via             map[string]int64
@@ -262,22 +306,59 @@ type decideTally struct {
 	floatAt, passedEnabled, passedUnknown               map[string]int64
 	mixDropped                                          int64
 	ticketCall, ticketWait, insertCall                  elapsedTotals
+	cacheMiss, cacheWait                                map[string]int64
+	cacheWaitTime                                       elapsedTotals
+	// caps are the cap checks' counts (checkCap): reads made, unread,
+	// latency.<bucket> and verdict.<outcome>, as windows are the window
+	// checks'.
+	caps map[string]int64
 }
 
 func newDecideTally() decideTally {
 	return decideTally{unavailable: map[string]int64{}, passed: map[string]int64{}, slow: map[string]int64{},
 		windows: map[string]int64{}, via: map[string]int64{}, tickets: map[string]int64{},
-		floatAt: map[string]int64{}, passedEnabled: map[string]int64{}, passedUnknown: map[string]int64{}}
+		floatAt: map[string]int64{}, passedEnabled: map[string]int64{}, passedUnknown: map[string]int64{},
+		cacheMiss: map[string]int64{}, cacheWait: map[string]int64{}, caps: map[string]int64{}}
 }
 
 func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.Time, every time.Duration) *decider {
 	if every <= 0 {
 		every = time.Minute
 	}
-	return &decider{cfg: cfg, logf: logf, every: every, decides: newDecideCopy(cfg.Decides, 0, clock, logf),
+	dp := &decider{cfg: cfg, logf: logf, every: every, decides: newDecideCopy(cfg.Decides, 0, clock, logf),
 		slowAtEdge: SlowAtEdge, slowInAll: SlowInAll, total: newDecideTally(), period: newDecideTally(),
 		measure: true, lenient: lenientLookupHash, mixes: make(chan *pendingMix, mixQueue),
-		mixQuit: make(chan struct{})}
+		mixQuit: make(chan struct{}), capPending: newCapPending(CapPendingWindow, capPendingKeys, time.Now)}
+	dp.capCheck = dp.checkCap
+	return dp
+}
+
+// lookup is the pipeline's cache lookup: the cache's LookupWithin for
+// CacheWait, or with no wait its Lookup. New refuses a wait past
+// MaxCacheWait, or with a cache that cannot wait.
+func (dp *decider) lookup(lookupHash string, now time.Time) gwstate.Read {
+	if w, ok := dp.cfg.Cache.(KeyCacheWaiter); ok && dp.cfg.CacheWait > 0 {
+		return w.LookupWithin(lookupHash, now, dp.cfg.CacheWait)
+	}
+	return dp.cfg.Cache.Lookup(lookupHash, now)
+}
+
+// countLookup counts what the pipeline's lookup found of the key's entry
+// (cacheMiss) and what its wait came to (cacheWait): nothing for a request
+// not looked up, or found fresh with no wait.
+func (dp *decider) countLookup(r gwstate.Read) {
+	if r.KeyMiss == "" && r.Wait == "" {
+		return
+	}
+	dp.count(func(t *decideTally) {
+		if r.KeyMiss != "" {
+			t.cacheMiss[r.KeyMiss]++
+		}
+		if r.Wait != "" {
+			t.cacheWait[r.Wait]++
+			t.cacheWaitTime.add(r.Waited)
+		}
+	})
 }
 
 // count adds to the period's counts and the totals.
@@ -351,7 +432,7 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	// One admitter for the request: its switch copy is the pipeline's
 	// not_enabled gate, and it admits what the pipeline decides.
 	admitter := e.cfg.Admitter.Load()
-	in := DecideInputs{Request: RequestOf(r, at, body, seen), Lookup: dp.cfg.Cache.Lookup, Decide: dp.decides.view(),
+	in := DecideInputs{Request: RequestOf(r, at, body, seen), Lookup: dp.lookup, Decide: dp.decides.view(),
 		Enabled: enabledOf(admitter), Mint: dp.cfg.Mint}
 	if e.poller != nil {
 		if h := e.poller.snapshot(); h != nil {
@@ -365,6 +446,7 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	}
 	decided := Decide(in)
 	routed := time.Now()
+	dp.countLookup(decided.Read)
 	passed = decidePassed{lookupHash: decided.LookupHash, workspace: decided.Workspace, arrived: arrived}
 	pass := func(reason string) (bool, decidePassed) {
 		dp.pass(reason)
@@ -418,10 +500,43 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 			}
 		}()
 	}
-	// The Spanner calls the 200 counts: the insert, its read-back, and an
-	// enforcing windowed key's window read.
+	// The Spanner calls the 200 counts: the insert, its read-back, and a
+	// capped key's cap read or an enforcing windowed key's window read.
 	var rpcs int64
-	if d.Windows != nil {
+	// A capped key's estimate in the process's pending sum (cappending.go),
+	// and whether it stays there: decided by the insert's outcome below,
+	// never by how this function ends.
+	var charge capCharge
+	capKept := false
+	if d.Cap != nil {
+		// A key with a lifetime cap is admitted only on its cap check
+		// (docs/design/fast-admission-e2-soft-caps.md sections 4.3 to 4.5):
+		// one read of its tr_key_limit rows within the decide budget, at
+		// most WindowReadBudget; ten of the request's holds, and what this
+		// process answered on the key lately on top, must fit the room on
+		// every row, and its enforcing windows, if it has any, are checked
+		// on the same rows. The gate is the check's admit, never its reason:
+		// a check that does not admit passes, with key_cap.unread when it
+		// names none. Nothing has been admitted, so nothing is refunded, and
+		// nothing is written to the key's rows, now or on an admit.
+		var c capRead
+		c, charge = dp.capCheck(detached, d, at, budget)
+		// The estimate is in the process's pending sum for the key from the
+		// check on. It is given back when the request passes with no row of
+		// ours written: Python then holds it on the key's row. Once the
+		// insert may have written the row it stays, whatever follows (the
+		// 200, the 503 of an outcome not known, or a failure after the
+		// insert), since Python will settle that row with no key hold.
+		defer func() {
+			if !capKept {
+				dp.capPending.release(&charge)
+			}
+		}()
+		rpcs++
+		if !c.admits() {
+			return pass(c.pass())
+		}
+	} else if d.Windows != nil {
 		// Admitted only on its window check (key-windows section 4.2): one
 		// read of its tr_key_limit rows within the decide budget, at most
 		// WindowReadBudget, evaluated at the request's instant. Anything but
@@ -455,7 +570,12 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		return pass(PassCompose)
 	}
 	insertStarted := time.Now()
+	// From here the row may exist, so a capped key's charge stays, also if
+	// the insert does not return; it is given back only on the insert's own
+	// word that no row of ours was written (the scope taken, or failed).
+	capKept = true
 	outcome, code := dp.cfg.Rows.InsertLeasedAuthorization(detached, composed.Authorization, composed.Reservation)
+	capKept = outcome == store.Inserted || outcome == store.Landed || outcome == store.Unknown
 	committed := time.Now()
 	dp.count(func(t *decideTally) { t.insertCall.add(committed.Sub(insertStarted)) })
 	if outcome == store.Inserted || outcome == store.Landed {
@@ -800,6 +920,50 @@ func (dp *decider) checkWindows(ctx context.Context, d *Decision, at, budget tim
 	return w.verdict
 }
 
+// checkCap is the decide path's cap check of a capped key's decision,
+// within the decide budget, counted: the read and its latency and the cap's
+// verdict under caps, and, for a key with enforcing windows too, the
+// windows' verdict under windows as checkWindows counts one (the read
+// itself counted once, under caps).
+//
+// A key the process cannot say what it answered on lately (capPending.tracks)
+// is passed before any read (key_cap.untracked). Else the rows are read and
+// checked with nothing pending (readCap), and a check that admits, cap and
+// windows, is put to the key's pending sum: the room must hold ten holds
+// and the sum (key_cap.busy when it does not), and the estimate is charged
+// to the sum in the same hold of its lock. The charge is the caller's to
+// give back if the edge does not answer.
+func (dp *decider) checkCap(ctx context.Context, d *Decision, at, budget time.Time) (capRead, capCharge) {
+	var c capRead
+	var charge capCharge
+	if dp.cfg.Caps != nil && !dp.capPending.tracks(d.KeyHash) {
+		c.verdict = keycap.Verdict{Pass: keycap.PassUntracked}
+	} else if c = readCap(ctx, dp.cfg.Caps, d, at, budget); c.admits() {
+		var tracked bool
+		charge, tracked = dp.capPending.admit(d.KeyHash, d.Estimate, func(pending int64) bool {
+			c.verdict = keycap.Check(d.Cap.Limit, d.Cap.Shards, c.rows, d.Estimate, pending)
+			return c.verdict.Admit()
+		})
+		if !tracked {
+			c.verdict = keycap.Verdict{Pass: keycap.PassUntracked}
+		}
+	}
+	dp.count(func(t *decideTally) {
+		if c.made {
+			t.caps["reads"]++
+			t.caps[windowLatency(c.took)]++
+		}
+		if c.verdict.Pass == keycap.PassUnread {
+			t.caps["unread"]++
+		}
+		t.caps[capOutcome(c.verdict)]++
+		if c.windows != nil && c.verdict.Admit() {
+			t.windows[windowOutcome(c.windows.verdict)]++
+		}
+	})
+	return c, charge
+}
+
 func (dp *decider) pass(reason string) {
 	dp.count(func(t *decideTally) { t.passed[reason]++ })
 }
@@ -879,13 +1043,18 @@ func pauseAnswer(resp *http.Response) bool {
 // first float is (FloatAt), the passes of a workspace the switch copy
 // enables (PassedEnabled) and those whose workspace is not known
 // (PassedUnknown, EnabledUnknown in all), each by reason, and the mixes
-// dropped uncounted (MixDropped).
+// dropped uncounted (MixDropped); and the lookups that found the key's entry
+// cold or stale by why (CacheMiss) and the read-through's waits by what they
+// came to (CacheWait), decideTally's cacheMiss and cacheWait.
 type DecideCounts struct {
 	Answered, ReadBack, Unavailable, Refunded, RefundFailed int64
 	UnavailableByCode, Passed, Slow, Windows, DecidedVia    map[string]int64
 	Tickets                                                 map[string]int64
 	FloatAt, PassedEnabled, PassedUnknown                   map[string]int64
 	EnabledUnknown, MixDropped                              int64
+	CacheMiss, CacheWait                                    map[string]int64
+	// Caps are the cap checks' counts (decideTally's caps).
+	Caps map[string]int64
 }
 
 // DecideCounts are the counts now; zero with the decide path off.
@@ -902,7 +1071,8 @@ func (e *Edge) DecideCounts() DecideCounts {
 		Passed: maps.Clone(t.passed), Slow: maps.Clone(t.slow), Windows: maps.Clone(t.windows),
 		DecidedVia: maps.Clone(t.via), Tickets: maps.Clone(t.tickets), FloatAt: maps.Clone(t.floatAt),
 		PassedEnabled: maps.Clone(t.passedEnabled), PassedUnknown: maps.Clone(t.passedUnknown),
-		EnabledUnknown: sum(t.passedUnknown), MixDropped: t.mixDropped}
+		EnabledUnknown: sum(t.passedUnknown), MixDropped: t.mixDropped, CacheMiss: maps.Clone(t.cacheMiss),
+		CacheWait: maps.Clone(t.cacheWait), Caps: maps.Clone(t.caps)}
 }
 
 func sum(m map[string]int64) int64 {
@@ -963,17 +1133,20 @@ func (dp *decider) flush() {
 		bodyRecent += n
 	}
 	dp.mu.Unlock()
-	// The pass mix goes last, after every field a reader of the line before
-	// it knew.
+	// The pass mix goes after every field a reader of the line before it
+	// knew, the cache's counts after it, and the cap checks' after those.
 	dp.logf("fastpath edge decide: answered=%d read_back=%d unavailable=%d refunded=%d refund_failed=%d "+
 		"unavailable_by_code=%s passed=%s slow=%s windows=%s decided_via=%s tickets=%s "+
 		"ticket_call_ms_sum=%d ticket_call_ms_max=%d ticket_wait_ms_sum=%d ticket_wait_ms_max=%d "+
 		"insert_call_ms_sum=%d insert_call_ms_max=%d float_at=%s passed_enabled=%s passed_unknown=%s "+
-		"enabled_unknown=%d mix_dropped=%d", p.answered, p.readBack, unavailable,
+		"enabled_unknown=%d mix_dropped=%d cache_miss=%s cache_wait=%s cache_wait_ms_sum=%d cache_wait_ms_max=%d "+
+		"caps=%s",
+		p.answered, p.readBack, unavailable,
 		p.refunded, p.refundFailed, jsonOf(p.unavailable), jsonOf(p.passed), jsonOf(p.slow), jsonOf(p.windows),
 		jsonOf(p.via), jsonOf(p.tickets), p.ticketCall.sum, p.ticketCall.max, p.ticketWait.sum, p.ticketWait.max,
 		p.insertCall.sum, p.insertCall.max, jsonOf(p.floatAt), jsonOf(p.passedEnabled), jsonOf(p.passedUnknown),
-		sum(p.passedUnknown), p.mixDropped)
+		sum(p.passedUnknown), p.mixDropped, jsonOf(p.cacheMiss), jsonOf(p.cacheWait), p.cacheWaitTime.sum,
+		p.cacheWaitTime.max, jsonOf(p.caps))
 	if unavailable > 0 {
 		dp.alert(AlertUnavailable, fmt.Sprintf("the edge answered %d authorizes unavailable, their insert's "+
 			"outcome not known; by the insert's gRPC code: %s", unavailable, jsonOf(p.unavailable)))

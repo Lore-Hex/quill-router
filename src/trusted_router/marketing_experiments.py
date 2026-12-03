@@ -108,7 +108,7 @@ class GoogleSearchExperimentCell:
 
     @property
     def microcopy(self) -> str:
-        return "Keep your OpenAI SDK. Start with $0.30 in API credit."
+        return "Keep your OpenAI SDK. Eligible new accounts get free API credit."
 
     @property
     def terminal_label(self) -> str:
@@ -234,7 +234,7 @@ PROMISES: tuple[Promise, ...] = (
     ),
     Promise(
         "models",
-        "Use hundreds of models through one API.",
+        "Use 600+ models through one API.",
         "Compare exact models and providers, then switch with one model string.",
         "trustedrouter/auto",
         "One integration for the model market.",

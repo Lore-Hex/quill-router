@@ -175,6 +175,7 @@ class Store(Protocol):
     def set_user_github_identity(
         self, user_id: str, login: str, account_created_at: str | None
     ) -> User | None: ...
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None: ...
     def clear_user_phone(self, user_id: str) -> User | None: ...
     def get_user(self, user_id: str) -> User | None: ...
     def signup(
@@ -267,6 +268,7 @@ class Store(Protocol):
         deleted: bool | None = ...,
         billing_paused: bool | None = ...,
         billing_pause_reason: str | None = ...,
+        origin_policy: str | None = ...,
     ) -> Workspace | None: ...
     def transfer_workspace_ownership(
         self, workspace_id: str, new_owner_user_id: str
@@ -350,7 +352,9 @@ class Store(Protocol):
         ttl_seconds: int,
         raw_nonce: str | None = ...,
     ) -> tuple[str, WalletChallenge]: ...
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None: ...
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None: ...
 
     # Email verification tokens -----------------------------------------------
     def create_verification_token(
@@ -424,6 +428,8 @@ class Store(Protocol):
     def claim_reserved_notification(self, session_id: str, owner: str, *, now: int) -> tuple[str, int]: ...
     def finish_reserved_notification(self, session_id: str, owner: str, *, sent: bool) -> None: ...
     def record_webhook_event_once(self, source: str, event_id: str) -> bool: ...
+    def managed_key_promoted(self, provider: str, generation: str) -> bool: ...
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None: ...
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -431,6 +437,19 @@ class Store(Protocol):
 
         The whole batch is claimed before email delivery. Claims never expire,
         including when delivery fails, and contain no recipient addresses.
+        """
+        ...
+
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        """Claim a client session for one never-funded workspace.
+
+        ``session_key`` is a digest of the client session id, never the raw id.
+        Returns the other workspace id when a different workspace claimed the
+        session within ``window_seconds``; that claim is left untouched.
+        Otherwise records (or keeps) this workspace's claim and returns None.
+        With ``record=False`` nothing is written: the same answer, read only.
         """
         ...
 
@@ -609,13 +628,6 @@ class Store(Protocol):
         key_hint: str | None,
         encrypted_secret: EncryptedSecretEnvelope | None = ...,
     ) -> ByokProviderConfig: ...
-    def save_byok_provider(self, config: ByokProviderConfig) -> ByokProviderConfig: ...
-    def mutate_byok_provider(
-        self,
-        workspace_id: str,
-        provider: str,
-        change: Callable[[ByokProviderConfig | None], ByokProviderConfig | None],
-    ) -> ByokProviderConfig | None: ...
     def list_byok_providers(self, workspace_id: str) -> list[ByokProviderConfig]: ...
     def get_byok_provider(self, workspace_id: str, provider: str) -> ByokProviderConfig | None: ...
     def delete_byok_provider(self, workspace_id: str, provider: str) -> bool: ...
@@ -992,8 +1004,11 @@ class Store(Protocol):
         payment_method_id: str | None = ...,
     ) -> CreditAccount | None: ...
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None: ...
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]: ...
     def record_auto_refill_outcome(
-        self, workspace_id: str, *, status: str
+        self, workspace_id: str, *, status: str, attempt_key: str | None = ...
     ) -> CreditAccount | None: ...
 
     # Gateway authorizations --------------------------------------------------
@@ -1087,6 +1102,13 @@ class Store(Protocol):
         per_route_limit: int,
         limit: int,
     ) -> list[ProviderBenchmarkSample]: ...
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]: ...
     def record_synthetic_probe_sample(self, sample: SyntheticProbeSample) -> None: ...
     def synthetic_probe_samples(
         self,
@@ -1159,6 +1181,26 @@ class Store(Protocol):
         limit: int = ...,
         tag_key: str | None = ...,
         tag_value: str | None = ...,
+    ) -> Any: ...
+    # Console tag panel: keys seen since ``start_at``, a breakdown by one
+    # key's values, and the newest generations carrying one tag.
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = ...,
+        tag_key: str | None = ...,
+        tag_value: str | None = ...,
+    ) -> dict[str, Any]: ...
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = ...,
+        limit: int = ...,
     ) -> Any: ...
     def usage_series(
         self,
@@ -1272,6 +1314,7 @@ class TypedBillingStore(Protocol):
         fastpath_envelope: str | None = ...,
         fastpath_end_of_life: str | None = ...,
         lease_headroom_503: bool = ...,
+        lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...
 
     def typed_finalize_gateway_authorization(

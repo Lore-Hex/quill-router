@@ -38,6 +38,9 @@ def test_public_reader_has_no_credentials_or_redirects(monkeypatch):
 
     monkeypatch.setenv("GH_TOKEN", "must-not-leave-this-process")
     monkeypatch.setattr(alerts, "build_opener", opener)
+    # Exercise the anonymous read within a fresh observer run, as main() does.
+    monkeypatch.setattr(alerts, "_run_started", None)
+    alerts.start_run_budget()
     result = alerts.public_gh("actions/workflows/refresh-prices.yml/runs?per_page=20")
     assert result == {"workflow_runs": []}
     assert seen[0].full_url.startswith("https://api.github.com/repos/Lore-Hex/quill-router/")

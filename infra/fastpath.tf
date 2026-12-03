@@ -185,8 +185,10 @@ locals {
   # the size cap (#2671). Every copy carries the same owner sequence numbers,
   # so the auditor skips a duplicate as it skips a republish's. The
   # nodes' startup script is not replaced on running nodes
-  # (ignore_changes), so on 15 and 16 the off switch is pinning b1d3dbcf9
-  # again. The other fastpath/ changes since b1d3dbcf9 are tests and test
+  # (ignore_changes), so on 15 and 16, from before #2671, the off switch was
+  # pinning b1d3dbcf9 again; 17 and 18 run the script that passes the flag,
+  # so on them "0" turns it off (local.fastpath_settle_hedge, below). The
+  # other fastpath/ changes since b1d3dbcf9 are tests and test
   # data (#2670, #2677, #2661). The nodes take it one at a time in either
   # order.
   # fab9cd893: the edge decides authorize requests that carry
@@ -207,7 +209,82 @@ locals {
   # observes, so nothing Go answers changes. The other fastpath/ change
   # since fab9cd893 is a catalog test vector (the 2026-11-17T23:26Z price
   # refresh). Off switch: pin fab9cd893 again. One node at a time.
-  fastpath_release        = "541e687bf8dba385338fab24d5dfaa16a72fe9be"
+  # 65e856777: brings the nodes level with what Python has answered since
+  # 2026-11-20 05:07Z. The decide shadow has differed on about 4% of
+  # comparisons since then, nearly all on openai_safety_identifier, which
+  # 541e687bf does not compose. Go changes since 541e687bf:
+  #   - #2752: an authorize that negotiates X-TR-OpenAI-Safety: v1 and has a
+  #     direct OpenAI candidate answers with the stable safety subject,
+  #     derived from the key's creator or else the workspace owner; Go now
+  #     reads the records' existing creator_user_id and owner_user_id.
+  #   - #2732: every request of a workspace with BYOK keys passes to Python
+  #     (candidates.byok), which alone reads their filters and order.
+  #   - #2717: the uncensored GLM 5.3 Flash identifier resolves.
+  # The other fastpath/ changes are test vectors and #2722's test race fix.
+  # Off switch: pin 541e687bf again. One node at a time.
+  # 5e3ebc8b7: the nodes learn hosted decision models and workspace origin
+  # policies, with nothing switched on. Go changes since 65e856777:
+  #   - #2794: the evaluator resolves an exact hosted decision model on
+  #     route decide (no context-window step, as Python's decide resolver).
+  #   - #2799: the edge reads two optional policy members,
+  #     fastpath_edge_hosted_decide and async_settle.decide_route, and with
+  #     the first may answer a hosted decide authorize itself, async-v1
+  #     additions included. Neither member is published while
+  #     TR_FASTPATH_EDGE_HOSTED_DECIDE is "off" (scripts/deploy/rollout.sh),
+  #     so on this release every hosted decide still passes to Python. Such
+  #     a pass is now labelled by the gate that made it, among them
+  #     hosted_decide.off and hosted_decide.async_unknown, where it was
+  #     evaluate.pass, and both shadows compare a hosted decide (the decide
+  #     shadow only one without the async-v1 header). A decide authorize
+  #     that needs a ticket and has no valid nonce passes to Python.
+  #   - #2797: a workspace whose origin_policy is set to anything but
+  #     unrestricted, or is malformed, passes to Python (workspace_origin),
+  #     which alone filters candidates by it. A node on an earlier release
+  #     does not read the field.
+  # This release must be on every node before the hosted decide switch
+  # leaves "off": a node on an older release refuses a policy that carries
+  # a member it does not know. The other fastpath/ changes are tests and
+  # test vectors (#2808 among them).
+  # Off switch: first set TR_FASTPATH_EDGE_HOSTED_DECIDE to "off" and let
+  # that roll out (65e856777 refuses a policy that carries either hosted
+  # decide member), then pin 65e856777 again. One node at a time.
+  # e1ed7b362: main after #2893. Its fastpath/ changes since 5e3ebc8b7:
+  #   - #2892: a settle's full record may wait past PublishWait (250 ms)
+  #     up to PublishMax (700 ms), borrowing the spare, the peer's wait and
+  #     at most half the owner's inside the same AnswerWithin, so a slow
+  #     record topic no longer answers settles failed; a call that budget
+  #     cuts short is no evidence against its owner. Each node writes a
+  #     per-minute "fastpath front door:" line that names why any terminal
+  #     answered failed.
+  #   - #2893: a pack's done-marking takes the lock it decides on
+  #     exclusively first, so auditor members marking one lease's packs no
+  #     longer abort each other on shared-lock upgrades. Members on either
+  #     release may run together.
+  #   - #2805: the hosted decide no longer passes every BYOK workspace to
+  #     Python. With one key per provider again, the edge reads a
+  #     workspace's BYOK providers as it did before multi-key BYOK. Live,
+  #     as the hosted decide is on.
+  #   - test vectors and a test-only port fix (#2865, the price refreshes).
+  # The wire format is unchanged, so the nodes may run either release while
+  # one is replaced. Off switch: pin 5e3ebc8b7 again. One node at a time.
+  # ddde9504f: main after #2904. Its fastpath/ changes since e1ed7b362:
+  #   - #2906: an owner notices a starved shard (no room under any lease,
+  #     its top-up refused for the floor or allowance) under
+  #     -starved-leases; this release's default `log` writes one line a
+  #     minute per such shard and closes nothing.
+  #   - #2903: the decide line names each key-fact cache miss's cause
+  #     (cache_miss) and the inline read-through's outcome (cache_wait);
+  #     the read-through itself stays off (-edge-decide-cache-wait 0) until
+  #     a node carries the new startup attribute.
+  #   - #2904: the edge can decide budget_strict keys with no limits, dark:
+  #     it acts only once the control plane publishes the
+  #     fastpath_pilot_strict_keys policy member, which waits for the
+  #     product rule that a limitless strict key never gains a first limit.
+  #   - test vectors (the price refreshes).
+  # No decision changes until a switch is set. The wire format is
+  # unchanged, so the nodes may run either release while one is replaced.
+  # Off switch: pin e1ed7b362 again. One node at a time.
+  fastpath_release        = "ddde9504f147db9d83402f9fb1cbb8d3820186a9"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -225,6 +302,14 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ddde9504f147db9d83402f9fb1cbb8d3820186a9" = {
+      fastpath   = "f8c0ae718e27acba890730426964017b3587f383fb0a686aa75096a323b28887"
+      sha256sums = "3a3c52badd01b15063d18aa38b95eb6abfadc0da20fb47145a314b0df5fee876"
+    }
+    "e1ed7b362a83d74fb7a0fdf972c65f2b86ba68e2" = {
+      fastpath   = "42eff1075063eb065ed35e86aca47b01a1a0626bc077238db35d8701f860f935"
+      sha256sums = "1b625c5550d8f96d6515a064360f2ee721cc23bfbb6038e63d205824e94f3320"
+    }
     "daedb45adc927a1e30e0d4ed41fe57c81aeccc76" = {
       fastpath   = "42e381dbe30a2380cd2bd6f6a556e09db2f2bafdeaa80b5d3dd310e3359e792a"
       sha256sums = "20d897793d7302991454cd11d5514883ce0fd529d38be91ce8bbbdb20843fd23"
@@ -244,6 +329,14 @@ locals {
     "541e687bf8dba385338fab24d5dfaa16a72fe9be" = {
       fastpath   = "7934c7a03b12934cc9f0cfbaa3aac328d9184311d803fd6852809fb5cfb1466b"
       sha256sums = "ba630193172aae6ec8ad119d8d1ab163630f54d3cf58d41fdba1144fe18561c3"
+    }
+    "65e856777546e0d0c67f0c8d049c3d54ba63c443" = {
+      fastpath   = "ecd6ce47f1b32c40bbbc6fce69c95d552296b6f234fb8e4841c259de3eb68ade"
+      sha256sums = "2110c83771dce88b4bb57d600dba1679716534edbd60497ea3d067666f23510b"
+    }
+    "5e3ebc8b70cb1fbae57704d5cffca0ef3b9c5ca1" = {
+      fastpath   = "1519270769ced33d35a54bdc3b36ab8380b95a035bbd83b572c45c640cd8ddf4"
+      sha256sums = "dfb305a1fb69cd94f20de824dda4925e0373e77ef5a8b17163d25e1fe37c57e3"
     }
   }
   fastpath_release_sha256      = try(local.fastpath_release_digests[local.fastpath_release].fastpath, "")
@@ -325,7 +418,8 @@ locals {
   # The money settings (docs/design/fast-admission-widening.md (b), WS0 of
   # section 8.2): a lease needs effective trust tier 3 (1 since 2026-11-13,
   # with the lower tiers' allowances below), a tier-3 workspace's
-  # allowance is $1,000 and a lease leaves at least $20 of the balance, in
+  # allowance is $1,000 and a lease leaves at least $20 of the balance ($2
+  # since 2026-11-20, at the floor below), in
   # microdollars. The startup script passes each as -required-tier,
   # -allowance and -floor (8af87998a and later take all three). A reset
   # alone keeps the unit's old arguments: each node takes them one at a
@@ -337,11 +431,38 @@ locals {
   # customer's, whose switch is off, so it takes today's path and cannot be
   # refused at the tier. Step 4: over the leases kept (seven days), the
   # largest lease under $4 and the lease spend far under a quarter of the
-  # allowance; a lease tops up at most $10. Rollback: remove the three
-  # and take each node the same way, which restores the release's defaults.
+  # allowance; a lease tops up at most $10. Rollback: each value written
+  # back as it was and each node taken the same way. Never remove an
+  # attribute to go back: a node without one runs the release's default,
+  # which for the floor is none and for the allowance bounds nothing.
   fastpath_required_tier = "1"
   fastpath_allowance     = "1000000000"
-  fastpath_floor         = "20000000"
+  # The floor, $2 since 2026-11-20 ($20 before; the design's (b), amended
+  # that day). It is the headroom a new lease must leave outside leases for
+  # the same workspace's synchronous requests, not a fraud control: the
+  # required tier and the allowances are. A lease is taken whole or not at
+  # all: the node's lease check refuses it unless the headroom is at least
+  # the floor plus the whole amount asked, and an ask is about a minute of
+  # the shard's spend, at least $0.01 and at most $10, so at $20 no balance
+  # under about $20 was ever leased. Read on 2026-11-20
+  # over seven days: of the workspaces at tier 1 or above left out for their
+  # balance alone, 55 had traffic, about 20% of all requests, most of it
+  # from balances under $5; the largest ordinary hold each could make (its
+  # largest prompt and 16,384 output tokens at its models' highest credit
+  # rates) was at most $0.50 for 51 of them and above $2 for one. A
+  # synchronous hold above the headroom left, while leases hold the rest, is
+  # answered 503 with Retry-After (TR_FASTPATH_LEASE_HEADROOM_503), which
+  # the client may retry: nothing is admitted or charged wrongly.
+  # Applying this changes the instances' metadata only. A node takes the
+  # value when its unit starts again, one node at a time, the other
+  # serving, by fastpath-deploy.md's "Lowering the floor", and until both
+  # have, a lease is checked at whichever floor its owner runs. The enabler's
+  # join and leave balances come down only after both nodes run it
+  # (tests/test_fastpath_enabler_deploy.py holds the order). The way back
+  # is "20000000" written here again, by reverting the change that lowered
+  # it, after the enabler's balances are raised; never the attribute
+  # removed, which would leave no floor at all.
+  fastpath_floor = "2000000"
   # The lower tiers' allowances (docs/design/fast-admission-widening.md
   # (b)), in microdollars, each at most the tier above's: $250 for tier 2
   # (paid, owner identity approved) and $100 for tier 1 (paid, identity not
@@ -349,7 +470,8 @@ locals {
   # allowance times 250 per workspace. They land with the pin of the first
   # release that takes -allowance-tier2 and -allowance-tier1 (#2542), and
   # the required tier is lowered to 1 in the same change. Only a node
-  # created from the script that reads them takes them (15 and 16 below);
+  # created from the script that reads them takes them (15 and 16 were the
+  # first; every node below runs it);
   # docs/runbooks/fastpath-deploy.md, "Lowering the required tier".
   # The enabler's tier is lowered after every node runs them.
   fastpath_allowance_tier2 = "250000000"
@@ -362,6 +484,35 @@ locals {
   fastpath_settle_hedge = ""
   fastpath_settle_hedge_metadata = {
     for name, value in { fastpath-settle-hedge = local.fastpath_settle_hedge } : name => value if value != ""
+  }
+  # What an owner does with a starved shard's leases (-starved-leases;
+  # docs/design/billing-503-reduction-2026-11.md, option A): "" leaves the
+  # attribute off, and a node runs its release's default (log: logged,
+  # nothing closed); "close" turns it on, "off" silences it. Set only with
+  # a pinned release that takes the flag, and only a node created from the
+  # script that reads the attribute takes it, by the unit rewrite in
+  # docs/runbooks/fastpath-deploy.md, "Starved leases".
+  fastpath_starved_leases = ""
+  fastpath_starved_leases_metadata = {
+    for name, value in { fastpath-starved-leases = local.fastpath_starved_leases } : name => value if value != ""
+  }
+  # The decide path's read-through (-edge-decide-cache-wait,
+  # docs/design/fast-admission-e2-decide.md decision 2): "" leaves the
+  # attribute off, and a node runs its release's default, no wait; "100ms"
+  # has a request whose cached key or credit entry is cold or stale wait,
+  # on a timer of that length started after its first look, for the strong
+  # read that fills it, rather than pass as cache.key. Set only with a
+  # pinned release that takes the flag, and only a node created from the
+  # script that reads the attribute takes it, by the unit rewrite in
+  # docs/runbooks/fastpath-deploy.md, "The decide cache's wait". A node's
+  # own value, its for_each entry's cache_wait below, takes this one's place
+  # on that node alone; "" there leaves this one. So "0", or "" again, here
+  # turns the wait off only where no node carries its own: the off switch is
+  # every cache_wait "" (or "0") as well, and before pinning a release
+  # without the flag, every value "", since "0" still passes it.
+  fastpath_edge_decide_cache_wait = ""
+  fastpath_edge_decide_cache_wait_metadata = {
+    for name, value in { fastpath-edge-decide-cache-wait = local.fastpath_edge_decide_cache_wait } : name => value if value != ""
   }
 }
 
@@ -644,9 +795,27 @@ resource "google_compute_instance" "fastpath_node" {
   # passed neither -allowance-tier2 nor -allowance-tier1 from their
   # attributes. The same release and metadata; 13 and 14 were drained, left
   # the edge backend one apply before their removal, then were removed.
+  #
+  # 17 and 18 took the places of 15 and 16 the same way, for the settle
+  # log's hedge (#2671), starved leases (#2906) and the decide cache's wait
+  # (#2903): the script 15 and 16 ran, from before them, passed none of
+  # -settle-hedge, -starved-leases or -edge-decide-cache-wait from their
+  # attributes, and checked no release against its pinned digests (#2668).
+  # The same release and metadata; 15 and 16 were drained, left the edge
+  # backend one apply before their removal, then were removed.
+  #
+  # cache_wait is the node's own fastpath-edge-decide-cache-wait: "" adds
+  # nothing, so the node carries local.fastpath_edge_decide_cache_wait's
+  # value or none; "0" or 1ms to 250ms is the node's alone and takes the
+  # fleet value's place. Only a node from 17 on runs the script that reads
+  # the attribute, so only such a node carries one, and the decide path must
+  # be on (tests/test_fastpath_edge_decide_cache_wait.py). Every entry names
+  # cache_wait, so the entries share one shape. 17 carried 100ms first, the
+  # canary of docs/runbooks/fastpath-deploy.md, "The decide cache's wait"
+  # step 2, read beside 18 for an hour (step 3); 18 carries it since.
   for_each = {
-    "tr-fastpath-15" = { zone = "us-central1-a", machine_type = "e2-standard-4" }
-    "tr-fastpath-16" = { zone = "us-central1-b", machine_type = "e2-standard-4" }
+    "tr-fastpath-17" = { zone = "us-central1-a", machine_type = "e2-standard-4", cache_wait = "100ms" }
+    "tr-fastpath-18" = { zone = "us-central1-b", machine_type = "e2-standard-4", cache_wait = "100ms" }
   }
 
   project      = local.gcp_project_id
@@ -672,6 +841,8 @@ resource "google_compute_instance" "fastpath_node" {
     scopes = ["cloud-platform"]
   }
 
+  # The node's own cache_wait comes after the fleet's decide cache wait, so
+  # it takes that value's place; "" adds nothing.
   metadata = merge({
     enable-oslogin               = "TRUE"
     fastpath-release             = local.fastpath_release
@@ -685,7 +856,7 @@ resource "google_compute_instance" "fastpath_node" {
     fastpath-floor               = local.fastpath_floor
     fastpath-allowance-tier2     = local.fastpath_allowance_tier2
     fastpath-allowance-tier1     = local.fastpath_allowance_tier1
-  }, local.fastpath_edge_snapshot, local.fastpath_settle_hedge_metadata)
+  }, local.fastpath_edge_snapshot, local.fastpath_starved_leases_metadata, local.fastpath_edge_decide_cache_wait_metadata, { for name, value in { fastpath-edge-decide-cache-wait = each.value.cache_wait } : name => value if value != "" }, local.fastpath_settle_hedge_metadata)
 
   metadata_startup_script = templatefile("${path.module}/fastpath_node_startup.sh.tftpl", {
     release_bucket = google_storage_bucket.fastpath_releases.name

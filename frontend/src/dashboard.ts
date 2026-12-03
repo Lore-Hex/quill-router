@@ -87,7 +87,7 @@ const SIGNIN_MODES: Record<SigninMode, SigninModeCopy> = {
   signup: {
     kicker: "Create your account",
     title: "Get your API key",
-    sub: "No card required. Start with 1 million free tokens.",
+    sub: "No card required. Start with up to 1 million free tokens.",
     ask: "Already have an account?",
     action: "Sign in",
     to: "signin",
@@ -142,6 +142,76 @@ function trackFunnelEvent(event: MarketingFunnelEvent): void {
     keepalive: true,
   }).catch(() => {
     /* measurement is best-effort and must never interrupt sign-in */
+  });
+}
+
+// Shared click tracker for every page that loads this script. It sends fixed
+// labels only: where on the page (section), what kind of control, and for a
+// link the destination path (same site) or host (elsewhere). Never link text,
+// queries, fragments or anything typed. The Axiom export maps paths to page names.
+type ClickSection = "site_menu" | "header" | "body" | "footer";
+type ClickKind = "sign_in" | "link" | "outside_link" | "same_page" | "copy" | "expand" | "button";
+interface ClickDetails {
+  section: ClickSection;
+  kind: ClickKind;
+  destination_path?: string;
+  destination_host?: string;
+}
+const CLICKABLE = "a[href], button, summary, [role='button']";
+// Caps one page view's events, so repeated copy or tab clicks cannot flood the feed.
+const MAX_TRACKED_CLICKS = 30;
+let trackedClicks = 0;
+
+function clickSection(element: Element): ClickSection | null {
+  // Pop-ups (the sign-in dialog) report through their own events.
+  if (element.closest("dialog")) return null;
+  if (element.closest(".trnav")) return "site_menu";
+  if (element.closest(".site-footer")) return "footer";
+  if (element.closest(".public-hero, .compare-hero, main > section:first-of-type")) return "header";
+  if (element.closest("main")) return "body";
+  return null;
+}
+
+// Copy buttons come from several components: each has a data-*copy* attribute, the
+// copy-code action, or a label starting "Copy". The label is read here, never sent.
+function isCopyControl(element: HTMLElement): boolean {
+  if (element.closest('[data-action="copy-code"]')) return true;
+  if (element.getAttributeNames().some((name) => name.startsWith("data-") && name.includes("copy"))) return true;
+  return /^copy\b/i.test((element.getAttribute("aria-label") || element.textContent || "").trim());
+}
+
+function clickDetails(element: HTMLElement): Omit<ClickDetails, "section"> {
+  if (element.closest('[data-action="open-signin"]')) return { kind: "sign_in" };
+  if (isCopyControl(element)) return { kind: "copy" };
+  if (element.tagName === "SUMMARY") return { kind: "expand" };
+  if (!(element instanceof HTMLAnchorElement)) return { kind: "button" };
+  let url: URL;
+  try {
+    url = new URL(element.href, location.href);
+  } catch {
+    return { kind: "link" };
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return { kind: "outside_link" };
+  if (url.origin !== location.origin) return { kind: "outside_link", destination_host: url.hostname };
+  if (url.pathname === location.pathname && url.hash) return { kind: "same_page" };
+  return { kind: "link", destination_path: url.pathname };
+}
+
+function trackPageClick(target: HTMLElement): void {
+  const element = target.closest(CLICKABLE) as HTMLElement | null;
+  if (!element || trackedClicks >= MAX_TRACKED_CLICKS) return;
+  const section = clickSection(element);
+  if (!section) return;
+  trackedClicks += 1;
+  const click: ClickDetails = { section, ...clickDetails(element) };
+  void fetch("/analytics/events", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ event: "page.clicked", click }),
+    credentials: "same-origin",
+    keepalive: true,
+  }).catch(() => {
+    /* measurement is best-effort and must never interrupt navigation */
   });
 }
 
@@ -343,7 +413,7 @@ function applyAuthAwareChrome(): void {
     const homepageCta = el.hasAttribute("data-homepage-cta");
     replacement.textContent = homepageCta
       ? "Get my API key"
-      : el.textContent && el.textContent.trim().toLowerCase().includes("api key")
+      : el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key")
         ? "Open console"
         : "Console";
     if (homepageCta) replacement.setAttribute("data-homepage-cta", "");
@@ -353,7 +423,7 @@ function applyAuthAwareChrome(): void {
   // visitors. Hide them for signed-in people, keeping their space so the
   // page does not shift.
   const signupNote = /no card required|free tokens|starter credit/i;
-  document.querySelectorAll<HTMLElement>(".cta-note, .md-no-card, .compare-cta-note, .microcopy, [data-signup-note]").forEach((note) => {
+  document.querySelectorAll<HTMLElement>(".cta-note, .md-no-card, .compare-cta-note, .hero-free-note, .microcopy, [data-signup-note]").forEach((note) => {
     if (note.matches(".cta-note, [data-signup-note]") || signupNote.test(note.textContent || "")) {
       note.style.visibility = "hidden";
     }
@@ -368,6 +438,7 @@ function init(): void {
   document.addEventListener("click", (event) => {
     const target = event.target as HTMLElement | null;
     if (!target) return;
+    trackPageClick(target);
     const opener = target.closest('[data-action="open-signin"]') as HTMLElement | null;
     if (opener) {
       event.preventDefault();

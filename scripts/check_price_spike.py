@@ -561,6 +561,17 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             Decimal("0.00000003"),
             Decimal("0.000000075"),
         ),
+        # Verified 2026-11-24 against https://www.siliconflow.com/models and
+        # https://www.siliconflow.com/pricing: Kimi-K2.5 is $0.50 input /
+        # $0.15 cached input / $2.50 output per M, up from 0.45 / 0.07 / 2.25.
+        # Only cached input reaches the 2x gate (x2.14). This hold kept every
+        # SiliconFlow row, including newly priced ones, at its committed state.
+        (
+            "moonshotai/kimi-k2.5 [siliconflow:siliconflow:moonshotai/Kimi-K2.5] cached-input",
+            "prompt",
+            Decimal("0.00000007"),
+            Decimal("0.00000015"),
+        ),
         # Verified 2026-09-22 against https://www.siliconflow.com/pricing:
         # Gemma 4 31B realtime USD/M = 0.75 input / 0.25 cached / 1.00 output.
         # Approve only the observed old-to-new endpoint rates, not future jumps.
@@ -587,6 +598,20 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "completion",
             Decimal("0.0000004"),
             Decimal("0.000001"),
+        ),
+        # Inceptron's authenticated /v1/models on 2026-11-20, USD per input token.
+        (
+            "deepseek/deepseek-v4-flash-0731 "
+            "[inceptron:inceptron:deepseek-ai/DeepSeek-V4-Flash-0731]",
+            "prompt",
+            Decimal("6.2E-8"),
+            Decimal("1.3E-7"),
+        ),
+        (
+            "z-ai/glm-5.3 [inceptron:inceptron:zai-org/GLM-5.3]",
+            "prompt",
+            Decimal("2.445E-7"),
+            Decimal("1.05E-6"),
         ),
         # Verified in Inceptron's authenticated catalog on 2026-09-22:
         # https://api.inceptron.io/v1/models, pricing.input_cache_reads=4E-8
@@ -822,6 +847,44 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "[wafer:wafer:DeepSeek-V4.1-Flash-1017] cached-input",
             "prompt", Decimal("3E-9"), Decimal("8E-9"),
         ),
+        # Makora's authenticated GET https://inference.makora.com/v1/models,
+        # the account's billable prices, as read by the 2026-11-28 01:12Z
+        # refresh, and OpenRouter's public listing of Makora's endpoints
+        # (GET https://openrouter.ai/api/v1/models/<model>/endpoints, provider
+        # "Makora"), verified 2026-11-28 03:40Z. The two agree on every value:
+        # Kimi K3 is $1.00 input and $0.50 cache read per M (was $0.36 and
+        # $0.16); GLM 5.3 is $1.50 input and $0.26 cache read (was $0.18 and
+        # $0.125); Gemma 4 26B A4B output is $0.28 (was $0.10). Makora's other
+        # prices moved under 2x. Until these were approved the refresh kept
+        # Makora's 2026-11-05 manifest, which also kept its new models out.
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]",
+            "prompt", Decimal("3.6E-7"), Decimal("0.000001"),
+        ),
+        (
+            "moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input",
+            "prompt", Decimal("1.6E-7"), Decimal("5E-7"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]",
+            "prompt", Decimal("1.8E-7"), Decimal("0.0000015"),
+        ),
+        (
+            "z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input",
+            "prompt", Decimal("1.25E-7"), Decimal("2.6E-7"),
+        ),
+        (
+            "google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]",
+            "completion", Decimal("1E-7"), Decimal("2.8E-7"),
+        ),
     }
 )
 
@@ -1014,13 +1077,18 @@ def _load_provider_manifests(directory: Path) -> dict[str, dict[str, str]]:
         provider = raw.get("provider")
         if not isinstance(provider, str) or not provider:
             raise ValueError(f"provider manifest has no provider slug: {path}")
-        if provider != path.stem:
+        toolcall_feed = path.name == "scaledown_toolcall.json"
+        if provider != ("scaledown" if toolcall_feed else path.stem):
             raise ValueError(
                 f"provider manifest slug {provider!r} does not match {path.name}"
             )
         rows = raw.get("models")
         if not isinstance(rows, list):
             raise ValueError(f"provider manifest has no models list: {path}")
+        if toolcall_feed and not (len(rows) == 1 and isinstance(rows[0], dict)
+                                  and rows[0].get("id") == "scaledown/toolcall"
+                                  and rows[0].get("upstream_id") == "toolcall"):
+            raise ValueError(f"{path}: expected exactly the native ScaleDown Toolcall row")
 
         scale = _manifest_scale(raw, path)
 

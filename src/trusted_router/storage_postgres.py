@@ -105,14 +105,22 @@ from trusted_router.storage_errors import (
 )
 from trusted_router.storage_gcp_codec import (
     SIGNUP_CREDIT_DOMAIN_KIND,
+    STARTER_SESSION_KIND,
     byok_id,
     email_domain,
     member_id,
     normalize_email,
+    starter_session_holder,
+    starter_session_needs_write,
     workspace_key_id,
 )
 from trusted_router.storage_gcp_counters import credit_shard_count, distribute_credit_amount
-from trusted_router.storage_key_patch import TYPED_LIMIT_PATCH_FIELDS, apply_key_patch
+from trusted_router.storage_key_patch import (
+    TYPED_LIMIT_PATCH_FIELDS,
+    StrictKeyFirstLimit,
+    apply_key_patch,
+    has_spend_limit,
+)
 from trusted_router.storage_key_usage import (
     CHAT_BROWSER_KEY_INDEX_KIND,
     api_key_from_json,
@@ -589,6 +597,10 @@ def _video_due_id(job: VideoJob) -> str:
     they only have to be internally consistent.
     """
     return f"{job.next_poll_at}#{job.id}"
+
+
+#: Statement bound for the best-effort starter-session gate (services/starter_session_gate.py).
+STARTER_SESSION_STATEMENT_MS = 500
 
 
 class PostgresStore(OperationalAnalyticsReads):
@@ -1548,9 +1560,10 @@ class PostgresStore(OperationalAnalyticsReads):
         credit_domain_limit: int | None = None,
     ) -> User:
         if social_rewards_issuer is not None and (
-            not social_rewards_issuer.strip() or trial_credit_microdollars != 150_000
+            not social_rewards_issuer.strip()
+            or not 0 < (trial_credit_microdollars or 0) <= DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
         ):
-            raise ValueError("social rewards enrollment requires the 150000 signup grant")
+            raise ValueError("social rewards enrollment requires an eligible ordinary signup grant")
         normalized_email = normalize_email(email or user_id)
 
         def ensure(conn: Any) -> User:
@@ -1815,9 +1828,10 @@ class PostgresStore(OperationalAnalyticsReads):
         deleted: bool | None = None,
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         return self._run_transaction(lambda conn: self._update_workspace_tx(
-            conn, workspace_id, name=name, deleted=deleted,
+            conn, workspace_id, name=name, deleted=deleted, origin_policy=origin_policy,
             billing_paused=billing_paused, billing_pause_reason=billing_pause_reason,
         ))
 
@@ -1825,6 +1839,7 @@ class PostgresStore(OperationalAnalyticsReads):
         self, conn: Any, workspace_id: str, *, name: str | None = None,
         deleted: bool | None = None, billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
+        origin_policy: str | None = None,
     ) -> Workspace | None:
         workspace = self._read_entity_tx(
             conn, "workspace", workspace_id, Workspace, for_update=True
@@ -1881,6 +1896,8 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace.deleted = deleted
         if name is not None:
             workspace.name = name
+        if origin_policy is not None:
+            workspace.origin_policy = origin_policy
         if billing_paused is not None:
             causes = set(workspace.billing_pause_causes)
             if billing_paused:
@@ -2662,6 +2679,17 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(txn)
 
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None:
+        def txn(conn: Any) -> User | None:
+            user = self._read_entity_tx(conn, "user", user_id, User, for_update=True)
+            if user is None or user.paypal_payer_email_matches is matches:
+                return user
+            user.paypal_payer_email_matches = matches
+            self._write_entity_tx(conn, "user", user.id, user)
+            return user
+
+        return self._run_transaction(txn)
+
     def clear_user_phone(self, user_id: str) -> User | None:
         self._not_implemented("clear_user_phone")
 
@@ -2913,7 +2941,9 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(create)
 
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None:
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None:
         lookup_hash = lookup_hash_api_key(raw_nonce)
 
         def consume(conn: Any) -> WalletChallenge | None:
@@ -2961,6 +2991,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 raw_nonce=raw_nonce,
                 scope_id=scope_id,
             ):
+                return None
+            if accepts is not None and not accepts(record):
                 return None
             record.consumed_at = iso_now()
             self._write_entity_tx(
@@ -3198,6 +3230,41 @@ class PostgresStore(OperationalAnalyticsReads):
             )
         )
 
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        def peek(conn: Any) -> str | None:
+            # Best-effort gate read on the authorize path: never wait long.
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            current = self._read_entity_tx(conn, STARTER_SESSION_KIND, session_key, dict)
+            return starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+
+        if not record:
+            return self._run_transaction(peek)
+
+        def txn(conn: Any) -> str | None:
+            if self._supports_statement_timeout:
+                # Integer milliseconds: pgadapter rejects the quoted unit forms.
+                conn.execute(f"SET LOCAL statement_timeout = {STARTER_SESSION_STATEMENT_MS}")
+            # Seed the row before locking it: FOR UPDATE cannot lock an absent
+            # row under READ COMMITTED, so two first claimers would both win.
+            self._insert_entity_once_tx(
+                conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+            )
+            current = self._read_entity_tx(
+                conn, STARTER_SESSION_KIND, session_key, dict, for_update=True,
+            )
+            found = starter_session_holder(current, workspace_id, now=now, window_seconds=window_seconds)
+            if found is None and starter_session_needs_write(current, workspace_id, now=now, window_seconds=window_seconds):
+                self._write_entity_tx(
+                    conn, STARTER_SESSION_KIND, session_key, {"workspace_id": workspace_id, "at": now},
+                )
+            return found
+
+        return self._run_transaction(txn)
+
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -3269,6 +3336,14 @@ class PostgresStore(OperationalAnalyticsReads):
 
         self._run_transaction(txn)
 
+    def managed_key_promoted(self, provider: str, generation: str) -> bool:
+        return self._read_entity("managed_key_promotion", f"{provider}#{generation}", dict) is not None
+
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None:
+        self._run_transaction(lambda conn: self._insert_entity_once_tx(
+            conn, "managed_key_promotion", f"{provider}#{generation}", {"promoted": True},
+        ))
+
     def record_webhook_event_once(self, source: str, event_id: str) -> bool:
         return self._run_transaction(
             lambda conn: self._insert_entity_once_tx(
@@ -3281,21 +3356,49 @@ class PostgresStore(OperationalAnalyticsReads):
 
     # API keys ---------------------------------------------------------------
 
-    def _write_key_limit_caps_tx(self, conn: Any, key: ApiKey) -> None:
-        """Write cap configuration only for the one supported shard layout.
+    def _write_key_limit_caps_tx(
+        self, conn: Any, key: ApiKey, *, create_if_missing: bool = False
+    ) -> None:
+        """The one writer of tr_key_limit's limit columns on Postgres.
 
         Postgres key-limit rows are single-shard by construction. Keeping all
         cap writes here makes a future or damaged multi-shard layout fail
         closed instead of replicating a full cap across shards or updating no
         row while reporting success.
+
+        It also holds the strict-key rule against the stored row, in the same
+        transaction: a budget_strict key whose row has no limit never gains
+        one (StrictKeyFirstLimit), whatever wrote the entity. With
+        ``create_if_missing`` (key creation, a federated key's first write) a
+        key with no row gets one, inserted with its limits.
         """
-        rows = conn.execute(
-            "SELECT workspace_id, shard FROM tr_key_limit"
-            " WHERE key_hash = %s ORDER BY workspace_id, shard FOR UPDATE",
-            (key.hash,),
-            prepare=False,
-        ).fetchall()
-        layout = [(str(workspace_id), int(shard)) for workspace_id, shard in rows]
+        rows = self._key_limit_caps_rows_tx(conn, key.hash)
+        if not rows and create_if_missing:
+            inserted = conn.execute(
+                "INSERT INTO tr_key_limit"
+                " (workspace_id, key_hash, shard, limit_micro, include_byok,"
+                " day_limit_micro, week_limit_micro, month_limit_micro,"
+                " source_updated_at, updated_at)"
+                " VALUES (%s, %s, 0, %s::bigint, %s, %s::bigint, %s::bigint, %s::bigint,"
+                " CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)"
+                " ON CONFLICT (workspace_id, key_hash, shard) DO NOTHING",
+                (
+                    key.workspace_id,
+                    key.hash,
+                    _int8_param(key.limit_microdollars),
+                    key.include_byok_in_limit,
+                    _int8_param(key.limit_daily_microdollars),
+                    _int8_param(key.limit_weekly_microdollars),
+                    _int8_param(key.limit_monthly_microdollars),
+                ),
+                prepare=False,
+            )
+            if inserted.rowcount == 1:
+                return
+            # A concurrent first write inserted the row: hold this write to
+            # the rule against what it wrote.
+            rows = self._key_limit_caps_rows_tx(conn, key.hash)
+        layout = [(str(row[0]), int(row[1])) for row in rows]
         expected = [(key.workspace_id, 0)]
         if layout != expected:
             shards = [shard for _workspace_id, shard in layout]
@@ -3305,6 +3408,9 @@ class PostgresStore(OperationalAnalyticsReads):
                 "shard 0 is required; distributing a cap across shards is not "
                 "implemented on this backend"
             )
+        stored_limit = any(value is not None for value in rows[0][2:])
+        if key.budget_strict and not stored_limit and has_spend_limit(key):
+            raise StrictKeyFirstLimit()
         cursor = conn.execute(
             "UPDATE tr_key_limit SET"
             " limit_micro = %s::bigint, include_byok = %s,"
@@ -3329,6 +3435,20 @@ class PostgresStore(OperationalAnalyticsReads):
                 f"cannot write caps for key_hash={key.hash}: cap UPDATE affected "
                 f"{cursor.rowcount} rows; exactly one row at shard 0 is required"
             )
+
+    @staticmethod
+    def _key_limit_caps_rows_tx(conn: Any, key_hash: str) -> list[Any]:
+        """A key's tr_key_limit rows (workspace, shard, then its four limits),
+        locked for this transaction."""
+        return list(
+            conn.execute(
+                "SELECT workspace_id, shard, limit_micro, day_limit_micro,"
+                " week_limit_micro, month_limit_micro FROM tr_key_limit"
+                " WHERE key_hash = %s ORDER BY workspace_id, shard FOR UPDATE",
+                (key_hash,),
+                prepare=False,
+            ).fetchall()
+        )
 
     def create_api_key(
         self,
@@ -3392,13 +3512,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 workspace_key_id(workspace_id, key.hash),
                 {"key_id": key.hash},
             )
-            conn.execute(
-                "INSERT INTO tr_key_limit "
-                "(workspace_id, key_hash, shard, source_updated_at, updated_at) "
-                "VALUES (%s, %s, 0, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-                (workspace_id, key.hash),
-            )
-            self._write_key_limit_caps_tx(conn, key)
+            self._write_key_limit_caps_tx(conn, key, create_if_missing=True)
 
         self._run_transaction(create)
         return raw, key
@@ -3444,14 +3558,7 @@ class PostgresStore(OperationalAnalyticsReads):
             # fail-closes with KEY_MISSING when a key has a JSON entity but
             # no typed row, which would 402 every federated user. Limits come
             # from the home record; usage and reserved start at zero.
-            conn.execute(
-                "INSERT INTO tr_key_limit"
-                " (workspace_id, key_hash, shard) VALUES (%s, %s, 0)"
-                " ON CONFLICT (workspace_id, key_hash, shard) DO NOTHING",
-                (key.workspace_id, key.hash),
-                prepare=False,
-            )
-            self._write_key_limit_caps_tx(conn, key)
+            self._write_key_limit_caps_tx(conn, key, create_if_missing=True)
             return key
 
         return self._run_transaction(upsert)
@@ -4326,14 +4433,6 @@ class PostgresStore(OperationalAnalyticsReads):
         encrypted_secret: EncryptedSecretEnvelope | None = None,
     ) -> ByokProviderConfig:
         self._not_implemented("upsert_byok_provider")
-
-    def save_byok_provider(self, config: ByokProviderConfig) -> ByokProviderConfig:
-        self._not_implemented("save_byok_provider")
-
-    def mutate_byok_provider(
-        self, workspace_id: str, provider: str, change: Callable[[ByokProviderConfig | None], ByokProviderConfig | None],
-    ) -> ByokProviderConfig | None:
-        self._not_implemented("mutate_byok_provider")
 
     def list_byok_providers(self, workspace_id: str) -> list[ByokProviderConfig]:
         self._not_implemented("list_byok_providers")
@@ -6930,11 +7029,17 @@ class PostgresStore(OperationalAnalyticsReads):
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None:
         self._not_implemented("clear_stripe_payment_method")
 
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]:
+        self._not_implemented("claim_auto_refill")
+
     def record_auto_refill_outcome(
         self,
         workspace_id: str,
         *,
         status: str,
+        attempt_key: str | None = None,
     ) -> CreditAccount | None:
         self._not_implemented("record_auto_refill_outcome")
 
@@ -7772,6 +7877,59 @@ class PostgresStore(OperationalAnalyticsReads):
 
         return self._run_transaction(list_samples)
 
+    def provider_account_refusal_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]:
+        def list_refusals(conn: Any) -> list[ProviderBenchmarkSample]:
+            # Same bounded window as provider_route_benchmark_samples: kind plus
+            # a range on indexed_at, the leading columns of tr_entities_recent.
+            # Probe samples only here. This backend records a successful organic
+            # request as a generation row, not a provider_benchmark row, so its
+            # organic recoveries are invisible to this read; counting organic
+            # refusals without them would alert on a provider that already
+            # recovered. Probes carry both outcomes. A route with one 401/403
+            # in the window returns its newest probe Credits samples whatever
+            # their outcome; the per-route cap keeps a busy route from
+            # crowding out a quiet one.
+            rows = conn.execute(
+                "WITH organic AS ("
+                "SELECT body, id, indexed_at FROM tr_entities "
+                "WHERE kind = 'provider_benchmark' "
+                "AND indexed_at >= %s::timestamptz "
+                "AND body ->> 'source' = 'synthetic' "
+                "AND body ->> 'usage_type' = 'Credits'"
+                "), refused AS ("
+                "SELECT DISTINCT body ->> 'provider' AS provider, body ->> 'model' AS model "
+                "FROM organic WHERE body ->> 'error_status' IN ('401', '403')"
+                "), ranked AS ("
+                "SELECT organic.body, organic.id, organic.indexed_at, ROW_NUMBER() OVER ("
+                "PARTITION BY organic.body ->> 'provider', organic.body ->> 'model' "
+                "ORDER BY organic.indexed_at DESC, organic.id DESC) AS route_rank "
+                "FROM organic JOIN refused "
+                "ON refused.provider = organic.body ->> 'provider' "
+                "AND refused.model = organic.body ->> 'model'"
+                ") SELECT body FROM ranked WHERE route_rank <= %s "
+                "ORDER BY indexed_at DESC, id DESC LIMIT %s",
+                (cutoff, max(1, per_route_limit), max(1, limit)),
+            ).fetchall()
+            known = {field.name for field in dataclasses.fields(ProviderBenchmarkSample)}
+            samples: list[ProviderBenchmarkSample] = []
+            for row in rows:
+                raw = row[0]
+                data = json.loads(raw) if isinstance(raw, str) else dict(raw)
+                samples.append(
+                    ProviderBenchmarkSample(
+                        **{key: value for key, value in data.items() if key in known}
+                    )
+                )
+            return samples
+
+        return self._run_transaction(list_refusals)
+
     def record_synthetic_probe_sample(self, sample: SyntheticProbeSample) -> None:
         def record(conn: Any) -> None:
             self._write_indexed_entity_tx(
@@ -8094,6 +8252,44 @@ class PostgresStore(OperationalAnalyticsReads):
             workspace_id,
             api_key_hash=api_key_hash,
             date=date,
+            tag_key=tag_key,
+            tag_value=tag_value,
+            limit=limit,
+        )
+
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = None,
+        tag_key: str | None = None,
+        tag_value: str | None = None,
+    ) -> dict[str, Any]:
+        if self._record_read_backend != "clickhouse":
+            self._not_implemented("activity_tag_summary")
+        return super().activity_tag_summary(
+            workspace_id,
+            start_at=start_at,
+            group_by=group_by,
+            tag_key=tag_key,
+            tag_value=tag_value,
+        )
+
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = None,
+        limit: int = 50,
+    ) -> Any:
+        if self._record_read_backend != "clickhouse":
+            self._not_implemented("activity_tag_events")
+        return super().activity_tag_events(
+            workspace_id,
+            start_at=start_at,
             tag_key=tag_key,
             tag_value=tag_value,
             limit=limit,
