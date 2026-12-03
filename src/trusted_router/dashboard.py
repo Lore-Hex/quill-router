@@ -3830,6 +3830,7 @@ def _render_public_page(
     robots_meta: str | None = None,
     extra_context: Mapping[str, object] | None = None,
     extra_json_ld: Sequence[dict[str, object]] = (),
+    signin_origin: str | None = None,
 ) -> str:
     canonical_url = canonical_url_override or canonical_public_url(settings, path)
     resolved_site_url = site_url or canonical_url
@@ -3897,7 +3898,9 @@ def _render_public_page(
             ),
             google_enabled=settings.google_oauth_enabled,
             github_enabled=settings.github_oauth_enabled,
-            wallet_signin_href=settings.wallet_signin_href,
+            wallet_signin_href=(
+                f"{signin_origin}/?reason=signin" if signin_origin else settings.wallet_signin_href
+            ),
             static_version=_static_version(settings),
             provider_catalog_example_json=json.dumps(
                 PROVIDER_CATALOG_EXAMPLE,
@@ -3916,7 +3919,9 @@ def _render_public_page(
     )
 
 
-def public_not_found_html(settings: Settings, requested_path: str) -> str:
+def public_not_found_html(
+    settings: Settings, requested_path: str, *, signin_origin: str | None = None
+) -> str:
     # ASGI paths are decoded user input, not the trusted paths of published pages.
     safe_path = "/" + quote(requested_path.lstrip("/"), safe="/")
     return _render_public_page(
@@ -3925,6 +3930,7 @@ def public_not_found_html(settings: Settings, requested_path: str) -> str:
         path=safe_path,
         site_url=f"https://{settings.trusted_domain}{safe_path}",
         robots_meta="noindex,follow",
+        signin_origin=signin_origin,
     )
 
 

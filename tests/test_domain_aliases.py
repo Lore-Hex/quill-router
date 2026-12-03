@@ -172,6 +172,170 @@ def test_alias_www_and_status_redirects_stay_on_alias(client: TestClient) -> Non
     assert escaped_status.headers["location"] == "https://allyrouter.com/models?view=all"
 
 
+@pytest.mark.parametrize("domain", ["trustedrouter.com", "allyrouter.com", "uptimerouter.com"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/auth/google/login",
+        "/auth/github/login",
+        "/v1/auth/wallet/challenge",
+        "/console",
+        "/signup",
+        "/pricing?view=all",
+    ],
+)
+def test_trust_host_sends_sign_in_and_site_paths_to_its_apex(
+    client: TestClient,
+    domain: str,
+    path: str,
+) -> None:
+    # Control signs in only for an apex origin: on the trust host these
+    # answered 400 (OAuth) and 403 (wallet).
+    response = client.get(path, headers={"host": f"trust.{domain}"}, follow_redirects=False)
+
+    assert response.status_code == 308
+    assert response.headers["location"] == f"https://{domain}{path}"
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/",
+        "/trust",
+        "/trust/gcp-release.json",
+        "/trust/image-digest-gcp.txt",
+        "/trust/control-plane.json",
+        "/status.json",
+        "/v1/models/picker",
+        "/robots.txt",
+    ],
+)
+def test_trust_host_keeps_serving_the_trust_page_and_its_records(
+    client: TestClient,
+    path: str,
+) -> None:
+    response = client.get(path, headers={"host": "trust.allyrouter.com"}, follow_redirects=False)
+
+    assert response.status_code == 200, path
+
+
+def test_trust_host_redirect_runs_on_control_where_the_balancer_sends_auth() -> None:
+    app = create_app(
+        Settings(environment="test", service_surface="control"),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+
+    response = TestClient(app).get(
+        "/auth/google/login",
+        headers={"host": "trust.allyrouter.com"},
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 308
+    assert response.headers["location"] == "https://allyrouter.com/auth/google/login"
+
+
+@pytest.mark.parametrize("path", ["/", "/trust"])
+def test_trust_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient, path: str) -> None:
+    from bs4 import BeautifulSoup
+
+    on_trust_host = BeautifulSoup(
+        client.get(path, headers={"host": "trust.allyrouter.com"}).text, "html.parser"
+    ).select_one("#signinModal")
+    on_apex = BeautifulSoup(
+        client.get("/trust", headers={"host": "allyrouter.com"}).text, "html.parser"
+    ).select_one("#signinModal")
+
+    assert on_trust_host is not None and on_apex is not None
+    # Wallet sign-in refuses the trust-host origin, so SIWE must not run there.
+    assert on_trust_host.select_one("[data-action=\"metamask-signin\"]") is None
+    assert [a["href"] for a in on_trust_host.select("a.signin-metamask")] == [
+        "https://allyrouter.com/?reason=signin"
+    ]
+    assert on_apex.select_one("[data-action=\"metamask-signin\"]") is not None
+    assert on_apex.select("a.signin-metamask") == []
+
+
+def test_trust_host_not_found_page_also_signs_in_on_the_apex(client: TestClient) -> None:
+    # Allowlisted paths that do not exist (an unknown /trust/* record) 404 on
+    # the trust host itself; that page carries the same sign-in dialog.
+    from bs4 import BeautifulSoup
+
+    missing = client.get(
+        "/trust/no-such-record.txt",
+        headers={"host": "trust.allyrouter.com", "accept": "text/html"},
+    )
+    apex_missing = client.get(
+        "/no-such-page",
+        headers={"host": "allyrouter.com", "accept": "text/html"},
+    )
+
+    assert missing.status_code == 404
+    modal = BeautifulSoup(missing.text, "html.parser").select_one("#signinModal")
+    assert modal is not None
+    assert modal.select_one("[data-action=\"metamask-signin\"]") is None
+    assert [a["href"] for a in modal.select("a.signin-metamask")] == [
+        "https://allyrouter.com/?reason=signin"
+    ]
+    assert apex_missing.status_code == 404
+    assert "data-action=\"metamask-signin\"" in apex_missing.text
+
+
+@pytest.mark.parametrize(
+    ("host", "expected"),
+    [
+        ("uptimerouter.com", "uptimerouter.com"),
+        ("trust.uptimerouter.com", None),
+        ("status.uptimerouter.com", None),
+        ("www.uptimerouter.com", None),
+    ],
+)
+def test_oauth_domain_is_apex_only_even_for_hosts_that_map_to_an_alias(
+    host: str, expected: str | None
+) -> None:
+    # The middleware redirects www/status/trust before OAuth runs; this pins
+    # the apex-only check itself so it never adopts the alias mapping.
+    from trusted_router.routes.oauth import _request_oauth_domain
+
+    assert _request_oauth_domain(_request(host), Settings(environment="test")) == expected
+
+
+def test_everything_the_trust_page_loads_stays_on_the_trust_host(client: TestClient) -> None:
+    # A stylesheet, script, preload or string-literal fetch/sendBeacon target
+    # that the redirect sent to the apex would break the trust page, so each
+    # must be a trust-host path. (The SIWE POSTs are covered by the MetaMask
+    # tests: the trust host renders a link there instead.)
+    import re
+    from pathlib import Path
+
+    from bs4 import BeautifulSoup
+
+    from trusted_router.middleware import TRUST_HOST_EXACT_PATHS, TRUST_HOST_PATH_PREFIXES
+
+    page = client.get("/", headers={"host": "trust.allyrouter.com"})
+    assert page.status_code == 200
+    soup = BeautifulSoup(page.text, "html.parser")
+    loaded = [str(tag["src"]) for tag in soup.select("script[src]")]
+    loaded += [
+        str(tag["href"])
+        for tag in soup.select("link[href]")
+        if {"stylesheet", "preload", "icon", "modulepreload"} & set(tag.get("rel") or [])
+    ]
+    paths = {url.split("?", 1)[0] for url in loaded if url.startswith("/") and not url.startswith("//")}
+    static_root = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
+    fetch_target = re.compile(r"(?:fetch|sendBeacon)\(\s*[\x27\x22](/[^\x27\x22?]+)")
+    for script in [p for p in paths if p.endswith(".js")]:
+        paths |= set(fetch_target.findall((static_root / script.lstrip("/")).read_text()))
+
+    assert any(p.endswith("dashboard.js") for p in paths)
+    assert "/status.json" in paths
+    escaped = sorted(
+        p for p in paths if p not in TRUST_HOST_EXACT_PATHS and not p.startswith(TRUST_HOST_PATH_PREFIXES)
+    )
+    assert escaped == []
+
+
 def test_unknown_host_is_never_reflected_into_absolute_urls() -> None:
     settings = Settings(environment="test")
     assert request_control_origin(_request("attacker.example"), settings) == (
@@ -364,7 +528,7 @@ def test_oauth_state_cannot_cross_backup_domains() -> None:
     "host",
     [
         "attacker.example",
-        "trust.uptimerouter.com",
+        "api.uptimerouter.com",
     ],
 )
 def test_oauth_rejects_non_apex_host_instead_of_using_canonical_fallback(
@@ -387,7 +551,9 @@ def test_oauth_rejects_non_apex_host_instead_of_using_canonical_fallback(
     assert response.json()["error"]["message"] == "Invalid OAuth host"
 
 
-@pytest.mark.parametrize("host", ["www.uptimerouter.com", "status.uptimerouter.com"])
+@pytest.mark.parametrize(
+    "host", ["www.uptimerouter.com", "status.uptimerouter.com", "trust.uptimerouter.com"]
+)
 def test_oauth_on_redirecting_alias_host_moves_to_exact_apex(host: str) -> None:
     settings = Settings(environment="test")
     client = TestClient(create_app(settings, init_observability=False))
