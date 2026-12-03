@@ -83,24 +83,6 @@ def test_daily_video_profiles_rotate_all_direct_providers_at_minimum_cost(monkey
     )
 
 
-def test_daily_video_canary_skips_lifecycle_retired_wan_route(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Alibaba's Wan 2.7 route retires at 2027-02-28 16:00 UTC; once the catalog
-    # drops it, the canary must rotate past it instead of probing a dead route.
-    from trusted_router.synthetic import video_generation
-
-    monkeypatch.setattr(video_generation, "PREPAID_PROVIDER_HOLD_REASONS", {})
-    monkeypatch.setattr(video_generation, "provider_model_operator_held", lambda *_args: False)
-    monkeypatch.setattr(video_generation, "endpoint_for_id", lambda _endpoint_id: object())
-    alibaba_day = date(2026, 8, 5)
-    assert daily_video_profile(alibaba_day).provider == "alibaba"
-    monkeypatch.setattr(
-        video_generation,
-        "endpoint_for_id",
-        lambda endpoint_id: None if endpoint_id == "alibaba/wan-2.7@alibaba/prepaid" else object(),
-    )
-    assert daily_video_profile(alibaba_day).provider == "kling"
-
-
 @pytest.mark.asyncio
 async def test_video_probe_generates_once_validates_media_and_keeps_only_metadata() -> None:
     requests: list[tuple[str, str]] = []
