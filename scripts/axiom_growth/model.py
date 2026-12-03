@@ -394,7 +394,8 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'spend-controls', 'new-york-token-exchange', 'token-exchange/savings', 'token-exchange/security',
     'bedrock-group-buy', 'bedrock-group-buy/manage', 'sign-in-as-startx', 'sign-in-as-vc', 'sign-in-as-ycombinator',
     # Search guides (templates/public/seo_*.html), one name each.
-    'abliterated-deepseek', 'anonymous-llm-api', 'aws-bedrock-alternative', 'azure-openai-alternative',
+    'abliterated-deepseek', 'anonymous-llm-api', 'best-llm-for-coding', 'claude-vs-chatgpt',
+    'coding-agent-api-keys', 'gemini-vs-claude', 'gpt-vs-gemini', 'aws-bedrock-alternative', 'azure-openai-alternative',
     'best-llm-router', 'china-ai-models', 'chinese-ai-models-us-hosted', 'claude-api-privacy',
     'cline-api-provider', 'confidential-computing-llm', 'deepseek-api-privacy', 'eu-ai-act-llm-compliance',
     'eu-ai-models', 'free-llm-api', 'gdpr-compliant-llm-api', 'gemini-flash-alternative', 'glm-5-api',
