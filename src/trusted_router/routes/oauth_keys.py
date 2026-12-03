@@ -20,6 +20,7 @@ from trusted_router.auth import (
     SettingsDep,
     principal_from_request,
 )
+from trusted_router.billing_policy import WALLET_ONLY_STABLECOIN_MESSAGE, is_wallet_only_principal
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active
@@ -130,6 +131,11 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             if not principal.is_management:
                 raise api_error(403, "Only management users can fund credits", ErrorType.FORBIDDEN)
             _deny_scoped_delegator(principal)
+            # This form only opens card checkout. Apply the payment-method
+            # policy of /v1/billing/checkout and the console: a wallet-only
+            # account funds with stablecoin, so card is refused the same way.
+            if is_wallet_only_principal(principal):
+                raise api_error(403, WALLET_ONLY_STABLECOIN_MESSAGE, ErrorType.FORBIDDEN)
             consent = _owned_consent(str(form.get("consent") or ""), principal)
 
             amount = str(form.get("fund_amount") or "")

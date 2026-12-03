@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -246,3 +249,74 @@ def test_verified_wallet_email_unlocks_standard_billing_options() -> None:
     assert '<option value="auto">Card, instant</option>' in page.text
     assert 'action="/console/credits/payment-methods/add"' in page.text
     assert 'action="/console/credits/auto-refill"' in page.text
+
+
+def _consent_id(client: TestClient) -> str:
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(b"a" * 48).digest()).rstrip(b"=").decode()
+    page = client.get("/auth", params={
+        "callback_url": "https://app.example.com/callback",
+        "code_challenge": challenge,
+        "code_challenge_method": "S256",
+    })
+    assert page.status_code == 200, page.text
+    return page.text.split('name="consent" value="', 1)[1].split('"', 1)[0]
+
+
+def _oauth_fund(client: TestClient) -> object:
+    return client.post(
+        "/auth/fund",
+        data={"consent": _consent_id(client), "fund_amount": "20"},
+        follow_redirects=False,
+    )
+
+
+@pytest.mark.parametrize("email", [None, "wallet@example.com"])
+def test_wallet_only_oauth_fund_refuses_card_like_api_checkout(email: str | None) -> None:
+    """/auth/fund only opens card checkout, so it answers as /v1/billing/checkout does for card."""
+    with _wallet_client(email=email) as (client, _user, _workspace, _session):
+        with patch(
+            "trusted_router.routes.oauth_keys.create_checkout_session",
+            side_effect=AssertionError("no checkout session for a wallet-only account"),
+        ):
+            fund = _oauth_fund(client)
+        api_card = client.post("/v1/billing/checkout", json={"amount": 20, "payment_method": "card"})
+        api_stablecoin = client.post(
+            "/v1/billing/checkout", json={"amount": 20, "payment_method": "stablecoin"}
+        )
+
+    assert fund.status_code == 403, fund.text
+    assert fund.json() == api_card.json()
+    assert fund.json()["error"]["type"] == "forbidden"
+    # Stablecoin stays this account's way to add credits.
+    assert api_stablecoin.status_code == 201, api_stablecoin.text
+
+
+def test_verified_wallet_email_can_fund_through_oauth_consent() -> None:
+    with _wallet_client(email="wallet@example.com", email_verified=True) as (
+        client,
+        _user,
+        _workspace,
+        _session,
+    ):
+        response = _oauth_fund(client)
+
+    assert response.status_code == 303, response.text
+    assert "checkout=mock" in response.headers["location"]
+
+
+def test_oauth_fund_for_an_account_without_a_wallet_is_unchanged() -> None:
+    app = create_app(Settings(environment="local"), init_observability=False)
+    with TestClient(app) as client:
+        user = STORE.ensure_user("owner@example.com", trial_credit_microdollars=0)
+        raw_session, _ = STORE.create_auth_session(
+            user_id=user.id,
+            provider="google",
+            label="owner@example.com",
+            ttl_seconds=3600,
+            state="active",
+        )
+        client.cookies.set("tr_session", raw_session)
+        response = _oauth_fund(client)
+
+    assert response.status_code == 303, response.text
+    assert "checkout=mock" in response.headers["location"]
