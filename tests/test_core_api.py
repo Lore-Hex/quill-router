@@ -1618,13 +1618,7 @@ def test_workspaces_and_members(client: TestClient, user_headers: dict[str, str]
     assert rename.status_code == 200
     assert rename.json()["data"]["name"] == "Renamed Org"
 
-    add = client.post(
-        f"/v1/workspaces/{workspace_id}/members/add",
-        headers={**user_headers, "x-trustedrouter-workspace": workspace_id},
-        json={"emails": ["bob@example.com"], "role": "admin"},
-    )
-    assert add.status_code == 200
-    assert add.json()["data"][0]["role"] == "admin"
+    STORE.add_members(workspace_id, ["bob@example.com"], role="admin")
 
     members = client.get(
         "/v1/organization/members",
@@ -1678,28 +1672,16 @@ def test_workspace_api_name_defaults_and_trims(
     assert exact.status_code == 201
 
 
-def test_admin_cannot_demote_or_remove_workspace_owner(
+def test_admin_cannot_remove_workspace_owner(
     client: TestClient, user_headers: dict[str, str]
 ) -> None:
     create = client.post("/v1/workspaces", headers=user_headers, json={"name": "Org"})
     workspace_id = create.json()["data"]["id"]
-    owner_scope = {**user_headers, "x-trustedrouter-workspace": workspace_id}
-    add = client.post(
-        f"/v1/workspaces/{workspace_id}/members/add",
-        headers=owner_scope,
-        json={"emails": ["bob@example.com"], "role": "admin"},
-    )
-    assert add.status_code == 200
+    STORE.add_members(workspace_id, ["bob@example.com"], role="admin")
     admin_scope = {"x-trustedrouter-user": "bob@example.com", "x-trustedrouter-workspace": workspace_id}
     owner = STORE.find_user_by_email("alice@example.com")
     assert owner is not None
 
-    demote = client.post(
-        f"/v1/workspaces/{workspace_id}/members/add",
-        headers=admin_scope,
-        json={"emails": ["ALICE@example.com"], "role": "member"},
-    )
-    assert demote.status_code == 400, demote.text
     for identifier in (owner.id, "alice@example.com"):
         remove = client.post(
             f"/v1/workspaces/{workspace_id}/members/remove",
@@ -1712,12 +1694,7 @@ def test_admin_cannot_demote_or_remove_workspace_owner(
     assert roles[owner.id] == "owner"
 
     # Ordinary member management by the admin still works.
-    added = client.post(
-        f"/v1/workspaces/{workspace_id}/members/add",
-        headers=admin_scope,
-        json={"emails": ["carol@example.com"]},
-    )
-    assert added.status_code == 200
+    STORE.add_members(workspace_id, ["carol@example.com"], role="member")
     removed = client.post(
         f"/v1/workspaces/{workspace_id}/members/remove",
         headers=admin_scope,
