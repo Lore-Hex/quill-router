@@ -114,9 +114,19 @@ def test_wallet_only_management_key_inherits_creator_billing_restriction() -> No
             headers={"authorization": f"Bearer {raw_key}"},
             json={"amount": 25, "payment_method": "card"},
         )
+        # /auth/fund accepts the same management key; the restriction follows
+        # the key's creator there too, not only a signed-in session user.
+        fund = client.post(
+            "/auth/fund",
+            headers={"authorization": f"Bearer {raw_key}"},
+            data={"consent": _consent_id(client), "fund_amount": "20"},
+            follow_redirects=False,
+        )
 
     assert response.status_code == 403
     assert response.json()["error"]["type"] == "forbidden"
+    assert fund.status_code == 403, fund.text
+    assert fund.json() == response.json()
 
 
 def test_wallet_only_console_offers_stablecoin_without_card_controls() -> None:
