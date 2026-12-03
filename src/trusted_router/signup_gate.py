@@ -41,6 +41,21 @@ LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     "uqu.me",
     "9k3r.com",
     "ddker.com",
+    # 2026-12 scripted wallet accounts probing which throwaway domains the
+    # verification sender mails: domains they verified, and hosts their
+    # probe addresses bounced from. Exact hosts where the parent may be an
+    # unrelated organisation (or.id, my.id). Privacy forwarders that people
+    # use for real mail (anonaddy, simplelogin, 33mail) stay allowed.
+    "ripelane.com",
+    "hiihuu.malam.or.id",
+    "tmail.unduhin.my.id",
+    "voltmail.anti-spam.technology",
+    "temp-mail.io",
+    "tempmail.dev",
+    "fakermail.com",
+    "burnermail.io",
+    "mailtemp.net",
+    "spamgourmet.com",
 })
 
 
