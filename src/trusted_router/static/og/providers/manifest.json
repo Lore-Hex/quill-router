@@ -494,6 +494,15 @@
     "route_mode": "Prepaid",
     "slug": "ltx"
   },
+  "lyber": {
+    "card_version": 2,
+    "model_count": 3,
+    "name": "Lyber",
+    "privacy": "Policy documented",
+    "route_count": 3,
+    "route_mode": "Prepaid",
+    "slug": "lyber"
+  },
   "lyceum": {
     "card_version": 2,
     "model_count": 9,

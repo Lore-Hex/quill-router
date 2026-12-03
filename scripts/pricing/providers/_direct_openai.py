@@ -74,6 +74,7 @@ class DirectOpenAIProviderSpec:
     canary_expected_content: str | None = None
     canary_require_usage: bool = False
     canary_require_message: bool = False
+    canary_require_model_match: bool = False
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
     canary_prompt: str = "Reply PONG"
@@ -250,6 +251,7 @@ class DirectOpenAIProvider:
                 expected_content=self.spec.canary_expected_content,
                 require_usage=self.spec.canary_require_usage,
                 require_message=self.spec.canary_require_message,
+                **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
                 endpoint_path=self.spec.canary_endpoint_path,
                 extra_body=self.spec.canary_extra_body,
                 prompt=self.spec.canary_prompt,

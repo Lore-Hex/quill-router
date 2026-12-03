@@ -57,6 +57,7 @@ from trusted_router.openai_service_tiers import (
 )
 from trusted_router.partner_billing import PartnerBillingMode, partner_cost_microdollars
 from trusted_router.provider_contracts import (
+    EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER,
     EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL,
     provider_model_available_from_gateway_region,
 )
@@ -376,6 +377,7 @@ def resolve_candidates(
             # Preserve legacy region fallback for already-deployed providers.
             request.body_region or (
                 "" if candidate_endpoint.provider in {"amazon-bedrock", "maple"}
+                or candidate_endpoint.provider in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER
                 or (candidate_endpoint.provider, candidate_endpoint.model_id)
                 in EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL else region
             ),

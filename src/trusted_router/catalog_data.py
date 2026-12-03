@@ -2144,6 +2144,18 @@ PROVIDERS: dict[str, Provider] = {
         ),
         provider_policy_url="https://trust.coralbricks.ai/",
     ),
+    "lyber": Provider(
+        slug="lyber", name="Lyber", supports_prepaid=True, supports_byok=False,
+        # Lyber's terms identify Tektonik Labs, LLC as a United States company.
+        provider_headquarters_country=PROVIDER_JURISDICTION_US,
+        stores_content=True, provider_zero_data_retention=False,
+        provider_confidential_compute=False, provider_e2ee=False,
+        provider_policy=(
+            "Direct Lyber chat. Serving operators and cache retention vary by model; "
+            "TrustedRouter does not qualify these routes as ZDR or Confidential."
+        ),
+        provider_policy_url="https://www.lyber.ai/privacy/",
+    ),
     "negbeta": Provider(
         slug="negbeta", name="Negbeta", supports_prepaid=True, supports_byok=False,
         stores_content=True, provider_zero_data_retention=False,
@@ -2560,6 +2572,7 @@ GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
         "hixtube",
         "muna",
         "negbeta",
+        "lyber",
         "coralbricks",
         "boundless",
         "zro",
@@ -4616,6 +4629,12 @@ MODEL_ORIGINS: dict[str, ModelOrigin] = {
     ),
     "sao10k": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
     "Sao10K": _MODEL_ORIGIN_INDEPENDENT_SAO10K,
+    "lyber": ModelOrigin(
+        country=None, lab_name="Lyber (API model namespace)",
+        source_url="https://www.lyber.ai/docs/models/",
+        note="These IDs select different abliterated checkpoints. The US operator's "
+             "jurisdiction does not establish a common country of origin for their weights.",
+    ),
     "abliteration": ModelOrigin(
         country=None, lab_name="Abliteration (API model namespace)",
         source_url="https://docs.abliteration.ai/models",
