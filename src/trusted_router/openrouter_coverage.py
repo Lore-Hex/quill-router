@@ -199,7 +199,7 @@ ROUTE_COVERAGE: tuple[RouteCoverage, ...] = (
         "/workspaces/{id}/budgets/{interval}", "PUT", "stub", "Workspace budgets are not supported."
     ),
     RouteCoverage("/workspaces/{id}/members", "GET", "stub", "Use the organization members endpoint."),
-    RouteCoverage("/workspaces/{id}/members/add", "POST", "real", "Bulk add workspace members."),
+    RouteCoverage("/workspaces/{id}/members/add", "POST", "stub", "Adding workspace members by email is not supported."),
     RouteCoverage(
         "/workspaces/{id}/members/remove", "POST", "real", "Bulk remove workspace members."
     ),

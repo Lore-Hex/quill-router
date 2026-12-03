@@ -2612,7 +2612,7 @@
       ],
       "default_effort": "xhigh"
     },
-    "recursive/flint-v1.0:free": {
+    "recursive/flint-v1.1:free": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [],
@@ -3382,6 +3382,12 @@
         "none"
       ],
       "default_effort": "medium"
+    },
+    "~recursive/flint-latest": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
     },
     "~x-ai/grok-latest": {
       "mandatory": true,
