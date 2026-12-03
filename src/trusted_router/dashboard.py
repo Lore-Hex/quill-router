@@ -1481,7 +1481,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Which has the biggest context window, Gemini or Claude?",
-                "Compare the context length on each model's page in the TrustedRouter catalog. Leave room for output, system instructions and tool history.",
+                "Compare the context length on each model's page in the TrustedRouter catalog. Your prompt, the reply and any tool output all share that space.",
             ),
             (
                 "Can I compare Gemini, Claude and GPT together?",
@@ -1496,7 +1496,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "What is the best AI model for coding right now?",
-                "The one that ships the most accepted patches on your own repository. Run Claude, GPT, DeepSeek and Kimi on the same tasks with one TrustedRouter key, then compare accepted patches, review effort and total cost.",
+                "It depends on your code. Give two or three models, such as Claude, GPT and DeepSeek, the same real bug, and keep the one whose fixes you use most often for the least money. One TrustedRouter key lets you switch between them without opening new accounts.",
             ),
             (
                 "Is the cheapest coding model always cheaper to use?",
