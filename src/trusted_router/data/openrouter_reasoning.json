@@ -2344,6 +2344,20 @@
       ],
       "default_effort": "high"
     },
+    "particle-ai/particle-1:free": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "perceptron/perceptron-mk1": {
       "mandatory": false,
       "default_enabled": false,
@@ -2709,16 +2723,6 @@
       ],
       "default_effort": "max"
     },
-    "stepfun/step-5-preview": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "high",
-        "medium",
-        "low"
-      ],
-      "default_effort": "medium"
-    },
     "tencent/hy3": {
       "mandatory": false,
       "default_enabled": true,
@@ -2826,20 +2830,6 @@
       "default_effort": null
     },
     "upstage/solar-mini-4-5": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [
-        "max",
-        "xhigh",
-        "high",
-        "medium",
-        "low",
-        "minimal",
-        "none"
-      ],
-      "default_effort": "medium"
-    },
-    "upstage/solar-mini4": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [
