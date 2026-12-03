@@ -1470,7 +1470,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Does a Gemini or ChatGPT subscription cover TrustedRouter?",
-                "Do not assume so. TrustedRouter API usage is billed separately under its own pricing and credits.",
+                "No. TrustedRouter API usage is billed from TrustedRouter credits, separately from any app subscription.",
             ),
         ),
     ),
@@ -1481,7 +1481,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Which has the biggest context window, Gemini or Claude?",
-                "Check the exact current model and serving endpoint. Available input space also depends on output allowance, system instructions and tool history.",
+                "Compare the context length on each model's page in the TrustedRouter catalog. Leave room for output, system instructions and tool history.",
             ),
             (
                 "Can I compare Gemini, Claude and GPT together?",
@@ -1496,7 +1496,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "What is the best AI model for coding right now?",
-                "Use the current model versions supported by your agent and evaluate them on representative repository tasks. Compare accepted patches, review effort and total cost; this guide does not claim a universal benchmark winner.",
+                "The one that ships the most accepted patches on your own repository. Run Claude, GPT, DeepSeek and Kimi on the same tasks with one TrustedRouter key, then compare accepted patches, review effort and total cost.",
             ),
             (
                 "Is the cheapest coding model always cheaper to use?",
@@ -1511,7 +1511,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         faq_items=(
             (
                 "Does a ChatGPT subscription automatically pay for gateway usage?",
-                "No. Verify the billing terms for the chosen connection. TrustedRouter requests use TrustedRouter credits or its supported billing arrangements.",
+                "No. TrustedRouter requests are billed from TrustedRouter credits, separately from a ChatGPT plan.",
             ),
             (
                 "Will a Cursor API key replace Tab completion?",
@@ -3589,7 +3589,7 @@ def public_page_html(
         ) if page_key == "llm-gateway-pricing" else (),
         extra_context=(
             (opencode_context() | gateway_cost_context())
-            if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
+            if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness", "coding-agent-api-keys"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}

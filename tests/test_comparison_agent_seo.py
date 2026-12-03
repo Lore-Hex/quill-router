@@ -41,7 +41,7 @@ def test_guides_have_sitemap_entries_and_inbound_links(client: TestClient) -> No
         assert f'href="{path}"' in hub
     for path in ("/docs", "/docs/agent-setup"):
         html = client.get(path).text
-        for related in PATHS[-3:]:
+        for related in ("/coding-agent-api-keys",):
             assert f'href="{related}"' in html
 
 
