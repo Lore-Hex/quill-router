@@ -284,7 +284,11 @@ locals {
   # No decision changes until a switch is set. The wire format is
   # unchanged, so the nodes may run either release while one is replaced.
   # Off switch: pin e1ed7b362 again. One node at a time.
-  fastpath_release        = "ddde9504f147db9d83402f9fb1cbb8d3820186a9"
+  # 98a89d9e2 (#3147): send Rampart authorizations to the control plane for
+  # pricing. Includes #3109's capped-key path; do not enable soft caps here.
+  # Verify both serving processes on this pin before enabling the enclave fee.
+  # Roll back the enclave first, then return to ddde9504f one node at a time.
+  fastpath_release        = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -302,6 +306,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa" = {
+      fastpath   = "30d2c1a4172051e72963f2df64a4e0a31611d79adc9078622f12ac4964c3a31c"
+      sha256sums = "0706df69b1b320259cf8f23465d5469e65055bd695bff82bcbe28de9793d8e19"
+    }
     "ddde9504f147db9d83402f9fb1cbb8d3820186a9" = {
       fastpath   = "f8c0ae718e27acba890730426964017b3587f383fb0a686aa75096a323b28887"
       sha256sums = "3a3c52badd01b15063d18aa38b95eb6abfadc0da20fb47145a314b0df5fee876"
