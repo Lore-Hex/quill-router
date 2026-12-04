@@ -1015,6 +1015,13 @@
   color: var(--nyte-ink);
 }
 
+/* Light page bodies: the header Sign up is the one Orange button in view, so
+   a body's main button is Lime on the same Ink rule. Guide pages show these
+   as text links and keep their own style. */
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .cta-band-actions) .btn.primary {
+  background: var(--nyte-lime);
+}
+
 :root[data-brand="nyte"] :is(
   .button.button-primary,
   .button.button-secondary,
@@ -1059,6 +1066,67 @@
   border-color: var(--nyte-cream);
   background: var(--nyte-cream);
   color: var(--nyte-ink);
+}
+
+/* Button rows on public pages: buttons side by side share one width, the
+   longer label's, on a line of their own, and a row never squeezes its labels
+   onto two lines. Phones: a lone body button fills the column; a pair shares
+   the row at half width each when both labels fit, and stacks otherwise. */
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  gap: 10px;
+  width: max-content;
+  min-width: max-content;
+}
+
+/* The /vibe-coders paste column, beside its prompt above 1040px (see
+   claude-code.css), is too narrow for its pair side by side. */
+@media (min-width: 1041px) {
+  :root[data-brand="nyte"] main .cc-paste-copy .hero-actions:has(> .btn + .btn) {
+    grid-auto-flow: row;
+  }
+}
+
+/* The green tokens header is centred. */
+:root[data-brand="nyte"] .green-hero .green-actions {
+  margin-inline: auto;
+}
+
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) p:has(> .btn + .btn) > .btn {
+  margin: 0;
+}
+
+@media (max-width: 760px) {
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) .cta-band-actions {
+    display: grid;
+    width: 100%;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .copy-terminal, .marketing-copy :is(p, .hero-actions), .copy-terminal p, .cta-band-actions) > .btn {
+    box-sizing: border-box;
+    width: 100%;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+    min-width: 0;
+  }
+
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) > .btn {
+    flex: 1 1 calc(50% - 5px);
+    min-width: max-content;
+  }
+}
+
+@media (max-width: 359px) {
+  :root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.hero-actions, .cta-band-actions, .green-actions, .bgb-actions, p):has(> .btn + .btn) > .btn {
+    flex-basis: 100%;
+    min-width: 0;
+  }
 }
 
 /* Display type: Pelikan Light with tight tracking; headings Medium */
@@ -1415,6 +1483,25 @@
   border-color: var(--nyte-cream);
   background: transparent;
   color: var(--nyte-cream);
+}
+
+/* Homepage button rows: a pair shares one width, the longer label's, and one
+   height. Phones split the migration row across the column. */
+:root[data-brand="nyte"] :is(#top .cta, .trm .acts, .closing-cta .cta) {
+  display: inline-grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  align-items: stretch;
+}
+
+:root[data-brand="nyte"] .trm .acts {
+  align-self: flex-start;
+}
+
+@media (max-width: 700px) {
+  :root[data-brand="nyte"] .trm .acts {
+    align-self: stretch;
+  }
 }
 
 :root[data-brand="nyte"] #top .hero .button:hover {
@@ -2536,59 +2623,21 @@
   display: none;
 }
 
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-top: 20px;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions .btn {
-  justify-content: center;
-  min-width: 150px;
-}
-
 :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
   margin-top: 10px;
 }
 
-/* Provider marketplace: three equal buttons in a row at the shared button
-   size; on phones the main action takes the first row and the other two share
-   the next, and below 360px they stack. */
-:root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-  display: inline-grid;
-  grid-auto-columns: minmax(0, 1fr);
-  grid-auto-flow: column;
-  gap: 10px;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions form {
-  display: flex;
-  margin: 0;
-}
-
-:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-  text-align: center;
+/* Only the provider marketplace header has a button, with the provider
+   sign-in line under it; on phones the button fills the column. */
+:root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
+  margin: 20px 0 0;
 }
 
 @media (max-width: 680px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-    display: grid;
-    grid-auto-flow: row;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions > :first-child {
-    grid-column: 1 / -1;
-  }
-}
-
-@media (max-width: 359px) {
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions.provider-hero-actions {
-    grid-template-columns: minmax(0, 1fr);
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions .btn {
+    box-sizing: border-box;
+    justify-content: center;
+    width: 100%;
   }
 }
 
@@ -2610,10 +2659,6 @@
 
   :root[data-brand="nyte"] main > .public-hero.page-header .lead {
     font-size: 18px;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    margin-top: 16px;
   }
 }
 
@@ -2678,20 +2723,8 @@
     display: inline;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    display: flex;
-    flex-wrap: nowrap;
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
     margin-top: 18px;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: block;
-    margin: 10px 0 0;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions .btn {
-    flex: 1 1 0;
-    min-width: 0;
   }
 }
 
@@ -2726,35 +2759,16 @@
     font-size: 16px;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
+  :root[data-brand="nyte"] main > .public-hero.page-header .provider-hero-actions {
     margin-top: 12px;
-  }
-
-  /* The line wraps to two rows here and would push the header past 40% of
-     the screen; the sign-up button stays. */
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: none;
   }
 }
 
-/* Wider screens: the free-tokens line sits beside the buttons, so it adds
-   no height. */
 @media (min-width: 761px) {
   :root[data-brand="nyte"] main > .public-hero.page-header .lead {
     margin-bottom: 20px;
   }
 
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-actions {
-    display: inline-flex;
-    margin: 0;
-    vertical-align: middle;
-  }
-
-  :root[data-brand="nyte"] main > .public-hero.page-header .hero-free-note {
-    display: inline-block;
-    margin: 0 0 0 18px;
-    vertical-align: middle;
-  }
 }
 
 /* /pricing: the shared price bars (_price_bars.html) beside the copy, then

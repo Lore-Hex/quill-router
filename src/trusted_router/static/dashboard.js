@@ -377,16 +377,12 @@ function applyAuthAwareChrome() {
         replacement.href = "/console/api-keys";
         replacement.className = el.className;
         // The homepage's three API-key buttons (data-homepage-cta) read
-        // "Get my API key" and keep their marker so click tracking survives.
+        // "Get my API key" and keep their marker so click tracking survives. The
+        // header button stays the short "Console" so it fits on phones.
         const homepageCta = el.hasAttribute("data-homepage-cta");
-        // The header button stays the short "Console" so it fits on phones.
-        replacement.textContent = homepageCta
-            ? "Get my API key"
-            : el.closest(".trnav")
-                ? "Console"
-                : el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key")
-                    ? "Open console"
-                    : "Console";
+        const pageSignup = !el.closest(".trnav")
+            && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
+        replacement.textContent = homepageCta ? "Get my API key" : pageSignup ? "Open console" : "Console";
         if (homepageCta)
             replacement.setAttribute("data-homepage-cta", "");
         el.replaceWith(replacement);
