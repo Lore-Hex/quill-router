@@ -863,3 +863,22 @@ def test_paris_provisioner_makes_no_app_runner_call(tmp_path: Path) -> None:
     assert any(call[:2] == ["aws", "ec2"] for call in run.calls), "the run reached the node steps"
     assert not [call for call in run.calls if call[:2] == ["aws", "apprunner"]]
     assert "VPC_CONNECTOR_ARN" not in run.stdout
+
+
+@pytest.mark.parametrize("name", ["clickhouse_cluster.sh", "clickhouse_node.sh"])
+def test_clickhouse_scripts_never_create_or_widen_the_internal_firewall(name: str) -> None:
+    # The GCP cluster's firewall is owned by Terraform (quill-cloud-infra
+    # envs/gcp-prod): clients' subnets only, members to each other, and a deny
+    # for every other internal source. A deploy script that writes
+    # tr-clickhouse-internal back to the whole VPC undoes that on every run.
+    text = (ROOT / "scripts" / "deploy" / name).read_text()
+    assert "10.128.0.0/9 \\" not in text and "--source-ranges=10.128.0.0/9" not in text
+    assert not re.search(r"firewall-rules\s+(create|update)\s+tr-clickhouse-internal", text)
+    assert "tr-clickhouse-deny-internal" in text
+
+
+def test_clickhouse_cluster_refuses_a_wide_internal_rule() -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
+    body = text[text.index("ensure_network() {") : text.index("provision_nodes() {")]
+    assert "*,10.128.0.0/9,*) firewall_refuse" in body
+    assert "tr-clickhouse-node-to-node" in body

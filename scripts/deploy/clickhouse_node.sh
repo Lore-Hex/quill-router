@@ -38,18 +38,16 @@ else
 fi
 
 # ---------------------------------------------------------------- firewall
-# Internal-only: the VPC's own ranges may reach the native + HTTP ports. No
-# 0.0.0.0/0 rule anywhere in this script, by design.
-if gcloud compute firewall-rules describe tr-clickhouse-internal --project "$PROJECT" >/dev/null 2>&1; then
-  log "firewall rule exists"
+# The ClickHouse firewall rules are owned by Terraform (quill-cloud-infra
+# envs/gcp-prod, module clickhouse-cluster), which admits only the clients'
+# subnets and refuses every other internal source. This script never creates
+# or widens them; it refuses to continue if they are absent.
+if gcloud compute firewall-rules describe tr-clickhouse-internal --project "$PROJECT" >/dev/null 2>&1 \
+   && gcloud compute firewall-rules describe tr-clickhouse-deny-internal --project "$PROJECT" >/dev/null 2>&1; then
+  log "firewall rules exist (Terraform-owned)"
 else
-  log "creating internal-only firewall rule"
-  gcloud compute firewall-rules create tr-clickhouse-internal \
-    --project "$PROJECT" --network default \
-    --allow tcp:8123,tcp:9000 \
-    --source-ranges 10.128.0.0/9 \
-    --target-tags tr-clickhouse \
-    --description "ClickHouse HTTP+native, VPC-internal only"
+  echo "ClickHouse firewall rules are missing: apply quill-cloud-infra envs/gcp-prod first" >&2
+  exit 1
 fi
 
 # ------------------------------------------------------------------- egress
