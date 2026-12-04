@@ -43,6 +43,7 @@ fi
 # subnets and refuses every other internal source. This script never creates
 # or widens them; it refuses to continue if they are absent.
 if gcloud compute firewall-rules describe tr-clickhouse-internal --project "$PROJECT" >/dev/null 2>&1 \
+   && gcloud compute firewall-rules describe tr-clickhouse-node-to-node --project "$PROJECT" >/dev/null 2>&1 \
    && gcloud compute firewall-rules describe tr-clickhouse-deny-internal --project "$PROJECT" >/dev/null 2>&1; then
   log "firewall rules exist (Terraform-owned)"
 else

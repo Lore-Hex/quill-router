@@ -106,6 +106,13 @@ ensure_service_account() {
 
 firewall_refuse() { echo "ClickHouse firewall: $*" >&2; exit 1; }
 
+# Prints the first source range in a comma-separated list that is broader than
+# a /20 (the size of one regional subnet of the default VPC), or nothing.
+# A priority-1000 allow from such a range would override the deny rule.
+firewall_first_wide_range() {
+  printf '%s\n' "$1" | tr ',' '\n' | awk -F/ 'NF { if ($2 == "" || $2 + 0 < 20) { print; exit } }'
+}
+
 ensure_network() {
   # The cluster's firewall is owned by Terraform (quill-cloud-infra
   # envs/gcp-prod, module clickhouse-cluster): tr-clickhouse-internal admits
@@ -119,9 +126,10 @@ ensure_network() {
   internal_ranges=$(gc compute firewall-rules describe tr-clickhouse-internal \
     --format='value(sourceRanges.list())') \
     || firewall_refuse "tr-clickhouse-internal is missing: apply quill-cloud-infra envs/gcp-prod first"
-  case ",${internal_ranges}," in
-    *,10.128.0.0/9,*) firewall_refuse "tr-clickhouse-internal still admits the whole VPC (10.128.0.0/9): apply quill-cloud-infra envs/gcp-prod" ;;
-  esac
+  local wide
+  wide=$(firewall_first_wide_range "$internal_ranges")
+  [ -z "$wide" ] \
+    || firewall_refuse "tr-clickhouse-internal admits ${wide}, broader than one subnet: apply quill-cloud-infra envs/gcp-prod"
   gc compute firewall-rules describe tr-clickhouse-node-to-node >/dev/null 2>&1 \
     || firewall_refuse "tr-clickhouse-node-to-node is missing: apply quill-cloud-infra envs/gcp-prod first"
   gc compute firewall-rules describe tr-clickhouse-deny-internal >/dev/null 2>&1 \

@@ -880,5 +880,33 @@ def test_clickhouse_scripts_never_create_or_widen_the_internal_firewall(name: st
 def test_clickhouse_cluster_refuses_a_wide_internal_rule() -> None:
     text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
     body = text[text.index("ensure_network() {") : text.index("provision_nodes() {")]
-    assert "*,10.128.0.0/9,*) firewall_refuse" in body
+    assert "firewall_first_wide_range" in body
     assert "tr-clickhouse-node-to-node" in body
+
+
+@pytest.mark.parametrize(
+    ("ranges", "wide"),
+    [
+        ("10.128.0.0/20,10.150.0.0/20,10.158.0.0/20,10.164.0.0/20", ""),
+        ("10.128.0.0/9", "10.128.0.0/9"),
+        ("10.128.0.0/20,10.0.0.0/8", "10.0.0.0/8"),
+        ("0.0.0.0/0", "0.0.0.0/0"),
+        ("10.128.0.0/21", ""),
+        ("10.128.0.7", "10.128.0.7"),
+    ],
+)
+def test_clickhouse_cluster_wide_range_check_runs(ranges: str, wide: str) -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
+    start = text.index("firewall_first_wide_range() {")
+    func = text[start : text.index("\n}\n", start) + 3]
+    out = subprocess.run(
+        ["bash", "-c", func + f'firewall_first_wide_range "{ranges}"'],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == wide
+
+
+def test_clickhouse_node_requires_all_three_rules() -> None:
+    text = (ROOT / "scripts" / "deploy" / "clickhouse_node.sh").read_text()
+    for rule in ("tr-clickhouse-internal", "tr-clickhouse-node-to-node", "tr-clickhouse-deny-internal"):
+        assert f"firewall-rules describe {rule}" in text
