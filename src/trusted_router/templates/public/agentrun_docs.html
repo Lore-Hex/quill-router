@@ -1,0 +1,63 @@
+{% extends "public/_base.html" %}
+{% set pi_model = opencode_model %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p>AgentRun, the open-source agent platform from Parcha Labs, can send every model request through TrustedRouter. Save TrustedRouter as the server's <strong>model gateway</strong> with the address <code>{{ api_base_url }}</code>, then pick a default model. The pi, Codex and OpenCode harnesses use that gateway, and so can the Claude harness, with one of the two setups below. Settings names follow AgentRun 0.4.127, as of <time datetime="2026-12-03">December 3, 2026</time>. These steps are for an AgentRun server you run yourself, locally or self-hosted.</p>
+<section class="content-section" id="why"><h2>Why run AgentRun on TrustedRouter</h2>
+<p>AgentRun lets you change an agent's harness and model without rebuilding it. TrustedRouter gives that choice one key: 600+ models from 100+ providers, on every API the harnesses speak (OpenAI Responses, Chat Completions and Anthropic Messages). You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when agents run unattended or on a schedule.</p>
+</section>
+<section class="content-section" id="console"><h2>Set it up in the console</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>In the AgentRun console, open <strong>Settings → Model keys</strong> and choose <strong>Use a model gateway</strong>.</li>
+<li>Enter the gateway address <code>{{ api_base_url }}</code> and your key, then choose <strong>Test</strong>. AgentRun lists the models TrustedRouter serves.</li>
+<li>Leave <strong>Model ids</strong> on <strong>As named</strong>, so model IDs such as <code>openai/gpt-6.1-terra</code> reach TrustedRouter whole.</li>
+<li>Pick a <strong>Default model</strong>, such as <code>openai/gpt-6.1-terra</code>, and choose <strong>Save</strong>. It applies at once, with no restart.</li>
+</ol>
+<p>Every model now goes to TrustedRouter instead of a provider key saved in AgentRun. To go back, choose <strong>Stop using it</strong> on the gateway row.</p>
+</section>
+<section class="content-section" id="env"><h2>Set it up with environment variables</h2>
+<p>On a server you deploy with Docker or Render, set the gateway where AgentRun starts. These variables win over a gateway saved in the console.</p>
+<pre data-example="env"><code>AGENT_MODEL_BASE_URL={{ api_base_url }}
+AGENT_MODEL_API_KEY=&lt;your TrustedRouter key&gt;
+AGENT_MODEL=openai/gpt-6.1-terra</code></pre>
+<p>Keep the key in your host's secret settings, not in a file you commit. AgentRun sends a Claude model to <code>/v1/messages</code> and every other model to <code>/v1/responses</code> on that address, with the key as a bearer token. TrustedRouter serves both.</p>
+</section>
+<section class="content-section" id="claude-code"><h2>Run the Claude harness</h2>
+<p>AgentRun's <strong>Claude</strong> harness (<code>claude-agent</code>, which runs Claude Code) uses the gateway only for the gateway's own models. Either name the model with AgentRun's gateway prefix, such as <code>agent-model/anthropic/claude-sonnet-5.5</code>, or make a Claude model the gateway's <strong>Default model</strong>.</p>
+<p>If the default is another vendor's model, such as <code>openai/gpt-6.1-terra</code>, and the agent names an <code>anthropic/</code> model or none, the Claude harness reads its own two settings instead. Without them, AgentRun refuses the run and asks for <code>ANTHROPIC_API_KEY</code>. Set both where AgentRun starts:</p>
+<pre data-example="claude-env"><code>ANTHROPIC_BASE_URL=https://api.trustedrouter.com
+ANTHROPIC_API_KEY=&lt;your TrustedRouter key&gt;</code></pre>
+<p>With AgentRun's installer, put both in front of <code>sh</code> on the install line, as <code>curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL=… ANTHROPIC_API_KEY=… sh</code>, so the background server keeps them.</p>
+<p>The address has no <code>/v1</code>: Claude Code adds <code>/v1/messages</code>. It sends Anthropic's own model IDs, such as <code>claude-sonnet-5-5</code>, and TrustedRouter resolves them to the listed Claude models. See <a href="/docs/claude-code">Claude Code with TrustedRouter</a> for prices and model choices.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Harness</th><th scope="col">Model ID</th><th scope="col">Notes</th></tr></thead><tbody>
+<tr data-harness="pi"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Harness</span>pi</td><td><span class="reference-cell-label" aria-hidden="true">Model ID</span>{% if pi_model %}<a href="/models/{{ pi_model.id }}"><code data-model-id>{{ pi_model.id }}</code></a>{% else %}<a href="/models">Any listed model</a>{% endif %}</td><td><span class="reference-cell-label" aria-hidden="true">Notes</span>Runs any model in the <a href="/models">catalog</a>, including the routing pools below.</td></tr>
+<tr data-harness="codex"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Harness</span>Codex, OpenCode</td><td><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/openai/gpt-6.1-terra"><code data-model-id>openai/gpt-6.1-terra</code></a></td><td><span class="reference-cell-label" aria-hidden="true">Notes</span>Use an OpenAI model with Codex. If the gateway's default is a Claude model, set <code>AGENT_MODEL_CODEX</code> to give Codex its own default. OpenCode is installed separately; AgentRun lists it once it is.</td></tr>
+<tr data-harness="claude-agent"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Harness</span>Claude</td><td><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/anthropic/claude-sonnet-5.5"><code data-model-id>anthropic/claude-sonnet-5.5</code></a></td><td><span class="reference-cell-label" aria-hidden="true">Notes</span>Name it <code>agent-model/anthropic/claude-sonnet-5.5</code>, or set the two settings above.</td></tr>
+</tbody></table></div>
+<p>To limit who sees a prompt, a pi agent can name a pool such as <code>trustedrouter/zdr</code> or <code>trustedrouter/e2e</code>. Pools choose the model as well as the provider, so the answer may come from a different model family. AgentRun has no price for a pool, so set <code>AGENT_MODEL_PRICE</code> as comma-separated USD per million tokens, <code>input,output,cacheRead</code> with an optional fourth <code>cacheWrite</code>, or leave the agent's <code>max_cost_usd</code> unset.</p>
+</section>
+<section class="content-section" id="check"><h2>Check the key and model</h2>
+<p>AgentRun's pi, Codex and OpenCode harnesses use the Responses API. To check the key and model before saving the gateway:</p>
+<pre data-example="curl"><code>curl {{ api_base_url }}/responses \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"openai/gpt-6.1-terra","input":"Reply with PONG only."}'</code></pre>
+<p>A 200 response with <code>PONG</code> in its output means AgentRun will reach the model.</p>
+</section>
+<section class="content-section" id="costs"><h2>Costs and spend caps</h2>
+<p>AgentRun estimates a run's cost from its own model catalog, so its figure can differ from TrustedRouter's bill, which includes TrustedRouter's fee. Use the key's <a href="/docs/spend-controls">spend limits</a> as the hard cap, and see <a href="/llm-gateway-pricing">gateway fees and a monthly workload</a>.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>Test lists no models or fails:</strong> check the address is <code>{{ api_base_url }}</code>, with https.</li>
+<li><strong>401 naming the key:</strong> the key is wrong or disabled. Check it in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>"has no price here, so a run's spend cap cannot be kept on it":</strong> the model is not in AgentRun's catalog. Set <code>AGENT_MODEL_PRICE</code>, or run without <code>max_cost_usd</code>.</li>
+<li><strong>"claude-agent needs ANTHROPIC_API_KEY":</strong> the Claude harness isn't on a gateway model. Name an <code>agent-model/</code> model, or set the two settings in <a href="#claude-code">Run the Claude harness</a> where AgentRun starts.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

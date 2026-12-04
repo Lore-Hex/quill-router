@@ -129,7 +129,7 @@ def test_guide_contexts_expire_between_lifecycle_revisions(
     assert guides._catalog_expiries.cache_info().misses == 1
 
 
-@pytest.mark.parametrize("path", (*PAGES, "/docs/claude-code"))
+@pytest.mark.parametrize("path", (*PAGES, "/docs/claude-code", "/docs/agentrun"))
 def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> None:
     response = client.get(path)
     assert response.status_code == 200
@@ -146,6 +146,8 @@ def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> No
         assert path in client.get(index).text
     if path == "/docs/deepseek-harness":
         assert soup.find("time", datetime="2026-12-01")
+    elif path == "/docs/agentrun":
+        assert soup.find("time", datetime="2026-12-03")
     elif path != "/docs/claude-code":
         assert soup.find("time", datetime="2026-11-24")
     graphs = [json.loads(script.string) for script in soup.select('script[type="application/ld+json"]')]
@@ -1109,3 +1111,22 @@ def test_catalog_removals_degrade_sections(
         assert section.select_one('a[href="/models"]')
     test_worked_costs_match_catalog_and_rounding(client)
     test_route_prices_and_cache_savings_follow_catalog(client)
+
+
+def test_agentrun_examples_match_catalog(client: TestClient) -> None:
+    soup = BeautifulSoup(client.get("/docs/agentrun").text, "html.parser")
+    catalog = {model["id"] for model in client.get("/v1/models").json()["data"]}
+    model_ids = [code.get_text() for code in soup.select("code[data-model-id]")]
+    assert len(model_ids) == 3
+    assert all(model_id in catalog for model_id in model_ids)
+    gateway_ids = {code.get_text() for code in soup.select(".content-document code") if code.get_text().startswith("agent-model/") and code.get_text() != "agent-model/"}
+    assert gateway_ids and all(model_id.removeprefix("agent-model/") in catalog for model_id in gateway_ids)
+    env = dict(line.split("=", 1) for line in soup.select_one('pre[data-example="env"]').get_text().splitlines())
+    assert env["AGENT_MODEL_BASE_URL"] == "https://api.trustedrouter.com/v1"
+    assert env["AGENT_MODEL"] in catalog
+    claude = dict(line.split("=", 1) for line in soup.select_one('pre[data-example="claude-env"]').get_text().splitlines())
+    assert claude["ANTHROPIC_BASE_URL"] == "https://api.trustedrouter.com"
+    curl = soup.select_one('pre[data-example="curl"]').get_text()
+    assert "https://api.trustedrouter.com/v1/responses" in curl
+    body = json.loads(curl.split("-d '", 1)[1].rsplit("'", 1)[0])
+    assert body["model"] in catalog

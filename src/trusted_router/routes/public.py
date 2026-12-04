@@ -1490,6 +1490,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def deepseek_harness_docs() -> str:
         return public_page_html(settings, "docs/deepseek-harness")
 
+    @public_html_route("/docs/agentrun")
+    def agentrun_docs() -> str:
+        return public_page_html(settings, "docs/agentrun")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")
