@@ -401,11 +401,11 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             return limited
         return await call_next(request)
 
-    # The sign-in modal is on every public page, so with the wallet sign-up
-    # check on, every page may load the Turnstile widget (only once a visitor
-    # clicks the MetaMask button) and its policy allows that one origin.
-    wallet_signup_site_key = turnstile.wallet_signup_site_key(settings)
-    wallet_signup_origins = (turnstile.ORIGIN,) if wallet_signup_site_key else ()
+    # The sign-in modal is on every public page. Where its MetaMask button
+    # runs the wallet handshake on this origin, the challenge may ask for a
+    # Turnstile check, so the policy allows that one origin (when, see
+    # services/turnstile.py). Nothing loads unless a challenge asks.
+    wallet_signup_origins = turnstile.wallet_signin_page_origins(settings)
 
     @app.middleware("http")
     async def security_headers_middleware(
@@ -422,11 +422,9 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
         preload list is a one-way commitment."""
         nonce = secrets.token_urlsafe(16)
         token = _CSP_NONCE.set(nonce)
-        site_key_token = _WALLET_SIGNUP_SITE_KEY.set(wallet_signup_site_key)
         try:
             response = await call_next(request)
         finally:
-            _WALLET_SIGNUP_SITE_KEY.reset(site_key_token)
             _CSP_NONCE.reset(token)
         response.headers.setdefault(
             "strict-transport-security",
@@ -478,17 +476,6 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
 _CSP_NONCE: ContextVar[str] = ContextVar("csp_nonce", default="")
 
 
-#: The site key the MetaMask sign-in button carries for this request ("" when
-#: it asks for no human check). Per request for the same reason as the nonce:
-#: the shared Jinja environments cannot hold one app's settings.
-_WALLET_SIGNUP_SITE_KEY: ContextVar[str] = ContextVar("wallet_signup_site_key", default="")
-
-
-def current_wallet_signup_site_key() -> str:
-    """Registered as the ``wallet_signup_site_key`` template global."""
-    return _WALLET_SIGNUP_SITE_KEY.get()
-
-
 def current_csp_nonce() -> str:
     """The nonce for the request being rendered, or "" outside a request.
 
@@ -521,8 +508,9 @@ def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) 
     fills it in when absent), so the origin is allowed on that page and
     nowhere else; the Turnstile check on the email form is one such page
     (services/turnstile.py). The other is the wallet sign-up check: its
-    button is in the sign-in modal on every public page, so with that check
-    on the middleware adds the Turnstile origin to every HTML response.
+    button is in the sign-in modal on every public page, so where that
+    button runs the wallet handshake the middleware adds the Turnstile origin
+    to every HTML response.
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline

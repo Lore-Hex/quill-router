@@ -138,15 +138,16 @@ def register_wallet_oauth_routes(router: APIRouter) -> None:
             ttl_seconds=CHALLENGE_TTL_SECONDS,
             raw_nonce=nonce,
         )
-        return JSONResponse(
-            {
-                "data": {
-                    "message": record.message,
-                    "nonce": nonce,
-                    "expires_at": record.expires_at,
-                }
-            }
-        )
+        data: dict[str, object] = {
+            "message": record.message,
+            "nonce": nonce,
+            "expires_at": record.expires_at,
+        }
+        # The same for every address: the check itself waits for verify.
+        human_check = turnstile.wallet_signup_human_check(settings)
+        if human_check is not None:
+            data["human_check"] = human_check
+        return JSONResponse({"data": data})
 
     @router.post("/auth/wallet/verify")
     def wallet_verify(

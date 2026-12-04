@@ -17,10 +17,9 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from trusted_router.content_handling import CONTENT_HANDLING_CLAIM
-from trusted_router.middleware import current_csp_nonce, current_wallet_signup_site_key
+from trusted_router.middleware import current_csp_nonce
 from trusted_router.provider_branding import provider_logo_url
 from trusted_router.seo_meta import provider_link_rel, seo_meta_description, seo_title
-from trusted_router.services.turnstile import WALLET_SIGNUP_ACTION
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 
@@ -132,9 +131,6 @@ def _env() -> Environment:
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
-    # The MetaMask button's Turnstile site key, per request (middleware).
-    env.globals["wallet_signup_site_key"] = current_wallet_signup_site_key
-    env.globals["wallet_signup_action"] = WALLET_SIGNUP_ACTION
     # Shared header (public/_nav.html): live catalog size and lab icons.
     from trusted_router.homepage import live_model_count, publisher_icons
 

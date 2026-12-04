@@ -13,7 +13,6 @@ origin in the page policy, no check.
 from __future__ import annotations
 
 import datetime as dt
-import re
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import parse_qs
@@ -175,18 +174,24 @@ def test_an_existing_wallet_signs_in_without_a_check(siteverify: FakeSiteverify)
     assert siteverify.requests == []
 
 
-def test_the_challenge_never_tells_whether_an_address_has_an_account(siteverify: FakeSiteverify) -> None:
-    # Anyone can ask for a challenge for any address. Without a token it is
-    # answered alike for an address with an account and one without: the
-    # check waits for a signature only the wallet's holder can make.
+def test_the_check_adds_nothing_a_challenge_could_tell_apart(siteverify: FakeSiteverify) -> None:
+    # Anyone can ask for a challenge for any address. The check's part of the
+    # answer is the same for an address with an account and one without; the
+    # check itself waits for a signature only the wallet's holder can make.
+    # (The challenge quotas, which count only addresses with no account, are
+    # older than this check and not covered here.)
     app = _app()
     returning = Account.create()
     STORE.create_wallet_user(returning.address)
     answers = {}
     for name, address in (("existing", returning.address), ("new", Account.create().address)):
         response = _client(app).post(CHALLENGE, json={"address": address})
-        answers[name] = (response.status_code, sorted(response.json()["data"]))
-    assert answers["existing"] == answers["new"] == (200, ["expires_at", "message", "nonce"])
+        data = response.json()["data"]
+        answers[name] = (response.status_code, sorted(data), data["human_check"])
+    expected_check = {"sitekey": SITE_KEY, "action": turnstile.WALLET_SIGNUP_ACTION}
+    assert answers["existing"] == answers["new"] == (
+        200, ["expires_at", "human_check", "message", "nonce"], expected_check,
+    )
     assert siteverify.requests == []
 
 
@@ -209,46 +214,73 @@ def test_failed_checks_never_spend_the_shared_enrollment_budget(siteverify: Fake
 
 def test_off_changes_nothing(siteverify: FakeSiteverify) -> None:
     app = _app(turnstile_mode="off", turnstile_site_key="", turnstile_secret_key=None)
+    client = _client(app)
+    challenge = client.post(CHALLENGE, json={"address": Account.create().address})
+    assert challenge.status_code == 200
+    assert "human_check" not in challenge.json()["data"]
     account = Account.create()
     assert _sign_in(_client(app), account).status_code == 200
     assert STORE.find_user_by_wallet(account.address) is not None
-    page = _client(app).get("/")
-    assert page.status_code == 200
-    assert 'data-action="metamask-signin"' in page.text
-    assert "data-turnstile-sitekey" not in page.text
-    assert turnstile.ORIGIN not in page.headers["content-security-policy-report-only"]
+    # A service that runs the wallet routes knows it is off: no origin.
+    assert turnstile.ORIGIN not in _client(app).get("/").headers["content-security-policy-report-only"]
     assert siteverify.requests == []
 
 
-def _metamask_button(page: str) -> str:
-    match = re.search(r'<button[^>]*data-action="metamask-signin"[^>]*>', page)
-    assert match is not None
-    return match[0]
+def _directive(policy: str, name: str) -> list[str]:
+    return next(part for part in policy.split("; ") if part.startswith(name + " ")).split()
+
+
+def _public_app(**overrides: Any) -> FastAPI:
+    # The public service renders most pages in production and holds no
+    # Turnstile settings: it cannot run "enforce" (its validator refuses
+    # without the control-only secret).
+    return create_app(
+        Settings(environment="test", service_surface="public", **overrides),
+        configure_store_arg=False, init_observability=False,
+    )
 
 
 @pytest.mark.parametrize("path", ["/", "/compare"])
-def test_enforce_puts_the_site_key_on_the_button_and_loads_nothing_up_front(path: str) -> None:
-    page = _client(_app()).get(path)
+@pytest.mark.parametrize("surface", ["combined", "public"])
+def test_every_page_with_the_in_page_wallet_flow_can_show_the_widget(path: str, surface: str) -> None:
+    # The page does not know whether the control service enforces the check:
+    # the challenge says so. So every page whose MetaMask button runs the
+    # handshake here allows the widget's origin and has a place for it, and
+    # none loads the script up front.
+    app = _app() if surface == "combined" else _public_app(wallet_login_available=True)
+    page = _client(app).get(path)
     assert page.status_code == 200
-    button = _metamask_button(page.text)
-    assert f'data-turnstile-sitekey="{SITE_KEY}"' in button
-    assert f'data-turnstile-action="{turnstile.WALLET_SIGNUP_ACTION}"' in button
+    assert 'data-action="metamask-signin"' in page.text
     assert 'id="signinHumanCheck"' in page.text
-    # The widget script loads only after a click (dashboard.ts), never with the page.
     assert "challenges.cloudflare.com" not in page.text
     policy = page.headers["content-security-policy-report-only"]
-    script_src = next(part for part in policy.split("; ") if part.startswith("script-src "))
-    frame_src = next(part for part in policy.split("; ") if part.startswith("frame-src "))
-    assert turnstile.ORIGIN in script_src.split()
-    assert turnstile.ORIGIN in frame_src.split()
+    assert turnstile.ORIGIN in _directive(policy, "script-src")
+    assert turnstile.ORIGIN in _directive(policy, "frame-src")
 
 
-def test_only_an_origin_that_runs_the_handshake_asks_for_a_token() -> None:
-    assert turnstile.wallet_signup_site_key(_settings()) == SITE_KEY
-    assert turnstile.wallet_signup_site_key(_settings(turnstile_mode="off")) == ""
-    observer = _settings(service_surface="observer")
-    assert observer.wallet_signin_href is not None
-    assert turnstile.wallet_signup_site_key(observer) == ""
+def test_page_origins_follow_the_surface_and_mode() -> None:
+    assert turnstile.wallet_signin_page_origins(_settings()) == (turnstile.ORIGIN,)
+    assert turnstile.wallet_signin_page_origins(_settings(turnstile_mode="off")) == ()
+    # The public service cannot know the control service's mode.
+    public = Settings(environment="test", service_surface="public", wallet_login_available=True)
+    assert public.turnstile_mode == "off"
+    assert turnstile.wallet_signin_page_origins(public) == (turnstile.ORIGIN,)
+
+
+def test_a_page_whose_button_links_elsewhere_does_not_allow_the_widget() -> None:
+    # AWS and Azure: the button links to the canonical site's sign-in.
+    page = _client(_public_app(wallet_login_available=False)).get("/")
+    assert page.status_code == 200
+    assert 'data-action="metamask-signin"' not in page.text
+    assert turnstile.ORIGIN not in page.headers["content-security-policy-report-only"]
+    assert turnstile.wallet_signin_page_origins(_settings(service_surface="observer")) == ()
+
+
+def test_the_human_check_is_the_same_for_every_challenge() -> None:
+    assert turnstile.wallet_signup_human_check(_settings()) == {
+        "sitekey": SITE_KEY, "action": turnstile.WALLET_SIGNUP_ACTION,
+    }
+    assert turnstile.wallet_signup_human_check(_settings(turnstile_mode="off")) is None
 
 
 def test_the_verify_body_bounds_the_token() -> None:

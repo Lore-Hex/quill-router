@@ -22,11 +22,11 @@
       <span class="signin-logo" aria-hidden="true"><img src="/static/provider-logos/metamask-fox.svg" alt="MetaMask" width="19" height="18"></span> Continue with MetaMask
     </a>
     {% else %}
-    {# With the wallet sign-up check on, the button asks for a Turnstile token (dashboard.ts loads the widget only on click). #}
-    <button class="signin-btn signin-metamask" type="button" data-action="metamask-signin"{% if wallet_signup_site_key() %} data-turnstile-sitekey="{{ wallet_signup_site_key() }}" data-turnstile-action="{{ wallet_signup_action }}"{% endif %}>
+    <button class="signin-btn signin-metamask" type="button" data-action="metamask-signin">
       <span class="signin-logo" aria-hidden="true"><img src="/static/provider-logos/metamask-fox.svg" alt="MetaMask" width="19" height="18"></span> Continue with MetaMask
     </button>
     {% endif %}
+    {# Where the Turnstile widget renders when a wallet challenge asks for a human check (dashboard.ts). #}
     <div id="signinHumanCheck" class="signin-human-check" hidden></div>
     <div id="signinError" class="signup-error" hidden></div>
   </div>

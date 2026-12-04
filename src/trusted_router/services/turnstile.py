@@ -11,10 +11,12 @@ Wallet sign-up: in "enforce", a signed SIWE verify that would create an
 account must carry a token solved for WALLET_SIGNUP_ACTION
 (routes/wallet_oauth.py), so each new wallet account costs one solved check.
 The check runs only after the signature proves the caller holds the wallet,
-so it reveals nothing about anyone else's address. The sign-in button asks
-for a token on every wallet sign-in (it cannot know which will create an
-account); an existing account's token is never sent to Cloudflare, and a
-failed or blocked check never stops that account signing in.
+so it reveals nothing about anyone else's address. Every challenge carries
+the site key and action (wallet_signup_human_check), the same for every
+address, and the browser solves the check before signing: the page itself
+is often rendered by the public service, which has no Turnstile settings.
+An existing account's token is never sent to Cloudflare, and a failed or
+blocked check never stops that account signing in.
 
 The route checks the token right after CSRF and before any address check,
 rate-limit count or send, so a failed check costs nothing and reveals
@@ -82,15 +84,32 @@ def wallet_signup_challenged(settings: Settings) -> bool:
     return settings.turnstile_mode == "enforce"
 
 
-def wallet_signup_site_key(settings: Settings) -> str:
-    """The site key the MetaMask button carries, or "" when it asks for no token.
+def wallet_signup_human_check(settings: Settings) -> dict[str, str] | None:
+    """What every wallet challenge tells the browser to solve, or None when off.
 
-    Only an origin that runs the SIWE handshake itself asks: elsewhere the
-    button links to the canonical site (Settings.wallet_signin_href).
+    The same for every address, so a challenge says nothing about whether an
+    address has an account.
     """
-    if not wallet_signup_challenged(settings) or settings.wallet_signin_href is not None:
-        return ""
-    return settings.turnstile_site_key
+    if not wallet_signup_challenged(settings):
+        return None
+    return {"sitekey": settings.turnstile_site_key, "action": WALLET_SIGNUP_ACTION}
+
+
+def wallet_signin_page_origins(settings: Settings) -> tuple[str, ...]:
+    """The origin a page's policy allows for the wallet sign-up widget.
+
+    Only pages whose MetaMask button runs the handshake on this origin
+    (Settings.wallet_signin_href is None). A service that serves the wallet
+    routes knows its own mode, so it allows the origin only under "enforce".
+    The public service renders most pages for the control service's routes,
+    holds no Turnstile settings and cannot know, so it allows it; the script
+    loads only when a challenge asks for a check.
+    """
+    if settings.wallet_signin_href is not None:
+        return ()
+    if settings.service_surface == "public" or wallet_signup_challenged(settings):
+        return (ORIGIN,)
+    return ()
 
 
 def own_hostnames(settings: Settings) -> frozenset[str]:

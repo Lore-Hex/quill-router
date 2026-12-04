@@ -329,7 +329,7 @@ def _form_response(
     """The request form. For a session the human check applies to, it carries
     the Turnstile widget, and this response allows its origin in the content
     security policy whatever the middleware's default (which allows it on
-    every page only while the wallet sign-up check is on)."""
+    every page that runs the wallet handshake, for the sign-up check)."""
     widget = turnstile.challenged(settings, session)
     page = render_template(
         "auth/email_verification_form.html",

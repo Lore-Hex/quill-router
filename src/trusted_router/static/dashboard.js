@@ -267,9 +267,13 @@ function setSigninError(message) {
         el.setAttribute("hidden", "");
     }
 }
-// Turnstile loads only when a visitor clicks the MetaMask button on a page
-// whose button carries a site key (the server's wallet sign-up check is on).
+// Turnstile loads only when a wallet challenge asks for a human check (the
+// control service's wallet sign-up check is on). The page cannot know that in
+// advance: it is often rendered by the public service.
 const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+// How long a sign-in waits on Cloudflare before going on without a token,
+// unless the widget is asking the visitor to click (then it waits for them).
+const HUMAN_CHECK_WAIT_MS = 10000;
 let turnstileLoad = null;
 let pendingHumanCheck = null;
 function loadTurnstile() {
@@ -294,25 +298,37 @@ function loadTurnstile() {
     }
     return turnstileLoad;
 }
-// A Turnstile token for the wallet verify, or "" when the button asks for
+function withTimeout(promise, ms, fallback) {
+    return new Promise((resolve) => {
+        const timer = window.setTimeout(() => resolve(fallback), ms);
+        promise.then((value) => {
+            window.clearTimeout(timer);
+            resolve(value);
+        }, () => {
+            window.clearTimeout(timer);
+            resolve(fallback);
+        });
+    });
+}
+// A Turnstile token for the wallet verify, or "" when the challenge asks for
 // none or the check could not run. The server checks the token only when the
 // sign-in would create an account, so "" never stops an existing account
 // signing in; a new one is told to complete the check.
-function humanCheckToken(button) {
-    const sitekey = button?.dataset.turnstileSitekey;
-    const action = button?.dataset.turnstileAction;
+function humanCheckToken(check) {
     const box = document.getElementById("signinHumanCheck");
-    if (!sitekey || !action || !box)
+    if (!check?.sitekey || !check.action || !box)
         return Promise.resolve("");
     if (!pendingHumanCheck) {
-        pendingHumanCheck = runHumanCheck(sitekey, action, box).finally(() => {
+        pendingHumanCheck = runHumanCheck(check.sitekey, check.action, box).finally(() => {
             pendingHumanCheck = null;
         });
     }
     return pendingHumanCheck;
 }
 async function runHumanCheck(sitekey, action, box) {
-    const api = await loadTurnstile();
+    // A stalled script (a blackholed connection, not an error) must not hold
+    // up an existing account's sign-in.
+    const api = await withTimeout(loadTurnstile(), HUMAN_CHECK_WAIT_MS, null);
     if (!api)
         return "";
     box.replaceChildren();
@@ -320,10 +336,13 @@ async function runHumanCheck(sitekey, action, box) {
     return new Promise((resolve) => {
         let done = false;
         let widget;
+        // finish runs no earlier than this timer fires, after it is defined below.
+        const timer = window.setTimeout(() => finish(""), HUMAN_CHECK_WAIT_MS);
         const finish = (token) => {
             if (done)
                 return;
             done = true;
+            window.clearTimeout(timer);
             // Removed after the widget's own callback has returned.
             window.setTimeout(() => {
                 if (widget !== undefined)
@@ -341,6 +360,8 @@ async function runHumanCheck(sitekey, action, box) {
                 appearance: "interaction-only",
                 retry: "never",
                 callback: (token) => finish(token),
+                // The visitor has a checkbox to click: wait for them.
+                "before-interactive-callback": () => window.clearTimeout(timer),
                 "error-callback": () => {
                     finish("");
                     return true;
@@ -354,7 +375,7 @@ async function runHumanCheck(sitekey, action, box) {
         }
     });
 }
-async function startMetaMaskSignin(button = null) {
+async function startMetaMaskSignin() {
     setSigninError("");
     const ethereum = window.ethereum;
     if (!ethereum) {
@@ -380,14 +401,14 @@ async function startMetaMaskSignin(button = null) {
     const noteRefusal = (message) => {
         refusal = message;
     };
-    // Before the signature, so any click the check needs comes first. The
-    // server reads the token only if this sign-in creates an account.
-    const turnstileToken = await humanCheckToken(button);
     const challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
     if (!challenge?.data?.message) {
         setSigninError(refusal || "Unable to start sign-in. Please try again.");
         return;
     }
+    // Before the signature, so any click the check needs comes first. The
+    // server reads the token only if this sign-in creates an account.
+    const turnstileToken = await humanCheckToken(challenge.data.human_check);
     let signature;
     try {
         signature = (await ethereum.request({
@@ -416,7 +437,9 @@ async function postJSON(path, body, onForbidden) {
             credentials: "same-origin",
         });
         if (!res.ok) {
-            if (res.status === 403 && onForbidden) {
+            // 403 and 503 carry a reason worth showing (a refusal, or a human
+            // check that could not run).
+            if ((res.status === 403 || res.status === 503) && onForbidden) {
                 const refused = (await res.json());
                 if (refused?.error?.message)
                     onForbidden(refused.error.message);
@@ -518,7 +541,7 @@ function init() {
         const metamask = target.closest('[data-action="metamask-signin"]');
         if (metamask) {
             event.preventDefault();
-            void startMetaMaskSignin(metamask);
+            void startMetaMaskSignin();
         }
         const videoFacade = target.closest('[data-action="load-video"]');
         if (videoFacade) {

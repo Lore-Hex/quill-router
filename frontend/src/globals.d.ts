@@ -22,6 +22,7 @@ interface TurnstileRenderOptions {
   appearance?: "always" | "execute" | "interaction-only";
   retry?: "auto" | "never";
   callback?: (token: string) => void;
+  "before-interactive-callback"?: () => void;
   "error-callback"?: () => boolean | void;
   "timeout-callback"?: () => void;
   "unsupported-callback"?: () => void;

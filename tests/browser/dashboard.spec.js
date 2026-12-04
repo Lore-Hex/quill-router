@@ -91,6 +91,12 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
     emailRequests += 1;
     await route.fulfill({ status: 500, body: "email gate should not be reached" });
   });
+  // No human_check in the challenge (Turnstile off): Cloudflare is never contacted.
+  let cloudflareRequests = 0;
+  await page.route("https://challenges.cloudflare.com/**", async (route) => {
+    cloudflareRequests += 1;
+    await route.abort();
+  });
   await page.route("**/v1/auth/wallet/challenge", async (route) => {
     const body = route.request().postDataJSON();
     expect(body.address).toBe(address);
@@ -144,11 +150,13 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
   await expect(page).toHaveURL(/\/provider$/);
   await expect(page.getByRole("heading", { name: "Provider operations" })).toBeVisible();
   expect(emailRequests).toBe(0);
+  expect(cloudflareRequests).toBe(0);
 });
 
-// The local server runs with Turnstile off, so these tests give the button
-// the site key the server would render under "enforce" and stub Cloudflare's
-// script: nothing reaches Cloudflare.
+// The local server runs with Turnstile off, so these tests stub the wallet
+// challenge with the human check the control service sends under "enforce",
+// and stub Cloudflare's script: nothing reaches Cloudflare. A turnstileScript
+// of null blocks the script; "stall" never answers.
 async function walletWithHumanCheck(page, address, turnstileScript) {
   await page.addInitScript((walletAddress) => {
     window.ethereum = {
@@ -163,6 +171,7 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
   await page.route("https://challenges.cloudflare.com/**", async (route) => {
     scriptLoads.push(route.request().url());
     if (turnstileScript === null) await route.abort();
+    else if (turnstileScript === "stall") return;
     else await route.fulfill({ status: 200, contentType: "text/javascript", body: turnstileScript });
   });
   const challengeBodies = [];
@@ -172,7 +181,12 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
-        data: { message: "trustedrouter.com wants you to sign in", nonce: "wallet-nonce", expires_at: "2026-05-04T00:00:00Z" },
+        data: {
+          message: "trustedrouter.com wants you to sign in",
+          nonce: "wallet-nonce",
+          expires_at: "2026-05-04T00:00:00Z",
+          human_check: { sitekey: "test-site-key", action: "wallet-signup" },
+        },
       }),
     });
   });
@@ -189,10 +203,6 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
     await route.fulfill({ status: 200, contentType: "text/html", body: "<main><h1>Signed in</h1></main>" });
   });
   await page.goto("/?reason=signin");
-  await page.locator('[data-action="metamask-signin"]').evaluate((button) => {
-    button.dataset.turnstileSitekey = "test-site-key";
-    button.dataset.turnstileAction = "wallet-signup";
-  });
   return { scriptLoads, challengeBodies, verifyBodies };
 }
 
@@ -201,7 +211,9 @@ test("wallet sign-in sends a Turnstile token when the button asks for one", asyn
   const fakeTurnstile = `
     window.turnstile = {
       render(box, options) {
-        window.__turnstileOptions = { sitekey: options.sitekey, action: options.action, appearance: options.appearance };
+        if (options.sitekey !== "test-site-key" || options.action !== "wallet-signup") {
+          throw new Error("rendered with the wrong site key or action");
+        }
         setTimeout(() => options.callback("test-turnstile-token"), 0);
         return "widget-1";
       },
@@ -243,6 +255,20 @@ test("a failed Turnstile check sends no token", async ({ page }) => {
   await page.getByRole("button", { name: /MetaMask/ }).click();
 
   await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
+});
+
+test("a stalled Turnstile script holds a sign-in for at most ten seconds", async ({ page }) => {
+  test.setTimeout(30_000);
+  const address = "0x6666666666666666666666666666666666666666";
+  const seen = await walletWithHumanCheck(page, address, "stall");
+  const started = Date.now();
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 20_000 });
+  const waited = Date.now() - started;
+  expect(waited).toBeGreaterThanOrEqual(9_000);
+  expect(waited).toBeLessThan(20_000);
   expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
 });
 
