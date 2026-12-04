@@ -1664,17 +1664,18 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/deepseek-harness": PublicPage(
         template="public/deepseek_harness_docs.html",
         title="DeepSeek Harness with TrustedRouter: setup and models",
-        description="Add TrustedRouter to DeepSeek Harness as a custom model API, choose DeepSeek V4.1 Flash or a ZDR, E2E or EU pool, and set it up in the app or config.",
+        description="Add TrustedRouter to DeepSeek Harness as a custom model API and run DeepSeek V4.1 Flash on confidential GPUs with trustedrouter/trusted.",
         faq_items=(
             ("How do I use TrustedRouter in DeepSeek Harness?",
              "Open Settings, Models, Add model provider, and choose Custom model API. Enter the "
              "Provider ID trustedrouter, the base URL https://api.trustedrouter.com/v1, the "
              "OpenAI Chat Completions protocol and a TrustedRouter key, then fetch models."),
             ("Which providers serve DeepSeek through TrustedRouter?",
-             "A specific model ID can be served by any provider on its model page. To keep that "
-             "model and limit who sees a prompt, set provider.min_privacy, for example zdr or e2e. "
-             "The trustedrouter/zdr and trustedrouter/e2e pools also restrict providers, but they "
-             "choose the model too, so they may not answer with DeepSeek."),
+             "A specific model ID can be served by any provider on its model page. For private "
+             "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
+             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "instead of falling back to a less private provider. The trustedrouter/zdr and "
+             "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -5829,7 +5830,7 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [DeepSeek in OpenCode](https://{domain}/docs/opencode-deepseek): "
         "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
         f"- [DeepSeek Harness with TrustedRouter](https://{domain}/docs/deepseek-harness): "
-        "custom model API setup, config file, model and privacy pool choices.",
+        "custom model API setup, config file, and trustedrouter/trusted for confidential DeepSeek.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",

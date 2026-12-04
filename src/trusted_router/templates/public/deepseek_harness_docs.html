@@ -7,14 +7,15 @@
 <div class="content-document" data-content-toc>
 <p>DeepSeek Harness (DSH) can send its model requests through TrustedRouter. Add TrustedRouter as a <strong>Custom model API</strong> with the base URL <code>{{ api_base_url }}</code> and the OpenAI Chat Completions protocol, then pick models. Settings names follow DeepSeek Harness 0.2.2's model guide, as of <time datetime="2026-12-01">December 1, 2026</time>.</p>
 <section class="content-section" id="why"><h2>Why route DeepSeek Harness through TrustedRouter</h2>
-<p>One key reaches 600+ models, including the DeepSeek V4 family, from 100+ providers. You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when an agent runs unattended.</p>
+{% if trusted_model %}<p>A coding agent sends your code with every request, so the first question is who can read it. Choose <a href="/models/{{ trusted_model.id }}"><code>{{ trusted_model.id }}</code></a> and requests run only on <a href="/docs#trusted-tier">Trusted-tier</a> endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Each one needs verified confidential compute, provider-side encryption and explicit zero data retention, so the GPU host can't read your prompts. {% if trusted_first_choice %}Its first choice is {{ trusted_first_choice }}. {% endif %}If no qualifying route is available, the request fails instead of falling back to a less private provider.</p>
+{% endif %}<p>One key reaches 600+ models, including the DeepSeek V4 family, from 100+ providers. For other needs you choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when an agent runs unattended.</p>
 </section>
 <section class="content-section" id="app"><h2>Set it up in the app</h2>
 <ol>
 <li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
 <li>In DeepSeek Harness, open <strong>Settings → Models</strong>, choose <strong>Add model provider</strong>, then switch the card to <strong>Custom model API</strong>.</li>
 <li>Enter the Provider ID <code>trustedrouter</code>, the base URL <code>{{ api_base_url }}</code>, the API protocol <strong>OpenAI Chat Completions</strong>, and your key. The Provider ID can't be changed later.</li>
-<li>Under <strong>Models</strong>, choose <strong>Fetch available models</strong>, tick the models you want, and choose <strong>Update list</strong>. {% if dsh_model %}Start with <code>{{ dsh_model.id }}</code>, and add a routing pool below if you want TrustedRouter to choose the model.{% else %}Choose models from the <a href="/models">catalog</a>.{% endif %}</li>
+<li>Under <strong>Models</strong>, choose <strong>Fetch available models</strong>, tick the models you want, and choose <strong>Update list</strong>. {% if trusted_model %}Start with <code>{{ trusted_model.id }}</code> for private work.{% if dsh_model %} Add <code>{{ dsh_model.id }}</code> too if a lower price matters more than who serves the request.{% endif %}{% elif dsh_model %}Start with <code>{{ dsh_model.id }}</code>, and add a routing pool below if you want TrustedRouter to choose the model.{% else %}Choose models from the <a href="/models">catalog</a>.{% endif %}</li>
 <li>Save, then pick a TrustedRouter model in the model picker. It becomes the default for new sessions.</li>
 </ol>
 </section>
@@ -27,7 +28,8 @@
         apiKeyEnv: TRUSTEDROUTER_API_KEY
         api: openai-completions
         baseURL: {{ api_base_url }}
-        models:{% if dsh_model %}
+        models:{% if trusted_model %}
+          - id: {{ trusted_model.id }}{% endif %}{% if dsh_model %}
           - id: {{ dsh_model.id }}{% endif %}{% for row in dsh_pools %}
           - id: {{ row.model.id }}{% endfor %}
           - id: trustedrouter/eu</code></pre>
@@ -38,11 +40,12 @@
 </section>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
 <div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
-{% if dsh_model %}<tr data-model="{{ dsh_model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/{{ dsh_model.id }}"><code>{{ dsh_model.id }}</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>{{ opencode_model_name }} with {{ "{:,}".format(dsh_model.context_length) }} context tokens, from any catalog provider that serves it.</td></tr>
+{% if trusted_model %}<tr data-alias="{{ trusted_model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/{{ trusted_model.id }}"><code>{{ trusted_model.id }}</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Runs only on Trusted-tier confidential endpoints, so the GPU host can't read prompts.{% if trusted_first_choice %} Prefers {{ trusted_first_choice }} and falls back to other open models in the same tier.{% endif %} The private default for DeepSeek Harness.</td></tr>
+{% endif %}{% if dsh_model %}<tr data-model="{{ dsh_model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><a href="/models/{{ dsh_model.id }}"><code>{{ dsh_model.id }}</code></a></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>{{ opencode_model_name }} with {{ "{:,}".format(dsh_model.context_length) }} context tokens, from any catalog provider that serves it.</td></tr>
 {% endif %}{% for row in dsh_pools %}<tr data-alias="{{ row.model.id }}"><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>{{ row.model.id }}</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>{{ row.policy }}</td></tr>
 {% endfor %}<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Prefers EU-focused and privacy-forward routes. A preference, not a data-residency guarantee; see <a href="/eu">Europe-focused routing</a>.</td></tr>
 </tbody></table></div>
-<p>The <code>trustedrouter/</code> pools choose the model as well as the provider, so a request can be answered by a model other than DeepSeek. A specific model ID{% if dsh_model %}, such as <code>{{ dsh_model.id }}</code>,{% endif %} stays on that model but can be served by any provider on its model page. To keep a specific model and limit who sees a prompt, the API's <code>provider.min_privacy</code> request field (for example <code>zdr</code> or <code>e2e</code>) filters providers; read <a href="/who-can-see-your-data">who can see your data</a> to choose. For EU work, the regional base URL is <code>https://api-europe-west4.quillrouter.com/v1</code>, and strict residency needs an approved provider list.</p>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider, so a request can be answered by a model other than DeepSeek. A specific model ID{% if dsh_model %}, such as <code>{{ dsh_model.id }}</code>,{% endif %} stays on that model but can be served by any provider on its model page, including providers that don't confirm which countries they run inference in. To keep a specific model and limit who sees a prompt, the API's <code>provider.min_privacy</code> request field (for example <code>zdr</code>, <code>confidential</code> or <code>trusted</code>) filters providers when your setup can send it; read <a href="/who-can-see-your-data">who can see your data</a> to choose. For EU work, the regional base URL is <code>https://api-europe-west4.quillrouter.com/v1</code>, and strict residency needs an approved provider list.</p>
 </section>
 {% if cost_guide.route_count %}<section class="content-section" id="price"><h2>What DeepSeek through TrustedRouter costs</h2>
 {{ route_range(cost_guide) }}

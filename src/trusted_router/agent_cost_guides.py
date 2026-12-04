@@ -31,6 +31,7 @@ from trusted_router.pricing import (
     resolve_request_rates,
 )
 from trusted_router.routing import native_model_id_targets
+from trusted_router.routing_candidates import meta_candidate_models
 
 DEEPSEEK_MODEL = "deepseek/deepseek-v4.1-flash"
 COST_GUIDE_ROUTES = (
@@ -213,8 +214,12 @@ def _opencode_context(revision: tuple[tuple[int, str], int]) -> dict[str, Any]:
                if (model := _published_model(f"trustedrouter/{alias}")) is not None]
     example = _published_model(DEEPSEEK_MODEL)
     models = [example] if example is not None else []
+    trusted = _published_model(catalog_data.TRUSTED_MODEL_ID)
+    trusted_candidates = meta_candidate_models(catalog_data.TRUSTED_MODEL_ID) if trusted is not None else []
     return {
         "opencode_model": example, "opencode_aliases": aliases,
+        "trusted_model": trusted,
+        "trusted_first_choice": _model_name(trusted_candidates[0]) if trusted_candidates else None,
         "opencode_model_name": _model_name(example) if example is not None else None,
         "opencode_v2": _config(models, "v2"),
         "opencode_v1": _config(models, "v1"),
