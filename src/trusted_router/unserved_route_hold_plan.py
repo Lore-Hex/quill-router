@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import copy
 import json
-from collections.abc import Iterable, Sequence, Set
+from collections.abc import Iterable, Mapping, Sequence, Set
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -381,29 +381,84 @@ def served_with_lifted(served: Set[Route] | None, stem: str, lifted: Iterable[st
     return frozenset(served) | {(stem, model) for model in lifted}
 
 
+def drop_failures_predating_lift(
+    evidence: Set[Route],
+    manifests: Iterable[tuple[str, Sequence[Any]]],
+    last_failures: Mapping[Route, datetime],
+    *,
+    now: datetime,
+    lifted_this_run: Set[Route] = frozenset(),
+) -> tuple[set[Route], list[str]]:
+    """The evidence less routes whose newest failure is no later than their
+    row's last lift, with a note for each dropped route.
+
+    Probes stop while a route is held, so right after a lift its newest
+    samples are still the failures that placed the hold, and they qualify as
+    evidence for hours (route_health.UNSERVED_MAX_AGE). The probe-gap rule only
+    compares consecutive samples, so it cannot tell. The next probe decides
+    instead: a success clears the streak; a new failure is later than the lift
+    and holds the route again, escalated.
+
+    Only a lift from an earlier run counts: a hold lifted in this run (it
+    expired) was never published as lifted, so its evidence is judged as
+    before. A route without a known newest failure, or with a lift stamp from
+    the future, is not excused. Evidence over MAX_ROUTES is returned whole, so
+    the route cap still measures what route health reported."""
+    if len(evidence) > MAX_ROUTES or not last_failures:
+        return set(evidence), []
+    lifts: dict[Route, datetime] = {}
+    for stem, rows in manifests:
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+                continue
+            when = _parse_time(row.get(UNSERVED_ROUTE_LIFTED_AT_FIELD))
+            if when is not None and when <= now + MAX_CLOCK_SKEW and (stem, row["id"]) not in lifted_this_run:
+                lifts[(stem, row["id"])] = when
+    kept: set[Route] = set()
+    notes: list[str] = []
+    for route in sorted(evidence):
+        last, lift = last_failures.get(route), lifts.get(route)
+        if last is not None and lift is not None and last <= lift:
+            notes.append(f"{route[0]}: {route[1]} not held; its newest failure ({_iso(last)}) "
+                         f"predates its lift ({_iso(lift)}), so the next probe decides")
+            continue
+        kept.add(route)
+    return kept, notes
+
+
 def pending_unserved_route_holds(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
-    served: Set[Route] | None = None,
+    served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
 ) -> set[Route]:
     """The evidenced routes the next refresh would hold, judged on copies of
     the deployed manifests after the same expiry lift the refresh applies
     first. Quarantine state is not known here."""
-    return set(pending_unserved_route_hold_counts(evidence, manifest_dir=manifest_dir, now=now, served=served))
+    return set(pending_unserved_route_hold_counts(
+        evidence, manifest_dir=manifest_dir, now=now, served=served, last_failures=last_failures,
+    ))
 
 
 def pending_unserved_route_hold_counts(
     evidence: set[Route], *, manifest_dir: Path | None = None, now: datetime | None = None,
-    served: Set[Route] | None = None,
+    served: Set[Route] | None = None, last_failures: Mapping[Route, datetime] | None = None,
 ) -> dict[Route, int]:
     """pending_unserved_route_holds, with the hold count each would carry
     (above 1 for a repeat hold, see next_unserved_hold_count). ``served`` is
-    the planner's: the routes this deployment serves and probes."""
+    the planner's: the routes this deployment serves and probes.
+    ``last_failures`` is each evidenced route's newest failure; the refresh
+    applies drop_failures_predating_lift with it, and so does this."""
     now = now or datetime.now(UTC)
     manifests: list[tuple[str, list[Any]]] = []
+    lifted_this_run: set[Route] = set()
     for stem, raw_rows in _manifest_rows(manifest_dir):
         rows = copy.deepcopy(raw_rows)
-        served = served_with_lifted(served, stem, lift_expired_unserved_holds(rows, now=now, provider=stem))
+        lifted = lift_expired_unserved_holds(rows, now=now, provider=stem)
+        lifted_this_run.update((stem, model) for model in lifted)
+        served = served_with_lifted(served, stem, lifted)
         manifests.append((stem, rows))
+    evidence, _lift_notes = drop_failures_predating_lift(
+        evidence, manifests, last_failures or {}, now=now, lifted_this_run=lifted_this_run,
+    )
     planned, _notes = plan_unserved_route_holds(
         evidence, manifests, manifest_stems=[stem for stem, _ in manifests], now=now, served=served,
     )

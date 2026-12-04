@@ -270,6 +270,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/claude-code",
     "/docs/opencode-deepseek",
     "/docs/deepseek-harness",
+    "/docs/gomodel",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1675,6 +1676,20 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "model and limit who sees a prompt, set provider.min_privacy, for example zdr or e2e. "
              "The trustedrouter/zdr and trustedrouter/e2e pools also restrict providers, but they "
              "choose the model too, so they may not answer with DeepSeek."),
+        ),
+    ),
+    "docs/gomodel": PublicPage(
+        template="public/gomodel_docs.html",
+        title="GoModel with TrustedRouter: setup and models",
+        description="Use TrustedRouter as an upstream in the GoModel AI gateway: set TRUSTEDROUTER_API_KEY or config.yaml, choose a model or privacy pool, and track cost.",
+        faq_items=(
+            ("How do I use TrustedRouter in GoModel?",
+             "Set TRUSTEDROUTER_API_KEY in the environment that runs GoModel, or add a provider "
+             "with type trustedrouter to config.yaml. GoModel then discovers TrustedRouter's "
+             "models from the live catalog."),
+            ("How do I send a GoModel request to TrustedRouter?",
+             "Name a TrustedRouter model such as trustedrouter/auto, or prefix a catalog model "
+             "with the provider name, as in trustedrouter/anthropic/claude-sonnet-4.6."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -5830,6 +5845,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
         f"- [DeepSeek Harness with TrustedRouter](https://{domain}/docs/deepseek-harness): "
         "custom model API setup, config file, model and privacy pool choices.",
+        f"- [GoModel with TrustedRouter](https://{domain}/docs/gomodel): "
+        "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",

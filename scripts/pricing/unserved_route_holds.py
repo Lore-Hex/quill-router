@@ -30,13 +30,12 @@ manifests:
   that stays out of the hold for the whole window starts over at 24h. The
   route-health alert asks a human to consider a permanent operator hold;
 * when the evidence cannot be read, is malformed or stale, nothing is held;
-* a row is not held again on failures that all predate its last lift: the
-  evidence's ``last_failure_at`` must be later than the row's
-  ``unserved_lifted_at``. Probes stop while a route is held, so right after a
-  lift (on expiry, or by hand once the cause is fixed) its newest samples are
-  still the failures that placed the hold, and they stay young enough to
-  qualify for up to ``UNSERVED_MAX_AGE``. The next probe decides instead: a
-  success clears the streak, and a new failure holds it again (escalated);
+* a row is not held again on failures that all predate its last lift (from
+  an earlier run): the evidence's ``last_failure_at`` must be later than the
+  row's ``unserved_lifted_at`` (unserved_route_hold_plan.
+  drop_failures_predating_lift, which route health's pending-hold view applies
+  too). The next probe decides: a success clears the streak, and a new failure
+  holds it again (escalated);
 * a provider is never held wholesale: a run that would leave more than half
   of the routes a provider serves held by this step (counting earlier holds),
   or would hold the last route it serves, holds none of that provider's
@@ -82,6 +81,7 @@ from trusted_router.unserved_route_hold_plan import (
     MAX_PROVIDER_FRACTION,
     MAX_ROUTES,
     REQUALIFY_WINDOW,
+    drop_failures_predating_lift,
     lift_expired_unserved_holds,
     next_unserved_hold_count,
     plan_unserved_route_holds,
@@ -164,31 +164,6 @@ def fetch_evidence(source: str) -> tuple[set[Route], dict[Route, datetime]]:
     return parse_evidence(payload, now=datetime.now(UTC)), evidence_last_failures(payload)
 
 
-def _failures_predating_lift(
-    evidence: set[Route],
-    manifests: list[tuple[Path, dict[str, Any], bool]],
-    last_failures: dict[Route, datetime],
-    now: datetime,
-) -> tuple[set[Route], list[str]]:
-    """Drop evidenced routes whose newest failure is no later than the row's
-    last lift. A future-dated lift stamp excuses nothing."""
-    lifted: dict[Route, datetime] = {}
-    for path, raw, _ in manifests:
-        for row in raw["models"]:
-            when = _parse_time(row.get(LIFTED_AT_FIELD)) if isinstance(row, dict) else None
-            if when is not None and isinstance(row.get("id"), str) and when <= now + MAX_CLOCK_SKEW:
-                lifted[(path.stem, row["id"])] = when
-    kept, notes = set(), []
-    for route in sorted(evidence):
-        last, lift = last_failures.get(route), lifted.get(route)
-        if last is not None and lift is not None and last <= lift:
-            notes.append(f"{route[0]}: {route[1]} not held; its newest failure ({_iso(last)}) "
-                         f"predates its lift ({_iso(lift)}), so the next probe decides")
-            continue
-        kept.add(route)
-    return kept, notes
-
-
 def _load(path: Path) -> dict[str, Any] | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -225,6 +200,7 @@ def apply_unserved_route_holds(
     notes: list[str] = []
     manifest_stems = [path.stem for path in manifest_dir.glob("*.json")]
     manifests: list[tuple[Path, dict[str, Any], bool]] = []
+    lifted_this_run: set[Route] = set()
     frozen_held = 0
     for path in sorted(manifest_dir.glob("*.json")):
         raw = _load(path)
@@ -240,6 +216,7 @@ def apply_unserved_route_holds(
             continue
         before = json.dumps(raw["models"], sort_keys=True)
         lifted = lift_expired_unserved_holds(raw["models"], now=now, provider=path.stem)
+        lifted_this_run.update((path.stem, model) for model in lifted)
         served = served_with_lifted(served, path.stem, lifted)
         if lifted:
             notes.append(f"{path.stem}: lifted expired unserved-route hold on {', '.join(sorted(lifted))}")
@@ -247,7 +224,10 @@ def apply_unserved_route_holds(
         manifests.append((path, raw, json.dumps(raw["models"], sort_keys=True) != before))
 
     if evidence and last_failures:
-        evidence, lift_notes = _failures_predating_lift(set(evidence), manifests, last_failures, now)
+        evidence, lift_notes = drop_failures_predating_lift(
+            evidence, [(path.stem, raw["models"]) for path, raw, _ in manifests], last_failures,
+            now=now, lifted_this_run=lifted_this_run,
+        )
         notes.extend(lift_notes)
     planned, plan_notes = plan_unserved_route_holds(
         evidence,

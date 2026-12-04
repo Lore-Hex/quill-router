@@ -347,3 +347,74 @@ def test_the_repeat_alert_is_claimed_once_per_episode(alerts: list[tuple[list[st
             report_route_holds([_flag()], {ROUTE: _evidence()}, {ROUTE: 2},
                                now=NOW + dt.timedelta(hours=hours_later, minutes=1))
     assert [fingerprint[0] for fingerprint, _ in alerts] == ["route-hold-repeat"]
+
+
+def _lifted(lifted_at: dt.datetime) -> dict[str, Any]:
+    return _row(MODEL, routable=True, **{holds.HOLD_COUNT_FIELD: 1, holds.LIFTED_AT_FIELD: _iso(lifted_at)})
+
+
+def test_route_health_agrees_a_lift_excuses_failures_that_predate_it(tmp_path: Path) -> None:
+    # The refresh and route health judge pending holds with one planner; a
+    # hand lift must not leave route health predicting (and alerting on) a
+    # repeat hold the refresh will refuse.
+    _manifest(tmp_path, _lifted(NOW - dt.timedelta(hours=2)))
+    before_lift = {ROUTE: NOW - dt.timedelta(hours=4)}
+    assert plan.pending_unserved_route_hold_counts(
+        {ROUTE}, manifest_dir=tmp_path, now=NOW, last_failures=before_lift) == {}
+    # Without the newest failure nothing is excused (the old behaviour).
+    assert plan.pending_unserved_route_hold_counts({ROUTE}, manifest_dir=tmp_path, now=NOW) == {ROUTE: 2}
+    # A failure after the lift is a repeat hold on both sides.
+    after_lift = {ROUTE: NOW - dt.timedelta(minutes=30)}
+    assert plan.pending_unserved_route_hold_counts(
+        {ROUTE}, manifest_dir=tmp_path, now=NOW, last_failures=after_lift) == {ROUTE: 2}
+
+
+def test_a_hold_expiring_in_this_run_is_not_excused_by_its_own_lift(tmp_path: Path) -> None:
+    # Probing went on while held (the hold never reached production): at
+    # expiry the evidence is fresh, and this run's lift stamp must not excuse
+    # it. The route is held again at once, escalated, as before.
+    held = _row(MODEL, routable=False, routable_reason=UNSERVED_ROUTE_HOLD_REASON, **{
+        holds.HELD_AT_FIELD: _iso(NOW - dt.timedelta(hours=25)), holds.HOLD_COUNT_FIELD: 1,
+    })
+    path = _manifest(tmp_path, held)
+    fresh = {ROUTE: NOW - dt.timedelta(minutes=20)}
+    assert plan.pending_unserved_route_hold_counts(
+        {ROUTE}, manifest_dir=tmp_path, now=NOW, last_failures=fresh) == {ROUTE: 2}
+    holds.apply_unserved_route_holds({ROUTE}, manifest_dir=tmp_path, now=NOW, last_failures=fresh)
+    row = _target(path)
+    assert (row["routable"], row[holds.HOLD_COUNT_FIELD]) == (False, 2)
+
+
+def test_the_route_cap_still_measures_the_raw_evidence(tmp_path: Path) -> None:
+    rows = [_lifted(NOW - dt.timedelta(hours=2))] + [_row(f"m/{i}") for i in range(60)]
+    path = tmp_path / f"{PROVIDER}.json"
+    path.write_text(json.dumps({"provider": PROVIDER, "models": rows}), encoding="utf-8")
+    evidence = {ROUTE} | {(PROVIDER, f"m/{i}") for i in range(plan.MAX_ROUTES)}
+    assert len(evidence) == plan.MAX_ROUTES + 1
+    last = {route: NOW - dt.timedelta(hours=4) for route in evidence}
+    notes = holds.apply_unserved_route_holds(evidence, manifest_dir=tmp_path, now=NOW, last_failures=last)
+    assert not [row for row in json.loads(path.read_text())["models"] if row.get("routable") is False]
+    assert any("route cap" in note for note in notes)
+
+
+def test_route_health_hands_each_routes_newest_failure_to_the_planner(monkeypatch) -> None:
+    from trusted_router.routes.internal import synthetic
+
+    route = route_health.UnservedRoute(
+        provider=PROVIDER, model=MODEL, samples=7, first_failure_at="2026-11-24T10:00:00Z",
+        last_failure_at="2026-11-24T14:00:00Z", error_types=("unsupported_route",), kind="unserved",
+        qualified_at="2026-11-24T13:00:00Z",
+    )
+    seen: dict[str, Any] = {}
+
+    def counts(evidence: set[tuple[str, str]], **kwargs: Any) -> dict[tuple[str, str], int]:
+        seen.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(synthetic, "evaluate_unserved_routes", lambda store: [route])
+    monkeypatch.setattr(synthetic, "pending_unserved_route_hold_counts", counts)
+    monkeypatch.setattr(synthetic, "probed_routes", lambda: frozenset({ROUTE}))
+    monkeypatch.setattr(synthetic, "applied_unserved_route_holds", lambda: set())
+    held, _applied, _counts = synthetic._route_holds()
+    assert held == {}
+    assert seen["last_failures"] == {ROUTE: dt.datetime(2026, 11, 24, 14, 0, tzinfo=dt.UTC)}

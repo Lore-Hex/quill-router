@@ -135,19 +135,20 @@ def test_failed_refresh_cannot_reuse_prior_discovery(monkeypatch, tmp_path):
     assert not maple.MANIFEST_PATH.exists()
 
 
-def test_price_refresh_does_not_clear_failed_encrypted_canary(monkeypatch, tmp_path):
+@pytest.mark.parametrize("reason", ["provider-canary-failed", "provider-route-unserved"])
+def test_price_refresh_preserves_existing_route_hold(monkeypatch, tmp_path, reason):
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
     monkeypatch.setattr(maple, "_DISCOVERED", {})
     monkeypatch.setattr(maple, "_PENDING_ENCLAVE_MODELS", frozenset())
     pages = {maple.PRICING_URL: live_pricing_page(), maple.MODEL_DOCS_URL: CAPABILITIES}
     monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
     maple.MANIFEST_PATH.write_text(json.dumps({"provider": "maple", "models": [{
-        "id": maple.MODEL_ID, "routable": False, "routable_reason": "provider-canary-failed",
+        "id": maple.MODEL_ID, "routable": False, "routable_reason": reason,
     }]}))
     maple.write_provider_manifest(maple.fetch())
     row = json.loads(maple.MANIFEST_PATH.read_text())["models"][0]
     assert row["routable"] is False
-    assert row["routable_reason"] == "provider-canary-failed"
+    assert row["routable_reason"] == reason
 
 
 def test_maple_manifest_prices_expire_and_pending_routes_stay_closed(monkeypatch, tmp_path):
@@ -255,10 +256,10 @@ FIXTURE_DIR = Path(__file__).parent / "fixtures" / "pricing"
 
 
 def live_maple_pages():
-    # Trimmed first-party captures after Maple listed its dedicated Ergo route.
+    # Trimmed first-party captures after Maple added its uncensored Inkling variant.
     return {
-        maple.MODEL_DOCS_URL: (FIXTURE_DIR / "maple_proxy_models_2026-12-01.html").read_text(encoding="utf-8"),
-        maple.PRICING_URL: (FIXTURE_DIR / "maple_pricing_2026-12-01.html").read_text(encoding="utf-8"),
+        maple.MODEL_DOCS_URL: (FIXTURE_DIR / "maple_proxy_models_2026-12-04.html").read_text(encoding="utf-8"),
+        maple.PRICING_URL: (FIXTURE_DIR / "maple_pricing_2026-12-04.html").read_text(encoding="utf-8"),
     }
 
 
@@ -274,7 +275,7 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
     monkeypatch.setattr(maple, "_DISCOVERED", {})
     monkeypatch.setattr(maple, "fetch_html", live_maple_pages().__getitem__)
     result = maple.fetch()
-    assert len(result.prices) == 11
+    assert len(result.prices) == 12
     assert result.prices["amazon/ergo"] == ModelPrice(1_000_000, 3_000_000, prompt_cached_micro_per_m=100_000)
     assert result.prices["thinkingmachines/inkling-2-small"] == ModelPrice(
         450_000, 1_500_000, prompt_cached_micro_per_m=50_000
@@ -283,7 +284,14 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
 
     maple.write_provider_manifest(result)
     rows = {row["id"]: row for row in json.loads(maple.MANIFEST_PATH.read_text())["models"]}
-    assert len(rows) == 12
+    assert len(rows) == 13
+    variant = rows["benthecarman/inkling-2-small-uncensored"]
+    assert variant["upstream_id"] == "inkling-2-small-uncensored"
+    assert variant["context_length"] == 1_048_576
+    assert variant["input_modalities"] == ["text", "image"] and variant["supports_tools"] and variant["supports_reasoning"]
+    assert variant["routable"] is False and variant["routable_reason"] == "attested-enclave-qualification-pending"
+    assert (variant["input_token_price_per_m"], variant["cached_input_token_price_per_m"],
+            variant["output_token_price_per_m"]) == (450_000, 50_000, 1_500_000)
     ergo = rows["amazon/ergo"]
     assert ergo["upstream_id"] == "ergo" and ergo["context_length"] == 1_048_576
     assert ergo["supports_reasoning"] and ergo["supports_tools"] and ergo["input_modalities"] == ["text"]
@@ -361,7 +369,7 @@ def test_reviewed_pricing_section_is_the_live_text_and_states_the_unit():
 def test_a_price_value_change_alone_still_parses(monkeypatch, tmp_path):
     # The pin never blocks a price change: a current rate, a struck previous
     # rate, and a standard-input dash that becomes a cached rate.
-    page = _edited(("<span>$0.45</span>", "<span>$0.40</span>"))
+    page = _edit_row(live_pricing_page(), "Inkling 2 Small", "<span>$0.45</span>", "<span>$0.40</span>")
     page = _edit_row(page, "Gemma 4 31B", "$0.80</s>", "$0.70</s>")
     page = _edit_row(page, "Gemma 4 31B", DASH_CELL, '<span class="pr-cell"><span>$0.30</span></span>')
     maple.verify_pricing_page(page)
@@ -371,7 +379,9 @@ def test_a_price_value_change_alone_still_parses(monkeypatch, tmp_path):
     monkeypatch.setattr(maple, "_DISCOVERED", {})
     pages = {**live_maple_pages(), maple.PRICING_URL: page}
     monkeypatch.setattr(maple, "fetch_html", pages.__getitem__)
-    assert maple.fetch().prices["thinkingmachines/inkling-2-small"].prompt_micro_per_m == 400_000
+    prices = maple.fetch().prices
+    assert prices["thinkingmachines/inkling-2-small"].prompt_micro_per_m == 400_000
+    assert prices["benthecarman/inkling-2-small-uncensored"].prompt_micro_per_m == 450_000
 
 
 FULL_HEADER_ALTERNATE = (
