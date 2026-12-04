@@ -896,10 +896,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
         description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
         faq_items=(
-            ("What is an uncensored AI model?", "Uncensored is a broad label for reduced restrictions or refusal behavior, not a standardized quality score. Check the named checkpoint, hosting policy and results on your own tasks."),
-            ("Are uncensored and abliterated models the same?", "Uncensored is a broader discovery term. Abliterated describes a modification intended to change refusal behavior. For the dealignai DeepSeek release linked here, the publisher lists both names for the checkpoint."),
-            ("Which uncensored model is best?", "There is no universal winner. Compare useful answers, factual errors, unnecessary refusals, cost and latency on a representative evaluation set."),
-            ("Does uncensored mean private or encrypted?", "No. Model behavior and hosting privacy are separate. Review the selected provider's evidence and require the privacy tier your application needs."),
+            ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
+            ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
+            ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
+            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Confidential routing on any request."),
         ),
     ),
     "abliterated-deepseek": PublicPage(

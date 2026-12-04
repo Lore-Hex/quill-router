@@ -39,10 +39,10 @@
   </div>
 </section>
 <section class="panel" aria-label="DeepSeek versions and API setup"><div class="panel-head"><h2>Uncensored DeepSeek, DeepSeek R1 or DeepSeek V3?</h2></div><div class="panel-body">
-<p>A version name matters. Searches for “DeepSeek R1 uncensored,” “DeepSeek V3 uncensored” and “DeepSeek V4.1 uncensored” can refer to different checkpoints. This page covers dealignai's <strong>DeepSeek V4.1 Flash 1017</strong> modification. Do not substitute it for R1 or V3 when reproducing an evaluation or integrating an application that needs those weights.</p>
-<p>Use the exact model ID and inspect the publisher's model card. The <a href="/uncensored-ai-models">uncensored AI model comparison guide</a> helps separate model identity from provider privacy. To build with this checkpoint, copy the <a href="#sdk-examples">Python or JavaScript example</a> below.</p>
+<p>DeepSeek R1, V3 and V4.1 are different checkpoints. This page covers dealignai's <strong>DeepSeek V4.1 Flash 1017</strong> modification, served under its exact model ID so you always know which weights answer and your results stay reproducible.</p>
+<p>The publisher's model card is linked above. To build with this checkpoint, copy the <a href="#sdk-examples">Python or JavaScript example</a> below. To see every option, open the <a href="/uncensored-ai-models">uncensored AI model guide</a>.</p>
 <h3>Can I use uncensored DeepSeek for coding and security analysis?</h3>
-<p>Evaluate it on code explanations, defensive reviews and incident-analysis tasks that matter to your team. Compare the modified checkpoint with stock DeepSeek using the same evidence and score factual errors separately from refusals. For this Maple route, your application supplies text and handles subsequent actions; tool calling is not currently advertised.</p>
+<p>Yes. It suits code explanations, defensive reviews and incident analysis, where stock models often decline to discuss attack behavior. Run your own cases side by side with stock DeepSeek to see the difference. The Maple route serves text Chat Completions with streaming, and your application stays in control of every action.</p>
 </div></section>
 {% include "public/_maple_api.html" %}
 <section class="panel" id="sdk-examples" aria-labelledby="sdk-examples-heading">
@@ -103,7 +103,7 @@ console.log(result.choices[0].message.content);</code></pre></div>
       </div>
       <span class="md-copy-status tr-code-status" data-md-copy-status role="status" aria-live="polite" aria-atomic="true"></span>
     </div>
-    <p>If a request fails, check the exact model ID, your API key, your Credits balance and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>. A request that requires Confidential fails when the qualified route is unavailable.</p>
+    <p>With these settings your prompt runs only on Maple's Confidential route. Current prices and availability are on the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>.</p>
   </div>
 </section>
 <section class="panel" aria-label="Abliterated DeepSeek for cyberdefense">
