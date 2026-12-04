@@ -122,7 +122,7 @@ from trusted_router.fortanix_launch import (
 from trusted_router.gateway_processing import GATEWAY_HOP_CLAIM, gateway_processing_claim
 from trusted_router.marketing_experiments import GoogleSearchExperimentCell
 from trusted_router.measured import measured_for_model, measured_for_provider
-from trusted_router.middleware import current_csp_nonce
+from trusted_router.middleware import current_csp_nonce, current_wallet_signup_site_key
 from trusted_router.model_regions import MODEL_REGION_SLUGS, model_region_evidence
 from trusted_router.money import MICRODOLLARS_PER_DOLLAR, format_money_precise
 from trusted_router.page_headers import (
@@ -162,6 +162,7 @@ from trusted_router.seo_meta import (
     seo_meta_description,
     seo_title,
 )
+from trusted_router.services.turnstile import WALLET_SIGNUP_ACTION
 from trusted_router.speech import SPEECH_MODELS, speech_metadata
 from trusted_router.storage_models import BedrockGroupBuyPledge
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
@@ -3072,6 +3073,9 @@ def _env() -> Environment:
     # Callable, not a value: this env is lru_cached and shared across
     # requests, so it must read the per-request ContextVar at render time.
     env.globals["csp_nonce"] = current_csp_nonce
+    # The MetaMask button's Turnstile site key, per request (middleware).
+    env.globals["wallet_signup_site_key"] = current_wallet_signup_site_key
+    env.globals["wallet_signup_action"] = WALLET_SIGNUP_ACTION
     # Shared header: live catalog size and lab icons for the model search.
     # Lazy import: trusted_router.homepage imports this module at call time.
     from trusted_router.homepage import live_model_count, publisher_icons

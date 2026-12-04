@@ -267,7 +267,94 @@ function setSigninError(message) {
         el.setAttribute("hidden", "");
     }
 }
-async function startMetaMaskSignin() {
+// Turnstile loads only when a visitor clicks the MetaMask button on a page
+// whose button carries a site key (the server's wallet sign-up check is on).
+const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+let turnstileLoad = null;
+let pendingHumanCheck = null;
+function loadTurnstile() {
+    if (window.turnstile)
+        return Promise.resolve(window.turnstile);
+    if (!turnstileLoad) {
+        turnstileLoad = new Promise((resolve) => {
+            const script = document.createElement("script");
+            script.src = TURNSTILE_SCRIPT;
+            script.async = true;
+            const nonce = document.querySelector("script[nonce]")?.nonce;
+            if (nonce)
+                script.nonce = nonce;
+            script.onload = () => resolve(window.turnstile ?? null);
+            script.onerror = () => {
+                // Blocked or offline: a later click tries again.
+                turnstileLoad = null;
+                resolve(null);
+            };
+            document.head.appendChild(script);
+        });
+    }
+    return turnstileLoad;
+}
+// A Turnstile token for the wallet verify, or "" when the button asks for
+// none or the check could not run. The server checks the token only when the
+// sign-in would create an account, so "" never stops an existing account
+// signing in; a new one is told to complete the check.
+function humanCheckToken(button) {
+    const sitekey = button?.dataset.turnstileSitekey;
+    const action = button?.dataset.turnstileAction;
+    const box = document.getElementById("signinHumanCheck");
+    if (!sitekey || !action || !box)
+        return Promise.resolve("");
+    if (!pendingHumanCheck) {
+        pendingHumanCheck = runHumanCheck(sitekey, action, box).finally(() => {
+            pendingHumanCheck = null;
+        });
+    }
+    return pendingHumanCheck;
+}
+async function runHumanCheck(sitekey, action, box) {
+    const api = await loadTurnstile();
+    if (!api)
+        return "";
+    box.replaceChildren();
+    box.removeAttribute("hidden");
+    return new Promise((resolve) => {
+        let done = false;
+        let widget;
+        const finish = (token) => {
+            if (done)
+                return;
+            done = true;
+            // Removed after the widget's own callback has returned.
+            window.setTimeout(() => {
+                if (widget !== undefined)
+                    api.remove(widget);
+                box.replaceChildren();
+                box.setAttribute("hidden", "");
+            }, 0);
+            resolve(token);
+        };
+        try {
+            widget = api.render(box, {
+                sitekey,
+                action,
+                // Shown only if Cloudflare needs the visitor to click.
+                appearance: "interaction-only",
+                retry: "never",
+                callback: (token) => finish(token),
+                "error-callback": () => {
+                    finish("");
+                    return true;
+                },
+                "timeout-callback": () => finish(""),
+                "unsupported-callback": () => finish(""),
+            });
+        }
+        catch {
+            finish("");
+        }
+    });
+}
+async function startMetaMaskSignin(button = null) {
     setSigninError("");
     const ethereum = window.ethereum;
     if (!ethereum) {
@@ -293,6 +380,9 @@ async function startMetaMaskSignin() {
     const noteRefusal = (message) => {
         refusal = message;
     };
+    // Before the signature, so any click the check needs comes first. The
+    // server reads the token only if this sign-in creates an account.
+    const turnstileToken = await humanCheckToken(button);
     const challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
     if (!challenge?.data?.message) {
         setSigninError(refusal || "Unable to start sign-in. Please try again.");
@@ -309,7 +399,8 @@ async function startMetaMaskSignin() {
         setSigninError("Sign-in was cancelled.");
         return;
     }
-    const verify = await postJSON("/v1/auth/wallet/verify", { address, signature, nonce: challenge.data.nonce }, noteRefusal);
+    const signed = { address, signature, nonce: challenge.data.nonce };
+    const verify = await postJSON("/v1/auth/wallet/verify", turnstileToken ? { ...signed, turnstile_token: turnstileToken } : signed, noteRefusal);
     if (!verify?.data?.redirect) {
         setSigninError(refusal || "Verification failed. The nonce may have expired.");
         return;
@@ -427,7 +518,7 @@ function init() {
         const metamask = target.closest('[data-action="metamask-signin"]');
         if (metamask) {
             event.preventDefault();
-            void startMetaMaskSignin();
+            void startMetaMaskSignin(metamask);
         }
         const videoFacade = target.closest('[data-action="load-video"]');
         if (videoFacade) {

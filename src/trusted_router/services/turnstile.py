@@ -1,10 +1,20 @@
 """Cloudflare Turnstile: a human check before a wallet session can make the
-service send an email verification code.
+service send an email verification code, and before a wallet can create an
+account.
 
 Wallet accounts cost nothing to create and are scriptable, so in "enforce"
 mode (settings.turnstile_mode) every code request from a wallet (metamask)
 session must carry a Turnstile token, on both request routes. Google and
 GitHub sessions are not challenged: their address is provider-verified.
+
+Wallet sign-up: in "enforce", a signed SIWE verify that would create an
+account must carry a token solved for WALLET_SIGNUP_ACTION
+(routes/wallet_oauth.py), so each new wallet account costs one solved check.
+The check runs only after the signature proves the caller holds the wallet,
+so it reveals nothing about anyone else's address. The sign-in button asks
+for a token on every wallet sign-in (it cannot know which will create an
+account); an existing account's token is never sent to Cloudflare, and a
+failed or blocked check never stops that account signing in.
 
 The route checks the token right after CSRF and before any address check,
 rate-limit count or send, so a failed check costs nothing and reveals
@@ -43,6 +53,8 @@ RESPONSE_FIELD: Final = "cf-turnstile-response"
 # The widget's data-action; siteverify echoes it back and it must match, so a
 # token solved for another page or site cannot be replayed here.
 ACTION: Final = "email-verification"
+# The sign-in button's action: a token for one form never passes the other.
+WALLET_SIGNUP_ACTION: Final = "wallet-signup"
 TIMEOUT_SECONDS: Final = 3.0
 MAX_TOKEN_AGE: Final = dt.timedelta(minutes=5)
 # A clock a little ahead of ours is not a replay.
@@ -65,13 +77,31 @@ def challenged(settings: Settings, session: AuthSession) -> bool:
     return settings.turnstile_mode == "enforce" and session.provider == "metamask"
 
 
+def wallet_signup_challenged(settings: Settings) -> bool:
+    """Whether a wallet must pass the check for its sign-in to create an account."""
+    return settings.turnstile_mode == "enforce"
+
+
+def wallet_signup_site_key(settings: Settings) -> str:
+    """The site key the MetaMask button carries, or "" when it asks for no token.
+
+    Only an origin that runs the SIWE handshake itself asks: elsewhere the
+    button links to the canonical site (Settings.wallet_signin_href).
+    """
+    if not wallet_signup_challenged(settings) or settings.wallet_signin_href is not None:
+        return ""
+    return settings.turnstile_site_key
+
+
 def own_hostnames(settings: Settings) -> frozenset[str]:
     """The hostnames the email form is served from: each control domain and its www."""
     domains = configured_control_domains(settings)
     return frozenset(domains) | frozenset(f"www.{domain}" for domain in domains)
 
 
-def verify(token: str, settings: Settings, *, now: dt.datetime | None = None) -> Verdict:
+def verify(
+    token: str, settings: Settings, *, action: str = ACTION, now: dt.datetime | None = None,
+) -> Verdict:
     token = token.strip()
     if not token or len(token) > MAX_TOKEN_LENGTH:
         return _failed("missing")
@@ -106,7 +136,7 @@ def verify(token: str, settings: Settings, *, now: dt.datetime | None = None) ->
         return _failed("rejected")
     if body.get("hostname") not in own_hostnames(settings):
         return _failed("hostname")
-    if body.get("action") != ACTION:
+    if body.get("action") != action:
         return _failed("action")
     solved_at = _timestamp(body.get("challenge_ts"))
     current = now or utcnow()

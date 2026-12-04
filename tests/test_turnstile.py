@@ -178,7 +178,7 @@ def test_off_is_the_default_and_changes_nothing(
 # ── Enforce: the page ───────────────────────────────────────────────────────
 
 
-def test_enforce_renders_the_widget_for_wallets_and_allows_its_origin_on_that_page_only(
+def test_enforce_renders_the_widget_for_wallets_only(
     siteverify: FakeSiteverify, mailbox: WalletMailbox,
 ) -> None:
     app = enforcing()
@@ -193,11 +193,13 @@ def test_enforce_renders_the_widget_for_wallets_and_allows_its_origin_on_that_pa
     assert turnstile.ORIGIN in directives["script-src"].split()
     assert turnstile.ORIGIN in directives["frame-src"].split()
     assert SECRET not in form.text
-    # Not on a Google session's form, nor on any other page.
+    # Not on a Google session's form, nor on any other page. Their policy
+    # allows the origin for the sign-in button's wallet sign-up check, which
+    # loads the script only on click (tests/test_wallet_signup_turnstile.py).
     google_client, _google_session, _google_user = google(app)
-    google_form = google_client.get("/auth/verify-email")
-    assert "cf-turnstile" not in google_form.text and turnstile.ORIGIN not in _csp(google_form)
-    assert turnstile.ORIGIN not in _csp(client.get("/"))
+    for page in (google_client.get("/auth/verify-email"), client.get("/")):
+        assert "cf-turnstile" not in page.text and turnstile.SCRIPT_URL not in page.text
+        assert _allows_turnstile(_csp(page))
 
 
 def _csp_headers(response: httpx.Response) -> dict[str, str]:
@@ -222,7 +224,8 @@ def test_every_csp_header_on_the_widget_page_allows_turnstile_whichever_the_midd
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """If the middleware moves to an enforcing header (or adds one), the widget
-    page carries the origin in that header too, and no other page gains it."""
+    page carries the origin in that header too, and so does every other page
+    (the sign-in button's wallet sign-up check)."""
     monkeypatch.setattr(middleware, "CSP_HEADER_NAMES", header_names)
     app = enforcing()
     client, _session, _user = wallet(app)
@@ -230,7 +233,7 @@ def test_every_csp_header_on_the_widget_page_allows_turnstile_whichever_the_midd
     other_page = _csp_headers(client.get("/"))
     assert set(widget_page) == set(other_page) == set(header_names)
     assert all(_allows_turnstile(policy) for policy in widget_page.values())
-    assert not any(turnstile.ORIGIN in policy for policy in other_page.values())
+    assert all(_allows_turnstile(policy) for policy in other_page.values())
 
 
 def test_the_middleware_writes_the_policy_only_under_the_shared_header_names(siteverify: FakeSiteverify) -> None:
@@ -431,7 +434,10 @@ def test_turnstile_is_a_listed_subprocessor() -> None:
     rows = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
     row = next(item for item in rows if item["name"] == "Cloudflare Turnstile")
     assert "human check" in row["purpose"].lower()
-    assert "never the visitor's IP address" in row["data_access"]
+    # Both places it runs: MetaMask sign-in and the wallet email form.
+    assert "metamask sign-in" in row["purpose"].lower()
+    assert "email verification form" in row["purpose"].lower()
+    assert "never the visitor's IP address, email address or wallet address" in row["data_access"]
     assert "Cloudflare Turnstile" in client.get("/legal/subprocessors").text
 
 

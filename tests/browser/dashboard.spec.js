@@ -146,6 +146,106 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
   expect(emailRequests).toBe(0);
 });
 
+// The local server runs with Turnstile off, so these tests give the button
+// the site key the server would render under "enforce" and stub Cloudflare's
+// script: nothing reaches Cloudflare.
+async function walletWithHumanCheck(page, address, turnstileScript) {
+  await page.addInitScript((walletAddress) => {
+    window.ethereum = {
+      request: async ({ method }) => {
+        if (method === "eth_requestAccounts") return [walletAddress];
+        if (method === "personal_sign") return "0xsigned";
+        throw new Error(`unexpected ethereum method ${method}`);
+      },
+    };
+  }, address);
+  const scriptLoads = [];
+  await page.route("https://challenges.cloudflare.com/**", async (route) => {
+    scriptLoads.push(route.request().url());
+    if (turnstileScript === null) await route.abort();
+    else await route.fulfill({ status: 200, contentType: "text/javascript", body: turnstileScript });
+  });
+  const challengeBodies = [];
+  await page.route("**/v1/auth/wallet/challenge", async (route) => {
+    challengeBodies.push(route.request().postDataJSON());
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        data: { message: "trustedrouter.com wants you to sign in", nonce: "wallet-nonce", expires_at: "2026-05-04T00:00:00Z" },
+      }),
+    });
+  });
+  const verifyBodies = [];
+  await page.route("**/v1/auth/wallet/verify", async (route) => {
+    verifyBodies.push(route.request().postDataJSON());
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ data: { redirect: "/signed-in", state: "active", email_required: false, workspace_id: "ws_wallet" } }),
+    });
+  });
+  await page.route("**/signed-in", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: "<main><h1>Signed in</h1></main>" });
+  });
+  await page.goto("/?reason=signin");
+  await page.locator('[data-action="metamask-signin"]').evaluate((button) => {
+    button.dataset.turnstileSitekey = "test-site-key";
+    button.dataset.turnstileAction = "wallet-signup";
+  });
+  return { scriptLoads, challengeBodies, verifyBodies };
+}
+
+test("wallet sign-in sends a Turnstile token when the button asks for one", async ({ page }) => {
+  const address = "0x3333333333333333333333333333333333333333";
+  const fakeTurnstile = `
+    window.turnstile = {
+      render(box, options) {
+        window.__turnstileOptions = { sitekey: options.sitekey, action: options.action, appearance: options.appearance };
+        setTimeout(() => options.callback("test-turnstile-token"), 0);
+        return "widget-1";
+      },
+      remove(id) { window.__turnstileRemoved = id; },
+    };`;
+  const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
+  expect(seen.scriptLoads).toEqual([]);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
+  // The challenge carries only the address; the token goes with the signed verify.
+  expect(seen.challengeBodies).toEqual([{ address }]);
+  expect(seen.verifyBodies).toEqual([
+    { address, signature: "0xsigned", nonce: "wallet-nonce", turnstile_token: "test-turnstile-token" },
+  ]);
+});
+
+test("a blocked Turnstile script never stops a wallet sign-in", async ({ page }) => {
+  // The server checks the token only when a sign-in would create an
+  // account; an existing one signs in without it.
+  const address = "0x4444444444444444444444444444444444444444";
+  const seen = await walletWithHumanCheck(page, address, null);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.scriptLoads).toHaveLength(1);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
+});
+
+test("a failed Turnstile check sends no token", async ({ page }) => {
+  const address = "0x5555555555555555555555555555555555555555";
+  const failingTurnstile = `
+    window.turnstile = {
+      render(box, options) { setTimeout(() => options["error-callback"](), 0); return "widget-2"; },
+      remove() {},
+    };`;
+  const seen = await walletWithHumanCheck(page, address, failingTurnstile);
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
+});
+
 test("a first-time wallet is told why it cannot create an account", async ({ page }) => {
   // No route is stubbed: the local server runs with wallet sign-up closed
   // (the default) and answers the challenge itself.
