@@ -899,8 +899,10 @@ def test_clickhouse_cluster_wide_range_check_runs(ranges: str, wide: str) -> Non
     text = (ROOT / "scripts" / "deploy" / "clickhouse_cluster.sh").read_text()
     start = text.index("firewall_first_wide_range() {")
     func = text[start : text.index("\n}\n", start) + 3]
-    out = subprocess.run(
-        ["bash", "-c", func + f'firewall_first_wide_range "{ranges}"'],
+    # Trusted inputs: the function text comes from this repository's script and
+    # the ranges from the parametrize table above.
+    out = subprocess.run(  # noqa: S603
+        ["bash", "-c", func + f'firewall_first_wide_range "{ranges}"'],  # noqa: S607
         capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert out == wide
