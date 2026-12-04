@@ -30,6 +30,13 @@ manifests:
   that stays out of the hold for the whole window starts over at 24h. The
   route-health alert asks a human to consider a permanent operator hold;
 * when the evidence cannot be read, is malformed or stale, nothing is held;
+* a row is not held again on failures that all predate its last lift: the
+  evidence's ``last_failure_at`` must be later than the row's
+  ``unserved_lifted_at``. Probes stop while a route is held, so right after a
+  lift (on expiry, or by hand once the cause is fixed) its newest samples are
+  still the failures that placed the hold, and they stay young enough to
+  qualify for up to ``UNSERVED_MAX_AGE``. The next probe decides instead: a
+  success clears the streak, and a new failure holds it again (escalated);
 * a provider is never held wholesale: a run that would leave more than half
   of the routes a provider serves held by this step (counting earlier holds),
   or would hold the last route it serves, holds none of that provider's
@@ -92,7 +99,7 @@ MAX_EVIDENCE_AGE = timedelta(hours=2)
 __all__ = [
     "HOLD_HOURS", "MAX_CLOCK_SKEW", "MAX_HOLD_HOURS", "MAX_PROVIDER_FRACTION", "MAX_ROUTES",
     "REQUALIFY_WINDOW",
-    "apply_unserved_route_holds", "parse_evidence",
+    "apply_unserved_route_holds", "evidence_last_failures", "parse_evidence",
 ]
 
 Route = tuple[str, str]
@@ -132,12 +139,54 @@ def parse_evidence(payload: Any, *, now: datetime) -> set[Route]:
     return routes
 
 
-def fetch_evidence(source: str) -> set[Route]:
+def evidence_last_failures(payload: Any) -> dict[Route, datetime]:
+    """Each evidenced route's newest failure, where the evidence states it.
+    A route without a readable ``last_failure_at`` is simply absent, so no
+    lift can excuse it (see apply_unserved_route_holds)."""
+    rows = payload.get("routes") if isinstance(payload, dict) else None
+    failures: dict[Route, datetime] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        provider, model = row.get("provider"), row.get("model")
+        when = _parse_time(row.get("last_failure_at"))
+        if isinstance(provider, str) and isinstance(model, str) and when is not None:
+            failures[(provider, model)] = when
+    return failures
+
+
+def fetch_evidence(source: str) -> tuple[set[Route], dict[Route, datetime]]:
     response = httpx.get(source, timeout=30.0, follow_redirects=False)
     response.raise_for_status()
+    payload = response.json()
     # Judge freshness after the response: a cache miss builds the evidence
     # while the request is in flight.
-    return parse_evidence(response.json(), now=datetime.now(UTC))
+    return parse_evidence(payload, now=datetime.now(UTC)), evidence_last_failures(payload)
+
+
+def _failures_predating_lift(
+    evidence: set[Route],
+    manifests: list[tuple[Path, dict[str, Any], bool]],
+    last_failures: dict[Route, datetime],
+    now: datetime,
+) -> tuple[set[Route], list[str]]:
+    """Drop evidenced routes whose newest failure is no later than the row's
+    last lift. A future-dated lift stamp excuses nothing."""
+    lifted: dict[Route, datetime] = {}
+    for path, raw, _ in manifests:
+        for row in raw["models"]:
+            when = _parse_time(row.get(LIFTED_AT_FIELD)) if isinstance(row, dict) else None
+            if when is not None and isinstance(row.get("id"), str) and when <= now + MAX_CLOCK_SKEW:
+                lifted[(path.stem, row["id"])] = when
+    kept, notes = set(), []
+    for route in sorted(evidence):
+        last, lift = last_failures.get(route), lifted.get(route)
+        if last is not None and lift is not None and last <= lift:
+            notes.append(f"{route[0]}: {route[1]} not held; its newest failure ({_iso(last)}) "
+                         f"predates its lift ({_iso(lift)}), so the next probe decides")
+            continue
+        kept.add(route)
+    return kept, notes
 
 
 def _load(path: Path) -> dict[str, Any] | None:
@@ -155,8 +204,13 @@ def apply_unserved_route_holds(
     now: datetime | None = None,
     frozen: frozenset[str] = frozenset(),
     served: Set[Route] | None = None,
+    last_failures: dict[Route, datetime] | None = None,
 ) -> list[str]:
     """Lift expired holds, then hold the evidenced routes. Returns notes.
+
+    ``last_failures`` is each evidenced route's newest failure
+    (evidence_last_failures). A route whose newest failure is no later than
+    its row's last lift is not held on that evidence.
 
     ``frozen`` names manifests (by file stem) this step must leave byte for
     byte: a quarantined provider's committed manifest (scripts/pricing/
@@ -192,6 +246,9 @@ def apply_unserved_route_holds(
         # A lift, or clearing a stale repeat-hold record, changes the file.
         manifests.append((path, raw, json.dumps(raw["models"], sort_keys=True) != before))
 
+    if evidence and last_failures:
+        evidence, lift_notes = _failures_predating_lift(set(evidence), manifests, last_failures, now)
+        notes.extend(lift_notes)
     planned, plan_notes = plan_unserved_route_holds(
         evidence,
         [(path.stem, raw["models"]) for path, raw, _ in manifests],
@@ -258,11 +315,14 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     now = datetime.now(UTC)
     evidence: set[Route] | None
+    last_failures: dict[Route, datetime] = {}
     try:
         if args.json:
-            evidence = parse_evidence(json.loads(Path(args.json).read_text(encoding="utf-8")), now=now)
+            payload = json.loads(Path(args.json).read_text(encoding="utf-8"))
+            evidence = parse_evidence(payload, now=now)
+            last_failures = evidence_last_failures(payload)
         else:
-            evidence = fetch_evidence(args.source)
+            evidence, last_failures = fetch_evidence(args.source)
     except Exception as exc:  # noqa: BLE001 - any failure means no evidence, never "all healthy"
         print(f"unserved-route evidence unavailable ({type(exc).__name__})", file=sys.stderr)
         evidence = None
@@ -280,6 +340,7 @@ def main(argv: list[str] | None = None) -> int:
     frozen = quarantined_manifests()
     for note in apply_unserved_route_holds(
         evidence, manifest_dir=args.manifest_dir, now=now, frozen=frozen, served=served,
+        last_failures=last_failures,
     ):
         print(note)
     return 0
