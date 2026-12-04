@@ -41,6 +41,39 @@ LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     "uqu.me",
     "9k3r.com",
     "ddker.com",
+    # 2026-12 scripted wallet accounts probing which throwaway domains the
+    # verification sender mails: domains they verified, and hosts their
+    # probe addresses bounced from. Exact hosts where the parent may be an
+    # unrelated organisation (or.id, my.id).
+    "ripelane.com",
+    "hiihuu.malam.or.id",
+    "tmail.unduhin.my.id",
+    "voltmail.anti-spam.technology",
+    "temp-mail.io",
+    "tempmail.dev",
+    "fakermail.com",
+    "burnermail.io",
+    "mailtemp.net",
+    "spamgourmet.com",
+    "spamgourmet.net",
+    "spamgourmet.org",
+    # Alias forwarders the same campaign probed. They mint unlimited
+    # addresses on demand, so they are treated as disposable too: new
+    # accounts, verification codes and PayPal top-ups refuse them. Each
+    # service's shared alias domains are listed (addy.io, SimpleLogin, 33mail).
+    "addy.io",
+    "anonaddy.com",
+    "anonaddy.me",
+    "simplelogin.co",
+    "simplelogin.com",
+    "simplelogin.fr",
+    "aleeas.com",
+    "slmail.me",
+    "silomails.com",
+    "8alias.com",
+    "8shield.net",
+    "dralias.com",
+    "33mail.com",
 })
 
 
