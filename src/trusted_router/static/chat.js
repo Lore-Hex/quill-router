@@ -3,7 +3,7 @@
  * working end-to-end with SSE streaming.
  *
  * Chunk 3 adds multi-model parallel send + side-by-side columns.
- * Chunk 4 is polish (attachments, voice, shortcuts, export, share).
+ * Chunk 4 is polish (attachments, voice, shortcuts, export).
  *
  * Design contracts:
  *   * Vanilla JS, no framework. State lives in localStorage so the
@@ -1006,14 +1006,14 @@
                 '" step="' +
                 step +
                 '" value="' +
-                v +
+                escapeHtml(v) +
                 '" data-param="' +
                 key +
                 '" data-slot-idx="' +
                 idx +
                 '">' +
                 '<span class="chat-dd-slider-value">' +
-                display +
+                escapeHtml(display) +
                 "</span>" +
                 "</label>"
             );
@@ -3705,89 +3705,6 @@
         );
     }
 
-    // ── Share via URL hash (privacy-preserving: fragment, not query) ──
-
-    function exportShareLink() {
-        const chat = getActiveChat();
-        if (!chat) return null;
-        const json = JSON.stringify({ v: 1, chat });
-        let encoded;
-        try {
-            if (window.pako && window.pako.deflate) {
-                const gz = window.pako.deflate(json);
-                encoded = btoa(String.fromCharCode.apply(null, gz));
-            } else {
-                encoded = btoa(unescape(encodeURIComponent(json)));
-            }
-        } catch (_) {
-            encoded = btoa(unescape(encodeURIComponent(json)));
-        }
-        const url = location.origin + "/chat#share=" + encoded;
-        // URL > 8KB risks browser truncation
-        if (url.length > 8000) {
-            showToast(
-                "Chat too large to share via URL — export to JSON instead",
-                { danger: true, holdMs: 3500 },
-            );
-            return null;
-        }
-        navigator.clipboard.writeText(url).then(
-            () => showToast("Share link copied"),
-            () => {
-                // Clipboard write blocked (insecure context, permissions).
-                // Fall back to a copy-link modal so the user can grab the
-                // URL manually.
-                promptModal({
-                    title: "Share link",
-                    label: "Copy this URL — your chat travels in the fragment, not on TR's servers.",
-                    value: url,
-                    confirmText: "Done",
-                });
-            },
-        );
-        return url;
-    }
-
-    function importSharedChatFromHash() {
-        const hash = location.hash || "";
-        if (!hash.startsWith("#share=")) return;
-        const encoded = hash.slice(7);
-        try {
-            let json;
-            if (window.pako && window.pako.inflate) {
-                try {
-                    const bin = atob(encoded);
-                    const bytes = new Uint8Array(bin.length);
-                    for (let i = 0; i < bin.length; i++)
-                        bytes[i] = bin.charCodeAt(i);
-                    json = window.pako.inflate(bytes, { toText: true });
-                } catch (_) {
-                    json = decodeURIComponent(escape(atob(encoded)));
-                }
-            } else {
-                json = decodeURIComponent(escape(atob(encoded)));
-            }
-            const payload = JSON.parse(json);
-            if (!payload || !payload.chat) return;
-            // Import as a fresh chat with a new id (avoid clobbering an
-            // existing chat by accident).
-            const incoming = payload.chat;
-            incoming.id = newChatId();
-            incoming.title = (incoming.title || "Shared") + " (shared)";
-            STATE.chats[incoming.id] = incoming;
-            STATE.activeChatId = incoming.id;
-            saveState();
-            // Clean the URL so a refresh doesn't re-import.
-            history.replaceState(null, "", location.pathname);
-            renderSidebar();
-            renderModelsBar();
-            renderSystemPrompt();
-            renderThread();
-        } catch (e) {
-            console.warn("chat: share import failed:", e);
-        }
-    }
-
     // ── Chat rename (double-click sidebar title) ──────────────────────
 
     function renameChatPrompt(chatId) {
@@ -4555,7 +4472,6 @@
         applyUrlModelOverride();
         bootstrapBrowserKey();
         ensureActiveChat();
-        importSharedChatFromHash();
         renderSidebar();
         renderModelsBar();
         renderSystemPrompt();
@@ -4764,10 +4680,6 @@
             }
             if (target.closest('[data-action="export-md"]')) {
                 exportChatMarkdown();
-                return;
-            }
-            if (target.closest('[data-action="share-link"]')) {
-                exportShareLink();
                 return;
             }
             if (target.closest('[data-action="attach-file"]')) {
