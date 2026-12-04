@@ -73,9 +73,13 @@ def install(tmp_path):
     (bin_dir / "gcloud").chmod(0o755)
     log = tmp_path / "gcloud.log"
 
-    def run(mode: str, *, stale_installer: bool = False,
+    def run(mode: str, *, stale_installer: bool = False, crlf: bool = False,
             ) -> tuple[subprocess.CompletedProcess[str], str]:
         log.write_text("")
+        attributes = repo / ".git/info/attributes"
+        attributes.parent.mkdir(parents=True, exist_ok=True)
+        # An operator's line-ending setting that rewrites archived files.
+        attributes.write_text("scripts/*.py text eol=crlf\n" if crlf else "")
         installer = repo / FILES[0]
         committed = git(repo, "show", f"{sha}:{FILES[0]}") + "\n"
         # A stale working tree: an installer other than the one at $sha.
@@ -164,3 +168,13 @@ def test_terraform_adopts_the_existing_secret_without_new_access():
     assert "prevent_destroy = true" in declared
     # Read only by the operator's identity, which already reads every secret.
     assert "google_secret_manager_secret_iam" not in declared
+
+
+def test_installer_refuses_an_archive_rewritten_by_line_ending_settings(install) -> None:
+    """The host compares its copy's blob id with main's; rewritten bytes never match."""
+    result, calls = install("valid", crlf=True)
+    assert result.returncode == 1
+    assert "differs from its committed bytes" in result.stderr
+    assert "Nothing was installed." in result.stderr
+    assert "compute scp" not in calls
+    assert "sudo bash" not in calls

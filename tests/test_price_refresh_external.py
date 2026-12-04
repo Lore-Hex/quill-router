@@ -260,9 +260,10 @@ def test_token_file_is_stripped_and_validated(tmp_path):
 class FakeGitHub:
     """api.github.com for the host observer: a stalled refresh, no ledger."""
 
-    def __init__(self, *, dispatch_status=204, main_blob=None):
+    def __init__(self, *, dispatch_status=204, main_blob=None, source_status=None):
         self.requests = []
         self.dispatch_status = dispatch_status
+        self.source_status = source_status
         # Main's copy of the observer; by default the copy under test.
         self.main_blob = main_blob or alerts.installed_blob_sha()
         old = datetime.now(UTC) - timedelta(hours=3)
@@ -287,6 +288,8 @@ class FakeGitHub:
                 raise HTTPError(url, self.dispatch_status, "denied", {}, None)
             return self.Response(b"")
         if url.endswith("/" + alerts.OBSERVER_SOURCE_PATH):
+            if self.source_status is not None:
+                raise HTTPError(url, self.source_status, "denied", {}, None)
             return self.Response(json.dumps({"sha": self.main_blob, "content": "..."}).encode())
         if "/search/issues" in url:
             return self.Response(b'{"total_count": 0, "incomplete_results": false, "items": []}')
@@ -480,13 +483,51 @@ def test_host_dry_run_previews_whether_the_copy_matches_main(tmp_path, monkeypat
     assert not host
 
 
-def test_host_observer_refuses_malformed_source_metadata(tmp_path, monkeypatch, host):
+def test_host_observer_ignores_malformed_source_metadata(tmp_path, monkeypatch, host, capsys):
     path = tmp_path / "state.json"
     _write_host_state(path)
     monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="not-a-blob-id"))
-    with pytest.raises(ValueError, match="observer source metadata"):
-        alerts.main(state_path=path)
-    assert [payload["status"] for kind, payload in host if kind == "check_in"] == ["in_progress", "error"]
+    alerts.main(state_path=path)
+    assert "Observer source check failed (ValueError)" in capsys.readouterr().err
+    assert "observer_outdated_since" not in json.loads(path.read_text())
+    assert [payload["status"] for kind, payload in host if kind == "check_in"] == ["in_progress", "ok"]
+
+
+def test_a_failed_source_check_never_blocks_dispatch_or_alerts(tmp_path, monkeypatch, host, capsys):
+    # The host exists to dispatch a dropped refresh and alert on a stale
+    # catalog: a reminder about its own copy must never stop either.
+    github = FakeGitHub(source_status=403)
+    monkeypatch.setattr(alerts, "build_opener", github)
+    path = tmp_path / "state.json"
+    alerts.main(state_path=path, dispatch=True, github_token=TOKEN)
+    assert len([request for request in github.requests if request.get_method() == "POST"]) == 1
+    assert _events(host) == ["catalog_stale"]
+    assert host[-1][0] == "check_in" and host[-1][1]["status"] == "ok"
+    err = capsys.readouterr().err
+    assert "Observer source check failed: GitHub monitoring API request failed (HTTP 403)" in err
+    assert TOKEN not in err
+    assert "refresh_dispatch" in json.loads(path.read_text())["sent"]
+
+
+def test_a_script_missing_from_main_counts_as_a_difference(tmp_path, monkeypatch, host):
+    # A later change moves the script: main answers 404 for this copy's path.
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(hours=25)).isoformat())
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(source_status=404))
+    alerts.main(state_path=path)
+    events = [payload for kind, payload in host if kind == "event"]
+    assert [event["fingerprint"][1] for event in events] == ["observer_outdated"]
+    assert events[0]["extra"]["main_blob"] == "absent from main"
+
+
+def test_a_null_first_sighting_is_replaced_not_fatal(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=None)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="d" * 40))
+    alerts.main(state_path=path)
+    since = json.loads(path.read_text())["observer_outdated_since"]
+    assert datetime.now(UTC) - alerts.timestamp(since) < timedelta(minutes=1)
+    assert host[-1][1]["status"] == "ok"
 
 
 def test_future_outdated_since_is_rejected(tmp_path, monkeypatch, host):

@@ -74,7 +74,8 @@ DISPATCH_PATH = f"actions/workflows/{WORKFLOW}/dispatches"
 # host still ran the 2026-11-19 copy, without the read retries or the two-hour
 # paging threshold merged since, and one transient read paged. Each host run
 # compares its own bytes with main's copy and reports a copy that has differed
-# for a day.
+# for a day. The installer refuses to ship bytes other than the committed blob,
+# so a reinstall always clears the difference.
 OBSERVER_SOURCE_PATH = "contents/scripts/price_refresh_alerts.py?ref=main"
 OBSERVER_OUTDATED_AFTER = timedelta(hours=24)
 
@@ -537,20 +538,43 @@ def observer_source(state: dict[str, Any], now: datetime) -> tuple[bool, dict[st
     Records when the difference was first seen in the local ledger and clears
     it once a reinstall makes the copies match again.
     """
-    main_blob = gh(OBSERVER_SOURCE_PATH).get("sha")
-    if not isinstance(main_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", main_blob):
-        raise ValueError("Unexpected observer source metadata")
+    try:
+        main_blob = gh(OBSERVER_SOURCE_PATH).get("sha")
+    except MonitoringReadError as exc:
+        # Main has no file at this path (it moved): this copy is not main's.
+        if str(exc) != "GitHub monitoring API request failed (HTTP 404)":
+            raise
+        main_blob = "absent from main"
+    else:
+        if not isinstance(main_blob, str) or not re.fullmatch(r"[0-9a-f]{40}", main_blob):
+            raise ValueError("Unexpected observer source metadata")
     installed = installed_blob_sha()
     if main_blob == installed:
         state.pop("observer_outdated_since", None)
         return True, None
-    since = state.setdefault("observer_outdated_since", now.isoformat())
+    since = state.get("observer_outdated_since") or now.isoformat()
+    state["observer_outdated_since"] = since
     if now - timestamp(since) < OBSERVER_OUTDATED_AFTER:
         return False, None
     return False, {
         "differs_since": since, "installed_blob": installed, "main_blob": main_blob,
         "runbook": f"https://github.com/{REPOSITORY}/blob/main/docs/price-refresh-alerting.md",
     }
+
+
+def check_observer_source(state: dict[str, Any], now: datetime) -> tuple[bool | None, dict[str, Any] | None]:
+    """observer_source, except that a failed check never stops the run (None: unknown).
+
+    It is a reminder: the dispatch and the alerts must not depend on it.
+    """
+    try:
+        return observer_source(state, now)
+    except Exception as exc:  # noqa: BLE001 - reported below; never blocks dispatch or alerts
+        # As in dispatch_refresh: a MonitoringReadError's text is a fixed
+        # phrase plus at most a status code; anything else prints its class.
+        detail = f": {exc}" if isinstance(exc, MonitoringReadError) else f" ({type(exc).__name__})"
+        print(f"::warning::Observer source check failed{detail}", file=sys.stderr)
+        return None, None
 
 
 def observe(*, dry_run: bool = False, state_path: Path | None = None,
@@ -596,14 +620,13 @@ def observe(*, dry_run: bool = False, state_path: Path | None = None,
              or now - timestamp(state["last_validated_at"]) >= INTERVAL)
     # Only the host runs a hand-installed copy; the workflow observer runs main.
     host = state_path is not None and direct_api()
-    current, outdated = observer_source(state, now) if host else (None, None)
     if dry_run:
         preview: dict[str, Any] = {"failure": failure, "stale": stale,
                                    "last_validated_at": state["last_validated_at"]}
         if dispatch:
             preview["dispatch"] = dispatch_decision(refresh_runs(), state, now)
         if host:
-            preview["observer_current"] = current
+            preview["observer_current"] = check_observer_source(state, now)[0]
         print(json.dumps(preview, sort_keys=True))
         return
     # Kick a dropped schedule before alerting; the stale alert still fires
@@ -621,6 +644,8 @@ def observe(*, dry_run: bool = False, state_path: Path | None = None,
             "threshold_minutes": int(DISPATCH_AFTER.total_seconds() // 60),
             "workflow_url": f"https://github.com/{REPOSITORY}/actions/workflows/{WORKFLOW}",
         }, state, now)
+    # After the dispatch and the alerts, which must never wait on it.
+    current, outdated = check_observer_source(state, now) if host else (None, None)
     if outdated:
         report("observer_outdated", outdated, state, now)
     if failure_key:
