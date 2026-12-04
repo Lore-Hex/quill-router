@@ -606,10 +606,11 @@ off, requires the image digest and the full image name to be in
 fingerprint from that release's own commit of `verified-release.json` and compares it
 with the enclave's live PCR0. A release accepts its own reproduced build and, like
 Maple's own apps, every fingerprint Maple has signed into its production history. So
-the panel says the gateway accepts the running enclave (its own build, or a newer
-one the enclave check matched to Maple's approval or NYTE's rebuild), or that the
-enclave is neither, in which case the release accepts it only if Maple signed it,
-which the page does not check. It covers the GCP plane only, and one
+the panel says the gateway accepts the running enclave when it is the release's own
+build or NYTE's newer rebuild (whose Maple signature NYTE verified). When it matches
+only Maple's published approval file, which carries no signature, the panel says the
+release accepts it once Maple's signed history lists it; otherwise, that it accepts
+it only if Maple signed it. The page itself checks no history signature. It covers the GCP plane only, and one
 gateway instance per visit. Every request is a GET that carries nothing about the
 visitor; the page itself loads the site's usual analytics script.
 

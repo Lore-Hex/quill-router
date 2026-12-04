@@ -57,14 +57,14 @@
     <section class="shell meaning" id="record">
       <div><p class="eyebrow">What NYTE verified</p><h2>Rebuilt from source.<br>Not taken on trust.</h2></div>
       <div>
-        <p>NYTE also rebuilds Maple’s enclave image from the public source code and confirms the result has the same fingerprint Maple approved. It also checks that the source commit is on Maple’s public history and that Maple’s signed approval log is intact. Each new Maple release goes through the same review, and the checks rerun every 30 minutes. This rebuild is extra assurance: routing does not wait for it.</p>
+        <p>NYTE also rebuilds Maple’s enclave image from the public source code and confirms the result has the same fingerprint Maple approved. It also checks that the source commit is on Maple’s public history and that Maple’s signed approval log is intact. Each new Maple release goes through the same review, and the checks rerun every 30 minutes. On NYTE’s GCP and Azure gateways this rebuild is extra assurance and routing does not wait for it; the AWS standby, which cannot read Maple’s signed history, waits for it.</p>
         <dl class="record">
           <div><dt>Maple source commit</dt><dd data-record="source_commit">Loads with the live check</dd></div>
           <div><dt>Reproduced fingerprint (PCR0)</dt><dd data-record="pcr0">Loads with the live check</dd></div>
           <div><dt>Enclave image SHA-256</dt><dd data-record="eif_sha256">Loads with the live check</dd></div>
           <div><dt>NYTE review</dt><dd><a data-record="review" href="https://github.com/Lore-Hex/quill-cloud-proxy/issues?q=is%3Aissue+Maple+security+review">Maple security reviews</a></dd></div>
         </dl>
-        <p>NYTE’s gateway accepts Maple’s enclave the way Maple’s own apps do: its fingerprint must be one Maple has signed into its production release history, or the one NYTE reproduced, which is built into each gateway release; the gateway check below shows which release is running. A newer Maple release is accepted once Maple signs it, even before NYTE finishes its own rebuild. If Maple’s enclave reports a fingerprint Maple has not signed, NYTE sends it nothing rather than fall back.</p>
+        <p>NYTE’s gateway accepts Maple’s enclave the way Maple’s own apps do: its fingerprint must be one Maple has signed into its production release history, or the one NYTE reproduced, which is built into each gateway release; the gateway check below shows which release is running. On NYTE’s GCP and Azure gateways, a newer Maple release is accepted once Maple signs it, even before NYTE finishes its own rebuild. If Maple’s enclave reports a fingerprint Maple has not signed, NYTE sends it nothing rather than fall back.</p>
       </div>
     </section>
 

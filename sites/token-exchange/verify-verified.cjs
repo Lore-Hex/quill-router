@@ -149,7 +149,7 @@ async function gatewayControls() {
   // Green needs both: the gateway accepts the live enclave, and a public record approves it.
   // A release also accepts what the provider signed, so an approved enclave other than
   // the release's own build is accepted as signed; an unapproved one is not claimed.
-  assert.deepEqual(['incomplete', 'signed', 'signed', 'pending', 'pending', 'verified', 'verified', 'unapproved', 'unchecked'], [
+  assert.deepEqual(['incomplete', 'signed', 'approved', 'pending', 'pending', 'verified', 'verified', 'unapproved', 'unchecked'], [
     verifier.gatewayVerdict('aa', null, undefined), verifier.gatewayVerdict('aa', 'bb', 'verified'), verifier.gatewayVerdict('aa', 'bb', 'pending'),
     verifier.gatewayVerdict('aa', 'bb', 'mismatch'), verifier.gatewayVerdict('aa', 'bb', 'incomplete'),
     verifier.gatewayVerdict('aa', 'aa', 'verified'), verifier.gatewayVerdict('aa', 'aa', 'pending'),
@@ -166,9 +166,11 @@ const ATTESTED = 'Gateway attested, and built to accept this enclave';
 const UNCHECKED = {gateway: 'incomplete', gatewayTitle: 'Gateway attested, enclave check incomplete', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
 const HOLDING = {gateway: 'pending', gatewayTitle: 'Gateway attested, and not built for this enclave', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
 const SIGNED = {gateway: 'verified', gatewayTitle: 'Gateway attested, and accepts this enclave as a signed release', gatewayStates: OK};
+// The provider's approval file carries no signature, so it never turns the gateway panel green.
+const ONCE_SIGNED = {gateway: 'pending', gatewayTitle: 'Gateway attested, and accepts this enclave once it is signed', gatewayStates: ['ok', 'ok', 'ok', 'wait'], gatewayText: 'which this page does not check'};
 const CASES = [
   {name: 'verified', title: 'Verified just now', states: OK, gateway: 'verified', gatewayTitle: ATTESTED, gatewayStates: OK},
-  {name: 'pending', nyte: OTHER, pin: OTHER, title: 'Approved by Maple, not yet in NYTE’s record', states: ['ok', 'ok', 'ok', 'wait'], ...SIGNED},
+  {name: 'pending', nyte: OTHER, pin: OTHER, title: 'Approved by Maple, not yet in NYTE’s record', states: ['ok', 'ok', 'ok', 'wait'], ...ONCE_SIGNED},
   {name: 'mismatch', provider: OTHER, nyte: OTHER, pin: OTHER, title: 'Not verified', states: ['ok', 'ok', 'bad', 'bad'], ...HOLDING, gatewayText: 'only if Maple has signed it'},
   {name: 'incomplete', nyte: null, title: 'Check incomplete', states: ['ok', 'ok', 'ok', 'bad'], ...UNCHECKED},
   {name: 'incomplete', label: 'unreadable provider record', provider: 5, title: 'Check incomplete', states: ['ok', 'ok', 'bad', 'ok'], ...UNCHECKED},
@@ -285,7 +287,7 @@ const panel = (page, id) => Promise.all([
       assert.equal(await page.locator('#gateway-check').getAttribute('data-verdict'), 'running');
       await page.waitForFunction(finished);
       assert.deepEqual((await panel(page, 'live-check'))[0], 'pending');
-      assert.deepEqual((await panel(page, 'gateway-check'))[0], 'verified');
+      assert.deepEqual((await panel(page, 'gateway-check'))[0], 'pending');
       assert.equal(await rerun.isDisabled(), false);
       await page.screenshot({path: `${output}/nyte-verified-maple-${width}.png`, fullPage: true});
       assert.deepEqual(errors, []);
