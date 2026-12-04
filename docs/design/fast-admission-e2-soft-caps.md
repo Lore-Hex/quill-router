@@ -1,6 +1,7 @@
 # E2 soft caps: the edge answers a capped key that is far from its cap
 
-Status: built, off (`TR_FASTPATH_PILOT_SOFT_CAPS=off`). Amends
+Status: built, shadow from 2026-12-04 (`TR_FASTPATH_PILOT_SOFT_CAPS=shadow`).
+Amends
 [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §8.1,
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md) §9
 and
@@ -420,8 +421,8 @@ the outbox drain and the reaper over a capped key.
 ## 5. The switch
 
 A Python setting, `fastpath_pilot_soft_caps` (`off`, `shadow`, `enforce`;
-default `off`; `TR_FASTPATH_PILOT_SOFT_CAPS` in `rollout.sh`, a literal
-`off`). It is published in the edge policy as the optional member
+default `off`; `TR_FASTPATH_PILOT_SOFT_CAPS` in `rollout.sh`, a literal,
+`off` until 2026-12-04 and `shadow` since). It is published in the edge policy as the optional member
 `fastpath_pilot_soft_caps`, as `fastpath_pilot_strict_keys` is:
 
 - the publisher writes the member only when the setting is not off, so the
@@ -627,7 +628,10 @@ member is published only once every node reads it:
 
 The setting to `off`, a control-plane deploy. The edge sees it within the
 policy's 60 s maximum age and passes every capped key as `key.key_cap`
-before any read. Requests it already answered settle through Python as any
+before any read. The setting goes to `off` before any node is pinned back
+to a release from before #3109 (`ddde9504f`, `e1ed7b362`): such a release
+refuses a policy that carries the member, and passes every request as
+`cache.policy`, every gate off, until it sees a policy without it. Requests it already answered settle through Python as any
 leased authorization does, and their pending sums age out unread. Then
 e2-decide §9's levers.
 

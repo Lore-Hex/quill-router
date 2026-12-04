@@ -285,9 +285,14 @@ locals {
   # unchanged, so the nodes may run either release while one is replaced.
   # Off switch: pin e1ed7b362 again. One node at a time.
   # 98a89d9e2 (#3147): send Rampart authorizations to the control plane for
-  # pricing. Includes #3109's capped-key path; do not enable soft caps here.
+  # pricing. Includes #3109's capped-key path, which reads the policy member
+  # fastpath_pilot_soft_caps; soft caps are in shadow from 2026-12-04 (#3173).
   # Verify both serving processes on this pin before enabling the enclave fee.
   # Roll back the enclave first, then return to ddde9504f one node at a time.
+  # ddde9504f and e1ed7b362 predate #3109 and refuse a policy that carries the
+  # member (every request passes as cache.policy, every gate off), so first
+  # set TR_FASTPATH_PILOT_SOFT_CAPS=off in rollout.sh, deploy the control
+  # plane, and wait out the policy's 60 s life.
   fastpath_release        = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
