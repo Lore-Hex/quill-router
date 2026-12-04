@@ -1362,10 +1362,11 @@ jobs:
 
   public-surface-companion:
     # This job creates/updates the isolated T1 service only after the legacy
-    # rollout is healthy. It never prepares or imports a URL map. Before the
-    # owner cutover it deploys the smokeable run.app companion; after cutover
-    # it detects the public backend in the live map and preserves routed-mode
-    # ingress/header trust on every later automatic deploy.
+    # rollout is healthy. It never prepares or imports a URL map. It deploys
+    # routed (load-balancer-only) revisions and nothing else: the run.app
+    # companion stage, which opened the service's ingress to all, is retired,
+    # so a public backend missing from the live map, or a failed lookup,
+    # stops the job instead of choosing a direct-reachable origin.
     needs: [rollout-secondaries, admit-cloud, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     continue-on-error: false
@@ -1411,8 +1412,8 @@ jobs:
             echo "stage=routed" >> "$GITHUB_OUTPUT"
             echo "public backend is live; preserving routed-only ingress"
           else
-            echo "stage=companion" >> "$GITHUB_OUTPUT"
-            echo "public backend is not live; deploying smokeable companion only"
+            echo "::error::trusted-router-public-backend is not in the live URL map (or the lookup failed); refusing to deploy the public service"
+            exit 1
           fi
 
       # Observations have no deploy outputs and cannot gate or suppress a mutation.
@@ -1439,24 +1440,11 @@ jobs:
         run: bash scripts/deploy/public_surface.sh "${{ steps.public_stage.outputs.stage }}"
 
       - name: Smoke isolated T1 public service
-        env:
-          PUBLIC_STAGE: ${{ steps.public_stage.outputs.stage }}
         run: |
           set -euo pipefail
-          if [ "${PUBLIC_STAGE}" = "routed" ]; then
-            base_url="https://trustedrouter.com"
-            for path in / /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
-            exit 0
-          fi
-          for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-            base_url="$(gcloud run services describe trusted-router-public \
-              --project="${PROJECT_ID}" --region="${region}" \
-              --format='value(status.url)')"
-            for path in /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
+          base_url="https://trustedrouter.com"
+          for path in / /health /ready /status.json /v1/models /static/charter.css; do
+            curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
           done
 
       - name: Report whether the public deployment changed the fleet

@@ -89,8 +89,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
         ("rollout.sh", (), {"TR_DEPLOY_NO_TRAFFIC": staged}, "trusted-router")
         for staged in ("0", "1")
     ] + [
-        (f"{surface}_surface.sh", (stage,), {}, f"trusted-router-{surface}")
-        for surface in ("public", "internal")
+        ("public_surface.sh", ("routed",), {}, "trusted-router-public")
+    ] + [
+        ("internal_surface.sh", (stage,), {}, "trusted-router-internal")
         for stage in ("companion", "routed")
     ],
 )
