@@ -410,7 +410,7 @@ function applyAuthAwareChrome(): void {
   document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
     // The marketing chrome has two of these:
     //   header nav: <button>Sign up</button>
-    //   hero CTA:   <button>Get an API key</button>
+    //   hero CTA:   <button>Start building</button>
     // For a signed-in user, the header says "Console" and page buttons
     // "Open console"; both link to the console.
     const replacement = document.createElement("a");

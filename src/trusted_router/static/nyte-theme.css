@@ -1034,16 +1034,24 @@
   border-color: var(--nyte-ink-2-dark);
 }
 
-/* Buttons inside Ink areas: Cream rule; primary keeps Orange with an Orange rule */
+/* Buttons inside Ink areas: Cream rule. The header Sign up is the one Orange
+   button in view, so a hero's main button is Lime with an Ink label (13:1). */
 :root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
   :is(.button.button-secondary, .btn.secondary, .btn:not(.primary, .danger)) {
   border-color: var(--nyte-cream);
   color: var(--nyte-cream);
 }
 
-:root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
+:root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section)
   :is(.button.button-primary, .btn.primary) {
   border-color: var(--nyte-orange);
+}
+
+:root[data-brand="nyte"] :is(.public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
+  :is(.button.button-primary, .btn.primary) {
+  border-color: var(--nyte-lime);
+  background: var(--nyte-lime);
+  color: var(--nyte-ink);
 }
 
 :root[data-brand="nyte"] :is(.trnav .tbar, .site-footer, .console-topbar, .verify-section, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
@@ -1398,7 +1406,9 @@
 
 
 :root[data-brand="nyte"] #top .hero .button.button-primary {
-  border-color: var(--nyte-orange);
+  border-color: var(--nyte-lime);
+  background: var(--nyte-lime);
+  color: var(--nyte-ink);
 }
 
 :root[data-brand="nyte"] #top .hero .button.button-secondary {
@@ -1443,18 +1453,9 @@
 }
 
 /* On the homepage the header has no lead band because the Ink hero follows
-   it. The header Sign up stays Orange on every page. */
+   it. */
 :root[data-brand="nyte"]:has(#top .hero) .trnav .tbar {
   box-shadow: inset 0 -1.5px 0 var(--nyte-dark-rule);
-}
-
-/* The header Sign up is the one Orange button in view, so the hero's main
-   button is Lime with an Ink label (13:1). Hover still turns it Cream. */
-:root[data-brand="nyte"] :is(#top .hero, .public-hero, .models-page-hero, .md-hero, .compare-hero, .blog-index-head, .routing-feature-hero, .company-intro, .status-hero, .ti-hero, .lb-hero, .green-hero, .tm-hero, .ts-heading, .tx-heading, .bgb-hero, .cc-hero, .media-intro)
-  :is(.button.button-primary, .btn.primary):not(:hover) {
-  border-color: var(--nyte-lime);
-  background: var(--nyte-lime);
-  color: var(--nyte-ink);
 }
 
 /* Press: the outlet logos read Ink on the white list (they are drawn white
