@@ -239,6 +239,18 @@
         return out;
     }
 
+    // Saved params are spread into the request body, so keep only the
+    // known sampling keys as finite numbers. seed is validated at send.
+    function cleanParams(raw) {
+        const src = raw && typeof raw === "object" ? raw : {};
+        const out = { ...DEFAULT_PARAMS };
+        for (const k of Object.keys(DEFAULT_PARAMS)) {
+            if (typeof src[k] === "number" && Number.isFinite(src[k])) out[k] = src[k];
+        }
+        if (src.seed != null) out.seed = src.seed;
+        return out;
+    }
+
     function _healSlotShape(slot) {
         if (!slot || typeof slot !== "object") return null;
         return {
@@ -247,9 +259,7 @@
                 ? slot.model_id
                 : DEFAULT_MODEL_ID,
             system_prompt: typeof slot.system_prompt === "string" ? slot.system_prompt : "",
-            params: slot.params && typeof slot.params === "object"
-                ? { ...DEFAULT_PARAMS, ...slot.params }
-                : { ...DEFAULT_PARAMS },
+            params: cleanParams(slot.params),
             enabled: slot.enabled !== false,
             label: typeof slot.label === "string" ? slot.label : "",
             provider_preferences: CONTROLS.preferences(slot.provider_preferences),
@@ -3623,7 +3633,7 @@
         if (!slot) return;
         const preset = getPresets().find((p) => p.name === presetName);
         if (!preset) return;
-        slot.params = { ...DEFAULT_PARAMS, ...preset.params };
+        slot.params = cleanParams(preset.params);
         chat.updated_at = isoNow();
         saveState();
         renderModelsBar();
@@ -3703,6 +3713,14 @@
             lines.join("\n"),
             "text/markdown",
         );
+    }
+
+    // Share links were removed; an old one still carries a whole chat in
+    // its fragment, so clear it from the address bar and history.
+    function dropLegacyShareFragment() {
+        if (!(location.hash || "").startsWith("#share=")) return;
+        history.replaceState(null, "", location.pathname + location.search);
+        showToast("Shared chat links are no longer supported");
     }
 
     // ── Chat rename (double-click sidebar title) ──────────────────────
@@ -4472,6 +4490,7 @@
         applyUrlModelOverride();
         bootstrapBrowserKey();
         ensureActiveChat();
+        dropLegacyShareFragment();
         renderSidebar();
         renderModelsBar();
         renderSystemPrompt();
