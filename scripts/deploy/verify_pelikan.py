@@ -1,6 +1,8 @@
 """Read-only release check: exact font bytes and client TTL at both edges, private origin."""
+import argparse
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, build_opener
@@ -27,13 +29,27 @@ def denied(url):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stage-nyte-preview", metavar="TEMP_BUILD", type=Path,
+                        help="stage verified CDN objects in the ephemeral NYTE browser-test build")
+    args = parser.parse_args()
     manifest = json.loads((Path(__file__).resolve().parents[2] / "infra/pelikan-v1.json").read_text())
     if len(manifest) != 8:
         raise ValueError("expected eight font objects")
-    denied(f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o?maxResults=1")
+    preview = None
+    if args.stage_nyte_preview:
+        root = args.stage_nyte_preview.resolve(strict=True)
+        if Path(tempfile.gettempdir()).resolve() not in root.parents or not (root / "new-york/index.html").is_file():
+            raise ValueError("expected a generated NYTE site in a temporary directory")
+        preview = root / "static/fonts/pelikan-v1"
+        if preview.resolve() != preview:
+            raise ValueError("preview path contains a symlink")
+        preview.mkdir(parents=True)
+    if not args.stage_nyte_preview:
+        denied(f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o?maxResults=1")
     for name, expected in manifest.items():
         path = f"/static/fonts/pelikan-v1/{name}"
-        for host in ("nytokenexchange.com", "trustedrouter.com"):
+        for host in (("nytokenexchange.com",) if args.stage_nyte_preview else ("nytokenexchange.com", "trustedrouter.com")):
             with CLIENT.open(f"https://{host}{path}", timeout=15) as response:
                 data = response.read(2_000_001)
                 cache = [v.strip().lower() for v in response.headers.get("Cache-Control", "").split(",")]
@@ -44,6 +60,10 @@ def main():
                         or "immutable" not in cache or "public" not in cache
                         or {"private", "no-cache", "no-store"}.intersection(cache)):
                     raise RuntimeError(f"font acceptance failed: {host}{path}; status={response.status}, cache={cache}")
+        if preview:
+            with (preview / name).open("xb") as staged:
+                staged.write(data)
+            continue
         denied(ORIGIN + path)
         print(f"{name}: both edges 200, SHA-256 matched, one-year immutable; anonymous origin denied")
 
