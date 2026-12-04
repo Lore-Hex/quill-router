@@ -3,7 +3,9 @@
 Wallet users authenticate fully with a signed SIWE challenge. We do not
 require email before creating an active console session: crypto-native
 users expect wallet-only auth. Wallet-only accounts start at $0; the starter
-credit is reserved for email and OAuth signups.
+credit is reserved for email and OAuth signups. With Turnstile enforced,
+creating an account needs a solved human check (services/turnstile.py), so
+scripts cannot mint wallet accounts for free.
 
 Optional mailbox confirmation is handled by routes.email_verify.
 """
@@ -35,6 +37,7 @@ from trusted_router.request_limits import (
     normalized_client_identity,
     rate_limit_headers,
 )
+from trusted_router.services import turnstile
 from trusted_router.signup_gate import (
     require_wallet_account_creation,
 )
@@ -65,6 +68,8 @@ class WalletVerifyRequest(BaseModel):
     address: str = Field(min_length=42, max_length=42)
     signature: str = Field(min_length=1, max_length=132)
     nonce: str = Field(min_length=1, max_length=128)
+    # Checked only when this sign-in would create an account (services/turnstile.py).
+    turnstile_token: str = Field(default="", max_length=4096)
 
 
 def register_wallet_oauth_routes(router: APIRouter) -> None:
@@ -76,6 +81,16 @@ def register_wallet_oauth_routes(router: APIRouter) -> None:
                 429, "Too many wallet requests. Please try again later.",
                 ErrorType.RATE_LIMITED, headers=rate_limit_headers(hit),
             )
+
+    def require_human_check(token: str, settings: Settings) -> None:
+        verdict = turnstile.verify(token, settings, action=turnstile.WALLET_SIGNUP_ACTION)
+        if verdict is turnstile.Verdict.UNAVAILABLE:
+            raise api_error(
+                503, "We could not run the human check. Try again in a minute.",
+                ErrorType.SERVICE_UNAVAILABLE,
+            )
+        if verdict is not turnstile.Verdict.PASSED:
+            raise api_error(403, "Complete the human check, then try again.", ErrorType.FORBIDDEN)
 
     def wallet_domain(request: Request, settings: Settings) -> str:
         domain = request_control_domain(request, settings)
@@ -123,15 +138,16 @@ def register_wallet_oauth_routes(router: APIRouter) -> None:
             ttl_seconds=CHALLENGE_TTL_SECONDS,
             raw_nonce=nonce,
         )
-        return JSONResponse(
-            {
-                "data": {
-                    "message": record.message,
-                    "nonce": nonce,
-                    "expires_at": record.expires_at,
-                }
-            }
-        )
+        data: dict[str, object] = {
+            "message": record.message,
+            "nonce": nonce,
+            "expires_at": record.expires_at,
+        }
+        # The same for every address: the check itself waits for verify.
+        human_check = turnstile.wallet_signup_human_check(settings)
+        if human_check is not None:
+            data["human_check"] = human_check
+        return JSONResponse({"data": data})
 
     @router.post("/auth/wallet/verify")
     def wallet_verify(
@@ -159,6 +175,13 @@ def register_wallet_oauth_routes(router: APIRouter) -> None:
         existing_user = STORE.find_user_by_wallet(body.address)
         if existing_user is None:
             require_wallet_account_creation(settings)
+            # Here, after the signature proved the caller holds this wallet,
+            # so no request can learn whether someone else's address has an
+            # account. Before the enrollment quotas, so requests without a
+            # solved check never spend the budget real sign-ups share; the
+            # challenge quotas above already bound how often this runs.
+            if turnstile.wallet_signup_challenged(settings):
+                require_human_check(body.turnstile_token, settings)
             # Count only proofs of possession. Store-backed quotas span replicas.
             source = normalized_client_identity(request, settings)
             if source != UNTRUSTED_LOAD_BALANCER_SUBJECT:
