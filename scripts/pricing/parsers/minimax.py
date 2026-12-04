@@ -11,6 +11,9 @@ def _money_to_micro_per_m(value: str) -> int:
 
 def parse(html: str) -> dict[str, dict[str, object]]:
     html = html.replace(r"\$", "$")
+    # A tab inside the Legacy Models accordion has a second Markdown quote
+    # prefix. Normalize only line prefixes, not ">" comparisons in price cells.
+    html = re.sub(r"^[ \t]*(?:>[ \t]*){2,}", "> ", html, flags=re.M)
     text = re.sub(r"\s+", " ", html)
     prices: dict[str, dict[str, object]] = {}
 
