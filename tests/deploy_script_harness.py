@@ -621,14 +621,12 @@ PY
   fi
   if [[ " $* " == *" run revisions describe trusted-router-public-active "* ]] \
       && [[ " $* " == *" --format=json "* ]]; then
-    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$region" <<'PY'
+    # A revision is immutable: its client-IP mode is fixed when the run starts
+    # and does not follow later changes to the service's ingress.
+    python3 - <<'PY'
 import json
-import pathlib
-import sys
-ingress = json.loads(pathlib.Path(sys.argv[1]).read_text())[sys.argv[2]]
-mode = "untrusted" if ingress == "all" else "edge_header"
 import os
-env = [{"name": "TR_RATE_LIMIT_CLIENT_IP_MODE", "value": mode}]
+env = [{"name": "TR_RATE_LIMIT_CLIENT_IP_MODE", "value": os.environ["HARNESS_PUBLIC_ACTIVE_MODE"]}]
 if os.environ.get("HARNESS_PUBLIC_SOURCE_COMMIT"):
     env.append({"name": "TR_PUBLIC_SOURCE_COMMIT", "value": os.environ["HARNESS_PUBLIC_SOURCE_COMMIT"]})
 print(json.dumps({"metadata": {"name": "trusted-router-public-active"}, "spec": {"containers": [{"env": env}]}}, separators=(",", ":")))
@@ -2320,6 +2318,12 @@ class DeployScriptHarness:
             ),
             "HARNESS_URL_MAP_NAME": "trusted-router-control-map",
             "HARNESS_PUBLIC_INGRESS_STATE": str(public_ingress_state),
+            # The serving public revision: a companion revision (untrusted)
+            # when the run starts at ingress `all`, else a routed one.
+            "HARNESS_PUBLIC_ACTIVE_MODE": (extra_env or {}).get(
+                "HARNESS_PUBLIC_ACTIVE_MODE",
+                "untrusted" if initial_public_ingress == "all" else "edge_header",
+            ),
             "HARNESS_INTERNAL_INGRESS_STATE": str(internal_ingress_state),
             "HARNESS_ROLLOUT_INGRESS_DIR": str(rollout_ingress_dir),
             "HARNESS_PROBE_TAG_STATE_DIR": str(probe_tag_state_dir),

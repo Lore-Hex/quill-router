@@ -501,6 +501,26 @@ def test_routed_narrows_a_region_left_at_the_retired_companion_stage(
     }
 
 
+def test_retry_proceeds_from_a_companion_revision_behind_restricted_ingress(
+    tmp_path: Path,
+) -> None:
+    # A failed deploy from a companion region rolls back to the companion
+    # revision (untrusted client IP) but keeps ingress restricted. That is
+    # safe, and the next deploy must accept it rather than block every retry.
+    run = DeployScriptHarness(tmp_path / "narrowed-companion-retry").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "HARNESS_PUBLIC_INITIAL_INGRESS": ROUTED_INGRESS,
+            "HARNESS_PUBLIC_ACTIVE_MODE": "untrusted",
+        },
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert "cloud recovery state detected" not in run.stderr
+    assert len(_deploy_calls(run)) == 4
+
+
 def test_each_region_is_gated_by_readiness_before_traffic_and_the_balancer_after(
     tmp_path: Path,
 ) -> None:

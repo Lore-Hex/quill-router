@@ -732,11 +732,14 @@ print(f"{ingress}\t{probe_revision}")
        [ "$active_rate_limit_mode" = "edge_header" ]; then
       continue
     fi
-    # A region still at the retired companion stage serves a revision that
-    # does not trust the edge header. That exact tuple is a clean starting
-    # state, not an interrupted rollout: the candidate deploy below narrows
-    # ingress to PUBLIC_INGRESS and nothing ever widens it back.
-    if [ "$active_ingress" = "all" ] && \
+    # A region still serving a retired companion revision, which does not
+    # trust the edge header, is a clean starting state rather than an
+    # interrupted rollout, at either ingress: `all` if it was never routed,
+    # or PUBLIC_INGRESS once a recovery or a failed deploy narrowed it (a
+    # rollback restores the revision, never the recorded `all`). The
+    # candidate deploy below holds PUBLIC_INGRESS and nothing widens it back.
+    if { [ "$active_ingress" = "all" ] || \
+         [ "$active_ingress" = "$PUBLIC_INGRESS" ]; } && \
        [ "$active_probe_revision" = "none" ] && \
        [ "$active_rate_limit_mode" = "untrusted" ]; then
       continue
