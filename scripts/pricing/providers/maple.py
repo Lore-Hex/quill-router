@@ -23,6 +23,7 @@ from trusted_router.provider_contracts import (
     MAPLE_NATIVE_ID,
     maple_gateway_regions,
 )
+from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
 
 SLUG = "maple"
 PRICING_URL = "https://maple.ai/pricing"
@@ -51,6 +52,7 @@ _CHAT_MODELS = {
     # stock Thinking Machines weights. Held like every row but the qualified
     # workload above.
     "inkling-2-small": ("thinkingmachines/inkling-2-small", "Inkling 2 Small"),
+    "inkling-2-small-uncensored": ("benthecarman/inkling-2-small-uncensored", "Inkling 2 Small Uncensored"),
 }
 UPSTREAM_ID_MAP = {canonical: native for native, (canonical, _) in _CHAT_MODELS.items()}
 # Release only after the matching measured gateway image passes every cloud.
@@ -67,7 +69,7 @@ _USD_PER_M_UNIT_PHRASES = (
 _UNIT_SCOPE_STOP = frozenset({"section", "article", "main", "body", "[document]"})
 _PRICE_HEADERS = frozenset({"model", "input", "cached input", "output"})
 _PRICE_CELL = "{price}"
-# Reviewed 2026-12-01: the visible text of the section that holds the price
+# Reviewed 2026-12-04: the visible text of the section that holds the price
 # table (section#prices), whitespace-normalized, with each price cell's value
 # replaced by {price}. Its lead and caption state USD per one million tokens.
 # Any other text change in that section (a unit, footnote, qualifier, new row
@@ -87,6 +89,7 @@ _REVIEWED_PRICING_SECTION = " ".join((
             "DeepSeek V4.1 Flash Uncensored",
             "Amazon Ergo",
             "Inkling 2 Small",
+            "Inkling 2 Small Uncensored",
             "GLM-5.3 Flash",
             "GLM 5.3",
             "Kimi K3.1 Pro",
@@ -327,6 +330,10 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         for row in json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))["models"]:
             if row.get("routable") is False and row.get("routable_reason") == "provider-canary-failed":
                 holds[row["id"]] = "provider-canary-failed"
+            elif (row.get("routable") is False and row.get("routable_reason") == UNSERVED_ROUTE_HOLD_REASON
+                  and _DISCOVERED.get(row["id"], {}).get("routable") is True):
+                # Only the route-health hold workflow may lift this hold.
+                holds[row["id"]] = UNSERVED_ROUTE_HOLD_REASON
     return write_discovered_chat_manifest(
         result, manifest_path=MANIFEST_PATH, discovered_rows=_DISCOVERED,
         source_url=MODEL_DOCS_URL, pricing_source_url=PRICING_URL,
