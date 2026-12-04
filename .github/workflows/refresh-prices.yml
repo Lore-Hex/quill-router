@@ -319,7 +319,7 @@ jobs:
             # quarantined provider again, so retry before giving up.
             for attempt in 1 2 3; do
               rm -rf /tmp/price-quarantine-previous
-              if gh run download "${run}" --repo "${GITHUB_REPOSITORY}" \
+              if timeout 300 gh run download "${run}" --repo "${GITHUB_REPOSITORY}" \
                   -n price-quarantine -D /tmp/price-quarantine-previous; then
                 break
               fi
@@ -1031,23 +1031,30 @@ jobs:
           # retry, keep whatever arrived, and add the failed tests pytest
           # printed in the CI logs: a shard whose record never arrives still
           # counts. failed_tests() unions every failures.json below the dir.
+          downloaded=0
           for attempt in 1 2 3; do
-            if gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
+            if timeout 300 gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
                 -p 'test-failures-*' -D "/tmp/snapshot-ci-failures/attempt-${attempt}"; then
+              downloaded=1
               break
             fi
             echo "::warning title=Snapshot CI failure records::download attempt ${attempt} failed"
             [ "${attempt}" = 3 ] || sleep $((attempt * 30))
           done
-          for attempt in 1 2 3; do
-            if gh run view "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" --log-failed > /tmp/snapshot-ci-failed.log; then
-              uv run python -m scripts.pricing.quarantine failures-from-log \
-                /tmp/snapshot-ci-failed.log /tmp/snapshot-ci-failures/from-logs/failures.json
-              break
-            fi
-            echo "::warning title=Snapshot CI logs::log download attempt ${attempt} failed"
-            [ "${attempt}" = 3 ] || sleep $((attempt * 30))
-          done
+          # Only when some record never arrived: the log summary cuts a few
+          # parameterized node IDs, which the complete records do not.
+          if [ "${downloaded}" != 1 ]; then
+            for attempt in 1 2 3; do
+              if timeout 300 gh run view "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" --log-failed > /tmp/snapshot-ci-failed.log; then
+                uv run python -m scripts.pricing.quarantine failures-from-log \
+                  /tmp/snapshot-ci-failed.log /tmp/snapshot-ci-failures/from-logs/failures.json \
+                  || echo "::warning title=Snapshot CI logs::could not read failures from the CI log"
+                break
+              fi
+              echo "::warning title=Snapshot CI logs::log download attempt ${attempt} failed"
+              [ "${attempt}" = 3 ] || sleep $((attempt * 30))
+            done
+          fi
           mkdir -p /tmp/quarantine-parent /tmp/quarantine-baseline
           git archive HEAD^ src/trusted_router/data/openrouter_snapshot.json \
             src/trusted_router/data/provider_models scripts/pricing/parsers \

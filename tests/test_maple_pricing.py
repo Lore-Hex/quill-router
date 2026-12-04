@@ -547,8 +547,12 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
                  if not committed_route_taken_down(f"{route}@maple/prepaid")}
     assert {row.model_id for row in maple_rows} == published
     if model not in published:
+        # Held routes keep their identity and published rates for the lift.
         held = committed_row("maple", model)
         assert held is not None and held["upstream_id"] == native
+        published_rates = {maple.MODEL_ID: (650_000, 130_000, 1_450_000), "amazon/ergo": (1_000_000, 100_000, 3_000_000)}
+        assert (held["input_token_price_per_m"], held["cached_input_token_price_per_m"],
+                held["output_token_price_per_m"]) == published_rates[model]
         return
     endpoint, = [row for row in maple_rows if row.model_id == model]
     assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"

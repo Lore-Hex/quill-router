@@ -139,9 +139,14 @@ _CI_LOG = "\n".join([
     "test (1)\tUNKNOWN STEP\t\ufeff2026-12-04T15:52:48.2534422Z ============ short test summary info ============",
     "test (1)\tUNKNOWN STEP\t2026-12-04T15:52:48.2534422Z FAILED tests/test_maple_admission.py::test_origin"
     "[amazon/ergo-ergo-confidential-us-central1-True] - fastapi.exceptions.HTTPException: 400: {'error': 1}",
-    "test (3)\tRun tests\t2026-12-04T15:48:55.9999824Z FAILED tests/a.py::t[x y]@p3-dormancy - AssertionError",
+    "test-heavy (3)\tRun tests\t2026-12-04T15:48:55.9999824Z FAILED tests/a.py::t[x y]@p3-dormancy - AssertionError",
     "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/c.py - ImportError: boom",
+    "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/conformance - conftest failed",
     "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/d.py::t - fixture 'x' not found",
+    # pytest cuts this ID at its " - "; half an ID would fail every probe.
+    "test (5)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED tests/g.py::t[Cache Write - 5min-Unknown] - boom",
+    # Another job's environment is not what the diagnosis reproduces.
+    "test-post-cutover (2)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED tests/h.py::t - AssertionError",
     "test (4)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED to fetch the provider page",
     "test (4)\tRun tests\t2026-12-04T15:48:55.1000000Z E       assert 'FAILED tests/e.py::t' in output",
     "FAILED tests/f.py::t",
@@ -150,14 +155,14 @@ _CI_LOG = "\n".join([
 
 def test_failures_from_log_reads_pytest_summary_lines() -> None:
     # The fallback when a shard's record cannot be downloaded: what pytest
-    # printed, never prose that merely mentions FAILED.
+    # printed in a test shard, never prose that merely mentions FAILED.
     assert quarantine.failures_from_log(_CI_LOG) == {
         "source": "ci-log",
         "failed": [
             "tests/a.py::t[x y]@p3-dormancy", "tests/d.py::t", "tests/f.py::t",
             "tests/test_maple_admission.py::test_origin[amazon/ergo-ergo-confidential-us-central1-True]",
         ],
-        "collection_errors": ["tests/c.py"],
+        "collection_errors": ["tests/c.py", "tests/conformance"],
     }
 
 
@@ -172,7 +177,7 @@ def test_log_record_and_shard_records_union_without_duplicates(tmp_path: Path) -
     assert quarantine.failed_tests(tmp_path) == (
         ["tests/a.py::t[x y]", "tests/d.py::t", "tests/f.py::t",
          "tests/test_maple_admission.py::test_origin[amazon/ergo-ergo-confidential-us-central1-True]"],
-        ["tests/c.py"])
+        ["tests/c.py", "tests/conformance"])
 
 
 def test_failures_from_log_command_writes_the_record(tmp_path: Path) -> None:
@@ -380,6 +385,7 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     # failed tests in the CI logs are added, before the diagnosis reads them.
     run = diagnose["run"]
     assert run.index("for attempt in 1 2 3") < run.index("gh run download")
+    assert run.index('if [ "${downloaded}" != 1 ]') < run.index("--log-failed")
     assert run.index("--log-failed") < run.index("quarantine failures-from-log") < run.index("quarantine diagnose")
     assert "snapshot-ci-failures/from-logs/failures.json" in run
     assert diagnose["timeout-minutes"] <= 45

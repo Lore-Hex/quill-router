@@ -47,6 +47,10 @@ def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(client: TestClie
 @pytest.mark.parametrize("suffix", ["io-net/prepaid", "chutes/prepaid", "chutes/byok"])
 def test_existing_ergo_hold_keeps_its_identity_and_frozen_quote(suffix: str) -> None:
     new = endpoint_for_id(f"{MODEL}@{suffix}")
+    if committed_route_taken_down(f"{MODEL}@{suffix}"):
+        # The refresh holds the route on its own (tests/provider_holds.py).
+        assert new is None
+        return
     assert new is not None
     old_id = f"{ALIAS}@{suffix}"
     assert endpoint_for_id(old_id) is None

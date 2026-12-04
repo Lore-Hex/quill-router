@@ -225,33 +225,45 @@ def failed_tests(failures_dir: Path) -> tuple[list[str], list[str]]:
 # `gh run view --log-failed` prefixes each line with the job, the step and a
 # timestamp, tab-separated; pytest's short summary then reads
 # "FAILED <node id> - <message>" or "ERROR <node id or path> - <message>".
-_LOG_LINE_PREFIX = re.compile(r"^[^\t]*\t[^\t]*\t\S*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ")
+_LOG_LINE_PREFIX = re.compile(r"^([^\t]*)\t[^\t]*\t\S*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ")
+# Only the shards whose records the artifacts carry (ci.yml "test" and
+# "test-heavy"): another job's environment (post-cutover clock, emulator) is
+# not what the diagnosis reproduces.
+_SHARD_JOB = re.compile(r"^test(?:-heavy)? \(\d+\)$")
 _SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (tests/\S.*?)(?: - .*)?$")
-_TEST_PATH = re.compile(r"^tests/[\w./-]+\.py(?:::.+)?$")
+_FAILED_TEST = re.compile(r"^tests/[\w./-]+\.py::.+$")
+_FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
 
 
 def failures_from_log(text: str) -> dict[str, list[str]]:
     """The failure record (scripts/ci/failure_record.py) that pytest's short
     test summary in a CI log implies.
 
-    The fallback for a shard whose test-failures artifact cannot be downloaded
+    The fallback for shards whose test-failures artifacts cannot be downloaded
     (on 2026-12-04 GitHub refused artifact downloads for hours with HTTP 503
     "Egress is over the account limit"). "FAILED <node id>" is a failed test,
     and so is "ERROR <node id>" (setup or teardown). "ERROR <path>" with no
-    "::" is a collector that failed. A node ID whose parameters contain " - "
-    is cut short; the diagnosis then cannot reproduce it and quarantines
-    nothing, which is the safe outcome."""
+    "::" is a collector that failed (a module, or a directory whose conftest
+    failed). The summary cuts a node ID whose parameters contain " - "; such an
+    ID (unbalanced brackets) is dropped rather than recorded half-read, since
+    pytest would not find it and the diagnosis would fail every probe."""
     failed: set[str] = set()
     collection: set[str] = set()
     for raw in text.splitlines():
-        line = _LOG_LINE_PREFIX.sub("", raw.lstrip("\ufeff")).strip()
+        raw = raw.lstrip("\ufeff")
+        prefix = _LOG_LINE_PREFIX.match(raw)
+        if prefix is not None and _SHARD_JOB.match(prefix.group(1).strip()) is None:
+            continue
+        line = (raw[prefix.end():] if prefix else raw).strip()
         match = _SUMMARY_LINE.match(line)
-        if match is None or _TEST_PATH.match(match.group(2)) is None:
+        if match is None:
             continue
         kind, node = match.groups()
-        if kind == "ERROR" and "::" not in node:
+        if node.count("[") != node.count("]"):
+            continue
+        if kind == "ERROR" and "::" not in node and _FAILED_COLLECTOR.match(node):
             collection.add(node)
-        else:
+        elif _FAILED_TEST.match(node):
             failed.add(node)
     return {"source": "ci-log", "failed": sorted(failed), "collection_errors": sorted(collection)}
 
