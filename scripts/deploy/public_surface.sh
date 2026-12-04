@@ -1,18 +1,37 @@
 #!/usr/bin/env bash
 # Deploy the T1 public website beside the legacy combined service.
 #
-# companion: Internet-reachable run.app origin for direct smoke tests; no LB
-#            route points here and edge-derived client identity is disabled.
-# routed:    origin reachable only through Google load balancing/private paths
-#            and allowed to trust the edge-overwritten client identity header.
+# routed: the origin is reachable only through Google load balancing/private
+#         paths and trusts the edge-overwritten client identity header.
+#
+# Ingress never widens. Every call that sets this service's ingress sets
+# PUBLIC_INGRESS (internal-and-cloud-load-balancing), including every recovery
+# path. Ingress is a setting of the service, not of a revision, so `all` for
+# even a few seconds lets a caller skip the load balancer, reach the serving
+# revision directly and choose its own rate-limit identity through the
+# client-IP header that revision trusts. A candidate is therefore checked
+# through the Cloud Run control plane before it takes traffic (Ready, with its
+# minimum instances provisioned), and through the load balancer after each
+# region is promoted, with every promoted region rolled back on a failure.
+# Known gap: an HTTP probe of the candidate in each region before traffic
+# needs a caller Cloud Run counts as internal (a VPC-attached job behind
+# Private Google Access, or a load-balancer route to the tag), and neither
+# exists yet. A fault that breaks only HTTP, only in a region the runner's
+# balancer requests never reach, therefore passes both gates.
+# The former companion stage (a direct run.app origin with ingress `all`) is
+# retired. tests/test_public_surface_deploy.py fails if any call widens it.
 
 set -euo pipefail
 
 STAGE="${1:-}"
 case "$STAGE" in
-  companion|routed) ;;
+  routed) ;;
+  companion)
+    echo "ERROR: the companion stage is retired: it deployed trusted-router-public with ingress all; deploy routed" >&2
+    exit 2
+    ;;
   *)
-    echo "usage: $0 companion|routed" >&2
+    echo "usage: $0 routed" >&2
     exit 2
     ;;
 esac
@@ -34,8 +53,14 @@ PUBLIC_RUNTIME_SA="${TR_PUBLIC_RUNTIME_SA:-tr-public@${PROJECT_ID}.iam.gservicea
 PUBLIC_REGIONS="${TR_PUBLIC_REGIONS:-$TR_CONTROL_PLANE_REGIONS}"
 PUBLIC_PROBE_ATTEMPTS="${TR_PUBLIC_PROBE_ATTEMPTS:-3}"
 PUBLIC_PROBE_RETRY_SECONDS="${TR_PUBLIC_PROBE_RETRY_SECONDS:-2}"
+# Control-plane checks (candidate readiness, ingress read-back) poll for up to
+# about a minute by default.
+PUBLIC_READY_ATTEMPTS="${TR_PUBLIC_READY_ATTEMPTS:-12}"
+PUBLIC_READY_RETRY_SECONDS="${TR_PUBLIC_READY_RETRY_SECONDS:-5}"
 PUBLIC_CONCURRENCY="${TR_PUBLIC_CONCURRENCY:-16}"
 PUBLIC_MIN_INSTANCES="${TR_PUBLIC_MIN_INSTANCES:-2}"
+# The only ingress this script ever sets on the public service (see header).
+PUBLIC_INGRESS="internal-and-cloud-load-balancing"
 PUBLIC_PROBE_TAG="public-revision-probe"
 PUBLIC_PROBE_REGION=""
 PUBLIC_PROBE_TAG_CLEANUP_REQUIRED=0
@@ -55,13 +80,17 @@ HISTORY_OLD_REVISIONS=()
 HISTORY_NEW_REVISIONS=()
 HISTORY_OLD_INGRESSES=()
 
-for numeric_setting in PUBLIC_CONCURRENCY PUBLIC_MIN_INSTANCES; do
+for numeric_setting in PUBLIC_CONCURRENCY PUBLIC_MIN_INSTANCES PUBLIC_READY_ATTEMPTS; do
   numeric_value="${!numeric_setting}"
   if ! [[ "$numeric_value" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: ${numeric_setting} must be a positive integer" >&2
     exit 1
   fi
 done
+if ! [[ "$PUBLIC_READY_RETRY_SECONDS" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: PUBLIC_READY_RETRY_SECONDS must be a non-negative integer" >&2
+  exit 1
+fi
 
 cleanup_public_probe_tag() {
   [ "$PUBLIC_PROBE_TAG_CLEANUP_REQUIRED" -eq 1 ] || return 0
@@ -75,6 +104,13 @@ cleanup_public_probe_tag() {
   return 1
 }
 
+# Marker: region, previous revision, candidate (or none), the ingress captured
+# before the region started, and the phase. The ingress column and the
+# "ingress-armed" phase name keep the format an earlier version of this script
+# wrote while it widened ingress, so a marker or history it left behind still
+# parses and is recovered. Recovery never restores the recorded ingress: it
+# sets PUBLIC_INGRESS. "ingress-armed" now means a candidate deploy is armed
+# and no traffic has moved; "promotion-armed" means traffic may have moved.
 read_promotion_marker() {
   if [ ! -e "$PROMOTION_MARKER" ]; then
     return 1
@@ -143,17 +179,17 @@ finally:
 PY
 }
 
-arm_ingress_recovery() {
+arm_candidate_recovery() {
   local region="$1"
   local old_revision="$2"
   local old_ingress="$3"
   if ! write_promotion_marker \
       "$region" "$old_revision" none "$old_ingress" ingress-armed || \
      ! read_promotion_marker; then
-    echo "ERROR: could not read back durable ingress recovery marker ${PROMOTION_MARKER}" >&2
+    echo "ERROR: could not read back durable candidate recovery marker ${PROMOTION_MARKER}" >&2
     return 1
   fi
-  log "armed ingress recovery for ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; original ingress=${IN_FLIGHT_OLD_INGRESS}"
+  log "armed candidate recovery for ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; serving=${IN_FLIGHT_OLD_REVISION}"
 }
 
 arm_promotion() {
@@ -262,23 +298,26 @@ if path.exists():
 PY
 }
 
+# Recovery restores traffic only. It also sets PUBLIC_INGRESS, which is a no-op
+# for anything this version deployed and narrows a service that an earlier,
+# widening version of this script left open. It never restores a recorded
+# `all`, including a region that started from the retired companion stage.
 restore_promotion_history() {
-  local history_status=0 restore_failed=0 index region old_revision old_ingress
+  local history_status=0 restore_failed=0 index region old_revision
   read_promotion_history || history_status=$?
   [ "$history_status" -ne 1 ] || return 0
   [ "$history_status" -eq 0 ] || return 1
   for index in "${!HISTORY_REGIONS[@]}"; do
     region="${HISTORY_REGIONS[$index]}"
     old_revision="${HISTORY_OLD_REVISIONS[$index]}"
-    old_ingress="${HISTORY_OLD_INGRESSES[$index]}"
     if ! gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
         --to-revisions="${old_revision}=100" --quiet >/dev/null; then
       echo "CRITICAL: restore traffic with: gcloud --project ${PROJECT_ID} run services update-traffic ${PUBLIC_SERVICE} --region ${region} --to-revisions=${old_revision}=100 --quiet" >&2
       restore_failed=1
     fi
     if ! gc run services update "$PUBLIC_SERVICE" --region "$region" \
-        --ingress "$old_ingress" --quiet >/dev/null; then
-      echo "CRITICAL: restore ingress with: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${region} --ingress ${old_ingress} --quiet" >&2
+        --ingress "$PUBLIC_INGRESS" --quiet >/dev/null; then
+      echo "CRITICAL: restrict ingress with: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${region} --ingress ${PUBLIC_INGRESS} --quiet" >&2
       restore_failed=1
     fi
   done
@@ -310,13 +349,13 @@ restore_in_flight_promotion() {
       restore_failed=1
     fi
   else
-    echo "CRITICAL: interrupted before traffic promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; restoring ingress only" >&2
+    echo "CRITICAL: interrupted before traffic promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; no traffic moved" >&2
   fi
   if ! gc run services update "$PUBLIC_SERVICE" \
       --region "$IN_FLIGHT_REGION" \
-      --ingress "$IN_FLIGHT_OLD_INGRESS" \
+      --ingress "$PUBLIC_INGRESS" \
       --quiet >/dev/null; then
-    echo "CRITICAL: automatic ingress restore failed. Run exactly: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${IN_FLIGHT_REGION} --ingress ${IN_FLIGHT_OLD_INGRESS} --quiet" >&2
+    echo "CRITICAL: automatic ingress restriction failed. Run exactly: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${IN_FLIGHT_REGION} --ingress ${PUBLIC_INGRESS} --quiet" >&2
     restore_failed=1
   fi
   if [ "$restore_failed" -eq 0 ]; then
@@ -329,22 +368,20 @@ restore_in_flight_promotion() {
 handle_public_signal() {
   local status="$1" restore_current_traffic=1
   trap - INT TERM
-  if [ "$STAGE" = "routed" ] && [ -n "$CURRENT_REGION_INDEX" ] && \
+  if [ -n "$CURRENT_REGION_INDEX" ] && \
      declare -F fail_routed_region >/dev/null; then
     if read_promotion_marker; then
       if [ "$IN_FLIGHT_PHASE" = "promotion-armed" ]; then
         echo "CRITICAL: interrupted during promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION} from ${IN_FLIGHT_OLD_REVISION} to ${IN_FLIGHT_NEW_REVISION}" >&2
       else
-        echo "CRITICAL: interrupted before traffic promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; restoring ingress only" >&2
+        echo "CRITICAL: interrupted before traffic promotion of ${PUBLIC_SERVICE}/${IN_FLIGHT_REGION}; no traffic moved" >&2
         restore_current_traffic=0
       fi
     fi
     fail_routed_region "$CURRENT_REGION_INDEX" "<signal>" "interrupted by signal" \
       "$status" "$restore_current_traffic"
   fi
-  if [ "$STAGE" = "routed" ]; then
-    restore_in_flight_promotion || true
-  fi
+  restore_in_flight_promotion || true
   cleanup_public_probe_tag || true
   exit "$status"
 }
@@ -420,6 +457,18 @@ if len(containers) != 1 or not containers[0].get("image"):
 print(containers[0]["image"])
 ' <<<"$LEGACY_REVISION_JSON")"
 
+PUBLIC_RELEASE="$(legacy_env_required TR_RELEASE)"
+PUBLIC_SOURCE="$PUBLIC_RELEASE"
+if [ -n "${TR_PUBLIC_DOCS_MANIFEST:-}" ]; then
+  # A normal deploy still follows the API image. The docs lane must prove
+  # identical runtime inputs against every serving API/public revision first.
+  if ! docs_candidate="$(python3 -m scripts.deploy.public_docs candidate)"; then
+    echo 'ERROR: docs-only source/image qualification failed' >&2
+    exit 1
+  fi
+  read -r PUBLIC_SOURCE LEGACY_IMAGE <<<"$docs_candidate"
+fi
+
 GOOGLE_OAUTH_AVAILABLE=false
 if legacy_has_secret_binding TR_GOOGLE_CLIENT_ID && \
    legacy_has_secret_binding TR_GOOGLE_CLIENT_SECRET; then
@@ -443,21 +492,34 @@ case "$STORAGE_BACKEND" in
     ;;
 esac
 
-if [ "$STAGE" = "companion" ]; then
-  INGRESS=all
-  RATE_LIMIT_CLIENT_IP_MODE=untrusted
-else
-  # A GitHub-hosted runner cannot directly smoke a run.app revision after the
-  # service is LB-only. Keep direct ingress only through the no-traffic smoke
-  # and promotion, then restrict the regional service before moving on.
-  INGRESS=all
-  RATE_LIMIT_CLIENT_IP_MODE=edge_header
+# Safe only because ingress stays PUBLIC_INGRESS: the load balancer overwrites
+# the client-IP header on every request that reaches this service.
+RATE_LIMIT_CLIENT_IP_MODE=edge_header
+
+# The serving path users take. Cloud CDN fronts the public backend and keys its
+# cache on the query string, so each smoke request carries a fresh one and is
+# answered by a serving revision, not by the cache.
+PUBLIC_LB_HOST="$(legacy_env_required TR_TRUSTED_DOMAIN)"
+if ! [[ "$PUBLIC_LB_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
+  echo "ERROR: TR_TRUSTED_DOMAIN=${PUBLIC_LB_HOST} is not a host name" >&2
+  exit 1
+fi
+PUBLIC_LB_BASE_URL="https://${PUBLIC_LB_HOST}"
+# Names shared with public_surface_edge.sh.
+PUBLIC_BACKEND="${TR_PUBLIC_BACKEND:-trusted-router-public-backend}"
+PUBLIC_URL_MAP="${TR_PUBLIC_URL_MAP:-trusted-router-control-map}"
+PUBLIC_PATHS=(/ /status.json /robots.txt)
+if [ -n "${TR_PUBLIC_DOCS_MANIFEST:-}" ]; then
+  PUBLIC_PATHS+=(/docs /about /blog /static/homepage/application.css /static/homepage/components.css /health /ready)
 fi
 
 ENV_VARS=(
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=public"
-  "TR_RELEASE=$(legacy_env_required TR_RELEASE)"
+  "TR_RELEASE=${PUBLIC_RELEASE}"
+  # The public trust document still identifies the unchanged API release.
+  # This separate deployment metadata identifies the website's own image.
+  "TR_PUBLIC_SOURCE_COMMIT=${PUBLIC_SOURCE}"
   "TR_TRUSTED_DOMAIN=$(legacy_env_required TR_TRUSTED_DOMAIN)"
   "TR_TRUSTED_DOMAIN_ALIASES=$(legacy_env_required TR_TRUSTED_DOMAIN_ALIASES)"
   "TR_API_BASE_URL=$(legacy_env_required TR_API_BASE_URL)"
@@ -563,6 +625,78 @@ if ! gc artifacts docker images describe "$LEGACY_IMAGE" >/dev/null 2>&1; then
   exit 1
 fi
 
+# The load-balancer smoke checks the candidates only if the balancer sends
+# every smoke path on PUBLIC_LB_HOST to this service. Resolve each path in the
+# live URL map the way the balancer does (host rule, then the longest path
+# rule, else the matcher's default) and refuse anything that reaches another
+# backend or that this simple resolution cannot follow.
+if ! url_map_json="$(gc compute url-maps describe "$PUBLIC_URL_MAP" --global --format=json)" || \
+   ! python3 -c '
+import json
+import sys
+
+host, backend = sys.argv[1], sys.argv[2]
+paths = sys.argv[3:]
+url_map = json.load(sys.stdin)
+
+# Host precedence: an exact host, then the longest matching wildcard such as
+# "*.example.com" or "*-x.example.com", then the bare "*".
+def host_rank(pattern):
+    if pattern == host:
+        return (2, len(pattern))
+    if pattern == "*":
+        return (0, 0)
+    if pattern.startswith("*") and host.endswith(pattern[1:]) and len(host) > len(pattern) - 1:
+        return (1, len(pattern))
+    return None
+
+best_rank, matcher_name = None, None
+for rule in url_map.get("hostRules", []):
+    for pattern in rule.get("hosts", []):
+        rank = host_rank(pattern)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank, matcher_name = rank, rule["pathMatcher"]
+scope, default, rules = url_map, url_map.get("defaultService", ""), []
+if matcher_name is not None:
+    matches = [m for m in url_map.get("pathMatchers", []) if m.get("name") == matcher_name]
+    if len(matches) != 1:
+        raise SystemExit(f"host {host} names path matcher {matcher_name!r}, which is not unique")
+    scope = matches[0]
+    default, rules = scope.get("defaultService", ""), scope.get("pathRules", [])
+if any(scope.get(key) for key in ("routeRules", "defaultRouteAction", "defaultUrlRedirect")):
+    raise SystemExit(f"routing for {host} uses route rules, route actions or redirects, which this check cannot follow")
+
+def service_for(path):
+    best, best_rank = None, (-1, -1)
+    for rule in rules:
+        for pattern in rule.get("paths", []):
+            if pattern.endswith("/*"):
+                rank = (len(pattern) - 1, 0) if path.startswith(pattern[:-1]) else None
+            else:
+                rank = (len(pattern), 1) if path == pattern else None
+            if rank is not None and rank > best_rank:
+                best, best_rank = rule, rank
+    if best is None:
+        return default
+    if best.get("routeAction") or best.get("urlRedirect"):
+        return "<route action or redirect>"
+    return best.get("service", "")
+
+def short(service):
+    return service.rsplit("/", 1)[-1] or "<none>"
+
+wrong = [
+    path + " -> " + short(service_for(path))
+    for path in paths
+    if not service_for(path).endswith("/backendServices/" + backend)
+]
+if wrong:
+    raise SystemExit(f"smoke paths on {host} do not reach {backend}: " + ", ".join(wrong))
+' "$PUBLIC_LB_HOST" "$PUBLIC_BACKEND" "${PUBLIC_PATHS[@]}" <<<"$url_map_json"; then
+  echo "ERROR: cannot show that ${PUBLIC_URL_MAP} sends the smoke paths on ${PUBLIC_LB_HOST} to ${PUBLIC_BACKEND}; refusing to deploy" >&2
+  exit 1
+fi
+
 IFS=',' read -ra TARGET_REGIONS <<<"$PUBLIC_REGIONS"
 if [ "${#TARGET_REGIONS[@]}" -ne 4 ]; then
   echo "ERROR: TR_PUBLIC_REGIONS must name the four production regions" >&2
@@ -579,7 +713,7 @@ ORIGINAL_REVISIONS=()
 ORIGINAL_INGRESSES=()
 ORIGINAL_PROBE_REVISIONS=()
 ORIGINAL_RATE_LIMIT_MODES=()
-if [ "$STAGE" = "routed" ]; then
+capture_serving_state() {
   # Resolve every serving revision before the first mutation. The existing
   # helper rejects split or ambiguous traffic and describes the traffic-taking
   # revision rather than trusting latestReady/latestCreated state.
@@ -600,6 +734,13 @@ if [ "$STAGE" = "routed" ]; then
     if ! active_json="$(active_revision_json "$target" false)"; then
       echo "ERROR: cannot capture the serving public revision in ${target}" >&2
       exit 1
+    fi
+    active_public_source="$(revision_env "$active_json" TR_PUBLIC_SOURCE_COMMIT "")"
+    if [ -n "$active_public_source" ] && [ "$active_public_source" != "$PUBLIC_SOURCE" ]; then
+      # This lives in the script, not just its workflow: manual deploys must
+      # not overwrite docs that intentionally lead the API image.
+      python3 -m scripts.deploy.public_docs guard-source \
+        --source "$active_public_source" --target "$PUBLIC_SOURCE"
     fi
     if ! active_revision="$(python3 -c '
 import json
@@ -671,10 +812,14 @@ print(f"{ingress}\t{probe_revision}")
        [ "$active_rate_limit_mode" = "edge_header" ]; then
       continue
     fi
-    # A companion revision is deliberately direct-reachable and does not trust
-    # the edge header.  That exact cloud-observed tuple is a clean starting
-    # state for companion -> routed, not evidence of an interrupted rollout.
-    if [ "$active_ingress" = "all" ] && \
+    # A region still serving a retired companion revision, which does not
+    # trust the edge header, is a clean starting state rather than an
+    # interrupted rollout, at either ingress: `all` if it was never routed,
+    # or PUBLIC_INGRESS once a recovery or a failed deploy narrowed it (a
+    # rollback restores the revision, never the recorded `all`). The
+    # candidate deploy below holds PUBLIC_INGRESS and nothing widens it back.
+    if { [ "$active_ingress" = "all" ] || \
+         [ "$active_ingress" = "$PUBLIC_INGRESS" ]; } && \
        [ "$active_probe_revision" = "none" ] && \
        [ "$active_rate_limit_mode" = "untrusted" ]; then
       continue
@@ -691,34 +836,36 @@ print(f"{ingress}\t{probe_revision}")
   if [ "$cloud_recovery_detected" -eq 1 ]; then
     exit 1
   fi
-fi
+}
+capture_serving_state
 
 PUBLIC_PROBE_CODE=""
+# GET one public path through the load balancer with a fresh query string.
+# 0: HTTP 200 with a complete, non-empty body; 1: any other answer; 2: no
+# complete transfer after retries. curl's own status counts: a 200 status
+# line followed by a timeout or reset (exit 28, 56, ...) is not a pass.
 probe_public_path() {
-  local base_url="$1"
-  local path="$2"
-  local body_file="$3"
+  local path="$1"
+  local body_file="$2"
   local attempt=1
-  local code
+  local code url curl_status
   while [ "$attempt" -le "$PUBLIC_PROBE_ATTEMPTS" ]; do
     : >"$body_file"
-    code="$(curl -sS --max-time 15 -o "$body_file" -w '%{http_code}' \
-      "${base_url}${path}" || true)"
+    url="${PUBLIC_LB_BASE_URL}${path}?tr_deploy_smoke=$(date -u +%s)-$$-${RANDOM}${RANDOM}"
+    curl_status=0
+    code="$(curl -sS --max-time 15 -o "$body_file" -w '%{http_code}' "$url")" || curl_status=$?
+    if [ "$curl_status" -ne 0 ] || [ -z "$code" ] || [ "$code" = 000 ]; then
+      PUBLIC_PROBE_CODE="${code:-000} (curl exit ${curl_status})"
+      if [ "$attempt" -lt "$PUBLIC_PROBE_ATTEMPTS" ]; then
+        log "${PUBLIC_LB_HOST}${path} transport inconclusive (${PUBLIC_PROBE_CODE}); retry ${attempt}/${PUBLIC_PROBE_ATTEMPTS}"
+        sleep "$PUBLIC_PROBE_RETRY_SECONDS"
+      fi
+      attempt=$((attempt + 1))
+      continue
+    fi
     PUBLIC_PROBE_CODE="$code"
-    case "$code" in
-      200)
-        [ -s "$body_file" ] && return 0
-        return 1
-        ;;
-      ""|000)
-        if [ "$attempt" -lt "$PUBLIC_PROBE_ATTEMPTS" ]; then
-          log "${PUBLIC_PROBE_REGION}${path} transport inconclusive; retry ${attempt}/${PUBLIC_PROBE_ATTEMPTS}"
-          sleep "$PUBLIC_PROBE_RETRY_SECONDS"
-        fi
-        ;;
-      *) return 1 ;;
-    esac
-    attempt=$((attempt + 1))
+    [ "$code" = 200 ] && [ -s "$body_file" ] && return 0
+    return 1
   done
   return 2
 }
@@ -727,7 +874,7 @@ fail_routed_region() {
   local failed_index="$1" path="$2" reason="$3"
   local exit_status="${4:-1}"
   local restore_current_traffic="${5:-1}"
-  local restore_failed=0 index region old_revision old_ingress service_json active_json active_revision
+  local restore_failed=0 index region old_revision service_json active_json active_revision
   local rollback_indexes=("$failed_index") seen=",${failed_index},"
   if [ "${#PROMOTED_INDEXES[@]}" -gt 0 ]; then
     for index in "${PROMOTED_INDEXES[@]}"; do
@@ -740,15 +887,15 @@ fail_routed_region() {
   for index in "${rollback_indexes[@]}"; do
     region="${TARGET_REGIONS[$index]}"
     old_revision="${ORIGINAL_REVISIONS[$index]}"
-    old_ingress="${ORIGINAL_INGRESSES[$index]}"
     if [ "$index" != "$failed_index" ] || [ "$restore_current_traffic" -eq 1 ]; then
       if ! gc run services update-traffic "$PUBLIC_SERVICE" --region "$region" \
           --to-revisions="${old_revision}=100" --quiet >/dev/null; then
         restore_failed=1
       fi
     fi
+    # Rollback restores traffic, never a recorded `all` (see restore_promotion_history).
     if ! gc run services update "$PUBLIC_SERVICE" --region "$region" \
-        --ingress "$old_ingress" --quiet >/dev/null; then
+        --ingress "$PUBLIC_INGRESS" --quiet >/dev/null; then
       restore_failed=1
     fi
     active_json=""
@@ -766,7 +913,7 @@ import sys
 service = json.load(sys.stdin)
 actual = service.get("metadata", {}).get("annotations", {}).get("run.googleapis.com/ingress")
 raise SystemExit(0 if actual == sys.argv[1] else 1)
-' "$old_ingress" <<<"$service_json"; then
+' "$PUBLIC_INGRESS" <<<"$service_json"; then
       restore_failed=1
     fi
   done
@@ -779,9 +926,8 @@ raise SystemExit(0 if actual == sys.argv[1] else 1)
     for index in "${rollback_indexes[@]}"; do
       region="${TARGET_REGIONS[$index]}"
       old_revision="${ORIGINAL_REVISIONS[$index]}"
-      old_ingress="${ORIGINAL_INGRESSES[$index]}"
       echo "CRITICAL: gcloud --project ${PROJECT_ID} run services update-traffic ${PUBLIC_SERVICE} --region ${region} --to-revisions=${old_revision}=100 --quiet" >&2
-      echo "CRITICAL: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${region} --ingress ${old_ingress} --quiet" >&2
+      echo "CRITICAL: gcloud --project ${PROJECT_ID} run services update ${PUBLIC_SERVICE} --region ${region} --ingress ${PUBLIC_INGRESS} --quiet" >&2
     done
   fi
   region="${TARGET_REGIONS[$failed_index]}"
@@ -789,11 +935,70 @@ raise SystemExit(0 if actual == sys.argv[1] else 1)
   exit "$exit_status"
 }
 
+# Ingress is a setting of the service, not of a revision: the candidate deploy
+# is what holds each region at PUBLIC_INGRESS. Read it back before anything
+# else touches the region. A failed read is retried; a wrong value stops.
+public_ingress_reads_back() {
+  local target="$1" attempt=1 value
+  until value="$(cloud_run_service_ingress "$PUBLIC_SERVICE" "$target" "$PROJECT_ID")"; do
+    [ "$attempt" -lt "$PUBLIC_READY_ATTEMPTS" ] || return 1
+    sleep "$PUBLIC_READY_RETRY_SECONDS"
+    attempt=$((attempt + 1))
+  done
+  [ "$value" = "$PUBLIC_INGRESS" ]
+}
+
+# The pre-traffic gate, as rollout.sh does for the API service. The probe tag
+# activates the candidate's revision minimum without traffic. Its tag URL is
+# load-balancer-only like the rest of the service, so it is not an HTTP path
+# for this runner. Cloud Run reports Ready once the startup probe passed, and
+# MinInstancesProvisioned once the minimum is running.
+candidate_capacity_ready() {
+  local target="$1" revision="$2" attempt=1
+  until cloud_run_revision_capacity_ready \
+      "$PUBLIC_SERVICE" "$target" "$PROJECT_ID" "$revision" "$PUBLIC_MIN_INSTANCES"; do
+    [ "$attempt" -lt "$PUBLIC_READY_ATTEMPTS" ] || return 1
+    log "${PUBLIC_SERVICE}/${target}: ${revision} not yet Ready with ${PUBLIC_MIN_INSTANCES} instances; retry ${attempt}/${PUBLIC_READY_ATTEMPTS}"
+    sleep "$PUBLIC_READY_RETRY_SECONDS"
+    attempt=$((attempt + 1))
+  done
+}
+
+# The HTTP gate, after promotion: the public paths through the load balancer,
+# the path users take. The balancer answers from the region nearest this
+# runner, which may not be the region just promoted, so a failure here rolls
+# back every promoted region. After the last region every answer comes from a
+# new revision; a fault confined to a region the runner never reaches is left
+# to that region's readiness gate.
+smoke_through_load_balancer() {
+  local index="$1" path probe_status body_file
+  # The region already serves the candidate: every way out of this function
+  # either passes the smoke or rolls the promoted fleet back.
+  if ! body_file="$(mktemp "${TMPDIR:-/tmp}/tr-public-smoke-XXXXXX")"; then
+    fail_routed_region "$index" "<smoke>" "could not create the smoke response file"
+  fi
+  for path in "${PUBLIC_PATHS[@]}"; do
+    probe_status=0
+    probe_public_path "$path" "$body_file" || probe_status=$?
+    if [ "$probe_status" -eq 0 ]; then
+      continue
+    fi
+    rm -f "$body_file"
+    if [ "$probe_status" -eq 2 ]; then
+      fail_routed_region "$index" "$path" \
+        "load-balancer smoke transport inconclusive after bounded retries"
+    fi
+    fail_routed_region "$index" "$path" \
+      "load-balancer smoke expected HTTP 200 with a non-empty body, got ${PUBLIC_PROBE_CODE:-transport-error}"
+  done
+  rm -f "$body_file"
+}
+
 for index in "${!TARGET_REGIONS[@]}"; do
   deploy_mutex_assert
   CURRENT_REGION_INDEX="$index"
   target="${TARGET_REGIONS[$index]}"
-  log "deploying ${PUBLIC_SERVICE} (${STAGE}) to ${target} from ${LEGACY_IMAGE}"
+  log "deploying ${PUBLIC_SERVICE} (routed) to ${target} from ${LEGACY_IMAGE}"
   deploy_args=(
     --region "$target"
     --image "$LEGACY_IMAGE"
@@ -801,7 +1006,7 @@ for index in "${!TARGET_REGIONS[@]}"; do
     --port 8080
     # Same process-only liveness budget as rollout.sh; retain TCP startup.
     --liveness-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=0,periodSeconds=10,timeoutSeconds=9,failureThreshold=6'
-    --ingress "$INGRESS"
+    --ingress "$PUBLIC_INGRESS"
     --service-account "$PUBLIC_RUNTIME_SA"
     --concurrency "$PUBLIC_CONCURRENCY"
     --cpu 1
@@ -813,15 +1018,11 @@ for index in "${!TARGET_REGIONS[@]}"; do
     --set-env-vars "$SET_ENV_VARS"
     --set-secrets "$SET_SECRETS"
   )
-  if [ "$STAGE" = "companion" ]; then
-    gc_router_revision run deploy "$PUBLIC_SERVICE" "${deploy_args[@]}" --quiet
-    continue
-  fi
 
   old_revision="${ORIGINAL_REVISIONS[$index]}"
   old_ingress="${ORIGINAL_INGRESSES[$index]}"
-  if ! arm_ingress_recovery "$target" "$old_revision" "$old_ingress"; then
-    echo "ERROR: refusing to widen ingress without durable recovery state for ${PUBLIC_SERVICE}/${target}" >&2
+  if ! arm_candidate_recovery "$target" "$old_revision" "$old_ingress"; then
+    echo "ERROR: refusing to deploy a candidate without durable recovery state for ${PUBLIC_SERVICE}/${target}" >&2
     exit 1
   fi
   if ! new_revision="$(gc_router_revision run deploy "$PUBLIC_SERVICE" \
@@ -835,6 +1036,10 @@ for index in "${!TARGET_REGIONS[@]}"; do
     "${PUBLIC_SERVICE}-"*) ;;
     *) fail_routed_region "$index" "<deploy>" "deploy returned no valid new revision" ;;
   esac
+  if ! public_ingress_reads_back "$target"; then
+    fail_routed_region "$index" "<ingress>" \
+      "service ingress did not read back as ${PUBLIC_INGRESS} after the candidate deploy"
+  fi
 
   PUBLIC_PROBE_REGION="$target"
   PUBLIC_PROBE_TAG_CLEANUP_REQUIRED=1
@@ -842,27 +1047,10 @@ for index in "${!TARGET_REGIONS[@]}"; do
       "$PUBLIC_SERVICE" "$target" "$PROJECT_ID" "$PUBLIC_PROBE_TAG" "$new_revision"; then
     fail_routed_region "$index" "<probe-tag>" "revision tag is inconclusive"
   fi
-  if ! probe_base_url="$(cloud_run_probe_tagged_base_url \
-      "$PUBLIC_SERVICE" "$target" "$PROJECT_ID" "$PUBLIC_PROBE_TAG" "$new_revision")"; then
-    fail_routed_region "$index" "<probe-tag>" "tagged regional URL is inconclusive"
+  if ! candidate_capacity_ready "$target" "$new_revision"; then
+    fail_routed_region "$index" "<readiness>" \
+      "${new_revision} did not report Ready with ${PUBLIC_MIN_INSTANCES} instances provisioned"
   fi
-
-  body_file="$(mktemp "${TMPDIR:-/tmp}/tr-public-probe-${target}-XXXXXX")"
-  for path in / /status.json /robots.txt; do
-    probe_status=0
-    probe_public_path "$probe_base_url" "$path" "$body_file" || probe_status=$?
-    if [ "$probe_status" -eq 0 ]; then
-      continue
-    fi
-    rm -f "$body_file"
-    if [ "$probe_status" -eq 2 ]; then
-      fail_routed_region "$index" "$path" \
-        "transport inconclusive after bounded retries"
-    fi
-    fail_routed_region "$index" "$path" \
-      "expected HTTP 200 with a non-empty body, got ${PUBLIC_PROBE_CODE:-transport-error}"
-  done
-  rm -f "$body_file"
 
   if ! arm_promotion "$target" "$old_revision" "$new_revision" "$old_ingress"; then
     fail_routed_region "$index" \
@@ -873,13 +1061,6 @@ for index in "${!TARGET_REGIONS[@]}"; do
       --to-revisions="${new_revision}=100" \
       --quiet >/dev/null; then
     fail_routed_region "$index" "<promote>" "traffic promotion failed"
-  fi
-  if ! gc run services update "$PUBLIC_SERVICE" \
-      --region "$target" \
-      --ingress internal-and-cloud-load-balancing \
-      --quiet >/dev/null; then
-    fail_routed_region "$index" "<ingress>" \
-      "failed to restrict ingress after promotion"
   fi
   if ! record_promotion_history \
       "$target" "$old_revision" "$new_revision" "$old_ingress"; then
@@ -894,9 +1075,10 @@ for index in "${!TARGET_REGIONS[@]}"; do
   if ! cleanup_public_probe_tag; then
     fail_routed_region "$index" "<probe-tag-cleanup>" "failed to remove revision probe tag"
   fi
-  log "promoted ${PUBLIC_SERVICE}/${target} to ${new_revision}; promoted regions: ${PROMOTED_REGIONS[*]}"
+  smoke_through_load_balancer "$index"
+  log "promoted ${PUBLIC_SERVICE}/${target} to ${new_revision}; load-balancer smoke passed; promoted regions: ${PROMOTED_REGIONS[*]}"
 done
 
-[ "$STAGE" != routed ] || clear_promotion_history
+clear_promotion_history
 
-log "${PUBLIC_SERVICE} ${STAGE} deploy complete; no load-balancer route was changed"
+log "${PUBLIC_SERVICE} routed deploy complete; ingress stayed ${PUBLIC_INGRESS} and no load-balancer route was changed"

@@ -738,6 +738,47 @@ func TestTheDecideShadowRunsOnlyWithItsFlag(t *testing.T) {
 	}
 }
 
+// TestTheDecidePathAndItsShadowReadCapsFromTheStore: the process gives the
+// edge's decide path and its decide shadow the store as the reader of a
+// capped key's rows (docs/design/fast-admission-e2-soft-caps.md section
+// 4.3), each with its flag and neither without. With no reader the decide
+// path passes every capped key as key_cap.unread and the shadow checks
+// none, both silently, so the wiring is held here. It needs no Spanner: the
+// store is only handed on.
+func TestTheDecidePathAndItsShadowReadCapsFromTheStore(t *testing.T) {
+	s := &store.Store{}
+	alert := func(string, string, string) {}
+	shadow, decide := edgeDecide(EdgeConfig{DecideShadow: true, Decide: true, DecideCacheWait: time.Millisecond}, nil, s,
+		alert)
+	if shadow == nil || shadow.Caps != edge.KeyCapReader(s) {
+		t.Errorf("the decide shadow's cap reader is not the store: %+v", shadow)
+	}
+	if decide == nil || decide.Caps != edge.KeyCapReader(s) {
+		t.Errorf("the decide path's cap reader is not the store: %+v", decide)
+	}
+	// The readers they had before are the store too, and the wait the flag's.
+	if shadow == nil || shadow.Windows == nil || shadow.Rows == nil || shadow.Credit == nil || shadow.Decides == nil ||
+		shadow.Alert == nil {
+		t.Errorf("the decide shadow's other readers: %+v", shadow)
+	}
+	if decide == nil || decide.Windows == nil || decide.Rows == nil || decide.Decides == nil || decide.Alert == nil ||
+		decide.CacheWait != time.Millisecond {
+		t.Errorf("the decide path's other readers: %+v", decide)
+	}
+	// Each only with its flag.
+	if shadow, decide := edgeDecide(EdgeConfig{DecideShadow: true}, nil, s, alert); shadow == nil || shadow.Caps == nil ||
+		decide != nil {
+		t.Errorf("the shadow alone: %+v %+v", shadow, decide)
+	}
+	if shadow, decide := edgeDecide(EdgeConfig{Decide: true}, nil, s, alert); decide == nil || decide.Caps == nil ||
+		shadow != nil {
+		t.Errorf("the decide path alone: %+v %+v", shadow, decide)
+	}
+	if shadow, decide := edgeDecide(EdgeConfig{}, nil, s, alert); shadow != nil || decide != nil {
+		t.Errorf("neither flag: %+v %+v", shadow, decide)
+	}
+}
+
 // TestTheEdgesAlertIsAnAlertLineOfItsKind: the decide shadow's critical
 // class is written as the auditor's alerts are (an err-priority JSON line),
 // labelled with its own kind for its own policy.

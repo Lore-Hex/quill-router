@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/frontdoor"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/gwauth"
+	"github.com/Lore-Hex/quill-router/fastpath/internal/pyjson"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/routingsnapshot"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
@@ -109,12 +111,38 @@ func goldenTicketTransport(t *testing.T, c authorizeCase) http.RoundTripper {
 
 func TestEdgeTicketRequestAndConcurrentCommit(t *testing.T) {
 	f := asyncAuthorizeGoldens(t)
-	for _, name := range []string{"answer:async.B:invocation_nonce", "answer:async.B:stream:route_type:responses"} {
-		base := asyncCaseNamed(t, name)
+	// A ticket that is not eligible, an eligible one (its 200 carries the
+	// body's invocation_nonce after idempotent_replay, as Python's does),
+	// and a stream's.
+	for _, v := range []struct {
+		name     string
+		eligible bool
+	}{
+		{"answer:async.B:invocation_nonce", false},
+		{"answer:async.B:invocation_nonce", true},
+		{"answer:async.B:stream:route_type:responses", false},
+	} {
+		name := v.name
+		if v.eligible {
+			name += "/eligible"
+		}
+		base := asyncCaseNamed(t, v.name)
 		c := enableTickets(t, f, base)
 		expected := string(ticketed(t, base.Expect.Response))
-		if strings.Contains(name, ":stream:") {
-			expected = strings.Replace(expected, `"async_eligible":false`, `"async_eligible":true`, 1)
+		if v.eligible {
+			expected = string(mutated(t, expected, func(d pyjson.Object) pyjson.Object {
+				nonce, _ := memberOf(d, "invocation_nonce").(string)
+				at := slices.IndexFunc(d, func(m pyjson.Member) bool { return m.Key == "idempotent_replay" })
+				if nonce != "" || at < 0 {
+					t.Fatal("not a fresh 200 without the nonce member")
+				}
+				var body map[string]any
+				if err := json.Unmarshal(c.body(), &body); err != nil {
+					t.Fatal(err)
+				}
+				d = slices.Insert(d, at+1, pyjson.Member{Key: "invocation_nonce", Value: body["invocation_nonce"]})
+				return setMember(d, "async_eligible", true)
+			}))
 		}
 		var data struct {
 			Data map[string]any `json:"data"`
@@ -276,6 +304,51 @@ func TestEdgeTicketLateCancels(t *testing.T) {
 	}
 	if n := h.edge.DecideCounts().Tickets; n["late"] != 1 || n["spliced"] != 0 || n["discarded"] != 0 || n["failed"] != 0 || n["declined"] != 0 {
 		t.Fatal(n)
+	}
+}
+
+// TestATicketTheAnswerCannotCarryIsNotSpliced: Python's sign-only route
+// returns an eligible ticket for a request whose body sent no nonce (it
+// signs none such; the edge does not rely on that). The answer goes out as
+// composed, byte for byte the snapshot answer with no ticket member, and
+// the ticket is counted unspliced, never spliced. The same ticket for a
+// body with a nonce is spliced.
+func TestATicketTheAnswerCannotCarryIsNotSpliced(t *testing.T) {
+	f := asyncAuthorizeGoldens(t)
+	for _, v := range []struct {
+		name    string
+		spliced bool
+	}{
+		{"answer:async.B:route_type:responses", false},
+		{"answer:async.B:invocation_nonce", true},
+	} {
+		base := asyncCaseNamed(t, v.name)
+		var body map[string]any
+		if err := json.Unmarshal(base.body(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if _, sent := body["invocation_nonce"]; sent != v.spliced {
+			t.Fatalf("%s: the golden's nonce", v.name)
+		}
+		c := enableTickets(t, f, base)
+		eligible := strings.Replace(ticketAnswerOf(t, string(ticketed(t, base.Expect.Response))),
+			`"async_eligible":false`, `"async_eligible":true`, 1)
+		h := ticketEdge(t, f, c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != ticketPath {
+				return ticketResponse(418, `{"python":true}`), nil
+			}
+			return ticketResponse(200, eligible), nil
+		}))
+		rec := h.send(t, c)
+		counts := h.edge.DecideCounts().Tickets
+		ticketed := strings.Contains(rec.Body.String(), "settlement_ticket")
+		if rec.Code != 200 || ticketed != v.spliced || counts["asked"] != 1 ||
+			(counts["spliced"] == 1) != v.spliced || (counts["unspliced"] == 1) == v.spliced {
+			t.Fatalf("%s: %d ticketed %v counts %v", v.name, rec.Code, ticketed, counts)
+		}
+		if !v.spliced && withGoldenTiming(rec.Body.Bytes()) != base.Expect.Response {
+			t.Fatalf("%s: the answer without the ticket is not the snapshot answer: %s", v.name, rec.Body.String())
+		}
 	}
 }
 
@@ -594,12 +667,29 @@ func TestEdgeTicketWireFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	var fixture struct {
-		Request  json.RawMessage `json:"request"`
-		Issued   json.RawMessage `json:"issued"`
-		Declined json.RawMessage `json:"declined"`
+		Request       json.RawMessage `json:"request"`
+		DecideRequest json.RawMessage `json:"decide_request"`
+		Issued        json.RawMessage `json:"issued"`
+		Declined      json.RawMessage `json:"declined"`
 	}
 	if err := json.Unmarshal(raw, &fixture); err != nil {
 		t.Fatal(err)
+	}
+	var decide ticketRequest
+	if err := json.Unmarshal(fixture.DecideRequest, &decide); err != nil {
+		t.Fatal(err)
+	}
+	if decide.RouteType != "decide" || decide.Streamed {
+		t.Fatal("decide wire facts differ")
+	}
+	encoded, err := json.Marshal(decide)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decideWant, decideGot map[string]any
+	if json.Unmarshal(fixture.DecideRequest, &decideWant) != nil || json.Unmarshal(encoded, &decideGot) != nil ||
+		!reflect.DeepEqual(decideWant, decideGot) {
+		t.Fatal("decide wire round trip differs")
 	}
 	var body ticketRequest
 	decoder := json.NewDecoder(bytes.NewReader(fixture.Request))

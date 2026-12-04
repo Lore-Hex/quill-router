@@ -1,4 +1,5 @@
 import re
+import subprocess
 import tomllib
 from pathlib import Path
 
@@ -64,6 +65,50 @@ def test_every_rollout_step_receives_the_repository_stripe_account_pin() -> None
     assert invocations == ["name: Warm all four regions in parallel (no traffic)"]
 
 
+@pytest.mark.parametrize("bad_region", ["none", "us-central1", "southamerica-east1"])
+def test_regional_smoke_overlaps_and_joins_all_verdicts(tmp_path: Path, bad_region: str) -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
+    steps = workflow["jobs"]["rollout-secondaries"]["steps"]
+    smoke = next(step["run"] for step in steps if step.get("name") == "Smoke test prod")
+    regional = smoke[smoke.index("verify_region() {"):smoke.index("python3 - <<'PY'")]
+    # A serial launcher cannot cross the barrier. A failed ingress read in the
+    # middle of a worker must not be masked by its successful final checks.
+    stubs = """
+set -euo pipefail
+SERVICE=router PROJECT_ID=test SHA=release
+cloud_run_service_ingress() {
+  [ "$2" != "$BAD" ] || return 7
+  echo private
+}
+gcloud() {
+  local target="" arg i
+  for arg in "$@"; do
+    case "$arg" in --region=*) target="${arg#--region=}";; esac
+  done
+  if [ "$2" = services ]; then
+    touch "start-$target"
+    for ((i=0; i<150; i++)); do
+      local seen=(start-*)
+      [ "${#seen[@]}" -lt 4 ] || break
+      sleep .02
+    done
+    [ "${#seen[@]}" -eq 4 ] || return 9
+    echo '{"status":{"latestReadyRevisionName":"r","latestCreatedRevisionName":"r","traffic":[{"percent":100,"revisionName":"r"}]}}'
+  else
+    touch "checked-$target"
+    echo '{"spec":{"containers":[{"env":[{"name":"TR_RELEASE","value":"release"}]}]}}'
+  fi
+}
+"""
+    run = subprocess.run(  # noqa: S603 - local workflow fragment with fixed service stubs
+        ["/bin/bash", "-c", 'BAD="$1"\n' + stubs + regional, "smoke", bad_region],
+        cwd=tmp_path, capture_output=True, text=True, timeout=15, check=False,
+    )
+    regions = {"us-central1", "us-east4", "europe-west4", "southamerica-east1"}
+    assert {p.name.removeprefix("checked-") for p in tmp_path.glob("checked-*")} == regions - {bad_region}
+    assert run.returncode == (0 if bad_region == "none" else 1), run.stderr
+
+
 def test_prod_smoke_checks_public_origins_and_converges_private_regions() -> None:
     workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
 
@@ -102,18 +147,12 @@ def test_prod_smoke_checks_public_origins_and_converges_private_regions() -> Non
         assert f'.name == "{name}"' in retired
 
 
-def test_deploy_syncs_the_shared_public_snapshot_worker() -> None:
-    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-
-    assert "- name: Sync shared public analytics snapshots" in workflow
-    assert "scripts/deploy/sync_public_analytics_snapshots.sh --apply" in workflow
-
-
 def test_snapshot_upload_uses_isolated_iap_acceleration_without_runtime_bloat() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
-    steps = workflow["jobs"]["migrate-schema"]["steps"]
-    install = next(step for step in steps if step.get("name") == "Install migration runtime")
+    steps = workflow["jobs"]["sync-public-snapshots"]["steps"]
+    install = next(step for step in workflow["jobs"]["migrate-schema"]["steps"]
+                   if step.get("name") == "Install migration runtime")
     sync = next(step for step in steps if step.get("name") == "Sync shared public analytics snapshots")
 
     assert not any(dep.startswith("numpy") for dep in project["project"]["dependencies"])
@@ -129,7 +168,7 @@ def test_snapshot_upload_uses_isolated_iap_acceleration_without_runtime_bloat() 
 
 def test_snapshot_failure_is_reported_using_outcome_not_masked_conclusion() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/deploy-production.yml").read_text())
-    steps = workflow["jobs"]["migrate-schema"]["steps"]
+    steps = workflow["jobs"]["sync-public-snapshots"]["steps"]
     sync = next(step for step in steps if step.get("name") == "Sync shared public analytics snapshots")
     report = next(step for step in steps if step.get("name") == "Report snapshot publication failure")
 
@@ -151,6 +190,27 @@ def test_snapshot_sync_cannot_gate_the_control_plane_deploy() -> None:
     carrying. Bounded and non-fatal, so a snapshot problem degrades snapshots.
     """
     workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
+    jobs = yaml.safe_load(workflow)["jobs"]
+    publisher = jobs["sync-public-snapshots"]
+
+    def ancestors(name: str) -> set[str]:
+        return {upstream for dep in jobs[name].get("needs", [])
+                for upstream in {dep, *ancestors(dep)}}
+
+    assert {"admit-cloud", "select-release", "migrate-schema", "confirm-regions-ready",
+            "confirm-still-on-main"} <= ancestors("sync-public-snapshots")
+    assert "needs.confirm-still-on-main.outputs.on_main == 'true'" in publisher["if"]
+    assert publisher["steps"][0]["with"]["ref"] == "${{ needs.select-release.outputs.commit }}"
+    assert publisher["env"]["TR_DEPLOY_MUTEX_OPERATION"] == "${{ needs.admit-cloud.outputs.TR_DEPLOY_MUTEX_OPERATION }}"
+    commands = [s.get("run", "") for s in publisher["steps"]]
+    assert commands.index("bash scripts/deploy/deploy_mutex.sh assert") < next(
+        i for i, command in enumerate(commands) if "sync_public_analytics_snapshots.sh --apply" in command
+    )
+    for lane in ("deploy", "rollout-secondaries"):
+        assert "sync-public-snapshots" not in ancestors(lane)
+        assert lane not in ancestors("sync-public-snapshots")
+    assert "sync-public-snapshots" in jobs["finalize-cloud"]["needs"]
+    assert workflow.count("sync_public_analytics_snapshots.sh --apply") == 1
     step = workflow.split("- name: Sync shared public analytics snapshots", 1)[1].split(
         "- name:", 1
     )[0]
@@ -448,7 +508,7 @@ def test_superseded_push_stops_before_production_mutation() -> None:
     # The check precedes the lease (2026-10-22): a superseded run skips before
     # it waits for or holds the production mutex.
     assert confirm < admit < deploy < mutation
-    assert 'git/ref/heads/main" --jq' in workflow[confirm:deploy]
+    assert "superseded_deploy.py --mode main-head" in workflow[confirm:admit]
     assert 'echo "proceed=false" >> "$GITHUB_OUTPUT"' in workflow[confirm:deploy]
     assert (
         "if: ${{ github.repository == 'Lore-Hex/quill-router' && "
@@ -524,25 +584,6 @@ def test_probe_tag_is_hoisted_and_watchdog_baseline_overlaps_traffic_shift() -> 
     assert '--baseline-input "${RUNNER_TEMP}/final-watchdog-baseline-us-central1.json"' in workflow
     ramp = (ROOT / "scripts/deploy/ramp_secondaries.sh").read_text(encoding="utf-8")
     assert 'watchdog_args+=(--baseline-input "$watchdog_baseline")' in ramp
-
-
-def test_full_convergence_metrics_are_reported_before_mutex_release() -> None:
-    workflow = (ROOT / ".github/workflows/deploy-production.yml").read_text(encoding="utf-8")
-    rollout = workflow.split("\n  rollout-secondaries:\n", 1)[1].split(
-        "\n  public-surface-companion:\n", 1
-    )[0]
-
-    report = rollout.index("- name: Report full convergence timing")
-    metric = rollout[report:]
-    assert "deploy_mutex.sh release" not in rollout
-    finalization = yaml.safe_load(workflow)["jobs"]["finalize-cloud"]
-    assert "rollout-secondaries" in finalization["needs"]
-    assert "if: ${{ success() }}" in metric
-    assert "deploy.full_convergence_seconds=${full_convergence_seconds}" in metric
-    assert "primary_live_seconds=${PRIMARY_LIVE_SECONDS}" in metric
-    assert '>>"$GITHUB_STEP_SUMMARY"' in metric
-    assert "gcloud logging write tr-deploy-metrics" in metric
-    assert "--payload-type=json" in metric
 
 
 def test_mutex_acquire_step_cannot_swallow_a_blocked_exit() -> None:

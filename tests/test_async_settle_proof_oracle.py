@@ -32,6 +32,8 @@ from tests.fakes.frozen_package import (
 from tests.fakes.requested_model_extension import compare_with_requested_model
 from tests.fakes.spanner import _FakeBatch, _FakeSnapshot, _FakeTransaction
 from tests.settle_drain_trace import normalize_legacy_drain_trace
+from tests.settle_release_lock_trace import normalize_release_lock_trace
+from tests.settle_retention_fold_trace import normalize_retention_fold_trace
 from tests.test_async_settle_handler import SUPPORTED, env, prepare
 from tests.test_async_settle_proof import catalog, legacy_body, restore, save
 from tests.test_settle_outbox_drain import _client
@@ -225,6 +227,82 @@ def test_each_excluded_case_is_settled_on_the_real_path_by_name():
     assert 'def test_a_resold_claude_fixture_case_settles_on_the_real_path(' in source
 
 
+def lifecycle_changes(instants, provider_lifecycle=None):
+    """(provider, model, upstream id, instant, what) for every endpoint an
+    oracle case settles that provider_lifecycle (the live module, or the one
+    passed: the frozen leg's) prices or retires at one of `instants`."""
+    if provider_lifecycle is None:
+        from trusted_router import provider_lifecycle
+
+    endpoints = {(candidate['provider'], candidate['model_id'], candidate.get('upstream_id'))
+                 for case in ORACLE_CASES for candidate in case['snapshot']['candidates']}
+    assert endpoints
+    found = []
+    for provider, model, upstream in sorted(endpoints, key=str):
+        for at in instants:
+            if provider_lifecycle.provider_price_microdollars(provider, model, at=at) is not None:
+                found.append((provider, model, upstream, at.isoformat(), 'price'))
+            if provider_lifecycle.provider_model_retired(provider, model, upstream, at=at):
+                found.append((provider, model, upstream, at.isoformat(), 'retired'))
+    return found
+
+
+def ci_lifecycle_instants():
+    """The instants the oracle's legs can read: now (the session clock ci.yml
+    runs the oracle at), the post-cutover clock (test-post-cutover's
+    computation) and the oracle's own fixed settlement clock."""
+    from trusted_router.provider_lifecycle import latest_scheduled_cutover
+
+    now = dt.datetime.now(dt.UTC)
+    return (now, max(latest_scheduled_cutover(), now) + dt.timedelta(days=1),
+            dt.datetime(2026, 10, 6, tzinfo=dt.UTC))
+
+
+def test_no_oracle_endpoint_changes_with_the_lifecycle_clock():
+    """ci.yml runs this oracle at the default lifecycle clock only. Both legs
+    read the same clock and settle only the fixture endpoints the cases name
+    (frozen_environment and tests/test_async_settle_proof.py `catalog`), so
+    the post-cutover clock compares the same values while none of those
+    endpoints has an effective-dated price or retirement. When this fails,
+    give ci.yml's proof-oracle its post-cutover clock back."""
+    assert lifecycle_changes(ci_lifecycle_instants()) == []
+
+
+def test_no_oracle_endpoint_changes_with_the_frozen_legs_lifecycle_clock():
+    """The frozen leg reads the same clock through its own copy of
+    provider_lifecycle, inside tests/fakes/frozen_main/package.tar.gz, and
+    its catalog_registry resolves retirements through that copy. The same
+    check holds for it, so a re-pin of the reference that brings a price or
+    retirement onto a case's endpoint fails here too."""
+    frozen = module('provider_lifecycle')
+    assert frozen.__name__ == 'frozen_main.provider_lifecycle'
+    assert module('catalog_registry').provider_model_retired is frozen.provider_model_retired
+    assert module('catalog').provider_price_microdollars is frozen.provider_price_microdollars
+    assert lifecycle_changes(ci_lifecycle_instants(), frozen) == []
+
+
+def test_a_lifecycle_change_to_an_oracle_endpoint_is_found(monkeypatch):
+    """The check above can fail: a retirement or a price on a case's endpoint
+    is reported."""
+    from trusted_router import provider_lifecycle
+
+    instants = ci_lifecycle_instants()
+    monkeypatch.setattr(provider_lifecycle, 'provider_model_retired', lambda *args, **kwargs: True)
+    assert {what for *_, what in lifecycle_changes(instants)} == {'retired'}
+    monkeypatch.undo()
+    first = ORACLE_CASES[0]['snapshot']['candidates'][0]
+    price = provider_lifecycle.ProviderPrice(1, 2)
+    monkeypatch.setattr(provider_lifecycle, 'provider_price_microdollars',
+                        lambda provider, model, *, at=None: price if model == first['model_id'] else None)
+    found = lifecycle_changes(instants)
+    assert found and {(row[1], row[4]) for row in found} == {(first['model_id'], 'price')}
+    # The frozen copy is checked through the same function.
+    monkeypatch.undo()
+    frozen = module('provider_lifecycle')
+    monkeypatch.setattr(frozen, 'provider_model_retired', lambda *args, **kwargs: True)
+    assert {what for *_, what in lifecycle_changes(instants, frozen)} == {'retired'}
+
+
 @pytest.mark.proof_oracle
 @pytest.mark.parametrize('case', ORACLE_CASES, ids=lambda c: c['name'])
 @pytest.mark.parametrize('kind', ['settle', 'refund'])
@@ -337,6 +415,21 @@ def test_frozen_main_complete_entry(env, monkeypatch, case, kind, mode, commit_p
     trace, counts = normalize_legacy_drain_trace(
         outputs[1][4], outputs[1][5], expected_recovery_reads=16, parameter_types=store._param_types,
     )
+    # A fenced frozen apply carries its retention stamps in the batch with the
+    # counter tail, ahead of its credit lock; frozen main ran them as a batch
+    # of their own after it. Only that move, checked statement by statement,
+    # and its one batch RPC are taken back (tests/settle_retention_fold_trace.py).
+    fenced = mode == 'no_header_protected'
+    trace, counts, moved = normalize_retention_fold_trace(
+        trace, counts, rpc_names=rpc, fenced=fenced, parameter_types=store._param_types,
+    )
+    assert moved <= 1 and (fenced and kind == 'settle' and commit_path == 'repair' or not moved), moved
+    # Every release takes its counter row exclusively at the scan, which
+    # frozen main's releases do not: each case releases a credit hold and a
+    # key hold, and only those statements' hint and the folded batch's lock
+    # statement are taken out (tests/settle_release_lock_trace.py).
+    trace, changed = normalize_release_lock_trace(trace, parameter_types=store._param_types)
+    assert changed['key_hint'] and (changed['credit_hint'] or changed['lock']), changed
     outputs[1] = (*outputs[1][:4], trace, counts)
     from trusted_router.storage_models import generation_id_for_authorization
     compare_with_requested_model(
@@ -987,12 +1080,12 @@ def test_guard_clears_shared_typing_cache_between_legs():
     import typing
     from typing import Annotated
 
-    from trusted_router.routes.internal.lightning import Credit
+    from trusted_router.routes.internal.fastpath_async_ticket import EdgeTicketRequest
 
     # This exact shared stdlib cache caused a second-case false positive after
-    # the live HTTP app registered its Credit response schema.
+    # the live HTTP app registered a route body schema.
     module('billing_snapshot')
-    Annotated[Credit, 'f1-review-typing-cache']
+    Annotated[EdgeTicketRequest, 'f1-review-typing-cache']
     # This is an explicit shared-runtime registry control, not a traversal of
     # every module reachable through typing's interpreter-global namespace.
     cache = next(cleanup.__self__ for cleanup in typing._cleanups
@@ -1149,9 +1242,9 @@ def test_guard_explicit_typing_cache_root_is_inspected():
     import typing
     from typing import Annotated
 
-    from trusted_router.routes.internal.lightning import Credit
+    from trusted_router.routes.internal.fastpath_async_ticket import EdgeTicketRequest
 
-    Annotated[Credit, 'f1-explicit-cache-root']
+    Annotated[EdgeTicketRequest, 'f1-explicit-cache-root']
     # This is an explicit shared-runtime registry control, not a traversal of
     # every module reachable through typing's interpreter-global namespace.
     cache = next(cleanup.__self__ for cleanup in typing._cleanups

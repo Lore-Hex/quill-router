@@ -38,7 +38,9 @@ The flow, per request, in this order:
    doubt passes.
 3. Look up the cached facts: key by `api_key_lookup_hash`, workspace,
    edge policy, routing snapshot, decide copy. Any cold or stale cache
-   passes and fills in the background.
+   passes and fills in the background; with the read-through on (decision
+   2), a cold or stale key or credit entry first waits a bounded time for
+   that fill, and passes only if it does not land in time.
 4. Gate on the facts (§3).
 5. `Snapshot.Evaluate`: `Answered`, every candidate priced in credits, no
    estimated-usage model.
@@ -67,6 +69,42 @@ The flow, per request, in this order:
    last minute, 15 s maximum age, a cold miss passes, and a Python 401, 402
    or 403 (or a pause 503) for a cached lookup hash evicts the key and its
    workspace. No per-key publisher and no new signing key.
+   **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
+   An entry unused for a minute is not refreshed and is stale 15 s later,
+   so a key whose requests reach a node more than about 75 s apart finds
+   it stale on every request and passes (`cache.key`); with two nodes
+   behind the balancer each sees about half of a key's requests, which
+   widens its gaps. Most misses are this expiry between sparse requests;
+   Python's refusals evicting a workspace's keys (`cold.evicted`) are the
+   next cause. The decide line names each miss (`cache_miss`). With the wait
+   set (at most 250 ms, `edge.MaxCacheWait`), a miss waits for the strong
+   read it starts anyway (`gwstate.Cache.LookupWithin`) on a timer of that
+   length, started after the first look and cancelled by nothing else (the
+   lookup has no request context), so a wait that times out, counted when
+   its timer fires, can measure slightly over the setting
+   (`cache_wait_ms_max`). The wait is spent inside the decide budget
+   (`DecideBudget`, 1.5 s from the request's arrival) and never extends it.
+   The miss is decided on what that read found;
+   a read slower than the wait passes as before, and nothing seen at or
+   past the wait's monotonic deadline is taken, on every path (the first
+   look, a read done then, the last look): such a wait is timed out, and a
+   timed-out wait is never usable and none of its facts is read.
+   What it returns is judged at the request's instant, never the cache's
+   clock, exactly as a lookup without a wait is. It adds no read, and
+   decides on nothing a fresh hit would not: the read began after the
+   request arrived or within the 15 s maximum age of it, a revoked key or
+   paused workspace reads as such, a lookup hash with no key is a fresh
+   negative entry (`key.missing`), and an eviction during the wait
+   discards the read. Decision 17's bound is unchanged. The decide shadow
+   never waits. Two alternatives were set aside. Keeping idle entries
+   refreshed longer works only up to the window kept, costs a strong read
+   every 5 s for each key kept whether it is used again or not, and so
+   grows with the number of sparse keys rather than with the misses, and
+   it does nothing for an evicted or new key. A longer maximum age would
+   need another way to honour a revocation within decision 17's bound,
+   such as a key-status version the edge could check cheaply on each
+   request; no such version exists (a revocation feed is E4's), so it is
+   not done.
 3. **Flow.** Gate on cached cohort facts, then the evaluator (`Answered`,
    all candidates Credits, no estimated-usage model), then compose, then
    `FrontDoor.Authorize` (non-`Admitted` passes), then the insert with a
@@ -77,8 +115,11 @@ The flow, per request, in this order:
    applied is `Failed`. No scope pre-read: the
    unique index `tr_reservation_by_idemp` arbitrates. No key presented:
    mint a uuid4, as Python does (`gateway.py:1119-1120`).
-4. **Fingerprint.** Pass any body with a JSON float or exponent anywhere, a
-   declared field whose JSON type pydantic would coerce, duplicate keys,
+4. **Fingerprint.** Pass any body with a JSON float or exponent anywhere
+   but a `provider.max_price` limit (the evaluator reads those from their
+   literals and passes, as `evaluate.max_price.<shape>`, any it does not
+   take; [`routing-snapshot-v1.md`](routing-snapshot-v1.md), "What Go
+   evaluates"), a declared field whose JSON type pydantic would coerce, duplicate keys,
    non-ASCII tags, an `http_referer` without `app` that fails the strict
    ASCII URL rule, a model or models entry `canonical_router_model_id`
    rewrites, or a native-batch or partner idempotency key. G10's row
@@ -333,7 +374,7 @@ the schema excludes it).
 | `body.content_type` | not exactly one `Content-Type` whose media type is `application/json`, optionally with `charset=utf-8`; a missing header fails FastAPI's `strict_content_type`, which the app's `RequestValidationError` handler answers 400 `bad_request` (`main.py:632-639`) |
 | `body.unparseable` | not one JSON object; not UTF-8, or a UTF-8 BOM (Python's `json.loads` accepts one); nesting deeper than 128 (Python's decoder or validation recursion is a 400); an integer literal over 4,000 digits (Python refuses over 4,300, a 400); over 4 MiB (Python's `max_request_body_bytes`, `config.py:1353`, a 413; the edge reads up to its own 16 MiB `maxBody`, `edge.go:58`) |
 | `body.duplicate_key` | any object with a repeated key, at any depth |
-| `body.float` | any number with a fraction or exponent, at any depth |
+| `body.float` | any number with a fraction or exponent, at any depth, but `provider.max_price` itself or the value of one of its members, which the evaluator reads (a float inside a limit's list or object still passes here) |
 | `body.lax_type` | a declared field whose JSON type is not the schema's exact type (`"5"` for an int, `1` for a bool, a non-list for a list) |
 | `body.strip_ambiguous` | a declared string (or list-of-strings entry) with any byte outside printable ASCII, where Python's and Go's whitespace could differ (`input_modalities` is a `Literal` list and is not stripped: `" text"` is a validation error, a 400, so `body.refused`) |
 | `body.dict_key_strip` | a top-level key of `provider`, `trace`, `metadata` or `tags` that `str_strip_whitespace` would change (leading or trailing whitespace) or that has a byte outside printable ASCII. Pydantic strips those keys, last value winning on a collision (§7); Go passes rather than reproduce it |
@@ -392,9 +433,17 @@ the workspace, which the front door would answer `Off`;
 `evaluate.refused` for an evaluator refusal (Python refuses it too) and
 `evaluate.pass` for any other evaluator pass (a
 provider preference or snapshot input Go does not reproduce, such as
-`provider.max_price` or `provider.preferred_max_latency`; P1's goldens label
+`provider.preferred_max_latency`; P1's goldens label
 a refusal Go passes this way `evaluate.refused`, and either goes to
-Python), `evaluate.estimate_overflow` (the estimate
+Python), the `provider.max_price` spellings the evaluator does not read,
+each its own reason (`routingsnapshot/max_price.go`; Python answers some and
+refuses the rest with a 400): `evaluate.max_price.not_object`,
+`evaluate.max_price.option` (a member other than `prompt` and
+`completion`), `evaluate.max_price.type` (a limit that is not a number: a
+string, which Python reads, or a boolean, list or object),
+`evaluate.max_price.negative`, `evaluate.max_price.exponent`,
+`evaluate.max_price.digits` (more than nine digits before the point or six
+after it), `evaluate.estimate_overflow` (the estimate
 in microdollars is beyond int64: Python's leased path would write a value
 the `INT64` columns cannot store, so Spanner refuses the commit; Go
 passes), `candidates.byok`,
@@ -427,7 +476,16 @@ evaluator's exclusions, with every key cap, window, `budget_strict`,
 `app_id`, federated key or workspace and the monitor key out.
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md)
 (design) proposes bringing windowed keys without a lifetime cap or
-`budget_strict` into the cohort.
+`budget_strict` into the cohort, and
+[`fast-admission-e2-strict-keys.md`](fast-admission-e2-strict-keys.md) a
+`budget_strict` key with no limit at all, behind
+`fastpath_pilot_strict_keys`.
+[`fast-admission-e2-soft-caps.md`](fast-admission-e2-soft-caps.md) brings in
+a key with a lifetime cap that is not strict, while it is far from its cap,
+behind `fastpath_pilot_soft_caps`; its passes near the cap, beside the
+node's own recent answers or on a doubtful read are `key_cap.near`,
+`key_cap.busy`, `key_cap.untracked`, `key_cap.unread`, `key_cap.rows`,
+`key_cap.config_drift` and `key_cap.overflow`.
 
 ## 4. Edge policy publication
 
@@ -845,7 +903,13 @@ None presented: Go mints `str(uuid4())`, hyphenated.
 The cohort has no video, native-batch or partner key, so neither of the
 fingerprint's dynamic-key removals applies. Go's canonical encoder (G1)
 works over an order-preserving decoded tree with integers of any size
-(`big.Int`) and `-0` as `0`; a float anywhere passes before encoding.
+(`big.Int`) and `-0` as `0`; a float anywhere but a `provider.max_price`
+limit passes before encoding. A limit Go reads has at most 15 significant
+digits, so the double json.loads makes of it reads back as the literal's own
+value, and the encoder writes it as repr does (0.950000 as 0.95, 0.00005 as
+5e-05); `gwauth`'s tests hold that spelling, worked from the literal's digits
+with no float, over two million such literals, and the goldens'
+fingerprints hold it to Python's.
 
 ## 8. Go packages and structs
 
@@ -1517,7 +1581,8 @@ CASE = {
   | {"outcome": "refused", "status": INT, "type": STR}}
 ```
 
-Labels that require Go to pass (decision 4 and §3): `float_present`,
+Labels that require Go to pass (decision 4 and §3): `float_present` (a
+float that is not a `provider.max_price` limit Go reads),
 `lax_coercion`, `duplicate_key`, `strip_ambiguous`, `dict_key_strip`,
 `non_ascii_tag`, `referer_not_strict`, `canonical_model_rewrite`,
 `native_batch_key`, `partner_key`, `idempotency_key_too_long`,
@@ -1531,7 +1596,10 @@ Descriptive labels: `null_extra` (a top-level extra `null`, dropped),
 `nested_provider`, `nested_trace`, `nested_metadata`, `unicode_extra`,
 `int_near_2_63`, `int_beyond_2_63`, `attribution`, `tags`, `tags_empty`,
 `whitespace`, `models_list`, `allow_fallbacks_spelling`,
-`idempotency_header`, `idempotency_body`, `invocation_nonce`, `defaults`.
+`idempotency_header`, `idempotency_body`, `invocation_nonce`, `defaults`,
+`max_price_float` (a float that is a `provider.max_price` limit Go reads:
+the value of `prompt` or `completion`, at most nine digits before the point
+and six after it, no sign or exponent).
 
 The test's rule: a `fingerprint` case with no pass-required label must be
 answered with exactly that fingerprint and scope; one with such a label
@@ -1751,6 +1819,83 @@ counts, per snapshot and policy digest:
   workspace's requests pass at `workspace.not_enabled`, before the
   in-flight gate, and the same 429 is
   `inflight_unchecked.workspace.not_enabled`.
+- `funding_unchecked.402.insufficient_credits`: Python's credit refusal
+  (402 `insufficient_credits`, read through) of a request the pipeline
+  would admit, when the workspace's credit rows, read once by the shadow
+  after the refusal, carry no debt mark and neither a row's headroom nor
+  their sum reaches the hold the decision takes (`confirmFunding`). Go's
+  decision holds no verdict on the balance: what the edge answers is held
+  by the front door's reservation under a lease (decision 14), and with
+  no lease room the owner is Busy and the request passes to Python, which
+  answers this 402. Neither an agreement nor a would-admit: counted,
+  never paged. Python answers a workspace marked in debt with the same
+  402, and that one Go's `workspace.in_debt` gate should have stopped
+  (decision 17), so the mark is what the read is for: a marked row, rows
+  that cover the hold, or no read (a failure, the limiter of five reads
+  a second, no reader) leave the refusal
+  `would_admit_python_refused.402.insufficient_credits`, which pages
+  with the reason (`funding=marked`, `covered`, `unread`, `limiter`,
+  `no_reader`). The read is strong and follows Python's answer, so what
+  changes between the two is read as it stands afterwards. Credit freed
+  or added reads as `covered`, which the read Python's refusal names
+  settles (`funding_race`, below); a mark set since pages. A mark cleared
+  since, with the
+  rows still short of the hold, is counted as the balance and not paged:
+  Python itself clears a stale mark (rows marked whose signed sum is no
+  longer negative) inside the refusing request, and its refusal is then
+  for the balance, while a mark that stands is still there at the read.
+  Python's first refusal of a workspace with several rows goes by their
+  signed sum alone, so it can refuse while one row covers the hold beside
+  one that owes; that reads as `covered` and pages. Before the
+  read, each such refusal paged: on 2026-11-15 at 05:21Z and 2026-11-16
+  at 00:42Z, one request each of a workspace nearly out of credit, with
+  no row marked.
+- `funding_race.402.insufficient_credits`: the same refusal whose rows,
+  read by the shadow after it, are unmarked and cover the hold, while the
+  read Python's refusal names did not (`confirmFundingRace`). Python's
+  internal 402 names it in `X-TR-Credit-Refusal-Read`
+  (`trusted_router/credit_refusal_read.py`): the last read of the
+  workspace's credit rows after its last authorize transaction, or the
+  one it refused on without a transaction. `remembered` is the lock-free
+  snapshot that refuses a workspace the process remembers as exhausted,
+  `headroom` the snapshot that proves several rows exhausted, and
+  `rebalance` the rebalance's locked read: each decides the refusal.
+  `heal` is the debt-mark snapshot after a one-row workspace's refused
+  transaction: that refusal's conditional UPDATE decided at its own
+  instant and read nothing, so this read, after the decision and before
+  the answer, corroborates it rather than decided it. The snapshots are
+  named with their read timestamp (a multi-use snapshot's, which the
+  client keeps; without it Python names no read), the locked read with
+  none; the header carries the hold the read was held to and the rows'
+  count, signed sum and largest row. The later lease read after a final
+  refusal (`_lease_verdict_after_refusal`, `fastpath_lease_headroom_503`)
+  is not named. The race is confirmed when Python's read counted the rows
+  the shadow's read found, Python held it to the hold the decision takes
+  and neither a row nor the sum reached it, and, for a snapshot, the rows
+  re-read at exactly its read timestamp (`store.ReadCreditStandingAt`,
+  within the funding limiter, a second token) are as many, unmarked and
+  short too, as the window race is confirmed at Python's read timestamp:
+  a hold released or credit added between Python's read and the shadow's.
+  Counted, never paged. The locked read is taken on Python's figures
+  alone, its row count checked; it reads no debt mark (selecting it would
+  lock every row's mark inside the rebalance's transaction), which the
+  shadow's own read found unset. Anything else stays the would-admit and
+  pages with `race=<why>`: no read named (`none`), `malformed` (another
+  form, a read name Python does not write, a locked read with a read
+  timestamp), a snapshot without its read timestamp (`read_at_none`),
+  other rows than the shadow's (`rows`: Python's `headroom` and
+  `rebalance` reads cover shards 0 to n-1 of the count it holds, so a
+  cached count behind the rows shows here), another hold (`hold`),
+  Python's own read reaching the hold (`python_covers`), no re-read
+  (`limiter`, `unread`), or rows re-read at Python's instant that are
+  marked or reach the hold (`reread_marked`, `reread_covers`).
+  `edge_funding_race` alerts, apart from the critical page, when the last
+  hour's races pass 5% of the credit refusals whose rows the shadow read
+  (at least 5): a defect that passed the race test every time would turn
+  most refusals into races. On 2026-11-18 at 07:42Z a 32-row workspace
+  nearly out of credit, whose concurrent requests' settles swung its sum
+  by tens of thousands of microdollars a second, paged `funding=covered`
+  (a hold of 82,074, the shadow's sum 87,331): this.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.
@@ -1806,7 +1951,8 @@ read it, not a cause, and no code says whether the commit applied (§8.4);
 remembers, and `deadline_exceeded` the local deadline or the
 transaction's own, so several nodes answering unavailable at once point
 at what they share, Spanner among it, without proving it. A period with an
-unavailable answer raises `edge_decide_unavailable`, three such periods
+unavailable answer raises `edge_decide_unavailable` (an incident that
+notifies no one since 2026-11-30: each answer is already Python's), three such periods
 with no 200 between them `edge_decide_unavailable_sustained` (a period
 that answered nothing neither adds to the run nor ends it), and a pass past decision 12's 1 s at
 the edge or 25 s in all `edge_decide_pass_slow` (one slow only by its body's read, beside
@@ -1847,8 +1993,11 @@ by its name and still counts against the 99.5%, `differ_affinity_warm`
 saying how many of the differs it is); every other cohort-eligible request (Go would answer, each
 counted by its decide row's gate) accounted for by class
 (`cohort_by_class`: Python's errors, unavailable answers and unread
-answers, the scope taken, replays, and Python's per-key in-flight 429
-read through, `passed.inflight.key` or `inflight_unchecked.*`); zero
+answers, the scope taken, replays, Python's per-key in-flight 429
+read through, `passed.inflight.key` or `inflight_unchecked.*`, and its
+credit refusal of a workspace whose rows cannot take the hold,
+`funding_unchecked.*`, or could not when Python read them,
+`funding_race.*`); zero
 `differ.estimate*` and zero
 `row.idempotency_fingerprint`, with no field counted `other` (a period's
 fields past the line's bound, which could hide either); zero

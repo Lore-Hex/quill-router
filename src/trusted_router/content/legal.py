@@ -20,10 +20,28 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "policy_url": "https://cloud.google.com/security/compliance",
     },
     {
+        "name": "Microsoft Azure",
+        "purpose": "Cloud hosting for the Azure gateway and control plane, including PostgreSQL and Key Vault.",
+        "data_access": "Encrypted serving workloads, control-plane records and operational metadata.",
+        "policy_url": "https://www.microsoft.com/en-us/privacy/privacystatement",
+    },
+    {
+        "name": "Amazon Web Services",
+        "purpose": "Cloud hosting for the AWS gateway and control plane, including Nitro Enclaves, PostgreSQL and Secrets Manager.",
+        "data_access": "Encrypted serving workloads, control-plane records and operational metadata. Email delivery is listed separately below.",
+        "policy_url": "https://aws.amazon.com/privacy/",
+    },
+    {
         "name": "Cloudflare",
         "purpose": "DNS, public-site caching, status/trust hosting support, and edge protection for non-prompt surfaces.",
         "data_access": "Public website traffic and DNS metadata. Production prompt TLS is designed to terminate inside the attested gateway, not inside the control-plane site.",
         "policy_url": "https://www.cloudflare.com/trust-hub/",
+    },
+    {
+        "name": "Cloudflare Turnstile",
+        "purpose": "Human check on MetaMask sign-in and on the email verification form for wallet sign-ins, when it is switched on.",
+        "data_access": "Browser connection data and device signals the widget collects while the check runs; the widget loads only after a visitor chooses MetaMask or opens that form. TrustedRouter's own check sends Cloudflare only the one-time token, never the visitor's IP address, email address or wallet address. No API prompts or outputs.",
+        "policy_url": "https://www.cloudflare.com/privacypolicy/",
     },
     {
         "name": "Stripe",
@@ -36,6 +54,18 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "purpose": "Optional PayPal payment processing for prepaid credits.",
         "data_access": "Billing identity and payment metadata. No prompt/output content.",
         "policy_url": "https://www.paypal.com/us/legalhub/privacy-full",
+    },
+    {
+        "name": "Calendly",
+        "purpose": "Optional call scheduling on the NYTE token exchange. The booking frame loads only when the visitor continues to scheduling; visitors can also open the booking link directly.",
+        "data_access": "Browser connection data, booking details and any supplied name, email, company and capacity request summary. No API prompts or outputs.",
+        "policy_url": "https://calendly.com/legal/privacy-notice",
+    },
+    {
+        "name": "Adyen",
+        "purpose": "Optional payment processing for prepaid credits where Adyen checkout is enabled.",
+        "data_access": "Payment details, billing and transaction references for that checkout. No API prompts or outputs.",
+        "policy_url": "https://www.adyen.com/privacy-policy",
     },
     {
         "name": "Amazon Web Services SES/SNS",
@@ -60,6 +90,12 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
         "purpose": "Optional hosted web search for Responses API requests that explicitly enable the web_search tool.",
         "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Search runs only inside the attested gateway. Exa does not receive the original prompt or model output directly, but a generated query can reflect prompt content. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
         "policy_url": "https://exa.ai/privacy",
+    },
+    {
+        "name": "context.dev",
+        "purpose": "Optional hosted web search for Chat Completions and Responses requests that explicitly select the context engine.",
+        "data_access": "A model-generated search query, requested domain and country filters, and search metadata. Queries are sent from inside the attested gateway and can reflect prompt content. The standard provider policy permits retention and use for model training; this integration does not claim ZDR. Web search is blocked on ZDR, E2E/confidential, and EU privacy routes until a compatible contractual posture is approved.",
+        "policy_url": "https://www.context.dev/privacy",
     },
     {
         "name": "GitHub",

@@ -69,8 +69,17 @@ once the authorization is settled, and parks a row, spending no attempt,
 when the store is away or the fast path has not decided the terminal: the
 lease's order decides it by the time the lease closes, up to the hold's
 longest life and the grace after an owner crash, so an intent younger than
-three hours is asked again at the next pass, and an older one spends its
-attempts as today, toward `dead` and its alert. A BYOK terminal (the key's own provider
+three hours is asked again after as long as it has already waited (one
+second at the soonest, five minutes at the longest), and an older one
+spends its attempts as today, toward `dead` and its alert. While such a
+row is parked, its age is the fast path's time and not drain lag, so the
+drain's health (whose p95 age closes async admission for every workspace
+past five seconds) leaves it out of its percentiles until the park falls
+due and counts it from then. That holds while at most 100 unresolved rows
+of any kind are between five seconds and about three hours old; with more,
+every row's age counts and admission closes. The row stays in the
+backlog count, the frozen amount and the oldest age, and its workspace's
+own admission still counts its amount. A BYOK terminal (the key's own provider
 paid) charges the lease nothing, as today's path books nothing. A hold
 admitted whose authorization row then could not be written is refunded
 at once, best effort, so it does not wait for the lease to drain.
@@ -148,9 +157,17 @@ path has nodes elsewhere. `TR_FASTPATH_FRONT_DOOR_TIMEOUT_SECONDS` is the
 whole budget of one call, 1.5 s, spent inline on a customer request; past
 it the request takes today's path. The front door answers every call within
 1.2 s however slow its owner and peer are (`frontdoor.Config.AnswerWithin`,
-in which a settle's 0.25 s publish, an owner's 0.5 s, a peer's 0.25 s and a
-terminal's 0.15 s drain log append fit), so the setting is never below 1.2 s
-and the connection's 0.25 s.
+in which a settle's 0.25 s publish share, an owner's 0.5 s, a peer's 0.25 s
+and a terminal's 0.15 s drain log append fit), so the setting is never below
+1.2 s and the connection's 0.25 s. A settle's full record publish may run
+past its share to 0.7 s (`PublishMax`), still acknowledged before the settle
+goes to the owner or the drain log (§4.9 of the design): it then takes the
+peer's wait and, past 0.55 s, part of the owner's, which keeps at least
+0.35 s, more than the owner's own 0.25 s settle log hedge. A call to an owner
+or a peer left less than its wait that does not answer is no evidence for a
+withdrawal or a revocation (§4.3), and the terminal goes to the drain log
+with the cause `budget`. Before this, a publish past 0.25 s answered the
+settle `failed` though the publish succeeded (2026-11-23).
 
 ## How it turns off
 

@@ -10,6 +10,7 @@ instead of a 4-AM AttributeError.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
@@ -174,6 +175,7 @@ class Store(Protocol):
     def set_user_github_identity(
         self, user_id: str, login: str, account_created_at: str | None
     ) -> User | None: ...
+    def set_user_paypal_payer_match(self, user_id: str, matches: bool) -> User | None: ...
     def clear_user_phone(self, user_id: str) -> User | None: ...
     def get_user(self, user_id: str) -> User | None: ...
     def signup(
@@ -266,6 +268,7 @@ class Store(Protocol):
         deleted: bool | None = ...,
         billing_paused: bool | None = ...,
         billing_pause_reason: str | None = ...,
+        origin_policy: str | None = ...,
     ) -> Workspace | None: ...
     def transfer_workspace_ownership(
         self, workspace_id: str, new_owner_user_id: str
@@ -349,7 +352,9 @@ class Store(Protocol):
         ttl_seconds: int,
         raw_nonce: str | None = ...,
     ) -> tuple[str, WalletChallenge]: ...
-    def consume_wallet_challenge(self, raw_nonce: str) -> WalletChallenge | None: ...
+    def consume_wallet_challenge(
+        self, raw_nonce: str, *, accepts: Callable[[WalletChallenge], bool] | None = None,
+    ) -> WalletChallenge | None: ...
 
     # Email verification tokens -----------------------------------------------
     def create_verification_token(
@@ -423,6 +428,8 @@ class Store(Protocol):
     def claim_reserved_notification(self, session_id: str, owner: str, *, now: int) -> tuple[str, int]: ...
     def finish_reserved_notification(self, session_id: str, owner: str, *, sent: bool) -> None: ...
     def record_webhook_event_once(self, source: str, event_id: str) -> bool: ...
+    def managed_key_promoted(self, provider: str, generation: str) -> bool: ...
+    def record_managed_key_promotion(self, provider: str, generation: str) -> None: ...
     def claim_retirement_notices(
         self, workspace_id: str, retirement_ids: list[str], *, occurred_at: str,
     ) -> list[str]:
@@ -430,6 +437,19 @@ class Store(Protocol):
 
         The whole batch is claimed before email delivery. Claims never expire,
         including when delivery fails, and contain no recipient addresses.
+        """
+        ...
+
+    def claim_starter_session(
+        self, session_key: str, workspace_id: str, *, now: int, window_seconds: int, record: bool = True,
+    ) -> str | None:
+        """Claim a client session for one never-funded workspace.
+
+        ``session_key`` is a digest of the client session id, never the raw id.
+        Returns the other workspace id when a different workspace claimed the
+        session within ``window_seconds``; that claim is left untouched.
+        Otherwise records (or keeps) this workspace's claim and returns None.
+        With ``record=False`` nothing is written: the same answer, read only.
         """
         ...
 
@@ -528,8 +548,6 @@ class Store(Protocol):
         differ from `accept` when another caller got there first."""
         ...
 
-    def ensure_lightning_key(self, raw_key: str) -> ApiKey: ...
-    def bind_lightning_payment(self, workspace_id: str, payment_hash: str, amount_microdollars: int) -> None: ...
     def get_key_by_raw(self, raw_key: str) -> ApiKey | None: ...
     def api_key_auth_context(self, raw_key: str) -> ApiKeyAuthContext | None: ...
     def list_keys(self, workspace_id: str) -> list[ApiKey]: ...
@@ -543,6 +561,37 @@ class Store(Protocol):
     ) -> list[ApiKeyUsageSnapshot]: ...
     def delete_keys(self, workspace_id: str, key_hashes: list[str]) -> dict[str, bool]:
         """Delete only owned keys, in batches of at most 100; deduplicate input."""
+        ...
+    def record_chat_browser_key(
+        self, workspace_id: str, user_id: str, key_hash: str, *, expires_at: str | None = ...,
+    ) -> None:
+        """Index a chat-browser key under its user and workspace, with its
+        expiry so finished rows can be removed without reading the key."""
+        ...
+    def chat_browser_key_hashes(self, workspace_id: str, user_id: str) -> list[str]:
+        """The key hashes indexed for that user in that workspace: one
+        key-range read of the index, no key records."""
+        ...
+    def list_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, key_hashes: list[str] | None = ...,
+    ) -> list[ApiKeyUsageSnapshot]:
+        """That user's indexed chat-browser keys in that workspace (or just
+        ``key_hashes`` of them), disabled ones included, with live usage and
+        holds. Reads only that user's index rows and those keys, never the
+        rest of the workspace; a damaged usage shard set on one of those keys
+        fails closed. Keys that are gone or belong to someone else are
+        skipped."""
+        ...
+    def forget_chat_browser_keys(
+        self, workspace_id: str, user_id: str, key_hashes: list[str],
+    ) -> None:
+        """Remove the index rows of keys that can no longer matter."""
+        ...
+    def forget_expired_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, expired_before: str,
+    ) -> None:
+        """Remove that user's index rows whose recorded expiry is at or before
+        ``expired_before``, reading only the index rows."""
         ...
     def delete_key(self, key_hash: str) -> bool: ...
     def update_key(self, key_hash: str, patch: dict[str, Any]) -> ApiKey | None: ...
@@ -955,8 +1004,11 @@ class Store(Protocol):
         payment_method_id: str | None = ...,
     ) -> CreditAccount | None: ...
     def clear_stripe_payment_method(self, workspace_id: str) -> CreditAccount | None: ...
+    def claim_auto_refill(
+        self, expected: CreditAccount, *, candidate: str, payload_hash: str,
+    ) -> tuple[str, str | None]: ...
     def record_auto_refill_outcome(
-        self, workspace_id: str, *, status: str
+        self, workspace_id: str, *, status: str, attempt_key: str | None = ...
     ) -> CreditAccount | None: ...
 
     # Gateway authorizations --------------------------------------------------
@@ -983,6 +1035,7 @@ class Store(Protocol):
         app_id: str = ...,
         app_markup_basis_points: int = ...,
         receipt_fee_basis_points: int = ...,
+        rampart_fee_basis_points: int = ...,
         app_owner_user_id: str = ...,
         custom_model_id: str | None = ...,
         custom_model_revision: int | None = ...,
@@ -1044,6 +1097,13 @@ class Store(Protocol):
         limit: int = ...,
     ) -> list[ProviderBenchmarkSample]: ...
     def provider_route_benchmark_samples(
+        self,
+        *,
+        cutoff: str,
+        per_route_limit: int,
+        limit: int,
+    ) -> list[ProviderBenchmarkSample]: ...
+    def provider_account_refusal_samples(
         self,
         *,
         cutoff: str,
@@ -1123,6 +1183,26 @@ class Store(Protocol):
         tag_key: str | None = ...,
         tag_value: str | None = ...,
     ) -> Any: ...
+    # Console tag panel: keys seen since ``start_at``, a breakdown by one
+    # key's values, and the newest generations carrying one tag.
+    def activity_tag_summary(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        group_by: str | None = ...,
+        tag_key: str | None = ...,
+        tag_value: str | None = ...,
+    ) -> dict[str, Any]: ...
+    def activity_tag_events(
+        self,
+        workspace_id: str,
+        *,
+        start_at: str,
+        tag_key: str,
+        tag_value: str | None = ...,
+        limit: int = ...,
+    ) -> Any: ...
     def usage_series(
         self,
         workspace_id: str,
@@ -1159,7 +1239,23 @@ class Store(Protocol):
         subject: str,
         limit: int,
         window_seconds: int,
+        now: datetime | None = ...,
     ) -> RateLimitHit: ...
+    # A short-lived value under (namespace, subject): one keyed write, one
+    # keyed read, gone once ttl_seconds pass. It lives beside the rate-limit
+    # counters, so Spanner's rate_limit retention removes it a day after.
+    def put_ephemeral_marker(
+        self,
+        *,
+        namespace: str,
+        subject: str,
+        value: str,
+        ttl_seconds: int,
+        now: datetime | None = ...,
+    ) -> None: ...
+    def get_ephemeral_marker(
+        self, *, namespace: str, subject: str, now: datetime | None = ...,
+    ) -> str | None: ...
 
 
 @runtime_checkable
@@ -1203,6 +1299,7 @@ class TypedBillingStore(Protocol):
         app_id: str = ...,
         app_markup_basis_points: int = ...,
         receipt_fee_basis_points: int = ...,
+        rampart_fee_basis_points: int = ...,
         app_owner_user_id: str = ...,
         key_usage_shards: int = ...,
         skip_key_limit: bool = ...,
@@ -1235,6 +1332,7 @@ class TypedBillingStore(Protocol):
         fastpath_envelope: str | None = ...,
         fastpath_end_of_life: str | None = ...,
         lease_headroom_503: bool = ...,
+        lease_headroom_floor: int = ...,
     ) -> tuple[str, GatewayAuthorization | None]: ...
 
     def typed_finalize_gateway_authorization(

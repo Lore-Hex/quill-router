@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Together AI routes that are live ahead of the shared OpenRouter snapshot. Verified against https://api.together.xyz/v1/models on 2026-06-22.",
   "provider": "together",
   "source": "https://api.together.xyz/v1/endpoints?type=serverless",
-  "generated_at": "2026-11-15T23:11:44Z",
+  "generated_at": "2026-12-04T18:33:39Z",
   "model_count": 25,
   "models": [
     {
@@ -316,6 +316,7 @@
       "status": 1,
       "id": "openai/gpt-oss-120b",
       "upstream_id": "openai/gpt-oss-120b",
+      "retirement_at": "2026-12-09T00:00:00Z",
       "features": [
         "serverless"
       ],

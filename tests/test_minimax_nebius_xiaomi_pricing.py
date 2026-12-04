@@ -47,6 +47,35 @@ def test_minimax_parser_reads_official_token_plan_tiers() -> None:
     }
 
 
+@pytest.mark.parametrize("standard", [True, False])
+def test_m4_launch_page_preserves_only_standard_legacy_tariffs(*, standard: bool) -> None:
+    page = """
+| **MiniMax-M4** | $0.80 | $3.10 | $0.05 |
+> [accordion] Legacy Models
+> > [tab] Standard
+> > | **MiniMax-M3** <= 512k input tokens | ~~$0.60~~ $0.30 | $1.20 | $0.06 |
+> > | **MiniMax-M3** > 512k input tokens | $0.60 | $2.40 | $0.12 |
+> > [tab] Priority
+> > | **MiniMax-M3** <= 512k input tokens | $0.45 | $1.80 | $0.09 |
+> > | **MiniMax-M3** > 512k input tokens | $0.90 | $3.60 | $0.18 |
+"""
+    prices = minimax_parser.parse(page if standard else page.replace("[tab] Standard", "[tab] Other"))
+    assert prices["minimax/minimax-m4"] == {
+        "prompt_micro_per_m": 800_000,
+        "completion_micro_per_m": 3_100_000,
+        "prompt_cached_micro_per_m": 50_000,
+    }
+    if standard:
+        assert prices["minimax/minimax-m3"] == {"tiers": [
+            {"max_prompt_tokens": 512_000, "prompt_micro_per_m": 300_000,
+             "completion_micro_per_m": 1_200_000, "prompt_cached_micro_per_m": 60_000},
+            {"max_prompt_tokens": None, "prompt_micro_per_m": 600_000,
+             "completion_micro_per_m": 2_400_000, "prompt_cached_micro_per_m": 120_000},
+        ]}
+    else:
+        assert "minimax/minimax-m3" not in prices
+
+
 def test_minimax_parser_normalizes_future_flat_price_rows() -> None:
     prices = minimax_parser.parse("MiniMax-M4 $0.4/ M tokens $1.6/ M tokens $0.08/ M tokens")
 
@@ -97,6 +126,13 @@ def test_minimax_live_discovery_requires_new_model_before_manifest_write(
 
     assert captured["required_models"] == frozenset({"minimax/minimax-m4"})
     assert set(result.prices) == {"minimax/minimax-m3", "minimax/minimax-m4"}
+    minimax.write_provider_manifest(result)
+    rows = {row["id"]: row for row in json.loads(manifest.read_text())["models"]}
+    m4 = rows["minimax/minimax-m4"]
+    assert m4["upstream_id"] == "MiniMax-M4"
+    assert (m4["context_length"], m4["max_output_tokens"]) == (1_000_000, 262_144)
+    assert m4["input_modalities"] == ["text", "image"]
+    assert set(m4["supported_parameters"]) == {"tools", "reasoning_effort"}
 
 
 def test_minimax_marks_the_windows_its_api_reports(

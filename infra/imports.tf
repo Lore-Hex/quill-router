@@ -91,3 +91,42 @@ import {
   to = aws_cloudwatch_log_metric_filter.unauthorized_api_calls
   id = "/aws/cloudtrail/quill:UnauthorizedAPICalls"
 }
+
+# Created with the AWS CLI on 2026-11-16 for the enclave bundle signer; adopted so the
+# release exception in aws_security_alarms.tf is reviewed code.
+import {
+  to = aws_cloudwatch_log_metric_filter.enclave_bundle_signer_use
+  id = "/aws/cloudtrail/quill:quill-enclave-bundle-signer-use"
+}
+
+import {
+  to = aws_cloudwatch_metric_alarm.enclave_bundle_signer_use
+  id = "TR-EnclaveBundleSignerUse"
+}
+
+# Created outside Terraform on 2026-08-02 and 2026-08-20; adopted to pin their
+# GitHub OIDC trust (infra/aws_github_oidc_roles.tf).
+import {
+  to = aws_iam_role.trustedrouter_github_route53_sync
+  id = "trustedrouter-github-route53-sync"
+}
+
+import {
+  to = aws_iam_role.trustedrouter_github_trust_publisher
+  id = "trustedrouter-github-trust-publisher"
+}
+
+# Created by the operator on 2026-11-19 with version 1 (the observer's GitHub
+# token); adopted without recreating it (infra/price_refresh_observer.tf).
+import {
+  to = google_secret_manager_secret.price_refresh_dispatch_token
+  id = "projects/quill-cloud-proxy/secrets/trustedrouter-price-refresh-dispatch-token"
+}
+
+# Created by the operator with gcloud, with the first version of the private
+# reader list, before the change that reads it merged; adopted without
+# recreating it (infra/confidential_secret_readers.tf).
+import {
+  to = google_secret_manager_secret.confidential_secret_readers
+  id = "projects/quill-cloud-proxy/secrets/tr-confidential-secret-readers"
+}

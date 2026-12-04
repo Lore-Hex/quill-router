@@ -125,6 +125,7 @@ class ModelPricingKwargs(TypedDict):
 
 STANDARD_PRICE_MARKUP_BASIS_POINTS = 550
 SIGNED_RECEIPT_TOTAL_FEE_BASIS_POINTS = 1_200
+RAMPART_FEE_BASIS_POINTS = 550
 
 _PRICE_MARKUP_RATIO = Decimal(10_000 + STANDARD_PRICE_MARKUP_BASIS_POINTS) / Decimal(10_000)
 
@@ -216,6 +217,31 @@ def signed_receipt_price_microdollars(
     return (standard_price_microdollars * numerator + denominator - 1) // denominator
 
 
+def rampart_charge_microdollars(
+    retail: int, *, byok: bool, receipt_total_bps: int = 0,
+    rampart_bps: int = RAMPART_FEE_BASIS_POINTS,
+    passthrough: bool = False,
+) -> int:
+    """TR debit for scanned inference; retail already includes the standard fee.
+
+    BYOK owes only the scanner charge, never the external inference bill.
+    Round once, on the served route's total, not once per token or attempt.
+    """
+    if type(rampart_bps) is not int or rampart_bps <= 0:
+        raise ValueError("Rampart fee must be a positive integer in basis points")
+    if type(retail) is not int or retail < 0:
+        raise ValueError("standard price must be a non-negative integer")
+    if byok or passthrough:
+        denominator = 10_000 if passthrough else 10_000 + STANDARD_PRICE_MARKUP_BASIS_POINTS
+        fee = (retail * rampart_bps + denominator - 1) // denominator
+        if byok:
+            return fee
+        ordinary = signed_receipt_price_microdollars(retail, receipt_total_bps) if receipt_total_bps else retail
+        return ordinary + fee
+    base_fee = receipt_total_bps or STANDARD_PRICE_MARKUP_BASIS_POINTS
+    return signed_receipt_price_microdollars(retail, base_fee + rampart_bps)
+
+
 _CACHE_READ_PRICE_MULTIPLIER: dict[str, Decimal] = {
     "anthropic": Decimal("0.1"),
     "openai": Decimal("0.5"),
@@ -247,6 +273,9 @@ _CACHE_WRITE_PRICE_MULTIPLIER: dict[str, Decimal] = {
 _DEFAULT_CACHE_READ_MULTIPLIER = Decimal("1")
 
 _DEFAULT_CACHE_WRITE_MULTIPLIER = Decimal("1.25")
+# Anthropic publishes 1-hour cache writes at 2x base input, versus 1.25x
+# for 5-minute writes. Apply the same multiple to the customer input price.
+CACHE_WRITE_1H_MULTIPLIER = 2
 
 
 def cache_token_prices_microdollars(

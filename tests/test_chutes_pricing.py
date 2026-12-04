@@ -10,6 +10,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import chutes
+from tests.provider_holds import row_taken_down_by_refresh
 
 GLM = "zai-org/GLM-5.2-TEE"
 KIMI = "moonshotai/Kimi-K2.6-TEE"
@@ -433,7 +434,9 @@ def test_committed_chutes_snapshot_routes_match_their_manifest_model_and_price()
             if endpoint.get("tr_provider_slug") != "chutes":
                 continue
             row = rows[model["id"]]
-            assert row.get("routable") is not False
+            # The refresh writes the snapshot before its unserved-route step
+            # runs, so a route that step has just held is still listed here.
+            assert row.get("routable") is not False or row_taken_down_by_refresh(row)
             assert row["confidential_compute"] is True
             assert endpoint["model_id"] == row["upstream_id"]
             assert chutes._canonical_model_id(endpoint["model_id"]) == model["id"]
@@ -462,3 +465,36 @@ def test_committed_chutes_catalog_excludes_holds_for_credits_and_byok() -> None:
         assert row.get("routable") is not False
         assert endpoint.upstream_id == row["upstream_id"]
         assert endpoint.model_id not in chutes._OPERATOR_HOLD_REASONS
+
+
+@pytest.mark.parametrize("model_id", ["qwen/qwen3.5-397b-a17b", "qwen/qwen3.5-27b"])
+def test_qwen35_tee_routes_are_held_for_runtime_502s(model_id: str) -> None:
+    # Listed upstream as Qwen3.5-*-TEE, but every probe answered HTTP 502
+    # (the 397B since 2026-11-11, the 27B since 11-18); other providers serve both.
+    assert chutes._OPERATOR_HOLD_REASONS[model_id] == "provider-route-unavailable"
+    committed = _manifest_rows(chutes.MANIFEST_PATH)[model_id]
+    assert committed["routable"] is False
+    assert committed["routable_reason"] == "provider-route-unavailable"
+
+
+@pytest.mark.parametrize(("model_id", "native_id"), [
+    ("qwen/qwen3.5-397b-a17b", "Qwen/Qwen3.5-397B-A17B-TEE"),
+    ("qwen/qwen3.5-27b", "Qwen/Qwen3.5-27B-TEE"),
+])
+def test_qwen35_tee_holds_are_reviewed_holds_for_freshness_reports(
+    model_id: str, native_id: str,
+) -> None:
+    from trusted_router.provider_contracts import (
+        OPERATOR_HELD_PROVIDER_MODELS,
+        provider_route_reviewed_hold,
+    )
+
+    # The refresh's hold and the registry state one decision: a held route is
+    # held on purpose, not drifted, and the two are lifted together.
+    assert chutes._OPERATOR_HOLD_REASONS[model_id] == "provider-route-unavailable"
+    assert ("chutes", model_id) in OPERATOR_HELD_PROVIDER_MODELS
+    assert provider_route_reviewed_hold("chutes", model_id, native_id)
+    # Only these two routes: Chutes' other TEE routes and the models' other
+    # hosts are untouched.
+    assert not provider_route_reviewed_hold("chutes", "z-ai/glm-5.2", GLM)
+    assert not provider_route_reviewed_hold("parasail", model_id)

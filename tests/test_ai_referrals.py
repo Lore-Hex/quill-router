@@ -56,12 +56,15 @@ def test_guides_have_reciprocal_discovery_links_and_qualified_offer(client: Test
     assert 'href="/blog/private-deepseek-api-evaluation-checklist"' in response.text
     assert 'href="/blog/choosing-an-llm-api-for-agents"' in response.text
     assert 'up to 1 million free tokens' in response.text
-    assert 'token volume depends on model pricing and input/output usage' in response.text
+    if path == '/':
+        # The homepage keeps the short note; guide pages carry the full terms.
+        assert 'data-signup-note' in response.text
+    else:
+        assert 'token volume depends on model pricing and input/output usage' in response.text
     assert 'data-signin-mode="signup"' in response.text
 
 
 def test_ai_report_filters_sources_without_ad_queries(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-    import datetime as dt
     import json
     import sys
 
@@ -70,13 +73,6 @@ def test_ai_report_filters_sources_without_ad_queries(monkeypatch: pytest.Monkey
 
     monkeypatch.setattr(sys, 'argv', ['report', '--ai-only', '--format', 'json'])
     monkeypatch.setattr(report.shutil, 'which', lambda _: '/test/axiom')
-    now = dt.datetime.now(dt.UTC)
-
-    def spend(args):
-        assert args.google_ads_spend == 'off'
-        return None, 'disabled', now - dt.timedelta(days=28), now
-
-    monkeypatch.setattr(report, '_google_ads_spend', spend)
     monkeypatch.setattr(report, 'fetch_axiom_cohort_records', lambda *a, **k: [])
     monkeypatch.setattr(report, '_cloud_acquisition_events', lambda *a, **k: ([], None))
     monkeypatch.setattr(report, 'aggregate_cohort_funnel_rows', lambda *a, **k: [

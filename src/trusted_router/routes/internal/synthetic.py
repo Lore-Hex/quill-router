@@ -7,9 +7,9 @@ import random
 import re
 import threading
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from typing import Any
 
 import httpx
@@ -26,10 +26,11 @@ from trusted_router.operational_analytics import (
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.routes.helpers import json_body
 from trusted_router.routes.internal._shared import require_internal_gateway
+from trusted_router.services.abuse_tripwires import run_hourly_tripwire_sweep
 from trusted_router.storage import STORE, ProviderBenchmarkSample, SyntheticProbeSample
 from trusted_router.storage_models import FUTURE_SAMPLE_SKEW_SECONDS, scrub_provider_error_message
 from trusted_router.storage_rate_limits import InMemoryRateLimits
-from trusted_router.synthetic.alerts import alert_on_failure_streak
+from trusted_router.synthetic.alerts import alert_on_failure_streak, alerts_once
 from trusted_router.synthetic.cli import rotation_pass
 from trusted_router.synthetic.client_watch import evaluate_client_watch, report_client_watch
 from trusted_router.synthetic.components import OPS_PROBE_TYPES, sample_slo_class_ids
@@ -42,14 +43,25 @@ from trusted_router.synthetic.probes import (
 )
 from trusted_router.synthetic.remediator import run_remediator_pass
 from trusted_router.synthetic.route_health import (
+    UnservedRoute,
+    evaluate_account_refusals,
     evaluate_route_health,
+    evaluate_unserved_routes,
+    probed_routes,
     report_catalog_freshness,
     report_image_generation_failures,
     report_route_health,
     report_route_health_unevaluable,
+    report_route_holds,
     report_video_generation_failures,
+    split_held_flags,
+    unreported_account_refusals,
 )
 from trusted_router.types import ErrorType
+from trusted_router.unserved_route_hold_plan import (
+    applied_unserved_route_holds,
+    pending_unserved_route_hold_counts,
+)
 
 log = logging.getLogger(__name__)
 
@@ -60,6 +72,9 @@ _OPERATION_LIMITS_PER_MINUTE = {
     "samples": 60,
     "benchmark": 60,
     "route_health": 6,
+    # The every-pass account-refusal scope (one small read), beside the hourly
+    # sweep: its own slot, so it can never 429 the full sweep at the hour.
+    "account_refusals": 30,
     "remediate": 2,
     "run": 2,
 }
@@ -69,6 +84,7 @@ _OPERATION_SLOTS = {
     "samples": threading.BoundedSemaphore(2),
     "benchmark": threading.BoundedSemaphore(2),
     "route_health": threading.BoundedSemaphore(1),
+    "account_refusals": threading.BoundedSemaphore(1),
     "remediate": threading.BoundedSemaphore(1),
     "run": threading.BoundedSemaphore(1),
 }
@@ -349,6 +365,7 @@ async def _run_and_record_impl(
             await run_in_threadpool(_client_watch_pass, settings, samples)
         except Exception:
             log.warning("client_watch.pass_failed", exc_info=True)
+        await _abuse_tripwire_pass(settings)
         result: dict[str, Any] = {
             "data": {
                 "recorded": len(samples),
@@ -410,48 +427,97 @@ def _run_remediator_with_held_slot(
         slot.release()
 
 
-def _run_remediator_worker(
-    settings: Settings,
-    slot: _HeldOperationSlot,
-    started: threading.Event,
-) -> int:
-    started.set()
-    return _run_remediator_with_held_slot(settings, slot)
+# Consecutive remediator passes in this process that outlived the request
+# deadline. One overrun is an expected outcome for a background tick (a slow
+# analytics answer); a run of them means the pass can no longer finish.
+_REMEDIATOR_OVERRUNS = 0
+_REMEDIATOR_OVERRUNS_LOCK = threading.Lock()
+REMEDIATOR_OVERRUN_ALERT_THRESHOLD = 3
+
+
+@dataclass(frozen=True)
+class RemediatorOverrun:
+    """A pass outlived its request deadline; the response says what happened."""
+
+    elapsed_seconds: float
+    worker: str  # "continuing": still running, owns the slot; "abandoned": never started
+    consecutive: int
+
+    def as_data(self) -> dict[str, Any]:
+        return {
+            "decisions": None,
+            "deadline_exceeded": True,
+            "worker": self.worker,
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "consecutive_overruns": self.consecutive,
+        }
+
+
+def _note_remediator_finished() -> None:
+    global _REMEDIATOR_OVERRUNS
+    with _REMEDIATOR_OVERRUNS_LOCK:
+        _REMEDIATOR_OVERRUNS = 0
+
+
+def _note_remediator_overrun() -> int:
+    global _REMEDIATOR_OVERRUNS
+    with _REMEDIATOR_OVERRUNS_LOCK:
+        _REMEDIATOR_OVERRUNS += 1
+        return _REMEDIATOR_OVERRUNS
 
 
 async def _run_remediator_with_deadline(
     settings: Settings,
     slot: _HeldOperationSlot,
-) -> int:
+) -> int | RemediatorOverrun:
+    """Run one pass; past the deadline, answer instead of raising.
+
+    The worker thread cannot be killed, so at the deadline the request stops
+    waiting and the worker keeps running to its own end (each of its reads is
+    capped, so that end is bounded) and keeps the process-local admission
+    until then. The next tick in this process therefore gets 429 "already in
+    progress", which the scheduler treats as a skip, instead of starting a
+    second concurrent pass. A worker that never started is cancelled and its
+    admission released here, because nobody else can own it.
+
+    Real failures of the pass still raise.
+    """
     started = time.monotonic()
-    worker_started = threading.Event()
-    loop = asyncio.get_running_loop()
-    worker = loop.run_in_executor(
-        _REMEDIATOR_EXECUTOR,
-        _run_remediator_worker,
-        settings,
-        slot,
-        worker_started,
+    work = _REMEDIATOR_EXECUTOR.submit(_run_remediator_with_held_slot, settings, slot)
+    worker = asyncio.wrap_future(work)
+    done, _pending = await asyncio.wait(
+        {worker},
+        timeout=settings.synthetic_remediator_deadline_seconds,
     )
-    try:
-        return await asyncio.wait_for(
-            asyncio.shield(worker),
-            timeout=settings.synthetic_remediator_deadline_seconds,
-        )
-    except TimeoutError:
-        # The worker thread cannot be killed. Abandon the await so this HTTP
-        # request releases Cloud Run concurrency immediately, but leave the
-        # process-local admission with the live worker until it actually exits.
-        # This prevents each scheduler tick from piling another blocked reader
-        # onto the same process. If cancellation won before the worker started,
-        # nobody else can own the admission, so release it here.
-        if not worker_started.is_set():
-            slot.release()
-        log.error(
-            "synthetic.remediator_deadline_exceeded elapsed_seconds=%.3f",
-            time.monotonic() - started,
-        )
-        raise
+    if done:
+        decisions = worker.result()  # re-raises a real failure of the pass
+        _note_remediator_finished()
+        return decisions
+    if work.cancel():
+        # Atomic: true only when the worker never started, so the admission
+        # is still ours to release and no pass will run for this tick.
+        slot.release()
+        state = "abandoned"
+    else:
+        state = "continuing"
+    consecutive = _note_remediator_overrun()
+    overrun = RemediatorOverrun(
+        elapsed_seconds=time.monotonic() - started,
+        worker=state,
+        consecutive=consecutive,
+    )
+    message = (
+        "synthetic.remediator_deadline_exceeded elapsed_seconds=%.3f "
+        "worker=%s consecutive=%d"
+    )
+    args = (overrun.elapsed_seconds, overrun.worker, consecutive)
+    if consecutive >= REMEDIATOR_OVERRUN_ALERT_THRESHOLD:
+        # Repeated overruns mean the pass cannot finish (an analytics outage,
+        # or work that outgrew the deadline): an ERROR, which reaches Sentry.
+        log.error(message + " repeated=true", *args)
+    else:
+        log.warning(message, *args)
+    return overrun
 
 
 async def _run_scheduled_remediator_pass(settings: Settings) -> int | None:
@@ -466,7 +532,8 @@ async def _run_scheduled_remediator_pass(settings: Settings) -> int | None:
         # be cancelled while TestClient (or the server) tears down its event
         # loop; separate threadpool awaits allowed that cancellation to land
         # after the first heartbeat and before remediation was dispatched.
-        return await _run_remediator_with_deadline(settings, slot)
+        result = await _run_remediator_with_deadline(settings, slot)
+        return None if isinstance(result, RemediatorOverrun) else result
     except Exception:
         # A remediation read/decision failure must remain visible, but it must
         # not discard the independent synthetic results from the same tick.
@@ -535,6 +602,7 @@ def register(router: APIRouter) -> None:
                 await run_in_threadpool(_client_watch_pass, settings, samples)
             except Exception:
                 log.warning("client_watch.pass_failed", exc_info=True)
+            await _abuse_tripwire_pass(settings)
             return {"data": {"recorded": len(samples)}}
         finally:
             slot.release()
@@ -568,9 +636,32 @@ def register(router: APIRouter) -> None:
     @router.post("/internal/synthetic/route-health")
     async def synthetic_route_health(request: Request, settings: SettingsDep) -> dict[str, Any]:
         require_internal_gateway(request, settings)
-        slot = _admit_operation("route_health")
+        fast = request.query_params.get("scope") == "account_refusals"
+        slot = _admit_operation("account_refusals" if fast else "route_health")
         try:
-            await run_in_threadpool(report_catalog_freshness)
+            if fast:
+                # Between hourly sweeps: only the account-refusal rule, from
+                # its own small read, so a refused provider account alerts
+                # within minutes. Analytics trouble is the full sweep's to
+                # report; here it only means no fast evidence this pass.
+                try:
+                    refusals = await run_in_threadpool(evaluate_account_refusals, STORE)
+                except Exception as exc:
+                    if not is_analytics_unavailable(exc):
+                        raise
+                    log_analytics_unavailable(log, "synthetic_account_refusals", exc)
+                    return {"data": {"flagged": [], "evaluated": False,
+                                     "reason": "analytics_unavailable"}}
+                await run_in_threadpool(
+                    _report_once, report_route_health, unreported_account_refusals(refusals),
+                )
+                return {"data": {"flagged": [asdict(flag) for flag in refusals],
+                                 "evaluated": True, "scope": "account_refusals"}}
+            # Two regional monitors post every full sweep, each to its own
+            # regional instance, and both evaluate. Every alert either raises
+            # is claimed per fingerprint and hour in this deployment's store,
+            # so each is emitted once per sweep by whichever reaches it first.
+            await run_in_threadpool(_report_once, report_catalog_freshness)
             try:
                 flags = await run_in_threadpool(evaluate_route_health, STORE)
             except Exception as exc:
@@ -579,7 +670,7 @@ def register(router: APIRouter) -> None:
                 # Blind, not healthy: no route was evaluated. Say so in the
                 # body and raise one grouped alert instead of a 500 per pass.
                 log_analytics_unavailable(log, "synthetic_route_health", exc)
-                await run_in_threadpool(report_route_health_unevaluable, exc)
+                await run_in_threadpool(_report_once, report_route_health_unevaluable, exc)
                 return {
                     "data": {
                         "flagged": [],
@@ -587,13 +678,23 @@ def register(router: APIRouter) -> None:
                         "reason": "analytics_unavailable",
                     }
                 }
-            await run_in_threadpool(report_route_health, flags)
+            held, applied, hold_counts = await run_in_threadpool(_route_holds)
+            paging, holding = split_held_flags(flags, held, applied)
+            await run_in_threadpool(_report_once, report_route_health, paging)
+            if holding:
+                # Claimed per hold episode, not per hour: the route keeps
+                # arriving here until its hold deploys (report_route_holds).
+                await run_in_threadpool(
+                    _report_episode_once, report_route_holds, holding, held, hold_counts,
+                )
             return {"data": {"flagged": [asdict(flag) for flag in flags], "evaluated": True}}
         finally:
             slot.release()
 
     @router.post("/internal/synthetic/remediate")
-    async def synthetic_remediate(request: Request, settings: SettingsDep) -> dict[str, Any]:
+    async def synthetic_remediate(
+        request: Request, settings: SettingsDep, response: Response
+    ) -> dict[str, Any]:
         """Run one remediation pass under request CPU.
 
         GCP's scheduled synthetic worker calls this endpoint. Publishing the
@@ -607,8 +708,13 @@ def register(router: APIRouter) -> None:
             # the response shape the scheduled worker requires.
             return {"data": {"decisions": 0, "skipped": "remediator_mode_off"}}
         slot = _HeldOperationSlot(_admit_operation("remediate"))
-        decisions = await _run_remediator_with_deadline(settings, slot)
-        return {"data": {"decisions": decisions}}
+        result = await _run_remediator_with_deadline(settings, slot)
+        if isinstance(result, RemediatorOverrun):
+            # An overrun is an expected outcome of a background tick, not a
+            # server error: 202 says the pass was accepted but not finished.
+            response.status_code = 202
+            return {"data": result.as_data()}
+        return {"data": {"decisions": result}}
 
     @router.post("/internal/synthetic/run")
     async def synthetic_run(
@@ -646,6 +752,61 @@ def register(router: APIRouter) -> None:
         return await _run_with_deadline(settings, body, slot)
 
 
+def _sweep_hour(now: dt.datetime | None = None) -> str:
+    return (now or dt.datetime.now(dt.UTC)).astimezone(dt.UTC).strftime("%Y-%m-%dT%H")
+
+
+def _claim_alert(fingerprint: list[str]) -> bool:
+    """True for the first instance to emit this fingerprint this hour."""
+    key = f"{'|'.join(fingerprint)}@{_sweep_hour()}"
+    return STORE.record_webhook_event_once("route-health-alert", key)
+
+
+def _report_once(report: Callable[..., Any], *args: Any) -> Any:
+    with alerts_once(_claim_alert):
+        return report(*args)
+
+
+def _claim_episode_alert(claim_key: list[str]) -> bool:
+    """True for the first instance ever to emit this claim key. The caller
+    puts the episode (and anything else that should alert again) in the key
+    through ops_alert's claim_detail; no hour is added."""
+    return STORE.record_webhook_event_once("route-health-alert", "|".join(claim_key))
+
+
+def _report_episode_once(report: Callable[..., Any], *args: Any) -> Any:
+    with alerts_once(_claim_episode_alert):
+        return report(*args)
+
+
+def _route_holds() -> tuple[
+    dict[tuple[str, str], UnservedRoute], frozenset[tuple[str, str]], dict[tuple[str, str], int],
+]:
+    """(routes the next price refresh will hold, with their evidence; routes
+    the deployed manifests hold now; the hold count each pending hold would
+    carry, above 1 for an escalated repeat hold).
+
+    Pending: the /route-health/unserved.json evidence, less any route the
+    refresh's provider and route caps would refuse on the deployed manifests.
+    Unreadable evidence holds nothing, so every flag keeps paging. Applied:
+    unexpired unserved-route holds in the deployed manifests; unreadable
+    manifests count as none."""
+    held: dict[tuple[str, str], UnservedRoute] = {}
+    counts: dict[tuple[str, str], int] = {}
+    try:
+        evidence = {(route.provider, route.model): route for route in evaluate_unserved_routes(STORE)}
+        counts = pending_unserved_route_hold_counts(set(evidence), served=probed_routes())
+        held = {route: evidence[route] for route in counts}
+    except Exception:  # noqa: BLE001 - no evidence means page as before, never "held"
+        log.warning("synthetic_route_health.hold_evidence_unavailable", exc_info=True)
+    applied: frozenset[tuple[str, str]] = frozenset()
+    try:
+        applied = frozenset(applied_unserved_route_holds())
+    except Exception:  # noqa: BLE001 - unreadable means page as before, never "held"
+        log.warning("synthetic_route_health.applied_holds_unavailable", exc_info=True)
+    return held, applied, counts
+
+
 def _record_probe_samples(samples: list[SyntheticProbeSample]) -> None:
     for sample in samples:
         STORE.record_synthetic_probe_sample(sample)
@@ -657,6 +818,14 @@ def _record_probe_samples(samples: list[SyntheticProbeSample]) -> None:
 def _record_benchmark_samples(samples: list[ProviderBenchmarkSample]) -> None:
     for sample in samples:
         STORE.record_provider_benchmark(sample)
+
+
+async def _abuse_tripwire_pass(settings: Settings) -> None:
+    """One hourly abuse sweep riding the monitor tick; never fails the tick."""
+    try:
+        await run_in_threadpool(run_hourly_tripwire_sweep, settings, STORE)
+    except Exception:
+        log.warning("abuse_tripwire.pass_failed", exc_info=True)
 
 
 def _client_watch_pass(settings: Settings, samples: list[SyntheticProbeSample]) -> None:

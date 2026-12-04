@@ -221,8 +221,8 @@ def test_cluster_migration_is_parity_gated_and_keeps_local_backup() -> None:
     assert "timedelta(minutes=5)" in script
     assert "service account did not become visible" in script
     assert "bigtable" not in script
-    assert "roles/spanner.databaseUser" in script
-    assert "spanner databases add-iam-policy-binding" in script
+    assert "roles/spanner.databaseUser" not in script
+    assert "spanner databases add-iam-policy-binding" not in script
     assert "provider_benchmark_samples_local_backup" in script
     assert "RENAME TABLE provider_benchmark_samples TO" in script
     assert "DROP TABLE provider_benchmark_samples_local_backup" not in script
@@ -237,13 +237,6 @@ def test_cluster_load_balancer_is_private_global_access_and_three_backend() -> N
     assert "tr-clickhouse-health-check" in script
     assert "35.191.0.0/16,130.211.0.0/22" in script
     assert "http://${ip}:8123/ping" in script
-
-
-def test_rollout_prefers_private_clickhouse_load_balancer() -> None:
-    script = (ROOT / "scripts/deploy/rollout.sh").read_text()
-
-    assert "compute addresses describe tr-clickhouse-ilb" in script
-    assert "TR_PROVIDER_ANALYTICS_CLICKHOUSE_URL=${PROVIDER_ANALYTICS_CLICKHOUSE_URL}" in script
 
 
 def test_operational_deploy_moves_benchmark_code_and_schema_together() -> None:

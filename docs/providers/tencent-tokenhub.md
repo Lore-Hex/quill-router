@@ -88,8 +88,11 @@ Do not change those immutable presets as part of provider discovery.
 
 ## Pricing and privacy
 
-Prices refresh through the regular catalog job. MiniMax M3 has a 512K input
-threshold. Tencent's scheduled DeepSeek routes use weekday peak windows of
+Prices refresh through the regular catalog job. MiniMax M3's lower input tier
+includes 512,000 tokens; the higher tier starts at 512,001. Tencent changed
+[billing tier units](https://www.tencentcloud.com/announce/detail/101622) on
+November 24, 2026 (Beijing time). This does not change model context limits.
+Tencent's scheduled DeepSeek routes use weekday peak windows of
 09:00 to 12:00 and 14:00 to 18:00 in Asia/Shanghai. Peak prices are twice off-peak,
 including cached inputs. The applicable customer rate is locked at authorization,
 so crossing a boundary during streaming does not reprice settlement.

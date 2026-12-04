@@ -335,6 +335,8 @@ def snapshot_projection(*, authorization: GatewayAuthorization, snapshot: Billin
     """Sign a validated detached DTO; caller has already frozen effective prices."""
     result: dict[str, Any] = {"async_eligible": False}
     try:
+        if requested.route_type == "decide" and not settings.async_settle_decide_route:
+            return result
         require_eligible(requested)
         # Missing authority facts must not be invented from defaults or routing.
         if (runtime is None or runtime.signer is None or runtime.epoch < 1
@@ -414,6 +416,9 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
     reason, outcome, eligible_label = "error", "refused", "na"
     refused: dict[str, Any] = {"async_eligible": False}
     try:
+        if body.route_type == "decide" and not settings.async_settle_decide_route:
+            reason = "decide_route_off"
+            return refused
         if not settings.fastpath_edge_async_ticket_allows(body.workspace_id):
             reason = "workspace"
             return refused
@@ -488,11 +493,11 @@ def edge_ticket(*, body: EdgeTicketRequest, settings: Settings, runtime: Runtime
 # output and cache reads and writes at their own rates, with or without the
 # parameter. What does carry its own price stays out by its own fact,
 # whatever parameters are named: a hosted web search or an orchestration
-# call authorizes under its own route type and with a cost reservation
-# (route_type, tool_cost), a service tier besides default by service_tier,
-# and image, audio or video input by input_modalities. A name outside this
-# set is one no adapter reports today; it stays ineligible until it is
-# added here and to the edge's copy.
+# call authorizes under its own route type (route_type; the search's
+# planner call with a cost reservation besides, tool_cost), a service tier
+# besides default by service_tier, and image, audio or video input by
+# input_modalities. A name outside this set is one no adapter reports
+# today; it stays ineligible until it is added here and to the edge's copy.
 ORDINARY_PARAMETERS: frozenset[str] = frozenset({
     "temperature", "top_p", "max_tokens", "max_completion_tokens", "max_output_tokens",
     "stop", "seed", "frequency_penalty", "presence_penalty", "logit_bias",
@@ -557,14 +562,16 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
     cost branches and holds each to its fact here.
     """
     candidates = list(endpoints)
+    # Decide returns one answer; stream only describes its internal native inference.
     return Eligibility(
         typed=typed, usage_type=authorization.usage_type.value,
         authority="federated" if federated else authorization.settlement,
-        route_type=body.route_type, streamed=body.stream is True,
+        route_type=body.route_type, streamed=body.stream is True and body.route_type != "decide",
         service_tier=body.service_tier,
         app_markup=authorization.app_markup_basis_points,
         custom_markup=authorization.custom_model_markup_basis_points,
-        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points),
+        receipt_fee=max(int(body.inference_receipt), authorization.receipt_fee_basis_points,
+                        authorization.rampart_fee_basis_points or 0),
         custom_model=bool(authorization.custom_model_id),
         user_model=bool(authorization.user_provided_model_id),
         tool_cost=(
@@ -619,7 +626,10 @@ def authorize_additions(*, request: Any, body: Any, authorization: GatewayAuthor
                          settings.async_settle_enabled, settings.async_settle_shadow_workspace_ids)
             and request.headers.getlist("X-TR-Settlement-Shadow-Policy") == ["shadow-v2"]
         )
-        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or body.route_type not in {"chat.completions", "responses"}:
+        supported_route = body.route_type in {"chat.completions", "responses"} or (
+            body.route_type == "decide" and settings.async_settle_decide_route
+        )
+        if replay or has_authorize_feature_extras(body, shadow_v2=shadow_v2) or not supported_route:
             return {"async_eligible": False}
         # Recognizing the enclave's modality field must not expand the
         # text-only settlement optimization's previous eligibility boundary.

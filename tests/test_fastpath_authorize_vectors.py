@@ -29,6 +29,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from pydantic import TypeAdapter
 
@@ -68,6 +69,10 @@ SECTION_3 = {
     "policy.pilot_off", "policy.not_pilot_workspace", "policy.pilot_region", "policy.records_not_durable",
     "policy.async_settle_shadow", "policy.monitor_key", "policy.digest_not_accepted",
     "evaluate.refused", "candidates.byok", "candidates.estimated_usage", "candidates.private_proxy",
+    # A provider.max_price spelling the evaluator does not read
+    # (fastpath/internal/routingsnapshot/max_price.go).
+    "evaluate.max_price.not_object", "evaluate.max_price.option", "evaluate.max_price.type",
+    "evaluate.max_price.negative", "evaluate.max_price.exponent", "evaluate.max_price.digits",
     "owner.off", "owner.busy", "owner.invalid", "owner.failed", "owner.unreachable",
     "insert.scope_taken", "insert.failed",
     # An estimate past int64 (the fake store keeps it, where a real Spanner
@@ -103,6 +108,8 @@ DESCRIPTIVE = {
     "nested_trace", "nested_metadata", "unicode_extra", "int_near_2_63", "int_beyond_2_63", "attribution",
     "tags", "tags_empty", "whitespace", "models_list", "allow_fallbacks_spelling", "idempotency_header",
     "idempotency_body", "invocation_nonce", "defaults",
+    # A float that is a provider.max_price limit Go reads from its literal.
+    "max_price_float",
 }
 TIMING = ["total_ms", "spanner_rpcs", "key_lookup_ms", "routing_ms", "store_ms", "post_commit_ms"]
 
@@ -336,7 +343,7 @@ def test_every_section_3_reason_records_pythons_answer() -> None:
             # Composed by the edge for the shadow alone: Python's leased
             # answer recorded beside it (streams section 8.4).
             assert expect["shadow"]["status"] == 200, case["name"]
-        assert ("shadow" in expect) <= (expect["reason"] == "body.stream"), case["name"]
+        assert ("shadow" in expect) <= (expect["reason"] in {"body.stream", "key.budget_strict", "key.key_cap"}), case["name"]
     # Each cause of body.unparseable and each tags.merged_invalid has a case.
     names = {case["name"] for case in passes}
     for name in ("body.unparseable:bom", "body.unparseable:depth_129", "body.unparseable:int_4001_digits",
@@ -349,6 +356,113 @@ def test_every_section_3_reason_records_pythons_answer() -> None:
     leased = {case["expect"]["reason"] for case in passes if case["expect"]["python"]["leased"]}
     assert {"body.float", "body.tags", "body.dict_key_strip", "candidates.estimated_usage",
             "workspace.broadcast", "header.settlement_async", "body.unparseable"} <= leased
+
+
+def test_the_strict_key_cases_record_pythons_strict_path() -> None:
+    """docs/design/fast-admission-e2-strict-keys.md section 7: Python's route
+    answers a limitless strict key on its strict path, unleased, its 200
+    recorded for the edge to match byte for byte under
+    fastpath_pilot_strict_keys (Stage D disabled, the estimate held on the
+    key), with the key's tr_key_limit row as Python's world held it; and
+    402s the same key when that row is missing or mirrors a limit."""
+    cases = {case["name"]: case for case in _cases("pass")}
+    limitless = cases["pass:key.budget_strict"]
+    expect = limitless["expect"]
+    assert expect["python"] == {"leased": False, "reservation_microdollars": expect["shadow"]["reservation_microdollars"],
+                                "status": 200, "type": None}
+    shadow = expect["shadow"]
+    data = json.loads(shadow["response"])["data"]
+    assert data["stage_d"]["reason"] == "stage_d_disabled"
+    assert shadow["reservation_row"]["key_reserved_micro"] == shadow["estimate_microdollars"] > 0
+    assert limitless["key_limit_row"] == dict.fromkeys(
+        ("day_limit_micro", "limit_micro", "month_limit_micro", "week_limit_micro"))
+    no_row, mirrored = cases["pass:key.budget_strict:no_row"], cases["pass:key.budget_strict:mirror_limit"]
+    assert no_row["key_limit_row"] is None
+    assert mirrored["key_limit_row"]["limit_micro"] == 1
+    for case in (no_row, mirrored):
+        assert case["expect"]["reason"] == "key.budget_strict"
+        assert case["expect"]["python"] == {"leased": False, "status": 402, "type": "key_limit_exceeded"}
+        assert "shadow" not in case["expect"]
+    sharded = cases["pass:key.budget_strict:two_shards"]
+    assert json.loads(sharded["key"]["key_body"])["usage_shard_count"] == 2
+    assert sharded["expect"]["reason"] == "key.budget_strict"
+    assert sharded["expect"]["python"] == {"leased": False, "status": 500, "type": None}
+    assert sharded["key_limit_row"] == limitless["key_limit_row"] and "shadow" not in sharded["expect"]
+    capped = cases["pass:key.key_cap:strict"]
+    assert capped["expect"]["reason"] == "key.key_cap" and capped["key_limit_row"]["limit_micro"] == 10_000_000
+    # Only strict keys carry the row.
+    assert all(("key_limit_row" in case) == json.loads(case["key"]["key_body"])["budget_strict"]
+               for case in _cases("pass") + _cases("answer") if case["key"]["key_body"] is not None)
+
+
+def test_the_capped_key_cases_record_pythons_key_hold() -> None:
+    """docs/design/fast-admission-e2-soft-caps.md section 7: Python's route
+    answers a key with a lifetime cap on today's path, unleased, holding the
+    estimate on the key; its 200 is recorded for the edge to match byte for
+    byte under fastpath_pilot_soft_caps, with the key's tr_key_limit rows as
+    Python's world held them before the request. The room those rows leave is
+    what Python's own reserve statement reads: the cases either side of one
+    hold answer 200 and 402."""
+    cases = {case["name"]: case for case in _cases("pass") if case["name"].startswith("pass:key.key_cap")}
+    assert len(cases) == 16
+    capped = {name: case for name, case in cases.items() if name != "pass:key.key_cap:strict"}
+    for name, case in capped.items():
+        expect, rows = case["expect"], case["key_cap_rows"]
+        assert expect["reason"] == "key.key_cap", name
+        key = json.loads(case["key"]["key_body"])
+        assert key["limit_microdollars"] == 10_000_000 and not key["budget_strict"], name
+        assert [row["shard"] for row in rows] == list(range(len(rows))), name
+        python = expect["python"]
+        assert not python["leased"], name
+        if python["status"] != 200:
+            assert python == {"leased": False, "status": 402, "type": "key_limit_exceeded"}, name
+            assert "shadow" not in expect, name
+            continue
+        shadow = expect["shadow"]
+        estimate = shadow["estimate_microdollars"]
+        assert estimate == 2_640, name
+        reservation = shadow["reservation_row"]
+        # Python's hold on the key is the estimate, on the row it reserved
+        # from; none where that row carries no limit.
+        held = reservation["key_reserved_micro"]
+        row = rows[reservation["key_shard"]]
+        assert held == (0 if row["limit_micro"] is None else estimate), name
+        if held:
+            room = row["limit_micro"] - row["usage"] - (row["byok_usage"] if row["include_byok"] else 0) - row["reserved"]
+            assert room >= estimate, name
+    # Each side of one hold, and of ten.
+    def room(name: str) -> int:
+        row = capped[name]["key_cap_rows"][0]
+        return int(row["limit_micro"] - row["usage"] - row["reserved"])
+
+    assert room("pass:key.key_cap:one_hold") == 2_640 and capped["pass:key.key_cap:one_hold"]["expect"]["python"]["status"] == 200
+    assert room("pass:key.key_cap:under_one_hold") == 2_639
+    assert capped["pass:key.key_cap:under_one_hold"]["expect"]["python"]["status"] == 402
+    assert room("pass:key.key_cap:ten_holds") == 26_400 and room("pass:key.key_cap:under_ten_holds") == 26_399
+    assert room("pass:key.key_cap:held") == 26_399 and capped["pass:key.key_cap:held"]["key_cap_rows"][0]["reserved"] > 0
+    # No row is Python's KEY_MISSING, a 402 of the same type.
+    assert capped["pass:key.key_cap:no_row"]["key_cap_rows"] == []
+    assert capped["pass:key.key_cap:no_row"]["expect"]["python"]["status"] == 402
+    # BYOK usage counts only when the row says so.
+    assert capped["pass:key.key_cap:byok_counted"]["key_cap_rows"][0]["include_byok"] is True
+    excluded = capped["pass:key.key_cap:byok_excluded"]["key_cap_rows"][0]
+    assert excluded["include_byok"] is False and excluded["byok_usage"] > excluded["limit_micro"]
+    # Two shards: the store's own partition of the cap, and Python finds
+    # room on the other row when one is spent.
+    two = capped["pass:key.key_cap:two_shards"]["key_cap_rows"]
+    assert [row["limit_micro"] for row in two] == [5_000_000, 5_000_000]
+    spent = capped["pass:key.key_cap:two_shards:one_spent"]
+    assert spent["key_cap_rows"][0]["usage"] == 5_000_000
+    assert spent["expect"]["shadow"]["reservation_row"]["key_shard"] == 1
+    # Windows ride on the same rows.
+    assert capped["pass:key.key_cap:windows"]["key_cap_rows"][0]["day_limit_micro"] == 5_000_000
+    # Only capped keys that are not strict carry the rows.
+    for case in _cases("pass") + _cases("answer"):
+        if case["key"]["key_body"] is None:
+            continue
+        key = json.loads(case["key"]["key_body"])
+        soft_capped = key.get("limit_microdollars") is not None and not key.get("budget_strict")
+        assert ("key_cap_rows" in case) == soft_capped, case["name"]
 
 
 def test_affinity_cases_record_pythons_cold_and_warm_orders() -> None:
@@ -774,7 +888,7 @@ def test_every_async_case_has_the_shape_its_name_claims() -> None:
         else:
             assert _shape(python["response"]) == claimed, name
     assert seen["B"] >= 10 and seen["A"] >= 12 and seen["none"] >= 8, seen
-    assert edge_ticketed == 5 and seen["C"] == 5 + edge_ticketed, seen
+    assert edge_ticketed == 8 and seen["C"] == 5 + edge_ticketed, seen
     assert seen["affinity.warm_A.cold_B"] == 1, seen
 
 
@@ -914,7 +1028,7 @@ def test_the_async_header_carries_pythons_sets_snapshot_and_policy() -> None:
             assert case["expect"]["outcome"] == "answer" and case["expect"]["async_shape"] in ("A", "B"), name
             data = json.loads(case["expect"]["response"])["data"]
             assert data["async_eligible"] is False, name
-    assert named == 1 and other == 3 and excluded == 4 and ticketed == 5 and leased == 11
+    assert named == 1 and other == 3 and excluded == 4 and ticketed == 8 and leased == 11
     # The edge's async switch off is a pass with Python's admission-off answer.
     (off,) = [case for case in vectors["cases"] if case["expect"].get("reason") == "async.off"
               and ":leased" not in case["name"]]
@@ -1056,6 +1170,36 @@ def test_a_billing_valid_false_case_names_a_candidate_the_snapshot_refuses() -> 
         assert [_epoch(endpoints[i], case["at_us"])["billing_valid"] for i in ids].count(False) == 1, case["name"]
 
 
+def test_an_eligible_ticket_carries_the_requests_nonce() -> None:
+    """The enclave binds async settlement only when the 200's invocation_nonce
+    is the ticket's own claim. Python writes that member right after
+    idempotent_replay when async_eligible is true, and leaves it out of a
+    fresh answer otherwise: every ticketed golden is held to that, and the
+    eligible ones exist, fresh, read back and for a stream."""
+    eligible: list[str] = []
+    for case in _load(ASYNC_CASES)["cases"]:
+        expect = case["expect"]
+        if expect.get("async_shape") != "C" or expect["outcome"] != "answer":
+            continue
+        data = json.loads(expect["response"])["data"]
+        sent = json.loads(case["request"]["body"]).get("invocation_nonce")
+        assert sent, case["name"]
+        assert data["idempotent_replay"] is False, case["name"]
+        ticket = json.loads(base64.urlsafe_b64decode(data["settlement_ticket"].split(".")[1] + "=="))
+        assert ticket["invocation_nonce"] == sent and ticket["async_eligible"] is data["async_eligible"], case["name"]
+        members = list(data)
+        if data["async_eligible"]:
+            eligible.append(case["name"])
+            assert data["invocation_nonce"] == sent, case["name"]
+            assert members.index("invocation_nonce") == members.index("idempotent_replay") + 1, case["name"]
+            assert members.index("invocation_nonce") + 1 == members.index(
+                "additional_cost_reservation_microdollars"), case["name"]
+        else:
+            assert "invocation_nonce" not in data, case["name"]
+    assert eligible == ["answer:async.C:edge_tickets:eligible", "answer:async.C:edge_tickets:eligible:read_back",
+                        "answer:async.C:edge_tickets:eligible:stream"]
+
+
 def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     """Streams section 8.5.1: outside admission, Python's async members to an
     async-v1 stream are the same request's without stream (body.stream is
@@ -1064,7 +1208,7 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     by_name = {case["name"]: case for case in _load(ASYNC_CASES)["cases"]}
     plain = json.loads(by_name["answer:async.B:single:openai/gpt-4.1"]["expect"]["response"])["data"]
     streamed_bodies = [case for case in by_name.values() if json.loads(case["request"]["body"]).get("stream") is True]
-    assert len(streamed_bodies) == 14
+    assert len(streamed_bodies) == 15
     # And for a leased answer's stream (G15 "Leased answers"): Python's
     # leased answer to it in a workspace admission covers is the same.
     for name in ("answer:async.B:stream", "pass:body.stream:async.B:member_absent", "answer:async.B:leased:stream",
@@ -1095,3 +1239,53 @@ def test_an_async_stream_carries_the_same_members_as_without_stream() -> None:
     assert member_absent["python"]["leased"] and member_absent["shadow"]["status"] == 200
     shadow_row = json.loads(member_absent["shadow"]["authorization_row"]["payload"])
     assert shadow_row["heartbeat_seq"] == 0 and "billing_snapshot" not in shadow_row
+
+
+def test_hosted_decide_vectors_are_the_real_app_answers():
+    target = ROOT / "fastpath/testdata/authorize_hosted_decide_v1.json"
+    result = subprocess.run(  # noqa: S603 - fixed local generator
+        [sys.executable, str(GENERATOR), "--print", "hosted"],
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")}, cwd=ROOT,
+        capture_output=True, timeout=900, check=False,
+    )
+    assert result.returncode == 0, "hosted generator failed"
+    assert target.read_bytes() == result.stdout, "hosted vectors are stale"
+    cases = {case["name"]: case for case in json.loads(result.stdout)["cases"]}
+    for name, case in cases.items():
+        if case["expect"]["outcome"] == "answer":
+            response = json.loads(case["expect"]["response"])["data"]
+            assert response["stage_d"]["eligible"] is False
+            if "settlement_ticket" in response:
+                from trusted_router.detached_jws import b64decode
+                claims = json.loads(b64decode(response["settlement_ticket"].split(".")[1]))
+                assert claims["route_type"] == "decide" and claims["streamed"] is False
+        if ":A:" in name:
+            assert case["expect"]["async_shape"] == "A"
+    for name in ("pass:hosted:stream", "pass:native:stream"):
+        assert cases[name]["expect"]["python"]["async_shape"] == "B"
+
+
+@pytest.mark.parametrize(
+    "golden", sorted(path.name for path in (ROOT / "fastpath/testdata").glob("*.json")),
+)
+def test_no_golden_spells_a_schema_change_carrier(golden):
+    """Every generated golden, not only the hosted one: any of them can hold a
+    ticket or digest whose text spells a token of the carrier scan by chance."""
+    from tests.conformance.spanner_schema_source import ddl_transport_matches
+
+    text = (ROOT / "fastpath/testdata" / golden).read_text()
+    spelled = [text.count("\n", 0, match.start()) + 1 for match in ddl_transport_matches(text)]
+    assert not spelled, (
+        f"lines {spelled} of fastpath/testdata/{golden} spell a carrier token inside generated "
+        "text: change an input of that case in its generator and regenerate"
+    )
+
+
+def test_hosted_decide_nonce_passes_record_python_shapes():
+    cases = {c["name"]: c for c in json.loads(
+        (ROOT / "fastpath/testdata/authorize_hosted_decide_v1.json").read_text())["cases"]}
+    for suffix, shape in (("absent", "A"), ("invalid", "A"), ("out_of_region", "B")):
+        expect = cases[f"pass:hosted:nonce_{suffix}"]["expect"]
+        assert expect["outcome"] == "pass"
+        assert expect["reason"] == "compose.refused"
+        assert expect["python"]["async_shape"] == shape

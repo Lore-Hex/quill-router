@@ -3,12 +3,25 @@ name: CI
 on:
   push:
     branches: [main]
+  # No `labeled` trigger: with cancel-in-progress below, adding any label
+  # would cancel the pull request's run and start another. The scope job
+  # reads the ci:full label when it runs; to force the complete matrix on an
+  # open pull request, add the label, then push or re-run every job of its
+  # latest run (`gh run rerun <run-id>`, without --failed, so the scope job
+  # runs again and reads the labels afresh).
   pull_request:
     branches: [main]
   # Bot-authored pricing branches use GITHUB_TOKEN, so GitHub suppresses their
   # normal push-triggered workflows. refresh-prices.yml dispatches CI for the
-  # generated branch before advancing protected main with the checked SHA.
-  workflow_dispatch: {}
+  # generated branch before advancing protected main with the checked SHA,
+  # with scope=paths. A dispatch without it runs the complete matrix.
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "full runs every job; paths skips a path-scoped job none of whose inputs changed"
+        type: choice
+        options: [full, paths]
+        default: full
 
 # One CI run per branch or pull request: a newer push cancels the run of the
 # commit it supersedes. Without this, 2026-10-20's push cadence left 60 queued
@@ -21,13 +34,14 @@ on:
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'head' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  queue: ${{ github.ref == 'refs/heads/main' && 'max' || 'single' }}
 
 # Independent jobs instead of one serial pipeline: wall time becomes the
 # slowest job, not the sum. deploy.yml's gate and refresh-prices.yml's
-# publication gate poll this WORKFLOW RUN's conclusion for the SHA. GitHub
+# publication gate require this WORKFLOW RUN's conclusion for the SHA. GitHub
 # concludes a run success when every job succeeded OR was skipped, so the
 # `ci` summary job at the end re-derives the conclusion from each job's
-# result and accepts a skipped job only in the one case below.
+# result and accepts a skipped job only in the two cases below.
 #
 # Path-aware selection. The hourly price refresh commits catalog data files
 # only (scripts/ci/commit_scope.py lists them) and gates publication on this
@@ -38,8 +52,7 @@ concurrency:
 # commit by its changed paths against the commit before it. Jobs that read
 # the catalog data run on every commit: lint's history check, the production
 # import, the default-clock suite and the browser smoke, with the post-cutover
-# suite on every event but a push to main (see test-post-cutover). The others
-# carry (proofs with a push skip before it)
+# suite whenever data changes (see below). The others carry
 #   if: needs.scope.outputs.data_only != 'true'
 # and skip only when EVERY changed path is catalog data AND the base commit
 # has a completed ci.yml run that concluded success. That second condition is
@@ -49,27 +62,61 @@ concurrency:
 # unchanged here. Without that check a data-only commit on top of an
 # unvalidated base (a base whose run is still running or failed, or a force
 # push whose old tip differs from the new one only in data) would inherit
-# code no run checked. A base validated by a push run was validated on the
-# default clock alone and without the model checks, since a push runs
-# neither post-cutover suite nor proofs.
-# An empty comparison, a missing base commit or an unvalidated base runs the
-# complete matrix; a failed classification fails `scope`, which the summary
-# job turns into a failed run. tests/test_ci_workflow.py holds the two job
-# lists to the workflow text and tests/test_ci_scope_step.py drives this step
-# against local repositories and a fake gh.
+# code no run checked.
+# One exception keeps the price refresh fast without weakening that: a
+# scope=paths dispatch (the refresh's publication gate) whose base's own push
+# run is still running takes the skips, and the base-ci job then waits for
+# that run to conclude success; the summary job fails the run unless it did.
+# The refresh carries its snapshot onto main commits merged minutes earlier,
+# and the complete matrix (45-60 minutes, against 13-16 data-only) lost the
+# race with main's next merge (2026-11-20).
+# An empty comparison, a missing base commit or an unvalidated base takes no
+# data-only skip; a failed classification fails `scope`, which the summary
+# job turns into a failed run.
+#
+# Path-scoped jobs. The heavy jobs that read a known part of the tree (the
+# TLA+ model checks, the proof oracle, the post-cutover suite, the heavy test
+# lane and the three fast path jobs) also carry
+#   needs.scope.outputs.<flag> != 'false'
+# and run, on every event, only when a file their flag names changed
+# (commit_scope.py's docstring lists each flag's files and why): for a pull
+# request, since its base; for a push or a dispatch, since the newest
+# ancestor-or-self of the base whose own ci.yml run concluded success. There
+# is no scheduled run: a push to main applies the same rules as a pull
+# request (except the post-cutover suite, which runs on pull requests and
+# dispatches only), so a combination of two green pull requests that breaks a job is
+# caught by the push that makes it, and because a push compares with the
+# newest passing commit, a job a red commit failed runs again on every later
+# push until it passes. A dispatch without scope=paths, a pull request
+# labeled ci:full, a change to this file or scripts/ci/, and anything the
+# scope job cannot classify run the complete matrix. tests/test_ci_workflow.py
+# holds the job lists to the workflow text and tests/test_ci_scope_step.py
+# drives this step against local repositories and a fake gh.
 jobs:
   scope:
-    runs-on: ubuntu-24.04
+    # GitHub-hosted Ubuntu 24.04; the group allows only this workflow on main.
+    runs-on: &short-runner ${{ github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && 'tr-ci-short' || 'ubuntu-24.04' }}
     permissions:
       contents: read
-      actions: read   # the base commit's ci.yml runs
+      actions: read         # the ci.yml runs of the base and of its ancestors
+      pull-requests: read   # the pull request's labels, read when the job runs
     outputs:
       data_only: ${{ steps.scope.outputs.data_only }}
+      base: ${{ steps.scope.outputs.base }}
+      base_pending: ${{ steps.scope.outputs.base_pending }}
+      run_fastpath: ${{ steps.scope.outputs.run_fastpath }}
+      run_heavy: ${{ steps.scope.outputs.run_heavy }}
+      run_post_cutover: ${{ steps.scope.outputs.run_post_cutover }}
+      post_cutover_tests: ${{ steps.scope.outputs.post_cutover_tests }}
+      run_proof_oracle: ${{ steps.scope.outputs.run_proof_oracle }}
+      run_proofs: ${{ steps.scope.outputs.run_proofs }}
     env:
       GH_TOKEN: ${{ github.token }}
       EVENT_NAME: ${{ github.event_name }}
       PUSH_BEFORE: ${{ github.event.before }}
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      DISPATCH_SCOPE: ${{ inputs.scope }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Classify the commit by its changed paths
@@ -87,10 +134,28 @@ jobs:
         # full matrix.
         # --raw: the classifier sees modes and status, so a symlink, a
         # submodule or an executable at a data path is not data either.
-        # The base counts as validated only through a completed, successful
+        # A commit counts as validated only through a completed, successful
         # run of this workflow on exactly that commit, from a push or a
         # dispatch (a pull_request run checks a merge commit, not the base's
         # own tree).
+        #
+        # The path-scoped jobs compare the head with REF. A pull request's
+        # REF is its base: what it skips, it did not change, and nothing
+        # ships from its run. A push or dispatch (whose run deploy.yml's gate,
+        # the fast path release and the price refresh act on) takes the
+        # newest commit whose own tree was validated: the base when it was,
+        # otherwise the newest of the ten latest validated commits that is an
+        # ancestor of the base. Its validation says every job that its run
+        # ran passed and every job it skipped had inputs equal to a commit
+        # validated before it, so a job whose inputs are equal at REF and here
+        # would pass here. A base still running, or red, widens the comparison
+        # to REF: a job a red commit failed runs on every later push until a
+        # run passes it, and its red holds every later deploy. The -U0 patch
+        # outside src/ gives the post-cutover rule the changed lines to read
+        # (it runs for any change under src/): --text shows a file a
+        # .gitattributes marks binary, and --no-ext-diff and --no-textconv
+        # keep a configured driver from rewriting what it shows. A file the
+        # patch still shows no lines for runs the suite.
         run: |
           set -euo pipefail
           head="${GITHUB_SHA}"
@@ -101,37 +166,157 @@ jobs:
               base=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${head}" \
                 --jq '.merge_base_commit.sha // empty' || true) ;;
           esac
+          # Why every path-scoped job runs; empty while the paths decide.
+          full=""
+          if [ "${EVENT_NAME}" = workflow_dispatch ] && [ "${DISPATCH_SCOPE}" != paths ]; then
+            full="a dispatch runs the complete matrix unless it asks for scope=paths"
+          elif [ "${EVENT_NAME}" = pull_request ]; then
+            # The labels as they are now, not as the event recorded them: a
+            # re-run keeps the original event, and the label is often added
+            # after it. Labels that cannot be read run the complete matrix.
+            if ! labels=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels?per_page=100" \
+                --jq '.[].name'); then
+              full="the pull request's labels could not be read"
+            elif grep -qxF 'ci:full' <<< "${labels}"; then
+              full="the pull request is labeled ci:full"
+            fi
+          fi
           data_only=false
-          if [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ]; then
+          base_validated=false
+          base_pending=false
+          if [ -n "${full}" ]; then
+            echo "::notice title=CI scope::${full}; running the complete matrix"
+          elif [ -z "${base}" ] || [ "${base}" = "0000000000000000000000000000000000000000" ]; then
             echo "::notice title=CI scope::no base commit to compare against; running the complete matrix"
+            full="no base commit"
           elif [ "${base}" = "${head}" ]; then
             echo "::notice title=CI scope::${head} is its own base; running the complete matrix"
+            full="the head is its own base"
           elif ! git fetch -q --depth=1 origin "${base}"; then
             echo "::notice title=CI scope::base ${base} is not fetchable; running the complete matrix"
+            full="the base is not fetchable"
           else
             git -c core.quotePath=true diff --no-renames --raw "${base}" "${head}" > changed-paths.txt
             echo "changed paths (${base}..${head}):"
             sed 's/^/  /' changed-paths.txt
+            validated=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${base}&per_page=100" \
+              --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch"))] | length' \
+              || echo 0)
+            if [ "${validated:-0}" -gt 0 ]; then
+              base_validated=true
+            fi
             if [ "$(python3 scripts/ci/commit_scope.py classify < changed-paths.txt)" = "true" ]; then
-              validated=$(gh api \
-                "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${base}&per_page=100" \
-                --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch"))] | length' \
-                || echo 0)
-              if [ "${validated:-0}" -gt 0 ]; then
+              # A price refresh dispatch (scope=paths) usually sits on a main
+              # commit merged minutes earlier, whose own push run is still
+              # going. Without its success the data-only skips did not apply
+              # and the snapshot ran the complete path-scoped matrix: 45-60
+              # minutes instead of 13-16, which lost the race with main's next
+              # merge on busy days (2026-11-20). Such a run now takes the skips
+              # and the base-ci job waits for the base's push run to conclude
+              # success: the run concludes success only once the induction
+              # holds, the same guarantee as a base validated in advance.
+              running=0
+              if [ "${base_validated}" != true ] && [ "${EVENT_NAME}" = workflow_dispatch ]; then
+                running=$(gh api \
+                  "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${base}&per_page=100" \
+                  --jq '[.workflow_runs[] | select(.status != "completed" and .event == "push")] | length' \
+                  || echo 0)
+              fi
+              if [ "${base_validated}" = true ]; then
                 data_only=true
+              elif [ "${running:-0}" -gt 0 ]; then
+                data_only=true
+                base_pending=true
+                echo "::notice title=CI scope::only catalog data changed and base ${base}'s own push run is still running; the data-only skips apply and base-ci requires that run to succeed"
               else
-                echo "::notice title=CI scope::only catalog data changed, but base ${base} has no successful ci.yml run; running the complete matrix"
+                echo "::notice title=CI scope::only catalog data changed, but base ${base} has no successful ci.yml run; the data-only skips do not apply"
               fi
             fi
           fi
           echo "data_only=${data_only}"
           echo "data_only=${data_only}" >> "$GITHUB_OUTPUT"
+          echo "base_pending=${base_pending}" >> "$GITHUB_OUTPUT"
+          echo "base=${base}" >> "$GITHUB_OUTPUT"
+          ref=""
+          if [ -z "${full}" ]; then
+            if [ "${EVENT_NAME}" = pull_request ] || [ "${base_validated}" = true ] || [ "${base_pending}" = true ]; then
+              ref="${base}"
+            else
+              candidates=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?status=success&per_page=50" \
+                --jq '[.workflow_runs[] | select(.status == "completed" and .conclusion == "success" and (.event == "push" or .event == "workflow_dispatch")) | .head_sha] | .[:10] | .[]' \
+                || true)
+              while read -r candidate; do
+                [ -n "${candidate}" ] || continue
+                relation=$(gh api "repos/${GITHUB_REPOSITORY}/compare/${candidate}...${base}" --jq '.status' || true)
+                if [ "${relation}" = ahead ] || [ "${relation}" = identical ]; then
+                  ref="${candidate}"
+                  break
+                fi
+              done <<< "${candidates}"
+              if [ -z "${ref}" ]; then
+                full="no recent successful ci.yml run is on an ancestor of base ${base}"
+              elif ! git fetch -q --depth=1 origin "${ref}"; then
+                full="${ref} is not fetchable"
+              else
+                echo "::notice title=CI scope::base ${base} has no successful ci.yml run; the path-scoped jobs compare with ${ref}, its newest ancestor that has one"
+              fi
+            fi
+          fi
+          if [ -n "${full}" ]; then
+            echo "::notice title=CI scope::${full}; every path-scoped job runs"
+            python3 scripts/ci/commit_scope.py jobs --full < /dev/null | tee -a "$GITHUB_OUTPUT"
+          else
+            git -c core.quotePath=true diff --no-renames --raw "${ref}" "${head}" > scoped-paths.txt
+            git -c core.quotePath=true diff --no-renames --no-color --text --no-ext-diff --no-textconv \
+              -U0 "${ref}" "${head}" -- . ':(exclude)src' > scoped-lines.patch
+            echo "paths that decide the path-scoped jobs (${ref}..${head}):"
+            sed 's/^/  /' scoped-paths.txt
+            python3 scripts/ci/commit_scope.py jobs --event "${EVENT_NAME}" --lines scoped-lines.patch \
+              < scoped-paths.txt | tee -a "$GITHUB_OUTPUT"
+          fi
+
+  base-ci:
+    # Runs only when the scope job took the data-only skips over a base whose
+    # own push run was still running (a price refresh dispatch, scope=paths).
+    # Succeeds once that run concludes success; fails if every push or
+    # dispatch run of the base concluded otherwise, or after 75 minutes. The
+    # summary job accepts its skip only when the scope job did not rely on it.
+    needs: scope
+    if: needs.scope.outputs.base_pending == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BASE: ${{ needs.scope.outputs.base }}
+    steps:
+      - name: Wait for the base commit's own ci.yml run to succeed
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 300); do
+            runs=$(gh api \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${BASE}&per_page=100" \
+              --jq '[.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | {status, conclusion}]')
+            if jq -e 'any(.[]; .status == "completed" and .conclusion == "success")' <<<"${runs}" >/dev/null; then
+              echo "base ${BASE} has a successful ci.yml run"
+              exit 0
+            fi
+            if jq -e 'all(.[]; .status == "completed")' <<<"${runs}" >/dev/null; then
+              echo "::error title=Base CI::no ci.yml run of base ${BASE} concluded success; the data-only skips are not justified"
+              exit 1
+            fi
+            sleep 15
+          done
+          echo "::error title=Base CI::base ${BASE}'s ci.yml run did not conclude within 75 minutes"
+          exit 1
 
   lint:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Ruff
@@ -158,7 +343,7 @@ jobs:
           - 9020:9020
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Wait for the Spanner emulator (fail if unavailable)
@@ -228,6 +413,8 @@ jobs:
         run: |
           npx tsc
           git diff --exit-code -- src/trusted_router/static/dashboard.js src/trusted_router/static/token-index.js
+      - name: Verify vendored chat assets against the npm lockfile
+        run: node scripts/vendor-chat.mjs --check
       - name: ESLint
         run: npx eslint frontend/src
       - name: Stylelint
@@ -237,7 +424,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync production dependencies only
         run: uv sync --frozen --no-dev
       - name: Import the production application
@@ -290,9 +477,9 @@ jobs:
         # are four to five times the estimates. These are estimates, not
         # timeout bounds, and exclude queue delay.
         # Oct 27: 6,271 IDs were missing weights. Profile at least three green
-        # runs, keeping coverage and post-cutover timings separate (a push to
-        # main runs no post-cutover shard: take those from pull request runs
-        # or post-cutover-daily.yml's):
+        # runs, keeping coverage and post-cutover timings separate (take
+        # post-cutover timings from a run that ran its shards, or from
+        # post-cutover-daily.yml's, run by hand):
         #   gh run download <run> -p 'durations-*' -D /tmp/ci-durations/<run>
         #   uv run python scripts/ci/merge_shard_durations.py /tmp/ci-durations .test_durations /tmp/default.json --profile default
         # Repeat with --profile post-cutover; review both profiles before commit.
@@ -307,6 +494,14 @@ jobs:
     env:
       TEST_SHARDS: "8"
       TR_CONFORMANCE_POSTGRES_DSN: postgresql://postgres:tr@localhost:5432/postgres
+      # The same throwaway service superuser (its POSTGRES_PASSWORD below),
+      # for the tests that need their own databases and cluster-wide roles:
+      # the delivery verifier's scope proofs and the activity repair check.
+      # Each makes a database of its own and removes it afterwards. The role
+      # tests serialize on an advisory lock, remove tr_scope_other after each
+      # test and leave only tr_verifier, a role without a password that no
+      # other test uses.
+      TR_TEST_POSTGRES_SUPERUSER_DSN: postgresql://postgres:tr@localhost:5432/postgres
       # Spanner's PostgreSQL dialect, via PGAdapter + the Spanner emulator.
       # Needs no GCP credentials, so it runs on every PR like any other
       # service container.
@@ -339,7 +534,7 @@ jobs:
           - 5434:5432
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Check out enclave source for the mandatory Sentry guard
@@ -366,6 +561,14 @@ jobs:
       # concurrent schema changes -- measured 14 setup errors under plain -n 4,
       # 53/53 with grouping. Per-test id namespacing makes the shared DATABASE
       # order-independent; grouping is what serializes the DDL.
+      - name: Leave the heavy lane's files to test-heavy
+        # One line of --ignore=<path> arguments (commit_scope.py lists only
+        # paths of [A-Za-z0-9_./-]); the suite step reads it from the
+        # environment, as the post-cutover suite reads its selection.
+        run: |
+          set -euo pipefail
+          ignored=$(python3 scripts/ci/commit_scope.py heavy-tests --ignore)
+          echo "HEAVY_IGNORE=${ignored}" >> "$GITHUB_ENV"
       - name: Copy split weights for this shard
         # --durations-path is both the split input and the recording output.
         run: cp .test_durations durations-${{ matrix.shard }}.json
@@ -392,20 +595,44 @@ jobs:
         # collected per shard with NO fail-under: a shard sees only its own
         # slice, so enforcing 70% there would fail on a perfectly covered
         # suite. The `coverage` job below combines them and enforces once.
+        #
+        # ${HEAVY_IGNORE}: the heavy lane's files, which test-heavy runs. An
+        # ignored file is never collected, so the split weighs only what
+        # these shards run, and the two jobs partition the suite.
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m "not provider_health and not proof_oracle"
+          ${HEAVY_IGNORE}
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
           --cov=trusted_router --cov-report=
+      # Split weights for later runs (merge_shard_durations.py), advisory: a
+      # failed upload (the artifact service timing out) must not fail the
+      # shard or skip the coverage stash after it, which would fail the
+      # coverage job and block a release whose tests all passed.
       - name: Upload this shard's durations
         if: always()
+        continue-on-error: true
+        timeout-minutes: 5
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: durations-default-${{ matrix.shard }}
           path: durations-${{ matrix.shard }}.json
           retention-days: 7
+      # The shard's failed test IDs (scripts/ci/failure_record.py, loaded by
+      # tests/conftest.py in GitHub Actions), for the coverage job's report
+      # only shadow comparison. Whatever the outcome; it can never fail the job.
+      - name: Upload this shard's failed tests
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-failures-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-failures/failures.json
+          retention-days: 1
+          if-no-files-found: ignore
       - name: Stash this shard's coverage
         # Renamed off the dotfile before upload. `.coverage` is hidden, and
         # upload-artifact only stopped skipping hidden files behind an opt-in
@@ -417,6 +644,95 @@ jobs:
         with:
           name: coverage-${{ matrix.shard }}
           path: coverage-${{ matrix.shard }}.dat
+          retention-days: 1
+
+  # The heavy lane: the default suite's slowest test files (commit_scope.py's
+  # HEAVY_TESTS, 28% of its recorded weight), which the `test` shards ignore.
+  # Path-scoped (run_heavy): it runs, on every event, when a change can reach
+  # them (any file under src/; anything their imports, string-named modules
+  # and named paths reach from them and tests/conftest.py; a test fixture;
+  # their split weights; the Python toolchain: commit_scope.py's docstring
+  # has the rule), and skips otherwise, which in the last 100 merged pull
+  # requests was about half of them. Optional, like proof-oracle:
+  # not a required check, but the CI summary needs it, so a red lane fails
+  # the run and a skip passes only when the scope job set run_heavy=false.
+  # Its coverage joins the `coverage` job's when it runs.
+  #
+  # No service containers and no enclave source: none of these files reads a
+  # database DSN, TR_ENCLAVE_SOURCE_ROOT or TEST_SHARDS. The same checkout,
+  # markers, xdist grouping (gate_window's xdist_group) and split weights
+  # (.test_durations) as `test`, so each test runs as it did there.
+  test-heavy:
+    needs: scope
+    if: needs.scope.outputs.run_heavy != 'false'
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        # Three shards each carry about as much recorded weight as one of the
+        # eight `test` shards after the move, so the lane is not the slowest
+        # job of a run that runs it.
+        shard: [1, 2, 3]
+    runs-on: ubuntu-24.04
+    env:
+      TEST_SHARDS: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Sync
+        run: uv sync --frozen
+      - name: Select the heavy lane's files
+        # One line of paths (commit_scope.py lists only [A-Za-z0-9_./-]);
+        # it fails rather than print nothing, which would run the whole suite.
+        run: |
+          set -euo pipefail
+          files=$(python3 scripts/ci/commit_scope.py heavy-tests --files)
+          echo "HEAVY_FILES=${files}" >> "$GITHUB_ENV"
+      - name: Copy split weights for this shard
+        # --durations-path is both the split input and the recording output.
+        run: cp .test_durations durations-${{ matrix.shard }}.json
+      - name: Heavy lane tests and coverage
+        run: >-
+          uv run pytest -q -n 4 --dist loadgroup
+          -m "not provider_health and not proof_oracle"
+          --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
+          --splitting-algorithm least_duration
+          --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
+          --cov=trusted_router --cov-report=
+          ${HEAVY_FILES}
+      - name: Upload this shard's durations
+        # Named under durations-default-*, so merge_shard_durations.py's
+        # default profile reads the lane with the eight shards. Advisory, as
+        # the shards' upload: it cannot fail the lane or skip the coverage
+        # stash.
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: durations-default-heavy-${{ matrix.shard }}
+          path: durations-${{ matrix.shard }}.json
+          retention-days: 7
+      # The lane's failed test IDs (scripts/ci/failure_record.py), for the
+      # coverage job's report-only shadow comparison, which counts them
+      # against this job's result. Whatever the outcome; it can never fail
+      # the job.
+      - name: Upload this shard's failed tests
+        if: always()
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-failures-heavy-${{ matrix.shard }}
+          path: ${{ runner.temp }}/test-failures/failures.json
+          retention-days: 1
+          if-no-files-found: ignore
+      - name: Stash this shard's coverage
+        run: mv .coverage coverage-heavy-${{ matrix.shard }}.dat
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: coverage-heavy-${{ matrix.shard }}
+          path: coverage-heavy-${{ matrix.shard }}.dat
           retention-days: 1
 
   coverage:
@@ -435,12 +751,37 @@ jobs:
     # job queued after superseding PR runs, blocking the replacement's CI.
     # The floor measures the code's coverage; a data-only commit changes no
     # code and skips it (its shards still ran and still gate the run).
-    needs: [test, scope]
+    #
+    # The heavy lane (test-heavy) holds part of the suite. When it ran, its
+    # shards' coverage is combined with the eight and must all be there; a
+    # lane that failed fails this job like a failed shard. When it skipped
+    # (run_heavy=false, which the CI summary holds it to), the floor is
+    # measured on the eight alone. That is a lower bound of the suite's
+    # coverage (the lane only adds lines), so a pass is a true pass and the
+    # floor cannot pass on lines nobody ran; it fails spuriously only if the
+    # eight alone fall under 70% while the lane would lift them over. On
+    # 2026-11-17 the eight alone covered 89% (run 44174820655) and all eleven
+    # 91% (run 44179448721), as main's eight did before the lane. A pull
+    # request that lands there is labeled ci:full, which runs the lane and
+    # counts it.
+    needs: [test, test-heavy, scope]
     if: ${{ !cancelled() && needs.scope.outputs.data_only != 'true' }}
-    runs-on: ubuntu-24.04
+    runs-on: *short-runner
+    env:
+      # The two shard counts the floor expects: ci.yml's test and test-heavy
+      # matrices (tests/test_ci_workflow.py holds them equal).
+      TEST_SHARDS: "8"
+      HEAVY_SHARDS: "3"
+    # The shadow test selection reads the per-test footprint map (an artifact
+    # of the "Test map" workflow's runs) and the pull request's labels; its
+    # comparison reads the test shards' failure records (this run's artifacts).
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Collect every shard's coverage
@@ -448,6 +789,54 @@ jobs:
         with:
           pattern: coverage-*
           path: shards
+      # Shadow test selection (scripts/ci/testmap.py): which tests this pull
+      # request's diff can reach, from the newest per-test footprint map at or
+      # before its base, and which of this run's failures it would have
+      # missed. Report only: nothing reads it to decide what runs, the test
+      # job ran every shard, and neither step can fail the job. Here rather
+      # than in the scope job, which every path-scoped job waits on. Before
+      # the floor, which exits on a failed shard.
+      - name: Shadow test selection (report only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: >-
+          python3 scripts/ci/testmap.py shadow --base "${PR_BASE_SHA}" --head "${GITHUB_SHA}"
+          --pr "${PR_NUMBER}" --out selection.json.gz
+      # Every test shard's failure record. A missing one (a cancelled or
+      # timed-out shard) makes the comparison say "unavailable", not zero.
+      - name: Collect every shard's failed tests
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: test-failures-*
+          path: test-failures
+      - name: Failures outside the shadow selection (report only)
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        # The heavy lane's records (test-failures-heavy-*) count against its
+        # own result: a skipped lane failed nothing.
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          HEAVY_RESULT: ${{ needs.test-heavy.result }}
+        run: python3 scripts/ci/testmap.py compare --selection selection.json.gz --failures test-failures
+      - name: Upload the shadow test selection
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: test-selection
+          path: selection.json.gz
+          retention-days: 7
+          if-no-files-found: ignore
       - name: Combine and enforce the floor
         run: |
           set -euo pipefail
@@ -456,16 +845,31 @@ jobs:
             echo "a measurement of this commit"
             exit 1
           fi
+          case "${{ needs.test-heavy.result }}" in
+            success) heavy="${HEAVY_SHARDS}" ;;
+            skipped) heavy=0 ;;
+            *)
+              echo "the heavy lane did not pass (${{ needs.test-heavy.result }}); coverage"
+              echo "without it is not a measurement of this commit"
+              exit 1 ;;
+          esac
           # download-artifact gives one directory per artifact; coverage
           # combine wants distinct file names in one place.
           i=0
+          shards=0
+          lane=0
           for f in shards/coverage-*/coverage-*.dat; do
             [ -f "$f" ] || continue
             i=$((i + 1))
             cp "$f" ".coverage.${i}"
+            case "$(basename "$f")" in
+              coverage-heavy-*) lane=$((lane + 1)) ;;
+              *) shards=$((shards + 1)) ;;
+            esac
           done
-          echo "combining ${i} shard(s)"
-          test "$i" -gt 0 || { echo "no coverage artifacts found"; exit 1; }
+          echo "combining ${shards} test shard(s) and ${lane} heavy lane shard(s)"
+          test "${shards}" -eq "${TEST_SHARDS}" || { echo "expected ${TEST_SHARDS} test shards' coverage"; exit 1; }
+          test "${lane}" -eq "${heavy}" || { echo "expected ${heavy} heavy lane shards' coverage"; exit 1; }
           uv run coverage combine
           uv run coverage report --show-missing --skip-covered --fail-under=70
 
@@ -484,15 +888,23 @@ jobs:
   # than a second step in `test` so the two clocks report separately -- a red
   # here means "this will break on <date>", not "this is broken".
   #
-  # So it runs on pull requests and on dispatches (the price refresh gates
-  # publication on its run), but not on a push to main: a date main will
-  # break on is no reason to hold the deploy that deploy.yml's gate-on-ci
-  # holds for that run, and on main it was about 90 runner-minutes a commit
-  # in a queue that every deploy waited in. post-cutover-daily.yml runs it on
-  # main once a day, with the proof oracle's post-cutover clock, and
-  # commit_scope.py's summary accepts its skip on a push only.
+  # It can fail only where `test` passes through something that differs
+  # between the two clocks, so it is path-scoped (run_post_cutover): it runs,
+  # on every event, for any change to application code or data, to the
+  # harness every test runs under, to a test fixture, the pricing scripts or
+  # the Python toolchain, for a changed line elsewhere that names a lifecycle
+  # identifier or an entity with a scheduled change, and on every dispatch
+  # (the price refresh gates publication on its run). commit_scope.py's
+  # docstring has the rule and what it leaves out. It does not run on a push
+  # to main (commit_scope.py's SKIPPED_ON_PUSH): a red here means something
+  # breaks on a future scheduled date, not that the commit is broken, the
+  # pull request already ran it under the same rule, and a combination of
+  # pull requests that fails only past a cutover reddens the next pull
+  # request that runs it, weeks before the cutover. post-cutover-daily.yml,
+  # run by hand, runs it on demand.
   test-post-cutover:
-    if: github.event_name != 'push'
+    needs: scope
+    if: github.event_name != 'push' && needs.scope.outputs.run_post_cutover != 'false'
     # Sharded for the same reason as `test`: gate-on-ci waits for the whole
     # run, so the slowest job sets deploy latency. Leaving this one unsharded
     # would just move the bottleneck here.
@@ -513,17 +925,24 @@ jobs:
     # 35 keeps the wedge bound (the wedge sat at 2h16m) and leaves a
     # finishing shard alone; main's slowest shard on twelve shards took
     # 20.1 minutes (38808849971).
+    #
+    # When the only Python that changed is outside src/, the scope job lists
+    # the test files that can reach it (post_cutover_tests) and the suite runs
+    # on those, in one shard; an empty list is the whole suite, in eight.
+    # commit_scope.py only lists paths of [A-Za-z0-9_./-], and the step reads
+    # the list from the environment, not from an expression in the script.
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+        shard: ${{ fromJSON(needs.scope.outputs.post_cutover_tests == '' && '[1, 2, 3, 4, 5, 6, 7, 8]' || '[1]') }}
     runs-on: ubuntu-24.04
     env:
-      TEST_SHARDS: "8"
+      TEST_SHARDS: ${{ needs.scope.outputs.post_cutover_tests == '' && '8' || '1' }}
+      POST_CUTOVER_TESTS: ${{ needs.scope.outputs.post_cutover_tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Check out enclave source for the mandatory Sentry guard
@@ -565,6 +984,7 @@ jobs:
           --splits ${{ env.TEST_SHARDS }} --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
+          ${POST_CUTOVER_TESTS}
       - name: Upload this shard's durations
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -573,15 +993,16 @@ jobs:
           path: durations-${{ matrix.shard }}.json
           retention-days: 7
 
-  # Frozen reference tracing is intentionally separate from coverage tracing.
-  # Both lifecycle clocks run the complete matrix wherever both run (a push
-  # to main runs the default clock only); no cloud identity needed.
+  # Frozen reference tracing is intentionally separate from coverage tracing;
+  # no cloud identity needed.
   # The oracle builds its catalog from each case's fixture body
   # (tests/test_async_settle_proof.py `catalog`), not from the published
   # snapshot, so a data-only commit cannot change its result and skips it.
+  # It is path-scoped too (run_proof_oracle): the application and the test
+  # modules and fixtures it loads, listed in commit_scope.py.
   proof-oracle:
     needs: scope
-    if: needs.scope.outputs.data_only != 'true'
+    if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_proof_oracle != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -589,17 +1010,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The post-cutover clock runs where test-post-cutover runs: not on a
-        # push to main (see that job), and daily on main in
-        # post-cutover-daily.yml.
-        clock: ${{ fromJSON(github.event_name == 'push' && '["default"]' || '["default", "post-cutover"]') }}
-        # Four-group runs 38924732345 took 43 to 45+ minutes with 1,252 cases.
-        # Six groups per clock bound estimated single-worker work per group
-        # to about two thirds of the four-group work; keep the 45-minute cap.
-        shard: [1, 2, 3, 4, 5, 6]
+        # The default lifecycle clock only. The two legs share the clock and
+        # every endpoint they settle is a fixture without an effective-dated
+        # price or retirement, which
+        # tests/test_async_settle_proof_oracle.py holds; 666 pairs of
+        # default and post-cutover shards in 31 hours of runs before this
+        # change never disagreed. post-cutover-daily.yml, run by hand, runs
+        # the post-cutover clock.
+        clock: [default]
+        # Even balanced, the six-group run 44875188622 waited 27m for its
+        # slowest runner. Use smaller groups; retain all cases and the 45m cap.
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - name: Pin the lifecycle clock past the latest scheduled cutover
@@ -616,12 +1040,14 @@ jobs:
           print(f"lifecycle clock pinned to {stamp}")
           '
       - name: Copy oracle split weights for recording
-        run: cp .test_durations durations-${{ matrix.shard }}.json
+        # Median non-coverage proof timings. Training and held-out run IDs:
+        # docs/design/ci-deploy-latency.md. Keep coverage and clock profiles separate.
+        run: cp .test_durations-oracle durations-${{ matrix.shard }}.json
       - name: Frozen-main proof matrix without coverage
         run: >-
           uv run pytest -q -n 4 --dist loadgroup
           -m proof_oracle tests/test_async_settle_proof_oracle.py tests/test_async_settle_shadow_v2_gate_window.py
-          --splits 6 --group ${{ matrix.shard }}
+          --splits 8 --group ${{ matrix.shard }}
           --splitting-algorithm least_duration
           --store-durations --durations-path=durations-${{ matrix.shard }}.json --clean-durations
       - name: Upload oracle durations separately from the full suites
@@ -636,7 +1062,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -651,6 +1077,53 @@ jobs:
       - name: Homepage JavaScript regression checks
         run: node --test tests/js/homepage_*.test.cjs
       - name: Browser smoke
+        run: npm run test:browser
+
+  # The browser smoke again with the provider-lifecycle clock pinned past every
+  # scheduled cutover, for the reason test-post-cutover runs the Python suite
+  # so: the page a spec drives is rendered by an app on the post-cutover clock
+  # (playwright.config.js starts it with TR_ENVIRONMENT=test, under which the
+  # override is honoured), so a spec that expects the near side of a scheduled
+  # suspension or retirement fails on the pull request that writes it, not on
+  # the day the cutover arrives. The homepage offer spec hard-coded a promotion
+  # end that the Fortanix suspension pre-empted (#2852, #2989), and turned the
+  # price refresh red that day. A spec that decides from a scheduled date asks
+  # tests/browser/lifecycle_clock.js, which reads the same pin.
+  #
+  # Always run, like `browser`, not path-scoped: the suite is one unsharded job
+  # of about seven minutes that runs beside the twelve test shards, so it adds
+  # no wall time, and a browser-only change is exactly the change that can add
+  # such a spec. tests/test_ci_workflow.py keeps its steps equal to `browser`'s
+  # plus test-post-cutover's pin.
+  browser-post-cutover:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Sync
+        run: uv sync --frozen
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ".node-version"
+      - name: Install npm deps
+        run: npm ci
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Pin the lifecycle clock past the latest scheduled cutover
+        run: |
+          uv run python -c '
+          import os
+          from datetime import UTC, datetime, timedelta
+          from trusted_router.provider_lifecycle import latest_scheduled_cutover
+          clock = max(latest_scheduled_cutover(), datetime.now(UTC)) + timedelta(days=1)
+          stamp = clock.strftime("%Y-%m-%dT%H:%M:%SZ")
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"TR_LIFECYCLE_CLOCK_OVERRIDE={stamp}\n")
+          print(f"lifecycle clock pinned to {stamp}")
+          '
+      - name: Homepage JavaScript regression checks
+        run: node --test tests/js/homepage_*.test.cjs
+      - name: Browser smoke with every scheduled cutover already past
         run: npm run test:browser
 
   # The BYOK envelope ordering constraint, checked against the DIFF rather than
@@ -682,7 +1155,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@94d14eeadf77a2014d3c981e7dcb6ef793ae7fed # main 2026-11-13
+      - uses: Lore-Hex/quill-router/.github/actions/setup-uv@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
       - name: Sync
         run: uv sync --frozen
       # `-m` rather than a path: the script imports scripts.verify_trust_
@@ -701,12 +1174,16 @@ jobs:
   # spike.md). Its shadows are held to their TLA+ specs here: each test runs
   # the pinned TLC from proofs/ on a small instance and compares every step,
   # so this job needs Java as well as Go.
+  # This job, fastpath-spanner and fastpath-walks are path-scoped
+  # (run_fastpath): the module and the files its tests read outside it
+  # (proofs/, scripts/deploy/*.sh, tests/fixtures/usage_cost_vectors.json),
+  # listed in commit_scope.py's FASTPATH_INPUTS.
   fastpath:
     # Reads fastpath/testdata/model_alias_vectors_v1.json, which the refresh
     # regenerates; that file is deliberately NOT a data-only path, so a
     # refresh commit that changes it runs this job.
     needs: scope
-    if: needs.scope.outputs.data_only != 'true'
+    if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # The module stays on the patched Go 1.26 toolchain: a dependency that needs a
@@ -752,7 +1229,7 @@ jobs:
   # the tests; the fastpath job, without it, skips them.
   fastpath-spanner:
     needs: scope
-    if: needs.scope.outputs.data_only != 'true'
+    if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -802,7 +1279,7 @@ jobs:
   # without the race detector, against an emulator of its own.
   fastpath-walks:
     needs: scope
-    if: needs.scope.outputs.data_only != 'true'
+    if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_fastpath != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 260
     strategy:
@@ -857,17 +1334,20 @@ jobs:
   #
   # Outside proofs/, check.sh reads only whether the code and tests the
   # manifest names for each spec exist (and that a planned spec's code does
-  # not). None of it says whether deployed code works. Pull requests and
-  # dispatches run it, and so does post-cutover-daily.yml on main once a day.
-  # A push to main skips it (commit_scope.py's SKIPPED_ON_PUSH), which frees a
-  # runner for 15 to 26 minutes a push in the organization's capped queue.
+  # not). None of it says whether deployed code works. So it is path-scoped
+  # (run_proofs): it runs, on every event, when proofs/ or a path the
+  # manifest names changed, and skips otherwise, which frees a runner for 15
+  # to 26 minutes a run in the organization's capped queue. A push to main
+  # runs it under the same rule, so two pull requests that combine into a
+  # spec that no longer holds redden the push that combines them.
+  # post-cutover-daily.yml, run by hand, runs it on demand.
   # Branch protection requires the CI summary below, which needs this job, so
   # a pull request cannot merge with it red (say, after a file the manifest
   # names moves). A run that reaches the limit fails the summary and holds the
   # merge until a rerun, so the limit is about twice the slowest green run.
   proofs:
     needs: scope
-    if: github.event_name != 'push' && needs.scope.outputs.data_only != 'true'
+    if: needs.scope.outputs.data_only != 'true' && needs.scope.outputs.run_proofs != 'false'
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -884,10 +1364,12 @@ jobs:
   # The run's conclusion, derived from every job's result. GitHub concludes a
   # run success when its jobs succeeded or were skipped; this job accepts a
   # skipped job only when it is one of the jobs above that carry the data-only
-  # condition AND `scope` classified the commit as data-only, or one of
-  # commit_scope.py's SKIPPED_ON_PUSH (the post-cutover suite and proofs) on
-  # a push to main, and fails on a failed `scope`, a failed job, or a skip
-  # for any other reason. The deploy
+  # condition AND `scope` classified the commit as data-only, or one of the
+  # path-scoped jobs (commit_scope.py's PATH_SCOPED_JOBS) AND `scope` set its
+  # flag to exactly `false`, or the post-cutover suite on a push to main
+  # (commit_scope.py's SKIPPED_ON_PUSH), and fails on a failed `scope`, a
+  # failed job, or a skip for any other reason. NEEDS carries the scope
+  # job's outputs. The deploy
   # gate and the price-refresh gate read the run's conclusion, which this job
   # now determines, and branch protection requires the `CI` check.
   # !cancelled() rather than always(): a cancelled run releases its slot.
@@ -895,27 +1377,30 @@ jobs:
     name: CI
     needs:
       - scope
+      - base-ci
       - lint
       - spanner-emulator
       - frontend
       - production-import
       - test
+      - test-heavy
       - coverage
       - test-post-cutover
       - proof-oracle
       - browser
+      - browser-post-cutover
       - byok-format-ordering
       - fastpath
       - fastpath-spanner
       - fastpath-walks
       - proofs
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-24.04
+    runs-on: *short-runner
     env:
       NEEDS: ${{ toJSON(needs) }}
       DATA_ONLY: ${{ needs.scope.outputs.data_only }}
       EVENT_NAME: ${{ github.event_name }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Every job succeeded, or was skipped for a data-only commit or a push
+      - name: Every job succeeded, or was skipped for a data-only commit, unchanged inputs or a push
         run: python3 scripts/ci/commit_scope.py summarize

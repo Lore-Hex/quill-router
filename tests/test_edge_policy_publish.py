@@ -1021,10 +1021,261 @@ def test_the_golden_files_ignore_the_key_windows_environment(monkeypatch: pytest
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_key_windows_as_a_literal_off() -> None:
+def test_rollout_renders_key_windows_as_a_literal_enforce() -> None:
+    """Enforce, a literal: docs/design/fast-admission-e2-key-windows.md section
+    8.3 records the gate taken on 2026-11-28; off is the way back."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_KEY_WINDOWS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_KEY_WINDOWS=off"']
+        '"TR_FASTPATH_PILOT_KEY_WINDOWS=enforce"']
+
+
+# --- fastpath_pilot_strict_keys (docs/design/fast-admission-e2-strict-keys.md section 5) ---
+
+def test_strict_keys_defaults_off_and_reads_its_environment_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TR_FASTPATH_PILOT_STRICT_KEYS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == "off"  # type: ignore[call-arg]
+    for mode in ("off", "shadow", "enforce"):
+        monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", mode)
+        assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == mode  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "OFF", "Shadow", "alert", "on", "true", "false", "0", " off", "enforcing"])
+def test_strict_keys_refuses_any_other_spelling(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anything but the three values refuses to start, so the previous
+    revision keeps serving."""
+    with pytest.raises(ValidationError, match="fastpath_pilot_strict_keys"):
+        Settings(environment="test", sentry_dsn=None, fastpath_pilot_strict_keys=value)
+    monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", value)
+    with pytest.raises(ValidationError, match="fastpath_pilot_strict_keys"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+
+
+def test_off_publishes_no_strict_keys_member_and_the_bytes_of_today(key) -> None:
+    """Off (the default) the body has no fastpath_pilot_strict_keys, so a Go
+    node that does not know the member is unaffected: the off body is the
+    shadow body without that one member, byte for byte, and the golden body
+    is still what the publisher writes."""
+    default = _publisher(_settings(key), Clock(T0)).current().body
+    assert _settings(key).fastpath_pilot_strict_keys == "off"
+    assert b"fastpath_pilot_strict_keys" not in default
+    off = _publisher(_settings(key, fastpath_pilot_strict_keys="off"), Clock(T0)).current().body
+    assert off == default
+    shadow = json.loads(_publisher(_settings(key, fastpath_pilot_strict_keys="shadow"), Clock(T0)).current().body)
+    assert shadow.pop("fastpath_pilot_strict_keys") == "shadow"
+    assert json.dumps(shadow, sort_keys=True, separators=(",", ":")).encode("ascii") == default
+    assert b"fastpath_pilot_strict_keys" not in VECTORS.render_body()
+    assert VECTORS.fixture_settings().fastpath_pilot_strict_keys == "off"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_shadow_and_enforce_publish_the_strict_member_signed(key, mode: str) -> None:
+    settings = _settings(key, fastpath_pilot_strict_keys=mode)
+    client = TestClient(_app(settings, _publisher(settings, Clock(T0))))
+    response = _get(client)
+    assert response.status_code == 200
+    body, _claims = _verify(response, settings, key[1], T0)
+    assert json.loads(body)["fastpath_pilot_strict_keys"] == mode
+    policy = parse_edge_policy(body)
+    assert policy.fastpath_pilot_strict_keys == mode
+    assert canonical_edge_policy_bytes(policy) == body
+
+
+def test_the_strict_member_is_independent_of_the_key_windows_member(key) -> None:
+    """The two switches publish apart: either alone, both, neither."""
+    for windows, strict in (("off", "enforce"), ("enforce", "off"), ("enforce", "shadow"), ("alert", "enforce")):
+        body = json.loads(_publisher(_settings(key, fastpath_pilot_key_windows=windows,
+                                               fastpath_pilot_strict_keys=strict), Clock(T0)).current().body)
+        assert body.get("fastpath_pilot_key_windows") == (None if windows == "off" else windows)
+        assert body.get("fastpath_pilot_strict_keys") == (None if strict == "off" else strict)
+
+
+def test_the_golden_files_ignore_the_strict_keys_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TR_FASTPATH_PILOT_STRICT_KEYS", "enforce")
+    # Positive control: the environment does reach an unpinned Settings.
+    assert Settings(environment="test", sentry_dsn=None).fastpath_pilot_strict_keys == "enforce"
+    assert VECTORS.render_body() == VECTORS.OUTPUT_BODY.read_bytes()
+    assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
+
+
+def test_rollout_renders_strict_keys_as_a_literal_enforce() -> None:
+    """Enforce, a literal (docs/design/fast-admission-e2-strict-keys.md section
+    8 step 6): section 6 records the gate taken on 2026-11-30; off is the way
+    back."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    assert re.findall(r'"TR_FASTPATH_PILOT_STRICT_KEYS=[^"]*"', rollout) == [
+        '"TR_FASTPATH_PILOT_STRICT_KEYS=enforce"']
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_a_strict_keys_member_parses_and_stays_canonical(mode: str) -> None:
+    decoded = {**json.loads(_golden_body()), "fastpath_pilot_strict_keys": mode}
+    raw = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
+    policy = parse_edge_policy(raw)
+    assert policy.fastpath_pilot_strict_keys == mode
+    assert canonical_edge_policy_bytes(policy) == raw.encode("ascii")
+    # Absent parses as off (None) and re-encodes without the member.
+    assert parse_edge_policy(_golden_body()).fastpath_pilot_strict_keys is None
+
+
+@pytest.mark.parametrize("value", ["off", None, "Enforce", "alert", True, 1, ""])
+def test_the_body_parser_refuses_another_strict_keys_member(value: Any) -> None:
+    decoded = json.loads(_golden_body())
+    parse_edge_policy(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
+    with pytest.raises((ValueError, ValidationError)):
+        parse_edge_policy(json.dumps({**decoded, "fastpath_pilot_strict_keys": value}, sort_keys=True,
+                                     separators=(",", ":")))
+
+
+def test_the_strict_keys_setting_is_the_edges_alone() -> None:
+    """Python's own pilot keeps every strict key out under every mode
+    (pilot_reason's key_cap for budget_strict, tests/test_fastpath_frontdoor.py):
+    its leased branch reads no tr_key_limit row, so it could not keep the
+    strict path's 402 for a missing one. Only the publisher reads the
+    setting."""
+    readers = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "src" / "trusted_router").rglob("*.py")
+        if "fastpath_pilot_strict_keys" in path.read_text(encoding="utf-8")
+    )
+    assert readers == [
+        "src/trusted_router/config.py",
+        "src/trusted_router/edge_policy.py",
+        "src/trusted_router/services/edge_policy_publisher.py",
+    ]
+    source = (ROOT / "src" / "trusted_router" / "routes" / "internal" / "gateway.py").read_text()
+    assert "budget_strict=bool(api_key.budget_strict)," in source
+
+
+# --- fastpath_pilot_soft_caps (docs/design/fast-admission-e2-soft-caps.md section 5) ---
+
+def test_soft_caps_defaults_off_and_reads_its_environment_variable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TR_FASTPATH_PILOT_SOFT_CAPS", raising=False)
+    assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == "off"  # type: ignore[call-arg]
+    for mode in ("off", "shadow", "enforce"):
+        monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", mode)
+        assert Settings(_env_file=None, environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == mode  # type: ignore[call-arg]
+
+
+@pytest.mark.parametrize("value", ["", "OFF", "Shadow", "alert", "on", "true", "false", "0", " off", "enforcing", "10"])
+def test_soft_caps_refuses_any_other_spelling(value: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anything but the three values refuses to start, so the previous
+    revision keeps serving."""
+    with pytest.raises(ValidationError, match="fastpath_pilot_soft_caps"):
+        Settings(environment="test", sentry_dsn=None, fastpath_pilot_soft_caps=value)
+    monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", value)
+    with pytest.raises(ValidationError, match="fastpath_pilot_soft_caps"):
+        Settings(_env_file=None, environment="test", sentry_dsn=None)  # type: ignore[call-arg]
+
+
+def test_off_publishes_no_soft_caps_member_and_the_bytes_of_today(key) -> None:
+    """Off (the default) the body has no fastpath_pilot_soft_caps, so a Go
+    node that does not know the member is unaffected: the off body is the
+    shadow body without that one member, byte for byte, and the golden body
+    is still what the publisher writes."""
+    default = _publisher(_settings(key), Clock(T0)).current().body
+    assert _settings(key).fastpath_pilot_soft_caps == "off"
+    assert b"fastpath_pilot_soft_caps" not in default
+    off = _publisher(_settings(key, fastpath_pilot_soft_caps="off"), Clock(T0)).current().body
+    assert off == default
+    shadow = json.loads(_publisher(_settings(key, fastpath_pilot_soft_caps="shadow"), Clock(T0)).current().body)
+    assert shadow.pop("fastpath_pilot_soft_caps") == "shadow"
+    assert json.dumps(shadow, sort_keys=True, separators=(",", ":")).encode("ascii") == default
+    assert b"fastpath_pilot_soft_caps" not in VECTORS.render_body()
+    assert VECTORS.fixture_settings().fastpath_pilot_soft_caps == "off"
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_shadow_and_enforce_publish_the_soft_caps_member_signed(key, mode: str) -> None:
+    settings = _settings(key, fastpath_pilot_soft_caps=mode)
+    client = TestClient(_app(settings, _publisher(settings, Clock(T0))))
+    response = _get(client)
+    assert response.status_code == 200
+    body, _claims = _verify(response, settings, key[1], T0)
+    assert json.loads(body)["fastpath_pilot_soft_caps"] == mode
+    policy = parse_edge_policy(body)
+    assert policy.fastpath_pilot_soft_caps == mode
+    assert canonical_edge_policy_bytes(policy) == body
+
+
+def test_the_soft_caps_member_is_independent_of_the_other_key_members(key) -> None:
+    """The three key switches publish apart: any alone, all, none; and the
+    canonical order puts soft_caps before strict_keys."""
+    for windows, strict, soft in (("off", "off", "enforce"), ("enforce", "off", "off"), ("enforce", "enforce", "shadow"),
+                                  ("alert", "shadow", "enforce"), ("off", "enforce", "off")):
+        raw = _publisher(_settings(key, fastpath_pilot_key_windows=windows, fastpath_pilot_strict_keys=strict,
+                                   fastpath_pilot_soft_caps=soft), Clock(T0)).current().body
+        body = json.loads(raw)
+        assert body.get("fastpath_pilot_key_windows") == (None if windows == "off" else windows)
+        assert body.get("fastpath_pilot_strict_keys") == (None if strict == "off" else strict)
+        assert body.get("fastpath_pilot_soft_caps") == (None if soft == "off" else soft)
+        if soft != "off" and strict != "off":
+            assert raw.index(b'"fastpath_pilot_soft_caps"') < raw.index(b'"fastpath_pilot_strict_keys"')
+        assert canonical_edge_policy_bytes(parse_edge_policy(raw)) == raw
+
+
+def test_the_golden_files_ignore_the_soft_caps_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TR_FASTPATH_PILOT_SOFT_CAPS", "enforce")
+    # Positive control: the environment does reach an unpinned Settings.
+    assert Settings(environment="test", sentry_dsn=None).fastpath_pilot_soft_caps == "enforce"
+    assert VECTORS.render_body() == VECTORS.OUTPUT_BODY.read_bytes()
+    assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
+
+
+def test_rollout_renders_soft_caps_as_a_literal_off() -> None:
+    """Off until the edge release that reads the member is pinned on every
+    node (docs/design/fast-admission-e2-soft-caps.md section 8): a node from
+    before it refuses a policy that carries the member."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
+        '"TR_FASTPATH_PILOT_SOFT_CAPS=off"']
+
+
+@pytest.mark.parametrize("mode", ["shadow", "enforce"])
+def test_a_soft_caps_member_parses_and_stays_canonical(mode: str) -> None:
+    decoded = {**json.loads(_golden_body()), "fastpath_pilot_soft_caps": mode}
+    raw = json.dumps(decoded, sort_keys=True, separators=(",", ":"))
+    policy = parse_edge_policy(raw)
+    assert policy.fastpath_pilot_soft_caps == mode
+    assert canonical_edge_policy_bytes(policy) == raw.encode("ascii")
+    # Absent parses as off (None) and re-encodes without the member.
+    assert parse_edge_policy(_golden_body()).fastpath_pilot_soft_caps is None
+
+
+@pytest.mark.parametrize("value", ["off", None, "Enforce", "alert", True, 1, 10, ""])
+def test_the_body_parser_refuses_another_soft_caps_member(value: Any) -> None:
+    decoded = json.loads(_golden_body())
+    parse_edge_policy(json.dumps(decoded, sort_keys=True, separators=(",", ":")))
+    with pytest.raises((ValueError, ValidationError)):
+        parse_edge_policy(json.dumps({**decoded, "fastpath_pilot_soft_caps": value}, sort_keys=True,
+                                     separators=(",", ":")))
+
+
+def test_the_soft_caps_setting_is_the_edges_alone() -> None:
+    """Python's own pilot keeps every capped key out under every mode
+    (pilot_key_capped, tests/test_fastpath_frontdoor.py): its leased branch
+    reads no tr_key_limit row, so it could not tell a key far from its cap
+    from one at it. Only the publisher reads the setting, and the route still
+    reserves on every capped key it answers."""
+    readers = sorted(
+        path.relative_to(ROOT).as_posix()
+        for path in (ROOT / "src" / "trusted_router").rglob("*.py")
+        if "fastpath_pilot_soft_caps" in path.read_text(encoding="utf-8")
+    )
+    assert readers == [
+        "src/trusted_router/config.py",
+        "src/trusted_router/edge_policy.py",
+        "src/trusted_router/services/edge_policy_publisher.py",
+    ]
+    source = (ROOT / "src" / "trusted_router" / "routes" / "internal" / "gateway.py").read_text()
+    assert "key_capped=_fastpath.pilot_key_capped(settings.fastpath_pilot_key_windows, api_key)," in source
+    assert "skip_key_limit=api_key.limit_microdollars is None and not api_key.budget_strict," in source
+    from trusted_router.services.fastpath_frontdoor import pilot_key_capped
+    from trusted_router.storage_models import ApiKey
+
+    capped = ApiKey(hash="kh", salt="s", secret_hash="x", lookup_hash="lh", name="n", label="l",  # noqa: S106
+                    workspace_id="ws", creator_user_id="u", limit_microdollars=10_000_000)
+    for mode in ("off", "alert", "enforce"):
+        assert pilot_key_capped(mode, capped)
 
 
 def test_ticket_authority_is_the_runtime_read_at_each_signing(key) -> None:
@@ -2480,3 +2731,47 @@ def test_edge_ticket_off_preserves_published_bytes():
         cfg.fastpath_edge_async_ticket_workspaces = ""
         cfg.parse_fastpath_edge_async_ticket_workspaces()
         assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == before
+
+
+@pytest.mark.parametrize("case", json.loads(VECTORS.OUTPUT_HOSTED.read_text())["cases"], ids=lambda c: c["name"])
+def test_hosted_decide_policy_vectors(case):
+    if not case["accept"]:
+        with pytest.raises(ValidationError):
+            parse_edge_policy(case["body"])
+        return
+    policy = parse_edge_policy(case["body"])
+    assert (policy.fastpath_edge_hosted_decide is True) is case["hosted"]
+    assert (policy.async_settle.decide_route is True) is case["decide"]
+    assert canonical_edge_policy_bytes(policy).decode() == case["body"]
+
+
+def test_hosted_decide_policy_dormancy_and_current_vectors():
+    deployed = _rendered_rollout_env()
+    # The deployed stage: nodes answer hosted decide. The policy carries
+    # Python's decide support and the permission to answer.
+    assert deployed["TR_FASTPATH_EDGE_HOSTED_DECIDE"] == "on"
+    assert deployed["TR_ASYNC_SETTLE_DECIDE_ROUTE"] == "true"
+    staged = VECTORS.policy(VECTORS.fixture_settings(
+        fastpath_edge_hosted_decide=deployed["TR_FASTPATH_EDGE_HOSTED_DECIDE"],
+        async_settle_decide_route=deployed["TR_ASYNC_SETTLE_DECIDE_ROUTE"] == "true",
+    ))
+    assert staged.async_settle.decide_route is True
+    assert staged.fastpath_edge_hosted_decide is True
+    assert VECTORS.OUTPUT_HOSTED.read_text() == VECTORS.render_hosted()
+    # The committed pre-member body is the baseline, with production's
+    # decide setting on but the new switch off. No new bytes reach old nodes.
+    for decide in (False, True):
+        cfg = VECTORS.fixture_settings(fastpath_edge_hosted_decide="off", async_settle_decide_route=decide)
+        assert canonical_edge_policy_bytes(VECTORS.policy(cfg)) == VECTORS.OUTPUT_BODY.read_bytes()
+
+
+def test_hosted_decide_setting_default_and_environment(monkeypatch):
+    monkeypatch.delenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", raising=False)
+    assert Settings(_env_file=None).fastpath_edge_hosted_decide == "off"
+    for mode in ("off", "shadow", "on"):
+        monkeypatch.setenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", mode)
+        assert Settings(_env_file=None).fastpath_edge_hosted_decide == mode
+    for mode in ("true", "false", "preview", "ON"):
+        monkeypatch.setenv("TR_FASTPATH_EDGE_HOSTED_DECIDE", mode)
+        with pytest.raises(ValidationError):
+            Settings(_env_file=None)

@@ -31,13 +31,7 @@
     const KEY_STORAGE_PREFIX = "tr_chat_key";
     const KEY_COOKIE =
         CHAT_CONFIG.keyCookieName || "tr_chat_key";
-    // Inference endpoints (chat/completions, messages, responses) go
-    // through the same-origin chat-proxy because direct cross-origin
-    // fetch to api.trustedrouter.com is CORS-blocked by the attested
-    // gateway. Server-side template renders this as "/chat-proxy/v1".
-    const API_BASE =
-        CHAT_CONFIG.apiBaseUrl ||
-        "/chat-proxy/v1";
+    const API_BASE = CHAT_CONFIG.apiBaseUrl || "https://api.trustedrouter.com/v1";
     // Public catalog endpoint on the canonical API origin. The attested
     // gateway serves GET /v1/models anonymously with public CORS headers,
     // so the picker and SDKs use the same documented hostname.
@@ -429,6 +423,21 @@
         try { sessionStorage.removeItem(KEY_STORAGE_PREFIX); } catch (_) {}
     }
 
+    // The issue-key endpoint can refuse a signed-in user: a member who has
+    // used their $5 chat allowance for the last 24 hours (429), too many
+    // keys issued today (429), or a key issued at the same moment (409).
+    // Its JSON error says which, in words meant for the user.
+    async function issueKeyRefusal(resp) {
+        let message = "";
+        try {
+            const body = await resp.json();
+            message = (body && body.error && body.error.message) || "";
+        } catch (_) {}
+        const err = new Error(message || "Could not get a chat key (" + resp.status + "). Try again shortly.");
+        err.issueKeyRefused = true;
+        return err;
+    }
+
     /** Returns the raw browser-API key. Fetches a new one if missing. */
     async function ensureBrowserKey(opts) {
         const forceRefresh = !!(opts && opts.forceRefresh);
@@ -470,7 +479,7 @@
             throw new Error("not signed in");
         }
         if (!resp.ok) {
-            throw new Error("issue-key failed: " + resp.status);
+            throw await issueKeyRefusal(resp);
         }
         // Body has the raw key. Cookie was also set; clear it
         // immediately for the one-shot guarantee even though we got
@@ -561,13 +570,20 @@
         const pricing = raw.pricing || {};
         const ext = raw.trustedrouter || {};
         // Pricing in OpenAI shape is dollars per token; convert to
-        // $/M for display.
-        const inPerM =
-            pricing.prompt != null ? Number(pricing.prompt) * 1_000_000 : null;
-        const outPerM =
-            pricing.completion != null
-                ? Number(pricing.completion) * 1_000_000
-                : null;
+        // $/M for display. A negative price is the catalog's variable-price
+        // sentinel ("-1"): the cost depends on the models the caller
+        // configures, so it is "varies", never a number. Same rule as
+        // model_catalog.js normalizeModel.
+        const perM = (value) => {
+            if (value == null || value === "") return null;
+            const n = Number(value);
+            return Number.isFinite(n) && n >= 0 ? n * 1_000_000 : null;
+        };
+        const varies = [pricing.prompt, pricing.completion].some(
+            (value) => value != null && value !== "" && Number(value) < 0,
+        );
+        const inPerM = varies ? null : perM(pricing.prompt);
+        const outPerM = varies ? null : perM(pricing.completion);
         // Catalog rarely populates `capabilities` so the picker's
         // vision/tools filters were dead chips. Derive flags from the
         // model id when the catalog doesn't carry them — keeps the
@@ -587,11 +603,13 @@
             output_per_m: outPerM,
             uptime_pct: ext.uptime_pct || null,
             capabilities: allCaps,
-            free: pricing && Number(pricing.prompt) === 0,
+            free: !varies && pricing.prompt != null && Number(pricing.prompt) === 0,
+            price_varies: varies,
             open_weights: !!ext.open_weights,
             us_provider_available: !!ext.us_provider_available,
             eu_focused_provider_available: !!ext.eu_focused_provider_available,
-            total_per_m: (inPerM || 0) + (outPerM || 0),
+            total_per_m:
+                inPerM == null && outPerM == null ? null : (inPerM || 0) + (outPerM || 0),
             // Internal-only routing pools (trustedrouter/monitor) leak
             // through some catalog snapshots; track the flag so the
             // picker can drop them defensively.
@@ -1666,8 +1684,7 @@
                     : "";
                 // Routing provenance — TR's transparency story is that
                 // each request says exactly which provider served it.
-                // Populated from the x-trustedrouter-provider header
-                // when the gateway exposes it via CORS.
+                // Populated from gateway routing metadata or an exposed header.
                 const viaProvider = resp.selected_provider
                     ? "  ·  via " + resp.selected_provider
                     : "";
@@ -2276,9 +2293,7 @@
 
     function renderMarkdown(text) {
         if (!text) return "";
-        // marked + DOMPurify are loaded from CDN in chat.html (chunk 4
-        // pins these to vendored copies once we choose specific
-        // versions). If absent, render plain text with line breaks.
+        // If the renderer or sanitizer is unavailable, show escaped plain text.
         if (typeof window.marked === "undefined" || typeof window.DOMPurify === "undefined") {
             const escaped = String(text)
                 .replace(/&/g, "&amp;")
@@ -2286,21 +2301,15 @@
                 .replace(/>/g, "&gt;");
             return escaped.replace(/\n/g, "<br>");
         }
-        if (typeof window.hljs !== "undefined" && window.marked.setOptions) {
-            window.marked.setOptions({
-                highlight: function (code, lang) {
-                    try {
-                        return lang && window.hljs.getLanguage(lang)
-                            ? window.hljs.highlight(code, { language: lang }).value
-                            : window.hljs.highlightAuto(code).value;
-                    } catch (_) {
-                        return code;
-                    }
-                },
-                breaks: true,
-            });
-        }
-        const html = window.marked.parse(String(text));
+        const renderer = new window.marked.Renderer();
+        const plainCode = renderer.code.bind(renderer);
+        renderer.code = token => {
+            const language = (token.lang || "").split(/\s+/, 1)[0];
+            if (!window.hljs || !language || !window.hljs.getLanguage(language)) return plainCode(token);
+            const highlighted = window.hljs.highlight(token.text, { language }).value;
+            return plainCode({ ...token, text: highlighted, escaped: true });
+        };
+        const html = window.marked.parse(String(text), { renderer, breaks: true });
         return window.DOMPurify.sanitize(html, {
             ADD_ATTR: ["target", "rel"],
         });
@@ -2361,9 +2370,11 @@
         // top 30 cheapest. Doesn't drop models for being expensive in
         // the absence of the chip; just reorders + truncates when on.
         if (PICKER_FILTERS.cheap) {
+            // Priced models only; one whose price varies or is unknown is
+            // not "cheap" and must not sort ahead as if it were $0.
             filtered = filtered
-                .slice()
-                .sort((a, b) => (a.total_per_m || 0) - (b.total_per_m || 0))
+                .filter((m) => m.total_per_m != null)
+                .sort((a, b) => a.total_per_m - b.total_per_m)
                 .slice(0, 30);
         } else {
             filtered = filtered.slice(0, 200);
@@ -2555,6 +2566,7 @@
                 </div>
             </div>
             <div class="chat-model-row-meta">
+                ${m.price_varies ? '<span class="chat-model-price-varies">Price varies</span>' : ""}
                 ${
                     m.input_per_m != null
                         ? `<span>$${m.input_per_m.toFixed(2)}/M in</span>`
@@ -2956,7 +2968,9 @@
                             return;
                         }
                         const msg = String(e && e.message ? e.message : e);
-                        r.error = friendlyStreamError(msg);
+                        // A refused key re-issue already says why in words
+                        // for the user; do not reword it.
+                        r.error = e && e.issueKeyRefused ? msg : friendlyStreamError(msg);
                         saveState();
                         renderThread();
                     }),
@@ -3045,9 +3059,12 @@
         async function _sendOnce(bearer) {
             return fetch(API_BASE + "/chat/completions", {
                 method: "POST",
+                credentials: "omit",
+                redirect: "error",
                 signal: abort.signal,
                 headers: {
                     "Content-Type": "application/json",
+                    "X-OpenRouter-Metadata": "enabled",
                     Authorization: "Bearer " + bearer,
                 },
                 body: JSON.stringify(body),
@@ -3060,20 +3077,20 @@
                     const freshKey = await ensureBrowserKey({ forceRefresh: true });
                     resp = await _sendOnce(freshKey);
                 } catch (e) {
-                    // ensureBrowserKey already pops the sign-in modal on a
-                    // hard 401/302 from issue-key; propagate the original
-                    // 401 if re-issue itself failed.
+                    // A refused re-issue says why (for example, a member's
+                    // chat allowance is used up); show that. Otherwise
+                    // ensureBrowserKey already popped the sign-in modal on a
+                    // hard 401/302 from issue-key, so propagate the original
+                    // 401.
+                    if (e && e.issueKeyRefused) throw e;
                 }
             }
             if (!resp.ok) {
                 const errText = await resp.text();
                 throw new Error(errText.slice(0, 240));
             }
-            // Capture routing provenance from response headers when the
-            // gateway exposes them via Access-Control-Expose-Headers.
-            // Falls back gracefully if browsers don't see them (cross-
-            // origin without explicit expose) — meta line will just
-            // omit "via …" until the gateway is reconfigured.
+            // Cross-origin fetch may not expose the optional routing headers.
+            // The gateway also supplies the selected route in its final SSE metadata.
             const respSlot = assistantMsg.responses[respIdx] || assistantMsg.responses[0];
             const headerProvider = resp.headers.get("x-trustedrouter-provider");
             const headerServedModel = resp.headers.get("x-trustedrouter-served-model");
@@ -3125,6 +3142,15 @@
                             ? ev.error.message : "Upstream provider error");
                     }
                     try {
+                        const available = ev.openrouter_metadata?.endpoints?.available;
+                        const selected = Array.isArray(available)
+                            && available.find(route => route?.selected === true);
+                        if (selected && typeof selected.provider === "string") {
+                            respSlot.selected_provider = selected.provider;
+                        }
+                        if (selected && typeof selected.model === "string") {
+                            respSlot.selected_model_id = selected.model;
+                        }
                         const delta =
                             ev.choices && ev.choices[0] && ev.choices[0].delta;
                         if (delta && typeof delta.content === "string") {
@@ -3337,9 +3363,17 @@
         if (m.includes("Failed to fetch") || m.includes("NetworkError")) {
             return "Network hiccup — check your connection and retry.";
         }
+        // A chat key at its own lifetime limit (402 key_limit_exceeded,
+        // "API key spend limit exceeded"): a member's limit is what was
+        // left of their $5 per 24 hours, so a card does not help them.
+        if (/key_limit_exceeded|API key spend limit/i.test(m)) {
+            return (
+                "This chat key has reached its spending limit. Try again later, " +
+                "or ask a workspace owner or admin."
+            );
+        }
         // 402 = Payment Required. The attested gateway uses this for
-        // both "workspace out of credits" (most common) and "browser
-        // key's $5/day cap reached". The body says "gateway
+        // "workspace out of credits" (most common). The body says "gateway
         // authorization failed" generically — match status code first.
         if (
             /\b402\b/.test(m) ||
@@ -3347,9 +3381,11 @@
             /spend limit/i.test(m) ||
             /key_limit_exceeded/i.test(m)
         ) {
+            // Role-neutral: a member cannot add credits, so name who can.
             return (
-                "Out of TrustedRouter credits. Add a card and top up at " +
-                "trustedrouter.com/credits, then refresh this page and retry."
+                "This workspace is out of TrustedRouter credits. A workspace owner " +
+                "or admin can add credits at trustedrouter.com/credits; then refresh " +
+                "this page and retry."
             );
         }
         if (/\b401\b|invalid_api_key|Invalid API key/i.test(m)) {
@@ -3506,6 +3542,26 @@
         return Math.max(1, tokens + wordLengthBonus);
     }
 
+    // Input-cost preview for the enabled models. A model whose price varies
+    // (or is unknown) cannot be summed: the preview says the total is at
+    // least the known part, or that it varies, instead of dropping it.
+    function inputCostEstimate(tokens, models) {
+        if (!(tokens > 0)) return { text: "" };
+        let rate = 0;
+        let unknown = 0;
+        for (const m of models) {
+            if (!m) continue; // catalog not loaded yet: nothing to price
+            if (m.input_per_m != null) rate += m.input_per_m;
+            else unknown += 1;
+        }
+        // tokens × $/M-tokens → dollars; convert to microdollars
+        // so formatCost picks the right magnitude bucket.
+        const known = rate > 0 ? formatCost(tokens * rate, { estimate: true }) : "";
+        if (unknown === 0) return { text: known };
+        if (!known) return { text: "price varies" };
+        return { text: "at least " + formatCost(tokens * rate) + " (price varies)" };
+    }
+
     function updateInputEstimate() {
         const input = document.querySelector("[data-chat-input]");
         const tCounter = document.querySelector("[data-chat-token-counter]");
@@ -3517,20 +3573,14 @@
         const chat = getActiveChat();
         if (chat && cCounter) {
             const enabled = chat.models.filter((m) => m.enabled);
-            const totalRate = enabled.reduce((sum, slot) => {
-                const m = findModel(slot.model_id);
-                return sum + (m && m.input_per_m ? m.input_per_m : 0);
-            }, 0);
-            // tokens × $/M-tokens → dollars; convert to microdollars
-            // so formatCost picks the right magnitude bucket.
-            const estMicro = (tokens * totalRate);
-            if (tokens > 0 && totalRate > 0) {
-                cCounter.textContent =
-                    formatCost(estMicro, { estimate: true }) +
-                    (enabled.length > 1 ? " × " + enabled.length + " models" : "");
-            } else {
-                cCounter.textContent = "";
-            }
+            const estimate = inputCostEstimate(
+                tokens,
+                enabled.map((slot) => findModel(slot.model_id)),
+            );
+            cCounter.textContent = estimate.text
+                ? estimate.text +
+                  (enabled.length > 1 ? " × " + enabled.length + " models" : "")
+                : "";
         }
     }
 
@@ -3710,7 +3760,7 @@
                     const bytes = new Uint8Array(bin.length);
                     for (let i = 0; i < bin.length; i++)
                         bytes[i] = bin.charCodeAt(i);
-                    json = window.pako.inflate(bytes, { to: "string" });
+                    json = window.pako.inflate(bytes, { toText: true });
                 } catch (_) {
                     json = decodeURIComponent(escape(atob(encoded)));
                 }

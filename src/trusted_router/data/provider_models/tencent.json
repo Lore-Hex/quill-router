@@ -121,7 +121,7 @@
         "reasoning-effort",
         "prompt-cache"
       ],
-      "max_output_tokens": 393216,
+      "max_output_tokens": 356352,
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 3000
@@ -187,7 +187,7 @@
       "cached_input_token_price_per_m": 60000,
       "price_tiers": [
         {
-          "max_prompt_tokens": 524288,
+          "max_prompt_tokens": 512000,
           "input_token_price_per_m": 300000,
           "output_token_price_per_m": 1200000,
           "cached_input_token_price_per_m": 60000
@@ -199,7 +199,7 @@
           "cached_input_token_price_per_m": 120000
         }
       ],
-      "max_output_tokens": 1000000
+      "max_output_tokens": 1048576
     },
     {
       "display_name": "Kimi K2.6",
@@ -278,7 +278,7 @@
       "status": 1,
       "id": "moonshotai/kimi-k2.7-code-highspeed",
       "upstream_id": "kimi-k2.7-code-highspeed",
-      "context_length": 262144,
+      "context_length": 1024000,
       "created": 1782230400,
       "routable": true,
       "supported_features": [
@@ -371,7 +371,7 @@
       "status": 1,
       "id": "stepfun/step-5-preview",
       "upstream_id": "step-5-preview",
-      "context_length": 1048576,
+      "context_length": 1024000,
       "created": 1790121600,
       "routable": true,
       "supported_features": [
@@ -383,10 +383,10 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2700000,
-      "cached_input_token_price_per_m": 50000
+      "cached_input_token_price_per_m": 100000
     },
     {
-      "display_name": "Hy-MT2-Lite",
+      "display_name": "Hy-MT3-Lite",
       "title": "hy-mt2-lite",
       "model_type": "chat",
       "input_modalities": [
@@ -402,7 +402,7 @@
       "id": "tencent/hy-mt2-lite",
       "upstream_id": "hy-mt2-lite",
       "context_length": 8192,
-      "created": 1779321600,
+      "created": 1795478400,
       "routable": false,
       "routable_reason": "provider-canary-failed",
       "supported_features": [],
@@ -411,7 +411,7 @@
       "output_token_price_per_m": 177000
     },
     {
-      "display_name": "Hy-MT2-Plus",
+      "display_name": "Hy-MT3-Plus",
       "title": "hy-mt2-plus",
       "model_type": "chat",
       "input_modalities": [
@@ -427,7 +427,7 @@
       "id": "tencent/hy-mt2-plus",
       "upstream_id": "hy-mt2-plus",
       "context_length": 8192,
-      "created": 1779321600,
+      "created": 1795478400,
       "routable": false,
       "routable_reason": "provider-canary-failed",
       "supported_features": [],
@@ -436,7 +436,7 @@
       "output_token_price_per_m": 295000
     },
     {
-      "display_name": "Hy-MT2-Pro",
+      "display_name": "Hy-MT3-Pro",
       "title": "hy-mt2-pro",
       "model_type": "chat",
       "input_modalities": [
@@ -452,7 +452,7 @@
       "id": "tencent/hy-mt2-pro",
       "upstream_id": "hy-mt2-pro",
       "context_length": 8192,
-      "created": 1779321600,
+      "created": 1795478400,
       "routable": false,
       "routable_reason": "provider-canary-failed",
       "supported_features": [],
@@ -476,8 +476,10 @@
       "status": 1,
       "id": "tencent/hy3",
       "upstream_id": "hy3",
+      "retirement_at": "2026-12-29T16:00:00Z",
+      "replacement_model_id": "tencent/hy4-flash",
       "context_length": 262144,
-      "created": 1783267200,
+      "created": 1783296000,
       "routable": true,
       "supported_features": [
         "function-calling",
@@ -800,11 +802,121 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 15000
+    },
+    {
+      "display_name": "Hy4 flash",
+      "title": "hy4-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tencent/hy4-flash",
+      "upstream_id": "hy4-flash",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "created": 1794787200,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "supported_features": [
+        "function-calling",
+        "json-mode",
+        "reasoning-effort",
+        "prompt-cache"
+      ],
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 281000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Step 5",
+      "title": "step-5",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "stepfun/step-5",
+      "upstream_id": "step-5",
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "created": 1796083200,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "supported_features": [],
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2700000,
+      "cached_input_token_price_per_m": 100000
+    },
+    {
+      "display_name": "GLM-5.4",
+      "title": "glm-5.4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "z-ai/glm-5.4",
+      "upstream_id": "glm-5.4",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "created": 1795392000,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "supported_features": [],
+      "input_token_price_per_m": 1400000,
+      "output_token_price_per_m": 4400000,
+      "cached_input_token_price_per_m": 260000
+    },
+    {
+      "display_name": "MiniMax-M4",
+      "title": "minimax-m4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "minimax/minimax-m4",
+      "upstream_id": "minimax-m4",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "created": 1796256000,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "supported_features": [],
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 3100000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
-  "pricing_source": "https://intl.cloud.tencent.com/document/product/1300/78937",
-  "generated_at": "2026-11-15T23:11:44Z",
+  "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
+  "generated_at": "2026-12-04T18:33:39Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 26
+  "model_count": 30
 }

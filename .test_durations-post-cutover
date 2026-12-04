@@ -21775,7 +21775,6 @@
     "tests/test_axiom_config.py::test_safe_axiom_handler_never_raises_from_emit": 0.002214,
     "tests/test_axiom_config.py::test_trustedos_inquiry_delivery_failed_log_ships_lengths_not_free_text": 0.371729,
     "tests/test_axiom_config.py::test_trustedos_inquiry_log_ships_lengths_not_free_text": 0.546304,
-    "tests/test_axiom_config.py::test_trustedos_inquiry_no_recipient_log_ships_lengths_not_free_text": 0.532177,
     "tests/test_axiom_config.py::test_trustedos_inquiry_rate_state_has_a_hard_client_bound": 0.262773,
     "tests/test_axiom_config.py::test_trustedos_inquiry_send_failed_log_ships_lengths_not_free_text": 0.373457,
     "tests/test_axiom_growth_worker.py::test_account_fingerprint_reaches_daily_usage_without_changing_namespace": 0.002455,

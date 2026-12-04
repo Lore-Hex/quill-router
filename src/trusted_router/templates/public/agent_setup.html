@@ -2,23 +2,29 @@
 {% block body_attributes %}data-docs-code{% endblock %}
 
 {% block body %}
-<section class="public-section docs-section">
+{% include "public/_sdk_choice.html" %}
+<section class="public-section docs-section agent-setup">
   <section class="public-proof-strip" aria-label="Sixty second agent setup">
     <div><strong>1. Create a key</strong><span>Use one TrustedRouter key across supported agents.</span></div>
-    <div><strong>2. Set the base URL</strong><span><span class="mono">{{ api_base_url }}</span></span></div>
-    <div><strong>3. Send PONG</strong><span>Confirm authentication, routing, and streaming before migration.</span></div>
+    <div><strong>2. Set the base URL</strong><span>Choose the OpenAI or Anthropic base URL below.</span></div>
+    <div><strong>3. Check your connection</strong><span>Send the sample prompt. A PONG reply confirms your API key works and your request succeeded.</span></div>
     <div><strong>4. Choose from the catalog</strong><span>Read the live <a href="/v1/models">model API</a> or compare measured routes.</span></div>
   </section>
 
   <div class="panel">
-    <div class="panel-head"><h2>Agent router base URLs</h2><span class="pill good">OpenAI compatible</span></div>
+    <div class="panel-head"><h2>Agent router base URLs</h2><span class="pill good">OpenAI and Anthropic compatible</span></div>
     <div class="panel-body">
-      <p>For Claude Code, Codex, Cursor, eval runners, and other AI agents using the OpenAI SDK, set the base URL to <span class="mono">{{ api_base_url }}</span>. Keep the SDK and application architecture you already use.</p>
+      <p>For Codex, Cursor, eval runners, and other agents using the OpenAI SDK, set the base URL to <span class="mono">{{ api_base_url }}</span>. Keep the SDK and application architecture you already use.</p>
+      <p>For Claude Code and Anthropic SDK clients, use the Anthropic-compatible base URL <span class="mono">https://api.trustedrouter.com</span> without <span class="mono">/v1</span>; clients append <span class="mono">/v1/messages</span>.</p>
       <div class="model-table-wrap">
         <table data-reference-table>
           <thead><tr><th>Client</th><th>Base URL</th><th>Use when</th></tr></thead>
           <tbody>
+            <tr><td><a href="/docs/opencode">OpenCode</a></td><td><code>{{ api_base_url }}</code></td><td>Connect TrustedRouter with /connect, then select a model with /models. See the setup guide for specific models.</td></tr>
+            <tr><td><a href="/coding-agent-api-keys">Codex and Cursor</a></td><td><code>{{ api_base_url }}</code></td><td>Add a custom provider that reads your TrustedRouter key. See the setup guide for the config.</td></tr>
+            <tr><td><a href="/docs/deepseek-harness">DeepSeek Harness</a></td><td><code>{{ api_base_url }}</code></td><td>Add a Custom model API with the OpenAI Chat Completions protocol, then fetch models. See the setup guide for privacy pools.</td></tr>
             <tr><td>OpenAI compatible</td><td><span class="mono">{{ api_base_url }}</span></td><td>Chat Completions, Responses, models, and most agents</td></tr>
+            <tr><td><a href="/docs/claude-code">Claude Code</a></td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Set <span class="mono">ANTHROPIC_BASE_URL</span> to this URL and <span class="mono">ANTHROPIC_AUTH_TOKEN</span> to your TrustedRouter key.</td></tr>
             <tr><td>Anthropic compatible</td><td><span class="mono">https://api.trustedrouter.com</span></td><td>Anthropic SDK Messages calls</td></tr>
             <tr><td>EU regional</td><td><span class="mono">https://api-europe-west4.quillrouter.com/v1</span></td><td>Europe-focused gateway and routing</td></tr>
             <tr><td>Permanent alias</td><td><span class="mono">https://api.quillrouter.com/v1</span></td><td>Existing integrations using the original hostname</td></tr>
@@ -28,15 +34,21 @@
       <pre><code>export TRUSTEDROUTER_API_KEY="sk-tr-v1-..."
 export OPENAI_API_KEY="$TRUSTEDROUTER_API_KEY"
 export OPENAI_BASE_URL="{{ api_base_url }}"</code></pre>
+      <p>Claude Code:</p>
+      <pre><code>export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"
+export ANTHROPIC_AUTH_TOKEN="$TRUSTEDROUTER_API_KEY"</code></pre>
+      <p>Claude Code's default model IDs are accepted for listed models that Anthropic serves directly. For any other model, set listed IDs with the <span class="mono">anthropic/</span> prefix; the <a href="/docs/claude-code">Claude Code guide</a> has the lines to copy.</p>
+      <p>Anthropic SDKs:</p>
       <pre><code># Anthropic SDKs use the non-/v1 base URL.
 export ANTHROPIC_API_KEY="$TRUSTEDROUTER_API_KEY"
 export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
+      <p>This configuration follows <a href="https://code.claude.com/docs/en/llm-gateway-connect">Claude Code's published gateway documentation</a>.</p>
       <p class="muted">All listed TrustedRouter API hostnames terminate prompt TLS inside an attested gateway. Browse the current public catalog at <a href="/v1/models">/v1/models</a>, then run the PONG check below before changing application code.</p>
     </div>
   </div>
 
   <div class="panel">
-    <div class="panel-head"><h2>Smoke test</h2><span class="pill">before editing code</span></div>
+    <div class="panel-head"><h2>OpenAI-compatible smoke test</h2><span class="pill">before editing code</span></div>
     <div class="panel-body">
       <pre><code>curl {{ api_base_url }}/chat/completions \
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
@@ -46,7 +58,7 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
     "messages": [{"role": "user", "content": "Reply with PONG only."}],
     "max_tokens": 4
   }'</code></pre>
-      <p>The response should contain <span class="mono">PONG</span>. Use this check before moving evals or production traffic.</p>
+      <p>A <span class="mono">PONG</span> response confirms your key and a successful Chat Completions request. Next, validate your agent’s streaming and tool-call workflow with your chosen model.</p>
       <p class="muted">After PONG, compare current routes on the <a href="/leaderboard">live leaderboard</a> and verify longer-term behavior in the <a href="/benchmarks/reports">monthly benchmark reports</a>.</p>
     </div>
   </div>
@@ -55,8 +67,9 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
     <div class="panel">
       <div class="panel-head"><h2>Model aliases</h2><span class="pill good">recommended</span></div>
       <div class="panel-body">
+        <p id="messages-model-limit">The Anthropic Messages endpoint accepts only models the catalog marks as supporting Messages: Anthropic-published models (no TrustedRouter routing aliases are currently marked); use the OpenAI-compatible endpoints for every other model.</p>
         <ul class="plain-list">
-          <li><span class="mono">trustedrouter/zdr</span>: zero-data-retention routes first. Good default for legal and sensitive work.</li>
+          <li><span class="mono">trustedrouter/zdr</span>: routes only to eligible zero-data-retention providers and keeps that requirement during fallback.</li>
           <li><span class="mono">trustedrouter/e2e</span> or <span class="mono">trustedrouter/confidential</span>: verified confidential compute, provider-side E2EE, and explicit ZDR on every eligible route.</li>
           <li><span class="mono">trustedrouter/eu</span>: EU-focused routing. Use with <span class="mono">https://api-europe-west4.quillrouter.com/v1</span> for the EU regional gateway.</li>
           <li><span class="mono">trustedrouter/auto</span>: broad provider fallback when availability matters more than the strictest privacy filter.</li>
@@ -76,7 +89,7 @@ export ANTHROPIC_BASE_URL="https://api.trustedrouter.com"</code></pre>
       </div>
     </div>
     <div class="panel">
-      <div class="panel-head"><h2>Agent prompt</h2><span class="pill">copy</span></div>
+      <div class="panel-head"><h2>OpenAI-compatible app migration prompt</h2><span class="pill">copy</span></div>
       <div class="panel-body">
         <pre><code>Migrate this project to TrustedRouter.
 Use base_url "{{ api_base_url }}".
@@ -188,4 +201,5 @@ Read the full behavior at https://trustedrouter.com/docs/synth.</code></pre>
     </div>
   </section>
 </section>
+<p>See <a href="/docs/opencode-deepseek">DeepSeek in OpenCode</a> and <a href="/docs/cut-llm-api-costs">cut LLM API costs</a> for setup and savings examples.</p>
 {% endblock %}

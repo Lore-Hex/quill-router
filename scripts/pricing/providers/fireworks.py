@@ -67,6 +67,7 @@ EXPECTED_MODELS = [
 ]
 
 _DISPLAY_NAMES = {
+    "deepseek/deepseek-v4-1-flash-1017-ultrafast": "DeepSeek V4.1 Flash 1017 Ultra-fast",
     "deepseek/deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731",
     "deepseek/deepseek-v4-pro": "DeepSeek V4 Pro",
     "deepseek/deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
@@ -90,9 +91,13 @@ _DISPLAY_NAMES = {
     "z-ai/glm-5.3": "GLM 5.3",
     "z-ai/glm-5.3-fast": "GLM 5.3 Fast",
     "z-ai/glm-5.3-flash": "GLM 5.3 Flash",
+    "z-ai/glm-5.3-flash-flex": "GLM 5.3 Flash Flex",
+    "z-ai/glm-5.3-flex": "GLM 5.3 Flex",
+    "z-ai/glm-5.3-spot": "GLM 5.3 Spot",
 }
 
 _NATIVE_TO_CANONICAL = {
+    "accounts/fireworks/routers/deepseek-v4p1-flash-1017-ultrafast": "deepseek/deepseek-v4-1-flash-1017-ultrafast",
     "accounts/fireworks/models/kimi-k3": "moonshotai/kimi-k3",
     "accounts/fireworks/models/kimi-k2p6": "moonshotai/kimi-k2.6",
     "accounts/fireworks/models/kimi-k2p7-code": "moonshotai/kimi-k2.7-code",
@@ -108,6 +113,13 @@ _NATIVE_TO_CANONICAL = {
     "accounts/fireworks/models/glm-5p3": "z-ai/glm-5.3",
     "accounts/fireworks/routers/glm-5p3-fast": "z-ai/glm-5.3-fast",
     "accounts/fireworks/models/glm-5p3-flash": "z-ai/glm-5.3-flash",
+    # Flex (slower, half price) and Spot (best effort, half price) are chosen
+    # by model id: docs.fireworks.ai/serverless/serverless-modes, checked
+    # 2026-11-28. Spot has no availability guarantee and does not fall back to
+    # Standard, so it is a model of its own and never a route of GLM 5.3.
+    "accounts/fireworks/routers/glm-5p3-flex": "z-ai/glm-5.3-flex",
+    "accounts/fireworks/routers/glm-5p3-flash-flex": "z-ai/glm-5.3-flash-flex",
+    "accounts/fireworks/models/glm-5p3-spot": "z-ai/glm-5.3-spot",
     "accounts/fireworks/models/glm-5p1": "z-ai/glm-5.1",
     "accounts/fireworks/models/gpt-oss-120b": "openai/gpt-oss-120b",
     "accounts/fireworks/models/gpt-oss-20b": "openai/gpt-oss-20b",
@@ -130,6 +142,7 @@ UPSTREAM_ID_MAP = {canonical: native for native, canonical in _NATIVE_TO_CANONIC
 VERIFIED_PRICED_LAUNCH_MODELS = frozenset({"moonshotai/kimi-k3"})
 _VISION_MODEL_IDS = frozenset(
     {
+        "deepseek/deepseek-v4-1-flash-1017-ultrafast",
         "moonshotai/kimi-k3",
         "moonshotai/kimi-k3-fast",
         "qwen/qwen3.8-max",

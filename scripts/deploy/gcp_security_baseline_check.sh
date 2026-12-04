@@ -34,7 +34,8 @@ PROJECT="${PROJECT:-quill-cloud-proxy}"
 ORG_ID="${ORG_ID:-256036015125}"
 ACME_BUCKET="${ACME_BUCKET:-quill-acme-cache}"
 ARCHIVE_BUCKET="${ARCHIVE_BUCKET:-quill-cloud-proxy-tr-clickhouse-archive}"
-INGEST_THRESHOLD_BYTES="${INGEST_THRESHOLD_BYTES:-8589934592}"   # 8 GiB/day.
+# 16 GiB/day; must equal log_ingestion_ceiling_bytes in infra/log_ingestion_cost_guard.tf.
+INGEST_THRESHOLD_BYTES="${INGEST_THRESHOLD_BYTES:-17179869184}"
 
 FAIL=0
 ok(){    printf '  ok    %s\n' "$*"; }
@@ -50,19 +51,22 @@ g(){ gcloud "$@" --project="$PROJECT" 2>/dev/null; }
 # as absent. The same ambiguity happens when a deliberately read-only operator
 # identity lacks one list permission. Both are checker failures, not proof that
 # production alerting disappeared.
+# A successful read leaves gcloud's warnings in READ_PROJECT_STDERR for a
+# caller that must not ignore them (section 8).
+READ_PROJECT_STDERR=""
 read_project_json(){ # output-variable human-label gcloud-args...
   local output_variable="$1" label="$2" stderr_file output status=0 detail
   shift 2
   stderr_file="$(mktemp "${TMPDIR:-/tmp}/tr-gcp-baseline.XXXXXX")"
   output="$(gcloud "$@" --project="$PROJECT" --format=json 2>"$stderr_file")" || status=$?
+  detail="$(tr '\n' ' ' <"$stderr_file" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
+  rm -f "$stderr_file"
+  READ_PROJECT_STDERR="$detail"
   if [ "$status" -ne 0 ]; then
-    detail="$(tr '\n' ' ' <"$stderr_file" | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
-    rm -f "$stderr_file"
     drift "could not read $label (gcloud exit $status): ${detail:-no diagnostic}"
     printf -v "$output_variable" '%s' '[]'
     return 1
   fi
-  rm -f "$stderr_file"
   if ! jq -e . >/dev/null 2>&1 <<<"$output"; then
     drift "could not read $label: gcloud returned invalid JSON"
     printf -v "$output_variable" '%s' '[]'
@@ -100,9 +104,47 @@ else
     "") drift "no auditConfigs on allServices — administrative activity is not being audited" ;;
     *)  drift "auditConfigs = $TYPES (want ADMIN_READ)" ;;
   esac
-  jq -e '[.auditConfigs[]?.auditLogConfigs[]?.exemptedMembers // empty] | flatten | length > 0' <<<"$POLICY" >/dev/null 2>&1 \
-    && drift "an auditLogConfig has exemptedMembers — some principal is exempt from audit logging" \
-    || ok "no audit exemptions"
+  # Spanner DATA_READ (infra/spanner_audit.tf, INC-2026-003 corrective action
+  # 6) is one of the two service-level configs (Secret Manager's is below),
+  # and its serving-fleet exemption list is the one allowed exemption. allServices DATA_READ above stays a regression:
+  # this config records operators, CI, the vendor and tr-clickhouse, not the
+  # metering reads that made the allServices version cost ~$236/month.
+  # Keep this list identical to spanner_serving_readers in infra/spanner_audit.tf
+  # (tests/test_spanner_data_read_audit.py compares them).
+  SPANNER_READ_EXEMPT_WANT="serviceAccount:44325983244-compute@developer.gserviceaccount.com,serviceAccount:tr-aws-cross-cloud@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:tr-fastpath-node@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:tr-google-data-manager@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:tr-internal@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:tr-multicloud@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:tr-public@quill-cloud-proxy.iam.gserviceaccount.com,serviceAccount:trusted-router-control-run@quill-cloud-proxy.iam.gserviceaccount.com"
+  SPANNER_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="spanner.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  SPANNER_EXEMPT="$(jq -r '[.auditConfigs[]? | select(.service=="spanner.googleapis.com") | .auditLogConfigs[]? | select(.logType=="DATA_READ") | .exemptedMembers[]?] | sort | join(",")' <<<"$POLICY")"
+  if [ "$SPANNER_TYPES" != "DATA_READ" ]; then
+    drift "spanner.googleapis.com auditConfigs = '${SPANNER_TYPES}' (want DATA_READ; INC-2026-003 CA6, infra/spanner_audit.tf)"
+  elif [ "$SPANNER_EXEMPT" != "$SPANNER_READ_EXEMPT_WANT" ]; then
+    drift "spanner DATA_READ exemptions differ from infra/spanner_audit.tf (got: ${SPANNER_EXEMPT})"
+  else
+    ok "spanner DATA_READ recorded; exemptions = serving fleet only"
+  fi
+  # Secret Manager DATA_READ (infra/secret_manager_audit.tf) records every
+  # read of a secret's value, for every caller. Secret reads are few (about
+  # 65,000 a day), so unlike Spanner's config there is no exemption to allow:
+  # the check below this one covers it.
+  SECRET_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="secretmanager.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  if [ "$SECRET_TYPES" != "DATA_READ" ]; then
+    drift "secretmanager.googleapis.com auditConfigs = '${SECRET_TYPES}' (want DATA_READ; infra/secret_manager_audit.tf)"
+  else
+    ok "secret reads recorded (secretmanager DATA_READ)"
+  fi
+  # IAM DATA_READ (infra/iam_audit.tf) records reads of service accounts, keys
+  # and IAM policies, so a stolen credential's reconnaissance is attributable.
+  IAM_TYPES="$(jq -r '[.auditConfigs[]? | select(.service=="iam.googleapis.com") | .auditLogConfigs[].logType] | sort | join(",")' <<<"$POLICY")"
+  if [ "$IAM_TYPES" != "DATA_READ" ]; then
+    drift "iam.googleapis.com auditConfigs = '${IAM_TYPES}' (want DATA_READ; infra/iam_audit.tf)"
+  else
+    ok "IAM reads recorded (iam DATA_READ)"
+  fi
+  OTHER_EXEMPT="$(jq -r '[.auditConfigs[]? | select(.service!="spanner.googleapis.com") | .auditLogConfigs[]?.exemptedMembers[]?] | length' <<<"$POLICY")"
+  OTHER_SERVICES="$(jq -r '[.auditConfigs[]? | .service | select(.!="allServices" and .!="spanner.googleapis.com" and .!="secretmanager.googleapis.com" and .!="iam.googleapis.com")] | join(",")' <<<"$POLICY")"
+  [ "$OTHER_EXEMPT" = "0" ] \
+    && ok "no audit exemptions outside spanner DATA_READ" \
+    || drift "an auditLogConfig outside spanner DATA_READ has exemptedMembers — some principal is exempt from audit logging"
+  [ -z "$OTHER_SERVICES" ] || drift "unexpected service-level auditConfigs: ${OTHER_SERVICES}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -159,7 +201,8 @@ POLICIES='[]'
 if read_project_json POLICIES "Monitoring alert policies" \
     alpha monitoring policies list; then
   for want in "CIS: IAM configuration changes" "CIS: VPC firewall rule changes" \
-              "CIS: VPC network route changes" "CIS: Cloud SQL instance configuration changes"; do
+              "CIS: VPC network route changes" "CIS: Cloud SQL instance configuration changes" \
+              "TR Logging: ingestion step change (day over day)"; do
     if jq -e --arg d "$want" '[.[] | select(.displayName==$d and .enabled==true)] | length > 0' <<<"$POLICIES" >/dev/null 2>&1; then
       if jq -e --arg d "$want" '[.[] | select(.displayName==$d) | select((.notificationChannels // []) | length > 0)] | length > 0' <<<"$POLICIES" >/dev/null 2>&1; then
         ok "policy \"$want\""
@@ -179,10 +222,11 @@ if read_project_json POLICIES "Monitoring alert policies" \
   elif [ "${THRESH%.*}" = "$INGEST_THRESHOLD_BYTES" ]; then
     ok "ingestion cost guard at $((INGEST_THRESHOLD_BYTES/1073741824)) GiB/day"
   else
-    # Raised 5 -> 8 GiB on 2026-08-17 because steady state is ~4.1 GiB/day and
-    # 5 GiB sat only 20% above baseline. Anything that resets it to 5 has
-    # re-applied a stale snapshot.
-    note "ingestion threshold is $(( ${THRESH%.*} / 1073741824 )) GiB/day, expected $((INGEST_THRESHOLD_BYTES/1073741824)) GiB; raised 5 -> 8 on 2026-08-17 because steady state is ~4.1"
+    # The ceiling is managed in infra/log_ingestion_cost_guard.tf (raised 8 ->
+    # 16 GiB/day on 2026-11-23, when the day-over-day step-change policy took
+    # over catching sudden jumps). A different value means a hand edit or a
+    # stale apply.
+    note "ingestion threshold is $(( ${THRESH%.*} / 1073741824 )) GiB/day, expected $((INGEST_THRESHOLD_BYTES/1073741824)) GiB; managed in infra/log_ingestion_cost_guard.tf"
   fi
 fi
 
@@ -271,13 +315,24 @@ fi
 # CI, on the workstation, and in Azure — so deleting them from here breaks the
 # holder. That makes this a reporting-only control by construction.
 sec "service-account user-managed keys"
+# Epoch seconds of an RFC 3339 UTC time with GNU date (CI) or BSD date
+# (macOS); empty when neither reads it. Never "now": that made every key read
+# 0 days old on GNU systems, where the BSD-only form always failed.
+epoch_of() {
+  date -u -d "$1" +%s 2>/dev/null || date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$1" +%s 2>/dev/null || true
+}
 for sa in tr-deploy tr-ops-local tr-azure-acme-cache tr-clickhouse quill-workload enclave-dns-reconciler; do
   email="$sa@$PROJECT.iam.gserviceaccount.com"
   keys="$(g iam service-accounts keys list --iam-account="$email" --managed-by=user --format='value(name,validAfterTime)')"
   [ -z "$keys" ] && continue
   while read -r _ after; do
     [ -z "$after" ] && continue
-    age=$(( ( $(date -u +%s) - $(date -u -j -f "%Y-%m-%dT%H:%M:%SZ" "$after" +%s 2>/dev/null || echo "$(date -u +%s)") ) / 86400 ))
+    created="$(epoch_of "$after")"
+    if [ -z "$created" ]; then
+      note "$sa user-managed key has an unreadable creation time ($after), so its age is unknown"
+      continue
+    fi
+    age=$(( ( $(date -u +%s) - created ) / 86400 ))
     if [ "$age" -gt 90 ]; then
       note "$sa user-managed key is ${age}d old (CIS wants <90d; key is held outside GCP so rotation is a coordinated change)"
     else
@@ -295,6 +350,87 @@ if PROJECT_ID="$PROJECT" bash "${SCRIPT_DIR}/public_surface_edge.sh" check; then
   ok "public origins are LB-only and the backend overwrites client identity"
 else
   drift "public client-IP trust boundary failed verification"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Cloud Run ingress: every service, every region.
+# ---------------------------------------------------------------------------
+# A service at ingress `all` answers on its run.app URL from anywhere, so a
+# caller skips Cloud Armor and everything else the load balancer enforces. On
+# 2026-11-16 the combined control-plane service was at `all` in three regions,
+# and probes of /internal/admin/ arrived on those URLs, while the check above
+# read only trusted-router-public. So one listing without --region covers every
+# service in every region, and both the requested ingress and the applied
+# ingress-status must be `internal` or `internal-and-cloud-load-balancing`. A
+# service with no ingress annotation runs at Cloud Run's default, `all`.
+#
+# Services whose run.app URL is meant to answer the Internet, as region/service
+# separated by spaces, each with its reason:
+#   us-central1/lorehex-site  The static LoreHex site, deployed from source
+#       outside this repository. It has no environment, no secrets and its own
+#       runtime identity, and trusts no edge header, so its run.app URL skips
+#       nothing. (It also sits behind a serverless NEG, so it could be
+#       restricted too.)
+PUBLIC_RUN_SERVICES="us-central1/lorehex-site"
+sec "Cloud Run ingress (every service, every region)"
+# The regions a deploy puts the control plane in, read from the deploy's own
+# default in _lib.sh (not sourced: it calls gcloud). Each must appear in the
+# listing, so a listing that silently covers fewer regions cannot read clean.
+CONTROL_PLANE_REGIONS="${TR_CONTROL_PLANE_REGIONS:-$(sed -n 's/^TR_CONTROL_PLANE_REGIONS="\${TR_CONTROL_PLANE_REGIONS:-\([a-z0-9,-]*\)}"$/\1/p' "${SCRIPT_DIR}/_lib.sh")}"
+RUN_SERVICES='[]'
+if [ -z "$CONTROL_PLANE_REGIONS" ]; then
+  drift "could not derive the control-plane regions from scripts/deploy/_lib.sh"
+elif read_project_json RUN_SERVICES "Cloud Run services in every region" \
+    run services list; then
+  # gcloud exits 0 when some regions do not answer, and only warns: "The
+  # following Cloud Run regions did not respond: ... List results may be
+  # incomplete." A service in such a region was never read, so the listing
+  # is a checker failure. The rows that did arrive are still judged below.
+  if grep -Eqi 'did not respond|may be incomplete|unreachable' <<<"$READ_PROJECT_STDERR"; then
+    drift "Cloud Run services listing is incomplete: ${READ_PROJECT_STDERR}"
+  fi
+  # jq -e fails on a listing that is not a list of services, and on an empty
+  # one: every control-plane region runs at least one service.
+  if ! INGRESS_ROWS="$(jq -er '
+      if type != "array" then error("not a list") else . end
+      | .[]
+      | [(.metadata.labels["cloud.googleapis.com/location"] // "unknown-region"),
+         (.metadata.name // "unnamed-service"),
+         (.metadata.annotations["run.googleapis.com/ingress"] // "all"),
+         (.metadata.annotations["run.googleapis.com/ingress-status"] // "")]
+      | @tsv' <<<"$RUN_SERVICES" 2>/dev/null)"; then
+    drift "could not read Cloud Run services in every region: the listing is empty or not a list of services"
+  else
+    RESTRICTED=0
+    while IFS=$'\t' read -r region service ingress applied; do
+      [ -n "$service" ] || continue
+      exposed=0
+      for value in "$ingress" ${applied:+"$applied"}; do
+        case "$value" in
+          internal|internal-and-cloud-load-balancing) ;;
+          *) exposed=1 ;;
+        esac
+      done
+      detail="$ingress"
+      [ -z "$applied" ] || [ "$applied" = "$ingress" ] \
+        || detail="$ingress (applied: $applied)"
+      if [ "$exposed" = 0 ]; then
+        RESTRICTED=$((RESTRICTED + 1))
+      elif [[ " $PUBLIC_RUN_SERVICES " == *" $region/$service "* ]]; then
+        note "$region/$service ingress $detail: listed as meant to be public"
+      else
+        drift "$region/$service ingress $detail: its run.app URL answers callers that skip the load balancer"
+      fi
+    done <<<"$INGRESS_ROWS"
+    IFS=',' read -r -a WANT_REGIONS <<<"$CONTROL_PLANE_REGIONS"
+    for region in "${WANT_REGIONS[@]}"; do
+      if ! cut -f1 <<<"$INGRESS_ROWS" | grep -Fxq -- "$region"; then
+        drift "no Cloud Run service listed in control-plane region $region: the listing does not cover every region"
+      fi
+    done
+    [ "$RESTRICTED" = 0 ] \
+      || ok "$RESTRICTED Cloud Run services accept only internal or load-balancer traffic"
+  fi
 fi
 
 echo

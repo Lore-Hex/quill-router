@@ -13,6 +13,7 @@ from trusted_router.config import Settings
 from trusted_router.services.settle_outbox_apply import (
     _ACTIVITY_PARK_NOTE,
     ApplyOutcome,
+    _row_age_seconds,
     apply_frozen_settle,
 )
 from trusted_router.services.settle_outbox_audit import row_ref as _row_ref
@@ -39,6 +40,11 @@ def _audit_log(level: int, message: str, *args: Any) -> None:
 # forever before an operator takes over.
 _ACTIVITY_REPAIR_MAX_AGE_SECONDS = 6 * 60 * 60
 _REAP_BURST_ALERT_THRESHOLD = 20
+# The counter of holds the reaper gave back at their expiry with nothing
+# booked: no settle and no refund came from the gateway for two hours.
+# infra/hold_release_alerts.tf reads this name, and a test holds the places
+# it is written equal.
+_RELEASED_EXPIRED_METRIC = "gateway_hold_released_expired_total"
 
 # Wall-clock budget for the row loop, below the 300s Cloud Run / Cloud
 # Scheduler request deadline so a slow batch returns a partial result instead
@@ -55,10 +61,27 @@ _DRAIN_LEASE_SECONDS = 300
 # burn attempts toward dead, and retries after a fix lands without operator
 # SQL. Transient errors keep the attempts-counted exponential backoff.
 _DETERMINISTIC_PARK_SECONDS = 3600
-# A leased intent the fast path has not decided: asked again at the drain's
-# next pass, no attempt spent (settle_outbox_apply bounds this by the row's
-# age).
+# A leased intent the fast path has not decided: asked again after as long
+# as the row has already waited, in whole seconds from one to five minutes'
+# worth, no attempt spent (settle_outbox_apply bounds this by the row's
+# age). The park's due time is stamped from a clock in whole seconds, so a
+# wait of n falls due between n-1 and n seconds on, a wait of one within the
+# second: a row is asked at most once in a clock second. An
+# owner that is only slow decides within a second or two, so the row is
+# settled about as soon as it can be (2026-11-16: one such row, parked five
+# minutes at one second old, kept its age in the drain's published health
+# for those five minutes and closed async admission for every workspace).
+# An owner that is gone decides when its lease closes, hours later: the
+# wait doubles to the five minutes, so that row is asked a few dozen times.
+# While it is parked with this note its age is the fast path's time, and
+# the published health leaves it out of its percentiles until the park
+# falls due (storage_gcp_async_admission._ages_past_leased_waits). That
+# module keeps its own copy of this note and of the bounds, which a test
+# holds equal to these, so that this module, which the app imports
+# everywhere, does not load the Spanner SDK for a constant.
+_LEASED_UNDECIDED_PARK_FLOOR_SECONDS = 1
 _LEASED_UNDECIDED_PARK_SECONDS = 300
+_LEASED_UNDECIDED_PARK_NOTE = "fast path undecided"
 
 _monotonic = time.monotonic
 
@@ -185,6 +208,32 @@ def _reconcile_leased(reap_result: ReapPassResult) -> dict[str, int]:
     return counts
 
 
+def _count_released_holds(metric: str, count: int) -> None:
+    """One line for each hold released with no terminal from the gateway,
+    naming nothing but the counter: no workspace, key, authorization or
+    amount. infra/hold_release_alerts.tf counts the lines and notifies on
+    them, and the settle drain worker's output boundary keeps a listed
+    counter's name (settle_drain_observability._COUNTED_METRICS). Each is
+    nearly always a gateway that authorized and then sent no terminal.
+
+    Best effort: the pass has already committed when this runs, so a handler
+    that raises must not turn a finished pass into a failed one and lose its
+    answer and the scheduler's heartbeat."""
+    try:
+        for _ in range(max(0, int(count))):
+            logger.warning("metric=%s value=1", metric, extra={"metric": metric, "value": 1})
+    except Exception:  # noqa: BLE001
+        return
+
+
+def _released_at_expiry(reap_result: ReapPassResult) -> int:
+    """The holds a reaper pass gave back with nothing booked. A stream the
+    reaper ended at its last heartbeat's snapshot is charged that snapshot:
+    it is not a release, and the reaper's own line counts it
+    (snapshot_bookings)."""
+    return max(0, int(reap_result.count) - int(reap_result.snapshot_bookings))
+
+
 def drain_settle_outbox(
     limit: int,
     *,
@@ -293,6 +342,12 @@ def drain_settle_outbox(
             fingerprint=["gateway", "reaped-burst"],
             tags={"reaped_count": str(reap_result.count)},
         )
+    # Lines only: the drain's statements and what it books are unchanged.
+    try:
+        released_at_expiry = _released_at_expiry(reap_result)
+    except Exception:  # noqa: BLE001
+        released_at_expiry = 0
+    _count_released_holds(_RELEASED_EXPIRED_METRIC, released_at_expiry)
 
     if deferred:
         logger.warning(
@@ -310,6 +365,35 @@ def drain_settle_outbox(
         "reaped": reap_result.count,
         "deferred": deferred,
     }
+
+
+def _leased_undecided_park_seconds(row: SettleOutboxRow) -> int:
+    """The seconds an undecided leased intent is parked before the fast path
+    is asked again: the row's age in whole seconds, within the floor and the
+    cap. A row with no readable creation time waits the cap; the drain parks
+    none such (settle_outbox_apply counts its attempt instead)."""
+    age = _row_age_seconds(row)
+    if age is None:
+        return _LEASED_UNDECIDED_PARK_SECONDS
+    return max(_LEASED_UNDECIDED_PARK_FLOOR_SECONDS, min(_LEASED_UNDECIDED_PARK_SECONDS, int(age)))
+
+
+def _log_not_parked(row: SettleOutboxRow, what: str) -> None:
+    """A park that found no pending row this caller holds changed nothing.
+
+    The drain's lease was lost (the new holder resolves the row), or the row
+    was never written: a synchronous settle applies its frozen intent without
+    an outbox row (async_settle_handler.finish), so its caller's retry is what
+    decides it, and the drain has nothing to pick up. Saying "parked" there
+    would claim a durable intent that does not exist.
+    """
+    logger.warning(
+        "settle outbox did not park %s: no pending row held by this caller "
+        "authorization_id=%s intent_kind=%s",
+        what,
+        row.authorization_id,
+        row.intent_kind,
+    )
 
 
 def _resolve_row(
@@ -565,12 +649,14 @@ def _resolve_row(
         activity_since_text = _activity_since_text(row.last_error)
         if activity_since_text is not None:
             note = f"{_ACTIVITY_PARK_NOTE} since={activity_since_text}"
-        outbox.park(
+        if not outbox.park(
             row.authorization_id,
             row.intent_kind,
             lease_owner=lease_owner,
             note=note,
-        )
+        ):
+            _log_not_parked(row, "typed row")
+            return
         logger.warning(
             "settle outbox parked typed row authorization_id=%s intent_kind=%s",
             row.authorization_id,
@@ -579,13 +665,15 @@ def _resolve_row(
         return
 
     if outcome == ApplyOutcome.PARK_LEASED_UNDECIDED:
-        outbox.park(
+        if not outbox.park(
             row.authorization_id,
             row.intent_kind,
             lease_owner=lease_owner,
-            retry_after_seconds=_LEASED_UNDECIDED_PARK_SECONDS,
-            note="fast path undecided",
-        )
+            retry_after_seconds=_leased_undecided_park_seconds(row),
+            note=_LEASED_UNDECIDED_PARK_NOTE,
+        ):
+            _log_not_parked(row, "undecided leased intent")
+            return
         logger.warning(
             "settle outbox parked undecided leased intent authorization_id=%s intent_kind=%s",
             row.authorization_id,
@@ -599,13 +687,15 @@ def _resolve_row(
             # burns the drain's budget (each replay re-takes and re-orphans
             # the same locks) and walks the row toward dead in 8 ticks. Park
             # it: status stays 'pending' (hold frozen), attempts unchanged.
-            outbox.park(
+            if not outbox.park(
                 row.authorization_id,
                 row.intent_kind,
                 lease_owner=lease_owner,
                 retry_after_seconds=_DETERMINISTIC_PARK_SECONDS,
                 note=error_note or "apply_frozen_settle error",
-            )
+            ):
+                _log_not_parked(row, "deterministic apply error")
+                return
             logger.warning(
                 "settle outbox parked deterministic apply error authorization_id=%s "
                 "intent_kind=%s error=%s",

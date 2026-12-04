@@ -34,7 +34,7 @@
       "decision_image_input_price_per_m": null,
       "pricing_valid_until": null,
       "settlement_prices": {
-        "input_token_price_per_m": 32000,
+        "input_token_price_per_m": 19000,
         "output_token_price_per_m": 0
       }
     },
@@ -58,7 +58,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-2 through 30 November 2026, s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
+        "description": "Larger open typed-decision profile for text decisions; noul/choice/score answers with probabilities. An alias: in the EU tier s1-pro-5 (mammoth-1 27B, MIT, FP8), or s1-pro-3 (vLLM-SR d3 26B, Apache-2.0, FP8) if it cannot answer; in the Peer-to-Peer tier s1-pro-3. See model_version in every response and the S1-Model-Version header. Pin s1-pro-2 (retirement postponed), s1-pro-3 through at least 27 January 2027, or s1-pro-5 (EU tier). Text only; up to 3 questions per request, at most 8,192 input tokens per question including the state.",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -197,7 +197,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 16 options per question. Billed at the s1-fast price.",
+        "description": "Current Fast version: a 26B-A4B open typed-decision model; noul/choice/score answers with probabilities. Text only, exactly one question per request, at most 16,192 input tokens and 16 options per question. Billed at the s1-fast price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-fast-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -208,7 +208,11 @@
       "pricing_valid_until": null,
       "routable": true,
       "input_token_price_per_m": 19000,
-      "output_token_price_per_m": 0
+      "output_token_price_per_m": 0,
+      "settlement_prices": {
+        "input_token_price_per_m": 19000,
+        "output_token_price_per_m": 0
+      }
     },
     {
       "display_name": "Decision Models s1-pro-2 (GLOBAL)",
@@ -232,7 +236,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Previous Pro version, kept for customers who pin it: Perplexity Decider v1.1 27B, an open typed-decision model served in NVFP4; noul/choice/score answers with probabilities. Available through 30 November 2026. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price.",
+        "description": "Previous Pro version, kept for customers who pin it: Perplexity Decider v1.1 27B, an open typed-decision model served in NVFP4; noul/choice/score answers with probabilities. The planned retirement has been postponed. We will announce a new date before retirement. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global.",
         "example_input": "{\"model\": \"decisionmodelsio/s1-pro-2\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}",
@@ -245,7 +249,7 @@
       "input_token_price_per_m": 80000,
       "output_token_price_per_m": 0,
       "settlement_prices": {
-        "input_token_price_per_m": 38000,
+        "input_token_price_per_m": 80000,
         "output_token_price_per_m": 0
       }
     },
@@ -270,7 +274,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "Current Vision version: one image plus state, noul/choice/score answers with probabilities. Exactly one question per request, at most 16,192 input tokens and 26 options per question. Requests that contain an image are billed at the image_requests rate.",
+        "description": "Current Vision version: one image plus state, noul/choice/score answers with probabilities. Exactly one question per request, at most 16,192 input tokens and 26 options per question. Requests that contain an image are billed at the image_requests rate. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-image-pricing-unsupported.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
       },
@@ -337,7 +341,7 @@
       "supported_features": [],
       "supported_sampling_parameters": [],
       "documentation": {
-        "description": "REAX 1: open 27B typed-decision model by Decision Models (Apache-2.0); noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. `reax-1` always points to the current REAX 1 release. We may replace the model behind this id with a newer REAX version at any time, with the same API and price; we switch only to a version that measures at least as well on our evaluations. For reproducibility, pin a dated id such as `reax-1-20261021`; pinned ids stay available for at least 30 days after they stop being current.",
+        "description": "REAX 1: open 27B typed-decision model by Decision Models (Apache-2.0); noul/choice/score answers with probabilities. Text only; up to 3 questions per request, each answered separately, with at most 8,192 input tokens per question including the state. Billed at the s1-pro price. `reax-1` always points to the current REAX 1 release. We may replace the model behind this id with a newer REAX version at any time, with the same API and price; we switch only to a version that measures at least as well on our evaluations. For reproducibility, pin a dated id such as `reax-1-20261021`; pinned ids stay available for at least 30 days after they stop being current. For Global (Peer-to-Peer) requests, this model currently uses spare capacity from our contracted EU operators. EU-tier requests have priority. If this model has no capacity available for your Global request, the API can return a retryable HTTP 503 (`model_unavailable`).",
         "input_format": "POST /v1/decide: state (at most 16 KiB serialized JSON) and exactly one boolean/noul, choice or score question. The model's input-token limit also applies. No streaming. This model is not currently routable through TrustedRouter: decision-model-namespace-unsupported.",
         "output_format": "Verified answers and probabilities, with inputTokens usage. Input-only billing; output tokens are free. The EU route cannot fall back to Global."
       },
@@ -448,7 +452,7 @@
   ],
   "source": "https://api.decisionmodels.io/v1/models",
   "pricing_source": "https://api.decisionmodels.io/v1/models",
-  "generated_at": "2026-11-15T23:11:44Z",
+  "generated_at": "2026-12-03T21:28:28Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

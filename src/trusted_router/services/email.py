@@ -18,13 +18,53 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from botocore.exceptions import ClientError
+from email_validator import EmailNotValidError, validate_email
+
 from trusted_router.config import Settings
 from trusted_router.storage import STORE
 
 log = logging.getLogger(__name__)
 
-SenderProfile = Literal["default", "alerts", "notices"]
+SenderProfile = Literal["default", "alerts", "notices", "auth"]
 _SES_TAG_VALUE_RE = re.compile(r"[^A-Za-z0-9_-]+")
+# RFC 5321 path limits. Anything SES or a mail header could read as a
+# display name, a second address, a comment, or a new header line is refused.
+_MAX_ADDRESS_LENGTH = 254
+_MAX_LOCAL_PART_LENGTH = 64
+_ADDRESS_SPECIALS = frozenset('<>,;:"()[]\\')
+
+
+class EmailAddressRejected(Exception):
+    """SES refused the recipient address (InvalidParameterValue)."""
+
+
+def sendable_address(value: str) -> str | None:
+    """The lowercase bare addr-spec in ``value``, or None if it is not exactly one.
+
+    Rejects display names, angle brackets, address lists, quoted local parts,
+    comments, domain literals, whitespace, control characters and non-ASCII,
+    so the result is safe to pass as a single SES destination.
+    """
+    if not value or len(value) > _MAX_ADDRESS_LENGTH or not value.isascii():
+        return None
+    if any(ch in _ADDRESS_SPECIALS or ch.isspace() or not ch.isprintable() for ch in value):
+        return None
+    local, _, _ = value.rpartition("@")
+    if len(local) > _MAX_LOCAL_PART_LENGTH:
+        return None
+    try:
+        validate_email(
+            value,
+            check_deliverability=False,
+            allow_smtputf8=False,
+            allow_display_name=False,
+            allow_quoted_local=False,
+            allow_domain_literal=False,
+        )
+    except EmailNotValidError:
+        return None
+    return value.lower()
 
 
 @dataclass(frozen=True)
@@ -115,14 +155,30 @@ class EmailService:
             },
             "Tags": _message_tags(message),
         }
-        if message.reply_to:
-            kwargs["ReplyToAddresses"] = [message.reply_to]
+        reply_to = _reply_to_for_message(self._settings, message)
+        if reply_to:
+            kwargs["ReplyToAddresses"] = [reply_to]
         # The configuration set wires bounce + complaint events to our SNS
         # topic so the suppression list above stays current. Skip on missing
         # config set so local dev with a half-set-up SES doesn't 400.
         if configuration_set:
             kwargs["ConfigurationSetName"] = configuration_set
-        response = self._client.send_email(**kwargs)
+        try:
+            response = self._client.send_email(**kwargs)
+        except ClientError as exc:
+            error = exc.response.get("Error", {})
+            if error.get("Code") != "InvalidParameterValue":
+                raise
+            # A caller-supplied address SES will not parse is bad input, not
+            # an outage: warn (no Sentry event) and let the route answer 4xx.
+            log.warning(
+                "email_send.address_rejected recipient=%s class=%s profile=%s ses_message=%s",
+                _recipient_fingerprint(message.to),
+                message.mail_class,
+                message.sender_profile,
+                str(error.get("Message", ""))[:200],
+            )
+            raise EmailAddressRejected from None
         message_id = response.get("MessageId") if isinstance(response, dict) else None
         log.info(
             "email_send.accepted recipient=%s class=%s profile=%s message_id=%s",
@@ -163,9 +219,34 @@ def _sender_for_message(
             settings.ses_notices_from_email,
             settings.ses_notices_configuration_set,
         )
+    if message.sender_profile == "auth":
+        # Verification codes go to addresses a stranger may have typed, so
+        # they bounce far more than other mail. They never borrow the default
+        # sender's identity or configuration set.
+        if not settings.ses_auth_from_email or not settings.ses_auth_configuration_set:
+            return None
+        return (
+            settings.ses_auth_from_name,
+            settings.ses_auth_from_email,
+            settings.ses_auth_configuration_set,
+        )
     if message.sender_profile != "default" or not settings.ses_from_email:
         return None
     return settings.ses_from_name, settings.ses_from_email, settings.ses_configuration_set
+
+
+def _reply_to_for_message(settings: Settings, message: EmailMessage) -> str | None:
+    """The message's own Reply-To, else the support inbox for default-profile mail.
+
+    The default sender's address receives no mail, so a reply to account or
+    form mail without a Reply-To of its own would bounce instead of reaching
+    a person.
+    """
+    if message.reply_to:
+        return message.reply_to
+    if message.sender_profile == "default":
+        return settings.support_email or None
+    return None
 
 
 def _recipient_fingerprint(email: str) -> str:
@@ -194,46 +275,30 @@ def _message_tags(message: EmailMessage) -> list[dict[str, str]]:
 
 
 def build_verification_email(
-    *,
-    to: str,
-    verification_url: str,
-    from_name: str = "TrustedRouter",
-    acquisition_source: str | None = None,
-    acquisition_medium: str | None = None,
+    *, to: str, code: str, ttl_minutes: int, from_name: str = "TrustedRouter",
+    acquisition_source: str | None = None, acquisition_medium: str | None = None,
     acquisition_campaign: str | None = None,
 ) -> EmailMessage:
-    subject = f"Confirm your {from_name} account"
-    text = (
-        f"Welcome to {from_name}.\n\n"
-        f"Click this link to confirm your email address and finish creating your account:\n\n"
-        f"{verification_url}\n\n"
-        "The link expires in 24 hours. If you didn't try to create an account, you can ignore this email."
-    )
-    html = (
-        f"<p>Welcome to {from_name}.</p>"
-        f"<p>Click the link below to confirm your email address and finish creating your account:</p>"
-        f'<p><a href="{verification_url}">Confirm my email</a></p>'
-        "<p>The link expires in 24 hours. If you didn't try to create an account, you can ignore this email.</p>"
-    )
     return EmailMessage(
-        to=to,
-        subject=subject,
-        text_body=text,
-        html_body=html,
-        mail_class="email_verification",
-        acquisition_source=acquisition_source,
-        acquisition_medium=acquisition_medium,
+        to=to, subject=f"Your {from_name} email verification code",
+        text_body=(
+            f"Your verification code is {code}.\n\n"
+            f"Enter it in the signed-in session where you requested it within {ttl_minutes} minutes. "
+            "Do not share this code. If you did not request it, ignore this email; nothing has changed."
+        ),
+        mail_class="email_verification", sender_profile="auth",
+        acquisition_source=acquisition_source, acquisition_medium=acquisition_medium,
         acquisition_campaign=acquisition_campaign,
     )
 
 
 def build_email_in_use_notice(*, to: str, from_name: str = "TrustedRouter") -> EmailMessage:
-    """Sent instead of a verification link when a wallet account asks to add
+    """Sent instead of a verification code when an account asks to add
     an address another account already owns, so the form itself never says
     whether an address has an account."""
     subject = f"Your email address and {from_name}"
     text = (
-        f"Someone signed in to {from_name} with a crypto wallet asked to add this "
+        f"Someone signed in to {from_name} asked to add this "
         "email address to their account.\n\n"
         f"This address already belongs to a {from_name} account, so nothing was "
         "changed. If that was you, sign in with the provider you used to create "
@@ -241,7 +306,7 @@ def build_email_in_use_notice(*, to: str, from_name: str = "TrustedRouter") -> E
         "If you didn't ask for this, you can ignore this email."
     )
     html = (
-        f"<p>Someone signed in to {from_name} with a crypto wallet asked to add this "
+        f"<p>Someone signed in to {from_name} asked to add this "
         "email address to their account.</p>"
         f"<p>This address already belongs to a {from_name} account, so nothing was "
         "changed. If that was you, sign in with the provider you used to create "
@@ -254,6 +319,7 @@ def build_email_in_use_notice(*, to: str, from_name: str = "TrustedRouter") -> E
         text_body=text,
         html_body=html,
         mail_class="email_in_use_notice",
+        sender_profile="auth",
     )
 
 

@@ -37,9 +37,11 @@ var (
 // exported field is a wire field; ParseEdgePolicy refuses any other field, a
 // missing one (async_settle, its admission_workspaces and
 // admission_excluded_workspaces, edge_tickets, edge_ticket_workspaces,
-// edge_leased, overlap_workspaces, fastpath_pilot_key_windows,
-// fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude and
-// fastpath_stream_ceiling alone may be absent), a float, a duplicate key,
+// edge_leased, overlap_workspaces, decide_route, fastpath_pilot_key_windows,
+// fastpath_pilot_strict_keys, fastpath_pilot_soft_caps,
+// fastpath_edge_streams, fastpath_pilot_all, fastpath_pilot_exclude,
+// fastpath_stream_ceiling and fastpath_edge_hosted_decide alone may be absent),
+// a float, a duplicate key,
 // null anywhere but monitor_lookup_hash, and a body that is not its own
 // canonical encoding.
 type EdgePolicy struct {
@@ -73,6 +75,24 @@ type EdgePolicy struct {
 	// member out rather than write "off", and parse_edge_policy refuses "off"
 	// as this does.
 	FastpathPilotKeyWindows *string `json:"fastpath_pilot_key_windows,omitempty"`
+	// FastpathPilotStrictKeys is optional: settings.fastpath_pilot_strict_keys,
+	// whether the edge decides a budget_strict key with no lifetime limit
+	// and no spend window (StrictKeysMode;
+	// docs/design/fast-admission-e2-strict-keys.md section 5): "shadow"
+	// (composed and compared, never answered) or "enforce". Absent is off,
+	// the only form of it: the publisher leaves the member out rather than
+	// write "off", and parse_edge_policy refuses "off" as this does.
+	FastpathPilotStrictKeys *string `json:"fastpath_pilot_strict_keys,omitempty"`
+	// FastpathPilotSoftCaps is optional: settings.fastpath_pilot_soft_caps,
+	// whether the edge decides a key with a lifetime cap that is not
+	// budget_strict while it is far from the cap (SoftCapsMode;
+	// docs/design/fast-admission-e2-soft-caps.md section 5): "shadow"
+	// (composed, checked and compared, never answered) or "enforce". Absent
+	// is off, the only form of it: the publisher leaves the member out rather
+	// than write "off", and parse_edge_policy refuses "off" as this does. Go
+	// ships first: the setting that publishes it moves only once every node
+	// reads it, as a node from before refuses the whole policy.
+	FastpathPilotSoftCaps *string `json:"fastpath_pilot_soft_caps,omitempty"`
 	// FastpathEdgeStreams is optional: true when the control plane's
 	// fastpath_edge_streams, fastpath_pilot_streams and
 	// reap_snapshot_booking_enabled are all on, the edge's own switch for
@@ -82,6 +102,8 @@ type EdgePolicy struct {
 	// it (EdgeStreams) and still passes every stream until the increment
 	// that decides them.
 	FastpathEdgeStreams *bool `json:"fastpath_edge_streams,omitempty"`
+	// Hosted decide is optional and true only; absent keeps answering off.
+	FastpathEdgeHostedDecide *bool `json:"fastpath_edge_hosted_decide,omitempty"`
 	// FastpathPilotAll is optional: true when the control plane's pilot
 	// covers every workspace but FastpathPilotExclude, in place of the
 	// explicit FastpathPilotWorkspaces, which is then empty
@@ -141,6 +163,11 @@ func (p *EdgePolicy) EdgeStreams() bool {
 	return p.FastpathEdgeStreams != nil && *p.FastpathEdgeStreams
 }
 
+// HostedDecide is the explicit permission to answer hosted decision models.
+func (p *EdgePolicy) HostedDecide() bool {
+	return p.FastpathEdgeHostedDecide != nil && *p.FastpathEdgeHostedDecide
+}
+
 // StreamCeiling is the policy's fastpath_stream_ceiling, false when the
 // publisher does not carry it.
 func (p *EdgePolicy) StreamCeiling() bool {
@@ -164,6 +191,48 @@ func (p *EdgePolicy) KeyWindowsMode() string {
 		return KeyWindowsOff
 	}
 	return *p.FastpathPilotKeyWindows
+}
+
+// The modes of fastpath_pilot_strict_keys (StrictKeysMode): off, the member
+// absent, decides no budget_strict key; shadow composes a limitless strict
+// key's answer for the shadow to compare and passes it; enforce decides it
+// as an uncapped key. A strict key with any limit is never decided. Only
+// shadow and enforce are written.
+const (
+	StrictKeysOff     = "off"
+	StrictKeysShadow  = "shadow"
+	StrictKeysEnforce = "enforce"
+)
+
+// StrictKeysMode is the policy's fastpath_pilot_strict_keys, StrictKeysOff
+// when the publisher does not carry it.
+func (p *EdgePolicy) StrictKeysMode() string {
+	if p.FastpathPilotStrictKeys == nil {
+		return StrictKeysOff
+	}
+	return *p.FastpathPilotStrictKeys
+}
+
+// The modes of fastpath_pilot_soft_caps (SoftCapsMode): off, the member
+// absent, passes every key with a lifetime cap as before; shadow composes
+// and checks such a key's request for the shadow to compare and passes it;
+// enforce answers it when the room under the cap is at least ten of its
+// holds (keycap.Factor), with what the answering node answered on the key
+// lately on top, and passes it otherwise. A budget_strict key with a cap is
+// never decided. Only shadow and enforce are written.
+const (
+	SoftCapsOff     = "off"
+	SoftCapsShadow  = "shadow"
+	SoftCapsEnforce = "enforce"
+)
+
+// SoftCapsMode is the policy's fastpath_pilot_soft_caps, SoftCapsOff when
+// the publisher does not carry it.
+func (p *EdgePolicy) SoftCapsMode() string {
+	if p.FastpathPilotSoftCaps == nil {
+		return SoftCapsOff
+	}
+	return *p.FastpathPilotSoftCaps
 }
 
 // AsyncSettle is the policy's async_settle object, four booleans the
@@ -206,6 +275,8 @@ type AsyncSettle struct {
 	// EdgeDecide is fastpath_edge_decide_async: whether the edge may answer
 	// an async-v1 authorize itself.
 	EdgeDecide bool `json:"edge_decide"`
+	// DecideRoute says Python supports non-streamed decide tickets.
+	DecideRoute *bool `json:"decide_route,omitempty"`
 	// EdgeTickets is optional, present only when true (absent when off,
 	// never false): Python's sign-only route is up
 	// (POST /internal/fastpath/async-ticket), so the edge answers an
@@ -290,7 +361,15 @@ func (a *AsyncSettle) AdmitsLeased(workspace string) bool {
 	return a.OverlapWorkspaces != nil && slices.Contains(*a.OverlapWorkspaces, workspace)
 }
 
+// SupportsDecide is Python's published permission for decide tickets.
+func (a *AsyncSettle) SupportsDecide() bool {
+	return a != nil && a.DecideRoute != nil && *a.DecideRoute
+}
+
 func (a *AsyncSettle) validate() error {
+	if a.DecideRoute != nil && !*a.DecideRoute {
+		return errors.New("async_settle.decide_route is absent when off, never false")
+	}
 	if a.EdgeTickets != nil {
 		if !*a.EdgeTickets {
 			return errors.New("async_settle.edge_tickets is absent when off, never false")
@@ -462,6 +541,15 @@ func (p *EdgePolicy) validate() error {
 	}
 	if m := p.FastpathPilotKeyWindows; m != nil && *m != KeyWindowsAlert && *m != KeyWindowsEnforce {
 		return errors.New("fastpath_pilot_key_windows")
+	}
+	if m := p.FastpathPilotStrictKeys; m != nil && *m != StrictKeysShadow && *m != StrictKeysEnforce {
+		return errors.New("fastpath_pilot_strict_keys")
+	}
+	if m := p.FastpathPilotSoftCaps; m != nil && *m != SoftCapsShadow && *m != SoftCapsEnforce {
+		return errors.New("fastpath_pilot_soft_caps")
+	}
+	if s := p.FastpathEdgeHostedDecide; s != nil && !*s {
+		return errors.New("fastpath_edge_hosted_decide is absent when off, never false")
 	}
 	if s := p.FastpathEdgeStreams; s != nil && !*s {
 		return errors.New("fastpath_edge_streams is absent when off, never false")

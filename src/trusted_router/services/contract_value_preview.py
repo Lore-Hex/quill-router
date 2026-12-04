@@ -12,13 +12,14 @@ from typing import Any, NoReturn
 OPTIONS = frozenset("""
 temperature top_p top_k top_a min_p max_tokens max_output_tokens
 max_completion_tokens max_tool_calls n seed depth frequency_penalty
-presence_penalty repetition_penalty logprobs top_logprobs stream store
+presence_penalty repetition_penalty repeat_penalty logprobs top_logprobs stream store
 allow_fallbacks parallel_tool_calls background usage.include include_reasoning
 stream_options.include_usage reasoning.enabled reasoning.exclude reasoning.max_tokens
 provider.allow_fallbacks provider.require_parameters provider.zdr
 provider.max_price.prompt provider.max_price.completion provider.max_price.image
 provider.max_price.audio provider.max_price.request
 thinking.budget_tokens enable_thinking chat_template_kwargs.enable_thinking
+chat_template_kwargs.thinking
 """.split())
 ENUMS = {
     "prompt_cache_retention": "in_memory 24h",
@@ -26,7 +27,7 @@ ENUMS = {
     "reasoning_effort": "none minimal low medium high xhigh max auto",
     "reasoning.effort": "none minimal low medium high xhigh max auto",
     "output_config.effort": "low medium high xhigh max",
-    "thinking.type": "enabled disabled adaptive",
+    "thinking.type": "enabled disabled adaptive auto",
     "service_tier": "auto default flex priority scale",
     "truncation": "auto disabled",
     "provider.data_collection": "allow deny",

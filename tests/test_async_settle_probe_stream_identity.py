@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -515,3 +516,147 @@ def test_guard_coverage_edge(side, offset):
         assert calls == []
     else:
         assert check(evidence, "cohort", now, lines)["errors"] == []
+
+
+# An async-v1 settle the router accepts as pending reports no generation (the
+# gateway asserts a pending answer never carries one). The gateway copies the
+# router's verified 202 view to the top level instead; this is that literal.
+PENDING = json.loads((Path(__file__).parent / "fixtures/async_settlement/pending_v1.json")
+                     .read_text())["data"]["trusted_router_settlement"]
+BUFFERED = [shape for shape in SHAPES if not shape.stream]
+
+
+def pending_body(shape, block, *, provider_id=None):
+    # Production buffered bodies: the completion or the Responses object is
+    # the top level, with the pending block beside usage.
+    if shape.route == "/chat/completions":
+        body = {"object": "chat.completion", "choices": [{"finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+    else:
+        body = {"object": "response", "status": "completed", "usage": {"input_tokens": 10, "output_tokens": 2}}
+    body["usage"]["provider_usage"] = {"router": "direct", "gateway_region": "us-central1"}
+    if provider_id is not None:
+        body["usage"]["provider_usage"]["generation_id"] = provider_id
+    if block is not None:
+        body["trusted_router_settlement"] = block
+    return body
+
+
+def pending_block(authorization_id):
+    settlement_id = authorization_id + ".settle"
+    return dict(PENDING, settlement_id=settlement_id, status_url="/v1/settlements/" + settlement_id)
+
+
+async def run_reported(shape, body):
+    lines = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=body))) as client:
+        result = await shadow_probe.probe(client, shadow_probe.targets(Settings(environment="test"))[0], shape,
+                                          api_key="fixture-secret", monitor_region="test", report=lines.append)
+    return result, lines
+
+
+@pytest.mark.parametrize("shape", BUFFERED, ids=lambda s: s.name)
+async def test_pending_async_settlement_names_the_buffered_generation(shape):
+    result, lines = await run_reported(shape, pending_body(shape, dict(PENDING)))
+    assert result.status == "up"
+    assert result.generation_id == generation_id_for_authorization("auth-v1")
+    assert lines[0].endswith(" generation_id=" + result.generation_id)
+
+
+@pytest.mark.parametrize("shape", BUFFERED, ids=lambda s: s.name)
+async def test_buffered_without_any_identity_reports_why(shape):
+    # The production failure: 2xx, no generation_id, and the class of the
+    # failure now on the line instead of only in the sample.
+    result, lines = await run_reported(shape, pending_body(shape, None))
+    assert result.status == "down" and result.generation_id is None
+    assert result.error_type == "MissingUsageIdentity"
+    assert lines[0].split()[2] == "2xx" and "generation_id=" not in lines[0]
+    assert lines[0].endswith(" down=MissingUsageIdentity")
+
+
+@pytest.mark.parametrize("shape", BUFFERED, ids=lambda s: s.name)
+@pytest.mark.parametrize("damage", [
+    "settled", "failed", "refund", "no_suffix", "empty_authorization", "long_authorization",
+    "version", "boolean_version", "status_url", "unquoted_status_url", "cost", "negative_cost",
+    "boolean_cost", "poll", "not_object", "usage",
+])
+async def test_pending_block_must_be_the_routers_view(shape, damage):
+    block = dict(PENDING)
+    if damage in {"settled", "failed"}:
+        block["settlement_status"] = damage
+    elif damage == "refund":
+        block.update(settlement_id="auth-v1.refund", status_url="/v1/settlements/auth-v1.refund")
+    elif damage == "no_suffix":
+        block.update(settlement_id="auth-v1", status_url="/v1/settlements/auth-v1")
+    elif damage == "empty_authorization":
+        block = pending_block("")
+    elif damage == "long_authorization":
+        block = pending_block("a" * 65)
+    elif damage == "version":
+        block["v"] = 2
+    elif damage == "boolean_version":
+        block["v"] = True
+    elif damage == "status_url":
+        block["status_url"] = "/v1/settlements/auth-v2.settle"
+    elif damage == "unquoted_status_url":
+        block = pending_block("auth/v1")
+    elif damage == "cost":
+        del block["cost_microdollars"]
+    elif damage == "negative_cost":
+        block["cost_microdollars"] = -1
+    elif damage == "boolean_cost":
+        block["cost_microdollars"] = True
+    elif damage == "poll":
+        block["poll_after_ms"] = None
+    elif damage == "not_object":
+        block = block["settlement_id"]
+    body = pending_body(shape, block)
+    if damage == "usage":
+        body["usage"] = {"provider_usage": body["usage"]["provider_usage"]}
+    result = await run_reply(shape, httpx.Response(200, json=body))
+    assert result.status == "down" and result.generation_id is None
+    assert result.error_type == "MissingUsageIdentity"
+
+
+def test_longest_authorization_id_is_accepted():
+    block = pending_block("a" * 64)
+    assert (shadow_probe._buffered_generation_id(pending_body(BUFFERED[0], block))
+            == generation_id_for_authorization("a" * 64))
+
+
+@pytest.mark.parametrize("shape", BUFFERED, ids=lambda s: s.name)
+@pytest.mark.parametrize("agree", [True, False])
+async def test_reported_and_pending_identities_must_agree(shape, agree):
+    reported = generation_id_for_authorization("auth-v1" if agree else "auth-v2")
+    result = await run_reply(shape, httpx.Response(200, json=pending_body(shape, dict(PENDING), provider_id=reported)))
+    assert (result.status, result.generation_id) == (("up", reported) if agree else ("down", None))
+
+
+@pytest.mark.parametrize("shape", STREAMS, ids=lambda s: s.name)
+async def test_streams_stay_reconciled_by_count_with_a_pending_block(shape):
+    # The stream metadata event carries the block but no token usage; stream
+    # identity stays optional and is not derived from it.
+    payloads = stream_payloads(shape)
+    metadata = {"trusted_router_settlement": dict(PENDING), "usage": {"cost_microdollars": 2}}
+    metadata.update({"type": "trusted_router.settlement"} if shape.route == "/responses"
+                    else {"object": "chat.completion.chunk", "choices": []})
+    payloads.insert(len(payloads) - (shape.route == "/responses"), metadata)
+    result = await run_reply(shape, stream_reply(shape, payloads))
+    assert result.status == "up" and result.generation_id is None
+
+
+async def test_pending_identities_reconcile_with_the_cohort_check():
+    # The checker keys evidence rows by generation_id_for_authorization of the
+    # row's authorization, so a derived identity matches exactly that row.
+    now, _, results, evidence, _ = full_pass()
+    probed = []
+    for index, result in enumerate(results):
+        shape = next(s for s in SHAPES if s.name == result.shape_name)
+        if not shape.stream:
+            sample = await run_reply(shape, httpx.Response(200, json=pending_body(
+                shape, pending_block(f"auth-{shape.name}-{index % 4}"))))
+            assert sample.status == "up" and sample.generation_id == result.generation_id
+            result = replace(result, generation_id=sample.generation_id)
+        probed.append(result)
+    report = check(evidence, "cohort", now, shadow_probe.denominator(probed).splitlines())
+    assert report["errors"] == [] and report["reconciled"] == 16

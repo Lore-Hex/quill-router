@@ -198,12 +198,13 @@ func request(c authorizeCase, ctx context.Context) *http.Request {
 }
 
 // send is the case's request through the edge, and the edge's answer once
-// its refunds are sent.
+// its refunds are sent and its pass mix counted.
 func (h *decideEdge) send(t *testing.T, c authorizeCase) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	h.edge.ServeHTTP(rec, request(c, context.Background()))
 	h.edge.decider.refunds.Wait()
+	h.edge.decider.mixPending.Wait()
 	return rec
 }
 
@@ -418,7 +419,7 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 	// pass as stream.hold. With fastpath_stream_ceiling (streams section
 	// 12.4, PR 4) the same two are answered with their ceilings, and one at
 	// the bound and one request that does not stream with none.
-	if answered != 195+31 || streams != 31 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
+	if answered != 203+31 || streams != 31 || ceilings != 2 || affinity != 18 || unavailable != 3+1 || refunded != 7+1 {
 		t.Fatalf("answered %d (%d streams, %d with a ceiling, %d with a cache affinity key), unavailable %d, refunded %d: "+
 			"not the goldens' counts", answered, streams, ceilings, affinity, unavailable, refunded)
 	}
@@ -1025,6 +1026,42 @@ func TestUnavailableAnswersAreCountedByCodeAndAlerted(t *testing.T) {
 	h.edge.decider.flush()
 	if got := raised.taken(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
 		t.Fatalf("after a quiet period: %v", got)
+	}
+}
+
+// TestUnavailableAmongAnswersStaysSustained: a period with 200s and an
+// unavailable answer both adds to the run, so a fault that loses some of a
+// busy node's inserts every minute is sustained by the third such period,
+// however many inserts it answers. AlertUnavailable notifies no one
+// (infra/fastpath_alerts.tf, fastpath_alert_kinds_unnotified), so under dense
+// traffic only this rule makes a persistent partial fault page.
+func TestUnavailableAmongAnswersStaysSustained(t *testing.T) {
+	h, c := baseDecide(t)
+	var raised alerts
+	h.edge.decider.cfg.Alert = raised.raise
+	period := func() map[string][]string {
+		for range 3 {
+			h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Inserted }, codes.OK
+			if rec := h.send(t, c); rec.Code != http.StatusOK {
+				t.Fatalf("an insert: %d", rec.Code)
+			}
+		}
+		h.rows.insert, h.rows.code = func(context.Context) store.InsertOutcome { return store.Unknown }, codes.DeadlineExceeded
+		if rec := h.send(t, c); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("an unknown insert: %d", rec.Code)
+		}
+		h.edge.decider.flush()
+		return raised.taken()
+	}
+	for i := 1; i < SustainedPeriods; i++ {
+		if got := period(); len(got) != 1 || len(got[AlertUnavailable]) != 1 {
+			t.Fatalf("period %d's alerts: %v", i, got)
+		}
+	}
+	got := period()
+	if len(got) != 2 || len(got[AlertUnavailable]) != 1 || len(got[AlertUnavailableSustained]) != 1 ||
+		!strings.Contains(got[AlertUnavailableSustained][0], `in 3 periods with no 200 between them`) {
+		t.Fatalf("the third mixed period's alerts: %v", got)
 	}
 }
 

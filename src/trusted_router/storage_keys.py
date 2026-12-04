@@ -21,11 +21,11 @@ don't leak ApiKey internals.
 
 from __future__ import annotations
 
+import copy
 import threading
 import uuid
 from typing import Any
 
-from trusted_router.money import dollars_to_microdollars
 from trusted_router.scopes import validate_api_key_scopes
 from trusted_router.security import (
     hash_api_key,
@@ -46,6 +46,11 @@ from trusted_router.spend_windows import (
     window_floors,
 )
 from trusted_router.storage_errors import DeferredSettlementCapReached
+from trusted_router.storage_key_patch import apply_key_patch
+from trusted_router.storage_key_usage import (
+    chat_browser_key_index_expired,
+    is_users_chat_browser_key,
+)
 from trusted_router.storage_models import (
     ApiKey,
     ApiKeyUsageSnapshot,
@@ -54,7 +59,6 @@ from trusted_router.storage_models import (
     GatewayAuthorization,
     Reservation,
     _is_byok,
-    iso_now,
 )
 from trusted_router.types import UsageType
 
@@ -84,6 +88,10 @@ class InMemoryApiKeys:
         # Same lazy fixed-UTC-window semantics as the typed tr_key_limit columns
         # (spend_windows.py); lives beside the key so ApiKey stays a plain record.
         self.window_usage: dict[str, dict[str, list]] = {}
+        # Chat-browser key index: (workspace_id, user_id) -> {key hash: the
+        # key's expiry}. The in-memory twin of the chat_browser_key_by_member
+        # index rows.
+        self.chat_browser_keys: dict[tuple[str, str], dict[str, str | None]] = {}
 
     def reset(self) -> None:
         # Caller holds the parent lock during the global reset, so we
@@ -95,6 +103,59 @@ class InMemoryApiKeys:
         self.gateway_authorizations.clear()
         self.gateway_authorization_id_by_idempotency_key.clear()
         self.window_usage.clear()
+        self.chat_browser_keys.clear()
+
+    # ── Per-user chat-browser key index ─────────────────────────────────
+    def record_chat_browser_key(
+        self, workspace_id: str, user_id: str, key_hash: str, *, expires_at: str | None = None,
+    ) -> None:
+        with self._lock:
+            self.chat_browser_keys.setdefault((workspace_id, user_id), {})[key_hash] = expires_at
+
+    def chat_browser_key_hashes(self, workspace_id: str, user_id: str) -> list[str]:
+        with self._lock:
+            return sorted(self.chat_browser_keys.get((workspace_id, user_id), ()))
+
+    def list_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, key_hashes: list[str] | None = None,
+    ) -> list[ApiKeyUsageSnapshot]:
+        with self._lock:
+            snapshots = []
+            wanted = (
+                self.chat_browser_key_hashes(workspace_id, user_id)
+                if key_hashes is None else sorted(set(key_hashes))
+            )
+            for key_hash in wanted:
+                key = self.keys.get(key_hash)
+                if key is None or not is_users_chat_browser_key(key, workspace_id, user_id):
+                    continue
+                snapshots.append(ApiKeyUsageSnapshot(
+                    api_key=copy.copy(key),
+                    usage_microdollars=key.usage_microdollars,
+                    byok_usage_microdollars=key.byok_usage_microdollars,
+                    reserved_microdollars=key.reserved_microdollars,
+                    windows=self.window_usage_snapshot(key.hash),
+                ))
+            return snapshots
+
+    def forget_chat_browser_keys(
+        self, workspace_id: str, user_id: str, key_hashes: list[str],
+    ) -> None:
+        with self._lock:
+            indexed = self.chat_browser_keys.get((workspace_id, user_id))
+            if indexed is not None:
+                for key_hash in key_hashes:
+                    indexed.pop(key_hash, None)
+
+    def forget_expired_chat_browser_keys(
+        self, workspace_id: str, user_id: str, *, expired_before: str,
+    ) -> None:
+        with self._lock:
+            indexed = self.chat_browser_keys.get((workspace_id, user_id), {})
+            for key_hash, expires_at in list(indexed.items()):
+                body = {"expires_at": expires_at}
+                if chat_browser_key_index_expired(body, expired_before):
+                    indexed.pop(key_hash, None)
 
     # ── API key CRUD ────────────────────────────────────────────────────
     def create(
@@ -234,35 +295,11 @@ class InMemoryApiKeys:
             key = self.keys.get(key_hash)
             if key is None:
                 return None
-            if "name" in patch and patch["name"]:
-                key.name = str(patch["name"])
-            if "disabled" in patch:
-                key.disabled = bool(patch["disabled"])
-            if "limit" in patch:
-                value = patch["limit"]
-                key.limit_microdollars = None if value is None else dollars_to_microdollars(value)
-            if "limit_microdollars" in patch:
-                key.limit_microdollars = patch["limit_microdollars"]
-            if "limit_reset" in patch:
-                key.limit_reset = patch["limit_reset"]
-            for window in ("daily", "weekly", "monthly"):
-                field = f"limit_{window}_microdollars"
-                if field in patch:
-                    setattr(key, field, patch[field])
-            if "include_byok_in_limit" in patch:
-                key.include_byok_in_limit = bool(patch["include_byok_in_limit"])
-            if patch.get("budget_alert_only") is not None:
-                key.budget_alert_only = bool(patch["budget_alert_only"])
-            if "budget_alerted" in patch:
-                key.budget_alerted = dict(patch["budget_alerted"] or {})
-            if "tags" in patch:
-                key.tags = dict(patch["tags"] or {})
-            if "scopes" in patch:
-                key.scopes = validate_api_key_scopes(
-                    patch["scopes"],
-                    management=key.management,
-                )
-            key.updated_at = iso_now()
+            # The one patch semantics every backend applies, the strict-key
+            # first-limit rule included (StrictKeyFirstLimit): under the lock,
+            # so the limit-at-most lower is atomic with the read, and a refused
+            # patch leaves the stored key untouched.
+            apply_key_patch(key, patch)
             return key
 
     # ── Per-key spend-cap lifecycle ─────────────────────────────────────
@@ -474,6 +511,7 @@ class InMemoryApiKeys:
         app_id: str = "",
         app_markup_basis_points: int = 0,
         receipt_fee_basis_points: int = 0,
+        rampart_fee_basis_points: int = 0,
         app_owner_user_id: str = "",
         custom_model_id: str | None = None,
         custom_model_revision: int | None = None,
@@ -542,6 +580,7 @@ class InMemoryApiKeys:
                 app_id=app_id,
                 app_markup_basis_points=app_markup_basis_points,
                 receipt_fee_basis_points=receipt_fee_basis_points,
+                rampart_fee_basis_points=rampart_fee_basis_points or None,
                 app_owner_user_id=app_owner_user_id,
                 custom_model_id=custom_model_id,
                 custom_model_revision=custom_model_revision,

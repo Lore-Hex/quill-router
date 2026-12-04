@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime
+from typing import Any
 
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -44,6 +45,8 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     FAST_MODEL_ID,
     FREE_MODEL_ID,
     FRONTIER_MODEL_ID,
+    FUSION_BILLED_MODEL_ORDER,
+    FUSION_CODE_BILLED_MODEL_ORDER,
     FUSION_CODE_MODEL_ID,
     FUSION_MODEL_ID,
     GATEWAY_PREPAID_PROVIDER_SLUGS,
@@ -171,6 +174,8 @@ from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-c
     decide_url,
     model_vendor_provider_slugs,
     offers_chat,
+    required_orchestration_configuration,
+    serves_bare_chat,
 )
 from trusted_router.catalog_energy import (
     GREEN_MODEL_ID,
@@ -220,8 +225,11 @@ from trusted_router.catalog_registry import (  # noqa: F401 - built there, re-ex
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.image_generation import FIXED_IMAGE_PRICES_MICRODOLLARS
 from trusted_router.managed_retention import provider_retention_notice
+from trusted_router.media_discovery import media_discovery, video_list_fields
 from trusted_router.model_aliases import router_model_aliases
 from trusted_router.money import (
+    MICRODOLLARS_PER_DOLLAR,
+    TOKENS_PER_MILLION,
     microdollars_per_million_tokens_to_token_decimal,
     microdollars_to_decimal,
 )
@@ -249,12 +257,16 @@ from trusted_router.pricing import (  # noqa: F401 - re-exported for back-compat
     customer_fixed_price_microdollars,
     select_price_tier,
 )
+from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_lifecycle import (
+    ProviderPrice,
+    provider_long_context_price,
     provider_model_retired,
     provider_price_microdollars,
 )
 from trusted_router.provider_locations import inference_location_metadata, provider_geography
 from trusted_router.provider_precision import endpoint_precision_metadata, endpoint_quantization
+from trusted_router.public_price_tiers import public_token_price_tiers, token_price_tiers_payload
 from trusted_router.reasoning_metadata import reasoning_metadata
 from trusted_router.request_capabilities import (
     endpoint_capabilities,
@@ -327,6 +339,19 @@ from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_prici
 # dispatch.
 
 
+def is_publicly_listed(model: Model, *, include_internal: bool = False) -> bool:
+    """Shared visibility rule for public model listings.
+
+    Callers retain their own meta-model, listing-alias and monitor policies.
+    The regional directory historically includes internal models; its explicit
+    opt-in preserves that output while sharing capability visibility here.
+    """
+    return (include_internal or not model.internal_only) and (
+        not model.supports_rerank
+        or bool((provider := PROVIDERS.get(model.provider)) and provider.supports_rerank)
+    )
+
+
 def orchestration_primitive(model_id: str) -> str | None:
     return ORCHESTRATION_PRIMITIVE_BY_MODEL_ID.get(model_id)
 
@@ -387,18 +412,23 @@ def effective_endpoint(
     )
     if provider_price is None:
         return endpoint
-    prompt_price = _customer_price(provider_price.prompt_microdollars_per_million_tokens)
-    completion_price = _customer_price(provider_price.completion_microdollars_per_million_tokens)
-    cached_prompt_price = (
-        _customer_price(provider_price.prompt_cached_microdollars_per_million_tokens)
-        if provider_price.prompt_cached_microdollars_per_million_tokens is not None
-        else None
+    input_only = (endpoint.provider, endpoint.model_id) in INPUT_ONLY_PROVIDER_MODELS
+    (base_tier,) = _announced_customer_tier(provider_price, input_only=input_only)
+    prompt_price = base_tier.prompt_price_microdollars_per_million_tokens
+    completion_price = base_tier.completion_price_microdollars_per_million_tokens
+    tiers: tuple[PriceTier, ...] = (base_tier,)
+    long_context = provider_long_context_price(
+        endpoint.provider,
+        endpoint.model_id,
+        at=at,
     )
-    tiers = _flat_tier(
-        prompt_price,
-        completion_price,
-        prompt_cached=cached_prompt_price,
-    )
+    if long_context is not None:
+        # Keep the provider's context tiers: a long prompt must not be
+        # billed at the short-context rate just because a price is pinned.
+        tiers = (
+            replace(base_tier, max_prompt_tokens=long_context.above_prompt_tokens),
+            *_announced_customer_tier(long_context.price, input_only=input_only),
+        )
     return replace(
         endpoint,
         prompt_price_microdollars_per_million_tokens=prompt_price,
@@ -407,6 +437,15 @@ def effective_endpoint(
         published_completion_price_microdollars_per_million_tokens=completion_price,
         price_tiers=tiers,
         published_price_tiers=tiers,
+    )
+
+
+def _announced_customer_tier(price: ProviderPrice, *, input_only: bool) -> tuple[PriceTier, ...]:
+    cached = price.prompt_cached_microdollars_per_million_tokens
+    return _flat_tier(
+        _customer_price(price.prompt_microdollars_per_million_tokens),
+        0 if input_only else _customer_price(price.completion_microdollars_per_million_tokens),
+        prompt_cached=_customer_price(cached) if cached is not None else None,
     )
 
 
@@ -502,10 +541,56 @@ def _meta_price_range(
             and getattr(endpoint, attr, 0) > 0
         ]
         return (min(values), max(values)) if values else (0, 0)
-    values = [getattr(c, attr) for c in candidates if getattr(c, attr, 0) > 0]
+    values = [getattr(c, attr) for c in billed_member_models(model_id) if getattr(c, attr, 0) > 0]
     if not values:
         return (0, 0)
     return (min(values), max(values))
+
+
+# Orchestration primitives with no fixed members: the caller must choose the
+# panel (analysis_models or a preset), judge and final models, any of which
+# may be any catalog model. No sound bound exists, so they publish
+# OpenRouter's variable-price sentinel instead of a misleading $0.
+VARIABLE_PRICE_META_MODEL_IDS = frozenset({SYNTH_MODEL_ID, SYNTH_CODE_MODEL_ID})
+VARIABLE_PRICE = "-1"
+# The same sentinel in microdollars per million tokens, so the microdollar
+# fields still convert exactly to the decimal strings beside them.
+VARIABLE_PRICE_MICRODOLLARS = -MICRODOLLARS_PER_DOLLAR * TOKENS_PER_MILLION
+
+# Billed-member sets for panels whose catalog candidate list is empty because
+# they never route through the control plane.
+_BILLED_MEMBER_MODEL_ORDERS: dict[str, tuple[str, ...]] = {
+    FUSION_MODEL_ID: FUSION_BILLED_MODEL_ORDER,
+    FUSION_CODE_MODEL_ID: FUSION_CODE_BILLED_MODEL_ORDER,
+}
+
+
+def _has_own_token_price(model: Model) -> bool:
+    return (
+        model.prompt_price_microdollars_per_million_tokens > 0
+        or model.completion_price_microdollars_per_million_tokens > 0
+    )
+
+
+def billed_member_models(model_id: str, _seen: frozenset[str] = frozenset()) -> list[Model]:
+    """Concrete models a request naming this meta model can be billed for.
+
+    Orchestrations bill every inner call at the inner model's own price. A
+    member that is itself an unpriced TrustedRouter composition (an advisor
+    whose worker is a panel) is expanded to the models it bills: reading its
+    own $0 dropped it, and an advisor built only from panels published $0.
+    """
+    order = _BILLED_MEMBER_MODEL_ORDERS.get(model_id)
+    candidates = _models_for_ids(order) if order is not None else meta_candidate_models(model_id)
+    seen = _seen | {model_id}
+    members: list[Model] = []
+    for candidate in candidates:
+        if candidate.id in META_MODEL_IDS and not _has_own_token_price(candidate):
+            if candidate.id not in seen:
+                members.extend(billed_member_models(candidate.id, seen))
+        else:
+            members.append(candidate)
+    return members
 
 
 def _model_max_privacy_tier(model: Model, endpoints: list[ModelEndpoint]) -> int:
@@ -523,6 +608,8 @@ def _model_max_privacy_tier(model: Model, endpoints: list[ModelEndpoint]) -> int
             if endpoint.provider in renewable_provider_slugs()
         ]
         return max(tiers, default=PRIVACY_TIER_STANDARD)
+    if model.id in WEAKEST_MEMBER_PRIVACY_MODEL_IDS:
+        return _weakest_member_privacy_tier(model.id)
     if model.id in META_MODEL_IDS:
         for candidate in meta_candidate_models(model.id):
             tiers.append(model_max_privacy_tier(candidate))
@@ -532,6 +619,32 @@ def _model_max_privacy_tier(model: Model, endpoints: list[ModelEndpoint]) -> int
         if not tiers and model.provider in PROVIDERS:
             tiers.append(model_provider_privacy_tier(model.id, model.provider))
     return max(tiers) if tiers else PRIVACY_TIER_STANDARD
+
+
+# Combos that send every request to every member: the panel answers in
+# parallel and a member fuses, so the prompt reaches all of them. Their
+# posture is the weakest member's, never the best. Each member counts only the
+# routes the combo may use (US-headquartered for US-only ids). A member with
+# no such route fails closed to Standard.
+WEAKEST_MEMBER_PRIVACY_MODEL_IDS = frozenset({LIBERTY_4_0_MODEL_ID, LIBERTY_4_1_MODEL_ID})
+
+
+def _weakest_member_privacy_tier(model_id: str) -> int:
+    us_only = model_id in US_PROVIDER_ONLY_MODEL_IDS
+    member_tiers = [
+        max(
+            (
+                endpoint_privacy_tier(endpoint)
+                for endpoint in endpoints_for_model(member.id)
+                if not us_only
+                or PROVIDERS[endpoint.provider].provider_headquarters_country
+                == PROVIDER_JURISDICTION_US
+            ),
+            default=PRIVACY_TIER_STANDARD,
+        )
+        for member in meta_candidate_models(model_id)
+    ]
+    return min(member_tiers, default=PRIVACY_TIER_STANDARD)
 
 
 def model_max_privacy_tier(model: Model) -> int:
@@ -843,8 +956,16 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         prompt_max += SELECTOR_PROMPT_MICRODOLLARS_PER_MILLION
         pub_prompt_min += SELECTOR_PROMPT_MICRODOLLARS_PER_MILLION
         pub_prompt_max += SELECTOR_PROMPT_MICRODOLLARS_PER_MILLION
+    variable_price = model.id in VARIABLE_PRICE_META_MODEL_IDS
+    if variable_price:
+        # Every microdollar field carries the sentinel too, so no field on the
+        # row reads as $0 (free) for a billed orchestration. It converts to
+        # exactly "-1" below.
+        prompt_min = prompt_max = completion_min = completion_max = VARIABLE_PRICE_MICRODOLLARS
+        pub_prompt_min = pub_prompt_max = VARIABLE_PRICE_MICRODOLLARS
+        pub_completion_min = pub_completion_max = VARIABLE_PRICE_MICRODOLLARS
 
-    pricing: dict[str, str] = {
+    pricing: dict[str, Any] = {
         "prompt": microdollars_per_million_tokens_to_token_decimal(prompt_min),
         "completion": microdollars_per_million_tokens_to_token_decimal(completion_min),
     }
@@ -871,6 +992,21 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     )
     if model_cached is not None:
         pricing["input_cache_read"] = microdollars_per_million_tokens_to_token_decimal(model_cached)
+    if not is_meta:
+        # Several routes can share the headline prompt price. Among them a
+        # Credits route's tiers are shown before any other, so a flat BYOK
+        # route at the same price cannot hide what a prepaid request is charged.
+        headline_prompt = headline_route.prompt_price_microdollars_per_million_tokens
+        candidates: list[Model | ModelEndpoint] = list(endpoints) if endpoints else [headline_route]
+        tied = [
+            route for route in candidates
+            if route.prompt_price_microdollars_per_million_tokens == headline_prompt
+        ]
+        tied.sort(key=lambda route: getattr(route, "usage_type", None) != "Credits")
+        for route in tied:
+            if public_tiers := public_token_price_tiers(route, model):
+                pricing["tiers"] = token_price_tiers_payload(public_tiers)
+                break
     if model.request_price_microdollars:
         pricing["request"] = microdollars_to_decimal(model.request_price_microdollars)
     fixed_image_prices = FIXED_IMAGE_PRICES_MICRODOLLARS.get(model.id)
@@ -894,6 +1030,16 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         auto_candidates = [c.id for c in meta_candidate_models(model.id)]
     if model.hidden_public_metadata:
         route_kind = "private_proxy" if model.id in PRIVATE_PROXY_MODEL_TARGETS else "private_orchestration"
+
+    # A catalog candidate is not evidence of which model saw a prompt. In
+    # particular an advisor, judge or nested panel may require other hops.
+    composite = route_kind.endswith("_orchestration") or route_kind in {"fusion_panel", "private_proxy"}
+    documented = not composite or model.id in WEAKEST_MEMBER_PRIVACY_MODEL_IDS
+    available_tier = _model_max_privacy_tier(model, endpoints) if documented else None
+    display_tier = PRIVACY_TIER_STANDARD if available_tier is None else available_tier
+    default_floor = ROUTING_MODEL_MIN_PRIVACY_TIERS.get(
+        ROUTING_MODEL_ALIAS_TARGETS.get(model.id, model.id), PRIVACY_TIER_STANDARD,
+    )
 
     documentation = (
         model.documentation.to_dict()
@@ -927,12 +1073,12 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         "required_provider_jurisdiction": (
             PROVIDER_JURISDICTION_US if model.id in US_PROVIDER_ONLY_MODEL_IDS else None
         ),
-        # Highest privacy tier reachable for this model — the max across
-        # every provider that serves it (a request can route to the best
-        # one). Lets the picker / SEO pages show "this model can run
-        # confidential" without re-deriving from raw posture flags.
-        "privacy_tier": _model_max_privacy_tier(model, endpoints),
-        "privacy_tier_label": PRIVACY_TIER_LABELS[_model_max_privacy_tier(model, endpoints)],
+        "privacy_tier": display_tier,
+        "privacy_tier_label": PRIVACY_TIER_LABELS[display_tier],
+        "privacy_tier_scope": "available_route" if documented else "not_established",
+        "available_privacy_tier": available_tier,
+        "default_min_privacy_tier": default_floor,
+        "default_min_privacy_tier_label": PRIVACY_TIER_LABELS[default_floor],
         **({
             "routing_tier": "Trusted",
             "required_provider_slugs": list(TRUSTED_PROVIDER_ORDER),
@@ -957,7 +1103,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         **({"aliases": router_model_aliases(model.id)} if router_model_aliases(model.id) else {}),
         "configuration_hidden": model.hidden_public_metadata,
         "synthetic_monitor": model.id == MONITOR_MODEL_ID,
-        "internal_only": model.internal_only or model.id == MONITOR_MODEL_ID,
+        # Share provider and model visibility across public projections.
+        "internal_only": not is_publicly_listed(model) or model.id == MONITOR_MODEL_ID,
         # Capability flags so OpenRouter-compat clients (and TR's own chat
         # picker) can tell an embedding model from a chat model without
         # parsing `architecture.modality`.
@@ -966,8 +1113,16 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         # it answers POST /v1/decide only: advertised as chat-capable it showed
         # up in the chat picker and as a custom-model base, and both then
         # refused it.
-        "supports_chat": offers_chat(model),
-        "supports_responses": offers_chat(model) or model.id == POLYPHEMUS_MODEL_ID,
+        # A primitive with no built-in configuration refuses a bare request
+        # (400 until the caller configures it), so it is not advertised as
+        # plain chat; required_configuration says what makes it work.
+        "supports_chat": serves_bare_chat(model),
+        "supports_responses": serves_bare_chat(model) or model.id == POLYPHEMUS_MODEL_ID,
+        **(
+            {"required_configuration": list(required_orchestration_configuration(model.id))}
+            if required_orchestration_configuration(model.id)
+            else {}
+        ),
         **({
             "pricing_type": "selection_fee_plus_selected_model_tokens",
             "selector_pricing_unit": "prompt_tokens",
@@ -979,6 +1134,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         }
            if model.id == POLYPHEMUS_MODEL_ID else {}),
         "supports_embeddings": model.supports_embeddings,
+        "supports_rerank": model.supports_rerank,
         "supports_video": model.supports_video,
         # True for hosted decision models AND for the chat models the gateway
         # drives as decision models on POST /v1/decide.
@@ -1024,6 +1180,13 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
             for endpoint, capability in zip(endpoints, capabilities, strict=True)
         ],
     }
+    media = media_discovery(model.id, endpoints, pricing)
+    video_fields: dict[str, object] = {}
+    if media is not None:
+        tr_block["media"] = media
+        supported_parameters = union_supported_parameters(supported_parameters, tuple(media["parameters"]))
+        if media["endpoint"] == "/v1/videos":
+            video_fields = video_list_fields(media)
     # Orchestrators can select/subcall different models and have no stable
     # endpoint contract. Do not manufacture capabilities from an empty pool.
     if not is_meta and not model.hidden_public_metadata:
@@ -1106,6 +1269,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
             "instruct_type": None,
         },
         "pricing": pricing,
+        **video_fields,
         **({"supported_voices": list(SPEECH_MODELS[model.id].voices)} if model.id in SPEECH_MODELS else {}),
         "top_provider": {
             "context_length": context_length,
@@ -1160,7 +1324,9 @@ def provider_to_openrouter_shape(provider: Provider) -> dict[str, object]:
         "provider_policy": provider.provider_policy,
         "retention_notice": provider_retention_notice(provider.slug),
         "retention_requires_model_review": provider.slug in {"openai", "google-vertex", "azure"},
-        "trusted_provider": provider_privacy_tier(provider) == PRIVACY_TIER_TRUSTED,
+        "trusted_provider": (
+            provider.slug in TRUSTED_PROVIDER_SLUGS and provider_confidential_inference(provider, prepaid=True)
+        ),
         "provider_policy_url": provider.provider_policy_url,
         "provider_headquarters_country": provider.provider_headquarters_country,
         "provider_us_based": provider.provider_headquarters_country == PROVIDER_JURISDICTION_US,

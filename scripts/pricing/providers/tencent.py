@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -11,25 +14,54 @@ from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import ModelPrice, PriceTier, ProviderPricingResult, fetch_html
 from scripts.pricing.model_ids import canonicalize_unqualified_model_id
+from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
-from trusted_router.provider_lifecycle import TENCENT_HY4_LIST_PRICE, TENCENT_OFF_PEAK_PRICES
+from trusted_router.provider_lifecycle import (
+    TENCENT_HY3_RETIREMENT_AT,
+    TENCENT_HY4_LIST_PRICE,
+    TENCENT_HY4_PROMOTION_END_AT,
+    TENCENT_HY4_PROMOTION_PRICE,
+    TENCENT_HY4_PROMOTION_START_AT,
+    TENCENT_OFF_PEAK_PRICES,
+)
 
 SLUG = "tencent"
 BASE_URL = "https://tokenhub-intl.tencentcloudmaas.com/v1"
 URL = f"{BASE_URL}/models"
-# The international documentation mirror serves the same first-party tables
-# without the main site's JavaScript challenge. Region tabs must stay separate.
+# The international documentation mirror served the first-party tables without
+# the main site's JavaScript challenge until 2026-11-19, when it began to 301
+# to www.tencentcloud.com, which answers with that challenge instead of the
+# document. Region tabs must stay separate.
 PRICING_URL = "https://intl.cloud.tencent.com/document/product/1300/78937"
 MODELS_DOC_URL = "https://intl.cloud.tencent.com/document/product/1300/78934"
+# Marker sets of the EdgeOne bot-challenge variants served in place of a
+# document: the 2026-11-19 cookie script, and from 2026-11-30 the
+# EOJsChallengeSDK interstitial (no tables, no cookie names). A response is a
+# challenge only when it has no table and carries every marker of one variant.
+# Never solve or evade it: name it so the hold says why, and keep the committed
+# manifest until it expires.
+_BOT_CHALLENGE_MARKER_SETS = (
+    ("__tst_status", "EO_Bot_Ssid"),
+    ("TEOJsChallengeSdk", "EOJsChallengeSDK"),
+)
 MANIFEST_PATH = Path(__file__).resolve().parents[3] / "src/trusted_router/data/provider_models/tencent.json"
 MANIFEST_STALE_FALLBACK = True
 _METADATA: dict[str, dict[str, Any]] = {}
 _MODEL_NAMES: dict[str, str] = {}
+# Prices from the signed TokenHub API, keyed by native ID, when this refresh
+# has a Tencent Cloud API credential; None means the documentation path.
+_API_PRICES: dict[str, ModelPrice] | None = None
 _EXPLICIT_MAP: dict[str, str] = {}
 _SCHEDULED_NAMES = {"deepseek-v4.1-flash", "deepseek-v4-flash 0731 ga", "deepseek-v4-pro 0813 ga"}
 # New in the November table, but not yet approved for Tencent scheduled billing.
 # Do not infer its runtime schedule from a similarly named DeepSeek route.
 _UNSUPPORTED_PRICE_NAMES = {"deepseek-v4.1-flash-1017"}
+# The Singapore table labels these "Vendor Direct"; DescribeModelList omits
+# that label on their display names. Never borrow a Tencent-hosted tariff.
+_VENDOR_DIRECT_IDS = frozenset({
+    "deepseek/deepseek-flash", "deepseek-v4-pro-202606", "deepseek-v4-flash-202605",
+    "deepseek/deepseek-v4-flash-vision-exp",
+})
 _PRICE_HEADERS = [
     "Model Name", "Condition (token)", "Peak/Off-Peak Billing",
     "Input Tokens (USD / million tokens)", "Output Tokens (USD / million tokens)",
@@ -50,6 +82,15 @@ _HY4_DISCOUNT_NOTICE = (
 
 def _name(value: str) -> str:
     return " ".join(value.casefold().split())
+
+
+def _document(url: str) -> str:
+    html = fetch_html(url)
+    if "<table" not in html and any(
+        all(marker in html for marker in markers) for markers in _BOT_CHALLENGE_MARKER_SETS
+    ):
+        raise ValueError("tencent: documentation host served a JavaScript bot challenge, not the document")
+    return html
 
 
 def canonical_model_id(native_id: str) -> str | None:
@@ -195,7 +236,7 @@ def parse_prices(html: str) -> dict[str, ModelPrice]:
             prices[name] = ModelPrice(tiers=[low])
         elif [e[0] for e in entries] == ["Input length (0, 512k]", "Input length 512k+"] and all(e[1] == "-" for e in entries):
             low, high = (entry[2] for entry in entries)
-            prices[name] = ModelPrice(tiers=[PriceTier(512 * 1024, low.prompt_micro_per_m, low.completion_micro_per_m, low.prompt_cached_micro_per_m), high])
+            prices[name] = ModelPrice(tiers=[PriceTier(512 * tencent_cloud_api.PRICE_TIER_K, low.prompt_micro_per_m, low.completion_micro_per_m, low.prompt_cached_micro_per_m), high])
         else:
             raise ValueError(f"tencent: unsupported pricing condition for {name}")
     if "hy4" in grouped:
@@ -213,17 +254,103 @@ def parse_prices(html: str) -> dict[str, ModelPrice]:
     return prices
 
 
+def _api_credentials() -> tuple[str, str] | None:
+    secret_id = os.environ.get(tencent_cloud_api.SECRET_ID_ENV, "").strip()
+    secret_key = os.environ.get(tencent_cloud_api.SECRET_KEY_ENV, "").strip()
+    return (secret_id, secret_key) if secret_id and secret_key else None
+
+
+def _now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _pre_offline_ids() -> frozenset[str]:
+    return frozenset({"hy3"}) if _now() < TENCENT_HY3_RETIREMENT_AT else frozenset()
+
+
+def _hy4_list_price(price: ModelPrice) -> ModelPrice:
+    """HY4's manifest price is its list tariff; the runtime applies the promotion."""
+    expected = TENCENT_HY4_LIST_PRICE
+    promotion = TENCENT_HY4_PROMOTION_PRICE
+    tier = (price.tiers[0].prompt_micro_per_m, price.tiers[0].completion_micro_per_m,
+            price.tiers[0].prompt_cached_micro_per_m) if len(price.tiers) == 1 else None
+    list_tier = PriceTier(
+        None, expected.prompt_microdollars_per_million_tokens,
+        expected.completion_microdollars_per_million_tokens,
+        expected.prompt_cached_microdollars_per_million_tokens,
+    )
+    if price.tiers == [list_tier]:
+        return price
+    # The API may quote the rate in force. Accept the reviewed promotion only
+    # inside its window, and store the list tariff the runtime discounts.
+    if TENCENT_HY4_PROMOTION_START_AT <= _now() < TENCENT_HY4_PROMOTION_END_AT and tier == (
+        promotion.prompt_microdollars_per_million_tokens,
+        promotion.completion_microdollars_per_million_tokens,
+        promotion.prompt_cached_microdollars_per_million_tokens,
+    ):
+        return ModelPrice(tiers=[list_tier])
+    raise ValueError("tencent: HY4 list tariff changed; review runtime billing")
+
+
+def _committed_rows() -> dict[str, dict[str, Any]]:
+    try:
+        manifest = json.loads(MANIFEST_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return {
+        str(row["upstream_id"]): row for row in manifest.get("models", [])
+        if isinstance(row, dict) and row.get("upstream_id")
+    }
+
+
+def _api_models(credentials: tuple[str, str]) -> tuple[dict[str, dict[str, Any]], dict[str, ModelPrice]]:
+    """Model metadata and prices from the signed TokenHub DescribeModelList."""
+    scheduled = frozenset(
+        native for native in (model_id.split("/", 1)[1] for model_id in TENCENT_OFF_PEAK_PRICES)
+    )
+    specs, prices = tencent_cloud_api.parse_model_list(
+        tencent_cloud_api.fetch_model_list(*credentials),
+        scheduled_ids=scheduled, excluded_ids=_VENDOR_DIRECT_IDS.union(_UNSUPPORTED_PRICE_NAMES),
+        pre_offline_ids=_pre_offline_ids(),
+    )
+    if "hy4" in prices:
+        prices["hy4"] = _hy4_list_price(prices["hy4"])
+    # The API has no capability flags in the documented form. Keep each
+    # model's reviewed features and modalities; new models start text-only.
+    committed = _committed_rows()
+    documented: dict[str, dict[str, Any]] = {}
+    for native_id, spec in specs.items():
+        known = committed.get(native_id, {})
+        documented[native_id] = {
+            "price_name": native_id,
+            "supported_features": list(known.get("supported_features", [])),
+            "context_length": spec["context_length"] or known.get("context_length"),
+            "max_output_tokens": spec["max_output_tokens"] or known.get("max_output_tokens"),
+            "input_modalities": list(known.get("input_modalities", ["text"])),
+            "output_modalities": list(known.get("output_modalities", ["text"])),
+        }
+    return documented, prices
+
+
 def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    global _API_PRICES
     _METADATA.clear()
     _MODEL_NAMES.clear()
     _EXPLICIT_MAP.clear()
-    documented = parse_models(fetch_html(MODELS_DOC_URL))
+    _API_PRICES = None
+    credentials = _api_credentials()
+    if credentials is not None:
+        documented, _API_PRICES = _api_models(credentials)
+    else:
+        documented = parse_models(_document(MODELS_DOC_URL))
     normalized: list[dict[str, Any]] = []
+    pre_offline = _pre_offline_ids()
     for source in rows:
         native_id = str(source.get("id", ""))
         model_id = canonical_model_id(native_id)
         metadata = documented.get(native_id)
-        if source.get("status") != "online" or model_id is None or metadata is None:
+        available = source.get("status") == "online" or (source.get("status") == "pre-offline" and native_id in pre_offline)
+        if not available or model_id is None or metadata is None:
             continue
         _EXPLICIT_MAP[native_id] = model_id
         _MODEL_NAMES[model_id] = metadata["price_name"]
@@ -233,7 +360,7 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _load_prices() -> dict[str, ModelPrice]:
-    prices = parse_prices(fetch_html(PRICING_URL))
+    prices = _API_PRICES if _API_PRICES is not None else parse_prices(_document(PRICING_URL))
     result = {model_id: prices[name] for model_id, name in _MODEL_NAMES.items() if name in prices}
     for model_id, expected in TENCENT_OFF_PEAK_PRICES.items():
         price = result.get(model_id)
@@ -267,9 +394,13 @@ UPSTREAM_ID_MAP = CATALOG.upstream_id_map
 
 def fetch() -> ProviderPricingResult:
     result = CATALOG.fetch()
+    if _API_PRICES is not None:
+        result.fetched_url = tencent_cloud_api.SOURCE_URL
+        result.notes.append("Singapore model tariffs from signed TokenHub DescribeModelList")
     for model_id, row in CATALOG.discovered_rows.items():
         row.update(_METADATA.get(model_id, {}))
     return result
 
 
-write_provider_manifest = CATALOG.write_provider_manifest
+def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
+    return CATALOG.write_provider_manifest(result, pricing_source_url=result.fetched_url)

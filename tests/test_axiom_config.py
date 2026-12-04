@@ -486,9 +486,11 @@ def test_trustedos_inquiry_log_ships_lengths_not_free_text(
     assert "ada@example.com" not in shipped_message
 
 
-def test_trustedos_inquiry_no_recipient_log_ships_lengths_not_free_text(
+def test_trustedos_inquiry_without_ses_log_ships_lengths_not_free_text(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
+    # No inbox and no SES configured: the lead goes to the enterprise inbox,
+    # the send cannot happen, and the lead is logged locally only.
     company = "Round Two Company Marker"
     message = "Round two no recipient message marker."
     client = _trustedos_client(
@@ -507,13 +509,13 @@ def test_trustedos_inquiry_no_recipient_log_ships_lengths_not_free_text(
             )
 
     assert response.status_code == 200
-    shipped_messages = _scrubbed_trustedos_messages(caplog, "trustedos_inquiry.no_recipient")
+    shipped_messages = _scrubbed_trustedos_messages(caplog, "trustedos_inquiry.delivery_failed")
     assert len(shipped_messages) == 1
     _assert_inquiry_log_minimized(shipped_messages[0], company=company, message=message)
     _assert_lead_log_local_only(
         lead_capture.records,
         root_capture.records,
-        recipient=None,
+        recipient="enterprise@trustedrouter.com",
         company=company,
         message=message,
     )

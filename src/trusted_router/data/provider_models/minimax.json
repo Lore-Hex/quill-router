@@ -1,8 +1,8 @@
 {
   "provider": "minimax",
   "source": "https://api.minimax.io/v1/models",
-  "generated_at": "2026-11-15T23:11:44Z",
-  "model_count": 9,
+  "generated_at": "2026-12-04T18:33:39Z",
+  "model_count": 10,
   "models": [
     {
       "id": "minimax/minimax-m3",
@@ -281,6 +281,34 @@
       "input_token_price_per_m": 150000,
       "output_token_price_per_m": 600000,
       "cached_input_token_price_per_m": 15000
+    },
+    {
+      "id": "minimax/minimax-m4",
+      "upstream_id": "MiniMax-M4",
+      "display_name": "MiniMax-M4",
+      "title": "MiniMax-M4",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "context_length": 1000000,
+      "max_output_tokens": 262144,
+      "supported_parameters": [
+        "tools",
+        "reasoning_effort"
+      ],
+      "created": 1796276720,
+      "input_token_price_per_m": 800000,
+      "output_token_price_per_m": 3100000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "pricing_source": "https://platform.minimax.io/docs/guides/pricing-paygo.md"

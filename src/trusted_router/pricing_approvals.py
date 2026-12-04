@@ -18,15 +18,46 @@ _GEMINI_TTS_TRANSITIONS = {
 
 # Google's Standard Gemini 4 introduction ends November 30, 2026, on both
 # official pricing pages. These exact routes and complete tariffs only.
+#
+# The spike gate compares two route spellings of the same endpoint: the
+# provider manifest's "[slug:slug:native-id]" and the published snapshot's
+# "[slug:tag:model-id]" (Vertex's snapshot tag is "google-vertex/global").
+# Approving only the manifest spelling left the snapshot routes failing, so
+# every hourly refresh from 2026-12-01 held both Google providers at the
+# introductory $2 / $10. Both spellings are listed; neither widens the tariff.
 _GEMINI_4_EFFECTIVE_ON = date(2026, 12, 1)
+_GEMINI_4_STANDARD = ((2_000_000, 10_000_000), (4_000_000, 20_000_000))
+_GEMINI_4_CACHED_INPUT = ((100_000, 0), (200_000, 0))
 _GEMINI_4_TRANSITIONS = {
-    f"google/gemini-4-{model} [{provider}:{provider}:gemini-4-{model}]{suffix}": pair
-    for model in ("argon", "carbon")
-    for provider in ("google-ai-studio", "google-vertex")
-    for suffix, pair in (
-        ("", ((2_000_000, 10_000_000), (4_000_000, 20_000_000))),
-        (" cached-input", ((100_000, 0), (200_000, 0))),
-    )
+    **{
+        f"google/gemini-4-{model} [{provider}:{provider}:gemini-4-{model}]{suffix}": pair
+        for model in ("argon", "carbon")
+        for provider in ("google-ai-studio", "google-vertex")
+        for suffix, pair in (
+            ("", _GEMINI_4_STANDARD),
+            (" cached-input", _GEMINI_4_CACHED_INPUT),
+        )
+    },
+    **{
+        f"google/gemini-4-{model} [{provider}:{tag}:google/gemini-4-{model}]": _GEMINI_4_STANDARD
+        for model in ("argon", "carbon")
+        for provider, tag in (
+            ("google-ai-studio", "google-ai-studio"),
+            ("google-vertex", "google-vertex/global"),
+        )
+    },
+}
+
+# Google's Standard Gemini Robotics ER 2 Preview introduction ends December 31,
+# 2026 (https://ai.google.dev/gemini-api/docs/pricing#gemini-robotics-er-2).
+_GEMINI_ROBOTICS_ER_2_EFFECTIVE_ON = date(2027, 1, 1)
+_GEMINI_ROBOTICS_ER_2_ROUTE = (
+    "google/gemini-robotics-er-2-preview"
+    " [google-ai-studio:google-ai-studio:gemini-robotics-er-2-preview]"
+)
+_GEMINI_ROBOTICS_ER_2_TRANSITIONS = {
+    _GEMINI_ROBOTICS_ER_2_ROUTE: ((1_000_000, 5_000_000), (2_000_000, 10_000_000)),
+    _GEMINI_ROBOTICS_ER_2_ROUTE + " cached-input": ((100_000, 0), (200_000, 0)),
 }
 
 # https://decisionmodels.io/pricing, verified 2026-10-12: existing accounts
@@ -65,4 +96,7 @@ def approved_dated_price_transition(
     ) or (
         today >= _GEMINI_4_EFFECTIVE_ON
         and (before, after) == _GEMINI_4_TRANSITIONS.get(route)
+    ) or (
+        today >= _GEMINI_ROBOTICS_ER_2_EFFECTIVE_ON
+        and (before, after) == _GEMINI_ROBOTICS_ER_2_TRANSITIONS.get(route)
     )

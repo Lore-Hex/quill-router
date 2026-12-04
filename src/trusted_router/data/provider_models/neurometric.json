@@ -180,19 +180,21 @@
       "status": 1,
       "id": "google/gemma-4-12b-it",
       "upstream_id": "google/gemma-4-12b-it",
-      "context_length": 32768,
-      "max_output_tokens": 32768,
+      "context_length": 16384,
+      "max_output_tokens": 16384,
       "supported_features": [
         "chat",
         "completion",
+        "tools",
         "json_mode",
-        "structured_outputs"
+        "structured_outputs",
+        "reasoning"
       ],
       "lifecycle_status": "active",
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 120000,
       "reliability": {
@@ -213,7 +215,9 @@
         "account_quota_error_codes": [
           "account_quota_exceeded"
         ]
-      }
+      },
+      "missing_since": "2026-11-18",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "gemma-4-E2B-it",
@@ -333,7 +337,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 100000,
       "supported_parameters": [
@@ -357,7 +361,9 @@
         "account_quota_error_codes": [
           "account_quota_exceeded"
         ]
-      }
+      },
+      "missing_since": "2026-11-17",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Document Structured Extraction",
@@ -433,19 +439,21 @@
       "status": 1,
       "id": "neurometric/classification-router",
       "upstream_id": "neurometric/classification-router",
-      "context_length": 32768,
-      "max_output_tokens": 32768,
+      "context_length": 16384,
+      "max_output_tokens": 16384,
       "supported_features": [
         "chat",
         "completion",
+        "tools",
         "json_mode",
-        "structured_outputs"
+        "structured_outputs",
+        "reasoning"
       ],
       "lifecycle_status": "active",
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "documentation": {
         "description": "Classifies one or more requests against a caller-defined taxonomy and uses an explicit fallback when no supplied label applies.",
         "input_format": "Put one JSON object in the user message with taxonomy_id, labels, fallback_label, and requests. labels maps each allowed label to its meaning. requests is an array of objects containing id and text. Every request ID is classified exactly once.",
@@ -473,7 +481,9 @@
         "account_quota_error_codes": [
           "account_quota_exceeded"
         ]
-      }
+      },
+      "missing_since": "2026-11-18",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Conversation Summary",
@@ -711,8 +721,132 @@
       "output_token_price_per_m": 0,
       "missing_since": "2026-10-10",
       "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4 Flash 0731",
+      "title": "deepseek/deepseek-v4-flash-0731",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4-flash-0731",
+      "upstream_id": "deepseek/deepseek-v4-flash-0731",
+      "context_length": 1048576,
+      "max_output_tokens": 32000,
+      "supported_features": [
+        "chat",
+        "completion",
+        "json_mode",
+        "structured_outputs"
+      ],
+      "lifecycle_status": "active",
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "routable": false,
+      "documentation": {
+        "description": "DeepSeek V4 Flash 0731 chat served by Neurometric on Azure in South Central US.",
+        "input_format": "OpenAI-compatible chat messages with text content.",
+        "output_format": "A text answer in choices[0].message.content, or streamed chat deltas.",
+        "example_input": "{\"model\":\"deepseek/deepseek-v4-flash-0731\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply with the single word PONG.\"}]}",
+        "example_output": "PONG"
+      },
+      "reliability": {
+        "first_token_timeout_seconds": 60.0,
+        "completion_timeout_seconds": 300.0,
+        "stream_idle_timeout_seconds": 60.0,
+        "capacity_scope": "model_region"
+      },
+      "provider_reliability": {
+        "provider_id": "neurometric",
+        "status_url": "https://status.neurometric.ai",
+        "support_contact": "mailto:support@neurometric.ai",
+        "incident_contact": "mailto:support@neurometric.ai",
+        "regions": [
+          "us-west"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "account_quota_exceeded"
+        ]
+      },
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 90000,
+      "cached_input_token_price_per_m": 8000,
+      "missing_since": "2026-12-03",
+      "routable_reason": "delisted-upstream"
+    },
+    {
+      "display_name": "DeepSeek V4.1 Flash 1017",
+      "title": "deepseek/deepseek-v4.1-flash-1017",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "deepseek/deepseek-v4.1-flash-1017",
+      "upstream_id": "deepseek/deepseek-v4.1-flash-1017",
+      "context_length": 1048576,
+      "max_output_tokens": 32000,
+      "supported_features": [
+        "chat",
+        "completion",
+        "json_mode",
+        "structured_outputs"
+      ],
+      "lifecycle_status": "active",
+      "deprecation_at": null,
+      "retirement_at": null,
+      "replacement_model_id": null,
+      "routable": false,
+      "documentation": {
+        "description": "DeepSeek V4.1 Flash 1017 with 3-bit EXL3 quantization, served by Neurometric.",
+        "input_format": "Send a messages array to the chat completions endpoint. Each message contains a role and text content.",
+        "output_format": "The assistant reply is returned in choices[0].message.content for non-streaming requests.",
+        "example_input": "{\"model\":\"deepseek/deepseek-v4.1-flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":\"What is 17 times 23? Reply with the number only.\"}]}",
+        "example_output": "391"
+      },
+      "reliability": {
+        "first_token_timeout_seconds": 60.0,
+        "completion_timeout_seconds": 300.0,
+        "stream_idle_timeout_seconds": 60.0,
+        "capacity_scope": "global"
+      },
+      "provider_reliability": {
+        "provider_id": "neurometric",
+        "status_url": "https://status.neurometric.ai",
+        "support_contact": "mailto:support@neurometric.ai",
+        "incident_contact": "mailto:support@neurometric.ai",
+        "regions": [
+          "us-west"
+        ],
+        "request_id_header": "x-request-id",
+        "account_quota_error_codes": [
+          "account_quota_exceeded"
+        ]
+      },
+      "input_token_price_per_m": 24000,
+      "output_token_price_per_m": 96000,
+      "cached_input_token_price_per_m": 8000,
+      "unserved_prior_routable": true,
+      "unserved_held_at": "2026-12-04T17:28:50Z",
+      "unserved_hold_count": 1,
+      "routable_reason": "provider-route-unserved"
     }
   ],
-  "generated_at": "2026-11-15T23:11:44Z",
-  "model_count": 13
+  "generated_at": "2026-12-04T18:33:39Z",
+  "model_count": 15
 }

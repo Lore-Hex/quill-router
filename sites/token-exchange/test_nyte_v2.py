@@ -5,6 +5,31 @@ from nyte_v2 import index_panel, render_nyte
 
 
 class NyteV2Tests(unittest.TestCase):
+    def test_proof_of_geography_ad_destination(self):
+        from html.parser import HTMLParser
+
+        class Elements(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                tags.setdefault(tag, []).append(dict(attrs))
+
+        tags = {}
+        Elements().feed(render_nyte("proofofgeography"))
+        url = "https://nytex.com/proofofgeography"
+        self.assertIn({"rel": "canonical", "href": url}, tags["link"])
+        self.assertIn({"property": "og:url", "content": url}, tags["meta"])
+        frame, = tags["iframe"]
+        self.assertEqual(frame["src"], "https://proofofgeography.com/")
+        self.assertEqual(frame["referrerpolicy"], "no-referrer")
+        self.assertTrue(frame["title"])
+        links = {a.get("href") for a in tags["a"]}
+        self.assertIn(frame["src"], links)
+        self.assertIn(frame["src"] + "paper.pdf", links)
+        guide, = [a for a in tags["a"] if a.get("data-cta") == "pog_start_constellation"]
+        self.assertEqual(guide["href"], "https://github.com/jperla/proof-of-geography/blob/main/docs/DEPLOY_24_NODES.md")
+        self.assertIn("#agent-setup", links)
+        self.assertTrue(any(b.get("aria-label") == "Copy agent prompt" for b in tags["button"]))
+        self.assertTrue(any(s.get("class") == "v3-band" and s.get("aria-hidden") == "true" for s in tags["svg"]))
+
     def test_evidence_script_is_scoped_to_nyte_release(self):
         import tempfile
         from pathlib import Path
@@ -73,7 +98,12 @@ class NyteV2Tests(unittest.TestCase):
         self.assertNotIn('Illustrative', panel)
         self.assertEqual(panel.count('class="idx-change '), 5)
         for quote in data['QUOTES'].values():
-            self.assertIn(f'{quote["change_7d"]:+.1f}% 7d', panel)
+            change = quote["change_7d"]
+            # A move within +/-0.05 renders unsigned, as "0.0%", with class "flat".
+            label = f'{change:+.1f}%' if abs(change) > 0.05 else '0.0%'
+            self.assertIn(f'{label} 7d', panel)
+            if abs(change) <= 0.05:
+                self.assertIn('idx-change flat', panel)
         self.assertIn('idx-change up', panel)
         self.assertIn('idx-change down', panel)
         page = render_nyte('sup')
@@ -209,7 +239,8 @@ class NavigationRegistryTests(unittest.TestCase):
             for (_, links), group in zip(columns[:len(FOOTER_GROUPS)], FOOTER_GROUPS, strict=True):
                 hrefs = [h.split('?', 1)[0] for h in re.findall(r'<a href="([^"]+)"', links)]
                 self.assertEqual(hrefs[:len(routes(group))], routes(group))
-            self.assertEqual(footer.count('href="https://letsencrypt.ai/">Let\'s Encrypt AI</a>'), 1)
+            self.assertEqual(footer.count('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>'), 1)
+            self.assertNotIn('letsencrypt.ai', footer)
             legal = re.search(r'<div class="legal">(.*?)</div>', footer, re.S).group(1)
             labels = re.findall(r'>([^<>]+)</a>', legal)
             self.assertEqual(labels, (['Trust center'] if key in ('providers', 'badge') else []) + ['Media kit', 'Privacy', 'Terms'])
@@ -217,7 +248,7 @@ class NavigationRegistryTests(unittest.TestCase):
             column = dict(columns)
             self.assertIn('href="https://trustedrouter.com/token-exchange?', column["Market"])
             self.assertIn('>Exchange overview</a>', column["Market"])
-            self.assertIn('href="https://letsencrypt.ai/">Let\'s Encrypt AI</a>', column["Trust"])
+            self.assertIn('href="https://encrypteveryprompt.org/">Encrypt Every Prompt</a>', column["Trust"])
             self.assertNotIn('footer-related', footer)
             credit = re.search(r'<p class="footer-credit">(.*?)</p>', footer, re.S).group(1)
             self.assertIn('Powered by <a href="https://trustedrouter.com/?', credit)
@@ -331,7 +362,7 @@ class NavigationRegistryTests(unittest.TestCase):
 
         for market in nyte_markets():
             page = render_nyte(market=market)
-            self.assertIn(f'<link rel="canonical" href="https://{market["domain"]}/">', page)
+            self.assertIn(f'<link rel="canonical" href="https://{market.get("canonical_domain", market["domain"])}/">', page)
             self.assertIn(f'<span class="brand-place">{market.get("logo_place", market["region"])}</span>', page)
             self.assertIn(f'<span>{market["name"]}</span></div><p class="footer-credit">', page)
             self.assertIn(f'href="https://{market["domain"]}/" aria-current="page"', page)

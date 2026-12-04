@@ -99,6 +99,34 @@ def test_november_1_inception_snapshot_and_manifest_spikes_pass(tmp_path, monkey
         ],
     }
 
+    # Each held route names the exact before and after values, and those are
+    # precisely what an APPROVED_ENDPOINT_PRICE_TRANSITIONS entry must match.
+    held = check_price_spike.spiking_providers(*args)["inception"]
+    assert [route.reasons for route in held] == [
+        ("prompt: 4E-8 → 2E-7 (×5.00 ≥ ×2.0)", "completion: 1.5E-7 → 7.5E-7 (×5.00 ≥ ×2.0)"),
+        ("prompt: 4E-8 → 2E-7 (×5.00 ≥ ×2.0)", "completion: 1.5E-7 → 7.5E-7 (×5.00 ≥ ×2.0)"),
+        ("prompt: 4E-9 → 2E-8 (×5.00 ≥ ×2.0)",),
+    ]
+    approvals = set()
+    for route in held:
+        for reason in route.reasons:
+            dimension, values = reason.split(": ", 1)
+            before_value, after_value = values.split(" (", 1)[0].split(" → ")
+            approvals.add((str(route), dimension, Decimal(before_value), Decimal(after_value)))
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset(approvals))
+    assert check_price_spike.spiking_providers(*args) == {}
+
+
+def test_a_zeroed_route_reason_drops_the_route_prefix():
+    route = "acme/model [acme:acme:model]"
+    reasons = check_price_spike.failing_route_reasons(
+        {route: {"prompt": "0.000001", "completion": "0.000002"}},
+        {route: {"prompt": "0", "completion": "0"}},
+    )
+    assert reasons == {route: [f"{route}: both prompt and completion went to 0 (was prompt=0.000001, completion=0.000002)"]}
+    spiking = check_price_spike.SpikingRoute(route, ("both prompt and completion went to 0",))
+    assert spiking == route and hash(spiking) == hash(route) and sorted([spiking, "a"]) == ["a", route]
+
 
 @pytest.mark.parametrize("native,suffix,dimension,old,new", [
     (native, suffix, dimension, old, new)
@@ -183,6 +211,17 @@ def test_akashml_kimi_cache_price_review_is_exact():
         assert check({other: before[route]}, {other: after[route]})[0]
 
 
+def test_siliconflow_kimi_k25_cache_price_review_is_exact():
+    # Exact values from the held hourly refreshes of 2026-11-24.
+    route = "moonshotai/kimi-k2.5 [siliconflow:siliconflow:moonshotai/Kimi-K2.5] cached-input"
+    before = {route: {"prompt": "7E-8", "completion": "0"}}
+    after = {route: {"prompt": "1.5E-7", "completion": "0"}}
+    assert check(before, after)[0] == []
+    assert check(before, {route: {"prompt": "1.6E-7", "completion": "0"}})[0]
+    for other in (route.replace("siliconflow:siliconflow:", "other:other:"), route.removesuffix(" cached-input")):
+        assert check({other: before[route]}, {other: after[route]})[0]
+
+
 def test_tencent_step5_verified_output_correction_is_exact():
     route = "stepfun/step-5-preview [tencent:tencent:step-5-preview]"
     before = {route: {"prompt": "0.000001", "completion": "0.00000027"}}
@@ -194,6 +233,21 @@ def test_tencent_step5_verified_output_correction_is_exact():
         assert check({other: before[route]}, {other: after[route]})[0]
     assert check({route: {"prompt": "0.00000027", "completion": "1"}},
                  {route: {"prompt": "0.0000027", "completion": "1"}})[0]
+
+
+def test_tencent_step5_preview_cache_price_review_is_exact():
+    route = "stepfun/step-5-preview [tencent:tencent:step-5-preview] cached-input"
+
+    def failures(label, dimension="prompt", old="5E-8", new="1E-7"):
+        unchanged = {"prompt": "0", "completion": "0"}
+        return check({label: {**unchanged, dimension: old}}, {label: {**unchanged, dimension: new}})[0]
+
+    assert not failures(route)
+    assert failures(route, old="4E-8") and failures(route, new="1.1E-7")
+    assert failures(route, dimension="completion")
+    for other in (route.replace("tencent:tencent:", "other:other:"), route.removesuffix(" cached-input"),
+                  route.replace("step-5-preview", "step-5")):
+        assert failures(other)
 
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
@@ -813,6 +867,41 @@ def test_removed_model_does_not_fail_but_is_listed() -> None:
     assert "c/d" in removed
 
 
+def test_mass_model_removal_fails_the_gate(tmp_path: Path, capsys) -> None:
+    """2026-11-19: an OpenRouter /endpoints outage dropped 95 of 174 models."""
+    from scripts.check_price_spike import main
+
+    prices = {f"a/m{i}": ("0.000001", "0.000002") for i in range(174)}
+    kept = dict(list(prices.items())[:79])
+    before = _write(tmp_path, "b.json", _make_snapshot(prices))
+    after = _write(tmp_path, "a.json", _make_snapshot(kept))
+    assert main([str(before), str(after), "--summary"]) == 1
+    out = capsys.readouterr().out
+    assert "95/174 catalog models removed" in out
+    assert main([str(before), str(after)]) == 1
+
+
+def test_ordinary_retirements_stay_nonblocking(tmp_path: Path) -> None:
+    from scripts.check_price_spike import main
+
+    prices = {f"a/m{i}": ("0.000001", "0.000002") for i in range(174)}
+    kept = dict(list(prices.items())[:140])  # 34 removed, under 20%
+    before = _write(tmp_path, "b.json", _make_snapshot(prices))
+    after = _write(tmp_path, "a.json", _make_snapshot(kept))
+    assert main([str(before), str(after), "--summary"]) == 0
+
+
+def test_mass_removal_threshold_is_exact() -> None:
+    from scripts.check_price_spike import mass_removal_failure
+
+    before = {f"a/m{i}": {"prompt": "1", "completion": "1"} for i in range(100)}
+    assert mass_removal_failure(before, [f"a/m{i}" for i in range(20)]) is None
+    assert mass_removal_failure(before, [f"a/m{i}" for i in range(21)])
+    small = {f"a/m{i}": {"prompt": "1", "completion": "1"} for i in range(10)}
+    # Below the absolute floor a large fraction alone is not an outage.
+    assert mass_removal_failure(small, [f"a/m{i}" for i in range(9)]) is None
+
+
 def test_summary_line_zero_changes() -> None:
     assert _summary_line([], []) == "no price changes"
 
@@ -823,13 +912,19 @@ def test_summary_line_with_changes_and_removals() -> None:
     assert "1 models removed" in line
 
 
-def test_decrease_does_not_fail() -> None:
-    """Even a 100x decrease (i.e., a free tier kicking in) should not
-    fail the spike check — only increases ≥2× fail."""
+def test_decrease_does_not_fail_below_the_drop_ratio() -> None:
+    """Ordinary decreases, even 99x, do not fail. Since 2026-11-19 a 100x or
+    larger cut does: no real cut on a continuing route reached ÷16 in the 213
+    refreshes from 2026-08-21 to 2026-11-19, while a misread unit is ÷1000 or
+    more. (A free tier, both prices to 0, has always failed separately.)"""
     before = _to_prices(_make_snapshot({"a/b": ("0.0001", "0.0001")}))
+    almost = _to_prices(_make_snapshot({"a/b": ("0.00000102", "0.00000102")}))
+    assert check(before, almost)[0] == []
     after = _to_prices(_make_snapshot({"a/b": ("0.000001", "0.000001")}))
-    failures, _, _ = check(before, after)
-    assert failures == []
+    assert check(before, after)[0] == [
+        "a/b prompt: 0.0001 → 0.000001 (÷100.00 ≥ ÷100.0)",
+        "a/b completion: 0.0001 → 0.000001 (÷100.00 ≥ ÷100.0)",
+    ]
 
 
 def test_summary_surfaces_per_model_deltas(tmp_path: Path, capsys) -> None:
@@ -1715,12 +1810,65 @@ SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS = [
     ),
 ]
 
+# Exact held-run 44627483513 values (2026-11-19) for the routes verified
+# against each provider's own price source. Routes printed twice with the
+# same text (snapshot and manifest) appear once.
+_ATLAS_SOL_CODEX = "openai/gpt-6-sol-codex [atlas-cloud:atlas-cloud:openai/gpt-6-sol-codex]"
+_GMI_ARGON = "google/gemini-4-argon [gmi:gmi:google/gemini-4-argon]"
+NOVEMBER_20_INCEPTRON_TRANSITIONS = [
+    (
+        "deepseek/deepseek-v4-flash-0731 [inceptron:inceptron:deepseek-ai/DeepSeek-V4-Flash-0731]",
+        "prompt", "6.2E-8", "1.3E-7",
+    ),
+    ("z-ai/glm-5.3 [inceptron:inceptron:zai-org/GLM-5.3]", "prompt", "2.445E-7", "1.05E-6"),
+]
+NOVEMBER_28_MAKORA_TRANSITIONS = [
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/kimi-k3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3]", "prompt", "3.6E-7", "0.000001"),
+    ("moonshotai/kimi-k3 [makora:makora:moonshotai/Kimi-K3] cached-input", "prompt", "1.6E-7", "5E-7"),
+    ("z-ai/glm-5.3 [makora:makora:z-ai/glm-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3]", "prompt", "1.8E-7", "0.0000015"),
+    ("z-ai/glm-5.3 [makora:makora:zai-org/GLM-5.3] cached-input", "prompt", "1.25E-7", "2.6E-7"),
+    ("google/gemma-4-26b-a4b-it [makora:makora:google/gemma-4-26B-A4B]", "completion", "1E-7", "2.8E-7"),
+]
+NOVEMBER_19_REFRESH_TRANSITIONS = [
+    (_ATLAS_SOL_CODEX, "prompt", "1E-7", "0.000002"),
+    (_ATLAS_SOL_CODEX, "completion", "5E-7", "0.00001"),
+    (_ATLAS_SOL_CODEX + " cached-input", "prompt", "1E-8", "2E-7"),
+    (_GMI_ARGON, "prompt", "0.000002", "0.000004"),
+    (_GMI_ARGON, "completion", "0.00001", "0.00002"),
+    (_GMI_ARGON + " cached-input", "prompt", "1E-7", "2E-7"),
+    *(
+        (route, dimension, old, new)
+        for route in (
+            "google/gemma-3-12b-it [nextbit:nextbit:gemma3:12b-it]",
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:google/gemma-3-12b-it]",
+            "google/gemma-3-12b-it [nextbit-eu:nextbit-eu:gemma3:12b-it]",
+        )
+        for dimension, old, new in (
+            ("prompt", "7.5E-8", "3.5E-7"),
+            ("completion", "1.5E-7", "4.5E-7"),
+        )
+    ),
+    (
+        "deepseek/deepseek-v4.1-flash [wafer:wafer:DeepSeek-V4.1-Flash] cached-input",
+        "prompt", "6E-9", "1.2E-8",
+    ),
+    (
+        "deepseek/deepseek-v4.1-flash-1017 [wafer:wafer:DeepSeek-V4.1-Flash-1017] cached-input",
+        "prompt", "3E-9", "8E-9",
+    ),
+]
+
 
 @pytest.mark.parametrize(
     ("route", "dimension", "old", "new"),
     CONFIRMED_REFRESH_TRANSITIONS
     + SEPTEMBER_22_REFRESH_TRANSITIONS
-    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS,
+    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
+    + NOVEMBER_19_REFRESH_TRANSITIONS
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 def test_confirmed_refresh_transition_is_allowed(
     route: str, dimension: str, old: str, new: str,
@@ -1749,11 +1897,30 @@ def test_all_fourteen_confirmed_refresh_transitions_are_allowed() -> None:
     assert removed == []
 
 
+def test_november_19_verified_transitions_pass_only_with_their_approvals(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before, after = _confirmed_refresh_prices(NOVEMBER_19_REFRESH_TRANSITIONS)
+
+    failures, changes, removed = check(before, after)
+
+    assert failures == []
+    assert len(changes) == len(before) == 9
+    assert removed == []
+    # Positive control: without the approvals the gate holds every route the
+    # 2026-11-19 refresh held for these providers.
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset())
+    assert check_price_spike.failing_routes(before, after) == set(before)
+
+
 @pytest.mark.parametrize(
     ("route", "dimension", "old", "new"),
     CONFIRMED_REFRESH_TRANSITIONS
     + SEPTEMBER_22_REFRESH_TRANSITIONS
-    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS,
+    + SEPTEMBER_27_WAFER_REFRESH_TRANSITIONS
+    + NOVEMBER_19_REFRESH_TRANSITIONS
+    + NOVEMBER_20_INCEPTRON_TRANSITIONS
+    + NOVEMBER_28_MAKORA_TRANSITIONS,
 )
 @pytest.mark.parametrize("mutation", ["remove-approval", "after-price", "endpoint-tag"])
 def test_confirmed_refresh_mutations_still_block(
@@ -1909,3 +2076,267 @@ def test_regolo_apertus_eur_tariff_approval_is_exact_to_the_ecb_fixing(tmp_path)
         {route: {"prompt": "1", "completion": before[route]["prompt"]}},
         {route: {"prompt": "1", "completion": after[route]["prompt"]}},
     )[0]
+
+
+# Routes held by the hourly refresh on 2026-11-16 (run 43862438969), with the
+# exact old and live rates in USD/token.
+_ZRO_ABYSS1 = "zro/abyss1 [zro:zro:abyss1]"
+_IO_V41 = "deepseek/deepseek-v4.1-flash [io-net:io-net:{}]"
+_NOVEMBER_16_TRANSITIONS = [
+    (_ZRO_ABYSS1, "prompt", "0.00000015", "0.0000003"),
+    (_ZRO_ABYSS1, "completion", "0.00000055", "0.0000011"),
+    (_ZRO_ABYSS1 + " cached-input", "prompt", "0.000000005", "0.00000001"),
+    *(
+        (_IO_V41.format(native), dimension, old, new)
+        for native in ("deepseek/deepseek-v4.1-flash", "deepseek-ai/DeepSeek-V4.1-Flash")
+        for dimension, old, new in (
+            ("prompt", "0.00000036", "0.0000008202"),
+            ("completion", "0.00000144", "0.0000033534"),
+        )
+    ),
+    (_IO_V41.format("deepseek-ai/DeepSeek-V4.1-Flash") + " cached-input",
+     "prompt", "0.00000018", "0.0000004101"),
+]
+
+
+@pytest.mark.parametrize(("route", "dimension", "old", "new"), _NOVEMBER_16_TRANSITIONS)
+def test_november_16_zro_and_io_net_approvals_are_exact(route, dimension, old, new):
+    before = {route: {"prompt": "1", "completion": "1", dimension: old}}
+    after = {route: {**before[route], dimension: new}}
+    assert check(before, after)[0] == []
+    # Another new value, another old value, a further doubling, the other
+    # axis, or another route still holds.
+    assert check(before, {route: {
+        **after[route], dimension: str(Decimal(new) + Decimal("0.000000000001")),
+    }})[0]
+    assert check({route: {**before[route], dimension: str(Decimal(old) / 2)}}, after)[0]
+    assert check(after, {route: {**after[route], dimension: str(Decimal(new) * 2)}})[0]
+    other_dimension = "prompt" if dimension == "completion" else "completion"
+    assert check(
+        {route: {"prompt": "1", "completion": "1", other_dimension: old}},
+        {route: {"prompt": "1", "completion": "1", other_dimension: new}},
+    )[0]
+    provider = check_price_spike.route_provider(route)
+    for other in (
+        route.replace(f"[{provider}:{provider}:", "[other:other:"),
+        route.replace(f"[{provider}:{provider}:", f"[{provider}:{provider}/fp8:"),
+        route.removesuffix(" cached-input") if route.endswith(" cached-input")
+        else route + " cached-input",
+        route.split(" [", 1)[0],
+    ):
+        assert check({other: before[route]}, {other: after[route]})[0]
+
+
+def _manifest_rates(tmp_path: Path, slug: str, raw: dict) -> dict[str, dict[str, str]]:
+    directory = tmp_path / slug
+    directory.mkdir(parents=True)
+    (directory / f"{slug}.json").write_text(json.dumps(raw), encoding="utf-8")
+    return _load_provider_manifests(directory)
+
+
+def test_zro_abyss1_live_table_refresh_passes_only_with_the_approval(tmp_path, monkeypatch):
+    """The 2026-11-16 Zro page, through the adapter and manifest writer."""
+    from scripts.pricing.providers import zro
+
+    html = (ROOT / "tests/fixtures/pricing/zro_models_2026-11-16.html").read_text(encoding="utf-8")
+    committed = json.loads(zro.MANIFEST_PATH.read_text(encoding="utf-8"))
+    (abyss1,) = [row for row in committed["models"] if row["id"] == "zro/abyss1"]
+    # Pin the launch tariff the refresh compared against.
+    before_raw = {"provider": "zro", "models": [{
+        **abyss1, "routable": True, "input_token_price_per_m": 150_000,
+        "output_token_price_per_m": 550_000, "cached_input_token_price_per_m": 5_000,
+    }]}
+    manifest = tmp_path / "zro.json"
+    manifest.write_text(json.dumps(before_raw), encoding="utf-8")
+    monkeypatch.setattr(zro, "MANIFEST_PATH", manifest)
+    monkeypatch.setattr(zro, "_DISCOVERED_ROWS", {})
+    monkeypatch.setattr(zro, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setenv("ZRO_API_KEY", "test-only-key")
+    native_ids = ("deepseek-v4.1-flash", "glm-5.3", "dolly2-security", "abyss1", "zro/abyss1")
+    monkeypatch.setattr(zro, "fetch_json", lambda *_a, **_kw: {"data": [{"id": n} for n in native_ids]})
+    monkeypatch.setattr(zro, "fetch_html", lambda *_a, **_kw: html)
+    probed: list[str] = []
+    monkeypatch.setattr(zro, "probe_openai_chat", lambda **kw: probed.append(kw["model"]) or True)
+
+    zro.write_provider_manifest(zro.fetch())
+
+    assert "abyss1" not in probed  # A published route is not canaried again.
+    before = _manifest_rates(tmp_path / "before", "zro", before_raw)
+    after = _manifest_rates(
+        tmp_path / "after", "zro", json.loads(manifest.read_text(encoding="utf-8"))
+    )
+    assert {axis: Decimal(value) for axis, value in after[_ZRO_ABYSS1].items()} == {
+        "prompt": Decimal("0.0000003"), "completion": Decimal("0.0000011"),
+    }
+    assert Decimal(after[_ZRO_ABYSS1 + " cached-input"]["prompt"]) == Decimal("0.00000001")
+    assert check(before, after)[0] == []
+    # Positive control: without the approval the gate holds what the refresh held.
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset())
+    assert check_price_spike.failing_routes(before, after) == {
+        _ZRO_ABYSS1, _ZRO_ABYSS1 + " cached-input",
+    }
+
+
+def test_io_net_v41_flash_live_rates_pass_snapshot_and_manifest_only_when_approved(
+    tmp_path, monkeypatch,
+):
+    """IO's 2026-11-16 /models row, through the adapter, writer and both gates."""
+    from dataclasses import replace
+
+    from scripts.pricing import refresh
+    from scripts.pricing.providers import _direct_openai, io_net
+    from scripts.pricing.providers._direct_openai import DirectOpenAIProvider
+
+    model_id, native = "deepseek/deepseek-v4.1-flash", "deepseek-ai/DeepSeek-V4.1-Flash"
+    # GET https://api.intelligence.io.solutions/api/v1/models, 2026-11-16.
+    live_row = {
+        "id": native, "object": "model", "context_window": 1048320, "max_tokens": 131072,
+        "input_token_price": 8.202e-07, "output_token_price": 3.3534e-06,
+        "cache_read_token_price": 4.101e-07, "supports_tools": True,
+    }
+    committed = json.loads(io_net.MANIFEST_PATH.read_text(encoding="utf-8"))
+    (row,) = [r for r in committed["models"] if r.get("upstream_id") == native]
+    before_raw = {"provider": "io-net", "models": [{
+        **row, "routable": True, "input_token_price_per_m": 360_000,
+        "output_token_price_per_m": 1_440_000, "cached_input_token_price_per_m": 180_000,
+    }]}
+    manifest = tmp_path / "io-net.json"
+    manifest.write_text(json.dumps(before_raw), encoding="utf-8")
+    monkeypatch.setenv("IONET_API_KEY", "test-only-key")
+    monkeypatch.setattr(_direct_openai, "fetch_json", lambda *_a, **_kw: {"data": [live_row]})
+
+    def no_paid_canary(**_kwargs):
+        raise AssertionError("a published route is not canaried again")
+
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", no_paid_canary)
+    catalog = DirectOpenAIProvider(replace(io_net.CATALOG.spec, expected_models=()), manifest_path=manifest)
+    result = catalog.fetch()
+    catalog.write_provider_manifest(result)
+
+    block = refresh._price_to_pricing_block(result.prices[model_id])
+    paths = []
+    for side, prompt, completion in (
+        ("before", "0.00000036", "0.00000144"),
+        ("after", block["prompt"], block["completion"]),
+    ):
+        snapshot = _write(tmp_path, side + ".json", _make_endpoint_snapshot(
+            ("1", "1"), [("io-net", model_id, prompt, completion)], model_id=model_id,
+        ))
+        raw = before_raw if side == "before" else json.loads(manifest.read_text(encoding="utf-8"))
+        directory = tmp_path / side
+        directory.mkdir()
+        (directory / "io-net.json").write_text(json.dumps(raw), encoding="utf-8")
+        paths.append((snapshot, directory))
+    args = (paths[0][0], paths[1][0], paths[0][1], paths[1][1])
+    assert (Decimal(block["prompt"]), Decimal(block["completion"])) == (
+        Decimal("0.0000008202"), Decimal("0.0000033534"),
+    )
+    assert check_price_spike.spiking_providers(*args) == {}
+    # Positive control: without the approval the gate holds the same three
+    # routes the 2026-11-16 refresh held.
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset())
+    assert check_price_spike.spiking_providers(*args) == {
+        "io-net": [
+            f"{model_id} [io-net:io-net:{model_id}]",
+            f"{model_id} [io-net:io-net:{native}]",
+            f"{model_id} [io-net:io-net:{native}] cached-input",
+        ],
+    }
+
+
+# Large price drops: the signature of a misread unit (a per-1K or per-token
+# price read as per-1M), which would otherwise publish and under-bill silently.
+DROP_ROUTE = "acme/model [acme:acme:model]"
+
+
+def _drop(prompt, completion, *, before=("0.000001", "0.000002"), route=DROP_ROUTE, **kwargs):
+    return check(
+        {route: {"prompt": before[0], "completion": before[1]}},
+        {route: {"prompt": prompt, "completion": completion}},
+        **kwargs,
+    )[0]
+
+
+@pytest.mark.parametrize(("prompt", "completion", "failure"), [
+    # Per 1K read as per 1M: 1,000x too low.
+    ("0.000000001", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 1E-9 (÷1000.00 ≥ ÷100.0)"),
+    ("0.000001", "0.000000002", f"{DROP_ROUTE} completion: 0.000002 → 2E-9 (÷1000.00 ≥ ÷100.0)"),
+    # Per token read as per 1M: 1,000,000x too low.
+    ("1E-12", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 1E-12 (÷1000000.00 ≥ ÷100.0)"),
+    # One dimension falling to zero.
+    ("0", "0.000002", f"{DROP_ROUTE} prompt: 0.000001 → 0 (to 0 ≥ ÷100.0)"),
+])
+def test_a_large_drop_fails_with_its_exact_values(prompt, completion, failure):
+    assert _drop(prompt, completion) == [failure]
+
+
+def test_the_drop_boundary_is_inclusive_at_100x():
+    assert _drop("0.00000001", "0.000002") == [
+        f"{DROP_ROUTE} prompt: 0.000001 → 1E-8 (÷100.00 ≥ ÷100.0)"
+    ]
+    assert _drop("0.0000000100001", "0.000002") == []
+
+
+@pytest.mark.parametrize(("before", "after"), [
+    (("0.000001", "0.000002"), ("0.0000005", "0.000001")),  # a 50% cut
+    (("0.00000003", "0.000002"), ("0.000000002", "0.000002")),  # ÷15, the largest real cut 2026-08-21..11-19
+    (("0.000001", "0.000002"), ("0.000000011", "0.000002")),  # ÷90.9
+])
+def test_ordinary_and_historical_cuts_pass(before, after):
+    assert _drop(*after, before=before) == []
+
+
+def test_both_prices_zeroed_reports_once_with_the_dedicated_message():
+    assert _drop("0", "0") == [
+        f"{DROP_ROUTE}: both prompt and completion went to 0 (was prompt=0.000001, completion=0.000002)"
+    ]
+
+
+def test_a_route_that_was_already_free_is_not_a_drop():
+    assert _drop("0", "0.000002", before=("0", "0.000002")) == []
+
+
+def test_an_exact_approval_clears_a_drop_and_nothing_nearby(monkeypatch):
+    approval = (DROP_ROUTE, "prompt", Decimal("0.000001"), Decimal("1E-9"))
+    monkeypatch.setattr(check_price_spike, "APPROVED_ENDPOINT_PRICE_TRANSITIONS", frozenset({approval}))
+    assert _drop("0.000000001", "0.000002") == []
+    # A different new value, old value, dimension or route still fails.
+    assert _drop("0.000000002", "0.000002")
+    assert _drop("0.000000001", "0.000002", before=("0.0000011", "0.000002"))
+    assert _drop("0.000001", "0.000000002", before=("0.000001", "0.000002"))
+    assert _drop("0.000000001", "0.000002", route="acme/model [acme:acme:other]")
+
+
+def test_a_custom_drop_ratio_is_honored():
+    assert _drop("0.0000001", "0.000002", drop_ratio=10.0) == [
+        f"{DROP_ROUTE} prompt: 0.000001 → 1E-7 (÷10.00 ≥ ÷10.0)"
+    ]
+    assert _drop("0.0000001", "0.000002") == []
+
+
+def test_drops_hold_the_provider_through_spiking_providers(tmp_path):
+    before = _write(tmp_path, "before.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000001", "0.000002"),
+                     ("other", "acme/model", "0.000001", "0.000002")],
+    ))
+    after = _write(tmp_path, "after.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000000001", "0.000002"),
+                     ("other", "acme/model", "0.0000009", "0.000002")],
+    ))
+    held = check_price_spike.spiking_providers(before, after)
+    assert list(held) == ["acme"]
+    assert [route.reasons for route in held["acme"]] == [("prompt: 0.000001 → 1E-9 (÷1000.00 ≥ ÷100.0)",)]
+
+
+def test_the_cli_fails_a_large_drop_and_rejects_a_bad_drop_ratio(tmp_path, capsys):
+    before = _write(tmp_path, "before.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000001", "0.000002")],
+    ))
+    after = _write(tmp_path, "after.json", _make_endpoint_snapshot(
+        ("1", "1"), [("acme", "acme/model", "0.000000001", "0.000002")],
+    ))
+    assert check_price_spike.main([str(before), str(after)]) == 1
+    assert "÷1000.00 ≥ ÷100.0" in capsys.readouterr().err
+    assert check_price_spike.main([str(before), str(after), "--drop-ratio", "1"]) == 2
+    for ratio in ("inf", "1e309", "nan"):
+        assert check_price_spike.main([str(before), str(after), "--drop-ratio", ratio]) == 2

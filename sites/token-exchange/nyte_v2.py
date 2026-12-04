@@ -99,6 +99,14 @@ PAGES = {
         "builder": "index",
         "body": "index-page.html",
     },
+    "proofofgeography": {
+        "route": "/proofofgeography",
+        "label": None,
+        "title": "Proof of Geography | New York Token Exchange",
+        "description": "Explore the live anchor map and see how signed latency measurements bound a server's possible location.",
+        "group": "exchange",
+        "menu_description": "",
+    },
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
@@ -132,6 +140,15 @@ PAGES = {
         "og_title": "Maple, checked. By you, right now.",
         "og_description": "Live attestation evidence for Maple’s confidential AI, verified in your browser.",
         "group": "buy",
+        "menu_description": "",
+    },
+    # Missing-URL routing is configured separately on the New York host matcher.
+    "not-found": {
+        "route": "/404",
+        "label": None,
+        "title": "Page not found | New York Token Exchange",
+        "description": "This page doesn’t exist. Start from the New York Token Exchange home page.",
+        "group": "exchange",
         "menu_description": "",
     },
     "media-kit": {
@@ -196,7 +213,7 @@ HEADER_LINKS = (("Trust", f"{TR}/trust"), ("Docs", f"{TR}/docs"), ("Pricing", f"
 SIGN_IN = f"{TR}/console"
 FOOTER_EXTRAS = {"buy": [("Pricing", f"{TR}/pricing")], "exchange": [("Exchange overview", f"{TR}/token-exchange")]}
 FOOTER_TRUST = (("Trust & attestation", f"{TR}/trust"), ("Security", f"{TR}/security"),
-                ("Docs", f"{TR}/docs"), ("Service status", f"{TR}/status"), ("Let's Encrypt AI", "https://letsencrypt.ai/"))
+                ("Docs", f"{TR}/docs"), ("Service status", f"{TR}/status"), ("Encrypt Every Prompt", "https://encrypteveryprompt.org/"))
 COPY_ICON = ('<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><rect x="8" y="8" width="12" height="12"/>'
              '<path d="M16 8V4H4v12h4"/></svg>')
 
@@ -413,17 +430,26 @@ def host_brand_script(page: str) -> str:
     )
 
 
+def search_canonical(document: str, market: dict) -> str:
+    """Change only the search canonical; serving URLs and application origins stay put."""
+    domain = market.get("canonical_domain", market["domain"])
+    return document.replace(
+        f'rel="canonical" href="https://{market["domain"]}/',
+        f'rel="canonical" href="https://{domain}/',
+    )
+
+
 def render_nyte(
     page: str = "home", *, content: str | None = None, extra_head: str = "",
     image_url: str | None = None, market: dict | None = None, late_head: str = "",
 ) -> str:
+    market = market or next(m for m in load_markets() if m["slug"] == "new-york")
     if page == "badge" and not uses_brand_v3("badge"):
         # Rollback: the pre-v3 badge page is a standalone document with its own sheet.
-        return (HERE / "badge.html").read_text()
+        return search_canonical((HERE / "badge.html").read_text(), market)
     if page == "maple" and not uses_brand_v3("maple"):
         # Rollback: the pre-v3 evidence page is a standalone document (badge.css, verified.css).
-        return (HERE / "verified-maple.html").read_text()
-    market = market or next(m for m in load_markets() if m["slug"] == "new-york")
+        return search_canonical((HERE / "verified-maple.html").read_text(), market)
     market = market | CITIES.get(market["slug"], {})
     city = market["slug"] != "new-york"
     if city and page != "home":
@@ -448,6 +474,13 @@ def render_nyte(
     if page == "accelerator" and not v3_body:
         accelerator_version = hashlib.sha256((SOURCE / "accelerator.css").read_bytes()).hexdigest()[:12]
         extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/accelerator.css?v={accelerator_version}">'
+    if page == "not-found":
+        not_found_version = hashlib.sha256((SOURCE / "not-found.css").read_bytes()).hexdigest()[:12]
+        extra_head += '<meta name="robots" content="noindex">'
+        late_head += f'<link rel="stylesheet" href="/assets/nyte-v2/not-found.css?v={not_found_version}">'
+    if page == "proofofgeography":
+        image_url = "https://proofofgeography.com/og-image.png?v=2"
+        late_head += "<style>" + (SOURCE / "proofofgeography.css").read_text() + "</style>"
     if page == "manage":
         manage_version = hashlib.sha256((SOURCE / "manage.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><script src="/assets/nyte-v2/manage.js?v={manage_version}" defer></script>'
@@ -488,6 +521,10 @@ def render_nyte(
     if content is None:
         body = f"{V3_BODIES[page]}.html" if v3_body else f"{page}.html"
         content = (SOURCE / body).read_text().replace("{{index_panel}}", index_panel())
+    if page == "not-found":
+        content = content.replace("{{band_ink}}", band_svg("band-ink.svg"))
+    if page == "proofofgeography":
+        content = content.replace("{{band_lime}}", band_svg("band-lime.svg"))
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))
@@ -517,6 +554,9 @@ def render_nyte(
     evidence_version = hashlib.sha256((HERE / "live-evidence.js").read_bytes()).hexdigest()[:12]
     for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
         result = result.replace("{{" + key + "}}", value)
+    if page == "proofofgeography":
+        result = result.replace(f'property="og:url" content="https://{market["domain"]}{path}"',
+                                f'property="og:url" content="https://{market["canonical_domain"]}{path}"')
     # A page may share a shorter line than its search title and description.
     for field in ("title", "description"):
         if f"og_{field}" in entry:
@@ -535,7 +575,7 @@ def render_nyte(
         query.setdefault("utm_content", page)
         query.setdefault("exchange_market", market["slug"])
         return 'href="' + html.escape(urlunsplit(url._replace(query=urlencode(query))), quote=True) + '"'
-    return re.sub(r'href="([^"]+)"', tracked, result)
+    return search_canonical(re.sub(r'href="([^"]+)"', tracked, result), market)
 
 # Footer rail linking every market, shown on city home pages only.
 MARKET_RAIL = '<div class="geo-scroll footer-markets"><svg class="market-pin" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M20 10c0 6-8 11-8 11S4 16 4 10a8 8 0 1 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg><nav class="market-links" aria-label="Exchange markets">{{links}}</nav><button class="geo-prev" type="button" aria-label="Scroll footer markets left" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m15 5-7 7 7 7"/></svg></button><button class="geo-next" type="button" aria-label="Scroll footer markets right" hidden><svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="m9 5 7 7-7 7"/></svg></button></div>'
@@ -599,7 +639,7 @@ def build_nyte(output: Path) -> None:
     shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True)
     # NYTE can publish its approved evidence renderer without changing other markets.
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
-    for name in ("styles.css", "app.js", "fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
+    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():
         if page == "home" or entry.get("builder"):

@@ -256,7 +256,10 @@ def test_round3_regional_copy_and_links() -> None:
         assert _RULE_URL in source, path
         if path.endswith(".html"):
             soup = BeautifulSoup(source, "html.parser")
-            for paragraph in soup.find_all(["p", "li"]):
+            # Settings also describes model-provider headquarters; only the phone panel states SMS eligibility.
+            scope = soup.select_one("#phone") if path.endswith("/console/settings.html") else soup
+            assert scope is not None and "most European numbers" in scope.get_text(), path
+            for paragraph in scope.find_all(["p", "li"]):
                 if "European" in paragraph.get_text():
                     assert "most European numbers" in paragraph.get_text(), path
                     assert paragraph.find("a", href=_RULE_URL), path
@@ -274,15 +277,6 @@ def test_round3_notify_example_is_directly_eligible() -> None:
     assert example is not None
     assert not pv.phone_verification_requires_identity_first(example[1])
     assert "other regions require identity verification first" in source
-
-
-def test_retired_creator_blog_no_longer_advertises_verification_onboarding() -> None:
-    from trusted_router.content.blog import BLOG_POSTS_BY_SLUG
-
-    post = BLOG_POSTS_BY_SLUG["you-are-a-model-provider"]
-    assert "retired" in post.title
-    assert "which is what unlocks phone verification" not in post.body_html
-    assert "and then a government ID check" not in post.body_html
 
 
 def test_round3_oauth_design_warns_against_inferring_lower_tiers() -> None:

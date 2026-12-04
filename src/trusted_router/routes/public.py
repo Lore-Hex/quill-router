@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote_to_bytes, urlencode, urlparse
 
 import httpx
 from email_validator import EmailNotValidError, validate_email
@@ -35,6 +35,7 @@ from starlette.responses import Response
 from starlette.types import Scope
 
 from trusted_router.acquisition import (
+    email_domain,
     exchange_site_campaign,
     exchange_site_touch,
     log_browser_funnel_event,
@@ -129,6 +130,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
+    subdomain_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -158,6 +160,7 @@ from trusted_router.provider_contract import (
     PROVIDER_CATALOG_SCHEMA,
     PROVIDER_CATALOG_V2_SCHEMA,
 )
+from trusted_router.provider_reliability import public_failure_label
 from trusted_router.public_analytics_snapshots import current_public_analytics_snapshot
 from trusted_router.public_catalog_aliases import (
     canonical_public_model_id,
@@ -169,6 +172,7 @@ from trusted_router.receipt_keys import (
 )
 from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
+from trusted_router.routes.notes import register_notes
 from trusted_router.scopes import KNOWN_SCOPES
 from trusted_router.services.email import EmailMessage, get_email_service
 from trusted_router.services.reserved_tokens import (
@@ -309,15 +313,35 @@ class _CachedStaticFiles(StaticFiles):
     GET and HEAD requests use the in-memory copy.
 
     Browser caches keep unversioned paths for one day while Cloud CDN keeps a
-    shared copy for seven. Explicit ``?v=`` URLs are immutable for one year.
+    shared copy for seven. A ``?v=`` URL is immutable for one year when the
+    token is one this process produces itself: its release (the pages'
+    ``static_version``), the auth pages' stylesheet fingerprint, or the
+    homepage asset fingerprint. A token of one of those shapes that this
+    process did not produce is answered ``no-store``: during a deploy the
+    control service (which renders /console and /auth pages and stamps its
+    tokens into asset URLs) and the public service (which serves /static) run
+    different releases for a while, and an immutable answer then would let
+    Cloud CDN keep one release's bytes under another release's URL for a year.
+    Any other ``?v=`` (a hand-written number in a static page) keeps the
+    immutable answer.
     """
 
     _SHARED_MAX_AGE = 7 * 86_400
     _VERSIONED_MAX_AGE = 365 * 86_400
+    # Shapes of the generated tokens: a release (7 hex on GCP, `git rev-parse
+    # --short` on AWS and Azure, so the running release's own length is added
+    # below), the 12-hex homepage fingerprint and the 16-hex auth stylesheet
+    # fingerprint.
+    _GENERATED_LENGTHS = frozenset({7, 12, 16})
 
-    def __init__(self, *args: Any, max_age: int = 86_400, **kwargs: Any) -> None:
+    def __init__(
+        self, *args: Any, max_age: int = 86_400, release: str | None = None, **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._max_age = max_age
+        # A local build has no release to compare against (its pages use a
+        # file-mtime version), so every ?v= URL stays immutable there.
+        self._release = release if release and release != "local" else None
         self._asset_bytes: dict[str, bytes] = {}
         for directory in self.all_directories:
             root = Path(directory).resolve()
@@ -332,13 +356,36 @@ class _CachedStaticFiles(StaticFiles):
                     }
                     _STATIC_ASSET_BYTES_BY_ROOT[root_key] = cached
             self._asset_bytes.update(cached)
+        # The tokens this process's pages put in ?v=, computed at startup so a
+        # request never reads container files for them.
+        self._own_tokens: frozenset[str] = frozenset()
+        self._generated = re.compile(r"[0-9a-f]{7}|[0-9a-f]{12}|[0-9a-f]{16}")
+        if self._release is not None:
+            from trusted_router.homepage import homepage_assets_version
+            from trusted_router.views import _auth_styles_version
+
+            self._own_tokens = frozenset(
+                {self._release, _auth_styles_version(), homepage_assets_version()}
+            )
+            lengths = sorted(self._GENERATED_LENGTHS | {len(self._release)})
+            self._generated = re.compile("|".join(f"[0-9a-f]{{{n}}}" for n in lengths))
 
     def _cache_control(self, scope: Scope) -> str:
         query = scope.get("query_string", b"")
-        versioned = any(
-            field.partition(b"=")[0] == b"v" for field in query.split(b"&") if field
-        )
-        if versioned:
+        versions = [
+            value
+            for name, _sep, value in (field.partition(b"=") for field in query.split(b"&") if field)
+            if name == b"v"
+        ]
+        if versions:
+            if self._release is not None:
+                for raw in versions:
+                    value = unquote_to_bytes(raw).decode("utf-8", "replace")
+                    foreign_generated = (
+                        not value or self._generated.fullmatch(value) is not None
+                    ) and value not in self._own_tokens
+                    if foreign_generated:
+                        return "no-store"
             return f"public, max-age={self._VERSIONED_MAX_AGE}, immutable"
         return (
             f"public, max-age={self._max_age}, s-maxage={self._SHARED_MAX_AGE}, "
@@ -585,30 +632,10 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     if not _inquiry_rate_ok(client_ip):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
-    recipient = settings.partner_inquiry_email or settings.ses_from_email
-    if not recipient:
-        # No inbox configured — emit a metadata-only diagnostic and still
-        # report success to the sender.
-        log.error(
-            "trustedos_inquiry.no_recipient name=%r email=%r company_len=%d message_len=%d",
-            name,
-            email,
-            len(company or ""),
-            len(message or ""),
-        )
-        # Full lead goes to first-party stderr logs only. This logger is outside
-        # the trusted_router namespace and propagate=False keeps it off the
-        # root-attached third-party Axiom handler.
-        _leads_log.error(
-            "trustedos_inquiry.lead recipient=%r name=%r email=%r company=%r message=%r",
-            recipient,
-            name,
-            email,
-            company,
-            message,
-        )
-        return ok
-
+    # A real inbox, never the sender: the sender address receives no mail. If
+    # the send fails (SES unconfigured, recipient suppressed), the lead is
+    # logged locally below.
+    recipient = settings.partner_inquiry_email or "enterprise@trustedrouter.com"
     log.info(
         "trustedos_inquiry.received name=%r email=%r company_len=%d message_len=%d",
         name,
@@ -630,6 +657,7 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
         sent = get_email_service(settings).send(
             EmailMessage(
                 to=recipient,
+                reply_to=email,
                 subject=subject,
                 text_body=text_body,
                 mail_class="partner_inquiry",
@@ -670,7 +698,9 @@ async def _handle_trustedos_inquiry(settings: Settings, request: Request) -> JSO
     return ok
 
 
-async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONResponse:
+async def _handle_support_inquiry(
+    settings: Settings, request: Request, *, verified_account_email: str | None = None,
+) -> JSONResponse:
     """Send support mail without logging submitted free text or identity fields."""
     try:
         payload = await request.json()
@@ -707,6 +737,8 @@ async def _handle_support_inquiry(settings: Settings, request: Request) -> JSONR
 
     text_body = (
         "New TrustedRouter support request\n\n"
+        f"Verified account email: {verified_account_email or '(not verified for this request)'}\n\n"
+        "Submitted contact details:\n"
         f"Category:   {category_label}\n"
         f"Name:       {name}\n"
         f"Email:      {email}\n"
@@ -927,6 +959,7 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
     if not sent:
         log.error("enterprise_brief.delivery_unavailable")
         return error("delivery_unavailable", 503)
+    requester_domain = email_domain(email)
     if exchange_origin is not None:
         if payload.get("tracking_disabled") is not True:
             try:
@@ -941,12 +974,10 @@ async def _handle_enterprise_brief(settings: Settings, request: Request) -> Resp
                 referrer_host=referrer_host if isinstance(referrer_host, str) else None,
                 page_path=page_path if isinstance(page_path, str) else "/",
             )
-            if visitor_id:
-                log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id)
-            else:
-                log_exchange_site_funnel_event(request, event, touch)
-    else:
-        log_browser_funnel_event(request, event)
+            log_exchange_site_funnel_event(request, event, touch, visitor_id=visitor_id,
+                                         properties={"requester_domain": requester_domain})
+    elif payload.get("tracking_disabled") is not True:
+        log_browser_funnel_event(request, event, requester_domain=requester_domain)
     return FileResponse(
         asset,
         media_type=media_type,
@@ -1050,8 +1081,45 @@ def register_public_action_routes(app: FastAPI, settings: Settings) -> None:
         return await _handle_enterprise_brief_preflight(request)
 
 
+def register_control_plane_evidence(app: FastAPI, settings: Settings) -> None:
+    @app.get("/trust/control-plane.json")
+    def trust_control_plane() -> JSONResponse:
+        """What commit THIS control plane is running.
+
+        The enclave release records answer "which gateway build is serving".
+        Nothing answered the same question about the control plane, and two of
+        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
+        and Azure "azure", both constants, so every deploy reported the same
+        string and a fresh plane was indistinguishable from a stale one. That
+        is why Azure ran for an unknown length of time on a deploy script that
+        could no longer deploy it, with nothing able to notice.
+
+        Deliberately per-plane and unauthenticated: the staleness check reads
+        this from outside, the same way the trust-drift check reads
+        attestations, so it measures what is SERVING rather than what some
+        deploy job believed it shipped.
+        """
+        return JSONResponse(
+            {
+                # trusted_domain is what already differs per plane
+                # (trustedrouter.com / aws. / azure.), so it identifies the
+                # plane without adding a setting that could be set wrong.
+                "plane": settings.trusted_domain,
+                "release": settings.release,
+                "api_base_url": settings.api_base_url,
+            },
+            headers={"cache-control": "no-store",
+                     "link": f'<{canonical_public_url(settings, "/trust/control-plane.json")}>; rel="canonical"'},
+        )
+
+
 def register_public_routes(app: FastAPI, settings: Settings) -> None:
-    app.mount("/static", _CachedStaticFiles(directory=STATIC_DIR), name="static")
+    register_notes(app)
+    app.mount(
+        "/static",
+        _CachedStaticFiles(directory=STATIC_DIR, release=settings.release),
+        name="static",
+    )
     trust_release_resolver = TrustReleaseResolver(settings)
     # One resolver per plane. The control plane mirrors three independently
     # published records rather than authoring two of them from its own config.
@@ -1120,7 +1188,9 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def trust_response_status(status: str) -> int:
         return 200 if status in {"live", "embedded"} else 503
 
-    async def trust_page_response(*, public_domain: str, api_base_url: str) -> HTMLResponse:
+    async def trust_page_response(
+        *, public_domain: str, api_base_url: str, signin_origin: str | None = None
+    ) -> HTMLResponse:
         """The trust page, rendering the three records their own routes serve.
 
         The page takes the cache policy of its least cacheable record: a stale
@@ -1128,12 +1198,12 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         /trust/aws-release.json or /trust/azure-release.json. Its HTTP status
         and x-trustedrouter-release-status are the GCP record's.
         """
-        release = await resolved_trust_release()
-        aws, aws_status = await _plane_record(
-            aws_release_resolver, embedded_aws_metadata, aws_release
-        )
-        azure, azure_status = await _plane_record(
-            azure_release_resolver, embedded_azure_metadata, azure_release
+        # Three independent records, each possibly a network fetch on a cache
+        # miss: resolve them concurrently, not one after another.
+        release, (aws, aws_status), (azure, azure_status) = await asyncio.gather(
+            resolved_trust_release(),
+            _plane_record(aws_release_resolver, embedded_aws_metadata, aws_release),
+            _plane_record(azure_release_resolver, embedded_azure_metadata, azure_release),
         )
         headers = trust_response_headers(release.status)
         if {aws_status, azure_status} - {"live", "embedded"}:
@@ -1149,6 +1219,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 aws_status=aws_status,
                 azure_record=azure,
                 azure_status=azure_status,
+                signin_origin=signin_origin,
             ),
             status_code=trust_response_status(release.status),
             headers=headers,
@@ -1270,13 +1341,41 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def legacy_api_reference() -> RedirectResponse:
         return RedirectResponse(url="/api/reference", status_code=301)
 
+    for base in (
+        "/api/docs",
+        "/docs/api",
+        "/docs/api-reference",
+        "/api-docs",
+        "/api-reference",
+        "/reference",
+        "/swagger",
+        "/docs/reference",
+    ):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_api_reference
+            )
+
+    def legacy_openapi_spec() -> RedirectResponse:
+        return RedirectResponse(url="/openapi.json", status_code=301)
+
+    for base in ("/docs/openapi", "/openapi.yaml"):
+        for path in (base, base + "/"):
+            app.api_route(path, methods=["GET", "HEAD"], include_in_schema=False)(
+                legacy_openapi_spec
+            )
+
     @public_html_route("/", include_slash=False)
     async def dashboard(request: Request, background_tasks: BackgroundTasks) -> Any:
         hostname = request_hostname(request)
         domain = request_control_domain(request, settings)
         api_base_url = request_api_base_url(request, settings)
         if is_trust_hostname(settings, hostname):
-            return await trust_page_response(public_domain=domain, api_base_url=api_base_url)
+            return await trust_page_response(
+                public_domain=domain,
+                api_base_url=api_base_url,
+                signin_origin=subdomain_signin_origin(settings, hostname),
+            )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
                 settings,
@@ -1306,7 +1405,28 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
+            signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
         )
+
+    @public_html_route("/claude-vs-chatgpt")
+    def seo_claude_vs_chatgpt() -> str:
+        return public_page_html(settings, "claude-vs-chatgpt")
+
+    @public_html_route("/gpt-vs-gemini")
+    def seo_gpt_vs_gemini() -> str:
+        return public_page_html(settings, "gpt-vs-gemini")
+
+    @public_html_route("/gemini-vs-claude")
+    def seo_gemini_vs_claude() -> str:
+        return public_page_html(settings, "gemini-vs-claude")
+
+    @public_html_route("/best-llm-for-coding")
+    def seo_best_llm_for_coding() -> str:
+        return public_page_html(settings, "best-llm-for-coding")
+
+    @public_html_route("/coding-agent-api-keys")
+    def seo_coding_agent_api_keys() -> str:
+        return public_page_html(settings, "coding-agent-api-keys")
 
     @public_html_route("/compare/openrouter")
     def compare_openrouter() -> HTMLResponse:
@@ -1334,6 +1454,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def migrate_from_openrouter() -> str:
         return public_page_html(settings, "docs/migrate-from-openrouter")
 
+    @public_html_route("/docs/migrate-from-openai")
+    def migrate_from_openai() -> str:
+        return public_page_html(settings, "docs/migrate-from-openai")
+
     @public_html_route("/docs/agent-setup")
     def agent_setup() -> str:
         return public_page_html(settings, "docs/agent-setup")
@@ -1341,6 +1465,48 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/docs/tagging")
     def tagging_docs() -> str:
         return public_page_html(settings, "docs/tagging")
+
+    @public_html_route("/docs/byok")
+    def byok_docs_page() -> str:
+        return public_page_html(settings, "docs/byok")
+
+    @public_html_route("/who-can-see-your-data")
+    def who_can_see_your_data() -> str:
+        return public_page_html(settings, "who-can-see-your-data")
+
+    @public_html_route("/docs/claude-code")
+    def claude_code_docs() -> str:
+        return public_page_html(settings, "docs/claude-code")
+
+    @public_html_route("/docs/opencode")
+    def opencode_docs() -> str:
+        return public_page_html(settings, "docs/opencode")
+
+    @public_html_route("/docs/opencode-deepseek")
+    def opencode_deepseek_docs() -> str:
+        return public_page_html(settings, "docs/opencode-deepseek")
+
+    @public_html_route("/docs/deepseek-harness")
+    def deepseek_harness_docs() -> str:
+        return public_page_html(settings, "docs/deepseek-harness")
+
+    @public_html_route("/docs/cut-llm-api-costs")
+    def cut_llm_api_costs_docs() -> str:
+        return public_page_html(settings, "docs/cut-llm-api-costs")
+
+    @public_html_route("/llm-gateway-pricing")
+    def llm_gateway_pricing() -> str:
+        return public_page_html(settings, "llm-gateway-pricing")
+
+    @public_html_route("/docs/simple-start")
+    def simple_start_docs() -> str:
+        return public_page_html(settings, "docs/simple-start")
+
+    @app.api_route("/docs/routing", methods=["GET", "HEAD"], include_in_schema=False)
+    @app.api_route("/docs/routing/", methods=["GET", "HEAD"], include_in_schema=False)
+    def legacy_routing_guide(request: Request) -> RedirectResponse:
+        query = request.url.query
+        return RedirectResponse("/docs/provider-routing" + (f"?{query}" if query else ""), status_code=301)
 
     @public_html_route("/docs/provider-routing")
     def provider_routing_docs() -> str:
@@ -1706,6 +1872,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/sign-in-as-vc")
     def company_signin_guide(request: Request) -> str:
         return public_page_html(settings, request.url.path.strip("/"))
+
+    @public_html_route("/free-llm-api")
+    def free_llm_api() -> str:
+        return public_page_html(settings, "free-llm-api")
 
     @public_html_route("/openai-compatible-llm-api")
     def seo_openai_compatible_llm_api() -> str:
@@ -2553,34 +2723,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             headers={"cache-control": "max-age=86400, public"},
         )
 
-    @app.get("/trust/control-plane.json")
-    def trust_control_plane() -> JSONResponse:
-        """What commit THIS control plane is running.
-
-        The enclave release records answer "which gateway build is serving".
-        Nothing answered the same question about the control plane, and two of
-        the three planes did not even record it: AWS shipped TR_RELEASE="eu"
-        and Azure "azure", both constants, so every deploy reported the same
-        string and a fresh plane was indistinguishable from a stale one. That
-        is why Azure ran for an unknown length of time on a deploy script that
-        could no longer deploy it, with nothing able to notice.
-
-        Deliberately per-plane and unauthenticated: the staleness check reads
-        this from outside, the same way the trust-drift check reads
-        attestations, so it measures what is SERVING rather than what some
-        deploy job believed it shipped.
-        """
-        return JSONResponse(
-            {
-                # trusted_domain is what already differs per plane
-                # (trustedrouter.com / aws. / azure.), so it identifies the
-                # plane without adding a setting that could be set wrong.
-                "plane": settings.trusted_domain,
-                "release": settings.release,
-                "api_base_url": settings.api_base_url,
-            },
-            headers=public_document_headers("/trust/control-plane.json"),
-        )
+    register_control_plane_evidence(app, settings)
 
     @app.get("/.well-known/inference-receipt-keys", include_in_schema=False)
     @app.get("/trust/receipt-keys.json", include_in_schema=False)
@@ -2994,6 +3137,7 @@ def _json_body(payload: dict[str, Any]) -> bytes:
 
 def _unserved_routes_json_body() -> bytes:
     from trusted_router.synthetic.route_health import (
+        UNAVAILABLE_MIN_SPAN,
         UNSERVED_MAX_AGE,
         UNSERVED_MAX_PROBE_GAP,
         UNSERVED_MIN_SAMPLES,
@@ -3010,6 +3154,7 @@ def _unserved_routes_json_body() -> bytes:
         "policy": {
             "min_consecutive_samples": UNSERVED_MIN_SAMPLES,
             "min_span_seconds": int(UNSERVED_MIN_SPAN.total_seconds()),
+            "min_unavailable_span_seconds": int(UNAVAILABLE_MIN_SPAN.total_seconds()),
             "max_age_seconds": int(UNSERVED_MAX_AGE.total_seconds()),
             "max_probe_gap_seconds": int(UNSERVED_MAX_PROBE_GAP.total_seconds()),
             "sibling_success_window_seconds": int(UNSERVED_SIBLING_SUCCESS_WINDOW.total_seconds()),
@@ -3021,7 +3166,8 @@ def _unserved_routes_json_body() -> bytes:
                 "samples": route.samples,
                 "first_failure_at": route.first_failure_at,
                 "last_failure_at": route.last_failure_at,
-                "error_types": list(route.error_types),
+                "error_types": sorted({public_failure_label(t) for t in route.error_types}),
+                "kind": route.kind,
             }
             for route in routes
         ],
@@ -3108,6 +3254,11 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -3979,6 +4130,11 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

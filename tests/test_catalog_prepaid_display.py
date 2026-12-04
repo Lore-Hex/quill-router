@@ -245,8 +245,7 @@ def test_gmi_only_credits_serves_allowlisted_models() -> None:
 def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None:
     # Anthropic-direct, verified Vertex and exact Bedrock Runtime profiles
     # are approved for Credits;
-    # unverified resellers remain blocked. BYOK survives unless the provider
-    # has an all-usage hold, as Lightning and Cloudflare passthroughs do.
+    # resellers are blocked for Credits and BYOK alike.
     built = catalog_vehicles.registry_endpoints()
     credits_providers = {
         e.provider
@@ -274,7 +273,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
     # Anthropic-direct Credits lineup stays fully routable.
     for model_id in _authoritative_provider_model_ids("anthropic"):
         assert f"{model_id}@anthropic/prepaid" in built, model_id
-    # Unrelated reseller BYOK behavior stays unchanged.
+    # Resellers carry no Claude route at all, BYOK included (closed_weight_routes).
     claude = "anthropic/claude-fixture"
     routes = {
         f"{claude}@{reseller}/{suffix}": ModelEndpoint(
@@ -283,8 +282,7 @@ def test_anthropic_models_credits_use_approved_hosts_only(reseller: str) -> None
         )
         for suffix, usage in (("prepaid", "Credits"), ("byok", "BYOK"))
     }
-    expected = {f"{claude}@{reseller}/byok"} if reseller == "gmi" else set()
-    assert set(_filter_unserved_provider_endpoints(routes)) == expected
+    assert set(_filter_unserved_provider_endpoints(routes)) == set()
 
 
 def test_cerebras_native_routes_use_verified_upstream_ids() -> None:
@@ -435,12 +433,10 @@ def test_route_health_first_sweep_dead_routes_are_not_routable() -> None:
             if endpoint.provider == provider
         ]
 
-    # Together's generated authoritative manifest supersedes the July 18
-    # route-health quarantine: GPT OSS 120B is routable while Together's
-    # serverless feed lists it. Quarantine is also provider-scoped: sibling
-    # routes survive while their providers list them.
+    # Quarantine is provider-scoped: sibling routes survive while their
+    # providers list them. (Together's GPT OSS 120B route, once checked here
+    # against the July 18 route-health quarantine, retires on 2026-12-09.)
     for endpoint_id in (
-        "openai/gpt-oss-120b@together/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
     ):
@@ -494,13 +490,13 @@ def test_gemini_native_supplement_publishes_missing_text_models() -> None:
 
 
 def test_google_products_have_distinct_capabilities() -> None:
-    # Vertex routes are prepaid-only; AI Studio routes offer prepaid and BYOK,
-    # while each product lists the model.
+    # Both products offer prepaid and BYOK routes (Vertex BYOK takes a native
+    # service-account credential), while each product lists the model.
     built = catalog_vehicles.registry_endpoints()
     for model_id in ("google/gemini-2.5-flash", "google/gemini-3.6-flash"):
-        assert f"{model_id}@google-vertex/byok" not in built
         for endpoint_id in (
             f"{model_id}@google-vertex/prepaid",
+            f"{model_id}@google-vertex/byok",
             f"{model_id}@google-ai-studio/prepaid",
             f"{model_id}@google-ai-studio/byok",
         ):
@@ -607,7 +603,6 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "minimax/minimax-m3.1-flash@minimax/byok",
         "moonshotai/kimi-k2.6@kimi/prepaid",
         "openai/gpt-oss-120b@cerebras/prepaid",
-        "openai/gpt-oss-120b@together/prepaid",
         "mistralai/mistral-small-24b-instruct-2501@deepinfra/prepaid",
         "z-ai/glm-5.3-flash@wandb/prepaid",
         "z-ai/glm-5.3@tinfoil/prepaid",

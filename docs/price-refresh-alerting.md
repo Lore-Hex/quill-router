@@ -21,22 +21,297 @@ unchanged.
   schedules recomputation because main moved does not count. A no-change run
   counts because it validated the current catalog. This measures publication,
   not deployment health, which remains covered by the release checks.
+* **Dropped schedule, self-healed:** GitHub drops scheduled runs (the hourly
+  `:37` cron started only twice on 2026-11-18, and the last validated refresh
+  that day was 15:52Z until a manual dispatch). When no `refresh-prices.yml`
+  run on main was created or started in the last 90 minutes and none is
+  queued, waiting or in progress, the workflow observer (`--dispatch-stalled`)
+  dispatches `refresh-prices.yml` on main itself, so a dropped cron recovers
+  within about an hour instead of paging after six. It never dispatches while
+  a run is active: the refresh keeps one pending run per concurrency group, so
+  a dispatch then could cancel the queued run. At most one dispatch per 90
+  minutes, recorded as `refresh_dispatch` in the durable ledger; a crash
+  before the ledger write is still bounded because the dispatched run itself
+  counts as a recent start. `--dry-run` prints the decision without
+  dispatching. A failed dispatch sends a separate `refresh_dispatch_failed`
+  error (same six-hour cooldown) and never stops the failure and freshness
+  checks: the stale alert still fires when dispatching does not restore
+  publication. The job needs `actions: write` for this. The workflow
+  observer runs on GitHub's scheduler too, which is the one dropping the
+  refresh cron, so the independent host observer (below) dispatches as well,
+  with its own narrowly scoped token. Both apply the same guards to the same
+  run list: nothing while a refresh run is queued, waiting or in progress,
+  and nothing within 90 minutes of a run's creation or start, so the run one
+  observer dispatched blocks the other. Their cooldown ledgers are separate
+  (the host imports the bot ledger's cooldowns; the bot cannot read the
+  host's), so the run list is the shared guard. The only overlap is two
+  observers deciding within the same few seconds, both at `:23` when GitHub
+  runs the workflow on time: then two dispatches can land, the second waits
+  as the refresh concurrency group's one pending run (`cancel-in-progress:
+  false`), and it is an extra no-change refresh, not a cancelled one.
 * **Watchdog missing:** the observer sends paired Sentry Cron check-ins on start
   and completion, reporting OK only after all reads, delivery and state writes.
-  An observer error or ten-minute timeout also raises a Cron issue.
+  An observer error or ten-minute timeout counts as a failed check-in.
   Sentry monitors this hourly heartbeat
-  with a 60-minute grace period, so even a GitHub-wide scheduling outage or a
-  broken observer can be detected outside GitHub. The first successful observer
+  with a 15-minute grace period (the timer starts within about 40 s of
+  :23) and opens the Cron issue after two consecutive failed or missed
+  check-ins. A GitHub-wide scheduling outage or a silent host is detected
+  outside GitHub about 2 h 15 min after the last check-in, and an observer
+  that keeps erroring pages on its second failed run, while one transient
+  failure does not page. The host observer reads GitHub directly
+  (anonymously, or with its token: see Host observer token) and retries a
+  timeout, connection reset, body shorter than its Content-Length,
+  truncated chunked body or 5xx twice (2 s, then 8 s). A rate-limit reply (429,
+  or 403 with rate-limit headers) with a `Retry-After` of up to 30 s waits the
+  longer of that value and the same 2 s, then 8 s backoff; a longer
+  `Retry-After`, any other 4xx, a TLS certificate verification failure and any
+  other TLS error except a connection that ended mid-TLS fail the run at once.
+  A 5xx `Retry-After` is not consulted. Each attempt builds a fresh request, so
+  a proxy rewrite of one attempt cannot downgrade the next. The token's
+  dispatch POST is attempted once and never retried: a dispatch that timed
+  out may already have queued a run, and a second could cancel it. All retries in a run share one 180-second
+  window. No read attempt starts unless one slow attempt (two 15-second socket
+  timeouts) still fits before 420 s into the run, so a slow run, with or
+  without retries, fails with a logged reason and leaves the unit's nine
+  minutes room to report. A normal run takes about 20 seconds; a run whose 22
+  reads each take 20 seconds now fails at about 400 s where it used to finish
+  at 440 s, a deliberate trade for a clean failure. The socket timeout bounds
+  each blocking operation, not a whole response, so a server that trickles
+  bytes can still hold an attempt longer. systemd's `TimeoutStartSec` stops the
+  process; the monitor's ten-minute `max_runtime` does not stop anything, it
+  marks the open check-in failed. A failed read logs only a fixed reason, such as
+  `(HTTP 403, rate limited)`, `(timeout)` or `(run deadline reached)`, never a
+  URL or response body: read it with `gcloud logging read` on the host's
+  syslog (`price-refresh-observer.service`). The first successful observer
   run provisions `price-refresh-watchdog`; verify it exists when installing.
   The external observer runs on `tr-clickhouse-3`
   (`scripts/ops/install_price_refresh_observer.sh`); moving or rebuilding that
-  host means reinstalling it first.
+  host means reinstalling it first. Run the installer from a detached
+  worktree at the target SHA, so the installer matches the unit it installs:
+
+  ```bash
+  sha=<full SHA merged into origin/main>
+  git fetch origin
+  git worktree add --detach "/tmp/tr-observer-$sha" "$sha"
+  bash "/tmp/tr-observer-$sha/scripts/ops/install_price_refresh_observer.sh" "$sha"
+  git worktree remove "/tmp/tr-observer-$sha"
+  ```
+
+  The installer refuses to run, before any gcloud call, unless it is
+  byte-identical to its own version at that SHA (on 2026-11-19 an older
+  installer installed a newer unit without the credential it loads).
+* **Host observer outdated:** the host runs a copy, so a fix merged to
+  `scripts/price_refresh_alerts.py` does nothing until the observer is
+  reinstalled as above. On 2026-12-03 the host still ran the 2026-11-19 copy:
+  it had neither the read retries nor the two-failure paging threshold, and
+  Sentry still held its one-hour margin and one-failure threshold, so a single
+  transient read paged. Each host run now reads main's blob id for the script,
+  after the dispatch and the alerts, and compares it with its own bytes. A
+  difference is logged on every run that sees it, and its first sighting is
+  recorded in the local ledger (`observer_outdated_since`). A copy that still
+  differs a day later sends the `observer_outdated` error (six-hour cooldown
+  like the others) until a reinstall makes them match, which also clears the
+  record. A 404 (the script moved on main) counts as a difference. It is a
+  reminder, not a run failure: the check-in stays OK, and a failed check only
+  logs a warning, so it can never block the dispatch or the alerts. The read is
+  the token's (or an anonymous) public read of one file, and the dry run
+  previews the result as `observer_current`. The installer refuses to ship
+  bytes other than the committed blob (line-ending settings can rewrite an
+  archive), so a reinstall always clears the difference. The unit and timer are
+  not compared; the installer always installs all three from one SHA. The
+  check only runs once a copy that has it is installed: the reinstall right
+  after merging this check had to be done by hand.
 
 The first observed failure sends immediately. Each error class sends at most
 once per six hours across runs. Recovery closes the GitHub monitoring issue
 but preserves cooldown timestamps, preventing flapping from spending the error
 budget. Historical Sentry error issues are not automatically resolved: verify
 the cause and recovery before resolving them. Cron recovery is automatic.
+
+## Publication when main keeps moving
+
+The publication step pushes a snapshot to main only after a successful
+`ci.yml` run of that exact SHA, whose parent must still be main's head. A
+busy main (a merge every 20 to 40 minutes) against a 35 to 55 minute CI run
+makes that a race, and the stale alert above is what reports losing it. Two
+rules keep the race winnable without ever pushing an untested tree:
+
+* **Carry instead of recompute.** When main moved but changed no refresh
+  input (`scripts/pricing/refresh_inputs.py`: the refresh's import closure,
+  catalog data, parsers, lock, workflow, and only the `static/` directories the
+  social cards are drawn from and written to), the snapshot commit is
+  replayed onto the new head and that new SHA gets its own CI run. A change
+  to an input still queues a fresh recomputation. Until 2026-11-20 all of
+  `static/` counted, so every site-page or CSS merge forced a recompute.
+* **Restart at once.** The CI poll checks main about once a minute. When main
+  moves, the running CI run can no longer be published: it is cancelled by id
+  and the next round starts right away (carry and re-dispatch, or recompute).
+  Before, the job waited for the doomed run to finish and then needed main to
+  stay still for one more whole CI run. On 2026-11-19 (about 9 hours) and
+  11-20 (runs 44782888255 and 44800370604) every round lost. Publication now
+  needs one quiet CI-length window after any merge.
+* **Keep the CI short on a fresh main.** A data-only snapshot CI run takes
+  13-16 minutes. Snapshots carried onto a main commit merged minutes earlier
+  ran 45-60 minutes, because data-only skips need the base's own CI run to
+  have succeeded. Without that success, ci.yml compared the snapshot with an
+  older green commit and ran the path-scoped matrix: run 44823279053 lost six
+  rounds this way on 11-20. Now, when a `scope=paths` dispatch sits on a base
+  whose push run is still running, ci.yml takes the data-only skips, and a
+  `base-ci` job waits for that push run to succeed. The run concludes success
+  only if the push run does. The quiet window a refresh needs shrinks from
+  about an hour to about the base's own CI time.
+
+* **Accept a data-only snapshot onto the newer main.** Even a 17-minute
+  snapshot CI run loses to merges about 20 minutes apart: on 2026-11-25 run
+  45553277992 restarted CI four times and published nothing from 03:32Z to
+  past 07:00Z. Now a merge during the snapshot's CI run no longer cancels it
+  when the snapshot changes only data (no self-healed parser). The run
+  finishes, and the snapshot commit is carried onto main's head and pushed at
+  once. Its statuses name the run that checked its data. That happens only
+  when the run concluded success, main gained no refresh input, alias vectors
+  move only over an unchanged `fastpath/`, and main's head has no ci.yml run
+  that concluded without success. After the push, the carried SHA gets its
+  own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
+  a green run of that exact SHA. The job's "Wait for the accepted snapshot's
+  own CI run" step (`scripts/pricing/accepted_snapshot_ci.py`) waits for it.
+  It reruns failed jobs once, and otherwise fails the refresh with the
+  `git revert` to make. Main's branch protection is not strict, so a pull
+  request gets the weaker form of this guarantee: tested on an earlier main,
+  merged onto a newer one. A snapshot that changes a parser, or whose
+  acceptance is refused, keeps the exact-SHA path above.
+
+Rounds are bounded: at most six exact-SHA CI dispatches, and no new round
+after 150 minutes of publication. A run that runs out of rounds queues a fresh
+recomputation and ends green without validating, which the stale alert counts
+as no publication.
+
+## Provider quarantine
+
+From 11-14 to 11-20, nearly every failed refresh had the same cause. One
+provider's fresh data broke a catalog contract test in the snapshot's
+exact-SHA CI, and that single failure held back every provider's prices. The
+cases:
+
+* GMI listing Gemini Carbon (`test_gemini_carbon`).
+* Tinker's Inkling hold (`test_thinkingmachines_pricing`).
+* Cloudflare, Regolo, Databricks and SambaNova manifests.
+
+When the failure is attributable, the workflow now isolates that provider
+instead of failing everything:
+
+1. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
+   the exact-SHA run failed after its one rerun. It works as follows:
+   * Resets the tree to the snapshot commit CI ran.
+   * Downloads that run's per-shard failure records (`test-failures-*`).
+   * Reproduces the failed tests locally (`scripts/pricing/quarantine.py`).
+     The probes run offline: the provider credentials are stripped from their
+     environment and storage is in memory.
+   * Searches for the fewest changed providers whose committed state, restored
+     the same way a failed fetch restores it, makes those tests pass.
+2. **Quarantine only on a clean attribution.** Three conditions must all hold:
+   * The tests fail on the snapshot as published.
+   * They pass with every changed provider restored.
+   * They pass with only the chosen providers (at most three) restored.
+
+   Each of these cases quarantines nothing, and the failure stands as before:
+   * The failure does not reproduce (a flaky test).
+   * No provider explains it, as with the 11-20 Hy3 fixture bug.
+   * The failure is a collection error.
+   * More than three providers would be needed.
+   * The 40-probe budget runs out.
+3. **Hold.** The quarantined providers are saved in the run's
+   `price-quarantine` artifact. "Load provider quarantine" in every later run
+   reads the newest one and sets `TR_PRICE_QUARANTINE`. While the quarantine
+   lasts, `refresh.py` treats a quarantined provider exactly like a failed
+   fetch:
+   * It keeps the committed manifest, parser and snapshot endpoints.
+   * It lists the provider under "Held for price review", which opens the
+     held-price issue.
+   * The provider counts toward the majority-failure rule.
+
+   The run that quarantined dispatches a recompute. That new snapshot goes
+   through the whole exact-SHA CI gate. Nothing unverified is published, and
+   the held provider keeps its last published prices.
+4. **Expire.** A quarantine lasts 12 hours. After that the provider is
+   refreshed again. If its data still fails, the next failed run quarantines
+   it again.
+
+Alerting stays loud:
+* The run that quarantines still fails, so the refresh-failed alert fires
+  once per new quarantine.
+* Each quarantined provider gets a `Provider quarantined from price refresh`
+  error annotation.
+* The held-price issue names it ("refresh failed: quarantined: ...") until a
+  person closes the issue.
+* The stale alert still measures publication.
+
+A quarantine lifts by itself within 12 hours of being set. To lift it sooner,
+for example after fixing the data or the test, delete the `price-quarantine`
+artifacts of the last day's `refresh-prices.yml` runs. A run loads the newest
+artifact it finds from the last 24 hours, so deleting only the newest one is
+not enough.
+
+## Host observer token
+
+The host observer on `tr-clickhouse-3` reads GitHub's REST API directly
+(`TR_PRICE_REFRESH_PUBLIC_API=1`: urllib, no gh CLI, local state required,
+never writes the issue ledger). Without a token it reads anonymously, which
+GitHub limits to 60 requests an hour per address, and refuses
+`--dispatch-stalled`. That is still the behavior when no
+`--github-token-file` is given.
+
+With `--github-token-file`, every read is authenticated (5,000 an hour) and
+the token's one permitted write is `POST
+actions/workflows/refresh-prices.yml/dispatches` with `{"ref": "main"}`; any
+other write is refused before a request is made. The token is read from the
+file, stripped and checked to be one fine-grained token (`github_pat_...`);
+it is held in memory only, sent only to `api.github.com` with redirects
+disabled, and never placed in argv, the environment, logs, exception text or
+Sentry payloads.
+
+* **Token:** a fine-grained personal access token, resource owner Lore-Hex,
+  repository `quill-router` only, permission Actions: read and write
+  (metadata read is implied). Nothing else.
+* **Storage:** Secret Manager `trustedrouter-price-refresh-dispatch-token`
+  in `quill-cloud-proxy`, version 1 added 2026-11-19 21:54Z. Terraform
+  manages only the secret container (`infra/price_refresh_observer.tf`,
+  adopted by an import in `infra/imports.tf`); versions are added by hand,
+  so no token is in Terraform state. There is no IAM binding for it.
+* **Delivery:** `scripts/ops/install_price_refresh_observer.sh` reads the
+  latest version with the operator's own gcloud identity (the owner login or
+  `tr-deploy`, which already read every secret and are allowed readers in
+  `infra/secret_reader_alert.tf`), exactly as it reads
+  `trustedrouter-sentry-dsn`, copies it over IAP and installs it as
+  `/etc/tr-price-refresh/github-dispatch.token` (root, 0600). The unit loads
+  it with `LoadCredential=github-token:...` and passes `--github-token-file
+  %d/github-token --dispatch-stalled`. The host has no Google identity for
+  it. If the secret cannot be read, or is not one fine-grained token, the
+  installer stops before copying anything to the host.
+* **Renewal:** the token expires about one year after creation, around
+  **2027-11-19** (check the exact date on the token's GitHub settings page).
+  Before then, create a replacement with the same scope, add it as a new
+  version (`gcloud secrets versions add
+  trustedrouter-price-refresh-dispatch-token --data-file=FILE
+  --project=quill-cloud-proxy`, then delete FILE), rerun the installer with
+  the current main SHA, and disable the old version and revoke the old
+  token. An expired token makes every read fail with 401: the observer
+  errors, the `price-refresh-watchdog` Cron issue opens, and refreshes are
+  no longer dispatched from the host.
+
+After installing, check on the host (no token is printed):
+
+```sh
+systemctl show price-refresh-observer.service -p Result -p ExecMainStatus
+journalctl -u price-refresh-observer.service -n 20 --no-pager
+sudo stat -c '%a %U %n' /etc/tr-price-refresh/github-dispatch.token  # 600 root
+cat /opt/tr-price-refresh/SOURCE_SHA
+```
+
+The journal shows `Price refresh monitoring: ...; durable local ledger`, and
+`Dispatched refresh-prices.yml on main` on a run that kicked a stalled
+refresh (that run then appears as a `workflow_dispatch` run of
+`refresh-prices.yml` started by the token's owner). The Sentry
+`price-refresh-watchdog` monitor keeps reporting OK hourly.
 
 ## Configuration and verification
 

@@ -1,0 +1,43 @@
+{
+  "provider": "scaledown",
+  "models": [
+    {
+      "display_name": "ScaleDown Toolcall",
+      "title": "toolcall",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "scaledown/toolcall",
+      "upstream_id": "toolcall",
+      "context_length": 1000000,
+      "supported_parameters": [
+        "tools",
+        "tool_choice"
+      ],
+      "pricing_source_url": "https://docs.scaledown.ai/api-reference/toolcall-overview.md",
+      "documentation": {
+        "description": "Select one function and return its arguments. Only input tokens are billed.",
+        "input_format": "Text chat and 1 to 64 unique function tools. Use a non-streaming request.",
+        "output_format": "One tool call, no prose. The caller executes the tool. Output token counts are reported but free.",
+        "example_input": "{\n  \"model\": \"scaledown/toolcall\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": \"Select the label blue.\"\n    }\n  ],\n  \"tools\": [\n    {\n      \"type\": \"function\",\n      \"function\": {\n        \"name\": \"select_label\",\n        \"description\": \"Select a label\",\n        \"parameters\": {\n          \"type\": \"object\",\n          \"properties\": {\n            \"label\": {\n              \"type\": \"string\",\n              \"enum\": [\n                \"blue\"\n              ]\n            }\n          },\n          \"required\": [\n            \"label\"\n          ]\n        }\n      }\n    }\n  ],\n  \"tool_choice\": \"required\"\n}",
+        "example_output": "{\"type\": \"function\", \"function\": {\"name\": \"select_label\", \"arguments\": \"{\\\"label\\\": \\\"blue\\\"}\"}}"
+      },
+      "routable": true,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0
+    }
+  ],
+  "source": "https://api.scaledown.ai/v1/chat/completions",
+  "pricing_source": "https://docs.scaledown.ai/api-reference/toolcall-overview.md",
+  "generated_at": "2026-12-04T18:33:39Z",
+  "price_scale": "microdollars_per_million",
+  "model_count": 1
+}

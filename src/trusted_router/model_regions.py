@@ -38,6 +38,7 @@ from trusted_router.catalog import (
     Model,
     Provider,
     endpoints_for_model,
+    is_publicly_listed,
     meta_candidate_models,
     model_open_weights,
     model_us_provider_available,
@@ -100,9 +101,11 @@ EU_MEMBER_COUNTRIES: frozenset[str] = frozenset(
 # renders as the code itself rather than a guessed name.
 COUNTRY_NAMES: dict[str, str] = {
     "AT": "Austria",
+    "AU": "Australia",
     "BE": "Belgium",
     "BG": "Bulgaria",
     "CA": "Canada",
+    "CH": "Switzerland",
     "CN": "China",
     "CY": "Cyprus",
     "CZ": "Czechia",
@@ -118,12 +121,16 @@ COUNTRY_NAMES: dict[str, str] = {
     "HU": "Hungary",
     "IE": "Ireland",
     "IL": "Israel",
+    "IS": "Iceland",
     "IT": "Italy",
+    "LI": "Liechtenstein",
     "LT": "Lithuania",
     "LU": "Luxembourg",
     "LV": "Latvia",
     "MT": "Malta",
     "NL": "Netherlands",
+    "NO": "Norway",
+    "NZ": "New Zealand",
     "PL": "Poland",
     "PT": "Portugal",
     "RO": "Romania",
@@ -241,6 +248,7 @@ def _directory_models() -> list[Model]:
         for model in MODELS.values()
         if model.id not in META_MODEL_IDS
         and not model.hidden_public_metadata
+        and is_publicly_listed(model, include_internal=True)
         and not is_listing_alias(model.id, MODELS)
         and endpoints_for_model(model.id)
     ]
