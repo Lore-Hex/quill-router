@@ -262,16 +262,16 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
     await untouched(path);
   }
   await page.goto("/");
-  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("banner").getByRole("button", { name: "Sign up" }).click();
   await expect(metamask).toBeVisible();
-  await page.getByRole("button", { name: "Create an account" }).click();
   await page.locator('[data-switch-mode="signin"]').click();
+  await page.getByRole("button", { name: "Create an account" }).click();
   await metamask.hover();
   await metamask.focus();
   await page.keyboard.press("Tab");
   await page.keyboard.press("Shift+Tab");
   await expect(page.locator("#signinHumanCheck")).toBeHidden();
-  await untouched("header sign-in, mode switches, MetaMask hover, focus and Tab");
+  await untouched("header sign-up, mode switches, MetaMask hover, focus and Tab");
   // The sign-up calls to action ("Start building") open the dialog in sign-up mode.
   await page.goto("/");
   await page.locator('#top [data-action="open-signin"][data-signin-mode="signup"]').first().click();
