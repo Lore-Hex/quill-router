@@ -629,9 +629,11 @@ member is published only once every node reads it:
 The setting to `off`, a control-plane deploy. The edge sees it within the
 policy's 60 s maximum age and passes every capped key as `key.key_cap`
 before any read. The setting goes to `off` before any node is pinned back
-to a release from before #3109 (`ddde9504f`, `e1ed7b362`): such a release
-refuses a policy that carries the member, and passes every request as
-`cache.policy`, every gate off, until it sees a policy without it. Requests it already answered settle through Python as any
+to a release from before #3109 (`ddde9504f`): such a release refuses a
+policy that carries the member, and passes every request as
+`cache.policy`, every gate off, until it sees a policy without it. A release
+from before #2904 (`e1ed7b362`) also refuses `fastpath_pilot_strict_keys`,
+so it needs that setting off as well. Requests it already answered settle through Python as any
 leased authorization does, and their pending sums age out unread. Then
 e2-decide §9's levers.
 
