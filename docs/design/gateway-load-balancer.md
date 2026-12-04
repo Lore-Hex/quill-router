@@ -6,8 +6,9 @@ gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
 the change that carries this revision of the note. The reconciler's setting
 is `off`: no name points at the balancer, and nothing a client sees has
-changed. Steps 4 and 5 are planned here and not built; each section lists
-what has to be true first.
+changed. Step 4 is planned here and not built. Step 5's autoscalers are
+`infra/gateway_autoscalers.tf`, in a change that is not merged until the
+three conditions its section lists hold.
 
 ## Why
 
@@ -444,8 +445,8 @@ promoted, recovered or cleaned up; the deploy script never resizes an
 autoscaled group, and sizes the surge so that a grown group still rolls in
 two holds per zone; the stockout workflow detaches the autoscaler first, and
 its tool refuses a group that still has one. On a group with no autoscaler,
-which is all of them, each of these is one read and the same commands as
-before, in the same order.
+which was all of them before step 5, each of these is one read and the same
+commands as before, in the same order.
 
 ### Not built: draining
 
@@ -547,28 +548,86 @@ is a reviewed change:
 
 ## Step 5: autoscaling
 
-One autoscaler per group, in Terraform: 2 to 8 VMs, 60% CPU, a 480 s
-initialization period, at most one VM removed per 10 minutes. Scale-out only
-until `only`; then scale-in too, since the balancer drains a VM before the
-group deletes it (10 minutes, then the workload's own 90 s). TDX VMs cannot be
-reserved, so a scale-out can meet a zone with none to give; the balancer
-overflows to other regions meanwhile.
+Built in `infra/gateway_autoscalers.tf`, pinned by
+`tests/test_gateway_autoscalers_terraform.py`. A merge to main applies this
+root, and an autoscaler acts as soon as it exists, so the change is not
+merged until all three of these hold:
 
-What has to be settled first:
+1. The gateway release with a readiness endpoint has rolled every region.
+2. The balancer's health check (`google_compute_health_check.gateway`) uses
+   that endpoint.
+3. The reconciler leaves out instances a group is deleting.
 
-- **Draining.** Below.
-- **Who owns an autoscaler's mode.** The tooling does, since step 3: it
-  suspends for a roll and resumes to scale-out only, or to on when the
-  setting is `only`. Terraform must then ignore the mode
-  (`autoscaling_policy[0].mode`; a list, so that can be written).
-- **Scale-in and the per-region names.** A VM the group is deleting is still
-  listed by its region's name until a pass drops it. The reconciler has to
-  leave out instances a group is deleting.
-- **Scale-out and the pass.** The second prerequisite of step 4: every
-  scale-out adds a VM that answers liveness before it can attest, and each
-  would withdraw the balancer for minutes.
-- **The stockout tool detaches the autoscaler.** Terraform recreates it on
-  its next apply; the run says so.
+The first two are the first way out of step 4's second prerequisite: the
+health check then passes only once a VM can attest, so a VM a scale-out adds
+takes no balancer connection before it can. The third is for scale-in: a VM
+the group is deleting is otherwise still listed by its region's name until a
+pass drops it.
+
+What is built. One `google_compute_region_autoscaler` per entry of
+`local.gateway_groups` (`infra/gateway_lb.tf`), so the four groups
+(us-central1, us-east4, europe-west4, us-west1), each named after its group
+and targeting the group's manager. The policy: 2 to 8 VMs, 60% CPU, a 480 s
+initialization period, created in scale-out only, and at most one VM removed
+in any 10 minutes, which does nothing until the mode is on. The CPU target is
+below the backends' balancing limit (80%), so a region grows before the
+balancer spills its new connections to another region. Two is each group's
+size before the change, so creating the autoscalers resizes nothing. TDX VMs
+cannot be reserved, so a scale-out can meet a zone with none to give; the
+balancer overflows to other regions meanwhile.
+
+**Who owns the mode.** The tooling, since step 3
+(`tools/gcp-mig-autoscaler.sh` in the gateway repository): it suspends an
+autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT`, or to `ON`
+when the setting is `only`. Terraform ignores `autoscaling_policy[0].mode`
+and nothing else. It writes the mode only when it creates an autoscaler, and
+then it writes `ONLY_SCALE_OUT`: no autoscaler Terraform creates starts in
+`ON`.
+
+**What the tooling expects, and what it does not.** The tooling finds an
+autoscaler through the group: the group's own record embeds the autoscaler
+attached to it, and `update-autoscaling` and `stop-autoscaling` take the
+group's name. It reads no autoscaler name or description and needs no
+marker, so nothing here is something Terraform cannot express. The names
+follow gcloud's convention all the same. The project is the one the tooling
+defaults to.
+
+**The stockout tool detaches the autoscaler.** The next apply of this root
+creates it again, in `ONLY_SCALE_OUT`. Applies run only when a change to
+`infra/` is merged, so that may be days later; until then the group has a
+fixed size, as every group did before this step.
+
+**Never during a gateway rollout.** Nothing enforces either of these, as
+nothing enforces the rule on draining below:
+
+- An apply that creates an autoscaler: the merge of this change, or the first
+  apply after a stockout run. A rollout reads whether a group is autoscaled
+  when it starts. An autoscaler created after the rollout's suspend step is
+  not suspended for that roll, and can add a VM mid-roll that the region's
+  gates never see.
+- An apply that changes the policy. The update sends the whole policy, the
+  mode as Terraform last read it included, so a mode the tooling changed
+  between the plan and the apply is put back. This is inferred from how the
+  provider updates the resource, not observed.
+
+Removing a group from `local.gateway_groups` plans its autoscaler's
+deletion, which the apply's plan guard refuses, so that removal becomes an
+operator's plan, like the rest of it (step 1).
+
+**Still open after the merge:**
+
+- **Draining, before `ON`.** The tooling sets `ON` once the setting is
+  `only`, and scale-in is the first deletion with no drain before it. So
+  lifting the refusal of `only` (step 4) also waits for draining, below.
+- **Scale-out under `mixed`.** Item 4 of the pass requires every instance the
+  balancer lists to attest, whatever its health state. A VM a scale-out adds
+  is listed before it attests, so under `mixed` each scale-out still
+  withdraws the balancer until the VM attests, unless item 4 leaves out
+  instances the readiness check does not yet pass. With the setting `off`
+  the pass does not read the balancer, and nothing changes.
+- **A group stays grown.** In scale-out only, nothing shrinks a group: not
+  the autoscaler, and not the deploy script, which never resizes an
+  autoscaled group. A group that grows keeps its size until scale-in.
 
 ### Draining
 
@@ -622,6 +681,10 @@ computed when its roll begins. Nothing enforces that.
 - The backend service logs every connection while dark, and a log line
   carries the caller's address. Keeping, sampling or stopping that once
   customers' connections arrive is a cutover decision, for privacy first.
+- The autoscalers can grow each group from 2 VMs to 8, so the fleet from 8
+  to 32, and in scale-out only a grown group keeps its size (step 5). Each
+  region's quota for the machine type has to cover its ceiling, or a
+  scale-out stops at the quota.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
 - A gateway that accepts connections but is otherwise broken stays in the

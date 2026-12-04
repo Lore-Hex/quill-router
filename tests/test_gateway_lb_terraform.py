@@ -16,6 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 GATEWAY_LB = ROOT / "infra" / "gateway_lb.tf"
+# The groups' autoscalers (tests/test_gateway_autoscalers_terraform.py).
+GATEWAY_AUTOSCALERS = ROOT / "infra" / "gateway_autoscalers.tf"
 
 # quill-cloud-proxy tools/gcp-enclave-migs.txt, the gateway fleet's inventory.
 GATEWAY_GROUPS = {
@@ -74,28 +76,56 @@ def group_entries(text: str) -> list[str]:
     return [line.strip() for line in match.group(1).splitlines() if line.strip()]
 
 
-# The gateway groups by name, this file's map and lookup, and the backend
-# service and proxy themselves: a second proxy on the same backend service
-# would be a second path to the gateways with its own PROXY header setting.
-# The last two are the resources' names in GCP: a second proxy can reach the
-# backend service by its URL as a plain string, with no Terraform reference.
-GROUP_REFERENCES = (
-    "quill-enclave-mig",
-    "gateway_groups",
-    "google_compute_region_instance_group.gateway",
+# The backend service and proxy themselves: a second proxy on the same backend
+# service would be a second path to the gateways with its own PROXY header
+# setting. The last two are the resources' names in GCP: a second proxy can
+# reach the backend service by its URL as a plain string, with no Terraform
+# reference.
+BALANCER_REFERENCES = (
     "google_compute_backend_service.gateway",
     "google_compute_target_tcp_proxy.gateway",
     "tr-gateway-backend",
     "tr-gateway-tcp-proxy",
 )
+# And the gateway groups by name, this file's map and its lookup.
+GROUP_REFERENCES = (
+    "quill-enclave-mig",
+    "gateway_groups",
+    "google_compute_region_instance_group.gateway",
+    *BALANCER_REFERENCES,
+)
+
+# Every top-level block that makes or reads something, with its first label,
+# quoted or not (HCL accepts both, and terraform fmt does not add quotes).
+CONFIGURATION_BLOCKS = re.compile(r'^\s*(resource|data|ephemeral|module)\s+"?([\w-]+)"?', re.MULTILINE)
+
+
+def scales_and_nothing_else(text: str) -> bool:
+    """The file declares region autoscalers and nothing else: no data source, module or other resource."""
+    blocks = CONFIGURATION_BLOCKS.findall(uncommented(text))
+    return bool(blocks) and set(blocks) == {("resource", "google_compute_region_autoscaler")}
 
 
 def others_naming_the_groups(files: dict[str, str]) -> set[str]:
-    """Files other than gateway_lb.tf that name the gateway groups, the map or the lookup."""
+    """Files other than gateway_lb.tf that name the gateway groups, the map or the lookup.
+
+    gateway_autoscalers.tf scales the groups, so it names them through the
+    map. It may, while it declares autoscalers and nothing else, which cannot
+    be a path to the gateways, and names neither the backend service nor the
+    proxy.
+    """
     return {
         name
         for name, text in files.items()
-        if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in GROUP_REFERENCES)
+        if name != GATEWAY_LB.name
+        and any(
+            reference in uncommented(text)
+            for reference in (
+                BALANCER_REFERENCES
+                if name == GATEWAY_AUTOSCALERS.name and scales_and_nothing_else(text)
+                else GROUP_REFERENCES
+            )
+        )
     }
 
 
@@ -302,7 +332,9 @@ def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
     # its own draining time, and the longest of a group's backend services is
     # the one a rollout waits out. The groups are named here and nowhere else:
     # not by name, and not through this file's map or its lookup, which is how
-    # a second balancer over the same groups would naturally be written.
+    # a second balancer over the same groups would naturally be written. The
+    # one exception is the groups' autoscalers, in a file that declares
+    # nothing else (others_naming_the_groups).
     files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
     assert GATEWAY_LB.name in files and len(files) > 1
     assert others_naming_the_groups(files) == set()
@@ -423,6 +455,32 @@ def test_the_checks_find_what_they_guard_against() -> None:
         "second_proxy.tf",
         "second_proxy_by_url.tf",
     }
+    # The autoscalers' file may name the groups while it scales them and does
+    # nothing else; the same text in another file may not, and neither may
+    # that file once it declares anything beside the autoscalers.
+    scaling = 'resource "google_compute_region_autoscaler" "gateway" {\n  for_each = local.gateway_groups\n}\n'
+    autoscalers = GATEWAY_AUTOSCALERS.read_text(encoding="utf-8")
+    assert scales_and_nothing_else(autoscalers) and scales_and_nothing_else(scaling)
+    assert others_naming_the_groups(
+        {
+            "gateway_lb.tf": text,
+            GATEWAY_AUTOSCALERS.name: autoscalers,
+            "second_autoscalers.tf": scaling,
+        }
+    ) == {"second_autoscalers.tf"}
+    for beside in (
+        second % "local.gateway_groups",
+        "resource google_compute_region_backend_service x {\n  for_each = local.gateway_groups\n}\n",
+        'data "google_compute_region_instance_group" "again" {\n  for_each = local.gateway_groups\n}\n',
+        'module "balancer" {\n  groups = local.gateway_groups\n}\n',
+    ):
+        assert not scales_and_nothing_else(scaling + beside)
+        assert others_naming_the_groups({GATEWAY_AUTOSCALERS.name: scaling + beside}) == {GATEWAY_AUTOSCALERS.name}
+    assert not scales_and_nothing_else("# nothing but a comment\n")
+    for balancer in BALANCER_REFERENCES:
+        assert others_naming_the_groups({GATEWAY_AUTOSCALERS.name: scaling + f'  x = "{balancer}"\n'}) == {
+            GATEWAY_AUTOSCALERS.name
+        }
     widened = text.replace("source_ranges = local.google_lb_ranges", 'source_ranges = ["0.0.0.0/0"]')
     assert widened != text
     assert health_sources(widened) == '["0.0.0.0/0"]'
