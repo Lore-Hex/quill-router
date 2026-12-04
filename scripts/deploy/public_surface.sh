@@ -13,6 +13,11 @@
 # through the Cloud Run control plane before it takes traffic (Ready, with its
 # minimum instances provisioned), and through the load balancer after each
 # region is promoted, with every promoted region rolled back on a failure.
+# Known gap: an HTTP probe of the candidate in each region before traffic
+# needs a caller Cloud Run counts as internal (a VPC-attached job behind
+# Private Google Access, or a load-balancer route to the tag), and neither
+# exists yet. A fault that breaks only HTTP, only in a region the runner's
+# balancer requests never reach, therefore passes both gates.
 # The former companion stage (a direct run.app origin with ingress `all`) is
 # retired. tests/test_public_surface_deploy.py fails if any call widens it.
 
