@@ -1018,7 +1018,7 @@
 /* Light page bodies: the header Sign up is the one Orange button in view, so
    a body's main button is Lime on the same Ink rule. Guide pages show these
    as text links and keep their own style. */
-:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .cta-band-actions) .btn.primary {
+:root[data-brand="nyte"] :where(main.public-wrap:not(.guide-page)) :is(.marketing-copy, .cta-band) .btn.primary {
   background: var(--nyte-lime);
 }
 

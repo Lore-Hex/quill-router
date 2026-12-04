@@ -379,12 +379,15 @@ function applyAuthAwareChrome() {
         // The homepage's three API-key buttons (data-homepage-cta) read
         // "Get my API key" and keep their marker so click tracking survives. The
         // header button stays the short "Console" so it fits on phones.
-        const homepageCta = el.hasAttribute("data-homepage-cta");
-        const pageSignup = !el.closest(".trnav")
-            && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
-        replacement.textContent = homepageCta ? "Get my API key" : pageSignup ? "Open console" : "Console";
-        if (homepageCta)
+        if (el.hasAttribute("data-homepage-cta")) {
+            replacement.textContent = "Get my API key";
             replacement.setAttribute("data-homepage-cta", "");
+        }
+        else {
+            const pageSignup = !el.closest(".trnav")
+                && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
+            replacement.textContent = pageSignup ? "Open console" : "Console";
+        }
         el.replaceWith(replacement);
     });
     // Sign-up notes ("No card required...", free tokens, starter credit) are for
