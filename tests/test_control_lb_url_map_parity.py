@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -64,6 +65,22 @@ def test_terraform_routes_every_public_path_the_renderer_routes() -> None:
 
 
 BASE_COMMIT = "5f6d67c3b0f42aa5081237669c08cc0af11f341e"
+
+
+def test_terraform_font_paths_survive_a_service_deploy() -> None:
+    module = _module()
+    paths = [f"/static/fonts/pelikan-v1/{f}" for f in json.loads((ROOT / "infra/pelikan-v1.json").read_text())]
+    assert len(paths) == 8 and all(p.endswith(".woff2") for p in paths)
+    rule = {"paths": paths, "service": BASE_LINK.replace("backendServices", "backendBuckets") + "licensed-webfonts"}
+    live = _render(module)
+    assert rule not in live["pathMatchers"][0]["pathRules"]
+    live["pathMatchers"][0]["pathRules"].append(rule)
+    assert rule in _render(module, live)["pathMatchers"][0]["pathRules"]
+    rule["paths"] = paths + ["/static/fonts/pelikan-v1/*"]
+    with pytest.raises(ValueError, match="unexpected licensed font route"):
+        _render(module, live)
+
+
 # Exact bytes from BASE_COMMIT; .txt keeps frozen code out of lint/collection.
 BASE_FIXTURES = {
     "scripts/deploy/service_surface_url_map.py": (
