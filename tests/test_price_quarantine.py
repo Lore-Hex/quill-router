@@ -166,6 +166,20 @@ def test_failures_from_log_reads_pytest_summary_lines() -> None:
     }
 
 
+def test_the_log_fallback_names_the_jobs_ci_yml_runs() -> None:
+    # failures_from_log keeps only "test (N)" and "test-heavy (N)" lines: the
+    # display names GitHub gives ci.yml's sharded jobs (job id plus the shard
+    # value, no explicit name). A rename would silently empty the fallback.
+    import yaml
+
+    ci = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text())
+    for job in ("test", "test-heavy"):
+        assert "name" not in ci["jobs"][job]
+        assert list(ci["jobs"][job]["strategy"]["matrix"]) == ["shard"]
+        assert quarantine._SHARD_JOB.match(f"{job} (3)")
+    assert not quarantine._SHARD_JOB.match("test-post-cutover (3)")
+
+
 def test_log_record_and_shard_records_union_without_duplicates(tmp_path: Path) -> None:
     # On 2026-12-04 the artifact store refused some shards' records (HTTP 503,
     # egress over the account limit): the log record fills the gap.
