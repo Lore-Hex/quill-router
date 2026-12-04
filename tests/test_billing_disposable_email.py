@@ -98,7 +98,7 @@ def no_provider_calls(monkeypatch: pytest.MonkeyPatch) -> None:
 def _live_settings() -> Settings:
     return Settings(  # type: ignore[call-arg]
         environment="test",
-        stripe_secret_key="sk_test_disposable",  # noqa: S106
+        stripe_secret_key="sk_test_123",  # noqa: S106
         paypal_enabled=True,
         paypal_client_id="paypal-client",
         paypal_client_secret="paypal-secret",  # noqa: S106
