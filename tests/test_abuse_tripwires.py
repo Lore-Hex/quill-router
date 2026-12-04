@@ -141,11 +141,90 @@ def test_findings_alert_once_and_session_realerts_when_a_workspace_joins(monkeyp
 
 def test_models_used_one_is_reported(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts = _capture(monkeypatch)
-    workspace = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=3))
+    workspace = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=3), payer_matches=False)
 
     tw.run_tripwire_sweep(FakeReader(spend=[_spend(workspace, total=10 * USD, top=10 * USD, models=1)]), STORE, now=NOW)
 
-    assert "signals=single_model_concentration,models_used_1" in alerts[0][0]
+    assert "signals=single_model_concentration,models_used_1,paypal_payer_mismatch" in alerts[0][0]
+
+
+@pytest.mark.parametrize("models", [1, 2])
+def test_concentration_alone_never_alerts(monkeypatch: pytest.MonkeyPatch, models: int) -> None:
+    # A new customer topping up and spending it on one model is ordinary.
+    alerts = _capture(monkeypatch)
+    workspace = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1), payer_matches=True)
+
+    emitted = tw.run_tripwire_sweep(
+        FakeReader(spend=[_spend(workspace, total=40 * USD, top=40 * USD - (models - 1), models=models)]),
+        STORE, now=NOW,
+    )
+
+    assert emitted == []
+    assert alerts == []
+
+
+def _risky_workspace(signal: str) -> str:
+    if signal == "new_github_account":
+        return _workspace(
+            "a@example.com", first_topup=NOW - dt.timedelta(days=1),
+            github_created=NOW - dt.timedelta(days=2, seconds=20),
+        )
+    assert signal == "paypal_payer_mismatch"
+    return _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1), payer_matches=False)
+
+
+@pytest.mark.parametrize("signal", ["new_github_account", "paypal_payer_mismatch"])
+def test_concentration_with_a_risk_signal_alerts(monkeypatch: pytest.MonkeyPatch, signal: str) -> None:
+    # The carding shape (one model, freshly funded) still alerts once it carries a risk signal.
+    assert signal in tw.RISK_CONTEXT_SIGNALS
+    alerts = _capture(monkeypatch)
+    workspace = _risky_workspace(signal)
+
+    emitted = tw.run_tripwire_sweep(
+        FakeReader(spend=[_spend(workspace, total=40 * USD, top=40 * USD, models=1)]), STORE, now=NOW,
+    )
+
+    assert len(emitted) == 1
+    message, fingerprint, tags = alerts[0]
+    assert message.startswith("abuse.tripwire single_model_concentration ")
+    assert f"signals=single_model_concentration,models_used_1,{signal}" in message
+    assert fingerprint == ["abuse-tripwire", "single_model_concentration"]
+    assert tags["workspace_id"] == workspace
+
+
+def test_concentration_with_a_shared_session_alerts_and_is_named_in_the_session_alert(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts = _capture(monkeypatch)
+    first = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1))
+    second = _workspace("b@example.com")
+    reader = FakeReader(
+        sessions=[_session("ses_pair", [first, second], max_spend=40 * USD)],
+        spend=[_spend(first, total=40 * USD, top=40 * USD, models=1)],
+    )
+
+    assert len(tw.run_tripwire_sweep(reader, STORE, now=NOW)) == 2
+
+    by_signal = {tags["abuse_signal"]: message for message, _, tags in alerts}
+    assert f"{first}[single_model_concentration]" in by_signal["shared_session"]
+    assert f"{second}[-]" in by_signal["shared_session"]
+    assert "signals=single_model_concentration,models_used_1,shared_session " in by_signal["single_model_concentration"]
+
+
+def test_uncorroborated_concentration_is_not_claimed_and_alerts_once_corroborated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alerts = _capture(monkeypatch)
+    workspace = _workspace("a@example.com", first_topup=NOW - dt.timedelta(days=1))
+    other = _workspace("b@example.com")
+    spend = [_spend(workspace, total=40 * USD, top=40 * USD, models=1)]
+
+    assert tw.run_tripwire_sweep(FakeReader(spend=spend), STORE, now=NOW) == []
+    reader = FakeReader(sessions=[_session("ses_later", [workspace, other], max_spend=40 * USD)], spend=spend)
+    emitted = tw.run_tripwire_sweep(reader, STORE, now=NOW)
+
+    assert {finding.tags["abuse_signal"] for finding in emitted} == {"shared_session", "single_model_concentration"}
+    assert len(alerts) == 2
 
 
 @pytest.mark.parametrize(("total", "top", "first_topup_days", "fires"), [
@@ -162,6 +241,8 @@ def test_concentration_thresholds(
         "a@example.com",
         created=NOW - dt.timedelta(days=400),
         first_topup=NOW - dt.timedelta(days=first_topup_days),
+        # A risk signal, so the thresholds alone decide whether it fires.
+        github_created=NOW - dt.timedelta(days=400, seconds=20),
     )
 
     tw.run_tripwire_sweep(FakeReader(spend=[_spend(workspace, total=total, top=top, models=3)]), STORE, now=NOW)
@@ -171,7 +252,11 @@ def test_concentration_thresholds(
 
 def test_old_workspace_without_purchase_record_is_not_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
     alerts = _capture(monkeypatch)
-    workspace = _workspace("a@example.com", created=NOW - dt.timedelta(days=90))
+    workspace = _workspace(
+        "a@example.com", created=NOW - dt.timedelta(days=90),
+        # A risk signal, so only the missing first-week anchor keeps it quiet.
+        github_created=NOW - dt.timedelta(days=90, seconds=20),
+    )
 
     tw.run_tripwire_sweep(FakeReader(spend=[_spend(workspace, total=90 * USD, top=90 * USD, models=1)]), STORE, now=NOW)
 
