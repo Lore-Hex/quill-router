@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 17,
     "name": "Chutes",
     "privacy": "Confidential + ZDR",
-    "route_count": 32,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
