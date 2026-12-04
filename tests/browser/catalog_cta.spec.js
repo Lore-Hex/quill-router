@@ -158,3 +158,16 @@ test("provider and homepage heroes read Start building", async ({ page }) => {
   await page.goto("/");
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
 });
+
+// The header Sign up is the one Orange button in view; hero main buttons are Lime.
+for (const path of ["/", "/models/moonshotai/kimi-k3", "/pricing"]) {
+  test(`hero main button is Lime under the Orange header on ${path}`, async ({ page }) => {
+    await page.route("**/v1/models/picker", route => route.fulfill({ json: { data: [] } }));
+    await page.goto(path);
+    await expect(page.locator(".trnav .signin")).toHaveCSS("background-color", "rgb(255, 107, 53)");
+    const hero = page.locator(":is(#top .hero, .public-hero, .md-hero) :is(.button-primary, .btn.primary)").first();
+    await expect(hero).toHaveText("Start building");
+    await expect(hero).toHaveCSS("background-color", "rgb(201, 226, 101)");
+    await expect(hero).toHaveCSS("color", "rgb(21, 19, 17)");
+  });
+}
