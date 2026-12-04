@@ -550,6 +550,11 @@ def render_nyte(
         extra_head += '<link rel="icon" href="/assets/nyte-v2/logos/favicon.svg" type="image/svg+xml">'
     # A rebuilt page's own sheet loads after brand-v3.css.
     extra_head += home_head + late_head
+    if market["slug"] == "new-york":
+        fonts_version = hashlib.sha256((SOURCE / "fonts.css").read_bytes()).hexdigest()[:12]
+        # One variable font serves regular text and heading weights.
+        extra_head += '<link rel="preload" href="/static/fonts/pelikan-v1/ABCPelikanVariable.woff2" as="font" type="font/woff2" crossorigin>'
+        extra_head += f'<link rel="stylesheet" href="/assets/nyte-v2/fonts.css?v={fonts_version}">'
     result = (SOURCE / "shell.html").read_text()
     evidence_version = hashlib.sha256((HERE / "live-evidence.js").read_bytes()).hexdigest()[:12]
     for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
@@ -636,10 +641,13 @@ def build_nyte(output: Path) -> None:
             raise ValueError(GROUP_GUIDANCE + "\n" + key)
     assets = output / "assets/nyte-v2"
     # HTML asset paths omit the CSS-relative assets/ segment.
-    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True)
+    # Licensed Pelikan files live only in the private CDN origin, never in the
+    # shared public site build (even if someone stages a local preview copy).
+    shutil.copytree(SOURCE / "assets", assets, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns("pelikan-v1", "ABCPelikan*.woff2"))
     # NYTE can publish its approved evidence renderer without changing other markets.
     shutil.copyfile(HERE / "live-evidence.js", assets / "live-evidence.js")
-    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
+    for name in ("not-found.css", "styles.css", "app.js", "fonts.css", "legacy-fonts.css", "providers.css", "cowork.css", "buy.css", "buy.js", "manage.js", "accelerator.css", "brand-v3.css", "home-v3.css", "api-v3.css", "cowork-v3.css", "buy-v3.css", "sell-v3.css", "badge-v3.css", "badge-v3.js", "maple-v3.css", "maple-v3.js"):
         shutil.copyfile(SOURCE / name, assets / name)
     for page, entry in PAGES.items():
         if page == "home" or entry.get("builder"):

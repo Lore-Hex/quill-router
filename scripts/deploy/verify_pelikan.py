@@ -1,0 +1,52 @@
+"""Read-only release check: exact font bytes and client TTL at both edges, private origin."""
+import hashlib
+import json
+from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import HTTPRedirectHandler, build_opener
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+BUCKET = "quill-cloud-proxy-licensed-webfonts"
+ORIGIN = f"https://storage.googleapis.com/{BUCKET}"
+CLIENT = build_opener(NoRedirect)
+
+
+def denied(url):
+    try:
+        with CLIENT.open(url, timeout=15) as response:
+            raise RuntimeError(f"unexpected direct access ({response.status}): {url}")
+    except HTTPError as error:
+        if error.code not in (401, 403):
+            raise
+        error.close()
+
+
+def main():
+    manifest = json.loads((Path(__file__).resolve().parents[2] / "infra/pelikan-v1.json").read_text())
+    if len(manifest) != 8:
+        raise ValueError("expected eight font objects")
+    denied(f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o?maxResults=1")
+    for name, expected in manifest.items():
+        path = f"/static/fonts/pelikan-v1/{name}"
+        for host in ("nytokenexchange.com", "trustedrouter.com"):
+            with CLIENT.open(f"https://{host}{path}", timeout=15) as response:
+                data = response.read(2_000_001)
+                cache = [v.strip().lower() for v in response.headers.get("Cache-Control", "").split(",")]
+                if (response.status != 200 or response.headers.get_content_type() != "font/woff2"
+                        or len(data) > 2_000_000 or data[:4] != b"wOF2"
+                        or hashlib.sha256(data).hexdigest() != expected
+                        or [v for v in cache if v.startswith("max-age=")] != ["max-age=31536000"]
+                        or "immutable" not in cache or "public" not in cache
+                        or {"private", "no-cache", "no-store"}.intersection(cache)):
+                    raise RuntimeError(f"font acceptance failed: {host}{path}; status={response.status}, cache={cache}")
+        denied(ORIGIN + path)
+        print(f"{name}: both edges 200, SHA-256 matched, one-year immutable; anonymous origin denied")
+
+
+if __name__ == "__main__":
+    main()
