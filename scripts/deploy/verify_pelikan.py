@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 import tempfile
 from pathlib import Path
 from urllib.error import HTTPError
@@ -30,26 +31,40 @@ def denied(url):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--stage-nyte-preview", metavar="TEMP_BUILD", type=Path,
-                        help="stage verified CDN objects in the ephemeral NYTE browser-test build")
+    stage = parser.add_mutually_exclusive_group()
+    stage.add_argument("--stage-nyte-preview", metavar="TEMP_BUILD", type=Path,
+                       help="stage verified CDN objects in the ephemeral NYTE browser-test build")
+    stage.add_argument("--stage-tr-preview", action="store_true",
+                       help="stage verified CDN objects only in a hosted browser-test checkout")
     args = parser.parse_args()
     manifest = json.loads((Path(__file__).resolve().parents[2] / "infra/pelikan-v1.json").read_text())
     if len(manifest) != 8:
         raise ValueError("expected eight font objects")
     preview = None
+    hosts = ("nytokenexchange.com", "trustedrouter.com")
     if args.stage_nyte_preview:
         root = args.stage_nyte_preview.resolve(strict=True)
         if Path(tempfile.gettempdir()).resolve() not in root.parents or not (root / "new-york/index.html").is_file():
             raise ValueError("expected a generated NYTE site in a temporary directory")
         preview = root / "static/fonts/pelikan-v1"
+        hosts = ("nytokenexchange.com",)
+    elif args.stage_tr_preview:
+        root = Path(__file__).resolve().parents[2]
+        if (os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
+                or Path(os.environ["GITHUB_WORKSPACE"]).resolve() != root
+                or os.getenv("GITHUB_JOB") not in {"browser", "browser-post-cutover"}):
+            raise ValueError("expected a disposable hosted browser-test checkout")
+        preview = root / "src/trusted_router/static/fonts/pelikan-v1"
+        hosts = ("trustedrouter.com",)
+    if preview is not None:
         if preview.resolve() != preview:
             raise ValueError("preview path contains a symlink")
         preview.mkdir(parents=True)
-    if not args.stage_nyte_preview:
+    else:
         denied(f"https://storage.googleapis.com/storage/v1/b/{BUCKET}/o?maxResults=1")
     for name, expected in manifest.items():
         path = f"/static/fonts/pelikan-v1/{name}"
-        for host in (("nytokenexchange.com",) if args.stage_nyte_preview else ("nytokenexchange.com", "trustedrouter.com")):
+        for host in hosts:
             with CLIENT.open(f"https://{host}{path}", timeout=15) as response:
                 data = response.read(2_000_001)
                 cache = [v.strip().lower() for v in response.headers.get("Cache-Control", "").split(",")]
