@@ -162,6 +162,42 @@
       ],
       "default_effort": "medium"
     },
+    "anthropic/claude-mythos-5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-mythos-5.1": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-mythos-5.2": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
     "anthropic/claude-opus-4.1": {
       "mandatory": false,
       "default_enabled": false,
@@ -1757,6 +1793,19 @@
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "medium"
+    },
+    "openai/gpt-5.6-cyber": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
         "xhigh",
         "high",
         "medium",
