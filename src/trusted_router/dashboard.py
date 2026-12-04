@@ -212,6 +212,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/coding-agent-api-keys",
 
     "/abliterated-deepseek",
+    "/uncensored-ai-models",
     "/azure-openai-alternative",
     "/deepseek-api-privacy",
     "/glm-5-api",
@@ -889,6 +890,17 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "How does TrustedRouter handle capacity and quotas?",
                 "Routes are served across multiple providers. When a provider goes down, requests roll over to another provider serving the route automatically. Latency is measured from real routed requests and published on the latency benchmarks page. Payment is prepaid credits through Stripe, bring-your-own provider keys, or crypto pay-per-request through x402.",
             ),
+        ),
+    ),
+    "uncensored-ai-models": PublicPage(
+        template="public/seo_uncensored_ai_models.html",
+        title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
+        description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
+        faq_items=(
+            ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
+            ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
+            ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
+            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Confidential routing on any request."),
         ),
     ),
     "abliterated-deepseek": PublicPage(
@@ -5778,6 +5790,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Machine-readable URL list](https://{domain}/sitemap.xml)",
         "",
         "## Model API Guides",
+        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare checkpoints, API capabilities and provider privacy.",
         f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): dealignai's modified checkpoint, Maple API instructions, SOC triage and incident-response examples.",
         f"- [DeepSeek API privacy](https://{domain}/deepseek-api-privacy): provider policy and routing controls.",
         f"- [GPT-OSS 120B API](https://{domain}/gpt-oss-120b-api): current routes, pricing and integration guide.",
