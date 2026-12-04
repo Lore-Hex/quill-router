@@ -418,6 +418,9 @@ if [ "${HARNESS_PUBLIC_SURFACE_SMOKE:-0}" = "1" ]; then
   done
   if [[ " $* " == *" run deploy trusted-router-public "* ]] \
       && [[ " $* " == *"status.latestCreatedRevisionName"* ]]; then
+    # HARNESS_PUBLIC_DEPLOY_IGNORES_INGRESS models ingress drift: the deploy
+    # succeeds but the service keeps whatever ingress it had.
+    [ "${HARNESS_PUBLIC_DEPLOY_IGNORES_INGRESS:-0}" = "1" ] || \
     python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$region" "$ingress" <<'PY'
 import json
 import pathlib
@@ -480,6 +483,32 @@ PY
       && [[ " $* " == *"--to-revisions=trusted-router-public-active=100"* ]] \
       && [ "${HARNESS_PUBLIC_RESTORE_FAIL_REGION:-}" = "$region" ]; then
     exit 1
+  fi
+  # Which revision each region serves, for the load balancer model below.
+  if [[ " $* " == *" run services update-traffic trusted-router-public "* ]] \
+      && [[ " $* " == *" --to-revisions="* ]]; then
+    assignment=""
+    for argument in "$@"; do
+      case "$argument" in --to-revisions=*) assignment="${argument#--to-revisions=}" ;; esac
+    done
+    printf '%s\n' "${assignment%=*}" >"${HARNESS_PUBLIC_SERVING_DIR}/${region}"
+    exit 0
+  fi
+  # The pre-traffic gate reads the candidate's Ready and capacity conditions.
+  if [[ " $* " == *" run revisions describe trusted-router-public-candidate-"* ]] \
+      && [[ " $* " == *" --format=json "* ]]; then
+    pending="$(cat "$HARNESS_PUBLIC_CANDIDATE_PENDING_STATE")"
+    if [ "$pending" -gt 0 ]; then
+      printf '%s\n' "$((pending - 1))" >"$HARNESS_PUBLIC_CANDIDATE_PENDING_STATE"
+    fi
+    if [ "${HARNESS_PUBLIC_CANDIDATE_NOT_READY_REGION:-}" = "$region" ] \
+        || [ "$pending" -gt 0 ]; then
+      printf '{"metadata":{"name":"trusted-router-public-candidate-%s"},"status":{"conditions":[{"type":"Ready","status":"False"}],"desiredReplicas":0}}\n' "$region"
+    else
+      printf '{"metadata":{"name":"trusted-router-public-candidate-%s"},"status":{"conditions":[{"type":"Ready","status":"True"},{"type":"MinInstancesProvisioned","status":"True"}],"desiredReplicas":%s}}\n' \
+        "$region" "${TR_PUBLIC_MIN_INSTANCES:-2}"
+    fi
+    exit 0
   fi
   if [[ " $* " == *" run services describe trusted-router-public "* ]] \
       && [[ " $* " == *" --format=json "* ]]; then
@@ -620,36 +649,47 @@ PY
   fi
   if [ "${0##*/}" = "curl" ]; then
     url="${*: -1}"
+    host="${url#*://}"
+    host="${host%%/*}"
     path="/${url#*://*/}"
     [ "$path" = "//" ] && path="/"
-    direct_ingress="$(python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$url" <<'PY'
+    path="${path%%\?*}"
+    if [[ "$host" == *.run.app ]]; then
+      # A direct regional (or tag) URL: Cloud Run refuses it unless the
+      # service's ingress is `all`, which no public deploy may set.
+      direct_ingress="$(python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$host" <<'PY'
 import json
 import pathlib
 import sys
 
 state = json.loads(pathlib.Path(sys.argv[1]).read_text())
-url = sys.argv[2]
-print(next((ingress for region, ingress in state.items() if region in url), "all"))
+host = sys.argv[2]
+print(next((ingress for region, ingress in state.items() if region in host), "all"))
 PY
 )"
-    if [ "$direct_ingress" != "all" ]; then
-      printf '403'
-      exit 0
-    fi
-    if [ "${HARNESS_PUBLIC_SMOKE_TRANSPORT_PATH:-}" = "$path" ]; then
-      printf '000'
-      exit 7
-    fi
-    code="200"
-    if [ -n "${HARNESS_PUBLIC_SMOKE_FAIL_REGION:-}" ] \
-        && [[ "$url" == *"${HARNESS_PUBLIC_SMOKE_FAIL_REGION}"* ]] \
-        && [ "${HARNESS_PUBLIC_SMOKE_FAIL_PATH:-}" = "$path" ]; then
-      code="500"
+      if [ "$direct_ingress" != "all" ]; then
+        printf '403'
+        exit 0
+      fi
+    else
+      # The external load balancer. A broken candidate (the SMOKE_FAIL knobs)
+      # answers through it once its region serves it.
+      if [ "${HARNESS_PUBLIC_SMOKE_TRANSPORT_PATH:-}" = "$path" ]; then
+        printf '000'
+        exit 7
+      fi
+      if [ -n "${HARNESS_PUBLIC_SMOKE_FAIL_REGION:-}" ] \
+          && [ "${HARNESS_PUBLIC_SMOKE_FAIL_PATH:-}" = "$path" ] \
+          && [ "$(cat "${HARNESS_PUBLIC_SERVING_DIR}/${HARNESS_PUBLIC_SMOKE_FAIL_REGION}" 2>/dev/null)" \
+            = "trusted-router-public-candidate-${HARNESS_PUBLIC_SMOKE_FAIL_REGION}" ]; then
+        printf '500'
+        exit 0
+      fi
     fi
     if [ -n "$output_file" ]; then
       printf 'harness response body\n' >"$output_file"
     fi
-    printf '%s' "$code"
+    printf '200'
     exit 0
   fi
 fi
@@ -2204,6 +2244,12 @@ class DeployScriptHarness:
         probe_tag_remove_failures.write_text(
             f"{(extra_env or {}).get('HARNESS_PROBE_TAG_REMOVE_FAILURES', '0')}\n"
         )
+        public_serving_dir = run_dir / "public-serving"
+        public_serving_dir.mkdir()
+        public_candidate_pending = run_dir / "public-candidate-pending-reads"
+        public_candidate_pending.write_text(
+            f"{(extra_env or {}).get('HARNESS_PUBLIC_CANDIDATE_PENDING_READS', '0')}\n"
+        )
         cloud_run_traffic_state = run_dir / "cloud-run-traffic.json"
         cloud_run_traffic: dict[str, list[dict[str, object]]] = {}
         raw_cloud_run_traffic = (extra_env or {}).get(
@@ -2283,6 +2329,8 @@ class DeployScriptHarness:
             "HARNESS_PROBE_TAG_REMOVE_FAILURES_STATE": str(
                 probe_tag_remove_failures
             ),
+            "HARNESS_PUBLIC_SERVING_DIR": str(public_serving_dir),
+            "HARNESS_PUBLIC_CANDIDATE_PENDING_STATE": str(public_candidate_pending),
             "HARNESS_CLOUD_RUN_TRAFFIC_STATE": str(cloud_run_traffic_state),
             "HARNESS_DEPLOY_MUTEX_STATE": str(run_dir / "deploy-mutex.json"),
             "HARNESS_VERIFIER_RC": str(verifier_rc),

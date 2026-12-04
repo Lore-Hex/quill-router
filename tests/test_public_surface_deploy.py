@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -15,7 +16,9 @@ from .deploy_script_harness import (
     summarise,
 )
 
+ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = "scripts/deploy/public_surface.sh"
+ROUTED_INGRESS = "internal-and-cloud-load-balancing"
 REGIONS = {
     "us-central1",
     "us-east4",
@@ -101,6 +104,52 @@ FORBIDDEN_SECRET_FRAGMENTS = {
 }
 
 
+def _ingress_values(call: list[str]) -> list[str]:
+    values = []
+    for position, argument in enumerate(call):
+        if argument == "--ingress" and position + 1 < len(call):
+            values.append(call[position + 1])
+        elif argument.startswith("--ingress="):
+            values.append(argument.partition("=")[2])
+    return values
+
+
+def assert_public_ingress_never_widens(run) -> None:
+    """No call in a public deploy may open the service around the balancer.
+
+    Ingress is a setting of the service, so `all` even for seconds lets a direct
+    caller reach the serving revision, which trusts the edge client-IP header.
+    Every ingress write must be the load-balancer-only value, no YAML replace
+    may carry another, no probe may need a direct run.app URL, and no printed
+    recovery command may tell an operator to widen it.
+    """
+    for call in run.calls:
+        joined = " ".join(call)
+        if call[0] in {"gcloud", "gc"}:
+            assert not ({"services", "replace"} <= set(call)), f"ingress widening risk: {joined}"
+            for value in _ingress_values(call):
+                assert value == ROUTED_INGRESS, f"ingress widened to {value!r}: {joined}"
+        if call[0] == "curl":
+            assert ".run.app" not in call[-1], f"ingress widening risk, direct probe: {joined}"
+    assert not re.search(r"--ingress(=|\s+)all\b", run.stderr), (
+        f"ingress widened in printed instructions: {run.stderr}"
+    )
+
+
+@pytest.fixture(autouse=True)
+def _every_public_run_keeps_ingress_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Apply the widening guard to every public deploy any test here runs."""
+    original = DeployScriptHarness.run
+
+    def checked(self: DeployScriptHarness, script: str, **kwargs: object):
+        run = original(self, script, **kwargs)  # type: ignore[arg-type]
+        if script == SCRIPT:
+            assert_public_ingress_never_widens(run)
+        return run
+
+    monkeypatch.setattr(DeployScriptHarness, "run", checked)
+
+
 @pytest.fixture(scope="module")
 def harness(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
     return DeployScriptHarness(tmp_path_factory.mktemp("public-deploy-harness"))
@@ -140,29 +189,19 @@ def _settings_kwargs(call: list[str]) -> dict[str, object]:
     return kwargs
 
 
-@pytest.mark.parametrize(
-    ("stage", "ingress", "client_ip_mode"),
-    [
-        ("companion", "all", "untrusted"),
-        ("routed", "all", "edge_header"),
-    ],
-)
 def test_public_deploy_pins_every_region_and_stage_contract(
     harness: DeployScriptHarness,
-    stage: str,
-    ingress: str,
-    client_ip_mode: str,
 ) -> None:
     # A control-plane account pin must not widen this surface's env allowlist.
     run = harness.run(
-        SCRIPT, args=(stage,), extra_env={"TR_TRUST_STRIPE_ACCOUNT_ID": "acct_repository"}
+        SCRIPT, args=("routed",), extra_env={"TR_TRUST_STRIPE_ACCOUNT_ID": "acct_repository"}
     )
     assert run.returncode == 0, summarise(run)
     calls = _deploy_calls(run)
     assert len(calls) == 4
     assert {call[call.index("--region") + 1] for call in calls} == REGIONS
 
-    expected_env = {**BASE_ENV, "TR_RATE_LIMIT_CLIENT_IP_MODE": client_ip_mode}
+    expected_env = {**BASE_ENV, "TR_RATE_LIMIT_CLIENT_IP_MODE": "edge_header"}
     for call in calls:
         assert _serialized_mapping(call, "--set-env-vars", "|") == expected_env
         secrets = _serialized_mapping(call, "--set-secrets", ",")
@@ -170,16 +209,13 @@ def test_public_deploy_pins_every_region_and_stage_contract(
         assert "TR_SENTRY_DSN" in secrets
         lowered = " ".join(f"{name}={value}" for name, value in secrets.items()).lower()
         assert all(fragment not in lowered for fragment in FORBIDDEN_SECRET_FRAGMENTS)
-        assert call[call.index("--ingress") + 1] == ingress
+        assert _ingress_values(call) == [ROUTED_INGRESS]
         assert call[call.index("--service-account") + 1] == PUBLIC_SA
         assert call[call.index("--image") + 1] == IMAGE
-        if stage == "routed":
-            assert "--no-traffic" in call
-            assert call[call.index("--format") + 1] == (
-                "value(status.latestCreatedRevisionName)"
-            )
-        else:
-            assert "--no-traffic" not in call
+        assert "--no-traffic" in call
+        assert call[call.index("--format") + 1] == (
+            "value(status.latestCreatedRevisionName)"
+        )
         for flag, value in (
             ("--concurrency", "16"),
             ("--cpu", "1"),
@@ -194,12 +230,10 @@ def test_public_deploy_pins_every_region_and_stage_contract(
             assert call[call.index(flag) + 1] == value
 
 
-@pytest.mark.parametrize("stage", ["companion", "routed"])
 def test_exact_emitted_public_settings_validate_and_reject_control_secrets(
     harness: DeployScriptHarness,
-    stage: str,
 ) -> None:
-    run = harness.run(SCRIPT, args=(stage,))
+    run = harness.run(SCRIPT, args=("routed",))
     assert run.returncode == 0, summarise(run)
     for call in _deploy_calls(run):
         kwargs = _settings_kwargs(call)
@@ -235,7 +269,7 @@ def test_missing_runtime_service_account_fails_before_cloud_mutation(
     )
     isolated = DeployScriptHarness(tmp_path / "missing-public-sa")
 
-    run = isolated.run(SCRIPT, args=("companion",))
+    run = isolated.run(SCRIPT, args=("routed",))
 
     assert run.returncode != 0
     assert "required public runtime service account" in run.stderr
@@ -280,7 +314,7 @@ def test_invalid_public_capacity_fails_before_cloud_mutation(
         ("TR_STORAGE_BACKEND", "spanner-bigtable", "still runs TR_STORAGE_BACKEND=spanner-bigtable"),
     ],
 )
-def test_companion_refuses_a_legacy_revision_that_still_uses_bigtable(
+def test_refuses_a_legacy_revision_that_still_uses_bigtable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     name: str,
@@ -308,7 +342,7 @@ def test_companion_refuses_a_legacy_revision_that_still_uses_bigtable(
     )
     harness = DeployScriptHarness(tmp_path / "legacy-bigtable-public")
 
-    run = harness.run(SCRIPT, args=("companion",))
+    run = harness.run(SCRIPT, args=("routed",))
 
     assert run.returncode != 0, summarise(run)
     assert message in run.stderr
@@ -326,6 +360,29 @@ def _region_arg(call: list[str]) -> str:
     if "--region" in call:
         return call[call.index("--region") + 1]
     return next(item.removeprefix("--region=") for item in call if item.startswith("--region="))
+
+
+def _lb_smoke_calls(run, path: str | None = None) -> list[list[str]]:
+    """Smoke requests through the load balancer, optionally for one path."""
+    calls = []
+    for call in run.calls:
+        if call[0] != "curl" or not call[-1].startswith("https://trustedrouter.com/"):
+            continue
+        url_path, _, query = call[-1].removeprefix("https://trustedrouter.com").partition("?")
+        assert query.startswith("tr_deploy_smoke="), call
+        if path is None or url_path == path:
+            calls.append(call)
+    return calls
+
+
+def _candidate_readiness_calls(run) -> list[list[str]]:
+    return [
+        call
+        for call in run.calls
+        if call[0] == "gcloud"
+        and call[1:4] == ["run", "revisions", "describe"]
+        and call[4].startswith("trusted-router-public-candidate-")
+    ]
 
 
 def test_routed_healthy_smoke_promotes_each_region(tmp_path: Path) -> None:
@@ -346,6 +403,19 @@ def test_routed_healthy_smoke_promotes_each_region(tmp_path: Path) -> None:
         assert f"--to-revisions=trusted-router-public-candidate-{region}=100" in call
     assert run.public_ingress_state == {
         region: "internal-and-cloud-load-balancing" for region in REGIONS
+    }
+    # Nothing was widened, so nothing needs restricting afterwards.
+    assert not [
+        call for call in run.calls
+        if call[0] == "gcloud" and "update" in call and "trusted-router-public" in call
+    ]
+    assert len(_candidate_readiness_calls(run)) == 4
+    # Each smoke request is a distinct cache key, so Cloud CDN cannot answer it.
+    smoke_urls = [call[-1] for call in _lb_smoke_calls(run)]
+    assert len(smoke_urls) == 4 * 3
+    assert len(set(smoke_urls)) == len(smoke_urls)
+    assert {path for path in ("/", "/status.json", "/robots.txt")} == {
+        url.removeprefix("https://trustedrouter.com").partition("?")[0] for url in smoke_urls
     }
 
 
@@ -370,7 +440,7 @@ def test_qualified_docs_image_uses_existing_smoke_and_rollback(tmp_path: Path, f
         assert env["TR_RELEASE"] == BASE_ENV["TR_RELEASE"]
         assert env["TR_PUBLIC_SOURCE_COMMIT"] == "b" * 40
         assert "--no-traffic" in call
-    assert any(call[0] == "curl" and any(arg.endswith("/docs") for arg in call) for call in run.calls)
+    assert _lb_smoke_calls(run, "/docs")
     if fail_docs_smoke:
         assert run.returncode != 0
         assert "rolled back current and all previously promoted regions" in run.stderr
@@ -402,7 +472,19 @@ def test_manual_routed_deploy_checks_public_source_before_any_mutation(tmp_path:
     assert not _traffic_calls(run)
 
 
-def test_routed_accepts_deliberate_companion_cloud_state(tmp_path: Path) -> None:
+def test_companion_stage_is_retired_and_mutates_nothing(tmp_path: Path) -> None:
+    run = DeployScriptHarness(tmp_path / "retired-companion").run(
+        SCRIPT, args=("companion",)
+    )
+
+    assert run.returncode == 2
+    assert "companion stage is retired" in run.stderr
+    assert not [call for call in run.calls if call[0] in {"gcloud", "curl"}]
+
+
+def test_routed_narrows_a_region_left_at_the_retired_companion_stage(
+    tmp_path: Path,
+) -> None:
     isolated = DeployScriptHarness(tmp_path / "companion-to-routed-public")
 
     run = isolated.run(
@@ -412,46 +494,43 @@ def test_routed_accepts_deliberate_companion_cloud_state(tmp_path: Path) -> None
     )
 
     assert run.returncode == 0, summarise(run)
+    first_deploy = _deploy_calls(run)[0]
+    assert _ingress_values(first_deploy) == [ROUTED_INGRESS]
     assert run.public_ingress_state == {
         region: "internal-and-cloud-load-balancing" for region in REGIONS
     }
 
 
-def test_routed_smoke_is_reachable_before_each_region_restricts_ingress(
+def test_each_region_is_gated_by_readiness_before_traffic_and_the_balancer_after(
     tmp_path: Path,
 ) -> None:
-    isolated = DeployScriptHarness(tmp_path / "ingress-aware-routed-public")
+    isolated = DeployScriptHarness(tmp_path / "gated-routed-public")
 
     run = isolated.run(SCRIPT, args=("routed",))
 
     assert run.returncode == 0, summarise(run)
-    for region in REGIONS:
-        deploy_index = next(
-            index
-            for index, call in enumerate(run.calls)
-            if call[0] == "gcloud"
-            and "deploy" in call
-            and _region_arg(call) == region
+
+    def first(after: int, *tokens: str) -> int:
+        """Index of the first call after ``after`` that has every token."""
+        return next(
+            index for index, call in enumerate(run.calls)
+            if index > after and all(token in call for token in tokens)
         )
-        curl_indexes = [
-            index
-            for index, call in enumerate(run.calls)
-            if call[0] == "curl" and region in call[-1]
-        ]
-        restrict_index = next(
-            index
-            for index, call in enumerate(run.calls)
-            if call[0] == "gcloud"
-            and "update" in call
-            and "trusted-router-public" in call
-            and _region_arg(call) == region
-            and "internal-and-cloud-load-balancing" in call
+
+    cursor = -1
+    for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1"):
+        deploy = first(cursor, "deploy", "trusted-router-public", region)
+        readback = first(deploy, "describe", "trusted-router-public", f"--region={region}")
+        tag = first(
+            readback,
+            f"--update-tags=public-revision-probe=trusted-router-public-candidate-{region}",
         )
-        assert curl_indexes
-        assert deploy_index < min(curl_indexes) < max(curl_indexes) < restrict_index
-    assert run.public_ingress_state == {
-        region: "internal-and-cloud-load-balancing" for region in REGIONS
-    }
+        ready = first(tag, "describe", f"trusted-router-public-candidate-{region}")
+        promote = first(ready, f"--to-revisions=trusted-router-public-candidate-{region}=100")
+        smoke = first(promote, "curl")
+        assert run.calls[smoke][-1].startswith("https://trustedrouter.com/")
+        assert deploy < readback < tag < ready < promote < smoke
+        cursor = smoke
 
 
 def test_term_during_promotion_reports_and_restores_the_in_flight_region(
@@ -482,7 +561,7 @@ def test_term_during_promotion_reports_and_restores_the_in_flight_region(
     )
 
 
-def test_term_during_no_traffic_smoke_restores_the_original_ingress(
+def test_term_before_promotion_moves_no_traffic(
     tmp_path: Path,
 ) -> None:
     isolated = DeployScriptHarness(tmp_path / "interrupted-smoke")
@@ -589,10 +668,63 @@ def test_probe_tag_cleanup_permanent_failure_is_loud_and_nonzero(
     assert len(remove_calls) == 6
 
 
-def test_routed_failing_region_does_not_promote_it(tmp_path: Path) -> None:
-    isolated = DeployScriptHarness(tmp_path / "failing-routed-public")
+def test_candidate_that_never_reports_ready_is_never_promoted(tmp_path: Path) -> None:
+    run = DeployScriptHarness(tmp_path / "unready-candidate").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "HARNESS_PUBLIC_CANDIDATE_NOT_READY_REGION": "us-central1",
+            "TR_PUBLIC_READY_RETRY_SECONDS": "0",
+        },
+    )
 
-    run = isolated.run(
+    assert run.returncode != 0
+    assert "routed public deploy failed in us-central1 at <readiness>" in run.stderr
+    assert "FLEET IS SPLIT" not in run.stderr
+    assert len(_candidate_readiness_calls(run)) == 12
+    assert not any("candidate-us-central1=100" in " ".join(call) for call in _traffic_calls(run))
+    assert not _lb_smoke_calls(run)
+    assert len(_deploy_calls(run)) == 1
+
+
+def test_readiness_is_polled_until_the_candidate_reports_ready(tmp_path: Path) -> None:
+    run = DeployScriptHarness(tmp_path / "slow-candidate").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "HARNESS_PUBLIC_CANDIDATE_PENDING_READS": "2",
+            "TR_PUBLIC_READY_RETRY_SECONDS": "0",
+        },
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert len(_candidate_readiness_calls(run)) == 4 + 2
+
+
+def test_ingress_that_does_not_read_back_stops_before_traffic(tmp_path: Path) -> None:
+    # A deploy that left the service open (drift, or a platform that ignored
+    # the flag) is caught by the read-back before the region goes further.
+    run = DeployScriptHarness(tmp_path / "ingress-drift").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "HARNESS_PUBLIC_INITIAL_INGRESS": "all",
+            "HARNESS_PUBLIC_DEPLOY_IGNORES_INGRESS": "1",
+        },
+    )
+
+    assert run.returncode != 0
+    assert "routed public deploy failed in us-central1 at <ingress>" in run.stderr
+    assert not _candidate_readiness_calls(run)
+    assert not any("candidate-us-central1=100" in " ".join(call) for call in _traffic_calls(run))
+    # The rollback narrows the region instead of restoring the recorded `all`.
+    assert run.public_ingress_state["us-central1"] == ROUTED_INGRESS
+
+
+def test_load_balancer_smoke_failure_rolls_back_the_promoted_region(
+    tmp_path: Path,
+) -> None:
+    run = DeployScriptHarness(tmp_path / "failing-routed-public").run(
         SCRIPT,
         args=("routed",),
         extra_env={
@@ -602,13 +734,17 @@ def test_routed_failing_region_does_not_promote_it(tmp_path: Path) -> None:
     )
 
     assert run.returncode != 0
-    assert "us-central1" in run.stderr
-    assert "/robots.txt" in run.stderr
+    assert "routed public deploy failed in us-central1 at /robots.txt" in run.stderr
+    assert "got 500" in run.stderr
     assert "FLEET IS SPLIT" not in run.stderr
     assert "JSONDecodeError" not in run.stderr
     traffic = _traffic_calls(run)
-    assert any("--to-revisions=trusted-router-public-active=100" in call for call in traffic)
-    assert not any("candidate-us-central1=100" in " ".join(call) for call in traffic)
+    promote = next(i for i, c in enumerate(traffic) if "--to-revisions=trusted-router-public-candidate-us-central1=100" in c)
+    assert any(
+        "--to-revisions=trusted-router-public-active=100" in call and _region_arg(call) == "us-central1"
+        for call in traffic[promote + 1:]
+    )
+    assert len(_deploy_calls(run)) == 1
 
 
 def test_region_three_failure_restores_every_earlier_public_promotion(
@@ -627,12 +763,13 @@ def test_region_three_failure_restores_every_earlier_public_promotion(
     assert "FLEET IS SPLIT" not in run.stderr
     assert "JSONDecodeError" not in run.stderr
     traffic = _traffic_calls(run)
-    for region in ("us-central1", "us-east4"):
+    for region in ("us-central1", "us-east4", "europe-west4"):
         assert any(
             _region_arg(call) == region
             and "--to-revisions=trusted-router-public-active=100" in call
             for call in traffic
         )
+    assert len(_deploy_calls(run)) == 3
 
 
 def test_restart_restores_every_public_region_from_durable_promotion_history(
@@ -704,14 +841,149 @@ def test_routed_transport_failure_retries_and_fails_safe(tmp_path: Path) -> None
     )
 
     assert run.returncode != 0
-    status_curls = [
-        call
-        for call in run.calls
-        if call[0] == "curl" and call[-1].endswith("/status.json")
-    ]
-    assert len(status_curls) == 3
+    assert len(_lb_smoke_calls(run, "/status.json")) == 3
     assert "inconclusive" in run.stderr
-    assert not any(
-        "candidate-us-central1=100" in " ".join(call)
+    assert any(
+        "--to-revisions=trusted-router-public-active=100" in call
+        and _region_arg(call) == "us-central1"
         for call in _traffic_calls(run)
     )
+
+
+@pytest.mark.parametrize(
+    ("state_file", "contents"),
+    [
+        # An in-flight marker left by the earlier version of this script,
+        # interrupted while it held the region open.
+        (
+            "trusted-router-public.promotion-in-flight",
+            "us-central1\ttrusted-router-public-active\tnone\tall\tingress-armed\n",
+        ),
+        # A promotion history whose region started from the companion stage.
+        (
+            "trusted-router-public.promotion-history",
+            "us-central1\ttrusted-router-public-active\t"
+            "trusted-router-public-candidate-us-central1\tall\n",
+        ),
+    ],
+)
+def test_recovery_narrows_and_never_restores_a_recorded_all(
+    tmp_path: Path,
+    state_file: str,
+    contents: str,
+) -> None:
+    state_dir = tmp_path / "legacy-public-state"
+    state_dir.mkdir()
+    (state_dir / state_file).write_text(contents)
+
+    run = DeployScriptHarness(tmp_path / "legacy-recovery").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "TR_PUBLIC_DEPLOY_STATE_DIR": str(state_dir),
+            "HARNESS_PUBLIC_INITIAL_INGRESS": "all",
+        },
+    )
+
+    assert run.returncode == 0, summarise(run)
+    recovery = next(
+        call for call in run.calls
+        if call[0] == "gcloud" and "update" in call and "trusted-router-public" in call
+        and _region_arg(call) == "us-central1"
+    )
+    assert _ingress_values(recovery) == [ROUTED_INGRESS]
+    assert run.calls.index(recovery) < run.calls.index(_deploy_calls(run)[0])
+    assert not (state_dir / state_file).exists()
+    assert run.public_ingress_state == {region: ROUTED_INGRESS for region in REGIONS}
+
+
+#: Any spelling of "open this service's ingress to everyone".
+_WIDENING = re.compile(
+    r"--ingress(?:=|\s+)[\"']?all\b"
+    r"|run\.googleapis\.com/ingress[\"']?\s*[:=]\s*[\"']?all\b"
+    r"|\bINGRESS=[\"']?all\b"
+)
+
+
+def test_no_public_deploy_code_can_widen_ingress() -> None:
+    """The execution guard above covers the paths tests reach; this covers text.
+
+    Every file that names the public service is scanned for a widening
+    spelling, and every ingress flag in the deploy script must name the one
+    load-balancer-only value, so a restore of a recorded value cannot return.
+    """
+    offenders = []
+    for root in (ROOT / "scripts", ROOT / ".github"):
+        for path in sorted(root.rglob("*")):
+            if not path.is_file() or path.suffix in {".png", ".jpg", ".gz", ".jar"}:
+                continue
+            text = path.read_text(encoding="utf-8", errors="ignore")
+            if "trusted-router-public" not in text and "PUBLIC_SERVICE" not in text:
+                continue
+            offenders += [
+                f"{path.relative_to(ROOT)}: {match.group(0)}"
+                for match in _WIDENING.finditer(text)
+            ]
+    assert offenders == []
+
+    script = (ROOT / SCRIPT).read_text(encoding="utf-8")
+    flags = re.findall(r"--ingress(?:=|\s+)(\S+)", script)
+    assert flags
+    assert set(flags) <= {'"$PUBLIC_INGRESS"', "${PUBLIC_INGRESS}", ROUTED_INGRESS}, flags
+    assert re.findall(r"^\s*PUBLIC_INGRESS=.*$", script, re.MULTILINE) == [
+        f'PUBLIC_INGRESS="{ROUTED_INGRESS}"'
+    ]
+
+
+def test_static_guard_detects_each_widening_spelling() -> None:
+    for spelling in (
+        "--ingress all",
+        "--ingress=all",
+        '--ingress "all"',
+        "run.googleapis.com/ingress: all",
+        '"run.googleapis.com/ingress": "all"',
+        "INGRESS=all",
+    ):
+        assert _WIDENING.search(spelling), spelling
+    assert not _WIDENING.search("--ingress internal-and-cloud-load-balancing")
+    assert not _WIDENING.search('--ingress "$PUBLIC_INGRESS"')
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "extra_env"),
+    [
+        (
+            "candidate-deploy-opens-ingress",
+            '    --ingress "$PUBLIC_INGRESS"\n    --service-account',
+            "    --ingress all\n    --service-account",
+            {},
+        ),
+        (
+            "rollback-restores-recorded-ingress",
+            '--ingress "$PUBLIC_INGRESS" --quiet >/dev/null; then\n'
+            '      restore_failed=1\n    fi\n    active_json=""',
+            '--ingress "${ORIGINAL_INGRESSES[$index]}" --quiet >/dev/null; then\n'
+            '      restore_failed=1\n    fi\n    active_json=""',
+            {
+                "HARNESS_PUBLIC_INITIAL_INGRESS": "all",
+                "HARNESS_PUBLIC_CANDIDATE_NOT_READY_REGION": "us-central1",
+                "TR_PUBLIC_READY_RETRY_SECONDS": "0",
+            },
+        ),
+    ],
+)
+def test_widening_guard_fails_a_script_that_opens_ingress(
+    tmp_path: Path,
+    name: str,
+    old: str,
+    new: str,
+    extra_env: dict[str, str],
+) -> None:
+    """Prove the execution guard is not vacuous: a widening copy must trip it."""
+    text = (ROOT / SCRIPT).read_text(encoding="utf-8")
+    assert text.count(old) == 1, name
+    isolated = DeployScriptHarness(tmp_path / name)
+    isolated.write_script(SCRIPT, text.replace(old, new))
+
+    with pytest.raises(AssertionError, match="ingress widened to 'all'"):
+        isolated.run(SCRIPT, args=("routed",), extra_env=extra_env)
