@@ -13,14 +13,14 @@
 </ol>
 <pre data-example="env"><code>export TRUSTEDROUTER_API_KEY=your-trustedrouter-key
 gomodel</code></pre>
-<p>The base URL defaults to <code>{{ api_base_url }}</code>. Set <code>TRUSTEDROUTER_BASE_URL</code> only to use a regional endpoint, for example <code>https://api-europe-west4.quillrouter.com/v1</code>. You can also add the provider from GoModel's dashboard at <code>http://localhost:8080/admin/dashboard</code>.</p>
+<p>GoModel's base URL defaults to <code>https://api.trustedrouter.com/v1</code>. Set <code>TRUSTEDROUTER_BASE_URL</code> only to use a regional endpoint, for example <code>https://api-europe-west4.quillrouter.com/v1</code>. To advertise only some models, set <code>TRUSTEDROUTER_MODELS</code> to a comma-separated list, for example <code>trustedrouter/auto,anthropic/claude-sonnet-4.6</code>. You can also add the provider from GoModel's dashboard at <code>http://localhost:8080/admin/dashboard</code>.</p>
 </section>
 <section class="content-section" id="config"><h2>Set it up in config.yaml</h2>
 <pre data-example="config-yaml"><code>providers:
   trustedrouter:
     type: trustedrouter
     api_key: "${TRUSTEDROUTER_API_KEY}"</code></pre>
-<p>GoModel reads the key from the environment, so it never enters the file. To advertise only some models, set <code>TRUSTEDROUTER_MODELS</code> to a comma-separated list, for example <code>trustedrouter/auto,anthropic/claude-sonnet-4.6</code>. See GoModel's <code>.env.template</code> and <code>config/config.example.yaml</code> for every option.</p>
+<p>GoModel reads the key from the environment, so it never enters the file. See GoModel's <code>.env.template</code> and <code>config/config.example.yaml</code> for every option.</p>
 </section>
 <section class="content-section" id="call"><h2>Send a request</h2>
 <p>Point any OpenAI SDK at GoModel and name a TrustedRouter model:</p>
