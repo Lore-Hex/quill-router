@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import re
 from dataclasses import replace
@@ -11,6 +12,7 @@ from pydantic import ValidationError
 from trusted_router.config import Settings
 
 from .deploy_script_harness import (
+    PUBLIC_SURFACE_ROUTED_MAP,
     SCRIPT_FIXTURES,
     DeployScriptHarness,
     summarise,
@@ -142,7 +144,7 @@ def _every_public_run_keeps_ingress_closed(monkeypatch: pytest.MonkeyPatch) -> N
     original = DeployScriptHarness.run
 
     def checked(self: DeployScriptHarness, script: str, **kwargs: object):
-        run = original(self, script, **kwargs)  # type: ignore[arg-type]
+        run = original(self, script, **kwargs)
         if script == SCRIPT:
             assert_public_ingress_never_widens(run)
         return run
@@ -1059,3 +1061,102 @@ def test_smoke_setup_failure_after_promotion_rolls_back(tmp_path: Path) -> None:
     assert "FLEET IS SPLIT" not in run.stderr
     assert not _lb_smoke_calls(run)
     assert run.public_serving_state == {region: "trusted-router-public-active" for region in REGIONS}
+
+
+def test_truncated_response_is_not_a_pass(tmp_path: Path) -> None:
+    # A 200 status line followed by a timeout is an incomplete transfer.
+    run = DeployScriptHarness(tmp_path / "truncated-smoke").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={"HARNESS_PUBLIC_SMOKE_TRUNCATED_PATH": "/status.json"},
+    )
+
+    assert run.returncode != 0
+    assert len(_lb_smoke_calls(run, "/status.json")) == 3
+    assert "transport inconclusive" in run.stderr
+    assert "curl exit 28" in run.stderr
+    assert run.public_serving_state == {region: "trusted-router-public-active" for region in REGIONS}
+
+
+_BACKENDS = PUBLIC_SURFACE_ROUTED_MAP["defaultService"].rsplit("/", 1)[0] + "/"
+
+
+def _host_matcher_default_is_control(url_map: dict) -> None:
+    url_map["pathMatchers"][0]["defaultService"] = _BACKENDS + "trusted-router-control-backend"
+
+
+def _status_json_rule_to_control(url_map: dict) -> None:
+    url_map["pathMatchers"][0]["pathRules"].append(
+        {"paths": ["/status.json"], "service": _BACKENDS + "trusted-router-control-backend"}
+    )
+
+
+def _catch_all_prefix_to_control(url_map: dict) -> None:
+    url_map["pathMatchers"][0]["pathRules"].append(
+        {"paths": ["/*"], "service": _BACKENDS + "trusted-router-control-backend"}
+    )
+
+
+def _host_unrouted_and_map_default_is_control(url_map: dict) -> None:
+    url_map["hostRules"] = [rule for rule in url_map["hostRules"] if "trustedrouter.com" not in rule["hosts"]]
+    url_map["defaultService"] = _BACKENDS + "trusted-router-control-backend"
+
+
+def _route_rules_cannot_be_followed(url_map: dict) -> None:
+    url_map["pathMatchers"][0]["routeRules"] = [{"priority": 1, "service": _BACKENDS + "trusted-router-public-backend"}]
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _host_matcher_default_is_control,
+        _status_json_rule_to_control,
+        _catch_all_prefix_to_control,
+        _host_unrouted_and_map_default_is_control,
+        _route_rules_cannot_be_followed,
+    ],
+)
+def test_smoke_paths_must_reach_the_public_backend_before_any_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutate,
+) -> None:
+    # Otherwise the load-balancer smoke would check some other backend and
+    # pass every candidate.
+    url_map = copy.deepcopy(PUBLIC_SURFACE_ROUTED_MAP)
+    mutate(url_map)
+    original = SCRIPT_FIXTURES[SCRIPT]
+    responses = tuple(
+        (pattern, json.dumps(url_map) if "url-maps describe" in pattern else response)
+        for pattern, response in original.responses
+    )
+    monkeypatch.setitem(SCRIPT_FIXTURES, SCRIPT, replace(original, responses=responses))
+
+    run = DeployScriptHarness(tmp_path / mutate.__name__).run(SCRIPT, args=("routed",))
+
+    assert run.returncode != 0
+    assert "refusing to deploy" in run.stderr
+    assert not _deploy_calls(run)
+    assert not _traffic_calls(run)
+
+
+def test_more_specific_rules_for_other_paths_do_not_block_the_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The fixture already routes /v1/* to the control backend; a docs run adds
+    # /health and /ready, which must still resolve to the matcher's default.
+    url_map = copy.deepcopy(PUBLIC_SURFACE_ROUTED_MAP)
+    url_map["pathMatchers"][0]["pathRules"].append(
+        {"paths": ["/v1/health", "/docs/internal/*"], "service": _BACKENDS + "trusted-router-control-backend"}
+    )
+    original = SCRIPT_FIXTURES[SCRIPT]
+    responses = tuple(
+        (pattern, json.dumps(url_map) if "url-maps describe" in pattern else response)
+        for pattern, response in original.responses
+    )
+    monkeypatch.setitem(SCRIPT_FIXTURES, SCRIPT, replace(original, responses=responses))
+
+    run = DeployScriptHarness(tmp_path / "specific-rules").run(SCRIPT, args=("routed",))
+
+    assert run.returncode == 0, summarise(run)

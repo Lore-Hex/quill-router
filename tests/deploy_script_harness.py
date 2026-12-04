@@ -692,6 +692,14 @@ PY
         printf '000'
         exit 7
       fi
+      # A 200 status line, part of a body, then a timeout (curl exit 28).
+      if [ "${HARNESS_PUBLIC_SMOKE_TRUNCATED_PATH:-}" = "$path" ]; then
+        if [ -n "$output_file" ]; then
+          printf 'partial' >"$output_file"
+        fi
+        printf '200'
+        exit 28
+      fi
       if [ -n "${HARNESS_PUBLIC_SMOKE_FAIL_REGION:-}" ] \
           && [ "${HARNESS_PUBLIC_SMOKE_FAIL_PATH:-}" = "$path" ] \
           && [ "$(cat "${HARNESS_PUBLIC_SERVING_DIR}/${HARNESS_PUBLIC_SMOKE_FAIL_REGION}" 2>/dev/null)" \
@@ -1324,6 +1332,31 @@ _PUBLIC_SURFACE_PUBLIC_REVISION_JSON = json.dumps(
     },
     separators=(",", ":"),
 )
+_BACKENDS = "https://www.googleapis.com/compute/v1/projects/quill-cloud-proxy/global/backendServices/"
+#: The live control map's shape for the website host: its matcher defaults to
+#: the public backend and sends only API paths to the control backend.
+PUBLIC_SURFACE_ROUTED_MAP: dict[str, object] = {
+    "name": "trusted-router-control-map",
+    "defaultService": _BACKENDS + "trusted-router-public-backend",
+    "hostRules": [
+        {"hosts": ["trustedrouter.com", "www.trustedrouter.com"],
+         "pathMatcher": "trusted-router-service-surfaces"},
+        {"hosts": ["nytex.com"], "pathMatcher": "exchange-nytex"},
+    ],
+    "pathMatchers": [
+        {
+            "name": "trusted-router-service-surfaces",
+            "defaultService": _BACKENDS + "trusted-router-public-backend",
+            "pathRules": [
+                {"paths": ["/v1/models", "/v1/models/*"],
+                 "service": _BACKENDS + "trusted-router-public-backend"},
+                {"paths": ["/v1", "/v1/*", "/console", "/console/*"],
+                 "service": _BACKENDS + "trusted-router-control-backend"},
+            ],
+        },
+        {"name": "exchange-nytex", "defaultService": _BACKENDS + "trusted-router-control-backend"},
+    ],
+}
 _PUBLIC_EDGE_LIVE_MAP_JSON = json.dumps(
     {
         "creationTimestamp": "2026-08-22T12:00:00.000-07:00",
@@ -1747,6 +1780,10 @@ SCRIPT_FIXTURES: dict[str, ScriptFixture] = {
             (
                 r"run revisions describe trusted-router-public-active .*--format=json",
                 _PUBLIC_SURFACE_PUBLIC_REVISION_JSON,
+            ),
+            (
+                r"url-maps describe trusted-router-control-map .*--format=json",
+                json.dumps(PUBLIC_SURFACE_ROUTED_MAP, separators=(",", ":")),
             ),
         ),
     ),

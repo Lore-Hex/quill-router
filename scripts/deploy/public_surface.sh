@@ -505,6 +505,9 @@ if ! [[ "$PUBLIC_LB_HOST" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]]; then
   exit 1
 fi
 PUBLIC_LB_BASE_URL="https://${PUBLIC_LB_HOST}"
+# Names shared with public_surface_edge.sh.
+PUBLIC_BACKEND="${TR_PUBLIC_BACKEND:-trusted-router-public-backend}"
+PUBLIC_URL_MAP="${TR_PUBLIC_URL_MAP:-trusted-router-control-map}"
 PUBLIC_PATHS=(/ /status.json /robots.txt)
 if [ -n "${TR_PUBLIC_DOCS_MANIFEST:-}" ]; then
   PUBLIC_PATHS+=(/docs /about /blog /static/homepage/application.css /static/homepage/components.css /health /ready)
@@ -619,6 +622,64 @@ for secret_binding in "${SECRET_ENVS[@]}"; do
 done
 if ! gc artifacts docker images describe "$LEGACY_IMAGE" >/dev/null 2>&1; then
   echo "ERROR: active legacy image ${LEGACY_IMAGE} is not readable" >&2
+  exit 1
+fi
+
+# The load-balancer smoke checks the candidates only if the balancer sends
+# every smoke path on PUBLIC_LB_HOST to this service. Resolve each path in the
+# live URL map the way the balancer does (host rule, then the longest path
+# rule, else the matcher's default) and refuse anything that reaches another
+# backend or that this simple resolution cannot follow.
+if ! url_map_json="$(gc compute url-maps describe "$PUBLIC_URL_MAP" --global --format=json)" || \
+   ! python3 -c '
+import json
+import sys
+
+host, backend = sys.argv[1], sys.argv[2]
+paths = sys.argv[3:]
+url_map = json.load(sys.stdin)
+host_rules = url_map.get("hostRules", [])
+matcher_name = next((rule["pathMatcher"] for rule in host_rules if host in rule.get("hosts", [])), None)
+if matcher_name is None:
+    matcher_name = next((rule["pathMatcher"] for rule in host_rules if "*" in rule.get("hosts", [])), None)
+scope, default, rules = url_map, url_map.get("defaultService", ""), []
+if matcher_name is not None:
+    matches = [m for m in url_map.get("pathMatchers", []) if m.get("name") == matcher_name]
+    if len(matches) != 1:
+        raise SystemExit(f"host {host} names path matcher {matcher_name!r}, which is not unique")
+    scope = matches[0]
+    default, rules = scope.get("defaultService", ""), scope.get("pathRules", [])
+if any(scope.get(key) for key in ("routeRules", "defaultRouteAction", "defaultUrlRedirect")):
+    raise SystemExit(f"routing for {host} uses route rules, route actions or redirects, which this check cannot follow")
+
+def service_for(path):
+    best, best_rank = None, (-1, -1)
+    for rule in rules:
+        for pattern in rule.get("paths", []):
+            if pattern.endswith("/*"):
+                rank = (len(pattern) - 1, 0) if path.startswith(pattern[:-1]) else None
+            else:
+                rank = (len(pattern), 1) if path == pattern else None
+            if rank is not None and rank > best_rank:
+                best, best_rank = rule, rank
+    if best is None:
+        return default
+    if best.get("routeAction") or best.get("urlRedirect"):
+        return "<route action or redirect>"
+    return best.get("service", "")
+
+def short(service):
+    return service.rsplit("/", 1)[-1] or "<none>"
+
+wrong = [
+    path + " -> " + short(service_for(path))
+    for path in paths
+    if not service_for(path).endswith("/backendServices/" + backend)
+]
+if wrong:
+    raise SystemExit(f"smoke paths on {host} do not reach {backend}: " + ", ".join(wrong))
+' "$PUBLIC_LB_HOST" "$PUBLIC_BACKEND" "${PUBLIC_PATHS[@]}" <<<"$url_map_json"; then
+  echo "ERROR: cannot show that ${PUBLIC_URL_MAP} sends the smoke paths on ${PUBLIC_LB_HOST} to ${PUBLIC_BACKEND}; refusing to deploy" >&2
   exit 1
 fi
 
@@ -766,31 +827,31 @@ capture_serving_state
 
 PUBLIC_PROBE_CODE=""
 # GET one public path through the load balancer with a fresh query string.
-# 0: HTTP 200 with a body; 1: any other answer; 2: no answer after retries.
+# 0: HTTP 200 with a complete, non-empty body; 1: any other answer; 2: no
+# complete transfer after retries. curl's own status counts: a 200 status
+# line followed by a timeout or reset (exit 28, 56, ...) is not a pass.
 probe_public_path() {
   local path="$1"
   local body_file="$2"
   local attempt=1
-  local code url
+  local code url curl_status
   while [ "$attempt" -le "$PUBLIC_PROBE_ATTEMPTS" ]; do
     : >"$body_file"
     url="${PUBLIC_LB_BASE_URL}${path}?tr_deploy_smoke=$(date -u +%s)-$$-${RANDOM}${RANDOM}"
-    code="$(curl -sS --max-time 15 -o "$body_file" -w '%{http_code}' "$url" || true)"
+    curl_status=0
+    code="$(curl -sS --max-time 15 -o "$body_file" -w '%{http_code}' "$url")" || curl_status=$?
+    if [ "$curl_status" -ne 0 ] || [ -z "$code" ] || [ "$code" = 000 ]; then
+      PUBLIC_PROBE_CODE="${code:-000} (curl exit ${curl_status})"
+      if [ "$attempt" -lt "$PUBLIC_PROBE_ATTEMPTS" ]; then
+        log "${PUBLIC_LB_HOST}${path} transport inconclusive (${PUBLIC_PROBE_CODE}); retry ${attempt}/${PUBLIC_PROBE_ATTEMPTS}"
+        sleep "$PUBLIC_PROBE_RETRY_SECONDS"
+      fi
+      attempt=$((attempt + 1))
+      continue
+    fi
     PUBLIC_PROBE_CODE="$code"
-    case "$code" in
-      200)
-        [ -s "$body_file" ] && return 0
-        return 1
-        ;;
-      ""|000)
-        if [ "$attempt" -lt "$PUBLIC_PROBE_ATTEMPTS" ]; then
-          log "${PUBLIC_LB_HOST}${path} transport inconclusive; retry ${attempt}/${PUBLIC_PROBE_ATTEMPTS}"
-          sleep "$PUBLIC_PROBE_RETRY_SECONDS"
-        fi
-        ;;
-      *) return 1 ;;
-    esac
-    attempt=$((attempt + 1))
+    [ "$code" = 200 ] && [ -s "$body_file" ] && return 0
+    return 1
   done
   return 2
 }
