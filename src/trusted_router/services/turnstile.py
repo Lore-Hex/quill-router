@@ -7,7 +7,8 @@ mode (settings.turnstile_mode) every code request from a wallet (metamask)
 session must carry a Turnstile token, on both request routes. Google and
 GitHub sessions are not challenged: their address is provider-verified.
 
-Wallet sign-up: in "enforce", a signed SIWE verify that would create an
+Wallet sign-up (its own switch, settings.turnstile_wallet_signup, which needs
+turnstile_mode "enforce"): a signed SIWE verify that would create an
 account must carry a token solved for WALLET_SIGNUP_ACTION
 (routes/wallet_oauth.py), so each new wallet account costs one solved check.
 The check runs only after the signature proves the caller holds the wallet,
@@ -81,7 +82,7 @@ def challenged(settings: Settings, session: AuthSession) -> bool:
 
 def wallet_signup_challenged(settings: Settings) -> bool:
     """Whether a wallet must pass the check for its sign-in to create an account."""
-    return settings.turnstile_mode == "enforce"
+    return settings.turnstile_mode == "enforce" and settings.turnstile_wallet_signup == "enforce"
 
 
 def wallet_signup_human_check(settings: Settings) -> dict[str, str] | None:
@@ -100,10 +101,10 @@ def wallet_signin_page_origins(settings: Settings) -> tuple[str, ...]:
 
     Only pages whose MetaMask button runs the handshake on this origin
     (Settings.wallet_signin_href is None). A service that serves the wallet
-    routes knows its own mode, so it allows the origin only under "enforce".
-    The public service renders most pages for the control service's routes,
-    holds no Turnstile settings and cannot know, so it allows it; the script
-    loads only when a challenge asks for a check.
+    routes knows its own settings, so it allows the origin only while the
+    check is on. The public service renders most pages for the control
+    service's routes, holds no Turnstile settings and cannot know, so it
+    allows it; the script loads only when a challenge asks for a check.
     """
     if settings.wallet_signin_href is not None:
         return ()

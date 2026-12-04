@@ -77,6 +77,7 @@ def _settings(**overrides: Any) -> Settings:
         "turnstile_mode": "enforce",
         "turnstile_site_key": SITE_KEY,
         "turnstile_secret_key": SECRET,
+        "turnstile_wallet_signup": "enforce",
     }
     values.update(overrides)
     return Settings(**values)
@@ -213,7 +214,7 @@ def test_failed_checks_never_spend_the_shared_enrollment_budget(siteverify: Fake
 
 
 def test_off_changes_nothing(siteverify: FakeSiteverify) -> None:
-    app = _app(turnstile_mode="off", turnstile_site_key="", turnstile_secret_key=None)
+    app = _app(turnstile_mode="off", turnstile_site_key="", turnstile_secret_key=None, turnstile_wallet_signup="off")
     client = _client(app)
     challenge = client.post(CHALLENGE, json={"address": Account.create().address})
     assert challenge.status_code == 200
@@ -224,6 +225,25 @@ def test_off_changes_nothing(siteverify: FakeSiteverify) -> None:
     # A service that runs the wallet routes knows it is off: no origin.
     assert turnstile.ORIGIN not in _client(app).get("/").headers["content-security-policy-report-only"]
     assert siteverify.requests == []
+
+
+def test_the_email_check_alone_leaves_wallet_sign_up_as_it_was(siteverify: FakeSiteverify) -> None:
+    # The state this change ships in: the email-form check on, the wallet
+    # sign-up switch off until the public service serves the new client.
+    app = _app(turnstile_wallet_signup="off")
+    challenge = _client(app).post(CHALLENGE, json={"address": Account.create().address})
+    assert challenge.status_code == 200
+    assert "human_check" not in challenge.json()["data"]
+    account = Account.create()
+    assert _sign_in(_client(app), account).status_code == 200
+    assert STORE.find_user_by_wallet(account.address) is not None
+    assert turnstile.ORIGIN not in _client(app).get("/").headers["content-security-policy-report-only"]
+    assert siteverify.requests == []
+
+
+def test_the_wallet_switch_needs_the_email_check_mode() -> None:
+    with pytest.raises(ValueError, match="TR_TURNSTILE_WALLET_SIGNUP=enforce requires TR_TURNSTILE_MODE=enforce"):
+        Settings(environment="test", turnstile_wallet_signup="enforce")
 
 
 def _directive(policy: str, name: str) -> list[str]:
@@ -260,7 +280,7 @@ def test_every_page_with_the_in_page_wallet_flow_can_show_the_widget(path: str, 
 
 def test_page_origins_follow_the_surface_and_mode() -> None:
     assert turnstile.wallet_signin_page_origins(_settings()) == (turnstile.ORIGIN,)
-    assert turnstile.wallet_signin_page_origins(_settings(turnstile_mode="off")) == ()
+    assert turnstile.wallet_signin_page_origins(_settings(turnstile_wallet_signup="off")) == ()
     # The public service cannot know the control service's mode.
     public = Settings(environment="test", service_surface="public", wallet_login_available=True)
     assert public.turnstile_mode == "off"
@@ -280,7 +300,7 @@ def test_the_human_check_is_the_same_for_every_challenge() -> None:
     assert turnstile.wallet_signup_human_check(_settings()) == {
         "sitekey": SITE_KEY, "action": turnstile.WALLET_SIGNUP_ACTION,
     }
-    assert turnstile.wallet_signup_human_check(_settings(turnstile_mode="off")) is None
+    assert turnstile.wallet_signup_human_check(_settings(turnstile_wallet_signup="off")) is None
 
 
 def test_the_verify_body_bounds_the_token() -> None:

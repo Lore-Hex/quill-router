@@ -271,9 +271,13 @@ function setSigninError(message) {
 // control service's wallet sign-up check is on). The page cannot know that in
 // advance: it is often rendered by the public service.
 const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-// How long a sign-in waits on Cloudflare before going on without a token,
-// unless the widget is asking the visitor to click (then it waits for them).
+// How long a sign-in waits on Cloudflare before going on without a token:
+// briefly for the script and a silent check, longer once the widget asks the
+// visitor to click.
 const HUMAN_CHECK_WAIT_MS = 10000;
+const HUMAN_CHECK_INTERACTIVE_WAIT_MS = 120000;
+// A challenge this close to expiring after the check is replaced before signing.
+const CHALLENGE_REFRESH_MARGIN_MS = 60000;
 let turnstileLoad = null;
 let pendingHumanCheck = null;
 function loadTurnstile() {
@@ -337,7 +341,7 @@ async function runHumanCheck(sitekey, action, box) {
         let done = false;
         let widget;
         // finish runs no earlier than this timer fires, after it is defined below.
-        const timer = window.setTimeout(() => finish(""), HUMAN_CHECK_WAIT_MS);
+        let timer = window.setTimeout(() => finish(""), HUMAN_CHECK_WAIT_MS);
         const finish = (token) => {
             if (done)
                 return;
@@ -360,8 +364,11 @@ async function runHumanCheck(sitekey, action, box) {
                 appearance: "interaction-only",
                 retry: "never",
                 callback: (token) => finish(token),
-                // The visitor has a checkbox to click: wait for them.
-                "before-interactive-callback": () => window.clearTimeout(timer),
+                // The visitor has a checkbox to click: give them longer.
+                "before-interactive-callback": () => {
+                    window.clearTimeout(timer);
+                    timer = window.setTimeout(() => finish(""), HUMAN_CHECK_INTERACTIVE_WAIT_MS);
+                },
                 "error-callback": () => {
                     finish("");
                     return true;
@@ -401,14 +408,23 @@ async function startMetaMaskSignin() {
     const noteRefusal = (message) => {
         refusal = message;
     };
-    const challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
+    let challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
     if (!challenge?.data?.message) {
         setSigninError(refusal || "Unable to start sign-in. Please try again.");
         return;
     }
     // Before the signature, so any click the check needs comes first. The
     // server reads the token only if this sign-in creates an account.
-    const turnstileToken = await humanCheckToken(challenge.data.human_check);
+    const humanCheck = challenge.data.human_check;
+    const turnstileToken = await humanCheckToken(humanCheck);
+    // A long check can outlast the challenge: ask for a fresh one to sign.
+    if (humanCheck && Date.parse(challenge.data.expires_at) - Date.now() < CHALLENGE_REFRESH_MARGIN_MS) {
+        challenge = await postJSON("/v1/auth/wallet/challenge", { address }, noteRefusal);
+        if (!challenge?.data?.message) {
+            setSigninError(refusal || "Unable to start sign-in. Please try again.");
+            return;
+        }
+    }
     let signature;
     try {
         signature = (await ethereum.request({
