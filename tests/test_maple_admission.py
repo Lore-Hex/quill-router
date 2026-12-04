@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.provider_holds import committed_route_taken_down
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import model_vendor_provider_slugs
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
@@ -142,7 +143,9 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted
         body_region=origin,
     )
     plan = plan_route(request, Settings(environment="test"), region="us-central1")
-    if privacy == "trusted":
+    # "trusted" is below Maple's floor. A route the refresh holds on its own
+    # (tests/provider_holds.py) is out of the catalog, so it matches nothing.
+    if privacy == "trusted" or committed_route_taken_down(f"{model}@maple/prepaid"):
         with pytest.raises(HTTPException) as rejected:
             resolve_candidates(plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC))
         assert rejected.value.status_code == 400

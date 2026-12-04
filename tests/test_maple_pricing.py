@@ -7,6 +7,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import maple
+from tests.provider_holds import committed_route_taken_down, committed_row
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     provider_manifest_valid_until,
@@ -540,7 +541,15 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
     from trusted_router.catalog import MODEL_ENDPOINTS
 
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
+    # A route the refresh holds on its own (tests/provider_holds.py) is out of
+    # the catalog until the refresh lifts it; every other one is published.
+    published = {route for route in (maple.MODEL_ID, "amazon/ergo")
+                 if not committed_route_taken_down(f"{route}@maple/prepaid")}
+    assert {row.model_id for row in maple_rows} == published
+    if model not in published:
+        held = committed_row("maple", model)
+        assert held is not None and held["upstream_id"] == native
+        return
     endpoint, = [row for row in maple_rows if row.model_id == model]
     assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))

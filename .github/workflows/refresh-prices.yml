@@ -314,9 +314,21 @@ jobs:
                     and .created_at >= \"${since}\")]
                   | sort_by(.created_at) | last | .workflow_run.id // empty")
           if [ -n "${run}" ]; then
-            rm -rf /tmp/price-quarantine-previous
-            gh run download "${run}" --repo "${GITHUB_REPOSITORY}" \
-              -n price-quarantine -D /tmp/price-quarantine-previous
+            # Artifact downloads can fail for a while (HTTP 503 "Egress is over
+            # the account limit", 2026-12-04). A lost state refreshes a
+            # quarantined provider again, so retry before giving up.
+            for attempt in 1 2 3; do
+              rm -rf /tmp/price-quarantine-previous
+              if gh run download "${run}" --repo "${GITHUB_REPOSITORY}" \
+                  -n price-quarantine -D /tmp/price-quarantine-previous; then
+                break
+              fi
+              if [ "${attempt}" = 3 ]; then
+                echo "::warning title=Quarantine state unreadable::run ${run}'s price-quarantine artifact could not be downloaded; this run quarantines nothing"
+                exit 1
+              fi
+              sleep $((attempt * 30))
+            done
             cp /tmp/price-quarantine-previous/price-quarantine.json /tmp/price-quarantine.json
             echo "Loaded the provider quarantine saved by run ${run}"
           fi
@@ -1013,8 +1025,29 @@ jobs:
           # commit, whose parent holds the published catalog it replaced.
           git reset -q --hard HEAD
           rm -rf /tmp/snapshot-ci-failures /tmp/quarantine-parent /tmp/quarantine-baseline
-          gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
-            -p 'test-failures-*' -D /tmp/snapshot-ci-failures
+          # Each shard uploads its failure record (test-failures-*). Artifact
+          # downloads can fail for a while and may fetch only some shards
+          # (HTTP 503 "Egress is over the account limit", 2026-12-04), so
+          # retry, keep whatever arrived, and add the failed tests pytest
+          # printed in the CI logs: a shard whose record never arrives still
+          # counts. failed_tests() unions every failures.json below the dir.
+          for attempt in 1 2 3; do
+            if gh run download "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" \
+                -p 'test-failures-*' -D "/tmp/snapshot-ci-failures/attempt-${attempt}"; then
+              break
+            fi
+            echo "::warning title=Snapshot CI failure records::download attempt ${attempt} failed"
+            [ "${attempt}" = 3 ] || sleep $((attempt * 30))
+          done
+          for attempt in 1 2 3; do
+            if gh run view "${CI_RUN}" --repo "${GITHUB_REPOSITORY}" --log-failed > /tmp/snapshot-ci-failed.log; then
+              uv run python -m scripts.pricing.quarantine failures-from-log \
+                /tmp/snapshot-ci-failed.log /tmp/snapshot-ci-failures/from-logs/failures.json
+              break
+            fi
+            echo "::warning title=Snapshot CI logs::log download attempt ${attempt} failed"
+            [ "${attempt}" = 3 ] || sleep $((attempt * 30))
+          done
           mkdir -p /tmp/quarantine-parent /tmp/quarantine-baseline
           git archive HEAD^ src/trusted_router/data/openrouter_snapshot.json \
             src/trusted_router/data/provider_models scripts/pricing/parsers \
