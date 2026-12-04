@@ -24,6 +24,7 @@ from trusted_router.billing_policy import WALLET_ONLY_STABLECOIN_MESSAGE, is_wal
 from trusted_router.config import Settings
 from trusted_router.domains import request_control_origin
 from trusted_router.errors import api_error, assert_workspace_billing_active
+from trusted_router.identity_gate import require_identity_for_key_creation
 from trusted_router.money import (
     dollars_to_microdollars,
     format_money_display,
@@ -285,8 +286,11 @@ def register_oauth_key_routes(router: APIRouter) -> None:
                 app = STORE.get_oauth_app(code.client_app_id)
                 if not _oauth_app_is_available(app):
                     raise api_error(403, "OAuth app is unavailable", ErrorType.FORBIDDEN)
+            workspace = require_identity_for_key_creation(
+                STORE, STORE.get_workspace(code.workspace_id), acting_user_id=code.user_id,
+            )
             # Quiesce: a pre-pause OAuth code must not mint a key during pause.
-            assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
+            assert_workspace_billing_active(workspace)
             raw_key, key = STORE.create_api_key(
                 workspace_id=code.workspace_id,
                 name=code.key_label,
@@ -344,7 +348,10 @@ def register_oauth_key_routes(router: APIRouter) -> None:
             app = STORE.get_oauth_app(code.client_app_id)
             if not _oauth_app_is_available(app):
                 return _oauth_error("invalid_grant", "OAuth app is unavailable")
-            assert_workspace_billing_active(STORE.get_workspace(code.workspace_id))
+            workspace = require_identity_for_key_creation(
+                STORE, STORE.get_workspace(code.workspace_id), acting_user_id=code.user_id,
+            )
+            assert_workspace_billing_active(workspace)
             raw_key, _key = STORE.create_api_key(
                 workspace_id=code.workspace_id, name=code.key_label,
                 creator_user_id=code.user_id, management=False,

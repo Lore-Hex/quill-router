@@ -8,6 +8,7 @@ from fastapi.responses import JSONResponse
 
 from trusted_router.auth import InferencePrincipal, ManagementPrincipal, Principal
 from trusted_router.errors import api_error, assert_workspace_billing_active
+from trusted_router.identity_gate import require_identity_for_key_creation
 from trusted_router.money import dollars_to_microdollars
 from trusted_router.request_tags import InvalidTags, validate_tags
 from trusted_router.schemas import (
@@ -175,8 +176,14 @@ def register_key_routes(router: APIRouter) -> None:
         workspace_id = body.workspace_id or principal.workspace.id
         if workspace_id != principal.workspace.id:
             raise api_error(403, "Forbidden", ErrorType.FORBIDDEN)
+        workspace = require_identity_for_key_creation(
+            STORE,
+            principal.workspace,
+            acting_user=principal.user,
+            acting_user_id=principal.api_key.creator_user_id if principal.api_key else None,
+        )
         # Quiesce: no new keys while paused, so the key set is stable through a flip.
-        assert_workspace_billing_active(principal.workspace)
+        assert_workspace_billing_active(workspace)
         try:
             tags = validate_tags(body.tags)
         except InvalidTags as exc:

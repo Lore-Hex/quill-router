@@ -66,6 +66,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 
 from trusted_router.auth import SettingsDep
 from trusted_router.errors import assert_workspace_billing_active
+from trusted_router.identity_gate import require_identity_for_key_creation
 from trusted_router.request_limits import fingerprint_subject, rate_limit_headers
 from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.routes.console.social_rewards import _same_origin
@@ -153,7 +154,8 @@ def register(router: APIRouter) -> None:
         now = _utcnow()
         name = f"{CHAT_BROWSER_KEY_NAME_PREFIX}{now.strftime('%Y%m%d')}-{secrets.token_hex(3)}"
 
-        assert_workspace_billing_active(ctx.workspace)  # quiesce: no new keys while paused
+        workspace = require_identity_for_key_creation(STORE, ctx.workspace, acting_user=ctx.user)
+        assert_workspace_billing_active(workspace)  # quiesce: no new keys while paused
         if ctx.can_manage:
             _enforce_issue_rate_limit(ctx.workspace.id, ctx.user.id)
             raw_key, api_key = STORE.create_api_key(

@@ -94,12 +94,20 @@ def assert_workspace_billing_active(workspace: Any) -> None:
     An abuse pause lasts until an operator clears it, so it answers the
     non-retryable 403 `billing_paused` that the authorize fold already returns,
     with no Retry-After. Migration and principal-recovery pauses are transient
-    and keep 503 + Retry-After."""
+    and keep 503 + Retry-After.
+
+    The identity-verification gate (an owner on a disposable email domain who
+    has not completed identity verification) also answers a non-retryable 403,
+    naming the console page that lifts it."""
     if workspace_billing_paused(workspace):
         from trusted_router.types import ErrorType
 
         if "abuse" in (getattr(workspace, "billing_pause_causes", None) or ()):
             raise api_error(403, "billing_paused", ErrorType.FORBIDDEN)
+        from trusted_router.identity_gate import identity_paused, identity_required_error
+
+        if identity_paused(workspace):
+            raise identity_required_error()
         raise api_error(
             503,
             "Workspace billing is paused",

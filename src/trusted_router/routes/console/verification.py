@@ -9,6 +9,11 @@ from trusted_router import phone_verification as pv
 from trusted_router.auth import SettingsDep
 from trusted_router.config import Settings
 from trusted_router.creator_identity import validate_creator_username
+from trusted_router.identity_gate import (
+    identity_paused,
+    identity_verification_required,
+    sync_owner_identity_gate_best_effort,
+)
 from trusted_router.identity_guidance import guidance_for
 from trusted_router.money import (
     VERIFF_ATTEMPT_FEE_MICRODOLLARS,
@@ -17,6 +22,7 @@ from trusted_router.money import (
 )
 from trusted_router.routes.console._shared import ConsoleDep, render, require_manager
 from trusted_router.routes.identity_verify import start_identity_session
+from trusted_router.signup_gate import is_disposable_email
 from trusted_router.storage import STORE
 from trusted_router.verification_gates import missing_identity_verification_requirements
 
@@ -33,6 +39,9 @@ def register(app: FastAPI) -> None:
         # The console dependency resolved this user in the same strong read as
         # the session; fetching it again would only add another round trip.
         user = ctx.user
+        if is_disposable_email(user.email) or identity_paused(ctx.workspace):
+            # Repairs a gate a missed sync left behind; nobody else pays a read.
+            sync_owner_identity_gate_best_effort(STORE, user.id)
         # Page progress only. Reuse this bounded-stale total for the displayed
         # checklist; the identity-start POST calls the same helper without an
         # override and therefore retains its strong authorization read.
@@ -86,6 +95,7 @@ def register(app: FastAPI) -> None:
                     _REQUIREMENT_LABELS.get(key, key) for key in missing
                 ],
                 identity_status=user.identity_status,
+                identity_gate_required=identity_verification_required(user),
                 identity_status_label=identity_labels.get(
                     user.identity_status,
                     "Not started",
