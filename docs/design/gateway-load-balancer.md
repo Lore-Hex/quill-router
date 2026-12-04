@@ -597,8 +597,8 @@ creates it again, in `ONLY_SCALE_OUT`. Applies run only when a change to
 `infra/` is merged, so that may be days later; until then the group has a
 fixed size, as every group did before this step.
 
-**Never during a gateway rollout.** Nothing enforces either of these, as
-nothing enforces the rule on draining below:
+**Never during a gateway rollout.** Two kinds of apply must not run while a
+GCP gateway rollout runs:
 
 - An apply that creates an autoscaler: the merge of this change, or the first
   apply after a stockout run. A rollout reads whether a group is autoscaled
@@ -609,6 +609,41 @@ nothing enforces the rule on draining below:
   mode as Terraform last read it included, so a mode the tooling changed
   between the plan and the apply is put back. This is inferred from how the
   provider updates the resource, not observed.
+
+CI's apply enforces this. `scripts/deploy/check_gateway_autoscaler_plan.py`
+runs in `infra-apply.yml` on the saved plan, after the deletion guard and
+just before `terraform apply`. If the plan creates, updates or deletes any
+`google_compute_region_autoscaler`, it refuses the apply while either of
+these shows a rollout:
+
+- The deploy journal
+  (`gs://tr-deploy-mutex-quill-cloud-proxy/locks/trusted-router-production.json`)
+  holds a lease on the gcp gateway lane, active or blocked. It is read the
+  way a gateway gate reads it (`cloud_rollout.py lanes`), so a lease that
+  names no component counts as the gateway's. A control-plane lease does
+  not count: it touches no gateway group.
+- A run of `deploy-enclave-gcp.yml` or `relieve-mig-stockout.yml` in the
+  gateway repository is queued, waiting or in progress. A rollout takes its
+  lease only after its build, and the stockout workflow takes none, so the
+  lease alone would miss both.
+
+It fails closed. If it cannot read the journal, the repository or a
+workflow's runs, it refuses the apply. A plan that changes no autoscaler
+passes without reading anything, so the guard is no new way for an unrelated
+apply to fail. A refusal stops the whole apply, not just the autoscaler. A
+merge of `infra/` that lands during a rollout therefore applies nothing
+while the plan still changes an autoscaler (after a stockout run, every
+plan does until one applies). Dispatch the workflow (operation `terraform`)
+again once the rollout has finished.
+
+What it cannot see:
+
+- a rollout admitted between the check and the end of the apply. The apply
+  follows within seconds, and a rollout's build takes far longer;
+- a recovery or roll run by hand from an operator's machine;
+- an apply run locally, which this root's rule already forbids.
+
+Draining has no such guard (below).
 
 Removing a group from `local.gateway_groups` plans its autoscaler's
 deletion, which the apply's plan guard refuses, so that removal becomes an

@@ -45,8 +45,6 @@
 #
 # NEVER DURING A GATEWAY ROLLOUT
 #
-# Nothing enforces these; the rollout cannot see an apply of this root.
-#
 #   - An apply that creates an autoscaler: this file's first apply, or the
 #     first apply after the stockout workflow detached one. A rollout reads
 #     whether a group is autoscaled when it starts, and an autoscaler created
@@ -55,6 +53,11 @@
 #     mode included as Terraform last read it, so a mode the tooling changed
 #     between the plan and the apply is put back. (Inferred from the
 #     provider's update, not observed.)
+#
+# CI's apply refuses both: scripts/deploy/check_gateway_autoscaler_plan.py
+# refuses a plan that changes any autoscaler while the deploy journal holds
+# the gcp gateway lease or a gateway workflow run is unfinished, and when it
+# cannot read either. An apply run by hand has no such guard.
 #
 # Removing a group from local.gateway_groups (gateway_lb.tf) plans this
 # file's autoscaler for it as a deletion, which the apply's plan guard
