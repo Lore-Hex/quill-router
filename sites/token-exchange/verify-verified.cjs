@@ -147,8 +147,9 @@ async function gatewayControls() {
   await refuses('published name without a commit', commit({...release, accepted_image_references: ['x/y:latest']}, {...claims, imageReference: 'x/y:latest'}), 'does not name its source release', 'unreadable');
 
   // Green needs both: the gateway accepts the live enclave, and a public record approves it.
-  // A release also accepts what the provider signed, so an approved enclave other than
-  // the release's own build is accepted as signed; an unapproved one is not claimed.
+  // A release also accepts what the provider signed. An enclave other than the release's
+  // own build is green only when it matches NYTE's record (signature checked by NYTE); a
+  // match with the provider's unsigned approval file stays pending; anything else is not claimed.
   assert.deepEqual(['incomplete', 'signed', 'approved', 'pending', 'pending', 'verified', 'verified', 'unapproved', 'unchecked'], [
     verifier.gatewayVerdict('aa', null, undefined), verifier.gatewayVerdict('aa', 'bb', 'verified'), verifier.gatewayVerdict('aa', 'bb', 'pending'),
     verifier.gatewayVerdict('aa', 'bb', 'mismatch'), verifier.gatewayVerdict('aa', 'bb', 'incomplete'),
@@ -167,7 +168,7 @@ const UNCHECKED = {gateway: 'incomplete', gatewayTitle: 'Gateway attested, encla
 const HOLDING = {gateway: 'pending', gatewayTitle: 'Gateway attested, and not built for this enclave', gatewayStates: ['ok', 'ok', 'ok', 'wait']};
 const SIGNED = {gateway: 'verified', gatewayTitle: 'Gateway attested, and accepts this enclave as a signed release', gatewayStates: OK};
 // The provider's approval file carries no signature, so it never turns the gateway panel green.
-const ONCE_SIGNED = {gateway: 'pending', gatewayTitle: 'Gateway attested, and accepts this enclave once it is signed', gatewayStates: ['ok', 'ok', 'ok', 'wait'], gatewayText: 'which this page does not check'};
+const ONCE_SIGNED = {gateway: 'pending', gatewayTitle: 'Gateway attested, and accepts this enclave if it is signed', gatewayStates: ['ok', 'ok', 'ok', 'wait'], gatewayText: 'which this page does not check'};
 const CASES = [
   {name: 'verified', title: 'Verified just now', states: OK, gateway: 'verified', gatewayTitle: ATTESTED, gatewayStates: OK},
   {name: 'pending', nyte: OTHER, pin: OTHER, title: 'Approved by Maple, not yet in NYTE’s record', states: ['ok', 'ok', 'ok', 'wait'], ...ONCE_SIGNED},

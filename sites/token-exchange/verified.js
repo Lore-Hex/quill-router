@@ -336,7 +336,7 @@
   const gateway = gate && panel(gate, {
     verified: ['Gateway attested, and built to accept this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is the one ${name}’s enclave reports right now.`],
     signed: ['Gateway attested, and accepts this enclave as a signed release', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one, and the release also accepts every fingerprint ${name} has signed into its production history, as ${name}’s own apps do. The enclave answering now matches NYTE’s newer rebuild, whose ${name} signature NYTE verified.`, 'verified'],
-    approved: ['Gateway attested, and accepts this enclave once it is signed', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one. The enclave answering now matches the fingerprint ${name} published for production, and the release accepts it once that fingerprint is in ${name}’s signed production history, which this page does not check.`, 'pending'],
+    approved: ['Gateway attested, and accepts this enclave if it is signed', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} build recorded for that release is a different one. The enclave answering now matches the fingerprint ${name} published for production, and the release accepts it if that fingerprint is in ${name}’s signed production history, which this page does not check.`, 'pending'],
     pending: ['Gateway attested, and not built for this enclave', `NYTE’s gateway is running a published release inside sealed hardware. The ${name} fingerprint recorded for that release is not the one ${name}’s enclave reports right now, and the check above did not match that enclave to ${name}’s published approval or NYTE’s rebuild. The release accepts it only if ${name} has signed it into its production history, which this page does not check.`],
     unapproved: ['Gateway attested, enclave not verified', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. That enclave did not pass the check above.`, 'mismatch'],
     unchecked: ['Gateway attested, enclave check incomplete', `NYTE’s gateway is running a published release inside sealed hardware, and that release is built to accept the ${name} enclave answering now. The check above could not finish comparing that enclave with the public records.`, 'incomplete'],
@@ -430,7 +430,7 @@
       const [state, text] = {
         incomplete: ['ok', `Read the ${name} fingerprint this release accepts`],
         signed: ['ok', `Accepts the ${name} enclave running now as a release ${name} signed`],
-        approved: ['wait', `Accepts the ${name} enclave running now once ${name}’s signature is in its history`],
+        approved: ['wait', `Accepts the ${name} enclave running now if ${name} has signed it into its history`],
         pending: ['wait', `Not the ${name} build this release records`],
         verified: ['ok', `Built to accept the ${name} enclave running now`],
         unapproved: ['bad', `Built to accept the ${name} enclave running now, which did not pass the check above`],

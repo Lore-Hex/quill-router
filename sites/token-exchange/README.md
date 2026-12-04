@@ -609,7 +609,7 @@ Maple's own apps, every fingerprint Maple has signed into its production history
 the panel says the gateway accepts the running enclave when it is the release's own
 build or NYTE's newer rebuild (whose Maple signature NYTE verified). When it matches
 only Maple's published approval file, which carries no signature, the panel says the
-release accepts it once Maple's signed history lists it; otherwise, that it accepts
+release accepts it if Maple's signed history lists it; otherwise, that it accepts
 it only if Maple signed it. The page itself checks no history signature. It covers the GCP plane only, and one
 gateway instance per visit. Every request is a GET that carries nothing about the
 visitor; the page itself loads the site's usual analytics script.
