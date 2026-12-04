@@ -638,10 +638,24 @@ import sys
 host, backend = sys.argv[1], sys.argv[2]
 paths = sys.argv[3:]
 url_map = json.load(sys.stdin)
-host_rules = url_map.get("hostRules", [])
-matcher_name = next((rule["pathMatcher"] for rule in host_rules if host in rule.get("hosts", [])), None)
-if matcher_name is None:
-    matcher_name = next((rule["pathMatcher"] for rule in host_rules if "*" in rule.get("hosts", [])), None)
+
+# Host precedence: an exact host, then the longest matching wildcard such as
+# "*.example.com" or "*-x.example.com", then the bare "*".
+def host_rank(pattern):
+    if pattern == host:
+        return (2, len(pattern))
+    if pattern == "*":
+        return (0, 0)
+    if pattern.startswith("*") and host.endswith(pattern[1:]) and len(host) > len(pattern) - 1:
+        return (1, len(pattern))
+    return None
+
+best_rank, matcher_name = None, None
+for rule in url_map.get("hostRules", []):
+    for pattern in rule.get("hosts", []):
+        rank = host_rank(pattern)
+        if rank is not None and (best_rank is None or rank > best_rank):
+            best_rank, matcher_name = rank, rule["pathMatcher"]
 scope, default, rules = url_map, url_map.get("defaultService", ""), []
 if matcher_name is not None:
     matches = [m for m in url_map.get("pathMatchers", []) if m.get("name") == matcher_name]

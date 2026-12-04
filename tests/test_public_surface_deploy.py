@@ -1102,6 +1102,11 @@ def _host_unrouted_and_map_default_is_control(url_map: dict) -> None:
     url_map["defaultService"] = _BACKENDS + "trusted-router-control-backend"
 
 
+def _wildcard_host_to_control_once_exact_rule_is_gone(url_map: dict) -> None:
+    url_map["hostRules"] = [rule for rule in url_map["hostRules"] if "trustedrouter.com" not in rule["hosts"]]
+    url_map["hostRules"].append({"hosts": ["*.com"], "pathMatcher": "exchange-nytex"})
+
+
 def _route_rules_cannot_be_followed(url_map: dict) -> None:
     url_map["pathMatchers"][0]["routeRules"] = [{"priority": 1, "service": _BACKENDS + "trusted-router-public-backend"}]
 
@@ -1113,6 +1118,7 @@ def _route_rules_cannot_be_followed(url_map: dict) -> None:
         _status_json_rule_to_control,
         _catch_all_prefix_to_control,
         _host_unrouted_and_map_default_is_control,
+        _wildcard_host_to_control_once_exact_rule_is_gone,
         _route_rules_cannot_be_followed,
     ],
 )
@@ -1140,7 +1146,7 @@ def test_smoke_paths_must_reach_the_public_backend_before_any_mutation(
     assert not _traffic_calls(run)
 
 
-def test_more_specific_rules_for_other_paths_do_not_block_the_smoke(
+def test_more_specific_rules_and_wildcards_elsewhere_do_not_block_the_smoke(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1150,6 +1156,8 @@ def test_more_specific_rules_for_other_paths_do_not_block_the_smoke(
     url_map["pathMatchers"][0]["pathRules"].append(
         {"paths": ["/v1/health", "/docs/internal/*"], "service": _BACKENDS + "trusted-router-control-backend"}
     )
+    # An exact host rule beats a wildcard that would send the host elsewhere.
+    url_map["hostRules"].append({"hosts": ["*.com"], "pathMatcher": "exchange-nytex"})
     original = SCRIPT_FIXTURES[SCRIPT]
     responses = tuple(
         (pattern, json.dumps(url_map) if "url-maps describe" in pattern else response)
