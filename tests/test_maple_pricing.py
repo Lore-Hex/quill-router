@@ -7,7 +7,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import maple
-from tests.provider_holds import committed_route_taken_down, committed_row
+from tests.pinned_manifests import serve_committed_route
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     provider_manifest_valid_until,
@@ -536,24 +536,18 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
     (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
 ])
-def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output, model, native, tariff):
+def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(
+    monkeypatch, tmp_path, uncached, cached, output, model, native, tariff,
+):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars
     from trusted_router.catalog import MODEL_ENDPOINTS
 
+    # The committed tariff of each published Maple route, whether or not the
+    # hourly refresh holds one this hour because Maple refuses it.
+    for published in (maple.MODEL_ID, "amazon/ergo"):
+        serve_committed_route(monkeypatch, tmp_path / published.replace("/", "_"), f"{published}@maple/prepaid")
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    # A route the refresh holds on its own (tests/provider_holds.py) is out of
-    # the catalog until the refresh lifts it; every other one is published.
-    published = {route for route in (maple.MODEL_ID, "amazon/ergo")
-                 if not committed_route_taken_down(f"{route}@maple/prepaid")}
-    assert {row.model_id for row in maple_rows} == published
-    if model not in published:
-        # Held routes keep their identity and published rates for the lift.
-        held = committed_row("maple", model)
-        assert held is not None and held["upstream_id"] == native
-        published_rates = {maple.MODEL_ID: (650_000, 130_000, 1_450_000), "amazon/ergo": (1_000_000, 100_000, 3_000_000)}
-        assert (held["input_token_price_per_m"], held["cached_input_token_price_per_m"],
-                held["output_token_price_per_m"]) == published_rates[model]
-        return
+    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
     endpoint, = [row for row in maple_rows if row.model_id == model]
     assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))

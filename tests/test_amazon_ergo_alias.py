@@ -1,10 +1,11 @@
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from scripts.pricing.model_ids import canonicalize_native_model_id
-from tests.provider_holds import committed_route_taken_down
+from tests.pinned_manifests import serve_committed_route
 from trusted_router.catalog import MODELS, endpoint_for_id
 from trusted_router.routes.internal.gateway import (
     _endpoint_for_id_compat,
@@ -20,7 +21,13 @@ MODEL = "amazon/ergo"
 ALIAS = "amazon-fmr/ergo"
 
 
-def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(client: TestClient) -> None:
+def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The alias and the routes it lists, whether or not the hourly refresh
+    # holds a committed route this hour because its host refuses it.
+    for host in ("chutes", "io-net", "maple"):
+        serve_committed_route(monkeypatch, tmp_path / host, f"{MODEL}@{host}/prepaid")
     assert canonicalize_native_model_id("Amazon-FMR/Ergo") == MODEL
     assert canonical_model_id(ALIAS + ":nitro") == MODEL
     assert ALIAS not in MODELS
@@ -31,26 +38,21 @@ def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(client: TestClie
     rows = client.get("/v1/models/" + MODEL + "/endpoints").json()["data"]
     assert rows == client.get("/v1/models/" + ALIAS + "/endpoints").json()["data"]
     providers = {row["provider"]: row for row in rows}
-    expected = {"chutes": "Amazon-FMR/Ergo-TEE", "io-net": "Amazon-FMR/Ergo", "maple": "ergo"}
-    for provider, upstream in expected.items():
-        # A route the refresh holds on its own (tests/provider_holds.py) is out
-        # of the catalog until the refresh lifts it.
-        if committed_route_taken_down(f"{MODEL}@{provider}/prepaid"):
-            assert provider not in providers
-            continue
-        assert providers[provider]["upstream_id"] == upstream
-    if "maple" in providers:
-        assert providers["maple"]["supported_parameters"] == ["tools", "tool_choice", "max_tokens"]
+    assert providers["chutes"]["upstream_id"] == "Amazon-FMR/Ergo-TEE"
+    assert providers["io-net"]["upstream_id"] == "Amazon-FMR/Ergo"
+    assert providers["maple"]["upstream_id"] == "ergo"
+    assert providers["maple"]["supported_parameters"] == ["tools", "tool_choice", "max_tokens"]
     assert all(row["endpoint_id"].startswith(MODEL + "@") for row in rows)
 
 
 @pytest.mark.parametrize("suffix", ["io-net/prepaid", "chutes/prepaid", "chutes/byok"])
-def test_existing_ergo_hold_keeps_its_identity_and_frozen_quote(suffix: str) -> None:
+def test_existing_ergo_hold_keeps_its_identity_and_frozen_quote(
+    suffix: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # A settlement rule for the committed route, whether or not the hourly
+    # refresh holds it this hour (tests/pinned_manifests.serve_committed_route).
+    serve_committed_route(monkeypatch, tmp_path, f"{MODEL}@{suffix}")
     new = endpoint_for_id(f"{MODEL}@{suffix}")
-    if committed_route_taken_down(f"{MODEL}@{suffix}"):
-        # The refresh holds the route on its own (tests/provider_holds.py).
-        assert new is None
-        return
     assert new is not None
     old_id = f"{ALIAS}@{suffix}"
     assert endpoint_for_id(old_id) is None
