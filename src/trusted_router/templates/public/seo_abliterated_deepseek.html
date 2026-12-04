@@ -1,4 +1,5 @@
 {% extends "public/_base.html" %}
+{% block head_extra %}<link rel="stylesheet" href="/static/quickstart.css?v={{ static_version|default('local') }}">{% endblock %}
 {% block body %}
 <section class="marketing-split" aria-label="Abliterated DeepSeek API">
   <div class="marketing-copy">
@@ -39,11 +40,72 @@
 </section>
 <section class="panel" aria-label="DeepSeek versions and API setup"><div class="panel-head"><h2>Uncensored DeepSeek, DeepSeek R1 or DeepSeek V3?</h2></div><div class="panel-body">
 <p>A version name matters. Searches for “DeepSeek R1 uncensored,” “DeepSeek V3 uncensored” and “DeepSeek V4.1 uncensored” can refer to different checkpoints. This page covers dealignai's <strong>DeepSeek V4.1 Flash 1017</strong> modification. Do not substitute it for R1 or V3 when reproducing an evaluation or integrating an application that needs those weights.</p>
-<p>Use the exact model ID and inspect the publisher's model card. The <a href="/uncensored-ai-models">uncensored AI model comparison guide</a> helps separate model identity from provider privacy. To build with this checkpoint, follow the <a href="/uncensored-deepseek-api">uncensored DeepSeek API setup guide</a> for Python and JavaScript.</p>
+<p>Use the exact model ID and inspect the publisher's model card. The <a href="/uncensored-ai-models">uncensored AI model comparison guide</a> helps separate model identity from provider privacy. To build with this checkpoint, copy the <a href="#sdk-examples">Python or JavaScript example</a> below.</p>
 <h3>Can I use uncensored DeepSeek for coding and security analysis?</h3>
 <p>Evaluate it on code explanations, defensive reviews and incident-analysis tasks that matter to your team. Compare the modified checkpoint with stock DeepSeek using the same evidence and score factual errors separately from refusals. For this Maple route, your application supplies text and handles subsequent actions; tool calling is not currently advertised.</p>
 </div></section>
 {% include "public/_maple_api.html" %}
+<section class="panel" id="sdk-examples" aria-labelledby="sdk-examples-heading">
+  <div class="panel-head"><h2 id="sdk-examples-heading">Uncensored DeepSeek API in Python and JavaScript</h2></div>
+  <div class="panel-body">
+    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require Confidential and turn off fallback to other providers. Keep the API key on your server.</p>
+    <div class="md-code" data-md-code data-md-first="python">
+      <div class="md-code-head tr-code-head">
+        <div class="md-tabs" role="tablist" aria-label="Language">
+          <button type="button" role="tab" id="sdk-tab-python" aria-controls="python" aria-selected="true" data-md-tab="python">Python</button>
+          <button type="button" role="tab" id="sdk-tab-javascript" aria-controls="javascript" aria-selected="false" tabindex="-1" data-md-tab="javascript">JavaScript</button>
+        </div>
+        <span class="tr-code-tools"><button class="md-copy tr-code-copy" type="button" aria-label="Copy the code" title="Copy" data-md-copy hidden></button></span>
+      </div>
+      <div class="md-code-body">
+        <div class="md-code-panel" role="tabpanel" id="python" aria-labelledby="sdk-tab-python" data-md-panel="python">
+          <div class="tr-code-body"><pre><code>import os
+from openai import OpenAI
+
+client = OpenAI(
+    api_key=os.environ["TRUSTEDROUTER_API_KEY"],
+    base_url="{{ api_base_url }}",
+)
+response = client.chat.completions.create(
+    model="dealignai/deepseek-v4.1-flash-1017-uncensored",
+    messages=[{"role": "user", "content": "Explain a binary search in three sentences."}],
+    max_tokens=512,
+    extra_body={"provider": {
+        "only": ["maple"],
+        "allow_fallbacks": False,
+        "min_privacy": "confidential",
+    }},
+)
+print(response.choices[0].message.content)</code></pre></div>
+        </div>
+        <div class="md-code-panel" role="tabpanel" id="javascript" aria-labelledby="sdk-tab-javascript" data-md-panel="javascript" data-md-inactive>
+          <div class="tr-code-body"><pre><code>const response = await fetch("{{ api_base_url }}/chat/completions", {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${process.env.TRUSTEDROUTER_API_KEY}`,
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({
+    model: "dealignai/deepseek-v4.1-flash-1017-uncensored",
+    messages: [{role: "user", content: "Explain a binary search in three sentences."}],
+    max_tokens: 512,
+    provider: {
+      only: ["maple"],
+      allow_fallbacks: false,
+      min_privacy: "confidential",
+    },
+  }),
+});
+if (!response.ok) throw new Error(`Inference failed: ${response.status}`);
+const result = await response.json();
+console.log(result.choices[0].message.content);</code></pre></div>
+        </div>
+      </div>
+      <span class="md-copy-status tr-code-status" data-md-copy-status role="status" aria-live="polite" aria-atomic="true"></span>
+    </div>
+    <p>If a request fails, check the exact model ID, your API key, your Credits balance and the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>. A request that requires Confidential fails when the qualified route is unavailable.</p>
+  </div>
+</section>
 <section class="panel" aria-label="Abliterated DeepSeek for cyberdefense">
   <div class="panel-head"><h2>Uncensored DeepSeek for SOC triage and incident response</h2></div>
   <div class="panel-body">
@@ -80,3 +142,4 @@
   <div class="marketing-card"><span class="card-label">Explore</span><h3>More than one flavor of open AI</h3><p>Browse <a href="/providers/abliteration">Abliteration's separate model family</a>, <a href="/providers/abliterate">Abliterate's routes</a>, or <a href="/us-ai-models">open weights from US labs</a>. Similar names do not mean the same publisher, base model or privacy policy.</p></div>
 </section>
 {% endblock %}
+{% block body_scripts %}<script defer src="/static/quickstart.js?v={{ static_version|default('local') }}"></script>{% endblock %}

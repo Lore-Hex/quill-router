@@ -2249,6 +2249,14 @@
   display: none;
 }
 
+/* Phones: a long model ID wraps instead of making the page wider than the screen. */
+@media (max-width: 640px) {
+  :root main.guide-page > section :is(p, li) > code {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+}
+
 /* Live catalog evidence: heading with its note underneath (not a tall note
    beside it), one stats row sized to its cells, room around the caption,
    and the same gap above it as every other section, without loose rules. */

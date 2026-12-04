@@ -137,7 +137,8 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
                           ("/gpt-vs-gemini", "seo_gpt_vs_gemini"),
                           ("/gemini-vs-claude", "seo_gemini_vs_claude"),
                           ("/best-llm-for-coding", "seo_best_llm_for_coding"),
-                          ("/coding-agent-api-keys", "seo_coding_agent_api_keys")):
+                          ("/coding-agent-api-keys", "seo_coding_agent_api_keys"),
+                          ("/uncensored-ai-models", "seo_uncensored_ai_models")):
         for path in (base, base + "/"):
             docs_route = [path, ["GET", "HEAD"],
                           f"register_public_routes.<locals>.{handler}"]
