@@ -1664,7 +1664,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/deepseek-harness": PublicPage(
         template="public/deepseek_harness_docs.html",
         title="DeepSeek Harness with TrustedRouter: setup and models",
-        description="Add TrustedRouter to DeepSeek Harness as a custom model API and run DeepSeek V4.1 Flash on confidential GPUs with trustedrouter/trusted.",
+        description="Add TrustedRouter to DeepSeek Harness as a custom model API and keep prompts on confidential GPUs with trustedrouter/trusted.",
         faq_items=(
             ("How do I use TrustedRouter in DeepSeek Harness?",
              "Open Settings, Models, Add model provider, and choose Custom model API. Enter the "
@@ -5830,7 +5830,7 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [DeepSeek in OpenCode](https://{domain}/docs/opencode-deepseek): "
         "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
         f"- [DeepSeek Harness with TrustedRouter](https://{domain}/docs/deepseek-harness): "
-        "custom model API setup, config file, and trustedrouter/trusted for confidential DeepSeek.",
+        "custom model API setup, config file, and trustedrouter/trusted for confidential open models.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",
