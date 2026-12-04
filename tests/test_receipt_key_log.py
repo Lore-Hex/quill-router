@@ -205,21 +205,36 @@ def _one_target(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+def _dns(
+    monkeypatch: pytest.MonkeyPatch,
+    records: dict[str, list[str]],
+) -> list[str]:
+    """Answer A lookups from ``records``; any other name fails as DNS does.
+
+    Returns the names looked up, in order.
+    """
+    looked_up: list[str] = []
+
+    def getaddrinfo(host: str, *_args, **_kwargs):
+        looked_up.append(host)
+        if host not in records:
+            raise collector.socket.gaierror(8, "nodename nor servname provided, or not known")
+        return [(2, 1, 6, "", (address, 443)) for address in records[host]]
+
+    monkeypatch.setattr(collector.socket, "getaddrinfo", getaddrinfo)
+    return looked_up
+
+
 def test_discovery_resolves_canonical_and_regional_a_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    addresses = {
-        "api.example": ["192.0.2.1", "192.0.2.2"],
-        "regional-endpoint.example": ["198.51.100.7"],
-    }
-
-    def getaddrinfo(host: str, *_args, **_kwargs):
-        return [
-            (2, 1, 6, "", (address, 443))
-            for address in addresses[host]
-        ]
-
-    monkeypatch.setattr(collector.socket, "getaddrinfo", getaddrinfo)
+    _dns(
+        monkeypatch,
+        {
+            "api.example": ["192.0.2.1", "192.0.2.2"],
+            "regional-endpoint.example": ["198.51.100.7"],
+        },
+    )
     settings = Settings(
         environment="test",
         api_base_url="https://api.example/v1",
@@ -233,6 +248,208 @@ def test_discovery_resolves_canonical_and_regional_a_records(
         collector.ReceiptKeyTarget("api.example", "192.0.2.1"),
         collector.ReceiptKeyTarget("api.example", "192.0.2.2"),
     ]
+
+
+# The GCP gateways' per-region names, as quill-cloud-proxy's DNS reconciler
+# publishes them (regional_host there: api-<region>.quillrouter.com), each
+# holding its own region's attested VMs in every balancer setting. Addresses
+# are documentation ranges; BALANCER stands for the load balancer's address.
+REGIONAL_RECORDS = {
+    "api-us-central1.quillrouter.com": ["192.0.2.11", "192.0.2.12"],
+    "api-us-east4.quillrouter.com": ["192.0.2.21", "192.0.2.22"],
+    "api-europe-west4.quillrouter.com": ["192.0.2.31", "192.0.2.32"],
+    "api-us-west1.quillrouter.com": ["192.0.2.41", "192.0.2.42"],
+}
+FLEET = sorted(address for addresses in REGIONAL_RECORDS.values() for address in addresses)
+BALANCER = "203.0.113.80"
+# A rollout of europe-west4: the region is drained from the canonical name, and
+# its own name lists the replacements the rollout's gates test by address.
+EU_REPLACEMENTS = ["192.0.2.33", "192.0.2.34"]
+DRAINED_EU = {**REGIONAL_RECORDS, "api-europe-west4.quillrouter.com": EU_REPLACEMENTS}
+SERVING_OUTSIDE_EU = [address for address in FLEET if not address.startswith("192.0.2.3")]
+
+
+def _canonical_targets(addresses: list[str]) -> list[collector.ReceiptKeyTarget]:
+    return sorted(collector.ReceiptKeyTarget("api.example", address) for address in addresses)
+
+
+def _gcp_settings(**overrides: object) -> Settings:
+    return Settings(environment="test", api_base_url="https://api.example/v1", **overrides)
+
+
+def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
+    assert collector.regional_gateway_hosts(_gcp_settings()) == list(REGIONAL_RECORDS)
+    # A standalone deployment has none, whatever its regions are called.
+    assert collector.regional_gateway_hosts(
+        _gcp_settings(synthetic_regional_probes_enabled=False)
+    ) == []
+    assert collector.regional_gateway_hosts(
+        _gcp_settings(regions="eu-west-3", primary_region="eu-west-3")
+    ) == []
+
+
+@pytest.mark.parametrize(
+    ("canonical", "regional"),
+    [
+        (FLEET, REGIONAL_RECORDS),
+        (SERVING_OUTSIDE_EU, DRAINED_EU),
+        ([*FLEET, BALANCER], REGIONAL_RECORDS),
+        ([*SERVING_OUTSIDE_EU, BALANCER], DRAINED_EU),
+    ],
+    ids=["off", "off-rollout-drains-a-region", "mixed", "mixed-rollout-drains-a-region"],
+)
+def test_vm_addresses_under_the_canonical_name_keep_todays_targets(
+    monkeypatch: pytest.MonkeyPatch,
+    canonical: list[str],
+    regional: dict[str, list[str]],
+) -> None:
+    # The balancer settings `off` and `mixed`: the canonical name holds VM
+    # addresses. Today's targets are the canonical name's addresses (under
+    # `mixed` the balancer's among them), which is also what a deployment
+    # without regional names gets. A drained region's replacements, which only
+    # its own name lists, are not added: the canonical name still enumerates
+    # what its clients reach.
+    looked_up = _dns(monkeypatch, {"api.example": canonical, **regional})
+
+    targets = collector.discover_receipt_key_targets(_gcp_settings())
+
+    assert targets == _canonical_targets(canonical)
+    assert looked_up == ["api.example", *REGIONAL_RECORDS]
+    assert targets == collector.discover_receipt_key_targets(
+        _gcp_settings(synthetic_regional_probes_enabled=False)
+    )
+
+
+@pytest.mark.parametrize(
+    ("regional", "expected"),
+    [
+        (REGIONAL_RECORDS, [BALANCER, *FLEET]),
+        (DRAINED_EU, [BALANCER, *SERVING_OUTSIDE_EU, *EU_REPLACEMENTS]),
+    ],
+    ids=["only", "only-rollout-drains-a-region"],
+)
+def test_a_canonical_name_of_one_balancer_address_adds_the_regional_names(
+    monkeypatch: pytest.MonkeyPatch,
+    regional: dict[str, list[str]],
+    expected: list[str],
+) -> None:
+    # Under `only` the canonical name is the balancer's one address, and a run
+    # through it alone would reach one VM. Every VM a regional name lists is a
+    # target of its own, under the canonical name as SNI and Host. The
+    # balancer's address stays a target, as it is today under `mixed`.
+    _dns(monkeypatch, {"api.example": [BALANCER], **regional})
+
+    targets = collector.discover_receipt_key_targets(_gcp_settings())
+
+    assert targets == _canonical_targets(expected)
+
+
+def test_a_cold_regional_name_does_not_hide_the_balancer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A region's name starts life as a CNAME to the canonical name, so it
+    # resolves to whatever the canonical name holds: here the balancer.
+    records = {
+        **REGIONAL_RECORDS,
+        "api-us-west1.quillrouter.com": [BALANCER],
+        "api.example": [BALANCER],
+    }
+    _dns(monkeypatch, records)
+
+    targets = collector.discover_receipt_key_targets(_gcp_settings())
+
+    assert targets == _canonical_targets([BALANCER, *FLEET[:6]])
+
+
+def test_a_failed_regional_lookup_is_a_warning_as_a_failed_canonical_one_is(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    without_eu = dict(REGIONAL_RECORDS)
+    del without_eu["api-europe-west4.quillrouter.com"]
+
+    # `off`: the targets are today's, the canonical name's, with one regional
+    # lookup failing or all of them.
+    _dns(monkeypatch, {"api.example": FLEET, **without_eu})
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(FLEET)
+    assert "receipt_key_dns_failed host=api.example endpoint=api-europe-west4.quillrouter.com" in caplog.text
+    _dns(monkeypatch, {"api.example": FLEET})
+    assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(FLEET)
+
+    # `only`: that region's VMs are not reached in this run; the others are.
+    _dns(monkeypatch, {"api.example": [BALANCER], **without_eu})
+    assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(
+        [BALANCER, *SERVING_OUTSIDE_EU]
+    )
+
+
+def test_a_deployment_without_regional_names_looks_none_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    looked_up = _dns(monkeypatch, {"api.example": [BALANCER], **REGIONAL_RECORDS})
+
+    targets = collector.discover_receipt_key_targets(
+        _gcp_settings(synthetic_regional_probes_enabled=False)
+    )
+
+    assert targets == _canonical_targets([BALANCER])
+    assert looked_up == ["api.example"]
+
+
+def test_the_regional_names_are_added_only_when_no_canonical_address_is_a_vm() -> None:
+    regional = [set(addresses) for addresses in REGIONAL_RECORDS.values()]
+    holds_no_vm = collector.canonical_name_holds_no_vm_address
+    assert holds_no_vm(set(FLEET), regional) is False
+    assert holds_no_vm(set(SERVING_OUTSIDE_EU), regional) is False
+    assert holds_no_vm({BALANCER, *FLEET}, regional) is False
+    # A VM its region's name does not list yet, beside ones it does.
+    assert holds_no_vm({"192.0.2.13", *FLEET}, regional) is False
+    assert holds_no_vm({BALANCER}, regional) is True
+    # A name listing every canonical address is no evidence either way.
+    assert holds_no_vm({BALANCER}, [*regional, {BALANCER}]) is True
+    assert holds_no_vm(set(FLEET), [set(FLEET)]) is True
+    # Nothing resolved for the canonical name: nothing to add to, as today.
+    assert holds_no_vm(set(), regional) is False
+
+
+def test_collection_through_the_balancer_records_each_vm_once_and_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _dns(monkeypatch, {"api.example": [BALANCER], **REGIONAL_RECORDS})
+    payloads = {address: _gcp_payload(_jwk(address.encode())) for address in FLEET}
+    # Through the balancer the run reaches one VM, whichever it chooses.
+    payloads[BALANCER] = payloads[FLEET[3]]
+    unreachable: set[str] = set()
+
+    def fetch(target: collector.ReceiptKeyTarget, *, verify_tls: bool) -> dict[str, object]:
+        assert target.host == "api.example"
+        if target.connect_ip in unreachable:
+            raise collector.httpx.ConnectError("connection refused")
+        return payloads[target.connect_ip]
+
+    monkeypatch.setattr(collector, "_fetch_receipt_key", fetch)
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+    store = InMemoryStore()
+
+    result = collector.collect_receipt_keys(_gcp_settings(), store=store)
+
+    assert result["discovered"] == len(FLEET) + 1
+    assert result["errors"] == 0
+    # One document per VM: the balancer's answer is a VM's own key again.
+    assert result["appended"] == len(FLEET)
+    assert result["refreshed"] == 1
+    assert sorted(row.kid for row in store.list_receipt_keys()) == sorted(
+        _kid(_jwk(address.encode())) for address in FLEET
+    )
+
+    # A VM that only a regional name reaches fails closed like any target.
+    unreachable.add(FLEET[0])
+    failing = InMemoryStore()
+    result = collector.collect_receipt_keys(_gcp_settings(), store=failing)
+    assert result["errors"] == 1
+    assert _kid(_jwk(FLEET[0].encode())) not in {row.kid for row in failing.list_receipt_keys()}
+    assert len(failing.list_receipt_keys()) == len(FLEET) - 1
 
 
 def test_instance_fetch_connects_by_ip_with_gateway_sni_and_host(

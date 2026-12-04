@@ -35,7 +35,11 @@ treat `verified=false` as hardware-anchored trust.
 
 The scheduled internal collector resolves every configured gateway endpoint to
 its A records, connects to each IP with the gateway hostname as TLS SNI and
-`Host`, and reads `/receipt-key`. Cloud Scheduler invokes
+`Host`, and reads `/receipt-key`. On GCP it also resolves the per-region
+gateway names; when the canonical name holds no address they list (the
+gateway load balancer's address alone, docs/design/gateway-load-balancer.md),
+their addresses are collected too, so every gateway VM is still read on each
+pass. Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
 token; successful passes record the `job:receipt-key-collector` heartbeat. A
 malformed `kid`, absent key commitment, or failed GCP chain check is skipped.

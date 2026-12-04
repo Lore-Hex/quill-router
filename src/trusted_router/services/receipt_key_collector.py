@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from trusted_router.config import Settings, parse_gateway_region_targets
+from trusted_router.enclave_regions import ENCLAVE_REGIONS
 from trusted_router.receipt_keys import (
     GCP_ATTESTATION_KIND,
     attestation_commits_to_jwk,
@@ -24,6 +25,7 @@ from trusted_router.receipt_keys import (
     receipt_kid,
     verify_gcp_attestation_chain,
 )
+from trusted_router.regions import configured_regions
 from trusted_router.storage import STORE
 from trusted_router.storage_models import ReceiptKey, iso_now
 from trusted_router.store_protocol import Store
@@ -61,28 +63,106 @@ def _ipv4_addresses(host: str) -> list[str]:
     return sorted(addresses)
 
 
+def _resolve(public_host: str, resolve_host: str) -> list[str]:
+    """A name's IPv4 addresses. A failed lookup is a warning and no address."""
+
+    try:
+        return _ipv4_addresses(resolve_host)
+    except OSError as exc:
+        logger.warning(
+            "receipt_key_dns_failed host=%s endpoint=%s error=%s",
+            public_host,
+            resolve_host,
+            exc,
+        )
+        return []
+
+
+def regional_gateway_hosts(settings: Settings) -> list[str]:
+    """The GCP gateways' per-region names, one per enclave region.
+
+    quill-cloud-proxy's DNS reconciler publishes each of these as the attested
+    VMs of its own region, in every setting of the gateway load balancer
+    (docs/design/gateway-load-balancer.md, step 3): the rollout's gates and the
+    regional monitors need VM addresses there. A standalone deployment has no
+    such names; TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false says so, as it does
+    for the synthetic probes that derive the same names.
+    """
+
+    if not settings.synthetic_regional_probes_enabled:
+        return []
+    return [
+        settings.regional_api_hostname_template.format(region=region)
+        for region in configured_regions(settings)
+        if region in ENCLAVE_REGIONS
+    ]
+
+
+def canonical_name_holds_no_vm_address(
+    canonical: set[str],
+    regional: list[set[str]],
+) -> bool:
+    """Whether the canonical name resolves, and to no address a region lists.
+
+    While the canonical name holds VM addresses (the balancer setting `off`,
+    or `mixed`, which publishes the balancer's address beside them), its
+    region's own name lists each of them, and the canonical name enumerates
+    what its clients reach: the collector's targets stay what they always
+    were. Under `only` it holds the balancer's address alone, which no region
+    lists, and a run through it would reach one VM per run. Only then are the
+    regional names added.
+
+    A regional name that lists every canonical address is no evidence: a cold
+    region's name is a CNAME to the canonical name, and resolves to the
+    balancer's address too. Wrong the other way (a single-region deployment,
+    or every regional lookup failing), the regional names are added for
+    nothing, which adds no address they do not list.
+    """
+
+    listed: set[str] = set()
+    for addresses in regional:
+        if not canonical <= addresses:
+            listed |= addresses
+    return bool(canonical) and canonical.isdisjoint(listed)
+
+
 def discover_receipt_key_targets(settings: Settings) -> list[ReceiptKeyTarget]:
-    """Resolve every configured gateway endpoint into one target per A record."""
+    """Resolve the gateway endpoints into one target per A record.
+
+    The canonical name and every configured region target, as always. The GCP
+    per-region names are added when the canonical name holds the gateway load
+    balancer's address alone (canonical_name_holds_no_vm_address). Their
+    targets carry the canonical name as SNI and Host, as a canonical target
+    does, so an address both resolve to is one target. The balancer's address
+    stays a target: the key it returns is one VM's, reached twice, and one
+    document in the log, whose identity is (kid, att_sha256).
+    """
 
     canonical_host = urlsplit(settings.api_base_url).hostname
     if not canonical_host:
         raise ValueError("TR_API_BASE_URL has no hostname")
-    endpoint_names: list[tuple[str, str]] = [(canonical_host, canonical_host)]
+    canonical = _resolve(canonical_host, canonical_host)
+    targets: set[ReceiptKeyTarget] = {
+        ReceiptKeyTarget(host=canonical_host, connect_ip=address) for address in canonical
+    }
     for entry in parse_gateway_region_targets(settings.synthetic_gateway_region_targets):
-        endpoint_names.append((entry.public_host or canonical_host, entry.connect_host))
+        public_host = entry.public_host or canonical_host
+        for address in _resolve(public_host, entry.connect_host):
+            targets.add(ReceiptKeyTarget(host=public_host, connect_ip=address))
 
-    targets: set[ReceiptKeyTarget] = set()
-    for public_host, resolve_host in endpoint_names:
-        try:
-            for address in _ipv4_addresses(resolve_host):
-                targets.add(ReceiptKeyTarget(host=public_host, connect_ip=address))
-        except OSError as exc:
-            logger.warning(
-                "receipt_key_dns_failed host=%s endpoint=%s error=%s",
-                public_host,
-                resolve_host,
-                exc,
-            )
+    regional = [
+        set(_resolve(canonical_host, regional_host))
+        for regional_host in regional_gateway_hosts(settings)
+    ]
+    if canonical_name_holds_no_vm_address(set(canonical), regional):
+        logger.info(
+            "receipt_key_regional_names_added host=%s names=%d",
+            canonical_host,
+            len(regional),
+        )
+        for addresses in regional:
+            for address in addresses:
+                targets.add(ReceiptKeyTarget(host=canonical_host, connect_ip=address))
     ordered = sorted(targets)
     if len(ordered) > RECEIPT_KEY_MAX_TARGETS:
         logger.error(
