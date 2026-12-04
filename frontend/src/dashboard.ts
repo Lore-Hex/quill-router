@@ -309,8 +309,6 @@ const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?
 // visitor to click.
 const HUMAN_CHECK_WAIT_MS = 10_000;
 const HUMAN_CHECK_INTERACTIVE_WAIT_MS = 120_000;
-// A challenge this close to expiring after the check is replaced before signing.
-const CHALLENGE_REFRESH_MARGIN_MS = 60_000;
 let turnstileLoad: Promise<TurnstileApi | null> | null = null;
 let pendingHumanCheck: Promise<string> | null = null;
 
@@ -442,7 +440,7 @@ async function startMetaMaskSignin(): Promise<void> {
   const noteRefusal = (message: string): void => {
     refusal = message;
   };
-  let challenge = await postJSON<ChallengeResponse>(
+  const challenge = await postJSON<ChallengeResponse>(
     "/v1/auth/wallet/challenge",
     { address },
     noteRefusal,
@@ -453,16 +451,9 @@ async function startMetaMaskSignin(): Promise<void> {
   }
   // Before the signature, so any click the check needs comes first. The
   // server reads the token only if this sign-in creates an account.
-  const humanCheck = challenge.data.human_check;
-  const turnstileToken = await humanCheckToken(humanCheck);
-  // A long check can outlast the challenge: ask for a fresh one to sign.
-  if (humanCheck && Date.parse(challenge.data.expires_at) - Date.now() < CHALLENGE_REFRESH_MARGIN_MS) {
-    challenge = await postJSON<ChallengeResponse>("/v1/auth/wallet/challenge", { address }, noteRefusal);
-    if (!challenge?.data?.message) {
-      setSigninError(refusal || "Unable to start sign-in. Please try again.");
-      return;
-    }
-  }
+  // (The server reuses an unexpired challenge, so a check that outlasts it
+  // fails verify; the next click then gets a fresh challenge.)
+  const turnstileToken = await humanCheckToken(challenge.data.human_check);
 
   let signature: string;
   try {

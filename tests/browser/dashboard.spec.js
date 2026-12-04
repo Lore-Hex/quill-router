@@ -157,7 +157,7 @@ test("wallet sign-in completes without email gate", async ({ page }) => {
 // challenge with the human check the control service sends under "enforce",
 // and stub Cloudflare's script: nothing reaches Cloudflare. A turnstileScript
 // of null blocks the script; "stall" never answers.
-async function walletWithHumanCheck(page, address, turnstileScript, firstExpiresAt = "2099-01-01T00:00:00Z") {
+async function walletWithHumanCheck(page, address, turnstileScript) {
   await page.addInitScript((walletAddress) => {
     window.ethereum = {
       request: async ({ method }) => {
@@ -177,15 +177,14 @@ async function walletWithHumanCheck(page, address, turnstileScript, firstExpires
   const challengeBodies = [];
   await page.route("**/v1/auth/wallet/challenge", async (route) => {
     challengeBodies.push(route.request().postDataJSON());
-    const first = challengeBodies.length === 1;
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({
         data: {
-          message: first ? "trustedrouter.com wants you to sign in" : "trustedrouter.com wants you to sign in again",
-          nonce: first ? "wallet-nonce" : "fresh-nonce",
-          expires_at: first ? firstExpiresAt : "2099-01-01T00:00:00Z",
+          message: "trustedrouter.com wants you to sign in",
+          nonce: "wallet-nonce",
+          expires_at: "2099-01-01T00:00:00Z",
           human_check: { sitekey: "test-site-key", action: "wallet-signup" },
         },
       }),
@@ -257,24 +256,6 @@ test("a failed Turnstile check sends no token", async ({ page }) => {
 
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(seen.verifyBodies).toEqual([{ address, signature: "0xsigned", nonce: "wallet-nonce" }]);
-});
-
-test("a challenge that nearly expired during the check is replaced before signing", async ({ page }) => {
-  const address = "0x7777777777777777777777777777777777777777";
-  const fakeTurnstile = `
-    window.turnstile = {
-      render(box, options) { setTimeout(() => options.callback("test-turnstile-token"), 0); return "widget-3"; },
-      remove() {},
-    };`;
-  const soon = new Date(Date.now() + 30_000).toISOString();
-  const seen = await walletWithHumanCheck(page, address, fakeTurnstile, soon);
-  await page.getByRole("button", { name: /MetaMask/ }).click();
-
-  await expect(page).toHaveURL(/\/signed-in$/);
-  expect(seen.challengeBodies).toEqual([{ address }, { address }]);
-  expect(seen.verifyBodies).toEqual([
-    { address, signature: "0xsigned", nonce: "fresh-nonce", turnstile_token: "test-turnstile-token" },
-  ]);
 });
 
 test("a stalled Turnstile script holds a sign-in for at most ten seconds", async ({ page }) => {
