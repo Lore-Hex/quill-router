@@ -206,6 +206,82 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
   return { scriptLoads, challengeBodies, verifyBodies };
 }
 
+// Only the MetaMask route may touch Cloudflare. With the wallet check on (every
+// challenge asks for one), a visitor who browses, opens sign-in from the header
+// and from a sign-up call to action, switches modes both ways, hovers, tabs to
+// or focuses the MetaMask button, and picks Google or GitHub loads no Turnstile
+// script, renders no widget, gets no element
+// pointing at Cloudflare and sends nothing there, even after each page's timers
+// have run for a minute. Clicking MetaMask is the one thing that loads it, which
+// also proves the counter below would have seen a load.
+test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
+  // Many pages and a minute of timers per step: give it room on a busy machine.
+  test.setTimeout(90_000);
+  const address = "0x7777777777777777777777777777777777777777";
+  const fakeTurnstile = `
+    window.turnstile = {
+      render(container, options) { setTimeout(() => options.callback("test-turnstile-token"), 0); return "widget-7"; },
+      remove() {},
+    };`;
+  // Real time keeps flowing; runFor() below also jumps each page's timers ahead.
+  await page.clock.install();
+  const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
+  for (const provider of ["google", "github"]) {
+    await page.route(`**/auth/${provider}/login**`, async (route) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: `<main><h1>${provider} sign-in</h1></main>` });
+    });
+  }
+  const metamask = page.getByRole("button", { name: /MetaMask/ });
+  const untouched = async (where) => {
+    await page.clock.runFor(60_000);
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      turnstile: typeof window.turnstile,
+      elements: document.querySelectorAll('[src*="challenges.cloudflare.com"], [href*="challenges.cloudflare.com"]').length,
+    }));
+    expect(state, where).toEqual({ turnstile: "undefined", elements: 0 });
+    expect(seen.scriptLoads, where).toEqual([]);
+    expect(seen.challengeBodies, where).toEqual([]);
+  };
+
+  await expect(metamask).toBeVisible();
+  await untouched("/?reason=signin");
+  for (const path of ["/models", "/trust", "/docs"]) {
+    await page.goto(path);
+    await untouched(path);
+  }
+  await page.goto("/");
+  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await expect(metamask).toBeVisible();
+  await page.getByRole("button", { name: "Create an account" }).click();
+  await page.locator('[data-switch-mode="signin"]').click();
+  await metamask.hover();
+  await metamask.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
+  await expect(page.locator("#signinHumanCheck")).toBeHidden();
+  await untouched("header sign-in, mode switches, MetaMask hover, focus and Tab");
+  // The sign-up calls to action ("Start building") open the dialog in sign-up mode.
+  await page.goto("/");
+  await page.locator('#top [data-action="open-signin"][data-signin-mode="signup"]').first().click();
+  await expect(metamask).toBeVisible();
+  await untouched("sign-up call to action");
+  for (const provider of ["google", "github"]) {
+    await page.goto("/?reason=signin");
+    await page.locator(`a[data-provider="${provider}"]`).click();
+    await expect(page.getByRole("heading", { name: `${provider} sign-in` })).toBeVisible();
+    await untouched(`${provider} sign-in`);
+  }
+
+  await page.goto("/?reason=signin");
+  await metamask.click();
+  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
+  await page.clock.runFor(1_000);
+  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
+  expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
+  expect(seen.challengeBodies).toEqual([{ address }]);
+});
+
 test("wallet sign-in sends a Turnstile token when the button asks for one", async ({ page }) => {
   const address = "0x3333333333333333333333333333333333333333";
   const fakeTurnstile = `
