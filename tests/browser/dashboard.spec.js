@@ -207,13 +207,16 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
 }
 
 // Only the MetaMask route may touch Cloudflare. With the wallet check on (every
-// challenge asks for one), a visitor who browses, opens sign-in in every way,
-// switches to sign-up, hovers or focuses the MetaMask button, and picks Google
-// or GitHub loads no Turnstile script, renders no widget, gets no element
+// challenge asks for one), a visitor who browses, opens sign-in from the header
+// and from a sign-up call to action, switches modes both ways, hovers, tabs to
+// or focuses the MetaMask button, and picks Google or GitHub loads no Turnstile
+// script, renders no widget, gets no element
 // pointing at Cloudflare and sends nothing there, even after each page's timers
 // have run for a minute. Clicking MetaMask is the one thing that loads it, which
 // also proves the counter below would have seen a load.
 test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
+  // Many pages and a minute of timers per step: give it room on a busy machine.
+  test.setTimeout(90_000);
   const address = "0x7777777777777777777777777777777777777777";
   const fakeTurnstile = `
     window.turnstile = {
@@ -251,10 +254,18 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
   await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
   await expect(metamask).toBeVisible();
   await page.getByRole("button", { name: "Create an account" }).click();
+  await page.locator('[data-switch-mode="signin"]').click();
   await metamask.hover();
   await metamask.focus();
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Shift+Tab");
   await expect(page.locator("#signinHumanCheck")).toBeHidden();
-  await untouched("header sign-in, sign-up switch, MetaMask hover and focus");
+  await untouched("header sign-in, mode switches, MetaMask hover, focus and Tab");
+  // The sign-up calls to action ("Start building") open the dialog in sign-up mode.
+  await page.goto("/");
+  await page.locator('#top [data-action="open-signin"][data-signin-mode="signup"]').first().click();
+  await expect(metamask).toBeVisible();
+  await untouched("sign-up call to action");
   for (const provider of ["google", "github"]) {
     await page.goto("/?reason=signin");
     await page.locator(`a[data-provider="${provider}"]`).click();
@@ -264,9 +275,9 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
 
   await page.goto("/?reason=signin");
   await metamask.click();
-  await expect.poll(() => seen.scriptLoads.length).toBe(1);
+  await expect.poll(() => seen.scriptLoads.length, { timeout: 15_000 }).toBe(1);
   await page.clock.runFor(1_000);
-  await expect(page).toHaveURL(/\/signed-in$/);
+  await expect(page).toHaveURL(/\/signed-in$/, { timeout: 15_000 });
   expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
   expect(seen.challengeBodies).toEqual([{ address }]);
 });
