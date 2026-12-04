@@ -124,11 +124,32 @@ bash scripts/deploy/set_new_signups.sh disable
 bash scripts/deploy/set_new_signups.sh enable
 ```
 
-The command preflights every region as a `control` service, creates a
-no-traffic revision, explicitly moves 100% traffic to it, and verifies the
-value on the serving revision. Normal rollouts read and preserve that live
-value, so deploying code cannot accidentally reopen registration. AWS/Azure
-observer deployments pin signups off and do not register account routes.
+The command preflights every region as the signup authority (a `control`
+service, or the `combined` service while `TR_ALLOW_DEPLOYED_COMBINED_SURFACE`
+is on), creates a no-traffic revision, explicitly moves 100% traffic to it, and
+verifies the value on the serving revision. Normal rollouts read and preserve
+that live value, so deploying code cannot accidentally reopen registration.
+AWS/Azure observer deployments pin signups off and do not register account
+routes.
+
+Because `gcloud run services update` builds from the service template, the
+command refuses when a region's template differs from its serving revision
+(a deploy is staged, running, or was rejected): promoting that template would
+ship the deploy's image to 100% with no canary. It also checks every staged
+revision against the serving one before moving traffic. Let the deploy finish,
+or roll forward, then rerun.
+
+It changes revisions and traffic only under the production deploy lease, so it
+cannot race a rollout (which copies the live value when it starts). If a
+control-plane deploy holds or is queued for the lease, the command changes
+nothing and says so. Then wait for the deploy, rerun with
+`TR_DEPLOY_WAIT_SECONDS=<seconds>` to queue behind it, or, in an emergency,
+cancel the running deploy and any queued deploy runs (a waiting deploy takes
+the lease first), recover the lease
+(`gh workflow run infra-apply.yml -f operation=recover -f cloud=gcp
+-f operation_id=<lease op id> -f confirmation=APPLY`), and rerun. A failure
+before the first revision is created releases the lease normally; a failure
+after it leaves the lease blocked for recovery, as a failed deploy does.
 
 ## Deployment and failure behavior
 

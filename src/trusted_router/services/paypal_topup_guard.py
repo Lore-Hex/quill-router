@@ -82,7 +82,7 @@ from trusted_router.errors import api_error
 from trusted_router.services.abuse_tripwires import github_account_was_new, parse_time
 from trusted_router.services.email_typos import is_impossible_email
 from trusted_router.services.paused_topup import CHECKOUT_GUARD_BILLING_PAUSED
-from trusted_router.signup_gate import is_disposable_email
+from trusted_router.signup_gate import CHECKOUT_GUARD_DISPOSABLE_EMAIL, is_disposable_email
 from trusted_router.storage_models import AdverseTrustEvent, AdverseTrustResult, User
 from trusted_router.synthetic.alerts import ops_alert
 from trusted_router.types import ErrorType
@@ -415,12 +415,13 @@ def _refusal(enforced: Sequence[str], settings: Settings) -> Exception:
 
 
 def checkout_guard_code(exc: Exception) -> str | None:
-    """The refusal code on an HTTPException this guard or the abuse-pause
-    refusal raised, else None."""
+    """The refusal code on an HTTPException this guard, the abuse-pause
+    refusal or the disposable-email billing refusal raised, else None."""
     detail = getattr(exc, "detail", None)
     error = detail.get("error") if isinstance(detail, dict) else None
     code = error.get("checkout_guard") if isinstance(error, dict) else None
-    return code if code in GUARD_CODES | {CHECKOUT_GUARD_BILLING_PAUSED} else None
+    known = GUARD_CODES | {CHECKOUT_GUARD_BILLING_PAUSED, CHECKOUT_GUARD_DISPOSABLE_EMAIL}
+    return code if code in known else None
 
 
 def check_paypal_checkout(

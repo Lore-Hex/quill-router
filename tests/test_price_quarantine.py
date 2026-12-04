@@ -134,6 +134,74 @@ def test_failed_tests_union_every_shard_record(tmp_path: Path) -> None:
         ["tests/a.py::t[x y]", "tests/b.py::t", "tests/d.py::t", "tests/e.py::t[a@b]"], ["tests/c.py"])
 
 
+# Lines as `gh run view --log-failed` prints them: job, step, timestamp, text.
+_CI_LOG = "\n".join([
+    "test (1)\tUNKNOWN STEP\t\ufeff2026-12-04T15:52:48.2534422Z ============ short test summary info ============",
+    "test (1)\tUNKNOWN STEP\t2026-12-04T15:52:48.2534422Z FAILED tests/test_maple_admission.py::test_origin"
+    "[amazon/ergo-ergo-confidential-us-central1-True] - fastapi.exceptions.HTTPException: 400: {'error': 1}",
+    "test-heavy (3)\tRun tests\t2026-12-04T15:48:55.9999824Z FAILED tests/a.py::t[x y]@p3-dormancy - AssertionError",
+    "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/c.py - ImportError: boom",
+    "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/conformance - conftest failed",
+    "test (2)\tRun tests\t2026-12-04T15:48:55.1000000Z ERROR tests/d.py::t - fixture 'x' not found",
+    # pytest cuts this ID at its " - "; half an ID would fail every probe.
+    "test (5)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED tests/g.py::t[Cache Write - 5min-Unknown] - boom",
+    # Another job's environment is not what the diagnosis reproduces.
+    "test-post-cutover (2)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED tests/h.py::t - AssertionError",
+    "test (4)\tRun tests\t2026-12-04T15:48:55.1000000Z FAILED to fetch the provider page",
+    "test (4)\tRun tests\t2026-12-04T15:48:55.1000000Z E       assert 'FAILED tests/e.py::t' in output",
+    "FAILED tests/f.py::t",
+])
+
+
+def test_failures_from_log_reads_pytest_summary_lines() -> None:
+    # The fallback when a shard's record cannot be downloaded: what pytest
+    # printed in a test shard, never prose that merely mentions FAILED.
+    assert quarantine.failures_from_log(_CI_LOG) == {
+        "source": "ci-log",
+        "failed": [
+            "tests/a.py::t[x y]@p3-dormancy", "tests/d.py::t", "tests/f.py::t",
+            "tests/test_maple_admission.py::test_origin[amazon/ergo-ergo-confidential-us-central1-True]",
+        ],
+        "collection_errors": ["tests/c.py", "tests/conformance"],
+    }
+
+
+def test_the_log_fallback_names_the_jobs_ci_yml_runs() -> None:
+    # failures_from_log keeps only "test (N)" and "test-heavy (N)" lines: the
+    # display names GitHub gives ci.yml's sharded jobs (job id plus the shard
+    # value, no explicit name). A rename would silently empty the fallback.
+    import yaml
+
+    ci = yaml.safe_load((Path(__file__).resolve().parents[1] / ".github/workflows/ci.yml").read_text())
+    for job in ("test", "test-heavy"):
+        assert "name" not in ci["jobs"][job]
+        assert list(ci["jobs"][job]["strategy"]["matrix"]) == ["shard"]
+        assert quarantine._SHARD_JOB.match(f"{job} (3)")
+    assert not quarantine._SHARD_JOB.match("test-post-cutover (3)")
+
+
+def test_log_record_and_shard_records_union_without_duplicates(tmp_path: Path) -> None:
+    # On 2026-12-04 the artifact store refused some shards' records (HTTP 503,
+    # egress over the account limit): the log record fills the gap.
+    (tmp_path / "attempt-1" / "test-failures-1").mkdir(parents=True)
+    (tmp_path / "attempt-1" / "test-failures-1" / "failures.json").write_text(
+        json.dumps({"failed": ["tests/d.py::t@p1-x"], "collection_errors": []}))
+    (tmp_path / "from-logs").mkdir()
+    (tmp_path / "from-logs" / "failures.json").write_text(json.dumps(quarantine.failures_from_log(_CI_LOG)))
+    assert quarantine.failed_tests(tmp_path) == (
+        ["tests/a.py::t[x y]", "tests/d.py::t", "tests/f.py::t",
+         "tests/test_maple_admission.py::test_origin[amazon/ergo-ergo-confidential-us-central1-True]"],
+        ["tests/c.py", "tests/conformance"])
+
+
+def test_failures_from_log_command_writes_the_record(tmp_path: Path) -> None:
+    log = tmp_path / "ci.log"
+    log.write_text(_CI_LOG, encoding="utf-8")
+    out = tmp_path / "from-logs" / "failures.json"
+    assert quarantine.main(["failures-from-log", str(log), str(out)]) == 0
+    assert json.loads(out.read_text()) == quarantine.failures_from_log(_CI_LOG)
+
+
 def test_collection_errors_quarantine_nothing(tmp_path: Path) -> None:
     (tmp_path / "f").mkdir()
     (tmp_path / "f" / "failures.json").write_text(json.dumps({"failed": [], "collection_errors": ["tests/x.py"]}))
@@ -302,6 +370,9 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     assert run.index('echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"') < run.index("gh run")
     assert "printf '{\"quarantined\": []}\\n' > /tmp/price-quarantine.json" in run
     assert "-n price-quarantine" in run and ".workflow_run.id != ${GITHUB_RUN_ID}" in run
+    # A state lost to a transient artifact failure would refresh a quarantined
+    # provider again: the download is retried before the empty state stands.
+    assert run.index("for attempt in 1 2 3") < run.index("-n price-quarantine")
     # Only the newest artifact: no fallback that could revive a quarantine.
     assert "sort_by(.created_at) | last" in run and "for run in" not in run
     # Only this workflow's own scheduled or dispatched runs on main may write it.
@@ -324,6 +395,13 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     assert diagnose["run"].index("git reset -q --hard HEAD") < diagnose["run"].index("quarantine diagnose")
     assert "git archive HEAD^" in diagnose["run"]
     assert "-p 'test-failures-*'" in diagnose["run"]
+    # Artifact downloads can fail for hours (2026-12-04): retried, then the
+    # failed tests in the CI logs are added, before the diagnosis reads them.
+    run = diagnose["run"]
+    assert run.index("for attempt in 1 2 3") < run.index("gh run download")
+    assert run.index('if [ "${downloaded}" != 1 ]') < run.index("--log-failed")
+    assert run.index("--log-failed") < run.index("quarantine failures-from-log") < run.index("quarantine diagnose")
+    assert "snapshot-ci-failures/from-logs/failures.json" in run
     assert diagnose["timeout-minutes"] <= 45
     for kept in (prune, save):
         assert kept["if"] == "always()" and kept["continue-on-error"] is True

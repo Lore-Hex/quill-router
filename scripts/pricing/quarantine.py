@@ -34,6 +34,7 @@ Usage:
   python -m scripts.pricing.quarantine prune STATE OUT
   python -m scripts.pricing.quarantine diagnose --baseline DIR --failures DIR \
       --state STATE --out STATE --ci-run ID
+  python -m scripts.pricing.quarantine failures-from-log LOG OUT
 """
 
 from __future__ import annotations
@@ -221,6 +222,52 @@ def failed_tests(failures_dir: Path) -> tuple[list[str], list[str]]:
     return sorted(failed), sorted(collection)
 
 
+# `gh run view --log-failed` prefixes each line with the job, the step and a
+# timestamp, tab-separated; pytest's short summary then reads
+# "FAILED <node id> - <message>" or "ERROR <node id or path> - <message>".
+_LOG_LINE_PREFIX = re.compile(r"^([^\t]*)\t[^\t]*\t\S*\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ")
+# Only the shards whose records the artifacts carry (ci.yml "test" and
+# "test-heavy"): another job's environment (post-cutover clock, emulator) is
+# not what the diagnosis reproduces.
+_SHARD_JOB = re.compile(r"^test(?:-heavy)? \(\d+\)$")
+_SUMMARY_LINE = re.compile(r"^(FAILED|ERROR) (tests/\S.*?)(?: - .*)?$")
+_FAILED_TEST = re.compile(r"^tests/[\w./-]+\.py::.+$")
+_FAILED_COLLECTOR = re.compile(r"^tests/[\w./-]+$")
+
+
+def failures_from_log(text: str) -> dict[str, list[str]]:
+    """The failure record (scripts/ci/failure_record.py) that pytest's short
+    test summary in a CI log implies.
+
+    The fallback for shards whose test-failures artifacts cannot be downloaded
+    (on 2026-12-04 GitHub refused artifact downloads for hours with HTTP 503
+    "Egress is over the account limit"). "FAILED <node id>" is a failed test,
+    and so is "ERROR <node id>" (setup or teardown). "ERROR <path>" with no
+    "::" is a collector that failed (a module, or a directory whose conftest
+    failed). The summary cuts a node ID whose parameters contain " - "; such an
+    ID (unbalanced brackets) is dropped rather than recorded half-read, since
+    pytest would not find it and the diagnosis would fail every probe."""
+    failed: set[str] = set()
+    collection: set[str] = set()
+    for raw in text.splitlines():
+        raw = raw.lstrip("\ufeff")
+        prefix = _LOG_LINE_PREFIX.match(raw)
+        if prefix is not None and _SHARD_JOB.match(prefix.group(1).strip()) is None:
+            continue
+        line = (raw[prefix.end():] if prefix else raw).strip()
+        match = _SUMMARY_LINE.match(line)
+        if match is None:
+            continue
+        kind, node = match.groups()
+        if node.count("[") != node.count("]"):
+            continue
+        if kind == "ERROR" and "::" not in node and _FAILED_COLLECTOR.match(node):
+            collection.add(node)
+        elif _FAILED_TEST.match(node):
+            failed.add(node)
+    return {"source": "ci-log", "failed": sorted(failed), "collection_errors": sorted(collection)}
+
+
 def _endpoint_rows(snapshot: dict[str, Any], slug_of: Callable[[str], str]) -> dict[str, list[str]]:
     rows: dict[str, list[str]] = {}
     for model in snapshot.get("models") or []:
@@ -350,8 +397,20 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--state", type=Path, required=True, help="this run's loaded quarantine state")
     run.add_argument("--out", type=Path, required=True, help="state to save for the next run")
     run.add_argument("--ci-run", required=True)
+    from_log = sub.add_parser("failures-from-log",
+                              help="write the failure record pytest's summary in a CI log implies")
+    from_log.add_argument("log", type=Path, help="output of gh run view --log-failed")
+    from_log.add_argument("out", type=Path, help="failures.json to write")
     args = parser.parse_args(argv)
     now = datetime.now(UTC)
+
+    if args.command == "failures-from-log":
+        record = failures_from_log(args.log.read_text(encoding="utf-8", errors="replace"))
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text(json.dumps(record), encoding="utf-8")
+        print(f"CI log: {len(record['failed'])} failed test(s), "
+              f"{len(record['collection_errors'])} collection error(s)")
+        return 0
 
     if args.command == "active":
         for entry in active(load_state(args.state), now):

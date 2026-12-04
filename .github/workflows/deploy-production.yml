@@ -747,21 +747,18 @@ jobs:
             exit 1
           fi
           echo "us-central1 ramp baseline: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}"
-          revision_ordinal() {
-            if [[ ! "$1" =~ ^trusted-router-([0-9]{5})-[a-z0-9]+$ ]]; then
-              echo "::error::cannot parse Cloud Run revision ordinal from $1" >&2
-              return 1
-            fi
-            printf '%s\n' "$((10#${BASH_REMATCH[1]}))"
-          }
-          current_ordinal="$(revision_ordinal "${current_revision}")"
-          new_ordinal="$(revision_ordinal "${NEW_REVISION}")"
           if [ "${current_revision}" != "${SNAPSHOT_REVISION}" ] && \
              [ "${current_revision}" != "${NEW_REVISION}" ]; then
             echo "::warning::us-central1 operator intervention: snapshot=${SNAPSHOT_REVISION} current=${current_revision} new=${NEW_REVISION}; traffic untouched"
             echo "action=held" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # Name first, then the generation label: an operator-named
+          # revision (--revision-suffix) has no ordinal in its name. Only a
+          # ramp needs the order, so a hold above never depends on it.
+          source scripts/deploy/_revision_ordinal.sh
+          current_ordinal="$(revision_ordinal "${current_revision}" us-central1)"
+          new_ordinal="$(revision_ordinal "${NEW_REVISION}" us-central1)"
           if [ "${new_ordinal}" -lt "${current_ordinal}" ]; then
             echo "::error::us-central1 ramp refused: new revision ${NEW_REVISION} is older than current serving revision ${current_revision}"
             exit 1
@@ -1365,10 +1362,11 @@ jobs:
 
   public-surface-companion:
     # This job creates/updates the isolated T1 service only after the legacy
-    # rollout is healthy. It never prepares or imports a URL map. Before the
-    # owner cutover it deploys the smokeable run.app companion; after cutover
-    # it detects the public backend in the live map and preserves routed-mode
-    # ingress/header trust on every later automatic deploy.
+    # rollout is healthy. It never prepares or imports a URL map. It deploys
+    # routed (load-balancer-only) revisions and nothing else: the run.app
+    # companion stage, which opened the service's ingress to all, is retired,
+    # so a public backend missing from the live map, or a failed lookup,
+    # stops the job instead of choosing a direct-reachable origin.
     needs: [rollout-secondaries, admit-cloud, select-release]
     if: github.repository == 'Lore-Hex/quill-router'
     continue-on-error: false
@@ -1414,8 +1412,8 @@ jobs:
             echo "stage=routed" >> "$GITHUB_OUTPUT"
             echo "public backend is live; preserving routed-only ingress"
           else
-            echo "stage=companion" >> "$GITHUB_OUTPUT"
-            echo "public backend is not live; deploying smokeable companion only"
+            echo "::error::trusted-router-public-backend is not in the live URL map (or the lookup failed); refusing to deploy the public service"
+            exit 1
           fi
 
       # Observations have no deploy outputs and cannot gate or suppress a mutation.
@@ -1442,24 +1440,11 @@ jobs:
         run: bash scripts/deploy/public_surface.sh "${{ steps.public_stage.outputs.stage }}"
 
       - name: Smoke isolated T1 public service
-        env:
-          PUBLIC_STAGE: ${{ steps.public_stage.outputs.stage }}
         run: |
           set -euo pipefail
-          if [ "${PUBLIC_STAGE}" = "routed" ]; then
-            base_url="https://trustedrouter.com"
-            for path in / /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
-            exit 0
-          fi
-          for region in us-central1 us-east4 europe-west4 southamerica-east1; do
-            base_url="$(gcloud run services describe trusted-router-public \
-              --project="${PROJECT_ID}" --region="${region}" \
-              --format='value(status.url)')"
-            for path in /health /ready /status.json /v1/models /static/charter.css; do
-              curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
-            done
+          base_url="https://trustedrouter.com"
+          for path in / /health /ready /status.json /v1/models /static/charter.css; do
+            curl -fsS --max-time 20 -o /dev/null "${base_url}${path}"
           done
 
       - name: Report whether the public deployment changed the fleet

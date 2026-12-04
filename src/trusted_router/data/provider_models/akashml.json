@@ -393,10 +393,48 @@
       "input_token_price_per_m": 1750000,
       "output_token_price_per_m": 10000000,
       "cached_input_token_price_per_m": 180000
+    },
+    {
+      "display_name": "Amazon Ergo",
+      "title": "Amazon-FMR/Ergo",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "amazon/ergo",
+      "upstream_id": "Amazon-FMR/Ergo",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "structured_outputs"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "repetition_penalty",
+        "frequency_penalty",
+        "presence_penalty",
+        "stop",
+        "seed"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 3000000,
+      "cached_input_token_price_per_m": 30000
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-03T23:38:43Z",
+  "generated_at": "2026-12-04T20:28:41Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 10
+  "model_count": 11
 }

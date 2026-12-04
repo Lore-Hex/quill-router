@@ -162,6 +162,42 @@
       ],
       "default_effort": "medium"
     },
+    "anthropic/claude-mythos-5": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-mythos-5.1": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
+    "anthropic/claude-mythos-5.2": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low"
+      ],
+      "default_effort": "high"
+    },
     "anthropic/claude-opus-4.1": {
       "mandatory": false,
       "default_enabled": false,
@@ -1765,6 +1801,19 @@
       ],
       "default_effort": "medium"
     },
+    "openai/gpt-5.6-cyber": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "medium"
+    },
     "openai/gpt-5.6-luna": {
       "mandatory": false,
       "default_enabled": true,
@@ -2616,6 +2665,17 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "qwen/qwen4-35b-a3b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "high",
+        "low",
+        "none"
+      ],
+      "default_effort": "high"
+    },
     "qwen/qwen4-max": {
       "mandatory": false,
       "default_enabled": true,
@@ -2834,6 +2894,12 @@
         "none"
       ],
       "default_effort": "high"
+    },
+    "tngtech/deepseek-r1t2-chimera": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
     },
     "upstage/solar-mini-4-5": {
       "mandatory": false,

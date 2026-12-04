@@ -39,8 +39,8 @@ SYSTEM_SUBPROCESSORS: tuple[dict[str, str], ...] = (
     },
     {
         "name": "Cloudflare Turnstile",
-        "purpose": "Human check on the email verification form for wallet sign-ins, when it is switched on.",
-        "data_access": "Browser connection data and device signals the widget collects while the form is open. TrustedRouter's own check sends Cloudflare only the one-time token, never the visitor's IP address or email address. No API prompts or outputs.",
+        "purpose": "Human check on MetaMask sign-in and on the email verification form for wallet sign-ins, when it is switched on.",
+        "data_access": "Browser connection data and device signals the widget collects while the check runs; the widget loads only after a visitor chooses MetaMask or opens that form. TrustedRouter's own check sends Cloudflare only the one-time token, never the visitor's IP address, email address or wallet address. No API prompts or outputs.",
         "policy_url": "https://www.cloudflare.com/privacypolicy/",
     },
     {
