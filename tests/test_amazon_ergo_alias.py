@@ -46,7 +46,12 @@ def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(
 
 
 @pytest.mark.parametrize("suffix", ["io-net/prepaid", "chutes/prepaid", "chutes/byok"])
-def test_existing_ergo_hold_keeps_its_identity_and_frozen_quote(suffix: str) -> None:
+def test_existing_ergo_hold_keeps_its_identity_and_frozen_quote(
+    suffix: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # A settlement rule for the committed route, whether or not the hourly
+    # refresh holds it this hour (tests/pinned_manifests.serve_committed_route).
+    serve_committed_route(monkeypatch, tmp_path, f"{MODEL}@{suffix}")
     new = endpoint_for_id(f"{MODEL}@{suffix}")
     assert new is not None
     old_id = f"{ALIAS}@{suffix}"
