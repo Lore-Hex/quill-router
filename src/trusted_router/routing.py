@@ -23,6 +23,7 @@ from trusted_router.catalog import (
     MODEL_ENDPOINTS,
     MODELS,
     PRIVACY_TIER_ALIASES,
+    PRIVACY_TIER_CONFIDENTIAL,
     PRIVACY_TIER_TRUSTED,
     PRIVACY_TIER_ZERO_RETENTION,
     PRIVATE_PROXY_MODEL_TARGETS,
@@ -95,6 +96,8 @@ class RoutePreferences:
     # Gateway estimates, never accepted as provider options from a caller.
     estimated_input_tokens: int | None = None
     estimated_output_tokens: int = 512
+    # Set by pool expansion, never by a caller's provider.min_privacy.
+    measured_privacy_pool: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1115,6 +1118,7 @@ def _routing_for_body(
             prefs,
             min_privacy_rank=max(requirements),
             privacy_requirements=requirements,
+            measured_privacy_pool=bool(override_requirements & {PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED}),
         )
     if overrides.get("usage") == "Credits":
         if prefs.usage_type == "BYOK":

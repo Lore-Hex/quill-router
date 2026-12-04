@@ -120,6 +120,7 @@ from trusted_router.gateway_boot import (
     verify_boot_auth,
     verify_boot_signature,
 )
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.gateway_timing import (
     gateway_phase,
     gateway_timing_phase,
@@ -1453,6 +1454,7 @@ def _authorize_gateway_sync_impl(
                 else _required_privacy_postures(effective_route_preferences)
             ),
             video_replay=catalog_video_request,
+            measured_privacy_pool=not catalog_video_request and effective_route_preferences.measured_privacy_pool,
             input_modalities=(
                 # Video replay uses its frozen execution envelope before live
                 # routing preferences exist, just like its privacy decision.
@@ -3156,6 +3158,7 @@ def _authorization_endpoint_candidates(
     *,
     privacy_requirements: frozenset[int] = frozenset(),
     video_replay: bool = False,
+    measured_privacy_pool: bool = False,
     input_modalities: frozenset[str] = frozenset(),
 ) -> list[tuple[Model, ModelEndpoint]]:
     user_model_pair = _authorized_user_model_pair(authorization)
@@ -3191,7 +3194,7 @@ def _authorization_endpoint_candidates(
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
-        if not all(
+        if (measured_privacy_pool and not gateway_supports_floor(endpoint, privacy_requirements)) or not all(
             endpoint_meets_privacy_requirement(endpoint, requirement)
             for requirement in privacy_requirements
         ):
