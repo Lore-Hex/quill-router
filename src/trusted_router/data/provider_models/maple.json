@@ -297,14 +297,12 @@
         "tool_choice"
       ],
       "supports_reasoning": false,
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 100000,
-      "unserved_held_at": "2026-12-04T18:33:40Z",
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_hold_count": 1
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-04T20:21:58Z"
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
