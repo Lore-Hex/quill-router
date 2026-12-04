@@ -124,3 +124,5 @@ f0a84493d5efc4c7d2e1b58e58d67bcd3bfd4901:tests/test_wallet_email_attach.py:gener
 f389e3dc77d7f2faef765fd745f1eb8bece77b4b:src/trusted_router/templates/console/welcome.html:curl-auth-header:147
 f5118df473eceb7b1e7d80f80d7d37d525798e6f:tests/test_token_exchange_evidence.py:generic-api-key:61
 fb4a99aafef1cdee772210adf194a73f27027d6a:src/trusted_router/services/resale.py:generic-api-key:234
+# Fake sk_test_ key in a test fixture, replaced with a short placeholder in the next commit of the same PR (reviewed 2026-12-04).
+79a8457ad9eaedb3dee0395b41d2bfdb8c4ab8df:tests/test_billing_disposable_email.py:stripe-access-token:101

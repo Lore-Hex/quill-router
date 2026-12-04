@@ -811,7 +811,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "documentation": {
         "description": "DeepSeek V4.1 Flash 1017 with 3-bit EXL3 quantization, served by Neurometric.",
         "input_format": "Send a messages array to the chat completions endpoint. Each message contains a role and text content.",
@@ -840,9 +840,13 @@
       },
       "input_token_price_per_m": 24000,
       "output_token_price_per_m": 96000,
-      "cached_input_token_price_per_m": 8000
+      "cached_input_token_price_per_m": 8000,
+      "unserved_prior_routable": true,
+      "unserved_held_at": "2026-12-04T17:28:50Z",
+      "unserved_hold_count": 1,
+      "routable_reason": "provider-route-unserved"
     }
   ],
-  "generated_at": "2026-12-03T21:28:28Z",
+  "generated_at": "2026-12-04T20:28:41Z",
   "model_count": 15
 }

@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 import pytest
 
 from tests.fixture_routes import serve_on_fixture_route
+from tests.pinned_manifests import serve_committed_route
 from trusted_router.catalog import MODEL_ENDPOINTS
 from trusted_router.catalog_data import model_vendor_provider_slugs
 from trusted_router.catalog_deployment import apply_gateway_admission_holds
@@ -128,12 +129,19 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
 ])
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
 @pytest.mark.parametrize("model,native", [(MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo")])
-def test_maple_authorization_does_not_infer_the_gateways_origin(origin, admitted, privacy, model, native):
+def test_maple_authorization_does_not_infer_the_gateways_origin(
+    monkeypatch, tmp_path, origin, admitted, privacy, model, native,
+):
     from fastapi import HTTPException
 
     from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
     from trusted_router.config import Settings
 
+    # This is the gateway-origin admission rule for the committed Maple route,
+    # not whether Maple serves it this hour: the hourly refresh holds a route
+    # the provider refuses (provider-route-unserved), and that hold must not
+    # fail the refresh's own snapshot.
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@maple/prepaid")
     request = CandidateRequest(
         route_type="chat.completions", route_model_id=model,
         routing_body={"model": model, "provider": {

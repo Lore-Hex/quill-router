@@ -7,15 +7,15 @@ functions: ``create_checkout_session`` (``customer_email``; reached from
 reached from ``/v1/billing/payment-methods/setup`` and
 ``/console/credits/payment-methods/add``). Each route has its own tests below.
 
-Two layers. Before Stripe is called, a stored email that is not one bare
+Three layers. An account whose email is at a disposable domain is refused
+billing with a 403 before Stripe is called at all, on every route, saved
+Stripe customer or not. Otherwise, a stored email that is not one bare
 addr-spec (the SES verification route's validator) is left out, so Stripe
 Checkout asks the payer for an address, exactly as it does for an account with
-no email. A usable address is sent unchanged, including one at a disposable
-domain: where Stripe accepts it, Radar scores it, and where Stripe refuses it,
-the backstop below answers 400. That backstop maps Stripe's own refusal of the
-email we sent to 400. Every other ``InvalidRequestError`` keeps
-raising, so customer, currency, URL and configuration errors still surface as
-500s instead of being blamed on the user.
+no email, and a usable address is sent unchanged. The backstop maps Stripe's
+own refusal of the email we sent to 400. Every other ``InvalidRequestError``
+keeps raising, so customer, currency, URL and configuration errors still
+surface as 500s instead of being blamed on the user.
 
 The Stripe side is a fake HTTP client under the real stripe-python request
 path, so the request body is what would go on the wire and every error is the
@@ -40,7 +40,11 @@ from trusted_router.services.stripe_billing import (
     INVALID_CHECKOUT_EMAIL_MESSAGE,
     _stripe_prefill_email,
 )
-from trusted_router.signup_gate import LOCAL_DISPOSABLE_EMAIL_DOMAINS
+from trusted_router.signup_gate import (
+    CHECKOUT_GUARD_DISPOSABLE_EMAIL,
+    DISPOSABLE_EMAIL_BILLING_MESSAGE,
+    LOCAL_DISPOSABLE_EMAIL_DOMAINS,
+)
 from trusted_router.storage import STORE
 
 STRIPE_SETTINGS = {"environment": "test", "stripe_secret_key": "sk_test_email"}  # noqa: S105
@@ -56,6 +60,8 @@ INVALID_ADDRESSES = [
 ]
 DISPOSABLE_DOMAIN = sorted(LOCAL_DISPOSABLE_EMAIL_DOMAINS)[0]
 DISPOSABLE_ADDRESSES = [f"buyer@{DISPOSABLE_DOMAIN}", f"buyer@inbox.{DISPOSABLE_DOMAIN}"]
+# A domain from the vendored upstream list, not only the local additions.
+VENDORED_DISPOSABLE_ADDRESS = "buyer@mailinator.com"
 SESSION_URL = "https://checkout.stripe.test/cs_test_email"
 
 
@@ -155,6 +161,14 @@ def _save_stripe_customer(client: TestClient, email: str, customer_id: str) -> N
     )
 
 
+def _assert_disposable_refusal(response: Any, stripe_http: FakeStripeHTTP) -> None:
+    assert response.status_code == 403, response.text
+    error = response.json()["error"]
+    assert error["message"] == DISPOSABLE_EMAIL_BILLING_MESSAGE
+    assert error["checkout_guard"] == CHECKOUT_GUARD_DISPOSABLE_EMAIL
+    assert stripe_http.requests == []
+
+
 def _assert_clean_email_refusal(response: Any, address: str) -> None:
     assert response.status_code == 400, response.text
     assert response.json()["error"]["message"] == INVALID_CHECKOUT_EMAIL_MESSAGE
@@ -188,14 +202,53 @@ def test_checkout_sends_a_usable_email_unchanged(stripe_http):
     assert sent["customer_creation"] == ["always"]
 
 
-@pytest.mark.parametrize("email", DISPOSABLE_ADDRESSES)
-def test_checkout_sends_a_disposable_email_for_radar(stripe_http, email):
-    """Stripe accepts these and Radar scores them; leaving them out would hide
-    the signal and point a fraud report's block at the payer's typed address."""
+@pytest.mark.parametrize("email", [*DISPOSABLE_ADDRESSES, VENDORED_DISPOSABLE_ADDRESS])
+@pytest.mark.parametrize("payment_method", ["card", "ach", "stablecoin"])
+def test_checkout_refuses_a_disposable_email_before_stripe(stripe_http, email, payment_method):
+    """Billing is refused outright; no Checkout Session or Customer is created."""
     with TestClient(_stripe_app()) as client:
-        response = _checkout(client, email)
+        response = _checkout(client, email, payment_method=payment_method)
+    _assert_disposable_refusal(response, stripe_http)
+
+
+def test_checkout_refuses_a_disposable_email_with_a_saved_customer(stripe_http):
+    """A saved Stripe customer sends no email, but the account is still refused."""
+    with TestClient(_stripe_app()) as client:
+        _save_stripe_customer(client, VENDORED_DISPOSABLE_ADDRESS, "cus_saved")
+        response = _checkout(client, VENDORED_DISPOSABLE_ADDRESS)
+    _assert_disposable_refusal(response, stripe_http)
+
+
+def test_checkout_by_api_key_refuses_a_disposable_creator(stripe_http):
+    """A management key is judged by its creator's email, as Stripe prefill is."""
+    with TestClient(_stripe_app()) as client:
+        user = STORE.ensure_user(VENDORED_DISPOSABLE_ADDRESS, trial_credit_microdollars=0)
+        workspace = STORE.list_workspaces_for_user(user.id)[0]
+        raw_key, _ = STORE.create_api_key(
+            workspace_id=workspace.id, name="mgmt", creator_user_id=user.id, management=True,
+        )
+        response = client.post(
+            "/v1/billing/checkout",
+            headers={"authorization": f"Bearer {raw_key}"},
+            json={"amount": 25, "payment_method": "card"},
+        )
+    _assert_disposable_refusal(response, stripe_http)
+
+
+def test_checkout_by_api_key_sends_a_permanent_creator_email(stripe_http):
+    with TestClient(_stripe_app()) as client:
+        user = STORE.ensure_user("buyer+key@example.com", trial_credit_microdollars=0)
+        workspace = STORE.list_workspaces_for_user(user.id)[0]
+        raw_key, _ = STORE.create_api_key(
+            workspace_id=workspace.id, name="mgmt", creator_user_id=user.id, management=True,
+        )
+        response = client.post(
+            "/v1/billing/checkout",
+            headers={"authorization": f"Bearer {raw_key}"},
+            json={"amount": 25, "payment_method": "card"},
+        )
     assert response.status_code == 201, response.text
-    assert stripe_http.sent("/v1/checkout/sessions")["customer_email"] == [email]
+    assert stripe_http.sent("/v1/checkout/sessions")["customer_email"] == ["buyer+key@example.com"]
 
 
 @pytest.mark.parametrize("email", INVALID_ADDRESSES)
@@ -302,6 +355,20 @@ def test_payment_method_setup_sends_a_usable_email_unchanged(stripe_http):
     assert stripe_http.sent("/v1/checkout/sessions")["customer"] == ["cus_test_email"]
 
 
+@pytest.mark.parametrize("email", [*DISPOSABLE_ADDRESSES, VENDORED_DISPOSABLE_ADDRESS])
+def test_payment_method_setup_refuses_a_disposable_email_before_stripe(stripe_http, email):
+    with TestClient(_stripe_app()) as client:
+        response = _payment_method_setup(client, email)
+    _assert_disposable_refusal(response, stripe_http)
+
+
+def test_payment_method_setup_refuses_a_disposable_email_with_a_saved_customer(stripe_http):
+    with TestClient(_stripe_app()) as client:
+        _save_stripe_customer(client, VENDORED_DISPOSABLE_ADDRESS, "cus_saved")
+        response = _payment_method_setup(client, VENDORED_DISPOSABLE_ADDRESS)
+    _assert_disposable_refusal(response, stripe_http)
+
+
 @pytest.mark.parametrize("email", ["<buyer@example.com>", INVALID_ADDRESSES[2]])
 def test_payment_method_setup_leaves_out_an_unusable_email(stripe_http, email):
     with TestClient(_stripe_app()) as client:
@@ -376,6 +443,13 @@ def test_oauth_fund_sends_a_usable_email_unchanged(client: TestClient, stripe_ht
     assert stripe_http.sent("/v1/checkout/sessions")["customer_email"] == ["buyer+fund@example.com"]
 
 
+@pytest.mark.parametrize("email", [DISPOSABLE_ADDRESSES[0], VENDORED_DISPOSABLE_ADDRESS])
+def test_oauth_fund_refuses_a_disposable_email_before_stripe(
+    client: TestClient, stripe_http, email
+) -> None:
+    _assert_disposable_refusal(_fund(client, email), stripe_http)
+
+
 @pytest.mark.parametrize("email", ["<buyer@example.com>", INVALID_ADDRESSES[2]])
 def test_oauth_fund_leaves_out_an_unusable_email(client: TestClient, stripe_http, email) -> None:
     response = _fund(client, email)
@@ -430,6 +504,27 @@ def test_console_checkout_sends_a_usable_email_unchanged(stripe_http) -> None:
     assert sent["customer_email"] == ["buyer+console@example.com"]
 
 
+@pytest.mark.parametrize("payment_method", ["card", "ach", "stablecoin", "paypal"])
+def test_console_checkout_refuses_a_disposable_email_before_stripe(
+    stripe_http, payment_method
+) -> None:
+    with TestClient(_stripe_app(), raise_server_exceptions=False) as client:
+        _signed_in(client, VENDORED_DISPOSABLE_ADDRESS)
+        response = client.post(
+            "/console/credits/checkout",
+            data={"amount": "25", "payment_method": payment_method},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        assert response.headers["location"] == (
+            f"/console/credits?error={CHECKOUT_GUARD_DISPOSABLE_EMAIL}"
+        )
+        page = client.get(response.headers["location"])
+    assert stripe_http.requests == []
+    assert page.status_code == 200, page.text
+    assert DISPOSABLE_EMAIL_BILLING_MESSAGE in page.text
+
+
 @pytest.mark.parametrize("email", ["<buyer@example.com>", INVALID_ADDRESSES[2]])
 def test_console_checkout_leaves_out_an_unusable_email(stripe_http, email) -> None:
     response = _console_checkout(email)
@@ -458,6 +553,15 @@ def test_console_add_card_sends_a_usable_email_unchanged(stripe_http) -> None:
     assert response.status_code == 303, response.text
     assert response.headers["location"] == SESSION_URL
     assert stripe_http.sent("/v1/customers")["email"] == ["buyer+addcard@example.com"]
+
+
+def test_console_add_card_refuses_a_disposable_email_before_stripe(stripe_http) -> None:
+    response = _console_add_card(VENDORED_DISPOSABLE_ADDRESS)
+    assert response.status_code == 303, response.text
+    assert response.headers["location"] == (
+        f"/console/credits?error={CHECKOUT_GUARD_DISPOSABLE_EMAIL}"
+    )
+    assert stripe_http.requests == []
 
 
 @pytest.mark.parametrize("email", ["<buyer@example.com>", INVALID_ADDRESSES[2]])

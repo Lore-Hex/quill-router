@@ -28,19 +28,19 @@
   },
   "akashml": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "AkashML",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "akashml"
   },
   "alibaba": {
     "card_version": 2,
-    "model_count": 41,
+    "model_count": 42,
     "name": "Alibaba Cloud Model Studio",
     "privacy": "Policy documented",
-    "route_count": 41,
+    "route_count": 42,
     "route_mode": "Prepaid",
     "slug": "alibaba"
   },
@@ -64,10 +64,10 @@
   },
   "arcee": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 6,
     "name": "Arcee AI",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 6,
     "route_mode": "Prepaid",
     "slug": "arcee"
   },
@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 16,
+    "model_count": 18,
     "name": "Chutes",
     "privacy": "Confidential + ZDR",
-    "route_count": 32,
+    "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -334,10 +334,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 47,
+    "model_count": 43,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 54,
+    "route_count": 50,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -496,10 +496,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -532,10 +532,10 @@
   },
   "maple": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 1,
     "name": "Maple",
     "privacy": "Confidential + ZDR",
-    "route_count": 2,
+    "route_count": 1,
     "route_mode": "Prepaid",
     "slug": "maple"
   },
@@ -550,10 +550,10 @@
   },
   "minimax": {
     "card_version": 2,
-    "model_count": 2,
+    "model_count": 3,
     "name": "MiniMax",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 6,
     "route_mode": "Prepaid + BYOK",
     "slug": "minimax"
   },
@@ -622,10 +622,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 10,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 10,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
@@ -964,10 +964,10 @@
   },
   "venice": {
     "card_version": 2,
-    "model_count": 51,
+    "model_count": 52,
     "name": "Venice",
     "privacy": "Policy documented",
-    "route_count": 94,
+    "route_count": 96,
     "route_mode": "Prepaid + BYOK",
     "slug": "venice"
   },
@@ -1021,7 +1021,7 @@
     "model_count": 13,
     "name": "Z.AI",
     "privacy": "Policy documented",
-    "route_count": 20,
+    "route_count": 24,
     "route_mode": "Prepaid + BYOK",
     "slug": "zai"
   },

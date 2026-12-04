@@ -263,3 +263,29 @@ test("editing is blocked while a provider is streaming", async ({ page, context 
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test("old share links are cleared, and saved settings cannot inject markup or request fields", async ({ page, context }) => {
+  const requests = await setup(page, context);
+  const markup = '<img src=x onerror="window.__injected=1">';
+  const shared = Buffer.from(JSON.stringify({ chat: { title: "Linked", models: [{ model: MODEL, enabled: true, params: { max_tokens: markup } }], messages: [] } })).toString("base64");
+  await page.goto(`/chat#share=${shared}`);
+  await expect(page.locator(".chat-toast")).toHaveText(/no longer supported/);
+  expect(new URL(page.url()).hash).toBe("");
+  await expect(page.locator('[data-action="share-link"]')).toHaveCount(0);
+  await expect(page.getByText("Linked (shared)")).toHaveCount(0);
+
+  await page.evaluate((value) => {
+    const key = Object.keys(localStorage).find((k) => k.startsWith("tr_chat_state"));
+    const state = JSON.parse(localStorage.getItem(key));
+    Object.assign(state.chats[state.activeChatId].models[0].params, { max_tokens: value, temperature: 0.5, model: "other/model", stream: false });
+    localStorage.setItem(key, JSON.stringify(state));
+  }, markup);
+  await page.reload();
+  await openControls(page);
+  await expect(page.locator(".chat-model-dropdown img")).toHaveCount(0);
+  expect(await page.evaluate(() => window.__injected)).toBeUndefined();
+  await page.getByRole("textbox", { name: "Chat input" }).click();
+  await send(page);
+  expect(requests[0]).toMatchObject({ model: MODEL, stream: true, temperature: 0.5 });
+  expect(requests[0]).not.toHaveProperty("max_tokens");
+});

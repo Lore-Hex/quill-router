@@ -89,8 +89,9 @@ def harness(tmp_path_factory: pytest.TempPathFactory) -> DeployScriptHarness:
         ("rollout.sh", (), {"TR_DEPLOY_NO_TRAFFIC": staged}, "trusted-router")
         for staged in ("0", "1")
     ] + [
-        (f"{surface}_surface.sh", (stage,), {}, f"trusted-router-{surface}")
-        for surface in ("public", "internal")
+        ("public_surface.sh", ("routed",), {}, "trusted-router-public")
+    ] + [
+        ("internal_surface.sh", (stage,), {}, "trusted-router-internal")
         for stage in ("companion", "routed")
     ],
 )
@@ -432,6 +433,7 @@ def _run_secondary_ramp(
     traffic: str,
     holds: str = "",
     overrides: dict[str, str] | None = None,
+    billing_fails_in: str = "",
 ) -> HarnessRun:
     isolated = DeployScriptHarness(tmp_path / "secondary-ramp")
     isolated.write_script(
@@ -457,7 +459,8 @@ if "--baseline-output" in sys.argv:
         "record='assert_no_billing_5xx.sh'\n"
         "for argument in \"$@\"; do "
         "printf -v record '%s\\t%s' \"$record\" \"$argument\"; done\n"
-        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n",
+        "printf '%s\\n' \"$record\" >>\"$HARNESS_ARGV_LOG\"\n"
+        + (f'[ "$1" != {billing_fails_in!r} ]\n' if billing_fails_in else ""),
     )
 
     env = {
@@ -513,6 +516,120 @@ def _default_secondary_traffic() -> str:
         "us-east4=trusted-router-01300-useold:100;"
         "southamerica-east1=trusted-router-01300-saold:100"
     )
+
+
+_OPERATOR_NAMED = "trusted-router-turnstile-enforce-20261203210646"
+
+
+def _operator_named_eu_traffic() -> str:
+    return (
+        f"europe-west4={_OPERATOR_NAMED}:100;"
+        "us-east4=trusted-router-01300-useold:100;"
+        "southamerica-east1=trusted-router-01300-saold:100"
+    )
+
+
+def test_secondary_ramp_orders_an_operator_named_serving_revision_by_generation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2026-12-03: a hand flip served trusted-router-turnstile-enforce-<ts>,
+    # whose name has no ordinal, and the ramp refused. Cloud Run's generation
+    # label orders it: 1301 is older than the 01302 candidate.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(
+            fixture,
+            responses=(
+                (
+                    rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+                    r".*configurationGeneration",
+                    "1301",
+                ),
+                *fixture.responses,
+            ),
+        ),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert run.returncode == 0, summarise(run)
+    assert _regional_traffic_updates(run, "europe-west4") == [
+        f"trusted-router-01302-eunew=10,{_OPERATOR_NAMED}=90",
+        f"trusted-router-01302-eunew=50,{_OPERATOR_NAMED}=50",
+        "trusted-router-01302-eunew=100",
+    ]
+
+
+def test_secondary_ramp_refuses_a_revision_whose_order_cannot_be_read(
+    tmp_path: Path,
+) -> None:
+    # No generation label answer: order unknown, so that region is refused
+    # with traffic untouched (never guessed).
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+    )
+
+    assert "cannot parse Cloud Run revision ordinal from " + _OPERATOR_NAMED in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_operator_named_intervention_is_held_without_reading_order(
+    tmp_path: Path,
+) -> None:
+    # A revision the deploy did not expect is a hold, which needs no order:
+    # an unreadable generation label must not turn it into a refusal.
+    run = _run_secondary_ramp(tmp_path, traffic=_operator_named_eu_traffic())
+
+    assert run.returncode == 0, summarise(run)
+    assert "held=europe-west4" in run.stdout
+    assert "cannot parse Cloud Run revision ordinal" not in run.stdout + run.stderr
+    assert _regional_update_traffic_calls(run, "europe-west4") == []
+
+
+def test_secondary_rollback_to_an_operator_named_baseline_needs_no_fresh_lookup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The billing gate fails after the ramp: rolling back to the ramp-time
+    # baseline must not hinge on a second label lookup succeeding.
+    fixture = SCRIPT_FIXTURES[_RAMP_SECONDARIES]
+    label = (
+        rf"run revisions describe {_OPERATOR_NAMED} .*--region=europe-west4"
+        r".*configurationGeneration"
+    )
+    monkeypatch.setitem(
+        SCRIPT_FIXTURES,
+        _RAMP_SECONDARIES,
+        replace(fixture, responses=((label, "1301"), *fixture.responses)),
+    )
+
+    run = _run_secondary_ramp(
+        tmp_path,
+        traffic=_operator_named_eu_traffic(),
+        holds="us-east4,southamerica-east1",
+        overrides={"PREV_EU": _OPERATOR_NAMED},
+        billing_fails_in="europe-west4",
+    )
+
+    assert run.returncode != 0
+    assert _regional_traffic_updates(run, "europe-west4")[-1] == f"{_OPERATOR_NAMED}=100"
+    lookups = [
+        call
+        for call in run.calls
+        if call[:4] == ["gcloud", "run", "revisions", "describe"]
+        and _OPERATOR_NAMED in call
+        and any("configurationGeneration" in argument for argument in call)
+    ]
+    assert len(lookups) == 1
 
 
 def test_secondary_hold_never_updates_held_region_while_siblings_ramp(

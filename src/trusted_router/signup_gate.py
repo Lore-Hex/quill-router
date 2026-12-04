@@ -41,6 +41,39 @@ LOCAL_DISPOSABLE_EMAIL_DOMAINS = frozenset({
     "uqu.me",
     "9k3r.com",
     "ddker.com",
+    # 2026-12 scripted wallet accounts probing which throwaway domains the
+    # verification sender mails: domains they verified, and hosts their
+    # probe addresses bounced from. Exact hosts where the parent may be an
+    # unrelated organisation (or.id, my.id).
+    "ripelane.com",
+    "hiihuu.malam.or.id",
+    "tmail.unduhin.my.id",
+    "voltmail.anti-spam.technology",
+    "temp-mail.io",
+    "tempmail.dev",
+    "fakermail.com",
+    "burnermail.io",
+    "mailtemp.net",
+    "spamgourmet.com",
+    "spamgourmet.net",
+    "spamgourmet.org",
+    # Alias forwarders the same campaign probed. They mint unlimited
+    # addresses on demand, so they are treated as disposable too: new
+    # accounts, verification codes and PayPal top-ups refuse them. Each
+    # service's shared alias domains are listed (addy.io, SimpleLogin, 33mail).
+    "addy.io",
+    "anonaddy.com",
+    "anonaddy.me",
+    "simplelogin.co",
+    "simplelogin.com",
+    "simplelogin.fr",
+    "aleeas.com",
+    "slmail.me",
+    "silomails.com",
+    "8alias.com",
+    "8shield.net",
+    "dralias.com",
+    "33mail.com",
 })
 
 
@@ -73,6 +106,32 @@ def require_non_disposable_email(email: str | None) -> None:
     """
     if is_disposable_email(email):
         raise api_error(403, DISPOSABLE_EMAIL_MESSAGE, ErrorType.FORBIDDEN)
+
+
+DISPOSABLE_EMAIL_BILLING_MESSAGE = (
+    "Billing is not available for accounts with a disposable email address. "
+    "Sign in with a Google or GitHub account whose primary email is permanent."
+)
+# The ``checkout_guard`` code on the refusal, so the console can show the
+# message on its credits page instead of a generic "unavailable" line.
+CHECKOUT_GUARD_DISPOSABLE_EMAIL = "billing_disposable_email"
+
+
+def require_non_disposable_billing_email(email: str | None) -> None:
+    """Refuse billing for an account whose email is at a disposable domain.
+
+    Called before any payment provider is contacted (Stripe Checkout, Stripe
+    payment-method setup, PayPal, Adyen), so a refused account leaves no
+    customer, session or order behind. Unlike ``require_non_disposable_email``
+    this applies to existing accounts too: some predate the domain list.
+    """
+    if is_disposable_email(email):
+        raise api_error(
+            403,
+            DISPOSABLE_EMAIL_BILLING_MESSAGE,
+            ErrorType.FORBIDDEN,
+            extra={"checkout_guard": CHECKOUT_GUARD_DISPOSABLE_EMAIL},
+        )
 
 
 WALLET_SIGNUPS_DISABLED_MESSAGE = (

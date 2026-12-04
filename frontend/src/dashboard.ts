@@ -10,8 +10,14 @@
  *   3. Drive the MetaMask SIWE handshake against /v1/auth/wallet/*.
  */
 
+interface HumanCheck {
+  sitekey: string;
+  action: string;
+}
+
 interface ChallengeResponse {
-  data: { message: string; nonce: string; expires_at: string };
+  // human_check: present when the wallet sign-up check is on, for every address.
+  data: { message: string; nonce: string; expires_at: string; human_check?: HumanCheck };
 }
 
 interface VerifyResponse {
@@ -301,6 +307,120 @@ function setSigninError(message: string): void {
   }
 }
 
+// Turnstile loads only when a wallet challenge asks for a human check (the
+// control service's wallet sign-up check is on). The page cannot know that in
+// advance: it is often rendered by the public service.
+const TURNSTILE_SCRIPT = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+// How long a sign-in waits on Cloudflare before going on without a token:
+// briefly for the script and a silent check, longer once the widget asks the
+// visitor to click.
+const HUMAN_CHECK_WAIT_MS = 10_000;
+const HUMAN_CHECK_INTERACTIVE_WAIT_MS = 120_000;
+let turnstileLoad: Promise<TurnstileApi | null> | null = null;
+let pendingHumanCheck: Promise<string> | null = null;
+
+function loadTurnstile(): Promise<TurnstileApi | null> {
+  if (window.turnstile) return Promise.resolve(window.turnstile);
+  if (!turnstileLoad) {
+    turnstileLoad = new Promise((resolve) => {
+      const script = document.createElement("script");
+      script.src = TURNSTILE_SCRIPT;
+      script.async = true;
+      const nonce = document.querySelector<HTMLScriptElement>("script[nonce]")?.nonce;
+      if (nonce) script.nonce = nonce;
+      script.onload = () => resolve(window.turnstile ?? null);
+      script.onerror = () => {
+        // Blocked or offline: a later click tries again.
+        turnstileLoad = null;
+        resolve(null);
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return turnstileLoad;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => resolve(fallback), ms);
+    promise.then(
+      (value) => {
+        window.clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        window.clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
+// A Turnstile token for the wallet verify, or "" when the challenge asks for
+// none or the check could not run. The server checks the token only when the
+// sign-in would create an account, so "" never stops an existing account
+// signing in; a new one is told to complete the check.
+function humanCheckToken(check: HumanCheck | undefined): Promise<string> {
+  const box = document.getElementById("signinHumanCheck");
+  if (!check?.sitekey || !check.action || !box) return Promise.resolve("");
+  if (!pendingHumanCheck) {
+    pendingHumanCheck = runHumanCheck(check.sitekey, check.action, box).finally(() => {
+      pendingHumanCheck = null;
+    });
+  }
+  return pendingHumanCheck;
+}
+
+async function runHumanCheck(sitekey: string, action: string, box: HTMLElement): Promise<string> {
+  // A stalled script (a blackholed connection, not an error) must not hold
+  // up an existing account's sign-in.
+  const api = await withTimeout(loadTurnstile(), HUMAN_CHECK_WAIT_MS, null);
+  if (!api) return "";
+  box.replaceChildren();
+  box.removeAttribute("hidden");
+  return new Promise<string>((resolve) => {
+    let done = false;
+    let widget: string | undefined;
+    // finish runs no earlier than this timer fires, after it is defined below.
+    let timer = window.setTimeout(() => finish(""), HUMAN_CHECK_WAIT_MS);
+    const finish = (token: string): void => {
+      if (done) return;
+      done = true;
+      window.clearTimeout(timer);
+      // Removed after the widget's own callback has returned.
+      window.setTimeout(() => {
+        if (widget !== undefined) api.remove(widget);
+        box.replaceChildren();
+        box.setAttribute("hidden", "");
+      }, 0);
+      resolve(token);
+    };
+    try {
+      widget = api.render(box, {
+        sitekey,
+        action,
+        // Shown only if Cloudflare needs the visitor to click.
+        appearance: "interaction-only",
+        retry: "never",
+        callback: (token) => finish(token),
+        // The visitor has a checkbox to click: give them longer.
+        "before-interactive-callback": () => {
+          window.clearTimeout(timer);
+          timer = window.setTimeout(() => finish(""), HUMAN_CHECK_INTERACTIVE_WAIT_MS);
+        },
+        "error-callback": () => {
+          finish("");
+          return true;
+        },
+        "timeout-callback": () => finish(""),
+        "unsupported-callback": () => finish(""),
+      });
+    } catch {
+      finish("");
+    }
+  });
+}
+
 async function startMetaMaskSignin(): Promise<void> {
   setSigninError("");
   const ethereum = window.ethereum;
@@ -336,6 +456,11 @@ async function startMetaMaskSignin(): Promise<void> {
     setSigninError(refusal || "Unable to start sign-in. Please try again.");
     return;
   }
+  // Before the signature, so any click the check needs comes first. The
+  // server reads the token only if this sign-in creates an account.
+  // (The server reuses an unexpired challenge, so a check that outlasts it
+  // fails verify; the next click then gets a fresh challenge.)
+  const turnstileToken = await humanCheckToken(challenge.data.human_check);
 
   let signature: string;
   try {
@@ -348,9 +473,10 @@ async function startMetaMaskSignin(): Promise<void> {
     return;
   }
 
+  const signed = { address, signature, nonce: challenge.data.nonce };
   const verify = await postJSON<VerifyResponse>(
     "/v1/auth/wallet/verify",
-    { address, signature, nonce: challenge.data.nonce },
+    turnstileToken ? { ...signed, turnstile_token: turnstileToken } : signed,
     noteRefusal,
   );
   if (!verify?.data?.redirect) {
@@ -373,7 +499,9 @@ async function postJSON<T>(
       credentials: "same-origin",
     });
     if (!res.ok) {
-      if (res.status === 403 && onForbidden) {
+      // 403 and 503 carry a reason worth showing (a refusal, or a human
+      // check that could not run).
+      if ((res.status === 403 || res.status === 503) && onForbidden) {
         const refused = (await res.json()) as { error?: { message?: string } };
         if (refused?.error?.message) onForbidden(refused.error.message);
       }

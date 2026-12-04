@@ -1,10 +1,23 @@
 """Cloudflare Turnstile: a human check before a wallet session can make the
-service send an email verification code.
+service send an email verification code, and before a wallet can create an
+account.
 
 Wallet accounts cost nothing to create and are scriptable, so in "enforce"
 mode (settings.turnstile_mode) every code request from a wallet (metamask)
 session must carry a Turnstile token, on both request routes. Google and
 GitHub sessions are not challenged: their address is provider-verified.
+
+Wallet sign-up (its own switch, settings.turnstile_wallet_signup, which needs
+turnstile_mode "enforce"): a signed SIWE verify that would create an
+account must carry a token solved for WALLET_SIGNUP_ACTION
+(routes/wallet_oauth.py), so each new wallet account costs one solved check.
+The check runs only after the signature proves the caller holds the wallet,
+so it reveals nothing about anyone else's address. Every challenge carries
+the site key and action (wallet_signup_human_check), the same for every
+address, and the browser solves the check before signing: the page itself
+is often rendered by the public service, which has no Turnstile settings.
+An existing account's token is never sent to Cloudflare, and a failed or
+blocked check never stops that account signing in.
 
 The route checks the token right after CSRF and before any address check,
 rate-limit count or send, so a failed check costs nothing and reveals
@@ -43,6 +56,8 @@ RESPONSE_FIELD: Final = "cf-turnstile-response"
 # The widget's data-action; siteverify echoes it back and it must match, so a
 # token solved for another page or site cannot be replayed here.
 ACTION: Final = "email-verification"
+# The sign-in button's action: a token for one form never passes the other.
+WALLET_SIGNUP_ACTION: Final = "wallet-signup"
 TIMEOUT_SECONDS: Final = 3.0
 MAX_TOKEN_AGE: Final = dt.timedelta(minutes=5)
 # A clock a little ahead of ours is not a replay.
@@ -65,13 +80,48 @@ def challenged(settings: Settings, session: AuthSession) -> bool:
     return settings.turnstile_mode == "enforce" and session.provider == "metamask"
 
 
+def wallet_signup_challenged(settings: Settings) -> bool:
+    """Whether a wallet must pass the check for its sign-in to create an account."""
+    return settings.turnstile_mode == "enforce" and settings.turnstile_wallet_signup == "enforce"
+
+
+def wallet_signup_human_check(settings: Settings) -> dict[str, str] | None:
+    """What every wallet challenge tells the browser to solve, or None when off.
+
+    The same for every address, so a challenge says nothing about whether an
+    address has an account.
+    """
+    if not wallet_signup_challenged(settings):
+        return None
+    return {"sitekey": settings.turnstile_site_key, "action": WALLET_SIGNUP_ACTION}
+
+
+def wallet_signin_page_origins(settings: Settings) -> tuple[str, ...]:
+    """The origin a page's policy allows for the wallet sign-up widget.
+
+    Only pages whose MetaMask button runs the handshake on this origin
+    (Settings.wallet_signin_href is None). A service that serves the wallet
+    routes knows its own settings, so it allows the origin only while the
+    check is on. The public service renders most pages for the control
+    service's routes, holds no Turnstile settings and cannot know, so it
+    allows it; the script loads only when a challenge asks for a check.
+    """
+    if settings.wallet_signin_href is not None:
+        return ()
+    if settings.service_surface == "public" or wallet_signup_challenged(settings):
+        return (ORIGIN,)
+    return ()
+
+
 def own_hostnames(settings: Settings) -> frozenset[str]:
     """The hostnames the email form is served from: each control domain and its www."""
     domains = configured_control_domains(settings)
     return frozenset(domains) | frozenset(f"www.{domain}" for domain in domains)
 
 
-def verify(token: str, settings: Settings, *, now: dt.datetime | None = None) -> Verdict:
+def verify(
+    token: str, settings: Settings, *, action: str = ACTION, now: dt.datetime | None = None,
+) -> Verdict:
     token = token.strip()
     if not token or len(token) > MAX_TOKEN_LENGTH:
         return _failed("missing")
@@ -106,7 +156,7 @@ def verify(token: str, settings: Settings, *, now: dt.datetime | None = None) ->
         return _failed("rejected")
     if body.get("hostname") not in own_hostnames(settings):
         return _failed("hostname")
-    if body.get("action") != ACTION:
+    if body.get("action") != action:
         return _failed("action")
     solved_at = _timestamp(body.get("challenge_ts"))
     current = now or utcnow()
