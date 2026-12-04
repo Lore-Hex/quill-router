@@ -410,6 +410,9 @@ def test_routed_healthy_smoke_promotes_each_region(tmp_path: Path) -> None:
         if call[0] == "gcloud" and "update" in call and "trusted-router-public" in call
     ]
     assert len(_candidate_readiness_calls(run)) == 4
+    assert run.public_serving_state == {
+        region: f"trusted-router-public-candidate-{region}" for region in REGIONS
+    }
     # Each smoke request is a distinct cache key, so Cloud CDN cannot answer it.
     smoke_urls = [call[-1] for call in _lb_smoke_calls(run)]
     assert len(smoke_urls) == 4 * 3
@@ -765,6 +768,7 @@ def test_load_balancer_smoke_failure_rolls_back_the_promoted_region(
         for call in traffic[promote + 1:]
     )
     assert len(_deploy_calls(run)) == 1
+    assert run.public_serving_state == {region: "trusted-router-public-active" for region in REGIONS}
 
 
 def test_region_three_failure_restores_every_earlier_public_promotion(
@@ -790,6 +794,7 @@ def test_region_three_failure_restores_every_earlier_public_promotion(
             for call in traffic
         )
     assert len(_deploy_calls(run)) == 3
+    assert run.public_serving_state == {region: "trusted-router-public-active" for region in REGIONS}
 
 
 def test_restart_restores_every_public_region_from_durable_promotion_history(
@@ -1007,3 +1012,50 @@ def test_widening_guard_fails_a_script_that_opens_ingress(
 
     with pytest.raises(AssertionError, match="ingress widened to 'all'"):
         isolated.run(SCRIPT, args=("routed",), extra_env=extra_env)
+
+
+def test_restore_that_changes_nothing_is_reported_and_keeps_recovery_history(
+    tmp_path: Path,
+) -> None:
+    # A traffic restore can report success yet leave the candidate serving.
+    # The read-back must catch it, keep the durable history for the next run,
+    # and print the exact commands, never claim a clean rollback.
+    state_dir = tmp_path / "noop-restore-state"
+    run = DeployScriptHarness(tmp_path / "noop-restore").run(
+        SCRIPT,
+        args=("routed",),
+        extra_env={
+            "TR_PUBLIC_DEPLOY_STATE_DIR": str(state_dir),
+            "HARNESS_PUBLIC_SMOKE_FAIL_REGION": "europe-west4",
+            "HARNESS_PUBLIC_SMOKE_FAIL_PATH": "/status.json",
+            "HARNESS_PUBLIC_RESTORE_NOOP_REGION": "us-east4",
+        },
+    )
+
+    assert run.returncode != 0
+    assert "FLEET IS SPLIT" in run.stderr
+    assert run.public_serving_state["us-east4"] == "trusted-router-public-candidate-us-east4"
+    assert run.public_serving_state["us-central1"] == "trusted-router-public-active"
+    assert run.public_serving_state["europe-west4"] == "trusted-router-public-active"
+    assert (state_dir / "trusted-router-public.promotion-history").exists()
+
+
+def test_smoke_setup_failure_after_promotion_rolls_back(tmp_path: Path) -> None:
+    isolated = DeployScriptHarness(tmp_path / "smoke-setup-failure")
+    # Fail only the smoke's temporary file; every other mktemp is real.
+    real_mktemp = (isolated.bin / "mktemp").resolve()
+    (isolated.bin / "mktemp").unlink()
+    isolated.write_script(
+        "../bin/mktemp",
+        "#!/usr/bin/env bash\n"
+        'case "$*" in *tr-public-smoke-*) exit 1 ;; esac\n'
+        f'exec {str(real_mktemp)!r} "$@"\n',
+    )
+
+    run = isolated.run(SCRIPT, args=("routed",))
+
+    assert run.returncode != 0
+    assert "routed public deploy failed in us-central1 at <smoke>" in run.stderr
+    assert "FLEET IS SPLIT" not in run.stderr
+    assert not _lb_smoke_calls(run)
+    assert run.public_serving_state == {region: "trusted-router-public-active" for region in REGIONS}

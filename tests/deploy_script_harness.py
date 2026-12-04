@@ -484,7 +484,15 @@ PY
       && [ "${HARNESS_PUBLIC_RESTORE_FAIL_REGION:-}" = "$region" ]; then
     exit 1
   fi
-  # Which revision each region serves, for the load balancer model below.
+  # HARNESS_PUBLIC_RESTORE_NOOP_REGION: a restore that reports success but
+  # leaves the candidate serving, which only a read-back can catch.
+  if [[ " $* " == *" run services update-traffic trusted-router-public "* ]] \
+      && [[ " $* " == *"--to-revisions=trusted-router-public-active=100"* ]] \
+      && [ "${HARNESS_PUBLIC_RESTORE_NOOP_REGION:-}" = "$region" ]; then
+    exit 0
+  fi
+  # Which revision each region serves, read by service describe and the load
+  # balancer model below.
   if [[ " $* " == *" run services update-traffic trusted-router-public "* ]] \
       && [[ " $* " == *" --to-revisions="* ]]; then
     assignment=""
@@ -512,7 +520,8 @@ PY
   fi
   if [[ " $* " == *" run services describe trusted-router-public "* ]] \
       && [[ " $* " == *" --format=json "* ]]; then
-    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$HARNESS_PROBE_TAG_STATE_DIR" "$region" <<'PY'
+    python3 - "$HARNESS_PUBLIC_INGRESS_STATE" "$HARNESS_PROBE_TAG_STATE_DIR" "$region" \
+        "$HARNESS_PUBLIC_SERVING_DIR" <<'PY'
 import json
 import pathlib
 import sys
@@ -520,10 +529,17 @@ import sys
 tag_path = pathlib.Path(sys.argv[2]) / sys.argv[3]
 region = sys.argv[3]
 ingress = json.loads(pathlib.Path(sys.argv[1]).read_text())[region]
+# The revision this region actually serves: what the last effective traffic
+# update set, else the revision the run started with.
+serving_path = pathlib.Path(sys.argv[4]) / region
+serving = (
+    serving_path.read_text().strip() if serving_path.is_file()
+    else "trusted-router-public-active"
+)
 traffic = [
     {
         "percent": 100,
-        "revisionName": "trusted-router-public-active",
+        "revisionName": serving,
     }
 ]
 if tag_path.is_file():
@@ -2004,6 +2020,8 @@ class HarnessRun:
     public_ingress_state: dict[str, str]
     #: The combined service's ingress per region a deploy wrote during the run.
     rollout_ingress_state: dict[str, str] = field(default_factory=dict)
+    #: The public revision each region serves at the end of the run.
+    public_serving_state: dict[str, str] = field(default_factory=dict)
 
     @property
     def verifier_calls(self) -> list[list[str]]:
@@ -2381,6 +2399,14 @@ class DeployScriptHarness:
                 path.name: path.read_text().strip()
                 for path in sorted(rollout_ingress_dir.iterdir())
                 if "." not in path.name
+            },
+            {
+                region: (
+                    (public_serving_dir / region).read_text().strip()
+                    if (public_serving_dir / region).is_file()
+                    else "trusted-router-public-active"
+                )
+                for region in ("us-central1", "us-east4", "europe-west4", "southamerica-east1")
             },
         )
 

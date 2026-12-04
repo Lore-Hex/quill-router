@@ -897,7 +897,11 @@ candidate_capacity_ready() {
 # to that region's readiness gate.
 smoke_through_load_balancer() {
   local index="$1" path probe_status body_file
-  body_file="$(mktemp "${TMPDIR:-/tmp}/tr-public-smoke-XXXXXX")"
+  # The region already serves the candidate: every way out of this function
+  # either passes the smoke or rolls the promoted fleet back.
+  if ! body_file="$(mktemp "${TMPDIR:-/tmp}/tr-public-smoke-XXXXXX")"; then
+    fail_routed_region "$index" "<smoke>" "could not create the smoke response file"
+  fi
   for path in "${PUBLIC_PATHS[@]}"; do
     probe_status=0
     probe_public_path "$path" "$body_file" || probe_status=$?
