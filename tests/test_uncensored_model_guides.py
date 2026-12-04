@@ -24,6 +24,7 @@ def test_uncensored_guide_is_discoverable_and_indexable(client: TestClient) -> N
     for source in ['/sitemap-core.xml', '/llms.txt', '/resources', '/abliterated-deepseek']:
         assert PATH in client.get(source).text
     assert 'up to 1 million free tokens' in page.get_text()
+    assert 'token volume depends on model pricing and input/output usage' in page.get_text()
     assert page.select_one('[data-signin-mode="signup"]') is not None
 
 
