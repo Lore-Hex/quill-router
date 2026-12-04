@@ -107,6 +107,13 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
                 "input_modalities": ["text", "image"],
                 "supported_parameters": ["tools", "tool_choice", "reasoning_effort"],
             })
+        elif model_id == "minimax/minimax-m4":
+            row.update({
+                "context_length": 1_000_000,
+                "max_output_tokens": 262_144,
+                "input_modalities": ["text", "image"],
+                "supported_parameters": ["tools", "reasoning_effort"],
+            })
         for field, value in (
             ("created", source.get("created")),
             ("context_length", source.get("context_length")),
