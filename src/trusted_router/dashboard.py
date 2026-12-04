@@ -3609,8 +3609,7 @@ def public_page_html(
         extra_context=(
             (opencode_context() | gateway_cost_context())
             if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
-            else opencode_context() if page_key == "coding-agent-api-keys"
-            else opencode_context() if page_key == "docs/agentrun"
+            else opencode_context() if page_key in {"coding-agent-api-keys", "docs/agentrun"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}

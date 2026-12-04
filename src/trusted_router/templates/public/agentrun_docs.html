@@ -5,7 +5,7 @@
 <div class="content-document" data-content-toc>
 <p>AgentRun, the open-source agent platform from Parcha Labs, can send every model request through TrustedRouter. Save TrustedRouter as the server's <strong>model gateway</strong> with the address <code>{{ api_base_url }}</code>, then pick a default model. The pi, Codex and OpenCode harnesses use that gateway, and so can the Claude harness, with one of the two setups below. Settings names follow AgentRun 0.4.127, as of <time datetime="2026-12-03">December 3, 2026</time>. These steps are for an AgentRun server you run yourself, locally or self-hosted.</p>
 <section class="content-section" id="why"><h2>Why run AgentRun on TrustedRouter</h2>
-<p>AgentRun lets you change an agent's harness and model without rebuilding it. TrustedRouter gives that choice one key: 600+ models from 100+ providers, on both APIs the harnesses speak (OpenAI Responses and Anthropic Messages). You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when agents run unattended or on a schedule.</p>
+<p>AgentRun lets you change an agent's harness and model without rebuilding it. TrustedRouter gives that choice one key: 600+ models from 100+ providers, on both APIs the harnesses speak (OpenAI Responses and Anthropic Messages). You choose which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a> or an EU-focused pool. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a>, which helps when agents run unattended or on a schedule.</p>
 </section>
 <section class="content-section" id="console"><h2>Set it up in the console</h2>
 <ol>
@@ -26,11 +26,9 @@ AGENT_MODEL=openai/gpt-6.1-terra</code></pre>
 </section>
 <section class="content-section" id="claude-code"><h2>Run the Claude harness</h2>
 <p>AgentRun's <strong>Claude</strong> harness (<code>claude-agent</code>, which runs Claude Code) uses the gateway only for the gateway's own models. Either name the model with AgentRun's gateway prefix, such as <code>agent-model/anthropic/claude-sonnet-5.5</code>, or make a Claude model the gateway's <strong>Default model</strong>.</p>
-<p>If the default is another vendor's model, such as <code>openai/gpt-6.1-terra</code>, and the agent names an <code>anthropic/</code> model or none, the Claude harness reads its own two settings instead. Without them, AgentRun refuses the run and asks for <code>ANTHROPIC_API_KEY</code>. Set both where AgentRun starts:</p>
+<p>If the default is another vendor's model, such as <code>openai/gpt-6.1-terra</code>, and the agent names an <code>anthropic/</code> model or none, the Claude harness reads its own two settings instead. Without them, AgentRun refuses the run and asks for <code>ANTHROPIC_API_KEY</code>. On a server you deploy with Docker or Render, set both where AgentRun starts. On a server from AgentRun's installer, name the model with the <code>agent-model/</code> prefix instead.</p>
 <pre data-example="claude-env"><code>ANTHROPIC_BASE_URL=https://api.trustedrouter.com
 ANTHROPIC_API_KEY=&lt;your TrustedRouter key&gt;</code></pre>
-<p>With AgentRun's installer, load both from your secrets into the shell first, then pass them by name on the install line so the background server keeps them, without the key itself appearing in your shell history:</p>
-<pre data-example="installer"><code>curl -fsSL https://agentrun.ai/install | ANTHROPIC_BASE_URL="$ANTHROPIC_BASE_URL" ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" sh</code></pre>
 <p>The address has no <code>/v1</code>: Claude Code adds <code>/v1/messages</code>. It sends Anthropic's own model IDs, such as <code>claude-sonnet-5-5</code>, and TrustedRouter resolves them to the listed Claude models. See <a href="/docs/claude-code">Claude Code with TrustedRouter</a> for prices and model choices.</p>
 </section>
 <section class="content-section" id="models"><h2>Which model to choose</h2>
@@ -47,7 +45,7 @@ ANTHROPIC_API_KEY=&lt;your TrustedRouter key&gt;</code></pre>
   -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"model":"openai/gpt-6.1-terra","input":"Reply with PONG only."}'</code></pre>
-<p>A 200 response with <code>PONG</code> in its output means AgentRun will reach the model.</p>
+<p>A reply with <code>PONG</code> in its output means AgentRun will reach the model.</p>
 </section>
 <section class="content-section" id="costs"><h2>Costs and spend caps</h2>
 <p>AgentRun estimates a run's cost from its own model catalog, so its figure can differ from TrustedRouter's bill, which includes TrustedRouter's fee. Use the key's <a href="/docs/spend-controls">spend limits</a> as the hard cap, and see <a href="/llm-gateway-pricing">gateway fees and a monthly workload</a>.</p>
