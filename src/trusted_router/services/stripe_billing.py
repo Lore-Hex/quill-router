@@ -21,6 +21,7 @@ from trusted_router.services.checkout_fees import (
 from trusted_router.services.email import sendable_address
 from trusted_router.services.paused_topup import refuse_topup_if_abuse_paused
 from trusted_router.services.stripe_radar import payment_account_signals
+from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
 
@@ -40,12 +41,10 @@ def _stripe_prefill_email(account_email: str | None) -> str | None:
     payer only types an email at Stripe. A usable address is passed through
     unchanged.
 
-    A disposable-domain address is deliberately still sent. Where Stripe
-    accepts it, Radar scores it as a risk signal and a fraud report blocks the
-    account's own address instead of whatever the payer would type. Stripe
-    refuses some well-formed disposable addresses outright; those get the 400
-    below, so such an account cannot reach a Checkout page by having the
-    address left out.
+    A disposable-domain address never gets here: the callers refuse billing
+    for such an account with a 403 before any Stripe call
+    (``require_non_disposable_billing_email``). The 400 below remains for a
+    permanent-domain address that Stripe still refuses.
     """
     if not account_email:
         return None
@@ -95,6 +94,7 @@ def create_checkout_session(
     customer_id: str | None,
     settings: Settings,
 ) -> dict[str, Any]:
+    require_non_disposable_billing_email(customer_email)
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)
@@ -233,6 +233,7 @@ def create_payment_method_session(
     cancel_url: str,
     settings: Settings,
 ) -> dict[str, Any]:
+    require_non_disposable_billing_email(customer_email)
     workspace = STORE.get_workspace(workspace_id)
     if workspace is None:
         raise api_error(404, "Workspace not found", ErrorType.NOT_FOUND)

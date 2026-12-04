@@ -83,6 +83,10 @@ from trusted_router.services.stripe_billing import (
     remove_saved_payment_method,
 )
 from trusted_router.services.stripe_fees import scale_processing_fee_cents
+from trusted_router.signup_gate import (
+    CHECKOUT_GUARD_DISPOSABLE_EMAIL,
+    DISPOSABLE_EMAIL_BILLING_MESSAGE,
+)
 from trusted_router.storage import STORE
 from trusted_router.typed_balance import live_credit_summary
 from trusted_router.types import ErrorType
@@ -130,6 +134,7 @@ _CHECKOUT_ERROR_COPY: dict[str, str] = {
     GUARD_CODE_UNAVAILABLE: PAYPAL_UNAVAILABLE_MESSAGE,
     GUARD_CODE_FIRST_TOPUP: PAYPAL_FIRST_TOPUP_MESSAGE,
     CHECKOUT_GUARD_BILLING_PAUSED: BILLING_PAUSED_MESSAGE,
+    CHECKOUT_GUARD_DISPOSABLE_EMAIL: DISPOSABLE_EMAIL_BILLING_MESSAGE,
 }
 
 # One line per redirect code the auto-refill handler sends back to the page.
@@ -559,7 +564,10 @@ def register(app: FastAPI) -> None:
                 cancel_url=f"{origin}/console/credits?payment_method=cancel",
                 settings=settings,
             )
-        except HTTPException:
+        except HTTPException as exc:
+            guard_code = checkout_guard_code(exc)
+            if guard_code is not None:
+                return RedirectResponse(url=f"/console/credits?error={guard_code}", status_code=303)
             return RedirectResponse(url="/console/credits?error=payment_method_unavailable", status_code=303)
         if str(data.get("mode", "")).startswith("mock"):
             return RedirectResponse(url="/console/credits?payment_method=mock", status_code=303)
