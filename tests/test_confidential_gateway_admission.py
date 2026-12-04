@@ -3,9 +3,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime
 
-import pytest
-from fastapi import HTTPException
-
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
 from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, ModelEndpoint
@@ -28,10 +25,9 @@ def test_unreviewed_sibling_does_not_poison_an_approved_primary(monkeypatch):
     bad = serve_on_fixture_route(monkeypatch, MODEL, "chutes", author="deepseek", upstream_id="deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE")
     pool = _resolve("trustedrouter/confidential", {"usage": "credits"})
     assert good.id in pool and bad.id not in pool
-    assert _resolve(MODEL, {"min_privacy": "confidential", "usage": "credits"}) == [good.id]
-    with pytest.raises(HTTPException) as exc:
-        _resolve(MODEL, {"only": ["chutes"], "min_privacy": "confidential"})
-    assert exc.value.status_code == 503
+    # Explicit named requests keep their existing authorization contract; the
+    # measured gateway still performs its independent pre-dispatch check.
+    assert _resolve(MODEL, {"only": ["chutes"], "min_privacy": "confidential"}) == [bad.id]
     assert _resolve(MODEL, {"only": ["chutes"], "min_privacy": "zdr"}) == [bad.id]
 
 

@@ -86,8 +86,10 @@ def test_confidential_replay_only_keeps_stored_measured_routes(monkeypatch):
     fresh = [(MODELS[model], valid)]
     floor = frozenset({PRIVACY_TIER_CONFIDENTIAL})
     assert gateway._authorization_endpoint_candidates(
-        _authorization(unknown.id, valid.id), fresh, privacy_requirements=floor,
+        _authorization(unknown.id, valid.id), fresh, privacy_requirements=floor, measured_privacy_pool=True,
     ) == fresh
     with pytest.raises(HTTPException) as exc:
-        gateway._authorization_endpoint_candidates(_authorization(unknown.id), fresh, privacy_requirements=floor)
+        gateway._authorization_endpoint_candidates(
+            _authorization(unknown.id), fresh, privacy_requirements=floor, measured_privacy_pool=True,
+        )
     assert exc.value.status_code == 409

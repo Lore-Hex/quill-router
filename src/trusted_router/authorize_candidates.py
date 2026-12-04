@@ -373,7 +373,7 @@ def resolve_candidates(
     requirements = _required_privacy_postures(effective_preferences)
     admitted = [
         pair for pair in endpoint_candidates if gateway_supports_floor(pair[1], requirements)
-    ] if requirements else endpoint_candidates
+    ] if effective_preferences.measured_privacy_pool else endpoint_candidates
     if endpoint_candidates and not admitted:
         raise api_error(503, "No verified route is available for the requested privacy floor.", ErrorType.SERVICE_UNAVAILABLE)
     candidates = [

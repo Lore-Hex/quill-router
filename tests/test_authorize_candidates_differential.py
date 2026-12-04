@@ -118,7 +118,7 @@ def test_router_admission_table_matches_the_pinned_gateway() -> None:
 
 def _reference_private_candidates(candidates: Any) -> Any:
     prefs = candidates.effective_preferences
-    if not ({3, 4} & (set(prefs.privacy_requirements) | {prefs.min_privacy_rank})):
+    if not prefs.measured_privacy_pool:
         return candidates
     allowed = [
         (m, e) for m, e in candidates
