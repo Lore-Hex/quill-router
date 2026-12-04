@@ -48,7 +48,12 @@ def test_public_reader_has_no_credentials_or_redirects(monkeypatch):
     assert "must-not-leave" not in repr(seen[0].header_items())
 
 
-@pytest.mark.parametrize("path", ["https://evil.invalid", "../other", "/user", "repos/other/repo/actions"])
+@pytest.mark.parametrize("path", [
+    "https://evil.invalid", "../other", "/user", "repos/other/repo/actions",
+    # Only main's copy of the observer itself is readable outside actions/.
+    "contents/scripts/other.py?ref=main", "contents/scripts/price_refresh_alerts.py?ref=evil",
+    "contents/scripts/price_refresh_alerts.py",
+])
 def test_public_reader_rejects_out_of_scope_paths(path):
     with pytest.raises(ValueError):
         alerts.public_gh(path)
@@ -255,9 +260,11 @@ def test_token_file_is_stripped_and_validated(tmp_path):
 class FakeGitHub:
     """api.github.com for the host observer: a stalled refresh, no ledger."""
 
-    def __init__(self, *, dispatch_status=204):
+    def __init__(self, *, dispatch_status=204, main_blob=None):
         self.requests = []
         self.dispatch_status = dispatch_status
+        # Main's copy of the observer; by default the copy under test.
+        self.main_blob = main_blob or alerts.installed_blob_sha()
         old = datetime.now(UTC) - timedelta(hours=3)
         self.old_run = {
             "id": 7, "run_attempt": 1, "head_sha": "a" * 40, "status": "completed",
@@ -279,6 +286,8 @@ class FakeGitHub:
             if self.dispatch_status != 204:
                 raise HTTPError(url, self.dispatch_status, "denied", {}, None)
             return self.Response(b"")
+        if url.endswith("/" + alerts.OBSERVER_SOURCE_PATH):
+            return self.Response(json.dumps({"sha": self.main_blob, "content": "..."}).encode())
         if "/search/issues" in url:
             return self.Response(b'{"total_count": 0, "incomplete_results": false, "items": []}')
         if "status=completed" in url or "status=" in url:
@@ -400,3 +409,89 @@ def test_cli_never_echoes_the_token(tmp_path):
         assert result.returncode == 1
         assert "Price refresh monitoring failed (ValueError)" in result.stderr
         assert TOKEN not in result.stdout + result.stderr
+
+
+def test_installed_blob_sha_is_the_git_blob_id():
+    # The comparison with main is only as good as this hash: prove it is git's.
+    root = Path(__file__).resolve().parents[1]
+    script = root / "scripts/price_refresh_alerts.py"
+    # A fixed git command on this repository's own file.
+    expected = subprocess.run(  # noqa: S603
+        ["git", "hash-object", str(script)],  # noqa: S607
+        capture_output=True, text=True, check=True, timeout=30,
+    ).stdout.strip()
+    assert alerts.installed_blob_sha() == expected
+
+
+def _write_host_state(path, **extra):
+    alerts.write_local_state(path, {"last_validated_at": datetime.now(UTC).isoformat(),
+                                    "sent": {}, **extra})
+
+
+def _events(sent):
+    return [payload["fingerprint"][1] for kind, payload in sent if kind == "event"]
+
+
+def test_host_observer_matching_main_clears_an_earlier_difference(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(days=3)).isoformat())
+    github = FakeGitHub()
+    monkeypatch.setattr(alerts, "build_opener", github)
+    alerts.main(state_path=path)
+    assert any(request.full_url.endswith(alerts.OBSERVER_SOURCE_PATH) for request in github.requests)
+    assert "observer_outdated_since" not in json.loads(path.read_text())
+    assert "observer_outdated" not in _events(host)
+
+
+def test_host_observer_reports_a_copy_that_differs_from_main_for_a_day(
+        tmp_path, monkeypatch, host, capsys):
+    path = tmp_path / "state.json"
+    _write_host_state(path)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="b" * 40))
+    # First sighting: recorded and logged, not yet reported (a reinstall
+    # normally follows the merge within the day).
+    alerts.main(state_path=path)
+    first_seen = alerts.timestamp(json.loads(path.read_text())["observer_outdated_since"])
+    assert datetime.now(UTC) - first_seen < timedelta(minutes=1)
+    assert "observer_outdated" not in _events(host)
+    assert "reinstall it" in capsys.readouterr().out
+    # Still different a day later: one error event, and the run itself is healthy.
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) - timedelta(hours=24)).isoformat())
+    alerts.main(state_path=path)
+    events = [payload for kind, payload in host if kind == "event"]
+    assert [event["fingerprint"] for event in events] == [["price-refresh", "observer_outdated"]]
+    assert events[0]["extra"]["main_blob"] == "b" * 40
+    assert events[0]["extra"]["installed_blob"] == alerts.installed_blob_sha()
+    assert host[-1][0] == "check_in" and host[-1][1]["status"] == "ok"
+    state = json.loads(path.read_text())
+    assert "observer_outdated" in state["sent"]
+    # The difference keeps its first-seen time across runs.
+    alerts.main(state_path=path)
+    assert json.loads(path.read_text())["observer_outdated_since"] == state["observer_outdated_since"]
+    # The six-hour cooldown bounds the reminders.
+    assert _events(host).count("observer_outdated") == 1
+
+
+def test_host_dry_run_previews_whether_the_copy_matches_main(tmp_path, monkeypatch, host, capsys):
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="c" * 40))
+    alerts.main(dry_run=True, state_path=tmp_path / "state.json")
+    assert json.loads(capsys.readouterr().out)["observer_current"] is False
+    assert list(tmp_path.iterdir()) == []
+    assert not host
+
+
+def test_host_observer_refuses_malformed_source_metadata(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path)
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub(main_blob="not-a-blob-id"))
+    with pytest.raises(ValueError, match="observer source metadata"):
+        alerts.main(state_path=path)
+    assert [payload["status"] for kind, payload in host if kind == "check_in"] == ["in_progress", "error"]
+
+
+def test_future_outdated_since_is_rejected(tmp_path, monkeypatch, host):
+    path = tmp_path / "state.json"
+    _write_host_state(path, observer_outdated_since=(datetime.now(UTC) + timedelta(hours=1)).isoformat())
+    monkeypatch.setattr(alerts, "build_opener", FakeGitHub())
+    with pytest.raises(ValueError, match="future timestamp"):
+        alerts.main(state_path=path)

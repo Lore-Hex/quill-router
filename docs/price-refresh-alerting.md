@@ -100,6 +100,20 @@ unchanged.
   The installer refuses to run, before any gcloud call, unless it is
   byte-identical to its own version at that SHA (on 2026-11-19 an older
   installer installed a newer unit without the credential it loads).
+* **Host observer outdated:** the host runs a copy, so a fix merged to
+  `scripts/price_refresh_alerts.py` does nothing until the observer is
+  reinstalled as above. On 2026-12-03 the host still ran the 2026-11-19 copy:
+  it had neither the read retries nor the two-failure paging threshold, and
+  Sentry still held its one-hour margin and one-failure threshold, so a single
+  transient read paged. Each host run now reads main's blob id for the script
+  and compares it with its own bytes; the difference is logged on the first
+  run that sees it and recorded in the local ledger (`observer_outdated_since`).
+  A copy that still differs a day later sends the `observer_outdated` error
+  (six-hour cooldown like the others) until a reinstall makes them match, which
+  also clears the record. It is a reminder, not a run failure: the check-in
+  stays OK. The read is the token's (or an anonymous) public read of one file,
+  and the dry run previews the result as `observer_current`. The unit and timer
+  are not compared; the installer always installs all three from one SHA.
 
 The first observed failure sends immediately. Each error class sends at most
 once per six hours across runs. Recovery closes the GitHub monitoring issue
