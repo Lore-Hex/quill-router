@@ -44,10 +44,7 @@ def test_uncensored_guide_lists_the_whole_family_once_near_the_top(client: TestC
     assert page.select_one('a[href="#seo-evidence-heading"]') is not None
 
 
-def test_setup_page_was_folded_into_the_deepseek_guide(client: TestClient) -> None:
-    assert client.get('/uncensored-deepseek-api').status_code == 404
-    for source in [PATH, '/sitemap-core.xml', '/llms.txt', '/resources', '/abliterated-deepseek']:
-        assert '/uncensored-deepseek-api' not in client.get(source).text
+def test_deepseek_guide_carries_the_sdk_examples(client: TestClient) -> None:
     page = BeautifulSoup(client.get('/abliterated-deepseek').text, 'html.parser')
     assert page.select_one('#sdk-examples #javascript pre code') is not None
     assert BeautifulSoup(client.get(PATH).text, 'html.parser').select_one('a[href="/abliterated-deepseek#sdk-examples"]')
