@@ -120,6 +120,7 @@ from trusted_router.gateway_boot import (
     verify_boot_auth,
     verify_boot_signature,
 )
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.gateway_timing import (
     gateway_phase,
     gateway_timing_phase,
@@ -3191,7 +3192,7 @@ def _authorization_endpoint_candidates(
             continue
         # A replay never restores a route the request's privacy floor now
         # excludes.
-        if not all(
+        if not gateway_supports_floor(endpoint, privacy_requirements) or not all(
             endpoint_meets_privacy_requirement(endpoint, requirement)
             for requirement in privacy_requirements
         ):

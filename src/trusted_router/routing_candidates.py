@@ -108,6 +108,7 @@ from trusted_router.catalog_privacy import (
     endpoint_privacy_tier as _endpoint_privacy_tier,
 )
 from trusted_router.catalog_registry import MODEL_ENDPOINTS, MODELS
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 
 # Compatibility re-export. Privacy remains the leaf implementation; older
@@ -306,6 +307,7 @@ def _privacy_candidate_models(
             or not _is_regular_chat_model(model)
             or model.id.endswith(":free")
             or not endpoint_meets_privacy_requirement(endpoint, requirement)
+            or not gateway_supports_floor(endpoint, (requirement,))
         ):
             continue
         if allowed_providers is not None and endpoint.provider not in allowed_providers:

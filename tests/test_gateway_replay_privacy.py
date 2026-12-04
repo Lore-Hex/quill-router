@@ -14,7 +14,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from trusted_router.catalog import MODEL_ENDPOINTS, MODELS, PRIVACY_TIER_ZERO_RETENTION
+from tests.fixture_routes import serve_on_fixture_route
+from trusted_router.catalog import (
+    MODEL_ENDPOINTS,
+    MODELS,
+    PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_ZERO_RETENTION,
+)
 from trusted_router.catalog_privacy import endpoint_zero_data_retention
 from trusted_router.routes.internal import gateway
 
@@ -71,3 +77,17 @@ def test_replay_fails_closed_when_no_stored_route_qualifies() -> None:
         fresh,
         privacy_requirements=frozenset({PRIVACY_TIER_ZERO_RETENTION}),
     ) == fresh
+
+
+def test_confidential_replay_only_keeps_stored_measured_routes(monkeypatch):
+    model = "deepseek/deepseek-v4.1-flash-1017"
+    valid = serve_on_fixture_route(monkeypatch, model, "tinfoil", author="deepseek", upstream_id="deepseek-v4-1-flash")
+    unknown = serve_on_fixture_route(monkeypatch, model, "chutes", author="deepseek", upstream_id="new-TEE")
+    fresh = [(MODELS[model], valid)]
+    floor = frozenset({PRIVACY_TIER_CONFIDENTIAL})
+    assert gateway._authorization_endpoint_candidates(
+        _authorization(unknown.id, valid.id), fresh, privacy_requirements=floor,
+    ) == fresh
+    with pytest.raises(HTTPException) as exc:
+        gateway._authorization_endpoint_candidates(_authorization(unknown.id), fresh, privacy_requirements=floor)
+    assert exc.value.status_code == 409

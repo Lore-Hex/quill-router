@@ -93,6 +93,41 @@ def _load_frozen() -> types.ModuleType:
 
 FROZEN_GATEWAY = _load_frozen()
 
+# Independent reference: the measured gateway's table, verbatim, not the
+# control-plane implementation. A catalog refresh may not extend this ceiling.
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_b032fe23.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "c986052a349d0cce19d32df11483a7cdd1838ff463e2fe430643f3458a5bbc85"
+_PRIVATE_IDENTITIES = {
+    (provider, model, upstream, usage)
+    for provider, model, upstream, byok in re.findall(
+        r'^\s*\{"([^"]+)", "([^"]+)", "([^"]+)"\}:\s*(true|false),', _GATEWAY_TABLE.decode(), re.M,
+    )
+    for usage in (("Credits", "BYOK") if byok == "true" else ("Credits",))
+}
+
+
+def test_router_admission_table_matches_the_pinned_gateway() -> None:
+    from trusted_router.gateway_confidential_routes import _GATEWAY_ROUTES
+
+    assert {
+        (*identity, usage)
+        for identity, byok in _GATEWAY_ROUTES.items()
+        for usage in (("Credits", "BYOK") if byok else ("Credits",))
+    } == _PRIVATE_IDENTITIES
+
+
+def _reference_private_candidates(candidates: Any) -> Any:
+    prefs = candidates.effective_preferences
+    if not ({3, 4} & (set(prefs.privacy_requirements) | {prefs.min_privacy_rank})):
+        return candidates
+    allowed = [
+        (m, e) for m, e in candidates
+        if (e.provider, m.id, e.upstream_id or m.id, e.usage_type) in _PRIVATE_IDENTITIES
+    ]
+    if candidates and not allowed:
+        raise api_error(503, "No verified route is available for the requested privacy floor.", "service_unavailable")
+    return RoutingCandidates(allowed, prefs)
+
 
 def _fixed_clock() -> types.SimpleNamespace:
     class _Clock(real_dt.datetime):
@@ -340,7 +375,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     candidates = old_chat(normalized, *args[1:], **kwargs)
                 except HTTPException as exc:
                     raise _reference_decide_refusal(exc, body) from None
-                return _reference_context_candidates(candidates, body)
+                return _reference_private_candidates(_reference_context_candidates(candidates, body))
 
             scope.setattr(module, "chat_route_endpoint_candidates", reference_chat)
             old_available = module.provider_model_available_from_gateway_region

@@ -25,8 +25,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from trustedrouter import AsyncTrustedRouter
 
+from trusted_router.catalog import MODEL_ENDPOINTS
+from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, PRIVACY_TIER_TRUSTED
+from trusted_router.catalog_privacy import endpoint_meets_privacy_requirement
 from trusted_router.config import Settings, parse_gateway_region_targets
 from trusted_router.enclave_regions import ENCLAVE_REGIONS
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.provider_contracts import INPUT_ONLY_PROVIDER_MODELS
 from trusted_router.provider_error_detail import (
     ProviderErrorDetail,
@@ -44,7 +48,7 @@ from trusted_router.storage_models import (
     ProviderBenchmarkSample,
     SyntheticProbeSample,
 )
-from trusted_router.synthetic.components import is_router_origin_error
+from trusted_router.synthetic.components import PRIVACY_ALIAS_PROBES, is_router_origin_error
 from trusted_router.synthetic.inference_sdk import (
     DEFAULT_CONTROL_PLANE_BASE_URL,
     build_inference_sdk,
@@ -447,6 +451,14 @@ async def _run_inference_sdk_probes(
                 target,
                 monitor_region=monitor_region,
                 model=model,
+            ),
+            *(
+                _run_billing_probe(
+                    billing_semaphore, privacy_alias_probe, sdk, target,
+                    monitor_region=monitor_region, model=alias,
+                )
+                for alias in PRIVACY_ALIAS_PROBES
+                if target.name == "canonical" and target.paid_probes and not target.connect_host and not target.attested
             ),
         )
         return list(results)
@@ -1211,6 +1223,41 @@ async def openai_chat_pong_probe(
         model=model,
         output_match=ok,
     )
+
+async def privacy_alias_probe(
+    sdk: AsyncTrustedRouter, target: SyntheticTarget, *, monitor_region: str, model: str,
+) -> SyntheticProbeSample:
+    """Exercise the customer's alias, not an explicit floor or a pinned provider."""
+    probe = PRIVACY_ALIAS_PROBES[model]
+    url = _api_url(target.api_base_url, "/chat/completions")
+    started = time.perf_counter()
+    try:
+        payload = await sdk.request("POST", "/chat/completions",
+            headers={"X-OpenRouter-Metadata": "enabled"},
+            json={"model": model, "messages": [{"role": "user", "content": PONG_PROMPT}],
+                  "max_tokens": 192, "metadata": {"trustedrouter_synthetic": "true"}})
+    except Exception as exc:  # noqa: BLE001 - classify without retaining content
+        return _sdk_failure_sample(probe, target, monitor_region, url, exc, started, model)
+    data = payload if isinstance(payload, dict) else {}
+    choices, usage = data.get("choices"), data.get("usage")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = choice.get("message")
+    visible = msg.get("content") if isinstance(msg, dict) else None
+    pong = choice.get("finish_reason") == "stop" and isinstance(visible, str) and _pong_matches(visible)
+    receipt = usage.get("provider_usage") if isinstance(usage, dict) else None
+    route = receipt if isinstance(receipt, dict) else {}
+    endpoint_id = route.get("selected_endpoint")
+    endpoint = MODEL_ENDPOINTS.get(endpoint_id) if isinstance(endpoint_id, str) else None
+    floor = PRIVACY_TIER_CONFIDENTIAL if model == "trustedrouter/confidential" else PRIVACY_TIER_TRUSTED
+    eligible = (endpoint is not None and route.get("selected_provider") == endpoint.provider
+                and route.get("selected_model") == endpoint.model_id and route.get("usage_type") == endpoint.usage_type
+                and endpoint_meets_privacy_requirement(endpoint, floor) and gateway_supports_floor(endpoint, (floor,)))
+    latency = _elapsed_ms(started)
+    return _sample(probe, target, monitor_region, url, status="up" if eligible and pong else "down",
+                   latency_milliseconds=latency, ttfb_milliseconds=latency, http_status=200,
+                   error_type="privacy_route_mismatch" if not eligible else None if pong else "pong_mismatch",
+                   model=model, output_match=pong)
+
 
 async def responses_pong_probe(
     sdk: AsyncTrustedRouter,
