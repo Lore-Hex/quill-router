@@ -327,6 +327,9 @@ def baseten_systemone_model_reviewed(model_id: str, upstream_id: str | None = No
 def provider_model_operator_held(
     provider_slug: str, model_id: str, upstream_id: str | None = None,
 ) -> bool:
+    # Catalog discovery is not an approval for managed or BYOK inference.
+    if provider_slug == "astorias":
+        return True
     if provider_slug in PROVIDER_INCIDENT_HOLD_REASONS:
         return True
     native_prefix = _NATIVE_HOSTED_MODEL_PREFIXES.get(provider_slug)
