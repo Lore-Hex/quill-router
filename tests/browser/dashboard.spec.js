@@ -206,6 +206,42 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
   return { scriptLoads, challengeBodies, verifyBodies };
 }
 
+// Only the MetaMask route may touch Cloudflare. With the wallet check on (every
+// challenge asks for one), a visitor who browses, opens sign-in and picks
+// Google loads no Turnstile script, renders no widget and sends nothing to
+// Cloudflare. Clicking MetaMask is the one thing that loads it, which also
+// proves the counter below would have seen a load.
+test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
+  const address = "0x7777777777777777777777777777777777777777";
+  const fakeTurnstile = `
+    window.turnstile = {
+      render(container, options) { setTimeout(() => options.callback("test-turnstile-token"), 0); return "widget-7"; },
+      remove() {},
+    };`;
+  const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
+  await page.route("**/auth/google/login**", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/html", body: "<main><h1>Google sign-in</h1></main>" });
+  });
+
+  await expect(page.getByRole("button", { name: /MetaMask/ })).toBeVisible();
+  for (const path of ["/models", "/trust", "/docs", "/?reason=signin"]) {
+    await page.goto(path);
+  }
+  await expect(page.getByRole("button", { name: /MetaMask/ })).toBeVisible();
+  expect(await page.evaluate(() => typeof window.turnstile)).toBe("undefined");
+  await expect(page.locator("#signinHumanCheck")).toBeHidden();
+  await page.locator('a[data-provider="google"]').click();
+  await expect(page.getByRole("heading", { name: "Google sign-in" })).toBeVisible();
+  expect(seen.scriptLoads).toEqual([]);
+  expect(seen.challengeBodies).toEqual([]);
+
+  await page.goto("/?reason=signin");
+  await page.getByRole("button", { name: /MetaMask/ }).click();
+  await expect(page).toHaveURL(/\/signed-in$/);
+  expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
+  expect(seen.challengeBodies).toEqual([{ address }]);
+});
+
 test("wallet sign-in sends a Turnstile token when the button asks for one", async ({ page }) => {
   const address = "0x3333333333333333333333333333333333333333";
   const fakeTurnstile = `
