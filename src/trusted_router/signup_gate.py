@@ -108,6 +108,32 @@ def require_non_disposable_email(email: str | None) -> None:
         raise api_error(403, DISPOSABLE_EMAIL_MESSAGE, ErrorType.FORBIDDEN)
 
 
+DISPOSABLE_EMAIL_BILLING_MESSAGE = (
+    "Billing is not available for accounts with a disposable email address. "
+    "Sign in with a Google or GitHub account whose primary email is permanent."
+)
+# The ``checkout_guard`` code on the refusal, so the console can show the
+# message on its credits page instead of a generic "unavailable" line.
+CHECKOUT_GUARD_DISPOSABLE_EMAIL = "billing_disposable_email"
+
+
+def require_non_disposable_billing_email(email: str | None) -> None:
+    """Refuse billing for an account whose email is at a disposable domain.
+
+    Called before any payment provider is contacted (Stripe Checkout, Stripe
+    payment-method setup, PayPal, Adyen), so a refused account leaves no
+    customer, session or order behind. Unlike ``require_non_disposable_email``
+    this applies to existing accounts too: some predate the domain list.
+    """
+    if is_disposable_email(email):
+        raise api_error(
+            403,
+            DISPOSABLE_EMAIL_BILLING_MESSAGE,
+            ErrorType.FORBIDDEN,
+            extra={"checkout_guard": CHECKOUT_GUARD_DISPOSABLE_EMAIL},
+        )
+
+
 WALLET_SIGNUPS_DISABLED_MESSAGE = (
     "New accounts cannot be created with a wallet. Sign in with Google or GitHub. "
     "Wallets that already have an account can still sign in."

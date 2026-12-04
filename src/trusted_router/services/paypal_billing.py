@@ -41,6 +41,7 @@ from trusted_router.services.stripe_fees import (
     PROCESSING_FEE_LINE_ITEM_NAME,
     ProcessingFee,
 )
+from trusted_router.signup_gate import require_non_disposable_billing_email
 from trusted_router.storage import STORE
 from trusted_router.storage_models import CreditProvenance
 from trusted_router.storage_rate_limits import InMemoryRateLimits
@@ -98,6 +99,7 @@ def create_paypal_checkout_session(
     customer_email: str | None,
     settings: Settings,
 ) -> dict[str, Any]:
+    require_non_disposable_billing_email(customer_email)
     credit_amount_cents = dollars_to_cents(body.amount)
     amount_microdollars = dollars_to_microdollars(body.amount)
     # PayPal purchases are priced on the card schedule.
