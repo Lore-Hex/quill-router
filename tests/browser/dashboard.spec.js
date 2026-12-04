@@ -207,10 +207,12 @@ async function walletWithHumanCheck(page, address, turnstileScript) {
 }
 
 // Only the MetaMask route may touch Cloudflare. With the wallet check on (every
-// challenge asks for one), a visitor who browses, opens sign-in and picks
-// Google loads no Turnstile script, renders no widget and sends nothing to
-// Cloudflare. Clicking MetaMask is the one thing that loads it, which also
-// proves the counter below would have seen a load.
+// challenge asks for one), a visitor who browses, opens sign-in in every way,
+// switches to sign-up, hovers or focuses the MetaMask button, and picks Google
+// or GitHub loads no Turnstile script, renders no widget, gets no element
+// pointing at Cloudflare and sends nothing there, even after each page's timers
+// have run for a minute. Clicking MetaMask is the one thing that loads it, which
+// also proves the counter below would have seen a load.
 test("only choosing MetaMask contacts Cloudflare, even with the wallet check on", async ({ page }) => {
   const address = "0x7777777777777777777777777777777777777777";
   const fakeTurnstile = `
@@ -218,25 +220,52 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
       render(container, options) { setTimeout(() => options.callback("test-turnstile-token"), 0); return "widget-7"; },
       remove() {},
     };`;
+  // Real time keeps flowing; runFor() below also jumps each page's timers ahead.
+  await page.clock.install();
   const seen = await walletWithHumanCheck(page, address, fakeTurnstile);
-  await page.route("**/auth/google/login**", async (route) => {
-    await route.fulfill({ status: 200, contentType: "text/html", body: "<main><h1>Google sign-in</h1></main>" });
-  });
-
-  await expect(page.getByRole("button", { name: /MetaMask/ })).toBeVisible();
-  for (const path of ["/models", "/trust", "/docs", "/?reason=signin"]) {
-    await page.goto(path);
+  for (const provider of ["google", "github"]) {
+    await page.route(`**/auth/${provider}/login**`, async (route) => {
+      await route.fulfill({ status: 200, contentType: "text/html", body: `<main><h1>${provider} sign-in</h1></main>` });
+    });
   }
-  await expect(page.getByRole("button", { name: /MetaMask/ })).toBeVisible();
-  expect(await page.evaluate(() => typeof window.turnstile)).toBe("undefined");
+  const metamask = page.getByRole("button", { name: /MetaMask/ });
+  const untouched = async (where) => {
+    await page.clock.runFor(60_000);
+    await page.waitForTimeout(250);
+    const state = await page.evaluate(() => ({
+      turnstile: typeof window.turnstile,
+      elements: document.querySelectorAll('[src*="challenges.cloudflare.com"], [href*="challenges.cloudflare.com"]').length,
+    }));
+    expect(state, where).toEqual({ turnstile: "undefined", elements: 0 });
+    expect(seen.scriptLoads, where).toEqual([]);
+    expect(seen.challengeBodies, where).toEqual([]);
+  };
+
+  await expect(metamask).toBeVisible();
+  await untouched("/?reason=signin");
+  for (const path of ["/models", "/trust", "/docs"]) {
+    await page.goto(path);
+    await untouched(path);
+  }
+  await page.goto("/");
+  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await expect(metamask).toBeVisible();
+  await page.getByRole("button", { name: "Create an account" }).click();
+  await metamask.hover();
+  await metamask.focus();
   await expect(page.locator("#signinHumanCheck")).toBeHidden();
-  await page.locator('a[data-provider="google"]').click();
-  await expect(page.getByRole("heading", { name: "Google sign-in" })).toBeVisible();
-  expect(seen.scriptLoads).toEqual([]);
-  expect(seen.challengeBodies).toEqual([]);
+  await untouched("header sign-in, sign-up switch, MetaMask hover and focus");
+  for (const provider of ["google", "github"]) {
+    await page.goto("/?reason=signin");
+    await page.locator(`a[data-provider="${provider}"]`).click();
+    await expect(page.getByRole("heading", { name: `${provider} sign-in` })).toBeVisible();
+    await untouched(`${provider} sign-in`);
+  }
 
   await page.goto("/?reason=signin");
-  await page.getByRole("button", { name: /MetaMask/ }).click();
+  await metamask.click();
+  await expect.poll(() => seen.scriptLoads.length).toBe(1);
+  await page.clock.runFor(1_000);
   await expect(page).toHaveURL(/\/signed-in$/);
   expect(seen.scriptLoads).toEqual(["https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"]);
   expect(seen.challengeBodies).toEqual([{ address }]);
