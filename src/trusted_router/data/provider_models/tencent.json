@@ -916,7 +916,7 @@
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-04T11:28:31Z",
+  "generated_at": "2026-12-04T13:28:37Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30
 }
