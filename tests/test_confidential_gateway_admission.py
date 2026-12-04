@@ -5,7 +5,11 @@ from datetime import UTC, datetime
 
 from tests.fixture_routes import drop_routes, serve_on_fixture_route
 from trusted_router.authorize_candidates import CandidateRequest, plan_route, resolve_candidates
-from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, ModelEndpoint
+from trusted_router.catalog_data import (
+    PRIVACY_TIER_CONFIDENTIAL,
+    PRIVACY_TIER_TRUSTED,
+    ModelEndpoint,
+)
 from trusted_router.config import Settings
 from trusted_router.gateway_confidential_routes import gateway_supports_floor
 
@@ -39,3 +43,7 @@ def test_route_identity_and_credential_mode_are_exact():
     assert not gateway_supports_floor(replace(managed, upstream_id="changed"), floor)
     assert not gateway_supports_floor(replace(managed, usage_type="BYOK"), floor)
     assert gateway_supports_floor(replace(managed, provider="tinfoil", usage_type="BYOK"), floor)
+    maple = replace(managed, provider="maple", model_id="amazon/ergo", upstream_id="ergo")
+    assert gateway_supports_floor(maple, floor)
+    assert not gateway_supports_floor(maple, {PRIVACY_TIER_TRUSTED})
+    assert gateway_supports_floor(managed, {PRIVACY_TIER_TRUSTED})

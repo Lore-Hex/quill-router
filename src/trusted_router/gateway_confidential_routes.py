@@ -53,6 +53,8 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
 
 
 def gateway_supports_floor(endpoint: ModelEndpoint, requirements: Collection[int]) -> bool:
+    if PRIVACY_TIER_TRUSTED in requirements and endpoint.provider not in {"tinfoil", "privatemode"}:
+        return False
     if PRIVACY_TIER_CONFIDENTIAL not in requirements and PRIVACY_TIER_TRUSTED not in requirements:
         return True
     byok = _GATEWAY_ROUTES.get((endpoint.provider, endpoint.model_id, endpoint.upstream_id or endpoint.model_id))

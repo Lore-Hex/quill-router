@@ -282,6 +282,7 @@ def _privacy_candidate_models(
     preferred_providers: tuple[str, ...] = (),
     preferred_models: tuple[str, ...] = (),
     allowed_providers: frozenset[str] | None = None,
+    require_gateway_admission: bool = False,
     limit: int = 12,
 ) -> list[Model]:
     """Unique chat models with an endpoint meeting one privacy requirement.
@@ -307,7 +308,7 @@ def _privacy_candidate_models(
             or not _is_regular_chat_model(model)
             or model.id.endswith(":free")
             or not endpoint_meets_privacy_requirement(endpoint, requirement)
-            or not gateway_supports_floor(endpoint, (requirement,))
+            or (require_gateway_admission and not gateway_supports_floor(endpoint, (requirement,)))
         ):
             continue
         if allowed_providers is not None and endpoint.provider not in allowed_providers:
@@ -392,20 +393,22 @@ def zdr_candidate_models(limit: int = 12) -> list[Model]:
     )
 
 
-def e2e_candidate_models(limit: int = 12) -> list[Model]:
+def e2e_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_CONFIDENTIAL,
         preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
         preferred_providers=("tinfoil", "phala"),
+        require_gateway_admission=require_gateway_admission,
         limit=limit,
     )
 
 
-def trusted_candidate_models(limit: int = 12) -> list[Model]:
+def trusted_candidate_models(limit: int = 12, *, require_gateway_admission: bool = False) -> list[Model]:
     return _privacy_candidate_models(
         requirement=PRIVACY_TIER_TRUSTED,
         preferred_models=(DEEPSEEK_V4_1_FLASH_1017_MODEL_ID,),
         preferred_providers=TRUSTED_PROVIDER_ORDER,
+        require_gateway_admission=require_gateway_admission,
         limit=limit,
     )
 
@@ -456,9 +459,9 @@ def meta_candidate_models(model_id: str) -> list[Model]:
     if model_id == ZDR_MODEL_ID:
         return zdr_candidate_models()
     if model_id == E2E_MODEL_ID:
-        return e2e_candidate_models()
+        return e2e_candidate_models(require_gateway_admission=True)
     if model_id == TRUSTED_MODEL_ID:
-        return trusted_candidate_models()
+        return trusted_candidate_models(require_gateway_admission=True)
     if model_id == MONITOR_MODEL_ID:
         return monitor_candidate_models()
     advisor_order = ADVISOR_CATALOG_MODEL_ORDERS.get(model_id)
