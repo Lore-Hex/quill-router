@@ -92,9 +92,10 @@ def _model_provider_privacy_override(
                 stores_content=False, provider_zero_data_retention=True,
                 provider_confidential_compute=True, provider_e2ee=True,
                 provider_policy="Managed API requests use Maple Transport V2. The measured gateway "
-                "accepts only the reproduced Maple front that pins the dedicated Ergo worker. "
+                "accepts only a Maple front whose attested measurement Maple has signed for production "
+                "or TrustedRouter has reproduced, as Maple's own SDK clients check. "
                 "Prompt and output retention is disabled for this managed account. No plaintext fallback.",
-                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/issues/970",
+                provider_policy_url="https://github.com/Lore-Hex/quill-cloud-proxy/blob/main/docs/providers/maple.md",
             )
     override = _MODEL_PROVIDER_PRIVACY_OVERRIDES.get(
         (model_id, provider_slug)
