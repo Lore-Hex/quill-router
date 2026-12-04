@@ -301,6 +301,35 @@ def test_oauth_domain_is_apex_only_even_for_hosts_that_map_to_an_alias(
     assert _request_oauth_domain(_request(host), Settings(environment="test")) == expected
 
 
+@pytest.mark.parametrize("domain", ["trustedrouter.com", "allyrouter.com"])
+def test_status_host_metamask_entry_opens_sign_in_on_the_apex(client: TestClient, domain: str) -> None:
+    # The status host redirects /v1/auth/* to the apex, so a SIWE POST from
+    # its page would become a cross-origin redirect and fail.
+    from bs4 import BeautifulSoup
+
+    def modal(host: str, path: str):
+        response = client.get(path, headers={"host": host, "accept": "text/html"})
+        found = BeautifulSoup(response.text, "html.parser").select_one("#signinModal")
+        assert found is not None, (host, path, response.status_code)
+        return found
+
+    status_host = f"status.{domain}"
+    for host, path in (
+        (status_host, "/"),
+        (status_host, "/status"),
+        (status_host, "/status/history"),
+        (status_host, "/healthz"),
+    ):
+        dialog = modal(host, path)
+        assert dialog.select_one("[data-action=\"metamask-signin\"]") is None, (host, path)
+        assert [a["href"] for a in dialog.select("a.signin-metamask")] == [
+            f"https://{domain}/?reason=signin"
+        ], (host, path)
+    on_apex = modal(domain, "/status")
+    assert on_apex.select_one("[data-action=\"metamask-signin\"]") is not None
+    assert on_apex.select("a.signin-metamask") == []
+
+
 def test_everything_the_trust_page_loads_stays_on_the_trust_host(client: TestClient) -> None:
     # A stylesheet, script, preload or string-literal fetch/sendBeacon target
     # that the redirect sent to the apex would break the trust page, so each

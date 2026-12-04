@@ -130,7 +130,7 @@ from trusted_router.domains import (
     request_control_domain,
     request_hostname,
     status_hostname_for_domain,
-    trust_host_signin_origin,
+    subdomain_signin_origin,
 )
 from trusted_router.encrypted_ai import directory_view
 from trusted_router.exchange_analytics import ExchangeEvent, accept_event
@@ -1374,7 +1374,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
             return await trust_page_response(
                 public_domain=domain,
                 api_base_url=api_base_url,
-                signin_origin=trust_host_signin_origin(settings, hostname),
+                signin_origin=subdomain_signin_origin(settings, hostname),
             )
         if is_status_hostname(settings, hostname):
             return await _cached_status_page_response(
@@ -1405,7 +1405,7 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
         return await trust_page_response(
             public_domain=request_control_domain(request, settings),
             api_base_url=request_api_base_url(request, settings),
-            signin_origin=trust_host_signin_origin(settings, request_hostname(request)),
+            signin_origin=subdomain_signin_origin(settings, request_hostname(request)),
         )
 
     @public_html_route("/claude-vs-chatgpt")
@@ -3246,7 +3246,11 @@ def _status_history_page_html(
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
-        wallet_signin_href=settings.wallet_signin_href,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=_status_snapshot(settings),
         history=history,
@@ -4118,7 +4122,11 @@ def _status_page_html(settings: Settings, *, host: str) -> str:
         ),
         google_enabled=settings.google_oauth_enabled,
         github_enabled=settings.github_oauth_enabled,
-        wallet_signin_href=settings.wallet_signin_href,
+        wallet_signin_href=(
+            f"{signin_origin}/?reason=signin"
+            if (signin_origin := subdomain_signin_origin(settings, hostname))
+            else settings.wallet_signin_href
+        ),
         static_version=settings.release,
         snapshot=snapshot,
         public_client_observed_enabled=settings.public_client_observed_enabled,

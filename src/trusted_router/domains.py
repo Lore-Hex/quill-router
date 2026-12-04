@@ -120,14 +120,15 @@ def is_trust_hostname(settings: Settings, hostname: str) -> bool:
     return any(hostname == f"trust.{domain}" for domain in configured_control_domains(settings))
 
 
-def trust_host_signin_origin(settings: Settings, hostname: str) -> str | None:
-    """The apex origin a page on a trust host sends sign-in to, else None.
+def subdomain_signin_origin(settings: Settings, hostname: str) -> str | None:
+    """The apex origin a page on a trust or status host sends sign-in to.
 
-    Control signs in only for an apex origin, so a page served on a trust host
-    links its MetaMask entry to the apex sign-in dialog instead of running SIWE
-    there. Its OAuth links follow the middleware redirect to the same apex.
+    Control signs in only for an apex origin, so a page served on one of those
+    hosts links its MetaMask entry to the apex sign-in dialog instead of
+    running SIWE there; its OAuth links follow the middleware redirect to the
+    same apex. Any other host gets None and keeps the configured behaviour.
     """
-    if not is_trust_hostname(settings, hostname):
+    if not (is_trust_hostname(settings, hostname) or is_status_hostname(settings, hostname)):
         return None
     return f"https://{control_domain_for_hostname(settings, hostname)}"
 
