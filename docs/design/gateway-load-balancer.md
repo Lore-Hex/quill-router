@@ -4,14 +4,14 @@ Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
 proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
-#3110. The reconciler's setting is `off`:
-no name points at the balancer, and nothing a client sees has changed. Steps
-4 and 5 are planned here and not built; each section lists what has to be
-true first. Of step 4's prerequisites, this repository's two are done in the
-change that carries this revision: the receipt-key collector enumerates the
-VMs without the canonical name, and the backend service keeps no connection
-log. Two measurements step 4 needs were made in production on 2026-12-04
-(step 3, "Not verified").
+#3110. The reconciler's setting is `off`: no name points at the balancer, and
+nothing a client sees has changed. Steps 4 and 5 are planned here and not
+built; each section lists what has to be true first. Of step 4's
+prerequisites, this repository's two are done in the change that carries
+this revision: the receipt-key collector enumerates the VMs without the
+canonical name, and the backend service keeps no connection log. Five of the
+items step 3 left unverified were done in production on 2026-12-04, and two
+are open (step 3, "Not verified").
 
 ## Why
 
