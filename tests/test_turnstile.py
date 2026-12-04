@@ -431,7 +431,10 @@ def test_turnstile_is_a_listed_subprocessor() -> None:
     rows = client.get("/legal/subprocessors.json").json()["system_subprocessors"]
     row = next(item for item in rows if item["name"] == "Cloudflare Turnstile")
     assert "human check" in row["purpose"].lower()
-    assert "never the visitor's IP address" in row["data_access"]
+    # Both places it runs: MetaMask sign-in and the wallet email form.
+    assert "metamask sign-in" in row["purpose"].lower()
+    assert "email verification form" in row["purpose"].lower()
+    assert "never the visitor's IP address, email address or wallet address" in row["data_access"]
     assert "Cloudflare Turnstile" in client.get("/legal/subprocessors").text
 
 

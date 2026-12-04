@@ -59,6 +59,7 @@ from trusted_router.request_limits import (
     rate_limit_headers,
 )
 from trusted_router.security import constant_time_equal
+from trusted_router.services import turnstile
 from trusted_router.spend_windows import (
     SPEND_WINDOW_DECISION_STATE,
     KeyWindowLimitDecision,
@@ -400,6 +401,12 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             return limited
         return await call_next(request)
 
+    # The sign-in modal is on every public page. Where its MetaMask button
+    # runs the wallet handshake on this origin, the challenge may ask for a
+    # Turnstile check, so the policy allows that one origin (when, see
+    # services/turnstile.py). Nothing loads unless a challenge asks.
+    wallet_signup_origins = turnstile.wallet_signin_page_origins(settings)
+
     @app.middleware("http")
     async def security_headers_middleware(
         request: Request,
@@ -450,7 +457,9 @@ def register_http_middleware(app: FastAPI, settings: Settings) -> None:
             # before a blocked script can break a money path. Flip this to
             # "content-security-policy" once the violation reports are clean.
             for header in CSP_HEADER_NAMES:
-                response.headers.setdefault(header, content_security_policy(nonce))
+                response.headers.setdefault(
+                    header, content_security_policy(nonce, extra_origins=wallet_signup_origins),
+                )
         return response
 
     # Registered last, therefore outermost in Starlette. It never rejects or
@@ -494,11 +503,14 @@ CSP_SCRIPT_ORIGINS = (
 def content_security_policy(nonce: str, *, extra_origins: tuple[str, ...] = ()) -> str:
     """Build the policy for one request.
 
-    ``extra_origins`` join script-src and frame-src for one response only. A
-    route that renders a third-party widget sets this header itself (the
-    middleware below only fills it in when absent), so the origin is allowed
-    on that page and nowhere else; the Turnstile check on the email form is
-    the one such page (services/turnstile.py).
+    ``extra_origins`` join script-src and frame-src. A route that renders a
+    third-party widget sets this header itself (the middleware below only
+    fills it in when absent), so the origin is allowed on that page and
+    nowhere else; the Turnstile check on the email form is one such page
+    (services/turnstile.py). The other is the wallet sign-up check: its
+    button is in the sign-in modal on every public page, so where that
+    button runs the wallet handshake the middleware adds the Turnstile origin
+    to every HTML response.
 
     ``script-src`` carries a nonce, which makes browsers IGNORE any
     ``'unsafe-inline'`` there -- that is the whole point, and why every inline

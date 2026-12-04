@@ -1019,6 +1019,12 @@ class Settings(BaseSettings):
     turnstile_mode: Literal["off", "enforce"] = "off"
     turnstile_site_key: str = ""
     turnstile_secret_key: str | None = Field(default=None, repr=False)
+    # The same check before a sign-in can create a wallet account (wallet
+    # challenges ask the browser to solve it). Its own switch, so it can be
+    # turned on only after the public service serves a client that solves it,
+    # and off without dropping the email-form check. Needs turnstile_mode
+    # "enforce" (for the keys).
+    turnstile_wallet_signup: Literal["off", "enforce"] = "off"
     # Durable post-signup activation reminders. Zero keeps the in-process
     # worker disabled in local/test environments. Production runs one bounded
     # pass per minute; an atomic milestone claim prevents duplicate sends when
@@ -1841,6 +1847,8 @@ class Settings(BaseSettings):
             raise ValueError(
                 "TR_TURNSTILE_MODE=enforce requires TR_TURNSTILE_SITE_KEY and TR_TURNSTILE_SECRET_KEY"
             )
+        if self.turnstile_wallet_signup == "enforce" and self.turnstile_mode != "enforce":
+            raise ValueError("TR_TURNSTILE_WALLET_SIGNUP=enforce requires TR_TURNSTILE_MODE=enforce")
         return self
 
     @model_validator(mode="after")
