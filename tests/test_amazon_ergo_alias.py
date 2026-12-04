@@ -1,9 +1,11 @@
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from scripts.pricing.model_ids import canonicalize_native_model_id
+from tests.pinned_manifests import serve_committed_route
 from trusted_router.catalog import MODELS, endpoint_for_id
 from trusted_router.routes.internal.gateway import (
     _endpoint_for_id_compat,
@@ -19,7 +21,13 @@ MODEL = "amazon/ergo"
 ALIAS = "amazon-fmr/ergo"
 
 
-def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(client: TestClient) -> None:
+def test_stock_ergo_has_one_public_page_and_keeps_the_api_alias(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # The alias and the routes it lists, whether or not the hourly refresh
+    # holds a committed route this hour because its host refuses it.
+    for host in ("chutes", "io-net", "maple"):
+        serve_committed_route(monkeypatch, tmp_path / host, f"{MODEL}@{host}/prepaid")
     assert canonicalize_native_model_id("Amazon-FMR/Ergo") == MODEL
     assert canonical_model_id(ALIAS + ":nitro") == MODEL
     assert ALIAS not in MODELS

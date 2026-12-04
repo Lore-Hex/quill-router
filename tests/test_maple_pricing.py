@@ -7,6 +7,7 @@ import pytest
 
 from scripts.pricing.base import ModelPrice
 from scripts.pricing.providers import maple
+from tests.pinned_manifests import serve_committed_route
 from trusted_router.provider_manifest_policy import (
     EXPIRED_PROVIDER_MANIFEST,
     provider_manifest_valid_until,
@@ -535,10 +536,16 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
     (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
 ])
-def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(uncached, cached, output, model, native, tariff):
+def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(
+    monkeypatch, tmp_path, uncached, cached, output, model, native, tariff,
+):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars
     from trusted_router.catalog import MODEL_ENDPOINTS
 
+    # The committed tariff of each published Maple route, whether or not the
+    # hourly refresh holds one this hour because Maple refuses it.
+    for published in (maple.MODEL_ID, "amazon/ergo"):
+        serve_committed_route(monkeypatch, tmp_path / published.replace("/", "_"), f"{published}@maple/prepaid")
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
     assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
     endpoint, = [row for row in maple_rows if row.model_id == model]
