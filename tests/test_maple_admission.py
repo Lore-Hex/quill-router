@@ -13,6 +13,8 @@ from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_GATEWAY_REGIONS,
     BEDROCK_RUNTIME_PROFILES,
     MAPLE_GATEWAY_REGIONS,
+    MAPLE_INKLING_MODEL_ID,
+    MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
     provider_model_available_from_gateway_region,
@@ -71,6 +73,7 @@ def test_control_plane_alias_does_not_admit_unqualified_fleet(monkeypatch, regio
     monkeypatch.setattr(provider_contracts, "MAPLE_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", qualified)
     monkeypatch.setattr(provider_contracts, "BEDROCK_RUNTIME_GATEWAY_REGIONS", qualified)
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", qualified)
     monkeypatch.delenv("TR_SERVING_REGION", raising=False)
     monkeypatch.setenv("TR_PRIMARY_REGION", region)
     monkeypatch.setenv("TR_ENVIRONMENT", "production")
@@ -128,7 +131,9 @@ def test_maple_checkpoint_names_its_weights_author_not_host():
     ("aws-eu-west-3", True), ("azure-uaenorth", True),
 ])
 @pytest.mark.parametrize("privacy", ["confidential", "trusted"])
-@pytest.mark.parametrize("model,native", [(MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo")])
+@pytest.mark.parametrize("model,native", [
+    (MAPLE_MODEL_ID, MAPLE_NATIVE_ID), ("amazon/ergo", "ergo"), (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID),
+])
 def test_maple_authorization_does_not_infer_the_gateways_origin(
     monkeypatch, tmp_path, origin, admitted, privacy, model, native,
 ):
@@ -159,7 +164,7 @@ def test_maple_authorization_does_not_infer_the_gateways_origin(
     resolved = resolve_candidates(
         plan, request, region="us-central1", at=datetime(2026, 10, 29, tzinfo=UTC),
     )
-    if model == "amazon/ergo":
+    if model in {"amazon/ergo", MAPLE_INKLING_MODEL_ID}:
         admitted = origin in {"us-central1", "us-east4", "europe-west4", "us-west1"}
     assert bool(resolved.candidates) is admitted
     if admitted:
@@ -285,3 +290,30 @@ def test_ergo_snapshot_catalog_and_privacy_require_own_qualification(monkeypatch
     assert endpoint_confidential_compute(endpoint) is admitted
     assert _gateway_regions(endpoint).only == (("aws-eu-west-1", "eu-west-1") if admitted else ())
     assert not provider_model_available_from_gateway_region("maple", "amazon/ergo", "us-central1")
+
+
+@pytest.mark.parametrize("qualified", [frozenset(), frozenset({"us-central1"})])
+@pytest.mark.parametrize("model,native,usage", [
+    (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID, "Credits"),
+    (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID, "BYOK"),
+    (MAPLE_INKLING_MODEL_ID, "inkling-2-small", "Credits"),
+    ("thinkingmachines/inkling-2-small", MAPLE_INKLING_NATIVE_ID, "Credits"),
+])
+def test_inkling_privacy_and_snapshot_require_exact_qualified_worker(monkeypatch, qualified, model, native, usage):
+    from trusted_router import provider_contracts
+    from trusted_router.catalog_privacy import (
+        endpoint_confidential_compute,
+        endpoint_zero_data_retention,
+    )
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", qualified)
+    monkeypatch.setenv("TR_SERVING_REGION", "us-central1")
+    endpoint = replace(next(iter(MODEL_ENDPOINTS.values())), provider="maple",
+                       model_id=model, upstream_id=native, usage_type=usage)
+    admitted = bool(qualified) and (model, native, usage) == (MAPLE_INKLING_MODEL_ID, MAPLE_INKLING_NATIVE_ID, "Credits")
+    endpoints = {endpoint.id: endpoint}
+    apply_gateway_admission_holds({}, endpoints)
+    assert bool(endpoints) is admitted
+    assert endpoint_confidential_compute(endpoint) is admitted
+    assert endpoint_zero_data_retention(endpoint) is admitted
+    assert _gateway_regions(endpoint).only == (("us-central1",) if admitted else ())
