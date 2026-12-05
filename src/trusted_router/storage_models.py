@@ -309,13 +309,33 @@ def workspace_billing_paused(workspace: object | None) -> bool:
     )
 
 
+#: The identity-verification gate (``identity_gate``): the owner's email is
+#: at a disposable domain and their identity is not approved. Written and
+#: lifted on the document only, by ``update_workspace(identity_paused=...)``.
+IDENTITY_PAUSE_CAUSE = "identity_verification"
+
 #: Pause causes owned by the workspace document. The legacy "migration"
-#: quiesce (``update_workspace(billing_paused=...)``) is written to the
-#: document only, so a writer that rebuilds the document's causes from the
-#: shard set must carry it across, and must never put it on the shards:
-#: dropped, it lets a quiesced workspace take new work; copied, it outlives the
-#: unpause, which edits the document only.
-DOCUMENT_ONLY_PAUSE_CAUSES = frozenset({"migration", "federation"})
+#: quiesce (``update_workspace(billing_paused=...)``) and the identity gate are
+#: written to the document only, so a writer that rebuilds the document's
+#: causes from the shard set must carry them across, and must never put them on
+#: the shards: dropped, they let a paused workspace take new work; copied, they
+#: outlive the unpause, which edits the document only.
+DOCUMENT_ONLY_PAUSE_CAUSES = frozenset({"migration", "federation", IDENTITY_PAUSE_CAUSE})
+
+def apply_identity_pause(workspace: Workspace, paused: bool) -> None:
+    """Add or lift the identity-verification gate on a workspace document.
+
+    The reason is left alone: it names the latest operator pause, and the
+    gate's own refusal (``assert_workspace_billing_active``) needs none."""
+
+    causes = set(workspace.billing_pause_causes)
+    if paused:
+        causes.add(IDENTITY_PAUSE_CAUSE)
+    else:
+        causes.discard(IDENTITY_PAUSE_CAUSE)
+    workspace.billing_pause_causes = sorted(causes)
+    workspace.billing_paused = bool(causes)
+
 
 #: Causes a federated shadow imports from its home plane's record: the home
 #: pause ("federation") and the home abuse suspension ("abuse"). A refresh

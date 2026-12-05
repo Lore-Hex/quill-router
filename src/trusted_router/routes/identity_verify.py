@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from trusted_router.auth import ManagementPrincipal, SettingsDep
 from trusted_router.config import Settings
 from trusted_router.errors import api_error
+from trusted_router.identity_gate import sync_owner_identity_gate_best_effort
 from trusted_router.money import VERIFF_ATTEMPT_FEE_MICRODOLLARS
 from trusted_router.services.veriff import (
     VeriffError,
@@ -130,6 +131,7 @@ def start_identity_session(
         )
         if updated is None:
             raise api_error(404, "User not found", ErrorType.NOT_FOUND)
+        sync_owner_identity_gate_best_effort(STORE, user.id)
     return IdentitySessionResult(url=session.url, status=updated.identity_status)
 
 

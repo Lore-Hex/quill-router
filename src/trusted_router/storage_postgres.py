@@ -191,6 +191,7 @@ from trusted_router.storage_models import (
     Workspace,
     _is_byok,
     _is_expired,
+    apply_identity_pause,
     document_pause_causes,
     federated_api_key_from_record,
     federated_workspace_from_record,
@@ -1830,10 +1831,12 @@ class PostgresStore(OperationalAnalyticsReads):
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
         origin_policy: str | None = None,
+        identity_paused: bool | None = None,
     ) -> Workspace | None:
         return self._run_transaction(lambda conn: self._update_workspace_tx(
             conn, workspace_id, name=name, deleted=deleted, origin_policy=origin_policy,
             billing_paused=billing_paused, billing_pause_reason=billing_pause_reason,
+            identity_paused=identity_paused,
         ))
 
     def _update_workspace_tx(
@@ -1841,6 +1844,7 @@ class PostgresStore(OperationalAnalyticsReads):
         deleted: bool | None = None, billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
         origin_policy: str | None = None,
+        identity_paused: bool | None = None,
     ) -> Workspace | None:
         workspace = self._read_entity_tx(
             conn, "workspace", workspace_id, Workspace, for_update=True
@@ -1907,6 +1911,8 @@ class PostgresStore(OperationalAnalyticsReads):
                 causes.discard("migration")
             workspace.billing_pause_causes = sorted(causes)
             workspace.billing_paused = bool(causes)
+        if identity_paused is not None:
+            apply_identity_pause(workspace, identity_paused)
         if billing_pause_reason is not None:
             workspace.billing_pause_reason = billing_pause_reason
         if owner is not None:

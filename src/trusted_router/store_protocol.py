@@ -269,6 +269,7 @@ class Store(Protocol):
         billing_paused: bool | None = ...,
         billing_pause_reason: str | None = ...,
         origin_policy: str | None = ...,
+        identity_paused: bool | None = ...,
     ) -> Workspace | None: ...
     def transfer_workspace_ownership(
         self, workspace_id: str, new_owner_user_id: str

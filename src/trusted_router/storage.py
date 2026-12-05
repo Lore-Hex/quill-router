@@ -119,6 +119,7 @@ from trusted_router.storage_models import (
     WalletChallenge,
     Workspace,
     _is_expired,
+    apply_identity_pause,
     federated_api_key_from_record,
     federated_workspace_from_record,
     iso_now,
@@ -880,6 +881,7 @@ class InMemoryStore:
         billing_paused: bool | None = None,
         billing_pause_reason: str | None = None,
         origin_policy: str | None = None,
+        identity_paused: bool | None = None,
     ) -> Workspace | None:
         with self._lock:
             workspace = self.workspaces.get(workspace_id)
@@ -928,6 +930,8 @@ class InMemoryStore:
                     causes.discard("migration")
                 workspace.billing_pause_causes = sorted(causes)
                 workspace.billing_paused = bool(causes)
+            if identity_paused is not None:
+                apply_identity_pause(workspace, identity_paused)
             if billing_pause_reason is not None:
                 workspace.billing_pause_reason = billing_pause_reason
             return workspace

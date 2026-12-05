@@ -17,6 +17,10 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from trusted_router.acquisition import track_console
 from trusted_router.auth import SettingsDep
 from trusted_router.errors import assert_workspace_billing_active
+from trusted_router.identity_gate import (
+    IDENTITY_REQUIRED_MESSAGE,
+    require_identity_for_key_creation,
+)
 from trusted_router.money import dollars_to_microdollars, key_limit_dollars, microdollars_to_decimal
 from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, money, render
 from trusted_router.routes.console.social_rewards import _same_origin
@@ -34,6 +38,7 @@ _FLASH = {
     "saved:enabled": ("success", "Key enabled."),
     "saved:deleted": ("success", "Key deleted."),
     "error:limit": ("error", "Budgets must be non-negative dollar amounts."),
+    "error:identity-required": ("error", IDENTITY_REQUIRED_MESSAGE),
     "error:delete-active": ("error", "Disable the key first, then delete it."),
     "error:strict-first-limit": ("error", STRICT_FIRST_LIMIT_MESSAGE),
     "error:management-confirmation": (
@@ -42,6 +47,17 @@ _FLASH = {
 }
 
 _HEADERS = {"Cache-Control": "private, no-store", "Referrer-Policy": "same-origin"}
+
+
+def _identity_checked_workspace(ctx: ConsoleContext) -> Any | None:
+    """The workspace to mint a key in, or None when the identity gate refuses
+    (an owner or creator on a disposable domain without approved identity)."""
+    try:
+        return require_identity_for_key_creation(STORE, ctx.workspace, acting_user=ctx.user)
+    except HTTPException as exc:
+        if exc.status_code == 403:
+            return None
+        raise
 
 
 def _management_key_token(ctx: ConsoleContext) -> str:
@@ -134,7 +150,10 @@ def register(app: FastAPI) -> None:
             monthly_micro = _parse_limit(limit_monthly)
         except ValueError:
             return RedirectResponse(url="/console/api-keys?error=limit", status_code=303)
-        assert_workspace_billing_active(ctx.workspace)  # quiesce: no new keys while paused
+        workspace = _identity_checked_workspace(ctx)
+        if workspace is None:
+            return RedirectResponse(url="/console/api-keys?error=identity-required", status_code=303)
+        assert_workspace_billing_active(workspace)  # quiesce: no new keys while paused
         raw, _ = STORE.create_api_key(
             workspace_id=ctx.workspace.id,
             name=name,
@@ -171,7 +190,13 @@ def register(app: FastAPI) -> None:
             )
         if not name.strip():
             raise HTTPException(400, "A key name is required")
-        assert_workspace_billing_active(ctx.workspace)
+        workspace = _identity_checked_workspace(ctx)
+        if workspace is None:
+            return RedirectResponse(
+                "/console/api-keys?error=identity-required#management-keys",
+                status_code=303, headers=_HEADERS,
+            )
+        assert_workspace_billing_active(workspace)
         raw, _ = STORE.create_api_key(
             workspace_id=ctx.workspace.id,
             name=name.strip(),

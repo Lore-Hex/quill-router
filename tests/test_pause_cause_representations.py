@@ -23,6 +23,7 @@ from trusted_router import storage_gcp
 from trusted_router.storage_gcp_counter_dml import release_credit
 from trusted_router.storage_legacy_trust import postgres_pause, recover_released_postgres
 from trusted_router.storage_models import (
+    IDENTITY_PAUSE_CAUSE,
     AdverseTrustEvent,
     CreditProvenance,
     document_pause_causes,
@@ -287,3 +288,54 @@ def test_postgres_recovery_keeps_migration_on_the_document_only(
     store._run_transaction(lambda c: recover_released_postgres(c, workspace_id, store))
 
     _assert_postgres(conn, workspace_id, document=["migration"], shards=[])
+
+
+# --- The identity gate is document-only too -----------------------------------
+
+
+def test_spanner_identity_gate_survives_an_abuse_latch_and_clear(
+    spanner: tuple[Any, Any, str],
+) -> None:
+    store, database, workspace_id = spanner
+    store.update_workspace(workspace_id, identity_paused=True)
+    _assert_spanner(database, workspace_id, document=[IDENTITY_PAUSE_CAUSE], shards=[])
+
+    _latch(store, workspace_id)
+    _assert_spanner(
+        database, workspace_id, document=["abuse", IDENTITY_PAUSE_CAUSE], shards=["abuse"]
+    )
+    _clear(store, workspace_id)
+
+    _assert_spanner(database, workspace_id, document=[IDENTITY_PAUSE_CAUSE], shards=[])
+    store.update_workspace(workspace_id, identity_paused=False)
+    _assert_spanner(database, workspace_id, document=[], shards=[])
+
+
+def test_postgres_identity_gate_survives_an_abuse_latch_and_clear(
+    postgres: tuple[Any, Any, str],
+) -> None:
+    store, conn, workspace_id = postgres
+    store.update_workspace(workspace_id, identity_paused=True)
+    _assert_postgres(conn, workspace_id, document=[IDENTITY_PAUSE_CAUSE], shards=[])
+
+    _latch(store, workspace_id)
+    _clear(store, workspace_id)
+
+    _assert_postgres(conn, workspace_id, document=[IDENTITY_PAUSE_CAUSE], shards=[])
+    store.update_workspace(workspace_id, identity_paused=False)
+    _assert_postgres(conn, workspace_id, document=[], shards=[])
+
+
+def test_memory_identity_gate_survives_an_abuse_latch_and_clear() -> None:
+    from trusted_router.storage import InMemoryStore
+
+    store = InMemoryStore()
+    workspace_id = store.create_workspace("owner", "pause", trial_credit_microdollars=0).id
+    store.update_workspace(workspace_id, identity_paused=True, billing_paused=True)
+    _latch(store, workspace_id)
+    _clear(store, workspace_id)
+    workspace = store.get_workspace(workspace_id)
+    assert workspace is not None
+    assert workspace.billing_pause_causes == [IDENTITY_PAUSE_CAUSE, "migration"]
+    store.update_workspace(workspace_id, identity_paused=False)
+    assert store.get_workspace(workspace_id).billing_pause_causes == ["migration"]

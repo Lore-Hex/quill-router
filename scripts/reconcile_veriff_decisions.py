@@ -35,6 +35,7 @@ os.environ.setdefault("TR_SPANNER_INSTANCE_ID", "trusted-router-nam6")
 os.environ.setdefault("TR_SPANNER_DATABASE_ID", "trusted-router")
 
 from trusted_router.config import Settings
+from trusted_router.identity_gate import sync_owner_identity_gate
 from trusted_router.routes.internal.veriff import (
     decision_reason,
     mapped_status,
@@ -118,6 +119,9 @@ def main(argv: list[str] | None = None, *, store: Any | None = None) -> int:
             )
             changed += 1
             record["outcome"] = "applied"
+            # As the webhook does: an approval lifts the disposable-email
+            # identity gate on the workspaces this person owns.
+            record["identity_gate_changed"] = sync_owner_identity_gate(active, user.id)
         print(json.dumps(record, sort_keys=True))
 
     print(json.dumps({"mode": "apply" if args.apply else "dry_run", "applied": changed}))

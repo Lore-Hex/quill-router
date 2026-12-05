@@ -1,5 +1,6 @@
 {% extends "console/_layout.html" %}
 {% block body %}
+{% if identity_gate_required %}<p class="notice bad" data-identity-gate>Your account email is at a disposable domain, so API requests and new API keys stay unavailable until identity verification below is approved. Access resumes automatically after approval.</p>{% endif %}
 {% if veriff_done %}<p class="notice">Identity submitted — the decision arrives automatically.</p>{% endif %}
 {% if dev_approved %}<p class="notice ok">Development verification approved.</p>{% endif %}
 {% if error == 'insufficient' %}<p class="notice bad">You need {{ identity_fee_display }} in available credits to start identity verification. <a href="/console/credits?purpose=identity_verification">Add credits</a></p>

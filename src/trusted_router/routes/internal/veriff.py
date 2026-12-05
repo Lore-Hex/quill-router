@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 
 from trusted_router.auth import SettingsDep
 from trusted_router.errors import api_error
+from trusted_router.identity_gate import sync_owner_identity_gate_best_effort
 from trusted_router.storage import STORE
 from trusted_router.types import ErrorType
 from trusted_router.veriff_verify import (
@@ -85,6 +86,10 @@ def register(router: APIRouter) -> None:
             decision_reason_code=reason_code,
             verified_name=approved_name,
         )
+        if outcome != "ignored":
+            # A replay syncs too, so a redelivery repairs a sync that failed
+            # after the decision committed.
+            await run_in_threadpool(sync_owner_identity_gate_best_effort, STORE, vendor_data)
         if outcome == "replayed":
             return {"data": {"replayed": True}}
         if outcome == "ignored":
