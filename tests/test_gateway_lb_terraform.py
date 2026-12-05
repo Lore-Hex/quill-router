@@ -362,6 +362,34 @@ def test_the_balancer_writes_the_proxy_line() -> None:
     assert "ignore_changes" not in proxy
 
 
+def test_the_health_check_asks_for_readiness_and_its_body() -> None:
+    # /ready answers 200 "ready" only once the gateway has served an
+    # attestation (Lore-Hex/quill-cloud-proxy#1005). The body matters: an
+    # older image answers "ok" with 200 on every path, so a path check alone
+    # would admit it. The gateway tooling refuses the setting mixed or only
+    # unless the check reads exactly HTTP, the health port, /ready and ready.
+    check = resource(source(), "google_compute_health_check", "gateway")
+    http = re.search(r"http_health_check\s*\{(.*?)\}", check, re.DOTALL)
+    assert http is not None
+    body = http.group(1)
+    assert re.findall(r'^\s*request_path\s*=\s*"([^"]*)"\s*$', body, re.MULTILINE) == ["/ready"]
+    assert re.findall(r'^\s*response\s*=\s*"([^"]*)"\s*$', body, re.MULTILINE) == ["ready"]
+    assert re.search(r"^\s*port\s*=\s*local\.gateway_health_port\s*$", body, re.MULTILINE)
+    # One HTTP check, nothing else (the tooling reads exactly one).
+    assert len(re.findall(r"^\s*(https?|http2|tcp|ssl|grpc)_health_check\s*\{", check, re.MULTILINE)) == 1
+
+
+def test_the_readiness_pin_rejects_a_liveness_check() -> None:
+    # Negative control: the pin above fails for today's liveness check and
+    # for a path without the body.
+    for http in ('request_path = "/"', 'request_path = "/ready"'):
+        check = f"http_health_check {{\n    port = local.gateway_health_port\n    {http}\n  }}"
+        body = re.search(r"http_health_check\s*\{(.*?)\}", check, re.DOTALL)
+        assert body is not None
+        found = re.findall(r'^\s*response\s*=\s*"([^"]*)"\s*$', body.group(1), re.MULTILINE)
+        assert found != ["ready"]
+
+
 def test_the_health_check_carries_no_proxy_line() -> None:
     # A health check has a proxy_header of its own, separate from the proxy's.
     # The liveness port answers plain HTTP and does not read a PROXY line, so

@@ -546,6 +546,15 @@ until the reviewed change that lifts it.
   balancer for those minutes: every name moves to VM addresses and back.
   Either liveness comes to mean "can attest", or item 4 gets an allowance for
   an instance's first minutes.
+  **Built:** the gateway answers `/ready` on its health port with 200 and
+  the body `ready` only once it has served an attestation (503 while
+  starting or draining), and item 4 judges only the instances the balancer
+  reports HEALTHY (Lore-Hex/quill-cloud-proxy#1005). The balancer's health
+  check asks for `/ready` and requires the body `ready` (this repository's
+  `infra/gateway_lb.tf`), applied only once every region runs that release:
+  an older image answers `ok` on every path and so fails the check. The
+  gateway tooling refuses `mixed` and `only`, and every pass with the
+  setting on withdraws, unless the check reads exactly that.
 
 Before `mixed`, also:
 
@@ -653,7 +662,8 @@ What has to be settled first:
   leave out instances a group is deleting.
 - **Scale-out and the pass.** The second prerequisite of step 4: every
   scale-out adds a VM that answers liveness before it can attest, and each
-  would withdraw the balancer for minutes.
+  would withdraw the balancer for minutes. Built: the balancer checks
+  `/ready`, and the pass judges only HEALTHY instances (step 4).
 - **The stockout tool detaches the autoscaler.** Terraform recreates it on
   its next apply; the run says so.
 
@@ -726,8 +736,10 @@ computed when its roll begins. Nothing enforces that.
   measurement, is a reviewed change to that file with the window it is for.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
-- A gateway that accepts connections but is otherwise broken stays in the
-  balancer: the check is liveness. The reconciler keeps attesting every VM,
+- A gateway that has attested once but is otherwise broken stays in the
+  balancer: the check is readiness, latched at its first served
+  attestation, not a continuous attestation. The reconciler keeps attesting
+  every VM,
   and when one fails, the pass stops publishing the balancer's address
   (step 3).
 
