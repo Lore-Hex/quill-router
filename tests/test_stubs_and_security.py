@@ -603,6 +603,18 @@ def test_favicon_assets_are_served(client: TestClient) -> None:
     )
 
 
+@pytest.mark.parametrize("path", ["/", "/models"])
+def test_pelikan_preloads_and_stylesheet_are_served(client: TestClient, path: str) -> None:
+    response = client.get(path)
+    assert response.status_code == 200
+    font = "/static/fonts/pelikan-v1/ABCPelikanVariable.woff2"
+    assert response.text.count(f'href="{font}" as="font" type="font/woff2" crossorigin') == 1
+    assert response.text.count('href="/static/fonts/pelikan.css?') == 1
+    stylesheet = client.get("/static/fonts/pelikan.css")
+    assert stylesheet.status_code == 200
+    assert f'src: url("{font}")' in stylesheet.text
+
+
 def test_static_fonts_force_woff2_media_type(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -711,7 +723,8 @@ def test_the_auth_fingerprint_covers_every_asset_it_versions() -> None:
     template = (TEMPLATES_DIR / "auth" / "_base.html").read_text(encoding="utf-8")
     versioned = re.findall(r"/static/([^\"'?]+)\?v=\{\{ auth_styles_version\(\) \}\}", template)
     assert {"content-layout.css", "content-layout.js", "auth.css"} <= set(versioned)
-    sheets = ["tokens.css", "brand.css", "auth.css", "charter.css", "content-layout.css", "content-layout.js"]
+    sheets = ["fonts/pelikan.css", "tokens.css", "brand.css", "auth.css", "charter.css",
+              "content-layout.css", "content-layout.js"]
     if brand_theme() == "nyte":
         sheets += ["nyte-page.js", "nyte-theme.css"]
     assert set(versioned) <= set(sheets)

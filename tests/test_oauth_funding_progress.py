@@ -73,7 +73,7 @@ def test_consent_styles_are_versioned_by_content(consent_page: tuple[BeautifulSo
 
     page, _ = consent_page
     static_dir = Path(views.__file__).parent / "static"
-    stylesheets = ("tokens.css", "brand.css", "auth.css", "charter.css")
+    stylesheets = ("fonts/pelikan.css", "tokens.css", "brand.css", "auth.css", "charter.css")
     # auth/_base.html versions content-layout.css and .js with the same
     # fingerprint, so their bytes are part of it; the NYTE theme (the default)
     # also loads its own sheet and script.

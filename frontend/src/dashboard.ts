@@ -50,6 +50,13 @@ function applySigninTarget(): void {
       // setSigninMode() must leave the app-flow note alone.
       creditNote.dataset.locked = "1";
     }
+    // People arriving from another app's "Sign in with TrustedRouter" button
+    // are signing in, so the header button says so and opens sign-in mode.
+    const headerButton = document.querySelector<HTMLElement>('.trnav [data-action="open-signin"]');
+    if (headerButton) {
+      headerButton.textContent = "Sign in";
+      headerButton.dataset.signinMode = "signin";
+    }
   }
 }
 
@@ -530,21 +537,24 @@ function applyAuthAwareChrome(): void {
   if (!hasSignedInHint()) return;
   document.querySelectorAll('[data-action="open-signin"]').forEach((el) => {
     // The marketing chrome has two of these:
-    //   header nav: <button>Sign in</button>
-    //   hero CTA:   <button>Get an API key</button>
-    // For a signed-in user, both should become "Open console" links.
+    //   header nav: <button>Sign up</button>
+    //   hero CTA:   <button>Start building</button>
+    // For a signed-in user, the header says "Console" and page buttons
+    // "Open console"; both link to the console.
     const replacement = document.createElement("a");
     replacement.href = "/console/api-keys";
     replacement.className = (el as HTMLElement).className;
     // The homepage's three API-key buttons (data-homepage-cta) read
-    // "Get my API key" and keep their marker so click tracking survives.
-    const homepageCta = el.hasAttribute("data-homepage-cta");
-    replacement.textContent = homepageCta
-      ? "Get my API key"
-      : el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key")
-        ? "Open console"
-        : "Console";
-    if (homepageCta) replacement.setAttribute("data-homepage-cta", "");
+    // "Get my API key" and keep their marker so click tracking survives. The
+    // header button stays the short "Console" so it fits on phones.
+    if (el.hasAttribute("data-homepage-cta")) {
+      replacement.textContent = "Get my API key";
+      replacement.setAttribute("data-homepage-cta", "");
+    } else {
+      const pageSignup = !el.closest(".trnav")
+        && (el.getAttribute("data-signin-mode") === "signup" || (el.textContent || "").trim().toLowerCase().includes("api key"));
+      replacement.textContent = pageSignup ? "Open console" : "Console";
+    }
     el.replaceWith(replacement);
   });
   // Sign-up notes ("No card required...", free tokens, starter credit) are for

@@ -178,7 +178,14 @@ async function localHtml(context) {
         await page.locator('#buy-company').fill(company);
         const calendlyRequests = () => requests.filter(request => new URL(request.url()).hostname === 'calendly.com').length;
         assert.equal(calendlyRequests(), 0);
-        await page.getByRole('button',{name:'Continue to scheduling'}).click();
+        // The UI does not wait for analytics. Observe the actual mocked POST
+        // before exercising back/forward; its completion count must still be one.
+        await Promise.all([
+          page.waitForResponse(response => response.url() === 'https://trustedrouter.com/token-exchange/events'
+            && response.request().method() === 'POST' && response.request().postDataJSON()?.event === 'nyte.buy_completed'
+            && response.status() === 204, {timeout: 10000}),
+          page.getByRole('button',{name:'Continue to scheduling'}).click(),
+        ]);
         await check(4);
         const src = await page.locator('#buy-calendar iframe').getAttribute('src');
         const booking = new URL(src);
@@ -210,7 +217,7 @@ async function localHtml(context) {
         assert.equal(await page.locator('#buy-calendar iframe').count(),0);
         assert.equal(calendlyRequests(), beforeReload);
         const buyEvents = events.filter(event => event.event.startsWith('nyte.buy_'));
-        assert(buyEvents.some(event => event.event === 'nyte.buy_completed'));
+        assert.equal(buyEvents.filter(event => event.event === 'nyte.buy_completed').length, 1);
         for (const event of buyEvents) {
           assert.equal(event.page,'/buy');
           assert(['blocks','throughput','unsure'].includes(event.unit));

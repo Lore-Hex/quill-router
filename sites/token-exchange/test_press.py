@@ -1,5 +1,6 @@
 """Press downloads stay public, complete, reproducible and separate from decks."""
 
+import hashlib
 import json
 import re
 import struct
@@ -36,6 +37,8 @@ class Links(HTMLParser):
 
 
 class PressTests(unittest.TestCase):
+    preload = "/static/fonts/pelikan-v1/ABCPelikanVariable.woff2"
+
     @classmethod
     def setUpClass(cls):
         cls.temp = tempfile.TemporaryDirectory()
@@ -58,10 +61,18 @@ class PressTests(unittest.TestCase):
         self.assertGreater(len(self.links.downloads), 15)
         for url in self.links.urls:
             parsed = urlparse(url)
-            if url.startswith("/"):
+            if url.startswith("/") and url != self.preload:
                 self.assertTrue((self.root / parsed.path.lstrip("/")).is_file(), url)
             if url.startswith("#"):
                 self.assertIn(url[1:], self.links.ids)
+
+    def test_uses_the_shared_private_origin_webfont(self):
+        css = (self.root / "assets/nyte-v2/fonts.css").read_bytes()
+        version = hashlib.sha256(css).hexdigest()[:12]
+        self.assertIn(f"/assets/nyte-v2/fonts.css?v={version}", self.links.urls)
+        self.assertIn(f'href="{self.preload}" as="font" type="font/woff2" crossorigin', self.page)
+        self.assertIn(f'url("{self.preload}")', css.decode())
+        self.assertIn('<body data-market="new-york">', self.page)
 
     def test_archive_matches_individual_downloads_and_is_deterministic(self):
         assets = self.root / "assets/press"
@@ -75,6 +86,7 @@ class PressTests(unittest.TestCase):
                 self.assertFalse(Path(name).is_absolute())
                 self.assertNotIn("..", Path(name).parts)
                 self.assertNotEqual(Path(name).suffix, ".mp4")
+                self.assertNotIn(Path(name).suffix.lower(), {".woff2", ".woff", ".otf", ".ttf"})
                 self.assertNotIn("Prompts", name)
                 self.assertNotIn("Review", name)
                 self.assertEqual(archive.read(name), (assets / name).read_bytes())

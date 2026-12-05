@@ -1221,13 +1221,15 @@ def test_the_golden_files_ignore_the_soft_caps_environment(monkeypatch: pytest.M
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_soft_caps_as_a_literal_off() -> None:
-    """Off until the edge release that reads the member is pinned on every
-    node (docs/design/fast-admission-e2-soft-caps.md section 8): a node from
-    before it refuses a policy that carries the member."""
+def test_rollout_renders_soft_caps_as_a_literal_shadow() -> None:
+    """Shadow, a literal (docs/design/fast-admission-e2-soft-caps.md section
+    6, docs/runbooks/fastpath-edge-decide.md section 8): enforce waits for the
+    gate, 20,000 soft_cap_admits with zero soft_cap_would_admit_python_refused
+    and zero soft_cap_race_unconfirmed, beside 100 near-cap refusals across
+    10 keys."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_SOFT_CAPS=off"']
+        '"TR_FASTPATH_PILOT_SOFT_CAPS=shadow"']
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])

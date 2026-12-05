@@ -2773,6 +2773,14 @@
       ],
       "default_effort": "high"
     },
+    "stealth/tinsel-alpha": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max"
+      ],
+      "default_effort": "max"
+    },
     "stepfun/step-3.7-flash": {
       "mandatory": true,
       "default_enabled": false,

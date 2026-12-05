@@ -892,6 +892,12 @@ untouched, and what the edge admitted settles through Python as before.
    `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
    every capped key `key.key_cap` within the policy's 60 s life, before any
    read (§8). What it already answered settles through Python as before.
+   Do this first, and wait out the 60 s, before pinning any node back to a
+   release from before #3109 (`ddde9504f`): such a release refuses a policy
+   that carries `fastpath_pilot_soft_caps` and passes every request as
+   `cache.policy`, every gate off. A release from before #2904
+   (`e1ed7b362`) also refuses `fastpath_pilot_strict_keys`, so it needs
+   strict keys off as well.
    Under the wildcard, `decide off WORKSPACE` writes an own off row,
    which wins over it; `decide status WORKSPACE` exits 0 with `via` `own`.
    Never `decide delete` an off row to undo a step under an on wildcard:
