@@ -7,10 +7,11 @@ one pass or one slot must not let runner load spend that budget: a shard
 worker that stalls past it ends the pass before it reaches the row, as on
 main's CI run 47524385283.
 
-injected_pass_time() pins that clock for a block and yields the clock a test
-must compute its slot deadlines from. A test that patches time.monotonic still
-drives the pass, because the patched function wins over the fixed instant. A
-test that installed its own settle_outbox_worker.time keeps it.
+injected_pass_time(monkeypatch) pins that clock for a block and yields the
+clock a test must compute its slot deadlines from. A test that patches
+time.monotonic still drives the pass, because the patched function wins over
+the fixed instant. A test that installed its own settle_outbox_worker.time
+keeps it, before or inside the block.
 """
 from __future__ import annotations
 
@@ -46,12 +47,24 @@ class PassClock:
 
 
 @contextmanager
-def injected_pass_time() -> Iterator[Any]:
+def injected_pass_time(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
+    """Pin the worker's pass clock; pass the test's function-scoped monkeypatch.
+
+    The pin is recorded in that monkeypatch, ahead of anything the test patches
+    inside the block. Its teardown undoes those later patches first and this
+    record last, so the test always ends on the real time module, even when it
+    patched settle_outbox_worker.time inside the block (that patch saved this
+    pin as its value to restore).
+    """
     if settle_outbox_worker.time is not time:
         # The test already controls the worker's clock; never replace it.
         yield settle_outbox_worker.time
         return
     clock = PassClock()
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(settle_outbox_worker, 'time', clock)
+    monkeypatch.setattr(settle_outbox_worker, 'time', clock)
+    try:
         yield clock
+    finally:
+        # Unpin at once, unless the test installed its own clock inside the block.
+        if settle_outbox_worker.time is clock:
+            settle_outbox_worker.time = time

@@ -352,7 +352,7 @@ def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch
         stop.set()
         return result
     monkeypatch.setattr(worker, "drain_pass", run)
-    with injected_pass_time():
+    with injected_pass_time(monkeypatch):
         worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
     assert len(calls) == 2
     assert read_health(fake_store[1]) is not None
@@ -486,7 +486,7 @@ def test_stopped_claim_is_reclaimable_at_worker_lease_expiry(fake_store, monkeyp
         result = original(self, candidates, **kwargs)
         stop.set()
         return result
-    with monkeypatch.context() as patch, injected_pass_time() as clock:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", claim)
         assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2, stop) == (1, "deferred", 0)
     [pending] = list(fake_store[1].settle_outbox.values())
@@ -565,7 +565,7 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
     factory = logging.getLogRecordFactory()
     from trusted_router.services.settle_drain_observability import install_logging
     cleanup = install_logging()
-    with caplog.at_level(logging.INFO), injected_pass_time() as clock:
+    with caplog.at_level(logging.INFO), injected_pass_time(monkeypatch) as clock:
         assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     cleanup()
     assert logging.getLogRecordFactory() is factory
@@ -650,7 +650,7 @@ def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monke
         return result
 
     monkeypatch.setattr(worker, 'drain_pass', observe_pass)
-    with injected_pass_time():
+    with injected_pass_time(monkeypatch):
         worker.run_worker(cfg, stop, cadence=cadence)
     assert pass_errors == []
     assert len(calls) == 3
@@ -788,7 +788,7 @@ def test_busy_workspace_rows_stay_unleased_for_the_next_pass(fake_store, monkeyp
         row["queue_shard"] = 0
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     assert worker._WORKSPACES.enter("hot")
-    with injected_pass_time() as clock:
+    with injected_pass_time(monkeypatch) as clock:
         try:
             assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
             assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
@@ -806,14 +806,14 @@ def test_failed_claim_releases_the_workspace(fake_store, monkeypatch):
     box = _workspace_rows(fake_store, ["hot"])
     def fail(self, candidates, **kwargs):
         raise TimeoutError
-    with monkeypatch.context() as patch, injected_pass_time() as clock:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", fail)
         with pytest.raises(TimeoutError):
             worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
     def lost(self, candidates, **kwargs):
         return []
-    with monkeypatch.context() as patch, injected_pass_time() as clock:
+    with monkeypatch.context() as patch, injected_pass_time(monkeypatch) as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", lost)
         assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
     assert worker._WORKSPACES._busy == {}
@@ -825,7 +825,7 @@ def test_apply_failure_releases_the_workspace(fake_store, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     monkeypatch.setattr(drain, "_resolve_row", resolve)
-    with pytest.raises(KeyboardInterrupt), injected_pass_time() as clock:
+    with pytest.raises(KeyboardInterrupt), injected_pass_time(monkeypatch) as clock:
         worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
 
@@ -1037,7 +1037,7 @@ def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
 
     monkeypatch.setattr(worker, '_apply_slot', slot)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
-    with injected_pass_time():
+    with injected_pass_time(monkeypatch):
         assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
     assert seen == [slots]
 
@@ -1062,7 +1062,7 @@ def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch,
         patch.setattr(worker, '_apply_slot_inner', stall)
         if elapsed == 'injected':
             patch.setattr(time, 'monotonic', lambda: injected[0])
-        with injected_pass_time():
+        with injected_pass_time(monkeypatch):
             result = worker.drain_pass(1, settings=config(settle_outbox_pass_budget_seconds=.005))
     row = fake_store[1].settle_outbox[("fast-0", "settle")]
     if elapsed == 'runner':
@@ -1071,7 +1071,7 @@ def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch,
     # As in production, the exhausted pass leaves the row to the next one.
     assert result['claimed'] == 0 and result['outcomes'] == {}
     assert row['status'] == 'pending' and row['lease_owner'] is None
-    with injected_pass_time():
+    with injected_pass_time(monkeypatch):
         assert worker.drain_pass(1, settings=config())['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1}
 
 
@@ -1088,14 +1088,32 @@ def test_pass_clock_never_mistakes_a_clock_patched_at_import_for_the_real_one(mo
 
 
 def test_injected_pass_time_keeps_a_worker_clock_the_test_installed(monkeypatch):
-    with injected_pass_time() as clock:
+    with injected_pass_time(monkeypatch) as clock:
         assert worker.time is clock and clock.monotonic() == PassClock.instant
     assert worker.time is time
     own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
     monkeypatch.setattr(worker, 'time', own)
-    with injected_pass_time() as clock:
+    with injected_pass_time(monkeypatch) as clock:
         assert clock is own and worker.time is own
     assert worker.time is own
+
+
+def test_a_worker_clock_patched_inside_the_block_never_outlives_the_test():
+    # Stands in for the test's function-scoped monkeypatch, so its teardown
+    # can be observed here.
+    test_monkeypatch = pytest.MonkeyPatch()
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    try:
+        with injected_pass_time(test_monkeypatch) as clock:
+            assert worker.time is clock
+            # Saves the pin as the value its teardown restores.
+            test_monkeypatch.setattr(worker, 'time', own)
+        kept = worker.time is own
+    finally:
+        test_monkeypatch.undo()  # The test's teardown.
+        after_teardown = worker.time
+        worker.time = time  # A failure here must not leave the pin to later tests.
+    assert kept and after_teardown is time, after_teardown
 
 
 def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
