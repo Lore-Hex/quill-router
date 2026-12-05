@@ -393,13 +393,19 @@ def test_the_synthetic_key_check_exits_through_run_job_with_its_code(tmp_path: P
 # and a raw client.
 _BUILDS_A_CLIENT = re.compile(r"\b(?:SpannerStore|create_store|build_store)\b|\bspanner\.Client\b")
 # How a deploy script names a sibling script: through its own directory.
-_DEPLOY_SIBLING = re.compile(r'(?:\$\{SCRIPT_DIR\}|\$SCRIPT_DIR|\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\))/')
+_DEPLOY_SIBLING = re.compile(
+    r'(?:\$\{?(?:SCRIPT_DIR|script_dir|coordinator_dir)\}?|\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\))/'
+)
 
 
 def _callers() -> str:
-    """Every workflow, and every deploy shell script with its siblings named
-    from the repository root."""
-    texts = [path.read_text(encoding="utf-8") for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))]
+    """Every workflow and composite action, and every deploy shell script with
+    its siblings named from the repository root."""
+    texts = [
+        path.read_text(encoding="utf-8")
+        for path in (*sorted((ROOT / ".github" / "workflows").glob("*.y*ml")),
+                     *sorted((ROOT / ".github" / "actions").rglob("*.y*ml")))
+    ]
     texts += [
         _DEPLOY_SIBLING.sub("scripts/deploy/", path.read_text(encoding="utf-8"))
         for path in sorted((ROOT / "scripts" / "deploy").glob("*.sh"))
@@ -411,7 +417,7 @@ def _runs(relative: Path, callers: str) -> bool:
     parts = relative.with_suffix("").parts
     module = ".".join(parts[1:] if parts[0] == "src" else parts)
     by_path = rf"(?<![\w-]){re.escape(relative.as_posix())}\b"
-    by_module = rf"-m\s*{re.escape(module)}(?![\w.])"
+    by_module = rf"-m[\s,]*{re.escape(module)}(?![\w.])"  # also a job's "--args=-m,module"
     return bool(re.search(by_path, callers) or re.search(by_module, callers))
 
 
@@ -420,7 +426,14 @@ def _entry_points_run_by_workflows() -> list[Path]:
     through a deploy shell script."""
     callers = _callers()
     candidates = [*sorted((ROOT / "scripts").rglob("*.py")), *sorted((ROOT / "src" / "trusted_router").rglob("*.py"))]
-    return [path for path in candidates if _runs(path.relative_to(ROOT), callers)]
+    # A module named only in a comment or a paths: filter is a library, not an
+    # entry point: only one with a __main__ block can be run.
+    return [path for path in candidates if _runs(path.relative_to(ROOT), callers) and _has_main_block(path)]
+
+
+def _has_main_block(path: Path) -> bool:
+    return any(isinstance(node, ast.If) and _is_main_guard(node.test)
+               for node in ast.parse(path.read_text(encoding="utf-8")).body)
 
 
 def _is_main_guard(test: ast.expr) -> bool:
@@ -463,6 +476,29 @@ def test_the_guard_reads_the_main_block(source: str, bounded: bool) -> None:
     assert _exits_through_run_job(source) is bounded
 
 
+@pytest.mark.parametrize(
+    "sibling",
+    [
+        '"${SCRIPT_DIR}/x.py"',
+        '"$SCRIPT_DIR/x.py"',
+        '"${script_dir}/x.py"',  # cloud_bake_gate.sh, deploy_mutex.sh
+        '"${coordinator_dir}/x.py"',  # cloud_bake_gate.sh
+        '"$(dirname "${BASH_SOURCE[0]}")/x.py"',
+    ],
+)
+def test_the_guard_names_a_deploy_scripts_sibling_from_the_root(sibling: str) -> None:
+    assert _DEPLOY_SIBLING.sub("scripts/deploy/", sibling) == '"scripts/deploy/x.py"'
+
+
+def test_the_guard_reads_the_composite_actions() -> None:
+    # No composite action runs a repository entry point today; one that starts
+    # to is still read.
+    actions = sorted((ROOT / ".github" / "actions").rglob("*.y*ml"))
+    assert actions
+    callers = _callers()
+    assert all(action.read_text(encoding="utf-8") in callers for action in actions)
+
+
 def test_every_workflow_entry_point_that_builds_a_client_exits_through_run_job() -> None:
     """A workflow step that builds a Spanner client and ends with Python's own
     exit can hang after its work is done, until the step's timeout (or a job's
@@ -470,14 +506,24 @@ def test_every_workflow_entry_point_that_builds_a_client_exits_through_run_job()
     run = _entry_points_run_by_workflows()
     # Positive controls, one per way a workflow runs an entry point.
     for expected in (
-        "scripts/sync_provider_ops_access.py",  # python -m scripts.x
-        "scripts/audit_typed_counters.py",  # python scripts/x.py; the factory passed as a value
-        "scripts/audit_spanner_schema.py",  # a raw spanner.Client
-        "scripts/validate_synthetic_monitor_key.py",  # a deploy script, from the root
         "scripts/deploy/url_map_capture.py",  # a deploy script's sibling, "${SCRIPT_DIR}/x.py"
-        "src/trusted_router/receipt_key_backfill_cli.py",  # python -m trusted_router.x
+        "src/trusted_router/fastpath_enabler.py",  # a Cloud Run job's --args="-m,trusted_router.x"
     ):
         assert ROOT / expected in run, expected
+    # Found, and recognised as building a client: one per way of running an
+    # entry point and per kind of client.
+    for expected in (
+        "scripts/sync_provider_ops_access.py",  # python -m scripts.x; SpannerStore(...)
+        "scripts/audit_typed_counters.py",  # python scripts/x.py; create_store passed as a value
+        "scripts/audit_spanner_schema.py",  # a raw spanner.Client
+        "scripts/validate_synthetic_monitor_key.py",  # a deploy script, from the root
+        "src/trusted_router/receipt_key_backfill_cli.py",  # python -m trusted_router.x
+        "src/trusted_router/trust_backfill_cli.py",  # a Cloud Run job's "-m,trusted_router.x"
+    ):
+        assert ROOT / expected in run, expected
+        assert _BUILDS_A_CLIENT.search((ROOT / expected).read_text(encoding="utf-8")), expected
+    # Nothing is an entry point without a __main__ block.
+    assert all(_has_main_block(path) for path in run)
     unbounded = [
         str(path.relative_to(ROOT))
         for path in run

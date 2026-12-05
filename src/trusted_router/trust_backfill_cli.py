@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.storage import create_store
 from trusted_router.storage_trust_reconciliation import (
@@ -228,4 +229,6 @@ def main(argv: list[str] | None = None, *, stripe_client: Any | None = None) -> 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The client's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)
