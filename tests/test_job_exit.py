@@ -8,6 +8,7 @@ from that line, so a slow interpreter start cannot pass for a hang.
 
 from __future__ import annotations
 
+import ast
 import gzip
 import os
 import re
@@ -360,47 +361,127 @@ def test_the_workflow_scripts_exit_through_run_job(module: str, tmp_path: Path) 
         text=True,
         env=env,
         cwd=tmp_path,
-        timeout=120,
+        timeout=60,
     )
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.startswith("usage: "), completed.stdout
     assert "job_exit.threads_still_running seconds=0.2 threads=lingering-worker" in completed.stderr
 
 
-# What builds a store whose grpc channel can hold Python's exit.
-_BUILDS_A_STORE = re.compile(r"\b(?:SpannerStore|create_store|build_store)\(")
+def test_the_synthetic_key_check_exits_through_run_job_with_its_code(tmp_path: Path) -> None:
+    """secrets.sh relies on the validator's status: an empty key on stdin is
+    refused with 1, through run_job, past a thread that would hold the exit."""
+    env = _child_env()
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), env["PYTHONPATH"]])
+    env["TR_STORAGE_BACKEND"] = "memory"
+    completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", WIRED_ENTRY_POINT, "scripts.validate_synthetic_monitor_key"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        stdin=subprocess.DEVNULL,
+        timeout=60,
+    )
+    assert completed.returncode == 1, completed.stderr
+    assert "ERROR: " in completed.stderr
+    assert "job_exit.threads_still_running seconds=0.2 threads=lingering-worker" in completed.stderr
 
 
-def _scripts_run_by_workflows() -> list[Path]:
-    """The scripts a workflow runs, directly or through a deploy shell script."""
-    callers = [
-        *sorted((ROOT / ".github" / "workflows").glob("*.y*ml")),
-        *sorted((ROOT / "scripts" / "deploy").glob("*.sh")),
+# Anything that builds a Spanner client, whose grpc channel can hold Python's
+# exit: the store's constructors and factories, named or passed as a value,
+# and a raw client.
+_BUILDS_A_CLIENT = re.compile(r"\b(?:SpannerStore|create_store|build_store)\b|\bspanner\.Client\b")
+# How a deploy script names a sibling script: through its own directory.
+_DEPLOY_SIBLING = re.compile(r'(?:\$\{SCRIPT_DIR\}|\$SCRIPT_DIR|\$\(dirname "\$\{BASH_SOURCE\[0\]\}"\))/')
+
+
+def _callers() -> str:
+    """Every workflow, and every deploy shell script with its siblings named
+    from the repository root."""
+    texts = [path.read_text(encoding="utf-8") for path in sorted((ROOT / ".github" / "workflows").glob("*.y*ml"))]
+    texts += [
+        _DEPLOY_SIBLING.sub("scripts/deploy/", path.read_text(encoding="utf-8"))
+        for path in sorted((ROOT / "scripts" / "deploy").glob("*.sh"))
     ]
-    workflows = "\n".join(path.read_text(encoding="utf-8") for path in callers)
-    scripts = []
-    for path in sorted((ROOT / "scripts").rglob("*.py")):
-        relative = path.relative_to(ROOT)
-        module = ".".join(relative.with_suffix("").parts)
-        if re.search(rf"(?<![\w./]){re.escape(relative.as_posix())}\b|(?<![\w.])-m {re.escape(module)}\b",
-                     workflows):
-            scripts.append(path)
-    return scripts
+    return "\n".join(texts)
 
 
-def test_every_workflow_script_that_builds_a_store_exits_through_run_job() -> None:
-    """A workflow step that builds the store and ends with Python's own exit
-    can hang after its work is done, until the step's timeout fails the run."""
-    run = _scripts_run_by_workflows()
-    # Positive control: the matcher finds the scripts the workflows run.
-    assert ROOT / "scripts" / "sync_provider_ops_access.py" in run
-    assert ROOT / "scripts" / "shard_workspace.py" in run
-    assert ROOT / "scripts" / "validate_synthetic_monitor_key.py" in run  # through secrets.sh
+def _runs(relative: Path, callers: str) -> bool:
+    parts = relative.with_suffix("").parts
+    module = ".".join(parts[1:] if parts[0] == "src" else parts)
+    by_path = rf"(?<![\w-]){re.escape(relative.as_posix())}\b"
+    by_module = rf"-m\s*{re.escape(module)}(?![\w.])"
+    return bool(re.search(by_path, callers) or re.search(by_module, callers))
+
+
+def _entry_points_run_by_workflows() -> list[Path]:
+    """The scripts and trusted_router modules a workflow runs, directly or
+    through a deploy shell script."""
+    callers = _callers()
+    candidates = [*sorted((ROOT / "scripts").rglob("*.py")), *sorted((ROOT / "src" / "trusted_router").rglob("*.py"))]
+    return [path for path in candidates if _runs(path.relative_to(ROOT), callers)]
+
+
+def _is_main_guard(test: ast.expr) -> bool:
+    return (
+        isinstance(test, ast.Compare)
+        and isinstance(test.left, ast.Name)
+        and test.left.id == "__name__"
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Constant)
+        and test.comparators[0].value == "__main__"
+    )
+
+
+def _exits_through_run_job(source: str) -> bool:
+    """The module's ``if __name__ == "__main__":`` block calls run_job or
+    exit_job, with any arguments. Text elsewhere (a docstring) does not count."""
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.If) and _is_main_guard(node.test):
+            for call in ast.walk(node):
+                if isinstance(call, ast.Call):
+                    name = getattr(call.func, "id", None) or getattr(call.func, "attr", None)
+                    if name in {"run_job", "exit_job"}:
+                        return True
+    return False
+
+
+@pytest.mark.parametrize(
+    ("source", "bounded"),
+    [
+        ('if __name__ == "__main__":\n    run_job(main)\n', True),
+        ('if __name__ == "__main__":\n    run_job(main, join_seconds=5.0)\n', True),
+        ('if __name__ == "__main__":\n    job_exit.run_job(_main)\n', True),
+        ('if __name__ == "__main__":\n    exit_job(main())\n', True),
+        ('if __name__ == "__main__":\n    sys.exit(main())\n', False),
+        ('"""Ends with run_job(main)."""\nif __name__ == "__main__":\n    raise SystemExit(main())\n', False),
+        ("run_job(main)\n", False),
+    ],
+)
+def test_the_guard_reads_the_main_block(source: str, bounded: bool) -> None:
+    assert _exits_through_run_job(source) is bounded
+
+
+def test_every_workflow_entry_point_that_builds_a_client_exits_through_run_job() -> None:
+    """A workflow step that builds a Spanner client and ends with Python's own
+    exit can hang after its work is done, until the step's timeout (or a job's
+    360-minute default) fails the run."""
+    run = _entry_points_run_by_workflows()
+    # Positive controls, one per way a workflow runs an entry point.
+    for expected in (
+        "scripts/sync_provider_ops_access.py",  # python -m scripts.x
+        "scripts/audit_typed_counters.py",  # python scripts/x.py; the factory passed as a value
+        "scripts/audit_spanner_schema.py",  # a raw spanner.Client
+        "scripts/validate_synthetic_monitor_key.py",  # a deploy script, from the root
+        "scripts/deploy/url_map_capture.py",  # a deploy script's sibling, "${SCRIPT_DIR}/x.py"
+        "src/trusted_router/receipt_key_backfill_cli.py",  # python -m trusted_router.x
+    ):
+        assert ROOT / expected in run, expected
     unbounded = [
         str(path.relative_to(ROOT))
         for path in run
-        if _BUILDS_A_STORE.search(path.read_text(encoding="utf-8"))
-        and not re.search(r"^\s*run_job\(main\)", path.read_text(encoding="utf-8"), re.MULTILINE)
+        if _BUILDS_A_CLIENT.search(source := path.read_text(encoding="utf-8")) and not _exits_through_run_job(source)
     ]
     assert unbounded == []
 
