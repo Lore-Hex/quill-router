@@ -24,6 +24,7 @@ VECTORS = "fastpath/testdata/model_alias_vectors_v1.json"
 PUBLICATION_COMMANDS = {
     "bash": "real", "git": "wrapped", "jq": "real", "cat": "real",
     "date": "real", "seq": "real", "mktemp": "real", "grep": "real", "gh": "fake", "sleep": "fake",
+    "uv": "fake",
 }
 
 
@@ -159,6 +160,9 @@ def remove_publication_guard(script: str, guard: str) -> str:
         # Leave the accepted SHA without its own exact-SHA CI run.
         before = 'if gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" -f scope=paths; then'
         after = "if true; then"
+    elif guard == "reproduce_unreset_tree":
+        # Reproduce on the working tree as the refresh left it, not the tested SHA's.
+        before, after = "git reset -q --hard HEAD || return 1", ":"
     else:
         raise AssertionError(f"Unknown mutation: {guard}")
     assert script.count(before) == 1, f"Mutation target missing or ambiguous: {guard}"
@@ -239,6 +243,7 @@ class PublicationRepo:
         main_ci: list[dict[str, object]] | None = None,
         main_ci_fault: str | None = None,
         poll_move: tuple[int, str] | None = None,
+        reproduce: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if changed:
             snapshot = self.clone / "src/trusted_router/data/openrouter_snapshot.json"
@@ -258,6 +263,10 @@ class PublicationRepo:
         }] for state in states]}
         if rerun_fault:
             scenario["rerun_fault"] = rerun_fault
+        if reproduce is not None:
+            # The offline reproduction of a failed run (fake uv): fails,
+            # passes (the default, a flake) or error.
+            scenario["reproduce"] = reproduce
         if move_main:
             peer = self.root / "peer"
             self.git("clone", "-q", str(self.root / "origin.git"), str(peer))
@@ -348,7 +357,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
             (bin_dir / name).symlink_to(executable)
     # An allowlisted PATH prevents accidentally calling a real gh or another
     # network client if the workflow changes. Git only permits local transports.
-    for name in ("gh", "git"):
+    for name in ("gh", "git", "uv"):
         path = bin_dir / name
         fixture = (ROOT / f"tests/fixtures/refresh_publish_{name}.sh").read_text()
         path.write_text(f"#!{commands['bash']}\n" + fixture.split("\n", 1)[1])
@@ -600,6 +609,8 @@ def test_publication_rejects_unsuccessful_ci(publication_repo: PublicationRepo, 
     assert_snapshot_withheld(publication_repo, result)
     assert f"CI concluded '{conclusion}'" in result.stdout
     assert len(reruns(publication_repo)) == (1 if conclusion == "failure" else 0)
+    # Only a failure is reproduced offline (the default answer here: a flake).
+    assert len(reproductions(publication_repo)) == (1 if conclusion == "failure" else 0)
     # A failed run (never a cancelled one) names itself for the quarantine
     # step, which reads its failure records.
     output = Path(publication_repo.env["GITHUB_OUTPUT"])
@@ -659,6 +670,72 @@ def test_a_failed_rerun_request_withholds_the_snapshot(publication_repo: Publica
     result = publication_repo.run(run_states=flaky_then_green(), rerun_fault="error")
     assert_snapshot_withheld(publication_repo, result)
     assert "could not rerun the failed jobs of ci run 1234" in result.stdout
+
+
+def reproductions(repo: PublicationRepo) -> list[list[str]]:
+    return [event[1:] for event in repo.events if event[0] == "uv"]
+
+
+def test_a_failure_that_reproduces_offline_is_not_rerun(publication_repo: PublicationRepo) -> None:
+    # 2026-12-05: a description length the data broke failed the rerun the
+    # same way 15 minutes later. A failure that fails again offline on the
+    # exact snapshot goes straight to the quarantine step.
+    result = publication_repo.run(run_states=[("completed", "failure", 1)], reproduce="fails")
+    assert_snapshot_withheld(publication_repo, result)
+    assert reruns(publication_repo) == []
+    assert Path(publication_repo.env["GITHUB_OUTPUT"]).read_text() == "snapshot_ci_failed=1234\n"
+    repo = publication_repo.env["GITHUB_REPOSITORY"]
+    assert reproductions(publication_repo) == [[
+        "run", "python", "-m", "scripts.pricing.quarantine", "reproduce", "--repo", repo, "--ci-run", "1234",
+        "--sha", publication_repo.dispatched_sha, "--out", "/tmp/snapshot-ci-repro.json",  # noqa: S108 -- the workflow's path
+    ]]
+    assert "fail again offline" in result.stdout
+    assert "rerunning its failed jobs once" not in result.stdout
+
+
+@pytest.mark.parametrize("reproduce", ["passes", "error"])
+def test_a_failure_that_does_not_reproduce_is_rerun_as_before(
+    publication_repo: PublicationRepo, reproduce: str,
+) -> None:
+    # A flake passes offline; a reproduction that cannot run decides nothing.
+    states = flaky_then_green()
+    result = publication_repo.run(run_states=states, reproduce=reproduce)
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert_ci_completed_before_publication(publication_repo, states)
+    events = publication_repo.events
+    reproduced_at = [i for i, event in enumerate(events) if event[0] == "uv"]
+    rerun_at = [i for i, event in enumerate(events) if event[:3] == ["gh", "run", "rerun"]]
+    assert len(reproduced_at) == len(rerun_at) == 1 and reproduced_at[0] < rerun_at[0]
+
+
+def test_only_the_first_failure_is_reproduced(publication_repo: PublicationRepo) -> None:
+    states: list[tuple[str, str | None, int]] = [("completed", "failure", 1), ("completed", "failure", 2)]
+    result = publication_repo.run(run_states=states)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reproductions(publication_repo)) == len(reruns(publication_repo)) == 1
+    assert "snapshot_ci_failed=1234" in Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_unreset_tree"])
+def test_a_carried_snapshot_is_reproduced_on_its_own_tree(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # Carrying moves HEAD onto the newer main without touching the working
+    # tree, whose files main changed are then stale. The fake uv answers only
+    # on exactly the tested SHA's tree.
+    states: list[tuple[str, str | None, int]] = [("completed", "failure", 1), ("completed", "failure", 2)]
+    result = publication_repo.run(premove="docs/unrelated.md", run_states=states, reproduce="fails",
+                                  mutation=mutation)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert publication_repo.main == publication_repo.moved
+    assert publication_repo.git("rev-parse", f"{publication_repo.dispatched_sha}^") == publication_repo.moved
+    assert not any(call[0] == "api" for call in publication_repo.calls)
+    assert "snapshot_ci_failed=1234" in Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
+    if mutation is None:
+        assert reruns(publication_repo) == []
+    else:
+        assert "reproduce ran on a tree other than" in result.stderr
+        assert len(reruns(publication_repo)) == 1
 
 
 def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRepo) -> None:

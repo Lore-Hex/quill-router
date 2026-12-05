@@ -199,16 +199,27 @@ cases:
 When the failure is attributable, the workflow now isolates that provider
 instead of failing everything:
 
-1. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
-   the exact-SHA run failed after its one rerun. It works as follows:
+1. **Reproduce before rerunning.** When the exact-SHA run fails for the first
+   time, the publication step reruns the failed tests that the CI log names,
+   offline on that exact snapshot (`quarantine.py reproduce`). If pytest
+   reports one of them failed again, the failure is deterministic and a rerun
+   cannot pass, so the step skips the rerun of the failed jobs and goes
+   straight to the diagnosis. On 2026-12-05 that rerun cost 15 minutes. If
+   the tests pass offline (a flake), or the reproduction cannot give a clean
+   answer (log unreadable, timeout, collection error, a tree other than the
+   tested SHA), the failed jobs are rerun once as before.
+2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
+   the exact-SHA run failed: after its one rerun, or at once when step 1
+   reproduced the failure. It works as follows:
    * Resets the tree to the snapshot commit CI ran.
    * Downloads that run's per-shard failure records (`test-failures-*`).
    * Reproduces the failed tests locally (`scripts/pricing/quarantine.py`).
      The probes run offline: the provider credentials are stripped from their
-     environment and storage is in memory.
+     environment and storage is in memory. A reproduction step 1 already made
+     on this tree is reused, not run again.
    * Searches for the fewest changed providers whose committed state, restored
      the same way a failed fetch restores it, makes those tests pass.
-2. **Quarantine only on a clean attribution.** Three conditions must all hold:
+3. **Quarantine only on a clean attribution.** Three conditions must all hold:
    * The tests fail on the snapshot as published.
    * They pass with every changed provider restored.
    * They pass with only the chosen providers (at most three) restored.
@@ -219,7 +230,7 @@ instead of failing everything:
    * The failure is a collection error.
    * More than three providers would be needed.
    * The 40-probe budget runs out.
-3. **Hold.** The quarantined providers are saved in the run's
+4. **Hold.** The quarantined providers are saved in the run's
    `price-quarantine` artifact. "Load provider quarantine" in every later run
    reads the newest one and sets `TR_PRICE_QUARANTINE`. While the quarantine
    lasts, `refresh.py` treats a quarantined provider exactly like a failed
@@ -232,7 +243,16 @@ instead of failing everything:
    The run that quarantined dispatches a recompute. That new snapshot goes
    through the whole exact-SHA CI gate. Nothing unverified is published, and
    the held provider keeps its last published prices.
-4. **Expire.** A quarantine lasts 12 hours. After that the provider is
+5. **Lift early.** Each entry records the failed tests. Every refresh lets
+   the fresh data of up to three such providers in on probation and, once the
+   snapshot is written, runs those tests on it offline. If they pass, the
+   entry is dropped and the provider's fresh data goes through the snapshot's
+   exact-SHA CI like any other provider's; a failure there quarantines it
+   again. If they still fail, time out or cannot run, the provider is held
+   exactly as in step 4 and the entry stays. So a fix in code, or in the
+   provider's data, ends the quarantine at the next refresh instead of up to
+   12 hours later.
+6. **Expire.** A quarantine lasts 12 hours. After that the provider is
    refreshed again. If its data still fails, the next failed run quarantines
    it again.
 
@@ -245,7 +265,9 @@ Alerting stays loud:
   person closes the issue.
 * The stale alert still measures publication.
 
-A quarantine lifts by itself within 12 hours of being set. To lift it sooner,
+A quarantine lifts by itself within 12 hours of being set, or at the first
+refresh whose fresh data passes the recorded tests. An entry saved before the
+tests were recorded (2026-12-05) waits out its 12 hours. To lift one sooner,
 for example after fixing the data or the test, delete the `price-quarantine`
 artifacts of the last day's `refresh-prices.yml` runs. A run loads the newest
 artifact it finds from the last 24 hours, so deleting only the newest one is
