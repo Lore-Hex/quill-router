@@ -19,8 +19,7 @@
       "output_modalities": ["decision"],
       "endpoints": ["decide"],
       "status": 1,
-      "routable": false,
-      "routable_reason": "gateway-decision-transport-pending"
+      "routable": true
     },
     {
       "id": "google/gemini-3.5-flash",
