@@ -1,11 +1,14 @@
-# The token auction: bids and offers for confidential inference
+# Pool, the token auction: bids and offers for confidential inference
 
 Status: design, plus the first piece of code. `src/trusted_router/token_auction/`
 holds the rules as pure functions (the auction, an order's life, prices and
 charges) and the schema of the exchange database. Nothing calls them yet: no
 route, no service, no table in any deployed database. The sections marked
-"planned" describe what is not built. The product has no public name yet;
-this document calls it the auction.
+"planned" describe what is not built.
+
+The product is called Pool. The code and the tables keep a neutral name
+(`token_auction`, `auction_*`), and this document says "the auction" for
+the mechanism.
 
 ## Why
 
@@ -736,6 +739,9 @@ the ledger has to change and so comes before step 2.
 
 Decided by the operator (2026-12-05):
 
+- **The name is Pool.** The parallel is an electricity pool: generators
+  offer capacity into it, and each interval clears at one price. The word
+  also says what is pooled: models, by grade, and providers.
 - **Bids above the index** are allowed. The auction is where a shortage is
   priced.
 - **The rate card** uses the index's mix.
@@ -783,4 +789,3 @@ Still open:
 - **Who may authorize a new recipient of the sealing key.** Until that
   takes more than the operator's own release, the claim is that a job
   cannot be read without a public release that does it (Sealed batches).
-- **The name.**
