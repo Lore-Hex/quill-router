@@ -53,6 +53,12 @@ limits the fleet has outgrown:
   hopping went with most of the Neon cache misses; that is a correlation
   from one manual run, not a controlled test.
 
+  Two later runs the same day did not reproduce it (step 4, "Locality,
+  measured"): the pinned arm tied or lost to the canonical arm both times,
+  including a repeat of the exact protocol above, where it hit 18 of 48
+  instead of 44. So locality is not, for now, a measured benefit of
+  `only`; the balancer arm showed only that `only` costs no cache hits.
+
   Our working hypothesis is that the gain comes from the provider's
   regional cache, not our sticky routing, which does not hold a session
   even inside one region. `routes/internal/gateway.py`
@@ -700,6 +706,24 @@ is a reviewed change:
   cached share. Before `only`, repeat it with the balancer as a third arm.
   After `only`, the canonical arm is the balancer arm; rerun it once. Write
   each result down here.
+
+  Results, warm turns that hit out of 48 per arm (all three arms at once;
+  the balancer sent this client to the same region as the one-region arm):
+
+  | Run, 2026-12-05 | Canonical | One region | Balancer |
+  | --- | --- | --- | --- |
+  | First (5 turns, 4.5k-token prefix) | 26 | 44 | not run |
+  | Second (17 turns, 8.1k-token prefix) | 34 | 29 | 32 |
+  | Third (repeat of the first protocol) | 18 | 18 | 17 |
+
+  In the second and third runs, every arm's hit rate climbed with turn
+  number (in the third, turns 2 to 5 hit 28%, 19%, 39% and 61% across all
+  arms), including the arms that never left one region. So the implicit
+  cache seems to need a few requests to warm, whatever the routing. The
+  balancer arm stayed in its first region on every turn and passed the
+  rule above both times, but region pinning showed no gain in either run,
+  and the first run's gap did not come back. Treat the locality benefit as
+  unconfirmed. Each run cost about $2.40.
 
   Who runs it and who pays: an operator, by hand, with the owner's OK for
   each run, using an API key of an internal test workspace, which is billed
