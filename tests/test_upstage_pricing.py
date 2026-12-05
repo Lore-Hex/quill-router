@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -57,7 +58,6 @@ def test_named_rates_and_exact_promotion_boundaries(date, prompt, cached, comple
         "2026-09-11T00:00:00Z|2026-10-10T00:00:00Z|input=0.09|output=0.36",
         "2026-09-11T00:00:00Z|2026-10-10T00:00:00Z|input=NaN|cached=0.01|output=0.36",
         "2026-09-11T00:00:00Z|2026-10-10T00:00:00Z|input=0.09|cached=0.1|output=0.36",
-        SCHEDULE + "2026-09-12T00:00:00Z|2026-10-11T00:00:00Z|free",
     ],
 )
 def test_malformed_schedule_fails_closed(schedule):
@@ -93,11 +93,10 @@ def test_annotated_and_open_ended_promotion_schedule(day, prompt, deadline):
 
 
 @pytest.mark.parametrize("schedule", [
-    "2026-10-11T00:00:00Z||input=0.15|cached=0.03|output=0.60\n2026-10-12T00:00:00Z||free",
     "2026-10-11T00:00:00Z||input=0.15|cached=0.03|output=0.60|discount=0.1",
     "2026-10-11T00:00:00Z||input=0.15|cached=0.03|output=0.60|note=x|note=y",
 ])
-def test_open_ended_schedule_still_rejects_overlap_and_unknown_price_axes(schedule):
+def test_open_ended_schedule_still_rejects_unknown_price_axes(schedule):
     with pytest.raises(RuntimeError):
         upstage._parse_pricing_document(document(schedule), now=datetime(2026, 10, 12, tzinfo=UTC))
 
@@ -202,3 +201,244 @@ def test_retired_solar_pro2_pro3_keep_tombstones_and_manifest_renews(monkeypatch
         assert rows[model]["retirement_at"] == "2026-10-29T15:00:00Z"
     # The refresh's outer publication gate accepts the rebuilt manifest too.
     assert guard_manifest_prune(before_rows, raw["models"], provider_slug="upstage") == raw["models"]
+
+
+# The live page as served on 2026-12-04. Solar Pro 4's schedule ends in two
+# open-ended windows: 50% off from 2026-10-20, and the same standard rates plus
+# separate Contributor-mode rates from 2026-11-23T05:00Z.
+LIVE_PAGE = Path(__file__).parent / "fixtures/pricing/upstage_pricing_api_2026-12-04.html"
+
+
+def _at(moment: str) -> datetime:
+    return datetime.fromisoformat(moment).replace(tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("moment", "prompt", "cached", "completion", "deadline"),
+    [
+        ("2026-08-06T00:00:00", 0, 0, 0, "2026-08-11T00:00:00"),
+        ("2026-09-12T00:00:00", 90_000, 18_000, 360_000, "2026-10-20T00:00:00"),
+        ("2026-10-20T00:00:00", 150_000, 30_000, 600_000, "2026-11-23T05:00:00"),
+        ("2026-11-23T04:59:59", 150_000, 30_000, 600_000, "2026-11-23T05:00:00"),
+        ("2026-11-23T05:00:00", 150_000, 30_000, 600_000, None),
+        ("2026-12-04T22:00:00", 150_000, 30_000, 600_000, None),
+    ],
+)
+def test_live_page_with_superseding_open_ended_windows(moment, prompt, cached, completion, deadline):
+    # Regression: every refresh since 2026-11-23 raised
+    # "upstage: overlapping promotion schedules" on this page.
+    prices, valid_until = upstage._parse_pricing_document(
+        LIVE_PAGE.read_text(encoding="utf-8"), now=_at(moment)
+    )
+    # Pro 2/3 are gone from the page; Solar Mini and Document cards are unmapped.
+    assert prices == {
+        "upstage/solar-pro4": ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
+    }
+    assert valid_until == (_at(deadline) if deadline else None)
+
+
+@pytest.mark.parametrize(
+    ("day", "prompt", "deadline"),
+    [
+        (10, 150_000, _at("2026-11-12T00:00:00")),
+        (12, 0, _at("2026-11-20T00:00:00")),
+        (20, 150_000, None),
+    ],
+)
+def test_later_starting_window_wins_then_open_ended_window_resumes(day, prompt, deadline):
+    # The page's promotion script: "Overlapping windows: the one that started later wins."
+    schedule = (
+        "2026-10-20T00:00:00Z||input=0.15|cached=0.03|output=0.60\n"
+        "2026-11-12T00:00:00Z|2026-11-20T00:00:00Z|free"
+    )
+    prices, until = upstage._parse_pricing_document(
+        document(schedule), now=datetime(2026, 11, day, tzinfo=UTC)
+    )
+    assert prices["upstage/solar-pro4"].tiers[0].prompt_micro_per_m == prompt
+    assert until == deadline
+
+
+def test_later_window_wins_regardless_of_line_order():
+    schedule = (
+        SCHEDULE.strip()
+        + "\n2026-09-12T00:00:00Z|2026-10-11T00:00:00Z|input=0.12|cached=0.024|output=0.48"
+    )
+    reordered = "\n".join(reversed(schedule.splitlines()))
+    for source in (schedule, reordered):
+        prices, until = upstage._parse_pricing_document(
+            document(source), now=datetime(2026, 9, 14, tzinfo=UTC)
+        )
+        assert prices["upstage/solar-pro4"] == ModelPrice(
+            120_000, 480_000, prompt_cached_micro_per_m=24_000
+        )
+        assert until == datetime(2026, 10, 10, tzinfo=UTC)
+
+
+def test_contributor_mode_rates_never_price_the_standard_model():
+    # Contributor rates belong to `solar-pro4-contributor`, which Upstage trains on.
+    schedule = (
+        "2026-11-23T05:00:00Z||input=0.15|cached=0.03|output=0.60"
+        "|c-input=0.09|c-cached=0.018|c-output=0.36|c-doc=https://console.upstage.ai/docs/x?a=b&c=d"
+    )
+    prices, _ = upstage._parse_pricing_document(document(schedule), now=_at("2026-12-04T00:00:00"))
+    assert prices["upstage/solar-pro4"] == ModelPrice(
+        150_000, 600_000, prompt_cached_micro_per_m=30_000
+    )
+    assert upstage.CATALOG.model_id("solar-pro4-contributor") is None
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "|c-input=NaN|c-cached=0.018|c-output=0.36",
+        "|c-input=0.09|c-input=0.08",
+        "|c-doc=javascript:alert(1)",
+        "|c-doc=",
+        "|c-surcharge=0.01",
+    ],
+)
+def test_malformed_contributor_fields_fail_closed(extra):
+    schedule = "2026-11-23T05:00:00Z||input=0.15|cached=0.03|output=0.60" + extra
+    with pytest.raises(RuntimeError):
+        upstage._parse_pricing_document(document(schedule), now=_at("2026-12-04T00:00:00"))
+
+
+def test_same_start_duplicate_listing_is_not_ambiguous():
+    line = "2026-11-23T05:00:00Z||input=0.15|cached=0.03|output=0.60"
+    prices, _ = upstage._parse_pricing_document(
+        document(f"{line}\n{line}|note=short"), now=_at("2026-12-04T00:00:00")
+    )
+    assert prices["upstage/solar-pro4"].tiers[0].prompt_micro_per_m == 150_000
+
+
+_TIED_SCHEDULE = (
+    "2026-10-20T00:00:00Z||input=0.15|cached=0.03|output=0.60\n"
+    "2026-12-01T00:00:00Z|2026-12-10T00:00:00Z|input=0.09|cached=0.018|output=0.36\n"
+    "2026-12-01T00:00:00Z||input=0.12|cached=0.024|output=0.48"
+)
+
+
+def test_same_start_conflict_fails_the_whole_page_only_while_tied():
+    page = document(_TIED_SCHEDULE) + _card("Solar Pro 3", "0.15", "0.015", "0.6")
+
+    # Before the tie: priced, and the manifest expires when the tie begins.
+    prices, until = upstage._parse_pricing_document(page, now=_at("2026-11-30T00:00:00"))
+    assert prices["upstage/solar-pro4"].tiers[0].prompt_micro_per_m == 150_000
+    assert until == _at("2026-12-01T00:00:00")
+
+    # During the tie: no model is priced, not even the untied Pro 3.
+    with pytest.raises(RuntimeError, match="disagree on price for upstage/solar-pro4"):
+        upstage._parse_pricing_document(page, now=_at("2026-12-04T00:00:00"))
+
+    # After the bounded window ends, one window is open again.
+    prices, until = upstage._parse_pricing_document(page, now=_at("2026-12-10T00:00:00"))
+    assert prices["upstage/solar-pro4"].tiers[0].prompt_micro_per_m == 120_000
+    assert until is None
+
+
+def test_tie_is_not_rescued_by_a_second_card():
+    page = document(_TIED_SCHEDULE) + _card("Solar Pro 4", "0.15", "0.03", "0.60")
+    with pytest.raises(RuntimeError, match="disagree on price for upstage/solar-pro4"):
+        upstage._parse_pricing_document(page, now=_at("2026-12-04T00:00:00"))
+
+
+def _stub_refresh(monkeypatch, tmp_path, *, page: str, listed: list[str]):
+    """The real fetch and manifest writer, with every network call stubbed."""
+
+    from dataclasses import replace
+
+    from scripts.pricing.providers import _direct_openai
+    from scripts.pricing.providers._direct_openai import DirectOpenAIProvider
+
+    path = tmp_path / "upstage.json"
+    path.write_text(upstage.MANIFEST_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-only-key")
+    monkeypatch.setattr(upstage, "fetch_html", lambda url: page)
+    monkeypatch.setattr(
+        _direct_openai, "fetch_json", lambda url, *, extra_headers: {"data": [{"id": i} for i in listed]}
+    )
+    monkeypatch.setattr(_direct_openai, "probe_openai_chat", lambda **kwargs: True)
+    monkeypatch.setattr(upstage, "_PRICING_VALID_UNTIL", upstage._PRICING_VALID_UNTIL)
+    catalog = DirectOpenAIProvider(replace(upstage.CATALOG.spec), manifest_path=path)
+    monkeypatch.setattr(upstage, "CATALOG", catalog)
+    monkeypatch.setattr(upstage, "fetch", catalog.fetch)
+    return catalog, path
+
+
+def _freeze_clock(monkeypatch, moment: str) -> None:
+    frozen = _at(moment)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(upstage, "datetime", _Clock)
+
+
+def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, tmp_path):
+    import json
+
+    from scripts.pricing.base import guard_manifest_prune
+
+    before = json.loads(upstage.MANIFEST_PATH.read_text(encoding="utf-8"))
+    # /v1/models: the committed manifest's only routable upstream model.
+    listed = [row["upstream_id"] for row in before["models"] if row.get("routable") is not False]
+    assert listed == ["solar-pro4"]
+    catalog, path = _stub_refresh(
+        monkeypatch, tmp_path, page=LIVE_PAGE.read_text(encoding="utf-8"), listed=listed
+    )
+
+    notes = upstage.write_provider_manifest(catalog.fetch())
+
+    assert not any("mass-prune" in note for note in notes)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["generated_at"] != before["generated_at"]
+    # Every published window is open-ended, so no promotion deadline applies.
+    assert "pricing_valid_until" not in raw
+    rows = {row["id"]: row for row in raw["models"]}
+    assert rows["upstage/solar-pro4"]["input_token_price_per_m"] == 150_000
+    assert rows["upstage/solar-pro4"]["cached_input_token_price_per_m"] == 30_000
+    assert rows["upstage/solar-pro4"]["output_token_price_per_m"] == 600_000
+    assert rows["upstage/solar-pro4"].get("routable") is not False
+    for model in ("upstage/solar-pro2", "upstage/solar-pro3"):
+        assert rows[model]["routable"] is False
+        assert rows[model]["routable_reason"] == "delisted-upstream"
+    assert guard_manifest_prune(before["models"], raw["models"], provider_slug="upstage") == raw["models"]
+
+
+def test_tie_with_two_listed_models_fails_refresh_instead_of_publishing_a_stale_row(
+    monkeypatch, tmp_path
+):
+    import json
+
+    from scripts.pricing import refresh
+    from trusted_router.provider_manifest_policy import provider_manifest_valid_until
+
+    tie_starts = _at("2026-12-01T00:00:00")
+    page = document(_TIED_SCHEDULE) + _card("Solar Pro 3", "0.15", "0.015", "0.6")
+    catalog, path = _stub_refresh(
+        monkeypatch, tmp_path, page=page, listed=["solar-pro3", "solar-pro4"]
+    )
+
+    # Hourly refresh before the tie: both models priced, deadline at the tie.
+    _freeze_clock(monkeypatch, "2026-11-30T00:00:00")
+    upstage.write_provider_manifest(catalog.fetch())
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = {row["id"]: row for row in raw["models"]}
+    for model, prompt in (("upstage/solar-pro3", 150_000), ("upstage/solar-pro4", 150_000)):
+        assert rows[model].get("routable") is not False
+        assert rows[model]["input_token_price_per_m"] == prompt
+    assert raw["pricing_valid_until"] == tie_starts.isoformat()
+    assert provider_manifest_valid_until("upstage", raw) == tie_starts
+    published = path.read_bytes()
+
+    # Hourly refresh during the tie: the provider fails as a whole, so the
+    # writer never runs and the tied model cannot keep its old row live.
+    _freeze_clock(monkeypatch, "2026-12-04T00:00:00")
+    slug, result, error = refresh._fetch_one("upstage")
+    assert (slug, result) == ("upstage", None)
+    assert "disagree on price for upstage/solar-pro4" in (error or "")
+    assert path.read_bytes() == published
+    # The kept manifest's routes already expired when the tie began.
+    assert provider_manifest_valid_until("upstage", json.loads(published)) == tie_starts
