@@ -728,6 +728,43 @@ The collector verifies every key before append (kid derivation, commitment
 set membership, GCP attestation chain); a kid observed with a different key
 logs `ALERT receipt_key_kid_collision` and never replaces the stored key.
 
+### <a id="receipt-key-unnamed"></a>Collector logs "carried no canonical name"
+
+**What pages.** Each such run answers 503 and records no
+`job:receipt-key-collector` heartbeat. Two runs in a row leave the heartbeat
+stale past `HEARTBEAT_STALE_SECONDS` (11 min), and the remediator pages. The
+line, once per per-region name:
+
+```
+receipt_key_collection_failed host=api-<region>.quillrouter.com ip=none error=the per-region answer carried no canonical name while the canonical name is one address
+```
+
+The keys the run did reach are still stored; only the heartbeat is withheld.
+
+**Cause.** The canonical API name resolved to one address (the gateway load
+balancer under `only`, or a single VM, which the reconciler's floor does not
+publish), and the resolver returned a per-region answer without its canonical
+name (`AI_CANONNAME`). Without it the collector cannot tell a cold region's
+CNAME to `api.quillrouter.com` from a region's own A record, and deciding
+`only` rests on that, so it reports the run incomplete instead of guessing
+(docs/design/gateway-load-balancer.md, "Receipt keys"). glibc always returns
+the name, so all four names at once means the control plane's resolver
+changed; one name alone points at that name's record.
+
+**What to check.**
+1. The `host=` values: all four (resolver) or one (DNS record).
+2. Whether the latest control-plane release changed the base image or its
+   libc (the `Dockerfile`'s `FROM`). If it did, roll the control plane back.
+3. `dig +short api.trustedrouter.com`: one address is expected under `only`.
+   If it is one VM, the reconciler published below its floor; see the gateway
+   repository's runbook.
+4. `dig api-<region>.quillrouter.com`: a promoted region answers with its own
+   A records, a cold one with a CNAME to `api.quillrouter.com`.
+
+The way back that needs nothing from this repository is the reconciler's
+setting `off`: the canonical name returns to VM addresses within one pass and
+one record lifetime, and the runs stop reporting.
+
 ## <a id="azure-deploy"></a>Deploying the Azure control plane
 
 The Azure control plane is the Container App `tr-azure-vnet` in resource group

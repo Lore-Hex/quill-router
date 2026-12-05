@@ -612,23 +612,30 @@ is a reviewed change:
   canonical name holds VMs: not a drained region's replacements, nor the
   last-good VMs of regions an incident has taken out of the canonical name.
   The one state that would add them is a canonical name of a single VM that
-  its region's record does not list yet, which the floor does not publish
-  (or, with a resolver that names no canonical host, lists as its only
-  address, below).
+  its region's record does not list yet, or lists as its only address
+  (below), which the floor does not publish.
 
-  A cold region's name is a CNAME to the canonical name, and under `only` it
-  resolves to the balancer's address too. The collector tells it from a
-  promoted region directly: it asks the resolver for the canonical name of
-  each answer (`AI_CANONNAME`), and an answer under another name is an
-  alias, not a region's own record. glibc, the control plane's resolver,
-  always reports it. An answer without one is taken as the region's own
-  unless it is exactly the canonical name's addresses, which is what a cold
-  region's CNAME resolves to, so it cannot keep the run on the balancer's
-  address alone. While the regional names are in use, every answer without
-  a canonical name is also an error, as a name that does not resolve is:
-  the run cannot tell a cold region from a promoted one without it, so it
-  reports itself incomplete instead of accepting the answer. Under `off` and
-  `mixed` such an answer changes nothing.
+  A cold region's name is a CNAME to `api.quillrouter.com`, a mirror of the
+  canonical name, and under `only` it resolves to the balancer's address
+  too. The collector tells it from a promoted region directly: it asks the
+  resolver for the canonical name of each answer (`AI_CANONNAME`), and an
+  answer under another name is an alias, not a region's own record. glibc,
+  the control plane's resolver, always reports it. An answer under the
+  region's own name or under none is the region's own record, except one
+  that is exactly the canonical name's one address: that is what a cold
+  region's CNAME gives through a resolver that reports no canonical name, or
+  a DNS provider that flattens the CNAME, and it must not keep the run on
+  the balancer's address alone. The exact match holds only while the mirror
+  equals the canonical name, and the reconciler writes the mirror as a
+  separate record. So whenever the canonical name is one address, every
+  answer without a canonical name is also an error, as a name that does not
+  resolve is: the run cannot tell a cold region from a promoted one without
+  it, so it reports itself incomplete instead of accepting the answer,
+  whichever way it decided. Under `off` and `mixed` such an answer changes
+  nothing. One case is left: a flattened answer while the mirror differs
+  from the canonical name reads as a region's record, and that run collects
+  through the balancer alone without an error. The runbook's "carried no
+  canonical name" entry covers the error.
 
   Under `only`, every address the regional names list becomes a target, with
   the canonical name as server name and `Host`, as before. The balancer's

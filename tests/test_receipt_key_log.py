@@ -319,6 +319,17 @@ def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
     ) == []
 
 
+def test_the_receipts_page_names_every_per_region_hostname() -> None:
+    # The page tells clients to resolve these instead of the default API
+    # hostname, which can resolve to the load balancer.
+    page = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "src/trusted_router/templates/public/receipts.html"
+    ).read_text()
+    for host in collector.regional_gateway_hosts(_gcp_settings()):
+        assert f"<code>{host}</code>" in page
+
+
 @pytest.mark.parametrize("canonical_names", [True, False], ids=["canonname", "no-canonname"])
 @pytest.mark.parametrize(
     ("canonical", "regional"),
@@ -368,8 +379,11 @@ def test_vm_addresses_under_the_canonical_name_keep_todays_targets(
 
     assert discovery.targets == _canonical_targets(canonical)
     assert discovery.unresolved == ()
-    # An answer without a canonical name is an error only under `only`.
-    assert discovery.unnamed == ()
+    # An answer without a canonical name is reported only while the canonical
+    # name is one address: here only the single VM, a state the reconciler's
+    # floor does not publish. Its targets are still today's.
+    unnamed = tuple(REGIONAL_RECORDS) if len(canonical) == 1 and not canonical_names else ()
+    assert discovery.unnamed == unnamed
     assert looked_up == ["api.example", *REGIONAL_RECORDS]
     assert discovery.targets == collector.discover_receipt_key_targets(
         _gcp_settings(synthetic_regional_probes_enabled=False)
@@ -430,6 +444,56 @@ def test_an_answer_without_a_canonical_name_is_an_error_under_only(
 
     assert discovery == collector.ReceiptKeyDiscovery(
         _canonical_targets(expected), (), tuple(REGIONAL_RECORDS)
+    )
+
+
+# Cold regions are CNAMEs to api.quillrouter.com, a mirror of the canonical
+# name that the reconciler writes as a separate record. For a moment it can
+# hold the balancer and a VM while the canonical name holds the balancer alone.
+MIRROR_OUT_OF_SYNC: dict[str, list[str] | str] = {
+    "api.quillrouter.com": [BALANCER, "192.0.2.21"],
+    "api-us-central1.quillrouter.com": US_CENTRAL,
+    "api-us-east4.quillrouter.com": "api.quillrouter.com",
+    "api-europe-west4.quillrouter.com": "api.quillrouter.com",
+    "api-us-west1.quillrouter.com": US_WEST,
+}
+
+
+def test_a_cold_answer_from_a_mirror_out_of_sync_is_never_accepted_silently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A named answer is an alias whatever the mirror holds: `only`, every VM.
+    _dns(monkeypatch, {"api.example": [BALANCER], **MIRROR_OUT_OF_SYNC})
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER, "192.0.2.21", *US_CENTRAL, *US_WEST]), (), ()
+    )
+
+    # Unnamed, the cold answers are the balancer and a VM, not exactly the
+    # canonical name's address, so they read as a region listing the
+    # balancer and the run stays on the balancer alone. It must not pass:
+    # every unnamed answer is reported because the canonical name is one
+    # address, whichever way the decision went.
+    _dns(monkeypatch, {"api.example": [BALANCER], **MIRROR_OUT_OF_SYNC}, canonical_names=False)
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER]), (), tuple(REGIONAL_RECORDS)
+    )
+
+
+def test_a_flattened_cold_answer_does_not_hide_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A DNS provider that flattens the CNAME answers the cold names with the
+    # mirror's addresses under their own names. Exactly the canonical name's
+    # one address is never a region's record, named or not.
+    flattened = {
+        **TWO_HOT_TWO_COLD,
+        "api-us-east4.quillrouter.com": [BALANCER],
+        "api-europe-west4.quillrouter.com": [BALANCER],
+    }
+    _dns(monkeypatch, {"api.example": [BALANCER], **flattened})
+
+    discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    assert discovery == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER, *US_CENTRAL, *US_WEST]), (), ()
     )
 
 
@@ -535,7 +599,7 @@ def test_a_regional_answer_is_its_own_only_under_its_own_name(
     assert (unnamed.own_record, unnamed.failed, unnamed.named) == (True, False, False)
 
 
-def test_an_unnamed_answer_of_exactly_the_canonical_addresses_is_no_region_record() -> None:
+def test_exactly_the_canonical_names_one_address_is_no_region_record() -> None:
     counts = collector.counts_as_region_record
     balancer = frozenset({BALANCER})
 
@@ -544,16 +608,20 @@ def test_an_unnamed_answer_of_exactly_the_canonical_addresses_is_no_region_recor
             "api-us-east4.quillrouter.com", frozenset(addresses), own, False, named
         )
 
-    # Named: its own record whatever it lists; an alias never is.
-    assert counts(answer([BALANCER], own=True, named=True), balancer) is True
-    assert counts(answer(US_CENTRAL, own=True, named=True), balancer) is True
+    # An alias never is.
     assert counts(answer([BALANCER], own=False, named=True), balancer) is False
-    # Unnamed: a record of its own unless it is what a CNAME to the canonical
-    # name resolves to, the canonical name's addresses exactly.
-    assert counts(answer([BALANCER], own=True, named=False), balancer) is False
-    assert counts(answer(US_CENTRAL, own=True, named=False), balancer) is True
-    assert counts(answer(US_CENTRAL, own=True, named=False), frozenset({US_CENTRAL[0]})) is True
-    assert counts(answer(US_CENTRAL, own=True, named=False), frozenset(US_CENTRAL)) is False
+    assert counts(answer(US_CENTRAL, own=False, named=True), balancer) is False
+    for named in (True, False):
+        # Exactly the canonical name's one address is what a cold region's
+        # CNAME resolves to, unnamed or flattened under the region's own name.
+        assert counts(answer([BALANCER], own=True, named=named), balancer) is False
+        # Anything else of its own is a record, a mirror out of sync included
+        # (discover_receipt_keys reports that one when unnamed).
+        assert counts(answer(US_CENTRAL, own=True, named=named), balancer) is True
+        assert counts(answer([BALANCER, "192.0.2.21"], own=True, named=named), balancer) is True
+        assert counts(answer(US_CENTRAL, own=True, named=named), frozenset({US_CENTRAL[0]})) is True
+        # Two or more canonical addresses: every own answer counts, as always.
+        assert counts(answer(US_CENTRAL, own=True, named=named), frozenset(US_CENTRAL)) is True
 
 
 def test_collection_through_the_balancer_records_each_vm_once_and_fails_closed(
@@ -641,6 +709,24 @@ def test_answers_without_canonical_names_fail_collection_only_under_only(
     assert sorted(row.kid for row in store.list_receipt_keys()) == sorted(
         _kid(_jwk(address.encode())) for address in [*US_CENTRAL, *US_WEST]
     )
+
+
+def test_an_out_of_sync_mirror_without_canonical_names_fails_collection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The run reads as `off` and reaches one VM through the balancer. It
+    # keeps that key but reports itself incomplete, so no heartbeat is sent.
+    _dns(monkeypatch, {"api.example": [BALANCER], **MIRROR_OUT_OF_SYNC}, canonical_names=False)
+    key = _gcp_payload(_jwk(US_CENTRAL[0].encode()))
+    monkeypatch.setattr(collector, "_fetch_receipt_key", lambda _target, **_kwargs: key)
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+    store = InMemoryStore()
+
+    result = collector.collect_receipt_keys(_gcp_settings(), store=store)
+
+    assert result["discovered"] == 1
+    assert result["errors"] == len(REGIONAL_RECORDS)
+    assert [row.kid for row in store.list_receipt_keys()] == [_kid(_jwk(US_CENTRAL[0].encode()))]
 
 
 def test_a_failed_regional_lookup_does_not_fail_collection_under_off(

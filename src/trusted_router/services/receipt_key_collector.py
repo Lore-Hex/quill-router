@@ -104,14 +104,13 @@ class RegionalAnswer:
 
     ``own_record`` is false when the resolver names another host as the
     canonical name (AI_CANONNAME): the name is an alias. A region that has not
-    been promoted yet keeps its name as a CNAME to the canonical API name, so
-    it resolves to whatever that name holds, the balancer's address included.
-    glibc, the control plane's resolver, always reports the canonical name.
-    ``named`` is false when the answer carries none. Such an answer is taken
-    as the name's own (``own_record``) unless it is exactly the canonical
-    name's addresses (counts_as_region_record), and while the regional names
-    are in use it is an error: without the name a cold region cannot be told
-    from a promoted one.
+    been promoted yet keeps its name as a CNAME to api.quillrouter.com, a
+    mirror of the canonical API name, so it resolves to whatever the mirror
+    holds, the balancer's address included. glibc, the control plane's
+    resolver, always reports the canonical name. ``named`` is false when the
+    answer carries none; such an answer is taken as the name's own
+    (``own_record``), and counts_as_region_record and discover_receipt_keys
+    decide what that is worth.
     """
 
     host: str
@@ -155,17 +154,31 @@ def _regional_answer(canonical_host: str, host: str) -> RegionalAnswer:
 def counts_as_region_record(answer: RegionalAnswer, canonical: frozenset[str]) -> bool:
     """Whether a per-region answer counts as its region's own A record.
 
-    An answer filed under the region's own name does. So does one filed under
-    no name, unless it is exactly the canonical name's addresses: that is what
-    a cold region's CNAME resolves to, so it cannot be told from one, and it
-    must not keep the collector on the balancer's one address under `only`.
-    With two or more canonical addresses (`off`, `mixed`) the exception
-    changes nothing (canonical_name_is_the_balancers).
+    An answer filed under another name is an alias and does not. One filed
+    under the region's own name, or under none, does, except an answer that is
+    exactly the canonical name's one address. A cold region's name is a CNAME
+    to the api.quillrouter.com mirror of the canonical name, and a resolver
+    that reports no canonical name, or a DNS provider that flattens the CNAME,
+    files that answer under the region's own name or none. Under `only` it is
+    the balancer's address, and it must not keep the collector on that
+    address alone.
+
+    The exact match holds only while the mirror equals the canonical name. The
+    reconciler writes the mirror as a separate record, so for a moment it can
+    differ (the balancer and a VM, against the balancer alone). An unnamed
+    answer in that window still counts here, so discover_receipt_keys reports
+    every unnamed answer whenever the canonical name is one address. A named
+    answer is an alias, as it should be, whatever the mirror holds; only a
+    flattened answer of an out-of-sync mirror is not caught.
+
+    With two or more canonical addresses (`off`, `mixed`) every own answer
+    counts, as it always did; canonical_name_is_the_balancers is false there
+    whatever the records say.
     """
 
     if not answer.own_record:
         return False
-    return answer.named or answer.addresses != canonical
+    return len(canonical) != 1 or answer.addresses != canonical
 
 
 def canonical_name_is_the_balancers(canonical: set[str], vm_records: list[set[str]]) -> bool:
@@ -197,8 +210,9 @@ class ReceiptKeyDiscovery:
     """One run's targets, and the per-region names it needed and could not use.
 
     ``unresolved`` did not resolve. ``unnamed`` resolved without a canonical
-    name, so the run cannot tell whether each is a region's own record or a
-    cold region's CNAME to the canonical name.
+    name while the canonical name is one address, so the run cannot tell
+    whether each is a region's own record or a cold region's CNAME, which is
+    what deciding `only` rests on.
     """
 
     targets: list[ReceiptKeyTarget]
@@ -220,10 +234,15 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     While the per-region names are in use, a name that does not resolve is a
     region whose VMs this run misses: it is returned as unresolved, and the
     collection counts it as an error. Otherwise a failed lookup is a warning,
-    as it always was. A name whose answer carries no canonical name is, while
-    they are in use, returned as unnamed and counted as an error too: the run
-    relies on that name to tell a cold region from a promoted one, so it does
-    not accept the answer silently. Its addresses are still targets.
+    as it always was.
+
+    Whenever the canonical name is one address, every per-region answer that
+    carries no canonical name is returned as unnamed, and the collection
+    counts it as an error. Deciding `only` rests on telling a cold region's
+    CNAME from a promoted region's record, which such an answer cannot show,
+    so the run never accepts it silently, whichever way the decision went.
+    Under `off` and `mixed` the canonical name holds two or more addresses,
+    and nothing is reported.
     """
 
     canonical_host = urlsplit(settings.api_base_url).hostname
@@ -245,6 +264,10 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     unresolved: tuple[str, ...] = ()
     unnamed: tuple[str, ...] = ()
     canonical_addresses = frozenset(canonical)
+    if len(canonical_addresses) == 1:
+        unnamed = tuple(
+            answer.host for answer in regional if not answer.failed and not answer.named
+        )
     vm_records = [
         set(answer.addresses)
         for answer in regional
@@ -260,9 +283,6 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
             for address in answer.addresses:
                 targets.add(ReceiptKeyTarget(host=canonical_host, connect_ip=address))
         unresolved = tuple(answer.host for answer in regional if answer.failed)
-        unnamed = tuple(
-            answer.host for answer in regional if not answer.failed and not answer.named
-        )
     ordered = sorted(targets)
     if len(ordered) > RECEIPT_KEY_MAX_TARGETS:
         logger.error(
@@ -497,12 +517,11 @@ def collect_receipt_keys(
     for regional_host in discovery.unnamed:
         # The resolver named no canonical host for this region's answer, so
         # the run cannot tell its record from a cold region's CNAME, which is
-        # what the decision to use the per-region names rests on. The run is
-        # incomplete.
+        # what deciding `only` rests on. The run is incomplete.
         result["errors"] += 1
         logger.warning(
             "receipt_key_collection_failed host=%s ip=none error=the per-region "
-            "answer carried no canonical name while the canonical name is the balancer's",
+            "answer carried no canonical name while the canonical name is one address",
             regional_host,
         )
     plane = urlsplit(settings.api_base_url).hostname or settings.trusted_domain
