@@ -38,18 +38,22 @@ limits the fleet has outgrown:
   cache key), if they are local to the calling region or machine. The other
   is the control plane's sticky routing: `routes/internal/gateway.py` keys a
   session by `authorization.region`, so holding the region fixes that part
-  of the key. It does not fix `routing_state.py` being held per process. The
-  evidence for the cache part is mixed. In two small runs on 2026-12-05 (5-turn
-  Neon sessions, a new connection per request, one session per cell), the
-  first favoured one region (canonical name 3 of 4 warm turns hit, 49% of
-  input cached; `api-us-west1.quillrouter.com` 4 of 4, 73%). The second did
-  not (canonical 0 of 4 at a 5 s gap while staying in us-central1, then 4
-  of 4 at 60 s across a region change; us-west1 3 of 4 at both gaps). So
-  locality is a hypothesis to measure ("Before `only`", the locality
-  check), not a known cause. A balancer in `UTILIZATION` mode sends a
+  of the key. It does not fix `routing_state.py` being held per process.
+  Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
+  and 60 s gaps, each session with its own prefix, a new connection per
+  request, both arms run at the same time. Through the canonical name, 26
+  of 48 warm turns hit, with 39-42% of input cached, and every session
+  changed region. Through `api-us-west1.quillrouter.com`, 44 of 48 hit, with
+  66-69% cached. In the canonical arm, a turn that stayed in the previous
+  turn's region hit 16 of 18 times; a turn that changed region hit 10 of
+  30. The pinned sessions cost the caller 32% less. Region hopping is the
+  main cause of Neon cache misses here. A balancer in `UTILIZATION` mode sends a
   client to its nearest region with room and spills only past
   `max_utilization`, so under `only` a session would stay in one region
-  except during overflow and drains. `mixed` does not give this: only a
+  except during overflow and drains. GEO DNS
+  (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
+  same locality without the proxy; the reconciler refuses the two
+  together, so this is a choice between them. `mixed` does not give this: only a
   small share of connections takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
@@ -663,18 +667,16 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
-- **Locality, measured.** "Why" lists locality as a possible benefit of
-  `only`. Measure it before relying on it. From one client, with a new
+- **Locality, measured.** "Why" counts locality as a benefit of `only`,
+  from the 2026-12-05 measurement. Repeat it through the balancer. From one client, with a new
   connection per request, run `google/gemini-4-neon` sessions of 5 or more
   turns, at least 20 sessions per gap (10 s and 60 s) per arm. Give every
   session its own prefix of over 4,096 tokens, so sessions and arms cannot
   warm the cache for each other. Record each response's gateway region and
-  `usage.prompt_tokens_details.cached_tokens`. Before `only`, compare two
-  arms: the canonical name, and one region's own name. If the one-region
-  arm does not beat the canonical arm by a clear margin (at least 10
-  percentage points of cached share), region is not the cause and
-  locality is not a reason for `only`. If it does, check through the
-  balancer's address too (`--connect-ip`, as in step 1; never logged or
+  `usage.prompt_tokens_details.cached_tokens`. The 2026-12-05 run compared
+  the canonical name with one region's own name (above): the one-region
+  arm won by 27 percentage points of cached share. Before `only`, add the
+  balancer's address as a third arm (`--connect-ip`, as in step 1; never logged or
   committed): at least 95% of turns should land in the session's first
   region, with a cached share within 5 percentage points of the one-region
   arm. After `only`, the canonical arm is the balancer arm; rerun it once.
