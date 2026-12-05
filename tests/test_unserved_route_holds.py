@@ -315,6 +315,10 @@ def test_endpoint_publishes_evidence(client, monkeypatch) -> None:
     assert [(row["provider"], row["model"]) for row in body["routes"]] == [("phala", "z-ai/glm-5.1")]
     assert "error_message" not in json.dumps(body)
     assert holds.parse_evidence(body, now=now) == {("phala", "z-ai/glm-5.1")}
+    # The refresh's lift rule reads each route's newest failure from here.
+    newest = max(dt.datetime.fromisoformat(s.created_at.replace("Z", "+00:00"))
+                 for s in samples if s.model == "z-ai/glm-5.1")
+    assert holds.evidence_last_failures(body) == {("phala", "z-ai/glm-5.1"): newest.replace(microsecond=0)}
 
 
 def test_endpoint_answers_503_when_analytics_is_unavailable(client, monkeypatch) -> None:
@@ -818,3 +822,118 @@ def test_a_quarantined_manifests_holds_still_count_against_the_route_cap(tmp_pat
                                              frozen=frozenset({"phala"}))
     assert other.read_bytes() == before
     assert any("route cap; holding nothing new" in note for note in notes)
+
+
+def _lifted_row(model_id: str, lifted_at: str) -> dict[str, Any]:
+    return _row(model_id, routable=True, **{holds.HOLD_COUNT_FIELD: 1, holds.LIFTED_AT_FIELD: lifted_at})
+
+
+def _with_failures(routes: list[tuple[str, str, str | None]]) -> dict[str, Any]:
+    payload = _payload([(provider, model) for provider, model, _ in routes])
+    for row, (_, _, last) in zip(payload["routes"], routes, strict=True):
+        if last is not None:
+            row["last_failure_at"] = last
+    return payload
+
+
+def _apply(tmp_path: Path, payload: dict[str, Any]) -> list[str]:
+    return holds.apply_unserved_route_holds(
+        holds.parse_evidence(payload, now=NOW), manifest_dir=tmp_path, now=NOW,
+        last_failures=holds.evidence_last_failures(payload),
+    )
+
+
+def test_failures_from_before_a_lift_do_not_hold_the_route_again(tmp_path: Path) -> None:
+    # Lifted by hand at 16:00 once the cause was fixed; its newest samples are
+    # still the 14:30 failures that placed the hold, which route health keeps
+    # publishing until a new probe runs.
+    phala = _manifest(tmp_path, "phala", [
+        _lifted_row("z-ai/glm-5.1", "2026-11-11T16:00:00Z"), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    notes = _apply(tmp_path, _with_failures([("phala", "z-ai/glm-5.1", "2026-11-11T14:30:00Z")]))
+    row = _rows(phala)["z-ai/glm-5.1"]
+    assert row["routable"] is True and holds.HELD_AT_FIELD not in row
+    assert any("predates its lift" in note for note in notes)
+
+
+def test_a_failure_after_the_lift_holds_it_again_escalated(tmp_path: Path) -> None:
+    phala = _manifest(tmp_path, "phala", [
+        _lifted_row("z-ai/glm-5.1", "2026-11-11T16:00:00Z"), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    notes = _apply(tmp_path, _with_failures([("phala", "z-ai/glm-5.1", "2026-11-11T17:10:00Z")]))
+    row = _rows(phala)["z-ai/glm-5.1"]
+    assert (row["routable"], row["routable_reason"], row[holds.HOLD_COUNT_FIELD]) == (
+        False, UNSERVED_ROUTE_HOLD_REASON, 2,
+    )
+    assert any("repeat hold 2" in note for note in notes)
+
+
+@pytest.mark.parametrize("last", [None, "not a time"])
+def test_evidence_without_a_last_failure_cannot_excuse_a_route(tmp_path: Path, last: str | None) -> None:
+    phala = _manifest(tmp_path, "phala", [
+        _lifted_row("z-ai/glm-5.1", "2026-11-11T16:00:00Z"), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    _apply(tmp_path, _with_failures([("phala", "z-ai/glm-5.1", last)]))
+    assert _rows(phala)["z-ai/glm-5.1"]["routable"] is False
+
+
+def test_a_future_dated_lift_stamp_excuses_nothing(tmp_path: Path) -> None:
+    phala = _manifest(tmp_path, "phala", [
+        _lifted_row("z-ai/glm-5.1", "2026-11-12T18:00:00Z"), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    _apply(tmp_path, _with_failures([("phala", "z-ai/glm-5.1", "2026-11-11T17:10:00Z")]))
+    assert _rows(phala)["z-ai/glm-5.1"]["routable"] is False
+
+
+def test_a_never_held_route_is_held_as_before(tmp_path: Path) -> None:
+    phala = _manifest(tmp_path, "phala", [_row("z-ai/glm-5.1"), _row("z-ai/glm-5.2"), _row("qwen/qwen3")])
+    _apply(tmp_path, _with_failures([("phala", "z-ai/glm-5.1", "2026-11-11T14:30:00Z")]))
+    row = _rows(phala)["z-ai/glm-5.1"]
+    assert (row["routable"], row[holds.HOLD_COUNT_FIELD]) == (False, 1)
+
+
+def test_the_cli_reads_last_failures_from_saved_evidence(tmp_path: Path, monkeypatch) -> None:
+    class FrozenDatetime(dt.datetime):
+        @classmethod
+        def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+            return NOW.astimezone(tz) if tz is not None else NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr(holds, "datetime", FrozenDatetime)
+    (tmp_path / "m").mkdir()
+    phala = _manifest(tmp_path / "m", "phala", [
+        _lifted_row("z-ai/glm-5.1", "2026-11-11T16:00:00Z"), _row("z-ai/glm-5.2"), _row("qwen/qwen3"),
+    ])
+    saved = tmp_path / "evidence.json"
+    saved.write_text(json.dumps(_with_failures([("phala", "z-ai/glm-5.1", "2026-11-11T14:30:00Z")])))
+    assert holds.main(["--manifest-dir", str(tmp_path / "m"), "--json", str(saved)]) == 0
+    assert _rows(phala)["z-ai/glm-5.1"]["routable"] is True
+
+
+def test_a_hand_lifted_ergo_maple_row_survives_its_pre_fix_failures(tmp_path: Path) -> None:
+    # 2026-12-04: Ergo's Maple route was held on failures that ended once the
+    # gateway trusted Maple's signed front history, then lifted by hand. The
+    # same failures, still the route's newest samples, must not re-hold it.
+    manifest = json.loads((holds.MANIFEST_DIR / "maple.json").read_text())
+    for row in manifest["models"]:
+        if row["id"] == "amazon/ergo":
+            for field in ("routable_reason", holds.HELD_AT_FIELD, "unserved_prior_routable"):
+                row.pop(field, None)
+            row.update({"routable": True, holds.HOLD_COUNT_FIELD: 1, holds.LIFTED_AT_FIELD: "2026-12-04T20:21:58Z"})
+    (tmp_path / "maple.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    now = dt.datetime(2026, 12, 4, 21, 30, tzinfo=dt.UTC)
+    payload = _with_failures([("maple", "amazon/ergo", "2026-12-04T18:30:00Z")])
+    payload["generated_at"] = "2026-12-04T21:25:00Z"
+    notes = holds.apply_unserved_route_holds(
+        holds.parse_evidence(payload, now=now), manifest_dir=tmp_path, now=now,
+        last_failures=holds.evidence_last_failures(payload),
+    )
+    assert _rows(tmp_path / "maple.json")["amazon/ergo"]["routable"] is True, notes
+    # A failure after the lift would hold it again, for 48 hours.
+    payload = _with_failures([("maple", "amazon/ergo", "2026-12-04T21:10:00Z")])
+    payload["generated_at"] = "2026-12-04T21:25:00Z"
+    holds.apply_unserved_route_holds(
+        holds.parse_evidence(payload, now=now), manifest_dir=tmp_path, now=now,
+        last_failures=holds.evidence_last_failures(payload),
+    )
+    row = _rows(tmp_path / "maple.json")["amazon/ergo"]
+    assert (row["routable"], row[holds.HOLD_COUNT_FIELD]) == (False, 2)

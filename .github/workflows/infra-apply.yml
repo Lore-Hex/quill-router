@@ -104,9 +104,13 @@ jobs:
         shell: bash
         env:
           NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
+          WEBFONTS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[webfonts-only]') }}
         run: |
           set -euo pipefail
           terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+          if [[ "$WEBFONTS_ONLY" == true ]]; then
+            terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
+          fi
           if [[ "$NYTE_404_ONLY" == true ]]; then
             terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
           fi

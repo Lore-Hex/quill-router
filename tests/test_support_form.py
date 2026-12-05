@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import logging
+import re
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
 
+from trusted_router.config import Settings
 from trusted_router.routes import public as public_routes
-from trusted_router.services.email import EmailMessage
+from trusted_router.services.email import EmailMessage, EmailService
+from trusted_router.services.support_mail import support_display
 from trusted_router.storage import STORE
 
 
@@ -81,9 +85,8 @@ def test_support_submission_sends_to_help_with_reply_to(
     assert message.reply_to == "ada@example.com"
     assert "Verified account email: (not verified for this request)" in message.text_body
     assert "fake@example.com" not in message.text_body
-    assert message.subject == (
-        f"TrustedRouter support: {label}: Streaming request failed"
-    )
+    assert re.fullmatch(rf"TrustedRouter support: {label} \[[0-9a-f]{{16}}\]", message.subject)
+    assert "Subject: Streaming request failed" in message.text_body
     assert "req_support_123" in message.text_body
     assert support_text in message.text_body
     assert all(support_text not in record.getMessage() for record in caplog.records)
@@ -120,8 +123,8 @@ def test_console_support_separates_session_email_from_contact(
     assert sent[0].to == "help@trustedrouter.com"
     assert sent[0].reply_to == "ada@example.com"
     assert "fake@example.com" not in sent[0].text_body
-    assert ("account@example.org" in sent[0].text_body) is verified
-    expected_email = "account@example.org" if verified else "(not verified for this request)"
+    assert "account@example.org" not in sent[0].text_body
+    expected_email = "account [at] example [dot] org" if verified else "(not verified for this request)"
     assert sent[0].text_body.splitlines()[2] == f"Verified account email: {expected_email}"
     assert "account@example.org" not in caplog.text
 
@@ -164,9 +167,54 @@ def test_feature_request_uses_the_support_delivery_path(
     assert len(sent_messages) == 1
     message = sent_messages[0]
     assert message.to == "help@trustedrouter.com"
-    assert message.subject == (
-        "TrustedRouter support: Feature request: Add a route comparison export"
-    )
+    assert re.fullmatch(r"TrustedRouter support: Feature request \[[0-9a-f]{16}\]", message.subject)
+    assert "Subject: Add a route comparison export" in message.text_body
+
+
+def test_support_mail_defangs_all_fields_in_the_actual_ses_payload(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ses = Mock()
+    ses.send_email.return_value = {"MessageId": "test-only"}
+
+    def get_service(settings: Settings) -> EmailService:
+        mail = EmailService(settings.model_copy(update={"ses_from_email": "support-form@example.com"}))
+        monkeypatch.setattr(mail, "_client", ses)
+        return mail
+
+    monkeypatch.setattr(public_routes, "get_email_service", get_service)
+    response = client.post("/support/inquiry", json=_payload(
+        name="Ada\r\nwww.name.example",
+        email="Help+Reply@contact.example.com",
+        request_id="//ticket.example/123",
+        subject="Read https://subject.example now",
+        message='[read](https://body.example)\n<a href="https://markup.example">Read</a>',
+    ))
+    assert response.status_code == 200
+    ses.send_email.assert_called_once()
+    envelope = ses.send_email.call_args.kwargs
+    assert envelope["Destination"] == {"ToAddresses": ["help@trustedrouter.com"]}
+    assert envelope["ReplyToAddresses"] == ["Help+Reply@contact.example.com"]
+    content = envelope["Message"]
+    assert re.fullmatch(r"TrustedRouter support: API and routing \[[0-9a-f]{16}\]", content["Subject"]["Data"])
+    assert set(content["Body"]) == {"Text"}
+    body = content["Body"]["Text"]["Data"]
+    for fragment in ("Ada www [dot] name", "Help+Reply [at] contact", "ticket [dot] example",
+                     "subject [dot] example", "body [dot] example", "markup [dot] example"):
+        assert fragment in body
+    for syntax in ("@", ".example", "://", "//", "<a", "</", "\r"):
+        assert syntax not in body
+
+
+@pytest.mark.parametrize("value", [
+    "www\uff0eexample\u3002org", "https\uff1a\uff0f\uff0ffullwidth\uff61example",
+    "mailto:person@example.org", "custom:identifier", "file:///reports",
+    r"\\\\files.example\share", "//[2001:db8::1]:80", "http://192.0.2.1",
+    "a\u202eb\u200b.example", "&#46;%2f",
+])
+def test_support_display_breaks_address_syntax(value: str) -> None:
+    display = support_display(value)
+    assert not set(".@:/\\<>&%\u202e\u200b").intersection(display)
 
 
 @pytest.mark.parametrize(
@@ -174,6 +222,9 @@ def test_feature_request_uses_the_support_delivery_path(
     (
         {"name": ""},
         {"email": "not-an-email"},
+        {"email": "Ada<ada@example.com>"},
+        {"email": "ada@example.com,another@example.org"},
+        {"email": "ada@example.com\r\nBcc:other@example.org"},
         {"subject": ""},
         {"message": ""},
         {"category": "unsupported"},
