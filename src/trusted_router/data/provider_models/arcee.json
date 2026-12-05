@@ -279,9 +279,7 @@
       "routable": true,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
-      "cached_input_token_price_per_m": 6000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-04T17:28:50Z"
+      "cached_input_token_price_per_m": 6000
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -308,7 +306,7 @@
   ],
   "source": "https://api.arcee.ai/api/v1/models",
   "pricing_source": "https://api.arcee.ai/api/v1/models",
-  "generated_at": "2026-12-05T17:26:11Z",
+  "generated_at": "2026-12-05T18:59:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
