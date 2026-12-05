@@ -57,9 +57,10 @@ limits the fleet has outgrown:
   (quill-cloud-proxy `enclave-go/internal/trustedrouter/cache_affinity.go`),
   so a new connection that reaches another VM of the same region carries
   another key; and `routing_state.py` is held per control-plane process
-  besides. The one-region arm's sessions moved between that region's VMs
-  too, and still hit 44 of 48: the upstream cache follows the region, not
-  our machine.
+  besides. The one-region arm's sessions very likely moved between that
+  region's VMs too (the run recorded the region, not the VM), and still hit
+  44 of 48: the upstream cache appears to follow the region, not our
+  machine. A later run should record a per-VM signal to confirm this.
 
   A balancer in `UTILIZATION` mode sends a client to its nearest region with
   room and spills only past `max_utilization`, so under `only` a session
