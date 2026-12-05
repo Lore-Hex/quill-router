@@ -190,6 +190,14 @@ refresh. Maple's [model library](https://maple.ai/learn/models) lists it under
 Thinking Machines Lab's open-weight family. It is held with
 `attested-enclave-qualification-pending` like the other eight inventory rows.
 
+On 2026-12-04 Maple added `inkling-2-small-uncensored`, a distinct
+[Ben Carman checkpoint](https://huggingface.co/benthecarman/Inkling-2-Small-uncensored).
+Inventory it as `benthecarman/inkling-2-small-uncensored`, not the stock model.
+Maple lists 1,048,576 context tokens versus 524,288 for stock, and separate
+pricing rows for both. Its [front-end source](https://github.com/MaplePrivacyLabs/Maple/blob/2be0c80d78e2072c47ded673a6789745e9b5bd4d/services/opensecret/src/maple_inference.rs)
+pins the uncensored model's i02 worker to v0.9.0. That upstream pin is not
+a verified TR gateway release. Both Maple routes remain held in inventory.
+
 Before activating another row, review its exact downstream route and privacy
 boundary, extend the measured encrypted adapter with exact model-response
 checks, verify billing/cache/capability behavior with bounded canaries, and

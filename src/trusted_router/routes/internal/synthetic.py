@@ -795,7 +795,13 @@ def _route_holds() -> tuple[
     counts: dict[tuple[str, str], int] = {}
     try:
         evidence = {(route.provider, route.model): route for route in evaluate_unserved_routes(STORE)}
-        counts = pending_unserved_route_hold_counts(set(evidence), served=probed_routes())
+        last_failures = {
+            key: dt.datetime.fromisoformat(route.last_failure_at.replace("Z", "+00:00"))
+            for key, route in evidence.items()
+        }
+        counts = pending_unserved_route_hold_counts(
+            set(evidence), served=probed_routes(), last_failures=last_failures,
+        )
         held = {route: evidence[route] for route in counts}
     except Exception:  # noqa: BLE001 - no evidence means page as before, never "held"
         log.warning("synthetic_route_health.hold_evidence_unavailable", exc_info=True)

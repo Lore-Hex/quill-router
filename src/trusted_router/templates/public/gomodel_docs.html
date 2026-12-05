@@ -1,0 +1,55 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+{% block body %}
+<div class="content-document" data-content-toc>
+<p><a href="https://github.com/ENTERPILOT/GoModel">GoModel</a> is an open-source AI gateway written in Go. It has a built-in TrustedRouter provider: set one environment variable and GoModel discovers TrustedRouter's models, prices and capabilities from the live catalog. Setting names follow GoModel's provider docs as of <time datetime="2026-12-03">December 3, 2026</time>.</p>
+<section class="content-section" id="why"><h2>Why put TrustedRouter behind GoModel</h2>
+<p>GoModel handles the gateway work in your own infrastructure: caching, usage tracking, budgets and routing across providers. TrustedRouter adds one upstream key for 600+ models from 100+ providers, with a choice of which providers may see a prompt: <a href="/who-can-see-your-data">Open, ZDR or TEE privacy tiers</a>, an EU-focused pool, or the end-to-end encrypted route. Keys carry <a href="/docs/spend-controls">daily, weekly and monthly spend limits</a> on our side too.</p>
+</section>
+<section class="content-section" id="env"><h2>Set it up with an environment variable</h2>
+<ol>
+<li>Create a key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li>Set it in the environment that runs GoModel, then start GoModel:</li>
+</ol>
+<pre data-example="env"><code>export TRUSTEDROUTER_API_KEY=your-trustedrouter-key
+gomodel</code></pre>
+<p>GoModel's base URL defaults to <code>https://api.trustedrouter.com/v1</code>. Set <code>TRUSTEDROUTER_BASE_URL</code> only to use a regional endpoint, for example <code>https://api-europe-west4.quillrouter.com/v1</code>. To advertise only some models, set <code>TRUSTEDROUTER_MODELS</code> to a comma-separated list, for example <code>trustedrouter/auto,anthropic/claude-sonnet-4.6</code>. You can also add the provider from GoModel's dashboard at <code>http://localhost:8080/admin/dashboard</code>.</p>
+</section>
+<section class="content-section" id="config"><h2>Set it up in config.yaml</h2>
+<pre data-example="config-yaml"><code>providers:
+  trustedrouter:
+    type: trustedrouter
+    api_key: "${TRUSTEDROUTER_API_KEY}"</code></pre>
+<p>GoModel reads the key from the environment, so it never enters the file. See GoModel's <code>.env.template</code> and <code>config/config.example.yaml</code> for every option.</p>
+</section>
+<section class="content-section" id="call"><h2>Send a request</h2>
+<p>Point any OpenAI SDK at GoModel and name a TrustedRouter model:</p>
+<pre data-example="curl"><code>curl http://localhost:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "trustedrouter/auto",
+    "messages": [{"role": "user", "content": "Hello!"}]
+  }'</code></pre>
+<p>Chat Completions, the stateless Responses API at <code>/v1/responses</code>, and embeddings all go through. To pin a specific model to TrustedRouter, prefix it with the provider name, as in <code>trustedrouter/anthropic/claude-sonnet-4.6</code>. Without the prefix, GoModel uses the first configured provider that lists the model.</p>
+</section>
+<section class="content-section" id="models"><h2>Which model to choose</h2>
+<div class="content-reference"><table class="reference-mobile-table reference-column-table"><thead><tr><th scope="col">Model ID</th><th scope="col">What it does</th></tr></thead><tbody>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/auto</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>TrustedRouter picks a model and provider for each request.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/zdr</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to providers with zero data retention.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/e2e</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Routes only to end-to-end encrypted providers.</td></tr>
+<tr><td class="reference-key"><span class="reference-cell-label" aria-hidden="true">Model ID</span><code>trustedrouter/eu</code></td><td><span class="reference-cell-label" aria-hidden="true">What it does</span>Prefers EU-focused and privacy-forward routes. A preference, not a data-residency guarantee; see <a href="/eu">Europe-focused routing</a>.</td></tr>
+</tbody></table></div>
+<p>The <code>trustedrouter/</code> pools choose the model as well as the provider. A specific model ID from the <a href="/models">catalog</a> stays on that model but can be served by any provider on its model page.</p>
+</section>
+<section class="content-section" id="cost"><h2>How GoModel records the cost</h2>
+<p>GoModel reads prices from TrustedRouter's catalog, and when a response reports <code>usage.cost_microdollars</code> it records that charge instead. That matters for the routing pools: their catalog price is only the lowest price they can route to, while the reported cost is what the request actually cost.</p>
+</section>
+<section class="content-section" id="troubleshooting"><h2>Troubleshooting</h2>
+<ul>
+<li><strong>401:</strong> the key is wrong or disabled, or <code>TRUSTEDROUTER_API_KEY</code> is empty in GoModel's environment. Check the key in <a href="/console/api-keys">Console → API Keys</a>.</li>
+<li><strong>"trustedrouter does not support passthrough":</strong> GoModel's raw passthrough routes aren't available for TrustedRouter. Use <code>/v1/chat/completions</code>, <code>/v1/responses</code> or <code>/v1/embeddings</code>.</li>
+<li><strong>A bare model name went to another provider:</strong> prefix it with <code>trustedrouter/</code>.</li>
+</ul>
+</section>
+</div>
+{% endblock %}

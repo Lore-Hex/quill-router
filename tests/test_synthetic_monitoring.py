@@ -2491,6 +2491,7 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
     monkeypatch.setattr(
         probe_module, "responses_pong_probe", fake_probe("responses_pong", unmetered=False)
     )
+    monkeypatch.setattr(probe_module, "privacy_alias_probe", fake_probe("privacy_alias", unmetered=False))
 
     samples = await run_synthetic_once(
         Settings(
@@ -2502,7 +2503,8 @@ async def test_run_synthetic_once_fans_out_targets_and_probes(monkeypatch: pytes
         api_key="sk-tr-test",
     )
 
-    assert len(samples) == 19
+    assert len(samples) == 21
+    assert [s.target for s in samples if s.probe_type == "privacy_alias"] == ["canonical", "canonical"]
     assert {sample.target for sample in samples} == {"canonical", "us-east4", "europe-west4"}
     # Every unmetered probe across every target was in flight at the same
     # instant. A pass that serialized targets, or serialized probes within a

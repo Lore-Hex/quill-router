@@ -28,3 +28,7 @@ infra/.terraform.lock.hcl
 # and must never be committed to this public repository.
 /encl*.json
 *.log
+
+# Licensed webfonts are staged privately, never committed to this public repo.
+/sites/token-exchange/nyte-v2/assets/pelikan-v1/
+/src/trusted_router/static/fonts/pelikan-v1/

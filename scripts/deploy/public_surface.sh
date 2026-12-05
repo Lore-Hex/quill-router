@@ -529,7 +529,7 @@ ENV_VARS=(
   "TR_PRIMARY_REGION=$(legacy_env_required TR_PRIMARY_REGION)"
   # Capability metadata only. The public service never gets the probe key
   # or internal billing token, but must display the separately scheduled jobs.
-  "TR_SYNTHETIC_STATUS_PROBE_TYPES=gateway_authorize,gateway_settle,provider_fallback,openai_sdk_pong,responses_pong"
+  "TR_SYNTHETIC_STATUS_PROBE_TYPES=gateway_authorize,gateway_settle,provider_fallback,openai_sdk_pong,responses_pong,confidential_alias_pong,trusted_alias_pong"
   "TR_STORAGE_BACKEND=${STORAGE_BACKEND}"
   "TR_SPANNER_INSTANCE_ID=$(legacy_env_required TR_SPANNER_INSTANCE_ID)"
   "TR_SPANNER_DATABASE_ID=$(legacy_env_required TR_SPANNER_DATABASE_ID)"

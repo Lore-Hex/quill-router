@@ -2,6 +2,13 @@
 
 ## Status history
 
+The canonical model check calls `trustedrouter/confidential` and
+`trustedrouter/trusted` as customers do, without a provider pin or explicit
+privacy override. Each alias needs a visible answer and a matching eligible
+endpoint receipt. Three consecutive failed samples alert in Sentry under the
+alias's own probe type (`confidential_alias_pong` or `trusted_alias_pong`).
+These checks feed Model Inference, not regional deployment gates.
+
 Monthly views read persisted `period=month` rollups for the current month and
 the preceding 23 months. They retain the histogram buckets, so historical
 percentiles are merged from observations, not averaged from other percentiles.

@@ -297,19 +297,43 @@
         "tool_choice"
       ],
       "supports_reasoning": false,
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 100000,
-      "unserved_held_at": "2026-12-04T18:33:40Z",
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_hold_count": 1
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-04T20:21:58Z"
+    },
+    {
+      "display_name": "Inkling 2 Small Uncensored",
+      "title": "inkling-2-small-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "benthecarman/inkling-2-small-uncensored",
+      "upstream_id": "inkling-2-small-uncensored",
+      "context_length": 1048576,
+      "supports_tools": true,
+      "supports_reasoning": true,
+      "routable": false,
+      "routable_reason": "attested-enclave-qualification-pending",
+      "input_token_price_per_m": 450000,
+      "output_token_price_per_m": 1500000,
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-04T18:33:39Z",
+  "generated_at": "2026-12-05T02:33:23Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 12
+  "model_count": 13
 }
