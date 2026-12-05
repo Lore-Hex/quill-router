@@ -8,6 +8,7 @@ from hypothesis import strategies as st
 
 from trusted_router.spare_market.lifecycle import (
     BOOK_STATUSES,
+    MAX_ORDER_REQUESTS,
     LifecycleError,
     OrderState,
     OrderStatus,
@@ -114,6 +115,27 @@ def test_impossible_steps_are_refused(attempt: object) -> None:
 def test_an_order_without_a_positive_quantity_is_refused_for_that_reason(quantity: int) -> None:
     with pytest.raises(LifecycleError, match="positive quantity"):
         OrderState(OrderStatus.NEW, quantity=quantity, open=0, granted=0, done=0)
+
+
+def test_an_order_holds_at_most_the_largest_number_of_requests() -> None:
+    assert OrderState.received(MAX_ORDER_REQUESTS).open == MAX_ORDER_REQUESTS
+
+    with pytest.raises(LifecycleError, match="MAX_ORDER_REQUESTS"):
+        OrderState.received(MAX_ORDER_REQUESTS + 1)
+
+
+def test_an_order_with_open_work_is_not_final_when_its_running_work_ends() -> None:
+    """So its hold stays: the next round can fill the rest. The hold is
+    released when the order is final, not when a grant settles."""
+    funded = working(2)
+    half_done = funded.filled(1).delivered(1)
+
+    assert not funded.is_final
+    assert half_done.status is OrderStatus.PARTIALLY_FILLED
+    assert (half_done.open, half_done.granted, half_done.done) == (1, 0, 1)
+    assert not half_done.is_final
+    assert half_done.filled(1).delivered(1).is_final
+    assert half_done.canceled().is_final
 
 
 STEPS = st.lists(

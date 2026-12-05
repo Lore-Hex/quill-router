@@ -16,14 +16,16 @@
 -- recorded demand and supply; a grant outside its round's grade and price, or
 -- between one account's order and offer; a charge that is not the grant's
 -- weighted tokens at its price; a second charge for a grant; any change to a
--- settled or lapsed grant, or to an outbox row beyond marking it applied; a
--- price, usage or hold above the bounds in pricing.py, which keep every
--- amount inside bigint. What they leave to the transaction that writes a
--- round, to be tested against the pure model: that a round's totals are the
--- book's and its grants add up to its volume and its house volume; that a
--- grant's price is inside both limits and its quantity inside the order's
--- open work and the offer's free capacity; and that an order's charged total
--- is the sum of its grants' charges.
+-- settled or lapsed grant, or to an outbox row beyond marking it applied; and
+-- a stored price, peg, index level, order size, order hold or grant usage
+-- above the bound the code checks (pricing.py, lifecycle.py). What they leave
+-- to the transaction that writes a round, to be tested against the pure
+-- model: that a round's totals are the book's and its grants add up to its
+-- volume and its house volume; that a grant's price is inside both limits and
+-- its quantity inside the order's open work and the offer's free capacity;
+-- that an order's charged total is the sum of its grants' charges; and the
+-- amounts of a hold and a release, which the outbox does not check: the
+-- order's hold, and what is left of it once the order is final.
 
 CREATE SEQUENCE IF NOT EXISTS spare_arrival_seq;
 
@@ -62,7 +64,9 @@ CREATE TABLE IF NOT EXISTS spare_offers (
     CONSTRAINT spare_offers_status CHECK (status IN ('live', 'paused', 'suspended', 'withdrawn')),
     CONSTRAINT spare_offers_one_limit CHECK ((limit_price IS NULL) <> (limit_bps IS NULL)),
     CONSTRAINT spare_offers_limit_in_range CHECK (
-        COALESCE(limit_price, limit_bps) > 0 AND (limit_price IS NULL OR limit_price <= 1000000000000)),
+        COALESCE(limit_price, limit_bps) > 0
+        AND (limit_price IS NULL OR limit_price <= 1000000000000)
+        AND (limit_bps IS NULL OR limit_bps <= 1000000)),
     CONSTRAINT spare_offers_capacity CHECK (max_concurrency >= 0 AND in_flight >= 0)
 );
 
@@ -70,14 +74,15 @@ CREATE INDEX IF NOT EXISTS spare_offers_book
     ON spare_offers (grade)
     WHERE status = 'live';
 
--- A buyer's order: one per batch. limit_price is the ceiling the hold was sized
--- for, at most pricing.MAX_PRICE; the hold is at most
--- pricing.MAX_HOLD_MICRODOLLARS. limit_bps, when set, pegs the order to the
--- grade index; its limit in a round is then the lower of the peg and the
--- ceiling, so a rising index cannot take an order past what it funded. The
--- quantity columns always account for every unit: open (in the book), granted
--- (running), done (delivered), and the rest closed unfilled. charged can never
--- pass the hold taken at entry.
+-- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
+-- requests. limit_price is the ceiling the hold was sized for, at most
+-- pricing.MAX_PRICE; the hold is at most pricing.MAX_HOLD_MICRODOLLARS.
+-- limit_bps, when set, pegs the order to the grade index (at most
+-- pricing.MAX_PERCENT_BPS); its limit in a round is then the lower of the peg
+-- and the ceiling, so a rising index cannot take an order past what it
+-- funded. The quantity columns always account for every unit: open (in the
+-- book), granted (running), done (delivered), and the rest closed unfilled.
+-- charged can never pass the hold taken at entry.
 CREATE TABLE IF NOT EXISTS spare_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES spare_grades,
@@ -103,9 +108,11 @@ CREATE TABLE IF NOT EXISTS spare_orders (
         'pending_new', 'new', 'partially_filled', 'filled', 'canceled', 'expired', 'rejected')),
     CONSTRAINT spare_orders_on_deadline CHECK (on_deadline IN ('cancel', 'standard')),
     CONSTRAINT spare_orders_limit_in_range CHECK (
-        limit_price > 0 AND limit_price <= 1000000000000 AND (limit_bps IS NULL OR limit_bps > 0)),
+        limit_price > 0 AND limit_price <= 1000000000000
+        AND (limit_bps IS NULL OR (limit_bps > 0 AND limit_bps <= 1000000))),
     CONSTRAINT spare_orders_quantities CHECK (
-        quantity > 0 AND open_quantity >= 0 AND granted_quantity >= 0 AND done_quantity >= 0
+        quantity > 0 AND quantity <= 1000000
+        AND open_quantity >= 0 AND granted_quantity >= 0 AND done_quantity >= 0
         AND open_quantity + granted_quantity + done_quantity <= quantity),
     CONSTRAINT spare_orders_status_matches_quantities CHECK (CASE status
         WHEN 'pending_new' THEN open_quantity = quantity
@@ -134,8 +141,9 @@ CREATE INDEX IF NOT EXISTS spare_orders_by_owner
     ON spare_orders (owner, created_at DESC);
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
--- index_level is the index value the round's pegged limits were resolved at,
--- NULL when the index had not published and only fixed limits took part.
+-- index_level is the index value the round's pegged limits were resolved at
+-- (at most pricing.MAX_INDEX_LEVEL), NULL when the index had not published
+-- and only fixed limits took part.
 -- house_volume is the part of the volume the operator's own capacity supplied,
 -- published with the price so a reader can see how much of the round the
 -- operator itself sold. It says nothing about related accounts.
@@ -154,7 +162,7 @@ CREATE TABLE IF NOT EXISTS spare_clears (
     supply_at_price bigint NOT NULL DEFAULT 0,
     CONSTRAINT spare_clears_one_per_round UNIQUE (grade, cleared_at),
     CONSTRAINT spare_clears_price_of_round UNIQUE (clear_id, grade, price),
-    CONSTRAINT spare_clears_index_positive CHECK (index_level > 0),
+    CONSTRAINT spare_clears_index_in_range CHECK (index_level > 0 AND index_level <= 1000000000000),
     CONSTRAINT spare_clears_house_within_volume CHECK (house_volume >= 0 AND house_volume <= volume),
     CONSTRAINT spare_clears_price_in_range CHECK (price <= 1000000000000),
     CONSTRAINT spare_clears_price_with_volume CHECK (CASE
@@ -248,8 +256,9 @@ CREATE INDEX IF NOT EXISTS spare_grants_by_order
 -- is never deleted and changes once at most, when it is marked applied, so a
 -- grant cannot be charged again under another key. A charge always splits
 -- exactly into provider earnings and the exchange fee. Left to the
--- transaction: that a hold carries the order's hold, and that the one release
--- is written when the order's last grant has settled or lapsed.
+-- transaction: the amounts of a hold and a release (the order's hold, and
+-- what is left of it), and that the one release is written when the order is
+-- final: ended, with none of its work still running.
 CREATE TABLE IF NOT EXISTS spare_ledger_outbox (
     outbox_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kind                  text NOT NULL,

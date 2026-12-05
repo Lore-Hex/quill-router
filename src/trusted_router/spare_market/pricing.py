@@ -16,23 +16,29 @@ A pegged bid also has a ceiling, the absolute price its hold was sized for.
 The index can rise while an order waits; the order's limit never rises past
 the ceiling, so no charge can exceed the hold.
 
-A charge is rounded to the microdollar once per grant. Splitting the same
-work over more grants can therefore move its cost by up to half a microdollar
-per grant, and nothing else about a charge depends on how a round split it.
+A charge is rounded to the microdollar once per grant, so work served in k
+grants is charged within k/2 microdollars of its exact cost. Two ways of
+splitting the same work can therefore differ by up to half a microdollar for
+every grant in either, and nothing else about a charge depends on how a round
+split it.
 
-Bounds keep every stored amount inside 64 bits, and the schema repeats them.
-A price that is charged, held against or used as a ceiling is at most
-MAX_PRICE. An order's requests together carry at most MAX_WEIGHTED_TOKENS in
-the worst case, so any grant, which is some of one order's requests, can be
-charged. An order's hold is at most MAX_HOLD_MICRODOLLARS. ``price_at`` and
-``percent_of_index_bps`` are plain arithmetic with no upper bound: a resolved
-peg above MAX_PRICE is refused where it would become a ceiling, and an offer
-priced above MAX_PRICE can meet no bid.
+Bounds keep everything that is stored inside its column, and the schema
+repeats them. A price that is charged, held against or used as a ceiling is
+at most MAX_PRICE. An order has at most MAX_ORDER_REQUESTS requests, which
+together carry at most MAX_WEIGHTED_TOKENS in the worst case, so any grant,
+which is some of one order's requests, can be charged. An order's hold is at
+most MAX_HOLD_MICRODOLLARS. The index level is at most MAX_INDEX_LEVEL and a
+peg at most MAX_PERCENT_BPS. A peg can still resolve above MAX_PRICE: it is
+refused where it would become a ceiling, and an offer priced above MAX_PRICE
+can meet no bid. ``percent_of_index_bps`` is for display and has no upper
+bound.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
+
+from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS
 
 CACHED_WEIGHT = 1
 INPUT_WEIGHT = 10
@@ -57,6 +63,11 @@ MAX_WEIGHTED_TOKENS = 10**15
 MAX_HOLD_MICRODOLLARS = 10**15
 MAX_CHARGE_MICRODOLLARS = MAX_WEIGHTED_TOKENS * MAX_PRICE // TOKENS_PER_BILLION
 
+# The index is at most a million dollars per billion tokens and a peg at most
+# a hundred times the index, both far above any real value.
+MAX_INDEX_LEVEL = 10**12
+MAX_PERCENT_BPS = 1_000_000
+
 
 def weighted_tokens(*, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> int:
     """Usage in weighted tokens. ``input_tokens`` excludes cached input."""
@@ -71,12 +82,12 @@ def price_at(index_level: int, percent_bps: int) -> int:
     ``index_level`` is the index in microdollars per billion tokens, the
     index's own unit: $133 per billion tokens is 133_000_000. The result is
     never below 1, the smallest price, so every peg resolves to a price the
-    auction accepts. It has no upper bound: see the module docstring.
+    auction accepts. It can be above MAX_PRICE: see the module docstring.
     """
-    if index_level <= 0:
-        raise ValueError("the index level must be positive")
-    if percent_bps <= 0:
-        raise ValueError("percent_bps must be positive")
+    if not 0 < index_level <= MAX_INDEX_LEVEL:
+        raise ValueError("the index level must be positive and at most MAX_INDEX_LEVEL")
+    if not 0 < percent_bps <= MAX_PERCENT_BPS:
+        raise ValueError("percent_bps must be positive and at most MAX_PERCENT_BPS")
     return max(1, index_level * percent_bps * _MIX_TOKENS // (_MIX_WEIGHTED * BASIS_POINTS))
 
 
@@ -128,17 +139,19 @@ def order_hold_microdollars(ceiling: int, requests: Iterable[tuple[int, int]]) -
     """The hold for a whole order: its requests' worst cases at the ceiling, summed.
 
     ``requests`` gives (input_tokens, max_output_tokens) for each request. An
-    order is refused if its requests together could exceed MAX_WEIGHTED_TOKENS,
-    so that any grant can be charged, or if its hold would exceed
-    MAX_HOLD_MICRODOLLARS.
+    order is refused if it has no requests or more than MAX_ORDER_REQUESTS, if
+    its requests together could exceed MAX_WEIGHTED_TOKENS, so that any grant
+    can be charged, or if its hold would exceed MAX_HOLD_MICRODOLLARS.
     """
     hold = units = count = 0
     for input_tokens, max_output_tokens in requests:
+        count += 1
+        if count > MAX_ORDER_REQUESTS:
+            raise ValueError("an order has at most MAX_ORDER_REQUESTS requests")
         hold += request_hold_microdollars(
             ceiling, input_tokens=input_tokens, max_output_tokens=max_output_tokens
         )
         units += weighted_tokens(input_tokens=input_tokens, output_tokens=max_output_tokens)
-        count += 1
     if count == 0:
         raise ValueError("an order needs at least one request")
     if units > MAX_WEIGHTED_TOKENS:

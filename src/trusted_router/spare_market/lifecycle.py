@@ -65,6 +65,9 @@ BOOK_STATUSES = frozenset({OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED})
 _WORKING = BOOK_STATUSES | {OrderStatus.FILLED}
 _ENDED = frozenset({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 
+# The most requests one order holds. The schema repeats the bound.
+MAX_ORDER_REQUESTS = 1_000_000
+
 
 class LifecycleError(ValueError):
     """The transition is not allowed from the order's current state."""
@@ -81,6 +84,8 @@ class OrderState:
     def __post_init__(self) -> None:
         if self.quantity <= 0:
             raise LifecycleError("an order needs a positive quantity")
+        if self.quantity > MAX_ORDER_REQUESTS:
+            raise LifecycleError("an order holds at most MAX_ORDER_REQUESTS requests")
         if min(self.open, self.granted, self.done) < 0:
             raise LifecycleError("an order cannot give up more work than it has in that place")
         if self.open + self.granted + self.done > self.quantity:
@@ -93,7 +98,8 @@ class OrderState:
 
     @property
     def is_final(self) -> bool:
-        """True once nothing more can happen to the order."""
+        """True once nothing more can happen to the order. Its hold is released
+        then and not before: an order with open work still needs it."""
         if self.status is OrderStatus.REJECTED:
             return True
         return self.status in _ENDED | {OrderStatus.FILLED} and self.granted == 0

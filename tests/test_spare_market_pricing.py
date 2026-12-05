@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from fractions import Fraction
+from itertools import repeat
 from math import ceil, floor
 
 import pytest
@@ -10,10 +11,13 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from trusted_router.spare_market.clearing import Ask, Bid, clear
+from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS
 from trusted_router.spare_market.pricing import (
     BASIS_POINTS,
     MAX_CHARGE_MICRODOLLARS,
     MAX_HOLD_MICRODOLLARS,
+    MAX_INDEX_LEVEL,
+    MAX_PERCENT_BPS,
     MAX_PRICE,
     MAX_WEIGHTED_TOKENS,
     TOKENS_PER_BILLION,
@@ -192,7 +196,7 @@ def test_a_hold_rounds_any_fraction_up(ceiling: int, expected: int) -> None:
     assert request_hold_microdollars(ceiling, input_tokens=1, max_output_tokens=0) == expected
 
 
-def test_how_a_round_splits_an_order_can_move_its_cost_by_less_than_a_microdollar() -> None:
+def test_how_a_round_splits_an_order_can_change_what_it_is_charged() -> None:
     """A charge is rounded once per grant. Bob's two one-token requests cost
     exactly 3 microdollars: 2 + 2 when two providers serve them, 3 when one
     does. Bidding above Alice puts both on one provider, at the same price."""
@@ -210,22 +214,73 @@ def test_how_a_round_splits_an_order_can_move_its_cost_by_less_than_a_microdolla
     assert bobs_cost(350_000_000) == (1, 3)
 
 
+def _charged(price: int, split: tuple[int, ...]) -> int:
+    """What one-size requests cost when served in grants of these sizes."""
+    return sum(usage_cost_microdollars(price, input_tokens=n, output_tokens=0) for n in split)
+
+
+def test_two_ways_of_splitting_the_same_work_can_differ_by_more_than_a_microdollar() -> None:
+    """Six one-token requests cost exactly 7.5 microdollars. Served as one and
+    five they are charged 1 + 6; served two by two, 3 + 3 + 3. Each split is
+    within half a microdollar per grant of 7.5, and the two differ by 2."""
+    price = 125_000_000
+    exact = Fraction(6 * 10 * price, TOKENS_PER_BILLION)
+
+    assert exact == Fraction(15, 2)
+    assert _charged(price, (1, 5)) == 7
+    assert _charged(price, (2, 2, 2)) == 9
+    assert _charged(price, (6,)) == 8
+    assert _charged(price, (1, 1, 1, 1, 1, 1)) == 6
+
+
+@given(PRICES, st.lists(TOKENS, min_size=1, max_size=8))
+def test_work_served_in_several_grants_is_charged_within_half_a_microdollar_per_grant(
+    price: int, split: list[int]
+) -> None:
+    exact = Fraction(sum(split) * 10 * price, TOKENS_PER_BILLION)
+
+    assert abs(_charged(price, tuple(split)) - exact) <= Fraction(len(split), 2)
+
+
 def test_the_bounds_keep_a_charge_and_a_hold_inside_sixty_four_bits() -> None:
     most = usage_cost_microdollars(MAX_PRICE, input_tokens=0, output_tokens=0, cached_tokens=MAX_WEIGHTED_TOKENS)
 
     assert most == MAX_CHARGE_MICRODOLLARS == 10**18 < 2**63
     assert split_fee(MAX_CHARGE_MICRODOLLARS, 0) == (MAX_CHARGE_MICRODOLLARS, 0)
     assert MAX_HOLD_MICRODOLLARS < 2**63
-    assert pegged_bid_limit(10**15, 20_000, MAX_PRICE) == MAX_PRICE
+    assert pegged_bid_limit(MAX_INDEX_LEVEL, MAX_PERCENT_BPS, MAX_PRICE) == MAX_PRICE
 
 
-def test_a_peg_is_plain_arithmetic_and_can_resolve_above_the_largest_price() -> None:
-    """The bound applies where a price is held against or charged, not here."""
-    above = price_at(3_700_000_000_004, BASIS_POINTS)
+def test_a_peg_can_resolve_above_the_largest_price_and_is_refused_as_a_ceiling() -> None:
+    """The price bound applies where a price is held against or charged."""
+    assert price_at(MAX_INDEX_LEVEL, 37_000) == MAX_PRICE
+    above = price_at(MAX_INDEX_LEVEL, 37_001)
 
-    assert above == MAX_PRICE + 1
-    with pytest.raises(ValueError):
+    assert above == 1_000_027_027_027
+    with pytest.raises(ValueError, match="MAX_PRICE"):
         order_hold_microdollars(above, [(1, 1)])
+    with pytest.raises(ValueError, match="MAX_PRICE"):
+        pegged_bid_limit(MAX_INDEX_LEVEL, 37_001, above)
+
+
+def test_the_index_level_and_a_peg_are_bounded() -> None:
+    assert price_at(MAX_INDEX_LEVEL, MAX_PERCENT_BPS) == 27_027_027_027_027
+    with pytest.raises(ValueError, match="MAX_INDEX_LEVEL"):
+        price_at(MAX_INDEX_LEVEL + 1, 4_000)
+    with pytest.raises(ValueError, match="MAX_PERCENT_BPS"):
+        price_at(133_000_000, MAX_PERCENT_BPS + 1)
+    with pytest.raises(ValueError, match="MAX_INDEX_LEVEL"):
+        pegged_bid_limit(MAX_INDEX_LEVEL + 1, 4_000, MAX_PRICE)
+    with pytest.raises(ValueError, match="MAX_PERCENT_BPS"):
+        pegged_bid_limit(133_000_000, MAX_PERCENT_BPS + 1, MAX_PRICE)
+
+
+def test_an_order_has_at_most_the_largest_number_of_requests() -> None:
+    """Refused by count alone: at a price of 1 these requests hold a
+    microdollar each and carry ten weighted tokens."""
+    assert order_hold_microdollars(1, repeat((1, 0), MAX_ORDER_REQUESTS)) == MAX_ORDER_REQUESTS
+    with pytest.raises(ValueError, match="MAX_ORDER_REQUESTS"):
+        order_hold_microdollars(1, repeat((1, 0), MAX_ORDER_REQUESTS + 1))
 
 
 def test_an_orders_hold_is_the_sum_of_its_requests_worst_cases() -> None:
@@ -313,6 +368,8 @@ def test_a_fee_split_loses_nothing_and_rounds_toward_the_provider(cost: int, fee
         lambda: price_at(-1, 4_000),
         lambda: price_at(133_000_000, 0),
         lambda: price_at(133_000_000, -1),
+        lambda: price_at(MAX_INDEX_LEVEL + 1, 4_000),
+        lambda: price_at(133_000_000, MAX_PERCENT_BPS + 1),
         lambda: pegged_bid_limit(133_000_000, 4_000, 0),
         lambda: pegged_bid_limit(133_000_000, 4_000, MAX_PRICE + 1),
         lambda: percent_of_index_bps(1, 0),

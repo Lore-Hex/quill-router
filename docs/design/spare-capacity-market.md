@@ -142,7 +142,7 @@ written independently of the engine:
 - At the price, the volume is all the willing demand or all the willing
   supply, whichever is smaller.
 - With requests of one size, bidding above your value never pays, to within
-  the rounding of a charge (under a microdollar per grant; see below).
+  the rounding of charges (half a microdollar per grant; see below).
 - Splitting an order into pieces that keep its place in the queue changes
   neither the price nor the fill.
 - Raising the limit of an order that is already filled in full changes
@@ -166,9 +166,10 @@ What the rule does not remove, each pinned by a test:
   its own larger request into the free slot by bidding more for it. That
   takes nothing from another buyer: getting ahead of someone else still costs
   their bid.
-- **Rounding.** A charge is rounded to the microdollar once per grant, so how
-  a round happens to split an order across providers can move its cost by up
-  to half a microdollar per grant. Two one-token requests that cost exactly 3
+- **Rounding.** A charge is rounded to the microdollar once per grant, so
+  work served in k grants is charged within k/2 microdollars of its exact
+  cost, and how a round happens to split an order across providers can move
+  what it pays by that much. Two one-token requests that cost exactly 3
   microdollars are charged 2 + 2 when two providers serve them and 3 when
   one does.
 
@@ -216,10 +217,13 @@ received ──funded──▶ new ──fill──▶ partially_filled ──fi
 - At the deadline, open work is dropped, or (the buyer's choice at entry) run
   in the ordinary batch lane at the ordinary price.
 - After cancel or expiry nothing reopens.
-- The hold is released once, in one instruction, when the order's last
-  running grant has settled or lapsed: at once if nothing is running, and
-  otherwise when the running work ends. Until then the unused part stays
-  held.
+- The hold is released once, in one instruction, when the order is final:
+  rejected, or completed, canceled or expired with none of its work still
+  running. An order that still has open work keeps its whole hold however
+  much has been delivered, because the next round can fill the rest. After a
+  cancel or a deadline the release waits for the work still running, and
+  until then the unused part stays held. A rejected order whose hold never
+  landed has nothing to release.
 
 `lifecycle.OrderState` is this model. The database's CHECK constraints accept
 exactly the states the model can reach: a test tries every combination of
@@ -242,14 +246,14 @@ All arithmetic is in integers.
   the grant table refuses a charge with no delivery, and any charge that is
   not the grant's weighted tokens at its price.
 - **Bounds.** A price that is held against or charged is at most 10^12 (a
-  million dollars per billion weighted tokens). An order's requests together
-  carry at most 10^15 weighted tokens in the worst case, so any grant, which
-  is some of one order's requests, can be charged. An order's hold is at most
-  10^15 microdollars. `order_hold_microdollars` refuses an order outside
-  them, and the schema bounds the stored columns (ceilings, fixed offer
-  prices, round prices, a grant's usage, an order's hold), so every stored
-  amount fits 64 bits. A peg is plain arithmetic with no upper bound: one
-  that resolves above the largest price is refused where it would become a
+  million dollars per billion weighted tokens). An order has at most a
+  million requests, which together carry at most 10^15 weighted tokens in
+  the worst case, so any grant, which is some of one order's requests, can be
+  charged. An order's hold is at most 10^15 microdollars. The index level is
+  at most 10^12 and a peg at most a hundred times the index. The code refuses
+  anything outside these and the schema repeats each bound on the column
+  that stores it, so everything stored fits its column. A peg can still
+  resolve above the largest price: it is refused where it would become a
   ceiling, and an offer priced above it can meet no bid.
 
 The ledger of record is unchanged and is touched a bounded number of times:
@@ -306,20 +310,25 @@ cannot reach; a round whose recorded volume is not the smaller of its
 recorded demand and supply; a grant outside its round's grade and price, or
 between one account's order and offer; a charge that is not the grant's
 weighted tokens at its price; a second charge for a grant; any change to a
-settled or lapsed grant, or to an outbox row beyond marking it applied.
+settled or lapsed grant, or to an outbox row beyond marking it applied; and a
+stored price, peg, index level, order size, order hold or grant usage above
+its bound.
 
 What they leave to the transaction that writes a round (step 2 below, to be
 tested against the pure model): that a round's totals are the book's, and
 that its grants add up to its volume and its house volume; that a grant's
 price is inside both limits and its quantity inside the order's open work
 and the offer's free capacity; that an order's charged total is the sum of
-its grants' charges; that a hold row carries the order's hold; and that the
-release is written when the order's last grant has settled or lapsed.
+its grants' charges; that a hold row carries the order's hold and the
+release what is left of it, neither of which the outbox checks; and that the
+release is written when the order is final.
 
 Operating rules, from what goes wrong with queues in PostgreSQL: keep
 transactions short (a long one holds back vacuum for every table), poll
 instead of `LISTEN/NOTIFY`, and move finished rows out by time partition
-before the tables grow (planned).
+before the tables grow (planned: settled grants and ledger instructions are
+never deleted, so they leave by detaching a partition, and the unique keys
+and foreign keys above will have to carry the partition key).
 
 ## How it runs (planned)
 
