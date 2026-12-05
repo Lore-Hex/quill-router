@@ -150,10 +150,12 @@ resource "google_compute_global_address" "gateway" {
   }
 }
 
-# The gateways' liveness port, from Google's health checkers only. The
-# listener answers every path with 200 "ok", or 503 "draining" once the
-# workload has been told to stop; it reads nothing from the request and
-# returns nothing else, which is why it may be plaintext. Nothing on the
+# The gateways' health port, from Google's health checkers only. The
+# listener answers /ready with 200 "ready" once the gateway has served an
+# attestation (503 "starting" before that), every other path with 200 "ok",
+# and 503 "draining" once the workload has been told to stop; it reads
+# nothing else from the request and returns nothing else, which is why it may
+# be plaintext. Nothing on the
 # Internet can reach it: this rule admits only the checker ranges
 # (local.google_lb_ranges, fastpath_edge_backend.tf), which cannot be sourced
 # from outside Google. Inside the network, default-allow-internal already
@@ -174,12 +176,13 @@ resource "google_compute_firewall" "gateway_health" {
   target_tags   = [local.gateway_network_tag]
 }
 
-# The workload's own answer on its liveness port: it starts answering after
-# its start has finished, just before it accepts on 443, and turns to 503 the
-# moment it is told to stop, so the balancer stops handing it new connections
-# while it finishes the ones it has.
+# The workload's own readiness answer on its health port: 200 "ready" only
+# once it has served an attestation over its TLS listener, and 503 the moment
+# it is told to stop, so the balancer never hands a new VM connections before
+# it can attest and stops handing a stopping one new connections while it
+# finishes the ones it has.
 #
-# It says the workload is up and accepting, and nothing more. A probe of 443
+# It says the workload has attested once and is accepting, and nothing more. A probe of 443
 # itself could say no more than that either: a probe cannot send the server
 # name the gateway's certificate selection requires, so a TLS or HTTPS check
 # fails against a healthy gateway. What an instance IS (its image digest, its

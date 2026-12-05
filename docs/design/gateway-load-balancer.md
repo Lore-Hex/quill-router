@@ -662,7 +662,8 @@ What has to be settled first:
   leave out instances a group is deleting.
 - **Scale-out and the pass.** The second prerequisite of step 4: every
   scale-out adds a VM that answers liveness before it can attest, and each
-  would withdraw the balancer for minutes.
+  would withdraw the balancer for minutes. Built: the balancer checks
+  `/ready`, and the pass judges only HEALTHY instances (step 4).
 - **The stockout tool detaches the autoscaler.** Terraform recreates it on
   its next apply; the run says so.
 
@@ -735,8 +736,10 @@ computed when its roll begins. Nothing enforces that.
   measurement, is a reviewed change to that file with the window it is for.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
-- A gateway that accepts connections but is otherwise broken stays in the
-  balancer: the check is liveness. The reconciler keeps attesting every VM,
+- A gateway that has attested once but is otherwise broken stays in the
+  balancer: the check is readiness, latched at its first served
+  attestation, not a continuous attestation. The reconciler keeps attesting
+  every VM,
   and when one fails, the pass stops publishing the balancer's address
   (step 3).
 
