@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import gzip
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -343,3 +344,63 @@ def test_the_scheduled_jobs_exit_through_run_job(module: str, tmp_path: Path) ->
     assert completed.returncode == 0, completed.stderr
     assert completed.stdout.startswith("usage: "), completed.stdout
     assert "job_exit.threads_still_running seconds=0.2 threads=lingering-worker" in completed.stderr
+
+
+@pytest.mark.parametrize("module", ["scripts.sync_provider_ops_access", "scripts.shard_workspace"])
+def test_the_workflow_scripts_exit_through_run_job(module: str, tmp_path: Path) -> None:
+    """The deploy's provider dashboard sync printed its result and then never
+    ended (2026-12-05, the step's 8-minute timeout): the store's grpc channel
+    held Python's own exit. Through run_job a lingering thread is left behind
+    and the code is 0."""
+    env = _child_env()
+    env["PYTHONPATH"] = os.pathsep.join([str(ROOT), env["PYTHONPATH"]])
+    completed = subprocess.run(  # noqa: S603 - this interpreter, a fixed script
+        [sys.executable, "-c", WIRED_ENTRY_POINT, module],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.startswith("usage: "), completed.stdout
+    assert "job_exit.threads_still_running seconds=0.2 threads=lingering-worker" in completed.stderr
+
+
+# What builds a store whose grpc channel can hold Python's exit.
+_BUILDS_A_STORE = re.compile(r"\b(?:SpannerStore|create_store|build_store)\(")
+
+
+def _scripts_run_by_workflows() -> list[Path]:
+    """The scripts a workflow runs, directly or through a deploy shell script."""
+    callers = [
+        *sorted((ROOT / ".github" / "workflows").glob("*.y*ml")),
+        *sorted((ROOT / "scripts" / "deploy").glob("*.sh")),
+    ]
+    workflows = "\n".join(path.read_text(encoding="utf-8") for path in callers)
+    scripts = []
+    for path in sorted((ROOT / "scripts").rglob("*.py")):
+        relative = path.relative_to(ROOT)
+        module = ".".join(relative.with_suffix("").parts)
+        if re.search(rf"(?<![\w./]){re.escape(relative.as_posix())}\b|(?<![\w.])-m {re.escape(module)}\b",
+                     workflows):
+            scripts.append(path)
+    return scripts
+
+
+def test_every_workflow_script_that_builds_a_store_exits_through_run_job() -> None:
+    """A workflow step that builds the store and ends with Python's own exit
+    can hang after its work is done, until the step's timeout fails the run."""
+    run = _scripts_run_by_workflows()
+    # Positive control: the matcher finds the scripts the workflows run.
+    assert ROOT / "scripts" / "sync_provider_ops_access.py" in run
+    assert ROOT / "scripts" / "shard_workspace.py" in run
+    assert ROOT / "scripts" / "validate_synthetic_monitor_key.py" in run  # through secrets.sh
+    unbounded = [
+        str(path.relative_to(ROOT))
+        for path in run
+        if _BUILDS_A_STORE.search(path.read_text(encoding="utf-8"))
+        and not re.search(r"^\s*run_job\(main\)", path.read_text(encoding="utf-8"), re.MULTILINE)
+    ]
+    assert unbounded == []
+
