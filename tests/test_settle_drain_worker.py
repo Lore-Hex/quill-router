@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.drain_pass_clock import PassClock, injected_pass_time
 from tests.route_inventory import effective_routes
 from tests.test_async_settle_drain import seed
 from tests.test_service_surface_secret_isolation import _SENSITIVE_TEST_VALUES
@@ -351,7 +352,8 @@ def test_failed_pass_recovers_without_publishing_failure(fake_store, monkeypatch
         stop.set()
         return result
     monkeypatch.setattr(worker, "drain_pass", run)
-    worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
+    with injected_pass_time():
+        worker.run_worker(config(settle_outbox_poll_interval_seconds=.01), stop)
     assert len(calls) == 2
     assert read_health(fake_store[1]) is not None
 
@@ -484,9 +486,9 @@ def test_stopped_claim_is_reclaimable_at_worker_lease_expiry(fake_store, monkeyp
         result = original(self, candidates, **kwargs)
         stop.set()
         return result
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time() as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", claim)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2, stop) == (1, "deferred", 0)
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2, stop) == (1, "deferred", 0)
     [pending] = list(fake_store[1].settle_outbox.values())
     assert pending["status"] == "pending"
     assert box.claim_shard(shard=0, lease_seconds=30) == []
@@ -563,8 +565,8 @@ def test_worker_primitive_logs_have_no_identifiers(fake_store, monkeypatch, capl
     factory = logging.getLogRecordFactory()
     from trusted_router.services.settle_drain_observability import install_logging
     cleanup = install_logging()
-    with caplog.at_level(logging.INFO):
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
+    with caplog.at_level(logging.INFO), injected_pass_time() as clock:
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     cleanup()
     assert logging.getLogRecordFactory() is factory
     assert caplog.records
@@ -648,7 +650,8 @@ def test_repeated_claim_failures_cannot_refresh_durable_health(fake_store, monke
         return result
 
     monkeypatch.setattr(worker, 'drain_pass', observe_pass)
-    worker.run_worker(cfg, stop, cadence=cadence)
+    with injected_pass_time():
+        worker.run_worker(cfg, stop, cadence=cadence)
     assert pass_errors == []
     assert len(calls) == 3
     assert failed_health == [before, before, before]
@@ -785,16 +788,17 @@ def test_busy_workspace_rows_stay_unleased_for_the_next_pass(fake_store, monkeyp
         row["queue_shard"] = 0
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     assert worker._WORKSPACES.enter("hot")
-    try:
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
-    finally:
-        worker._WORKSPACES.leave("hot")
-    statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
-    assert statuses == {"fast-0": "pending", "fast-1": "done"}
-    # The skipped row was never leased, so the next pass claims it at once.
-    assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
-    assert worker._apply_slot(box, 0, 30, time.monotonic() + 2)[0] == 1
+    with injected_pass_time() as clock:
+        try:
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[:2] == (1, ApplyOutcome.SETTLED_NOW)
+            assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
+        finally:
+            worker._WORKSPACES.leave("hot")
+        statuses = {aid: row["status"] for (aid, _), row in fake_store[1].settle_outbox.items()}
+        assert statuses == {"fast-0": "pending", "fast-1": "done"}
+        # The skipped row was never leased, so the next pass claims it at once.
+        assert fake_store[1].settle_outbox[("fast-0", "settle")]["lease_owner"] is None
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2)[0] == 1
     assert worker._WORKSPACES._busy == {}
 
 
@@ -802,16 +806,16 @@ def test_failed_claim_releases_the_workspace(fake_store, monkeypatch):
     box = _workspace_rows(fake_store, ["hot"])
     def fail(self, candidates, **kwargs):
         raise TimeoutError
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time() as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", fail)
         with pytest.raises(TimeoutError):
-            worker._apply_slot(box, 0, 30, time.monotonic() + 2)
+            worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
     def lost(self, candidates, **kwargs):
         return []
-    with monkeypatch.context() as patch:
+    with monkeypatch.context() as patch, injected_pass_time() as clock:
         patch.setattr(SpannerSettleOutbox, "claim_candidates", lost)
-        assert worker._apply_slot(box, 0, 30, time.monotonic() + 2) == (0, "", 0)
+        assert worker._apply_slot(box, 0, 30, clock.monotonic() + 2) == (0, "", 0)
     assert worker._WORKSPACES._busy == {}
 
 
@@ -821,8 +825,8 @@ def test_apply_failure_releases_the_workspace(fake_store, monkeypatch):
         raise KeyboardInterrupt
     monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
     monkeypatch.setattr(drain, "_resolve_row", resolve)
-    with pytest.raises(KeyboardInterrupt):
-        worker._apply_slot(box, 0, 30, time.monotonic() + 2)
+    with pytest.raises(KeyboardInterrupt), injected_pass_time() as clock:
+        worker._apply_slot(box, 0, 30, clock.monotonic() + 2)
     assert worker._WORKSPACES._busy == {}
 
 
@@ -920,6 +924,8 @@ def test_two_workspace_slots_overlap_claim_and_resolve_but_serialize_applies(
 def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, workspace_turns, reason):
     from concurrent.futures import ThreadPoolExecutor
 
+    from trusted_router import storage_gcp_settle_outbox as adapter
+
     box = _workspace_rows(fake_store, ['hot'])
     clock = [0.]
     now = dt.datetime.now(dt.UTC)
@@ -933,6 +939,11 @@ def test_workspace_wait_rechecks_before_apply(fake_store, monkeypatch, caplog, w
 
     monkeypatch.setattr(worker, 'time', SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
     monkeypatch.setattr(worker, 'dt', SimpleNamespace(datetime=DateTime, UTC=dt.UTC))
+    # The claim writes its 30 s lease from the same injected UTC clock the
+    # apply checks it against. On the real clock, a runner stall of over a
+    # second before the claim left that lease unexpired at clock 31.
+    monkeypatch.setattr(adapter, '_iso_now', lambda: DateTime.now(dt.UTC).replace(microsecond=0)
+                        .isoformat().replace('+00:00', 'Z'))
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: applied.append(row))
     original_release = SpannerSettleOutbox.release_claim
 
@@ -1026,8 +1037,65 @@ def test_drain_pass_threads_workspace_slots(fake_store, monkeypatch, slots):
 
     monkeypatch.setattr(worker, '_apply_slot', slot)
     monkeypatch.setattr(drain, 'apply_frozen_settle', lambda row: ApplyOutcome.SETTLED_NOW)
-    assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
+    with injected_pass_time():
+        assert worker.drain_pass(1, settings=config(settle_outbox_workspace_slots=slots))['claimed'] == 1
     assert seen == [slots]
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_one_pass_budget_is_spent_only_by_injected_time(fake_store, monkeypatch, elapsed):
+    """Runner load cannot end a pinned pass before it claims; injected time can."""
+    seed(fake_store[0], 1)
+    fake_store[1].settle_outbox[("fast-0", "settle")]["queue_shard"] = 0
+    monkeypatch.setattr(drain, "apply_frozen_settle", lambda row: ApplyOutcome.SETTLED_NOW)
+    original = worker._apply_slot_inner
+    injected = [0.]
+
+    def stall(*args):
+        if elapsed == 'runner':
+            time.sleep(.05)  # Real time, ten times the pass budget below.
+        else:
+            injected[0] += 1
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, '_apply_slot_inner', stall)
+        if elapsed == 'injected':
+            patch.setattr(time, 'monotonic', lambda: injected[0])
+        with injected_pass_time():
+            result = worker.drain_pass(1, settings=config(settle_outbox_pass_budget_seconds=.005))
+    row = fake_store[1].settle_outbox[("fast-0", "settle")]
+    if elapsed == 'runner':
+        assert result['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1} and row['status'] == 'done'
+        return
+    # As in production, the exhausted pass leaves the row to the next one.
+    assert result['claimed'] == 0 and result['outcomes'] == {}
+    assert row['status'] == 'pending' and row['lease_owner'] is None
+    with injected_pass_time():
+        assert worker.drain_pass(1, settings=config())['outcomes'] == {ApplyOutcome.SETTLED_NOW: 1}
+
+
+def test_pass_clock_never_mistakes_a_clock_patched_at_import_for_the_real_one(monkeypatch):
+    import importlib
+
+    import tests.drain_pass_clock as module
+
+    monkeypatch.setattr(time, 'monotonic', lambda: 7.)
+    module = importlib.reload(module)  # An import while a test's clock is patched.
+    assert module.PassClock().monotonic() == 7.
+    monkeypatch.undo()
+    assert module.PassClock().monotonic() == module.PassClock.instant
+
+
+def test_injected_pass_time_keeps_a_worker_clock_the_test_installed(monkeypatch):
+    with injected_pass_time() as clock:
+        assert worker.time is clock and clock.monotonic() == PassClock.instant
+    assert worker.time is time
+    own = SimpleNamespace(monotonic=lambda: 5., time=time.time)
+    monkeypatch.setattr(worker, 'time', own)
+    with injected_pass_time() as clock:
+        assert clock is own and worker.time is own
+    assert worker.time is own
 
 
 def test_workspace_wait_timing_excludes_wait_and_capacity_parser_accepts_it(
