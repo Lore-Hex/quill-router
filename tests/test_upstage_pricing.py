@@ -318,14 +318,7 @@ _TIED_SCHEDULE = (
 )
 
 
-@pytest.fixture
-def step_summary(monkeypatch, tmp_path):
-    path = tmp_path / "summary.txt"
-    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(path))
-    return path
-
-
-def test_same_start_conflict_withholds_only_that_model_and_only_while_tied(capsys, step_summary):
+def test_same_start_conflict_fails_the_whole_page_only_while_tied():
     page = document(_TIED_SCHEDULE) + _card("Solar Pro 3", "0.15", "0.015", "0.6")
 
     # Before the tie: priced, and the manifest expires when the tie begins.
@@ -333,11 +326,9 @@ def test_same_start_conflict_withholds_only_that_model_and_only_while_tied(capsy
     assert prices["upstage/solar-pro4"].tiers[0].prompt_micro_per_m == 150_000
     assert until == _at("2026-12-01T00:00:00")
 
-    # During the tie: Pro 4 is withheld, Pro 3 is still priced.
-    prices, _ = upstage._parse_pricing_document(page, now=_at("2026-12-04T00:00:00"))
-    assert set(prices) == {"upstage/solar-pro3"}
-    assert "disagree on price for upstage/solar-pro4" in capsys.readouterr().err
-    assert "withholding its price" in step_summary.read_text(encoding="utf-8")
+    # During the tie: no model is priced, not even the untied Pro 3.
+    with pytest.raises(RuntimeError, match="disagree on price for upstage/solar-pro4"):
+        upstage._parse_pricing_document(page, now=_at("2026-12-04T00:00:00"))
 
     # After the bounded window ends, one window is open again.
     prices, until = upstage._parse_pricing_document(page, now=_at("2026-12-10T00:00:00"))
@@ -345,34 +336,24 @@ def test_same_start_conflict_withholds_only_that_model_and_only_while_tied(capsy
     assert until is None
 
 
-def test_same_start_conflict_on_the_only_card_names_the_reason(step_summary):
-    with pytest.raises(RuntimeError, match="disagree on price for upstage/solar-pro4"):
-        upstage._parse_pricing_document(document(_TIED_SCHEDULE), now=_at("2026-12-04T00:00:00"))
-
-
-def test_withheld_model_is_not_rescued_by_a_second_card(step_summary):
+def test_tie_is_not_rescued_by_a_second_card():
     page = document(_TIED_SCHEDULE) + _card("Solar Pro 4", "0.15", "0.03", "0.60")
-    with pytest.raises(RuntimeError, match="disagree on price"):
+    with pytest.raises(RuntimeError, match="disagree on price for upstage/solar-pro4"):
         upstage._parse_pricing_document(page, now=_at("2026-12-04T00:00:00"))
 
 
-def test_live_page_refresh_renews_manifest_without_api_key(monkeypatch, tmp_path):
-    import json
+def _stub_refresh(monkeypatch, tmp_path, *, page: str, listed: list[str]):
+    """The real fetch and manifest writer, with every network call stubbed."""
+
     from dataclasses import replace
 
-    from scripts.pricing.base import guard_manifest_prune
     from scripts.pricing.providers import _direct_openai
     from scripts.pricing.providers._direct_openai import DirectOpenAIProvider
 
-    committed = upstage.MANIFEST_PATH.read_text(encoding="utf-8")
-    before = json.loads(committed)
     path = tmp_path / "upstage.json"
-    path.write_text(committed, encoding="utf-8")
+    path.write_text(upstage.MANIFEST_PATH.read_text(encoding="utf-8"), encoding="utf-8")
     monkeypatch.setenv("UPSTAGE_API_KEY", "test-only-key")
-    monkeypatch.setattr(upstage, "fetch_html", lambda url: LIVE_PAGE.read_text(encoding="utf-8"))
-    # /v1/models: the committed manifest's only routable upstream model.
-    listed = [row["upstream_id"] for row in before["models"] if row.get("routable") is not False]
-    assert listed == ["solar-pro4"]
+    monkeypatch.setattr(upstage, "fetch_html", lambda url: page)
     monkeypatch.setattr(
         _direct_openai, "fetch_json", lambda url, *, extra_headers: {"data": [{"id": i} for i in listed]}
     )
@@ -380,6 +361,33 @@ def test_live_page_refresh_renews_manifest_without_api_key(monkeypatch, tmp_path
     monkeypatch.setattr(upstage, "_PRICING_VALID_UNTIL", upstage._PRICING_VALID_UNTIL)
     catalog = DirectOpenAIProvider(replace(upstage.CATALOG.spec), manifest_path=path)
     monkeypatch.setattr(upstage, "CATALOG", catalog)
+    monkeypatch.setattr(upstage, "fetch", catalog.fetch)
+    return catalog, path
+
+
+def _freeze_clock(monkeypatch, moment: str) -> None:
+    frozen = _at(moment)
+
+    class _Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return frozen
+
+    monkeypatch.setattr(upstage, "datetime", _Clock)
+
+
+def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, tmp_path):
+    import json
+
+    from scripts.pricing.base import guard_manifest_prune
+
+    before = json.loads(upstage.MANIFEST_PATH.read_text(encoding="utf-8"))
+    # /v1/models: the committed manifest's only routable upstream model.
+    listed = [row["upstream_id"] for row in before["models"] if row.get("routable") is not False]
+    assert listed == ["solar-pro4"]
+    catalog, path = _stub_refresh(
+        monkeypatch, tmp_path, page=LIVE_PAGE.read_text(encoding="utf-8"), listed=listed
+    )
 
     notes = upstage.write_provider_manifest(catalog.fetch())
 
@@ -397,3 +405,40 @@ def test_live_page_refresh_renews_manifest_without_api_key(monkeypatch, tmp_path
         assert rows[model]["routable"] is False
         assert rows[model]["routable_reason"] == "delisted-upstream"
     assert guard_manifest_prune(before["models"], raw["models"], provider_slug="upstage") == raw["models"]
+
+
+def test_tie_with_two_listed_models_fails_refresh_instead_of_publishing_a_stale_row(
+    monkeypatch, tmp_path
+):
+    import json
+
+    from scripts.pricing import refresh
+    from trusted_router.provider_manifest_policy import provider_manifest_valid_until
+
+    tie_starts = _at("2026-12-01T00:00:00")
+    page = document(_TIED_SCHEDULE) + _card("Solar Pro 3", "0.15", "0.015", "0.6")
+    catalog, path = _stub_refresh(
+        monkeypatch, tmp_path, page=page, listed=["solar-pro3", "solar-pro4"]
+    )
+
+    # Hourly refresh before the tie: both models priced, deadline at the tie.
+    _freeze_clock(monkeypatch, "2026-11-30T00:00:00")
+    upstage.write_provider_manifest(catalog.fetch())
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = {row["id"]: row for row in raw["models"]}
+    for model, prompt in (("upstage/solar-pro3", 150_000), ("upstage/solar-pro4", 150_000)):
+        assert rows[model].get("routable") is not False
+        assert rows[model]["input_token_price_per_m"] == prompt
+    assert raw["pricing_valid_until"] == tie_starts.isoformat()
+    assert provider_manifest_valid_until("upstage", raw) == tie_starts
+    published = path.read_bytes()
+
+    # Hourly refresh during the tie: the provider fails as a whole, so the
+    # writer never runs and the tied model cannot keep its old row live.
+    _freeze_clock(monkeypatch, "2026-12-04T00:00:00")
+    slug, result, error = refresh._fetch_one("upstage")
+    assert (slug, result) == ("upstage", None)
+    assert "disagree on price for upstage/solar-pro4" in (error or "")
+    assert path.read_bytes() == published
+    # The kept manifest's routes already expired when the tie began.
+    assert provider_manifest_valid_until("upstage", json.loads(published)) == tie_starts

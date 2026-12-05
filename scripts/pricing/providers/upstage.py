@@ -8,12 +8,7 @@ from pathlib import Path
 
 from bs4 import BeautifulSoup
 
-from scripts.pricing.base import (
-    ModelPrice,
-    ProviderPricingResult,
-    emit_workflow_warning,
-    fetch_html,
-)
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 
 SLUG = "upstage"
@@ -53,10 +48,6 @@ _CONTRIBUTOR_PRICE_KEYS = frozenset({"c-input", "c-cached", "c-output"})
 _CONTRIBUTOR_DOC_KEY = "c-doc"
 
 _Window = tuple[datetime, datetime | None, dict[str, int]]
-
-
-class _AmbiguousPromotion(RuntimeError):
-    """Windows that start at the same instant publish different prices."""
 
 
 def _promotion_window(line: str) -> _Window:
@@ -101,7 +92,7 @@ def _promotion_window(line: str) -> _Window:
 
 
 def _promotion(
-    source: str, now: datetime
+    source: str, now: datetime, model_id: str
 ) -> tuple[dict[str, int] | None, datetime | None]:
     """Return the promotional rates in force at ``now`` and the next change.
 
@@ -109,8 +100,9 @@ def _promotion(
     visitor sees: among the windows open at an instant, the one that started
     later wins. So an open-ended window runs until a later window starts and
     resumes if that later window has an end date. Two open windows with the
-    same start and different prices have no winner; that instant raises
-    ``_AmbiguousPromotion``, which withholds only this model's price.
+    same start and different prices have no winner. That fails the whole page,
+    which keeps the last manifest and its deadline. Withholding one model
+    instead would leave its old row routable at the old price.
     """
 
     windows = [_promotion_window(line) for line in source.splitlines() if line.strip()]
@@ -122,11 +114,13 @@ def _promotion(
         latest = max(start for start, _ in open_now)
         tied = [axes for start, axes in open_now if start == latest]
         if any(axes != tied[0] for axes in tied[1:]):
-            raise _AmbiguousPromotion(
-                f"upstage: promotion windows starting {latest.isoformat()} disagree on price"
+            raise RuntimeError(
+                f"upstage: promotion windows starting {latest.isoformat()} "
+                f"disagree on price for {model_id}"
             )
         active = tied[0]
-    # Every start or end is a possible price change. An end that a later
+    # Every start or end is a possible price change, so a tie that has not
+    # begun yet still cuts the deadline to its start. An end that a later
     # window already covers changes nothing, and only shortens the deadline.
     transitions = [
         moment for start, end, _ in windows for moment in (start, end) if moment is not None and moment > now
@@ -139,7 +133,6 @@ def _parse_pricing_document(
 ) -> tuple[dict[str, ModelPrice], datetime | None]:
     soup = BeautifulSoup(source, "html.parser")
     prices: dict[str, ModelPrice] = {}
-    withheld: dict[str, str] = {}
     deadline = None
     for card in soup.select(".pricing-card-v2"):
         heading = card.find("h4")
@@ -176,11 +169,7 @@ def _parse_pricing_document(
         if len(schedules) > 1:
             raise RuntimeError(f"upstage: duplicate promotion schedules for {model_id}")
         if schedules:
-            try:
-                promoted, next_change = _promotion(schedules[0].get_text(), now)
-            except _AmbiguousPromotion as exc:
-                withheld[model_id] = f"{exc} for {model_id}"
-                continue
+            promoted, next_change = _promotion(schedules[0].get_text(), now, model_id)
             if promoted is not None:
                 axes = promoted
             if next_change is not None and (deadline is None or next_change < deadline):
@@ -195,13 +184,8 @@ def _parse_pricing_document(
         if model_id in prices and prices[model_id] != price:
             raise RuntimeError(f"upstage: conflicting prices for {model_id}")
         prices[model_id] = price
-    for model_id, reason in withheld.items():
-        # Fail closed for this model only: an unpriced route is never published.
-        prices.pop(model_id, None)
-        emit_workflow_warning(f"{reason}; withholding its price")
     if not prices:
-        detail = f": {'; '.join(withheld.values())}" if withheld else ""
-        raise RuntimeError(f"upstage: no documented token prices{detail}")
+        raise RuntimeError("upstage: no documented token prices")
     return prices, deadline
 
 
