@@ -156,6 +156,7 @@ from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
 from trusted_router.seo_meta import (
+    SEO_DESCRIPTION_MAX_LENGTH,
     SEO_TITLE_MAX_LENGTH,
     fit_seo_description,
     provider_link_rel,
@@ -3027,21 +3028,32 @@ def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
     return left_name, right_name
 
 
-# Each one is visible on every comparison page: the "Side by side:" table, the
-# note under it ("Price adds one million input and one million output tokens on
-# the cheapest route.") and the closing "Try {first} and {second} with one key."
-# Each stays within the 40-character slack.
-_COMPARISON_DESCRIPTION_TAILS = (
-    "See them side by side below.",
-    "Prices use each model's cheapest route.",
-    "Try both with one TrustedRouter key.",
-)
-# A featured snippet already ends by inviting a try, so its last tail points at
-# the table's price note and Context window and Privacy rows instead.
-_FEATURED_COMPARISON_DESCRIPTION_TAILS = (
-    *_COMPARISON_DESCRIPTION_TAILS[:2],
-    "Compare price, context, and privacy.",
-)
+def _comparison_on_credits(comparison: Mapping[str, object]) -> bool:
+    """Both models have a Credits route, so one TrustedRouter key runs both on credits."""
+    return bool(comparison.get("left_routes")) and bool(comparison.get("right_routes"))
+
+
+def _comparison_description_tails(comparison: Mapping[str, object], *, featured: bool) -> tuple[str, ...]:
+    """Tails for one pair's snippet, each stating what that pair's page shows.
+
+    The "Side by side:" table, its More detail row's Overview link for each
+    model and the model IDs in its header are on every comparison page. The
+    price note only describes a cheapest route when both models have a priced
+    Credits route, and one key routes both on credits only when both have a
+    Credits route. A featured snippet already ends by inviting a try. Each tail
+    fits the 40-character slack.
+    """
+    left_route, right_route = cast(
+        tuple[object, object], comparison.get("priced_routes") or (None, None)
+    )
+    both_priced = left_route is not None and right_route is not None
+    return (
+        "See them side by side below.",
+        *(("Prices use each model's cheapest route.",) if both_priced else ()),
+        *(("Try both with one TrustedRouter key.",) if _comparison_on_credits(comparison) and not featured else ()),
+        "Each model links to its overview page.",
+        "Each model's API ID is in the table.",
+    )
 
 
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
@@ -3060,24 +3072,29 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
         # such as "Kimi-K3.1-Pro (US)" keeps its parentheses.
         compact = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", first_sentence)
         first_claim = re.sub(r"^(.+? has .+?)(?:, | and ).*$", r"\1.", compact)
-        return fit_seo_description(
-            (
-                f"{lead} Compare {compared}.",
-                f"{first_sentence} Compare {compared}.",
-                f"{lead} {named} on TrustedRouter.",
-                f"{first_sentence} {named} on TrustedRouter.",
-                # Any wording that names both models beats one that drops one.
-                *(
-                    f"{claim} {both}"
-                    for claim in (lead, first_sentence, compact, first_claim)
-                    for both in (f"{named}.", f"Compare {first} and {second}.")
-                ),
-                lead,
-                first_sentence,
-                compact,
-                f"{first_claim} Compare {compared}.",
+        naming_both = (
+            f"{lead} {named} on TrustedRouter.",
+            f"{first_sentence} {named} on TrustedRouter.",
+            *(
+                f"{claim} {both}"
+                for claim in (lead, first_sentence, compact, first_claim)
+                for both in (f"{named}.", f"Compare {first} and {second}.")
             ),
-            *_COMPARISON_DESCRIPTION_TAILS,
+        )
+        naming_one = (
+            f"{lead} Compare {compared}.",
+            f"{first_sentence} Compare {compared}.",
+            lead,
+            first_sentence,
+            compact,
+            f"{first_claim} Compare {compared}.",
+        )
+        # A wording that names both models wins whenever one fits, even padded
+        # with tails; one that names a single model is for names too long to fit.
+        fits = any(len(" ".join(wording.split())) <= SEO_DESCRIPTION_MAX_LENGTH for wording in naming_both)
+        return fit_seo_description(
+            naming_both if fits else naming_one,
+            *_comparison_description_tails(comparison, featured=False),
         )
 
     # Searchers type the bare "X vs Y": answer with both prices and both
@@ -3093,14 +3110,18 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
             f"{label}: both fit {left_window} tokens." if left_window == right_window
             else f"{label}: {left_window} vs {right_window} tokens."
         )
-    tails = _FEATURED_COMPARISON_DESCRIPTION_TAILS
+    tails = _comparison_description_tails(comparison, featured=True)
+    # One key runs both on credits only when both models have a Credits route.
+    on_credits = _comparison_on_credits(comparison)
     if not facts:
-        return fit_seo_description(f"{first} vs {second} on TrustedRouter. Try both with one API key.", *tails)
-    hook = (
-        "Test both on your code with one TrustedRouter key."
-        if pair == _GEMMA_CODING_PAIR else "Try both with one TrustedRouter key."
-    )
+        invite = " Try both with one API key." if on_credits else ""
+        return fit_seo_description(f"{first} vs {second} on TrustedRouter.{invite}", *tails)
     short_hook = "Try both on TrustedRouter."
+    hook = (
+        short_hook if not on_credits
+        else "Test both on your code with one TrustedRouter key." if pair == _GEMMA_CODING_PAIR
+        else "Try both with one TrustedRouter key."
+    )
     # Long names drop the hook's detail, then the second fact, before any cut.
     return fit_seo_description(
         (" ".join((*facts, hook)), " ".join((*facts, short_hook)), f"{facts[0]} {short_hook}"),
@@ -5185,14 +5206,16 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     )
 
 
-# Each one states what the provider page's model table always shows: a rate per
-# row, a link from each row to its model page, and the Context and Cached input
-# columns. Each fits the 40-character slack.
+# Each one states what every provider page shows: the model table's rates, its
+# row links to model pages and its Context column, and the provider table's
+# Routing status row. Only a provider name much shorter than "BytePlus ModelArk"
+# with a long price row reaches the last, which keeps every such snippet at 120 or
+# more. Each fits the 40-character slack.
 _PROVIDER_PRICING_DESCRIPTION_TAILS = (
     "Compare model rates below.",
     "Each row links to its model page.",
     "The table lists context limits too.",
-    "Cached input rates are listed as well.",
+    "Routing status is listed below.",
 )
 
 

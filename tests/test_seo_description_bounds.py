@@ -24,7 +24,7 @@ from hypothesis import given
 from hypothesis import settings as hypothesis_settings
 from hypothesis import strategies as st
 
-from tests.fixture_routes import bypass_catalog_caches
+from tests.fixture_routes import bypass_catalog_caches, drop_routes, serve_on_fixture_route
 from tests.rerank_manifest_fixtures import install_public_rerank_models
 from tests.test_sitemap_seo_hygiene import _SeoParser
 from trusted_router import dashboard
@@ -258,7 +258,7 @@ SCOPES = ("", "for prompts up to 200,000 tokens", "for prompts up to 1,000,000,0
 def test_model_section_snippets_are_in_range_for_any_model(
     monkeypatch: pytest.MonkeyPatch, section: str, rerank: bool,
 ) -> None:
-    for scope, length in product(SCOPES, range(0, 141, 3)):
+    for scope, length in product(SCOPES, range(141)):
         monkeypatch.setattr(dashboard, "_headline_prompt_scope", lambda model, endpoints, scope=scope: scope)
         name = " ".join(["Model"] * 30)[:length].strip()
         text = dashboard._model_section_description(_model(name, rerank=rerank), section)
@@ -286,12 +286,26 @@ def _offer(name: str, provider_name: str, *, split_price: bool, lowest: bool) ->
 
 @pytest.mark.parametrize("name", NAMES)
 def test_launch_offer_snippet_and_title_are_in_range(name: str) -> None:
-    for provider_name, split_price, lowest in product(["Fortanix", "", SPACED_80], [False, True], [False, True]):
-        offer = _offer(name, provider_name, split_price=split_price, lowest=lowest)
-        assert offer.lowest is lowest
-        title, description = dashboard._launch_offer_title_description(offer)
-        assert_in_range(description)
-        assert 0 < len(seo_title(title)) <= SEO_TITLE_MAX_LENGTH
+    claim = " ".join(f", the lowest {name} price on TrustedRouter".split())
+    for provider_name, split_price in product(["Fortanix", "", SPACED_80], [False, True]):
+        # The wording without the claim, up to its end date and before any tail.
+        _, plain = dashboard._launch_offer_title_description(
+            _offer(name, provider_name, split_price=split_price, lowest=False)
+        )
+        end = f"Ends {_offer(name, provider_name, split_price=split_price, lowest=False).end_label}."
+        core = plain[: plain.index(end) + len(end)] if end in plain else None
+        for lowest in (False, True):
+            offer = _offer(name, provider_name, split_price=split_price, lowest=lowest)
+            assert offer.lowest is lowest
+            title, description = dashboard._launch_offer_title_description(offer)
+            assert_in_range(description)
+            assert 0 < len(seo_title(title)) <= SEO_TITLE_MAX_LENGTH
+            if core is not None:
+                # A whole wording fits, so the snippet is never cut.
+                assert_whole(description)
+            # The claim appears exactly when it is true and fits whole.
+            claim_fits = core is not None and len(core) + len(claim) <= HIGH
+            assert ("lowest" in description) is (lowest and claim_fits), description
 
 
 def test_launch_offer_snippet_keeps_the_lowest_claim_whenever_it_fits() -> None:
@@ -478,8 +492,26 @@ def test_comparison_snippet_wordings_drop_only_the_token_counts() -> None:
 def test_comparison_snippet_names_both_models_whenever_they_fit() -> None:
     alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
     beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
-    for summary in SUMMARIES[:5]:
+    summaries = list(SUMMARIES[:5])
+    for totals, routes, measured in product(
+        [(100, 200), (200, 100), (100, 100), (0, 100)],
+        [(3, 1), (1, 3), (2, 2), (1, 1), (0, 1), (0, 0)],
+        [(None, None), (100, 200), (200, 100), (100, 100)],
+    ):
+        summaries.append(dashboard._comparison_summary(
+            alpha, beta, left_total=totals[0], right_total=totals[1], left_routes=routes[0],
+            right_routes=routes[1], left_measured=measured[0], right_measured=measured[1],
+        ))
+    # Today's wording names one model and is already in range on its own, yet a
+    # wording that names both fits too, so that one wins.
+    one_sided = (
+        "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on "
+        "and the larger context window (200,000 vs 100,000 tokens)."
+    )
+    assert one_sided in summaries and LOW <= len(one_sided) <= HIGH
+    for summary in summaries:
         text = dashboard._seo_comparison_description(alpha, beta, {"summary": summary})
+        assert_whole(text)
         assert "Alpha" in text and "Beta" in text, text
 
 
@@ -593,8 +625,16 @@ PROVIDER_TAIL_FACTS: PageFacts = {
     "Compare model rates below.": lambda soup: {"Input", "Output"} <= set(_model_table_headers(soup)),
     "Each row links to its model page.": _model_table_rows_link_their_model_pages,
     "The table lists context limits too.": lambda soup: "Context" in _model_table_headers(soup),
-    "Cached input rates are listed as well.": lambda soup: "Cached input" in _model_table_headers(soup),
+    "Routing status is listed below.": lambda soup: any(
+        cell.get_text(strip=True) == "Routing status" for cell in soup.select(".panel table th")
+    ),
 }
+
+
+def test_last_provider_tail_pads_a_short_name_with_a_long_price_row() -> None:
+    row = {"name": "", "prompt_price": "$" + "9" * 80, "completion_price": "$" + "9" * 80}
+    tails = dashboard._PROVIDER_PRICING_DESCRIPTION_TAILS
+    assert dashboard._provider_description("B", row) == " ".join(("B pricing for .", *tails))
 
 
 @pytest.mark.parametrize(
@@ -616,7 +656,7 @@ def test_byteplus_snippet_tails_are_true_on_its_page(
 
     monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
     description, soup = _rendered(client, "/providers/byteplus")
-    # The fourth tail only pads a provider name much shorter than "BytePlus ModelArk".
+    # The fourth tail never pads "BytePlus ModelArk"; the test above reaches it.
     _assert_tails_are_facts(
         description, soup, dashboard._PROVIDER_PRICING_DESCRIPTION_TAILS, PROVIDER_TAIL_FACTS, emitted=emitted,
     )
@@ -627,52 +667,130 @@ def _closing_band_tries_both(soup: BeautifulSoup) -> bool:
     return band is not None and re.fullmatch(r"Try .+ and .+ with one key\.", band.get_text(strip=True)) is not None
 
 
+def _board_cells(soup: BeautifulSoup, row: str, part: str) -> list[str]:
+    return [cell.get_text(strip=True) for cell in soup.select(f"tr.compare-row-{row} td .compare-{part}")]
+
+
+def _both_priced_on_a_cheapest_route(soup: BeautifulSoup) -> bool:
+    subs = _board_cells(soup, "price", "sub")
+    return len(subs) == 2 and all(sub.endswith("cheapest route") for sub in subs)
+
+
+def _both_on_credits(soup: BeautifulSoup) -> bool:
+    counts = _board_cells(soup, "routes", "val")
+    return len(counts) == 2 and all(int(count) > 0 for count in counts)
+
+
+def _compared_ids(soup: BeautifulSoup) -> list[str]:
+    return [code.get_text() for code in soup.select('table.compare-table thead code[id^="compare-id-"]')]
+
+
 COMPARISON_TAIL_FACTS: PageFacts = {
     "See them side by side below.": lambda soup: (
         soup.select_one("#compare-table-heading").get_text(strip=True) == "Side by side:"
         and soup.select_one("table.compare-table")
     ),
     "Prices use each model's cheapest route.": lambda soup: (
-        "on the cheapest route" in soup.select_one(".compare-note").get_text()
+        _both_priced_on_a_cheapest_route(soup)
+        and "on the cheapest route" in soup.select_one(".compare-note").get_text()
     ),
-    "Try both with one TrustedRouter key.": _closing_band_tries_both,
-    "Compare price, context, and privacy.": lambda soup: (
-        "Price adds one million input" in soup.select_one(".compare-note").get_text()
-        and soup.select_one("tr.compare-row-context")
-        and soup.select_one("tr.compare-row-privacy")
+    "Try both with one TrustedRouter key.": lambda soup: _both_on_credits(soup) and _closing_band_tries_both(soup),
+    "Each model links to its overview page.": lambda soup: len(_compared_ids(soup)) == 2 and all(
+        link is not None and link.get_text(strip=True) == "Overview"
+        for link in (soup.select_one(f'.compare-links a[href="/models/{model_id}"]') for model_id in _compared_ids(soup))
     ),
+    "Each model's API ID is in the table.": lambda soup: len(_compared_ids(soup)) == 2 and all(_compared_ids(soup)),
 }
+ALL_COMPARISON_TAILS = dashboard._comparison_description_tails(
+    {"priced_routes": (object(), object()), "left_routes": 1, "right_routes": 1}, featured=False,
+)
+assert set(ALL_COMPARISON_TAILS) == set(COMPARISON_TAIL_FACTS), "a new tail needs a fact check here"
 
 
-def _comparison_path(*, featured: bool) -> str:
+def _assert_comparison_tails_are_this_pairs_facts(
+    client: TestClient, left: Model, right: Model, *, featured: bool,
+) -> tuple[str, tuple[str, ...]]:
+    description, soup = _rendered(client, f"/compare/models/{left.id}/vs/{right.id}")
+    view = dashboard._comparison_view(left, right, test_mode=True)
+    tails = dashboard._comparison_description_tails(view, featured=featured)
+    # The conditional tails follow what this page's table shows.
+    assert ("Prices use each model's cheapest route." in tails) is _both_priced_on_a_cheapest_route(soup)
+    assert ("Try both with one TrustedRouter key." in tails) is (_both_on_credits(soup) and not featured)
+    for tail in tails:
+        assert COMPARISON_TAIL_FACTS[tail](soup), tail
+    # Only a pair with both models on Credits is offered one key.
+    if "one TrustedRouter key" in description or "one API key" in description:
+        assert _both_on_credits(soup), description
+    # Whatever the snippet carries is the start of this pair's own list; a
+    # featured snippet's own "Try both ..." hook is not a tail.
+    candidates = [tail for tail in ALL_COMPARISON_TAILS if not (featured and tail.startswith("Try both"))]
+    emitted = [tail for tail in candidates if tail in description]
+    assert emitted == list(tails[: len(emitted)]), (description, tails)
+    if emitted:
+        assert description.endswith(" ".join(emitted)), description
+    return description, tails
+
+
+def _serve_without_credits(monkeypatch: pytest.MonkeyPatch, model: Model) -> None:
+    drop_routes(monkeypatch, model.id)
+    serve_on_fixture_route(monkeypatch, model.id, "gmi", author="gmi", usage_type="BYOK")
+
+
+@pytest.mark.parametrize("featured", [False, True])
+@pytest.mark.parametrize("without_credits", [(), ("right",), ("left", "right")])
+def test_comparison_tails_follow_each_pairs_data(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, featured: bool, without_credits: tuple[str, ...],
+) -> None:
+    # A sitemap pair whose two models each have a priced Credits route; then one
+    # model, or both, served only on the customer's own provider key.
     left, right = next(
         (left, right) for left, right in dashboard._model_comparison_pairs()
         if ((left.id, right.id) in dashboard._FEATURED_COMPARISON_PAIRS) is featured
+        and all(dashboard._cheapest_priced_route(model) for model in (left, right))
     )
-    return f"/compare/models/{left.id}/vs/{right.id}"
+    for side in without_credits:
+        _serve_without_credits(monkeypatch, left if side == "left" else right)
+    _, tails = _assert_comparison_tails_are_this_pairs_facts(client, left, right, featured=featured)
+    assert ("Prices use each model's cheapest route." in tails) is not without_credits
+    assert ("Try both with one TrustedRouter key." in tails) is (not without_credits and not featured)
 
 
-def test_comparison_snippet_tails_are_true_on_its_page(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
-    # No summary and names too long to quote leave every tail in the snippet.
-    monkeypatch.setattr(dashboard, "_comparison_summary", lambda *args, **kwargs: "")
-    monkeypatch.setattr(dashboard, "_comparison_heading_names", lambda left, right: (SPACED_80, SPACED_80))
-    description, soup = _rendered(client, _comparison_path(featured=False))
-    assert description.startswith("Compare price")
-    tails = dashboard._COMPARISON_DESCRIPTION_TAILS
-    _assert_tails_are_facts(
-        description, soup, tails, {tail: COMPARISON_TAIL_FACTS[tail] for tail in tails}, emitted=len(tails),
+def _fixture_model(monkeypatch: pytest.MonkeyPatch, model_id: str, name: str, *, credits: bool) -> Model:
+    model = Model(id=model_id, name=name, provider="gmi", context_length=0)
+    drop_routes(monkeypatch, model_id)
+    serve_on_fixture_route(
+        monkeypatch, model_id, "gmi", author="gmi", model=model, usage_type="Credits" if credits else "BYOK",
+        prompt_price_microdollars_per_million_tokens=0, completion_price_microdollars_per_million_tokens=0,
     )
+    return model
 
 
-def test_featured_comparison_snippet_tails_are_true_on_its_page(
+def test_comparison_snippet_without_credits_routes_pads_only_with_what_its_page_shows(
     client: TestClient, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # One-letter names leave the facts and the hook short of the minimum.
-    monkeypatch.setattr(dashboard, "_comparison_heading_names", lambda left, right: ("A", "B"))
-    description, soup = _rendered(client, _comparison_path(featured=True))
-    tails = dashboard._FEATURED_COMPARISON_DESCRIPTION_TAILS
-    _assert_tails_are_facts(
-        description, soup, tails, {tail: COMPARISON_TAIL_FACTS[tail] for tail in tails}, emitted=1,
+    # Neither model has a Credits route or a context window, so the summary is
+    # empty and the snippet needs tails; none may promise a price or one key.
+    left = _fixture_model(monkeypatch, "fixturelab/alpha-one", "Alpha One", credits=False)
+    right = _fixture_model(monkeypatch, "fixturelab/beta-two", "Beta Two", credits=False)
+    description, tails = _assert_comparison_tails_are_this_pairs_facts(client, left, right, featured=False)
+    assert tails == ("See them side by side below.", "Each model links to its overview page.", "Each model's API ID is in the table.")
+    assert description == (
+        "Compare price, context, and privacy for Alpha One and Beta Two on TrustedRouter. "
+        "See them side by side below. Each model links to its overview page."
+    )
+
+
+def test_comparison_snippet_on_credits_pads_with_the_one_key_tail(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Both on Credits but unpriced, and names too long to quote: the one-key tail is true.
+    left = _fixture_model(monkeypatch, "fixturelab/alpha-one", "Alpha " + SPACED_80, credits=True)
+    right = _fixture_model(monkeypatch, "fixturelab/beta-two", "Beta " + SPACED_80, credits=True)
+    description, tails = _assert_comparison_tails_are_this_pairs_facts(client, left, right, featured=False)
+    assert "Prices use each model's cheapest route." not in tails
+    assert description == (
+        "Each model is served by one provider. Compare price, context, and privacy. "
+        "See them side by side below. Try both with one TrustedRouter key."
     )
 
 
