@@ -26,12 +26,18 @@ AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 @pytest.mark.parametrize(("route", "dimension", "old", "new"), [
     ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "prompt", "3.5e-8", "7e-8"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "prompt", "2.64e-7", "9e-7"),
+    ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]", "completion", "4.1e-7", "1.6e-6"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "prompt", "1.5e-7", "5e-7"),
+    ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]", "completion", "4.2e-7", "1e-6"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "prompt", "1.078e-7", "2.5e-7"),
+    ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]", "completion", "2.8e-7", "8e-7"),
     ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "completion", "1.405e-7", "2.81e-7"),
     ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input", "prompt", "1.5e-9", "3e-9"),
     ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
      "prompt", "4e-9", "8e-9"),
 ])
-def test_dec5_novita_makora_verified_rates_are_exact(route, dimension, old, new):
+def test_dec5_verified_provider_rates_are_exact(route, dimension, old, new):
     prev = {"prompt": "1", "completion": "1", dimension: old}
     cur = {**prev, dimension: new}
     assert not check({route: prev}, {route: cur})[0]
