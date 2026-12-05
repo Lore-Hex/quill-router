@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.drain_pass_clock import injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -30,6 +31,7 @@ from trusted_router.errors import ExpectedHTTPException
 from trusted_router.routes.settlements import status
 from trusted_router.services import async_settle_handler as handler
 from trusted_router.services import async_settle_memory as memory
+from trusted_router.services import settle_outbox_worker
 from trusted_router.services.async_settle import snapshot_projection
 from trusted_router.services.settle_outbox_worker import drain_pass
 from trusted_router.storage import InMemoryStore, configure_store
@@ -40,13 +42,19 @@ WIRE = json.loads((ROOT / 'request_v1.json').read_text())
 NOW = 1791244801
 
 
-def _drain_async(*, limit=10, start_shard=0, concurrency=4):
+def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
     # Accepted async rows now belong to the dedicated warm worker; the legacy
     # watchdog deliberately cannot put them under its 300-second batch lease.
-    return drain_pass(limit, start_shard=start_shard, settings=settings(settle_outbox_fast_drain_enabled=True,
-        settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=2,
+    cfg = settings(settle_outbox_fast_drain_enabled=True,
+        settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=budget,
         settle_outbox_lease_seconds=30, settle_outbox_worker_concurrency=concurrency,
-        settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1))
+        settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1)
+    # Callers assert on this one pass, so only injected time may spend its
+    # budget: on main's CI run 47524385283 a stalled shard worker spent the 2 s
+    # before the pass reached the due row. Nothing inside the block patches the
+    # worker clock, so a MonkeyPatch of its own can hold the pin's record.
+    with injected_pass_time(pytest.MonkeyPatch()):
+        return drain_pass(limit, start_shard=start_shard, settings=cfg)
 
 
 def _outbox(store):
@@ -377,6 +385,39 @@ def test_billing_matrix_enqueue_drain_and_sync_fallback(env, case, monkeypatch, 
     assert generation.total_cost_microdollars == expected
     assert generation.tokens_prompt == case['expected_normalized_usage']['total_prompt_tokens']
     assert call(env, body).status_code == 200
+
+
+@pytest.mark.parametrize('elapsed', ['runner', 'injected'])
+def test_one_drain_pass_budget_is_spent_only_by_injected_time(env, monkeypatch, elapsed):
+    """Runner load cannot end a helper pass before it claims; injected time can.
+
+    On main's CI run 47524385283 a stalled shard worker outlasted the 2 s pass
+    budget inside _drain_async, and the billing matrix's drain found no outcome.
+    """
+    body, auth, _ = prepare(env)
+    assert call(env, body).status_code == 202
+    original = settle_outbox_worker._observed_slot
+    injected = [0.0]
+
+    def stall(*args):
+        if elapsed == 'runner':
+            time.sleep(.05)  # Real time, ten times the pass budget below.
+        else:
+            injected[0] += 1
+        return original(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(settle_outbox_worker, '_observed_slot', stall)
+        if elapsed == 'injected':
+            patch.setattr(time, 'monotonic', lambda: injected[0])
+        outcomes = _drain_async(budget=.005)['outcomes']
+    if elapsed == 'runner':
+        assert outcomes == {'settled_now': 1}
+    else:
+        # As in production, the exhausted pass leaves the row to the next one.
+        assert outcomes == {}
+        assert env[1].settle_outbox[(auth.id, 'settle')]['status'] == 'pending'
+        assert _drain_async()['outcomes'] == {'settled_now': 1}
 
 
 def test_admission_miss_rolls_back(env):

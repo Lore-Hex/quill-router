@@ -20,6 +20,8 @@ from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
 
+from trusted_router.job_exit import run_job
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_ALLOWLIST = ROOT / "tests/conformance/spanner_schema_drift_allowlist.json"
 Schema = dict[str, dict[str, Any]]
@@ -557,4 +559,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The client's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

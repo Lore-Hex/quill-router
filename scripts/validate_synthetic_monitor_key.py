@@ -17,6 +17,7 @@ os.environ.setdefault("TR_SPANNER_DATABASE_ID", "trusted-router")
 
 from scripts.provision_synthetic_monitor import validate_synthetic_monitor_key
 from trusted_router.config import Settings
+from trusted_router.job_exit import run_job
 from trusted_router.storage import create_store
 
 
@@ -32,4 +33,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # The store's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

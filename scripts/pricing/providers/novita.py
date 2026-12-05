@@ -88,7 +88,7 @@ def _existing_native_ids() -> dict[str, str]:
     return mapped
 
 
-def _known_manifest_model_ids(*, priced_only: bool = False) -> set[str]:
+def _known_manifest_model_ids(*, api_price_eligible_only: bool = False) -> set[str]:
     if not MANIFEST_PATH.exists():
         return set()
     try:
@@ -105,7 +105,9 @@ def _known_manifest_model_ids(*, priced_only: bool = False) -> set[str]:
         and isinstance((model_id := row.get("id")), str)
         and model_id
         and (
-            not priced_only
+            not api_price_eligible_only
+            or (row.get("routable") is False
+                and row.get("routable_reason") in {"awaiting-price", "price-unavailable"})
             or (
                 row.get("routable") is not False
                 and _positive_int(row.get("input_token_price_per_m")) is not None
@@ -271,11 +273,12 @@ def fetch() -> ProviderPricingResult:
     # publication, even while the public HTML pricing table still lags.
     api_fallback_ids = (
         required_price_ids
-        | _known_manifest_model_ids(priced_only=True)
+        | _known_manifest_model_ids(api_price_eligible_only=True)
         | (set(EXPECTED_MODELS) - set(page_prices))
     )
     api_fallback_prices = {
-        model_id: price for model_id, price in api_prices.items() if model_id in api_fallback_ids
+        model_id: price for model_id, price in api_prices.items()
+        if model_id in api_fallback_ids and discovered[model_id].get("routable") is not False
     }
     result.prices = api_fallback_prices | page_prices
     errors = validate(result.prices, EXPECTED_MODELS)

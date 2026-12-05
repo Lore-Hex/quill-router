@@ -23,6 +23,7 @@ from types import FrameType
 from typing import Protocol, cast
 
 from trusted_router.config import get_settings
+from trusted_router.job_exit import run_job
 from trusted_router.storage import create_store
 
 log = logging.getLogger(__name__)
@@ -153,4 +154,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # The client's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit); run_job bounds it.
+    run_job(main)

@@ -622,10 +622,10 @@
   },
   "neurometric": {
     "card_version": 2,
-    "model_count": 4,
+    "model_count": 5,
     "name": "Neurometric AI",
     "privacy": "Policy documented",
-    "route_count": 4,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "neurometric"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

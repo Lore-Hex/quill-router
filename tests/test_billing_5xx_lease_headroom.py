@@ -2263,9 +2263,41 @@ def test_gate_excuses_at_most_the_allowance_of_owner_retry_503s(tmp_path: Path) 
     )
     assert failed.returncode == 1
     assert "heartbeat 503s: 4, paired with an owner-retry line: 4, unpaired: 0" in failed.stdout
-    assert "heartbeat owner-retry 503s: 4, more than the 3 a rollout may excuse" in failed.stdout
-    assert "billing-path 5xx detected" in failed.stdout
+    assert "heartbeat owner-retry 503s: 4, more than the 3 one region's rollout may excuse" in failed.stdout
+    assert "more heartbeat owner-retry 503s than one region's rollout may excuse" in failed.stdout
+    assert "not paired with" not in failed.stdout
     assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+def test_gate_over_the_allowance_fails_at_once_though_a_503_is_unpaired(tmp_path: Path) -> None:
+    """More heartbeat 503s than the allowance were read, so no read of the
+    lines can pass them all: over the allowance is final, and
+    no line retries are spent waiting for the unpaired one."""
+    traces = [TRACE, OTHER_TRACE, THIRD_TRACE, "8e3f0c1d2b4a59687766554433221100"]
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[*(_heartbeat_503(trace) for trace in traces), _authorize_503("1f2e3d4c5b6a79880011223344556677")],
+        lines=[_owner_retry_line_entry(trace) for trace in traces],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert result.returncode == 1
+    assert "authorize 503s: 1, paired with a line of the app: 0" in result.stdout
+    assert "more than the 3 one region's rollout may excuse" in result.stdout
+    assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+@pytest.mark.parametrize("value", ["three", "-1", "2 ", "1.5"])
+def test_a_bad_line_retry_count_fails_closed_at_once(tmp_path: Path, value: str) -> None:
+    """Not a whole number: refused before any read, never a retry loop that
+    runs until the job's timeout."""
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": value},
+    )
+    assert result.returncode == 1
+    assert "TR_BILLING_5XX_LINE_RETRIES must be a whole number" in result.stderr
+    assert calls == []
 
 
 def test_the_owner_retry_allowance_can_be_set(tmp_path: Path) -> None:
@@ -2276,7 +2308,35 @@ def test_the_owner_retry_allowance_can_be_set(tmp_path: Path) -> None:
         env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": "0"},
     )
     assert result.returncode == 1
-    assert "more than the 0 a rollout may excuse" in result.stdout
+    assert "more than the 0 one region's rollout may excuse" in result.stdout
+
+
+@pytest.mark.parametrize("value", ["", "  ", "5", " 2 "])
+def test_an_empty_or_whole_number_allowance_is_read(value: str) -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    expected = int(value) if value.strip() else pairing.HEARTBEAT_OWNER_RETRY_ALLOWANCE
+    assert pairing.heartbeat_retry_allowance({"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": value}) == expected
+    assert pairing.heartbeat_retry_allowance({}) == pairing.HEARTBEAT_OWNER_RETRY_ALLOWANCE
+
+
+@pytest.mark.parametrize("value", ["three", "-1", "2.5", "0x3", "\u0663"])
+def test_a_bad_allowance_fails_closed_as_a_setting_not_a_503(tmp_path: Path, value: str) -> None:
+    """A bad setting is exit 2, reported as the setting: never an unpaired
+    503 the gate would retry and then blame on a healthy revision. It is
+    read before anything else, so even a clean authorize-only read fails."""
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        lines=[_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": value, "TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert result.returncode == 1
+    assert "unreadable gate setting: TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE=" in result.stdout
+    assert "could not evaluate us-central1 revision trusted-router-02000-new" in result.stdout
+    assert "billing-path 5xx detected" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert sum("billing.lease_headroom_unavailable" in call for call in calls) == 1
 
 
 def test_a_503_with_no_route_is_paired_with_nothing() -> None:

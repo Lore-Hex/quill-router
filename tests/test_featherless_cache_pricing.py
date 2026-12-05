@@ -198,10 +198,12 @@ def test_table_free_fetch_uses_api_prices_and_removes_committed_cache_discount(
     original = deepcopy(rows)
     by_native = {row["id"]: row for row in rows}
 
-    def api(url, *, extra_headers):
+    def api(url, *, extra_headers, follow_redirects=True):
         assert extra_headers == {"Authorization": "Bearer test-key"}
         if url.startswith(featherless.URL + "?"):
-            return {"data": rows}
+            return {"data": rows, "pagination": {
+                "current_page": 1, "per_page": 1000, "total_items": len(rows), "total_pages": 1,
+            }}
         return by_native[unquote(url.removeprefix(featherless.URL + "/"))]
 
     old_rows = [

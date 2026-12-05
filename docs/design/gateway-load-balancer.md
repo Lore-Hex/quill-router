@@ -4,14 +4,20 @@ Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
 proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
-#3110. The reconciler's setting is `off`: no name points at the balancer, and
-nothing a client sees has changed. Steps 4 and 5 are planned here and not
-built; each section lists what has to be true first. Of step 4's
-prerequisites, this repository's two are done in the change that carries
-this revision: the receipt-key collector enumerates the VMs without the
-canonical name, and the backend service keeps no connection log. Four of the
-items step 3 left unverified were done in production on 2026-12-04, and three
-are open (step 3, "Not verified").
+#3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
+name and its mirrors list the balancer beside the attested instances, and
+the confidential and trusted names still list only instances, because
+attestation through the balancer does not yet pass for them. `only` stays
+refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+the three conditions its section lists held. Of step 4's prerequisites, this
+repository's two are done: the receipt-key collector enumerates the VMs
+without the canonical name, and the backend service keeps no connection log.
+Each region also has a dark test listener (step 4, "Test listeners"), so the
+gates can test a region on the balancer's path before it takes balancer
+traffic.
+Four of the items step 3 left unverified were done in production on
+2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
+2026-12-05; two are open (step 3, "Not verified").
 
 ## Why
 
@@ -394,8 +400,8 @@ keeps the marker and the rule together.
 An apply that races a drain cannot silently undo it: with the rule it plans
 no backend change, and an update of another field carries the fingerprint of
 the state it read, so it fails if the rollout changed capacity in between.
-The second half is inferred from the provider's source and the API's
-documentation, not observed.
+Both halves were seen on 2026-12-05 on a throwaway backend service ("Not
+verified", below).
 
 Two applies get round the rule, and both are made by hand. An apply of
 `infra/` from a checkout older than this change knows neither the rule nor
@@ -451,8 +457,8 @@ promoted, recovered or cleaned up; the deploy script never resizes an
 autoscaled group, and sizes the surge so that a grown group still rolls in
 two holds per zone; the stockout workflow detaches the autoscaler first, and
 its tool refuses a group that still has one. On a group with no autoscaler,
-which is all of them, each of these is one read and the same commands as
-before, in the same order.
+which was all of them before step 5, each of these is one read and the same
+commands as before, in the same order.
 
 ### Not built: draining
 
@@ -463,7 +469,7 @@ are untouched. Step 5 has the analysis.
 
 Nothing in step 3 was run against production when it was built. Step 4
 needs each of these measured or seen. Four were done on 2026-12-04, with the
-setting `off`; three are open (the last three).
+setting `off`, and the stale fingerprint on 2026-12-05; two are open.
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's
@@ -512,8 +518,57 @@ setting `off`; three are open (the last three).
   the balancer, which first happens under `mixed`, and before `only`.
 - Open: that `get-health` and the backend service read the way the
   reconciler's account sees them in production.
-- Open: the update of a backend's capacity failing on a stale fingerprint,
-  and Terraform's doing the same.
+- **Seen: a capacity update with a stale fingerprint fails, and so does
+  Terraform's.** Tested on 2026-12-05 on a throwaway backend service in the
+  same project, shaped like this one (global, EXTERNAL_MANAGED, TCP,
+  UTILIZATION 0.8, draining 0, logging off, the backend set ignored), with
+  two empty instance groups as backends and no proxy or listener in front,
+  created and destroyed with Terraform from local state. An update that
+  leaves no backend above capacity 0 is refused with 400 ("None of the
+  backends have a valid capacity"), so here a drain of the last region still
+  above 0 would fail, and the drain flag with it.
+  - The same fingerprint used twice: the first update (one backend to
+    capacity 0) succeeded; the second, sent with the same fingerprint, was
+    refused with 412 `conditionNotMet` ("Invalid fingerprint."), and the
+    capacity was unchanged. A third update with the fresh fingerprint
+    succeeded, so the refusal was the fingerprint's.
+  - A saved Terraform plan applied after a drain also fails with 412. The
+    plan (provider 7.46.1) changed only the description and carried the
+    fingerprint it had read; a drain went in between; the apply was refused
+    with 412 `conditionNotMet`, and the drained backend stayed at 0.
+  - A PATCH without a fingerprint is accepted, so the protection holds only
+    for callers that send one.
+  - The fingerprint is a hash of the contents: once the contents return to
+    an earlier state, that state's fingerprint is accepted again. A write
+    made against identical contents changes nothing, so this costs nothing.
+
+  **Every capacity write of the gateway tooling sends one.** Read in
+  quill-cloud-proxy at main a577e1c7. There is one write:
+  `gcloud compute backend-services update-backend ... --capacity-scaler` in
+  `set_capacity`, `tools/gcp_gateway_balancer.py:667`. Its callers are
+  `tools/reconcile-enclave-dns.py:1084` (a drain sets 0), `:1165` (a clear
+  restores 1) and `:2316` (a change of the setting, from
+  `set-gateway-balancer-mode.yml`). The drain tooling
+  (`deploy-enclave-gcp.yml`, `relieve-mig-stockout.yml`, `deploy-gcp-mig.sh`,
+  `roll-secondary-region.sh`, `recover-gcp-region.sh`,
+  `cleanup-enclave-rollout-drains.sh`) reaches it only through
+  `--set-drain-region` and `--clear-drain-region`. Nothing else in `tools/`
+  or `.github/` writes a backend service. gcloud's `update-backend` reads the
+  backend service, copies it, changes the one backend and sends the whole
+  resource back with its Update request, the fingerprint of that read
+  included (Google Cloud SDK 591.0.0,
+  `lib/surface/compute/backend_services/update_backend.py`, `Run` and
+  `_Modify`). So a writer that gets in between that read and the write makes
+  the write fail, and `set_capacity` retries from a fresh read, three
+  attempts in all. Two limits. The fingerprint is gcloud's own read, taken
+  just before the write, not the tooling's earlier one: what the tooling
+  decided from its earlier read (whether the region is drained again before
+  a clear) rests on its own second read, as step 3 has it, not on the
+  fingerprint. And a write that sends none is not protected: an operator's
+  own REST call, or any future tool that patches without one. gcloud's
+  Update was read from its source, not replayed with a stale fingerprint;
+  that such a request is refused is what the API documents and what the
+  PATCH and Terraform tests showed.
 
 ## Step 4: cutover
 
@@ -538,6 +593,9 @@ until the reviewed change that lifts it.
   that canary carries a share of traffic; under `only` it would carry all of
   a region's. A dark listener per region would give the gates a path to
   test; it touches the "one balancer" tests in this repository.
+  **Built in this repository:** one dark test listener per region
+  (`infra/gateway_lb_regional_test.tf`; "Test listeners", below). The gates
+  that use them are the gateway tooling's.
 - **Liveness answers before a VM can attest.** A new VM answers its liveness
   port before its attestation endpoint is ready. In a rollout that is
   harmless, because new VMs appear only in a region at capacity 0. A VM that
@@ -569,9 +627,9 @@ Before `mixed`, also:
 - The list under "Not verified" in step 3 is measured or seen. Four of its
   items were done on 2026-12-04: the settle time (by hand, on one backend,
   sampling handshakes with that region's own server name), the capacity
-  readback, attestation for every derived name, and the page. Open:
-  `get-health` and the backend service as the reconciler's account reads
-  them, and the stale fingerprint. The renewal can only be watched once a
+  readback, attestation for every derived name, and the page; the stale
+  fingerprint on 2026-12-05. Open: `get-health` and the backend service as
+  the reconciler's account reads them. The renewal can only be watched once a
   name resolves to the balancer, so it is owed under `mixed` (below). The standing
   probe has reported no finding since 2026-12-02, in the one to three runs
   a day that GitHub actually makes of the five-minute schedule.
@@ -641,31 +699,181 @@ is a reviewed change:
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
 
+### Test listeners
+
+`infra/gateway_lb_regional_test.tf` gives each region of
+`local.gateway_groups` the balancer's path to that region alone: a global
+address and a TCP listener on 443, both named `tr-gateway-test-<key>`, a TCP
+proxy `tr-gateway-test-tcp-proxy-<key>`, and a backend service
+`tr-gateway-test-backend-<key>` that holds that region's group and nothing
+else. The gateway tooling looks them up by these names, so they are fixed.
+
+- **Never in DNS.** No record, alias or copy names these addresses, in any
+  setting, and this root outputs none of them. They carry no customer
+  traffic. Like the balancer's own address before `mixed`, they are
+  unpublished, not unreachable.
+- **The balancer's settings.** Each backend service copies
+  `tr-gateway-backend`'s scheme, protocol, named port, health check, idle
+  timeout, draining time (0), balancing mode and utilization, and keeps no
+  connection log; each proxy writes the PROXY line. The tests in
+  `tests/test_gateway_lb_terraform.py` hold the two files together, so a
+  region tested here meets the settings it meets on the balancer. The
+  draining time matters beyond the copy: a group waits out the longest
+  draining time of the backend services that name it, so step 5's hold has
+  to read all of them, these included.
+- **Full capacity, owned by Terraform.** The rollout drains and restores a
+  region on `tr-gateway-backend` only; the tooling names that backend service
+  and no other. These backends stay at capacity 1, with no lifecycle rule and
+  no `[gateway-rollout-owns-capacity]` marker, so a drained region, whose new
+  VMs are the ones a gate tests, is still reachable here once they answer
+  `/ready`.
+- **Nothing else changes.** `quill-allow-public-tls` already admits 443 from
+  everywhere, and `tr-gateway-lb-health` admits the health checkers, whose
+  check is the balancer's. Each backend service probes its own backends, so
+  a gateway's liveness port answers more probes than before.
+- **Removing a region** plans the deletion of its four resources here, which
+  the apply's plan guard refuses: an operator's plan, as for its autoscaler.
+
+**Cost, estimated.** From GCP's public list prices (US) as of 2026-12, not a
+quote. The project already has more than five global forwarding rules, so
+each of the four new rules bills at the additional-rule rate, $0.01 an hour:
+$0.04 an hour, about $29 a month at 730 hours. A static address assigned to
+a forwarding rule is not charged; the higher rate for a reserved, unassigned
+address applies only between an address's creation and its listener's. Bytes
+through the proxies are billed per gigabyte, and test traffic comes to cents.
+
 ## Step 5: autoscaling
 
-One autoscaler per group, in Terraform: 2 to 8 VMs, 60% CPU, a 480 s
-initialization period, at most one VM removed per 10 minutes. Scale-out only
-until `only`; then scale-in too, since the balancer drains a VM before the
-group deletes it (10 minutes, then the workload's own 90 s). TDX VMs cannot be
-reserved, so a scale-out can meet a zone with none to give; the balancer
-overflows to other regions meanwhile.
+Built in `infra/gateway_autoscalers.tf`, pinned by
+`tests/test_gateway_autoscalers_terraform.py`. A merge to main applies this
+root, and an autoscaler acts as soon as it exists, so the change is not
+merged until all three of these hold:
 
-What has to be settled first:
+1. The gateway release with a readiness endpoint has rolled every region.
+2. The balancer's health check (`google_compute_health_check.gateway`) uses
+   that endpoint.
+3. The reconciler leaves out instances a group is deleting.
 
-- **Draining.** Below.
-- **Who owns an autoscaler's mode.** The tooling does, since step 3: it
-  suspends for a roll and resumes to scale-out only, or to on when the
-  setting is `only`. Terraform must then ignore the mode
-  (`autoscaling_policy[0].mode`; a list, so that can be written).
-- **Scale-in and the per-region names.** A VM the group is deleting is still
-  listed by its region's name until a pass drops it. The reconciler has to
-  leave out instances a group is deleting.
-- **Scale-out and the pass.** The second prerequisite of step 4: every
-  scale-out adds a VM that answers liveness before it can attest, and each
-  would withdraw the balancer for minutes. Built: the balancer checks
-  `/ready`, and the pass judges only HEALTHY instances (step 4).
-- **The stockout tool detaches the autoscaler.** Terraform recreates it on
-  its next apply; the run says so.
+The first two are the first way out of step 4's second prerequisite: the
+health check then passes only once a VM can attest, so a VM a scale-out adds
+takes no balancer connection before it can, and the pass judges only
+HEALTHY instances (step 4), so such a VM does not withdraw the balancer
+while it starts either. The third is for scale-in: a VM
+the group is deleting is otherwise still listed by its region's name until a
+pass drops it.
+
+What is built. One `google_compute_region_autoscaler` per entry of
+`local.gateway_groups` (`infra/gateway_lb.tf`), so the four groups
+(us-central1, us-east4, europe-west4, us-west1), each named after its group
+and targeting the group's manager. The policy: 2 to 8 VMs, 60% CPU, a 480 s
+initialization period, created in scale-out only, and at most one VM removed
+in any 10 minutes, which does nothing until the mode is on. The CPU target is
+below the backends' balancing limit (80%), so a region grows before the
+balancer spills its new connections to another region. Two is each group's
+size before the change, so creating the autoscalers resizes nothing. TDX VMs
+cannot be reserved, so a scale-out can meet a zone with none to give; the
+balancer overflows to other regions meanwhile.
+
+**Who owns the mode.** The tooling, since step 3
+(`tools/gcp-mig-autoscaler.sh` in the gateway repository): it suspends an
+autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT`, or to `ON`
+when the setting is `only`. Terraform ignores `autoscaling_policy[0].mode`
+and nothing else. It writes the mode only when it creates an autoscaler, and
+then it writes `ONLY_SCALE_OUT`: no autoscaler Terraform creates starts in
+`ON`.
+
+**What the tooling expects, and what it does not.** The tooling finds an
+autoscaler through the group: the group's own record embeds the autoscaler
+attached to it, and `update-autoscaling` and `stop-autoscaling` take the
+group's name. It reads no autoscaler name or description and needs no
+marker, so nothing here is something Terraform cannot express. The names
+follow gcloud's convention all the same. The project is the one the tooling
+defaults to.
+
+**The stockout tool detaches the autoscaler.** The next apply of this root
+creates it again, in `ONLY_SCALE_OUT`. Applies run when a change to `infra/`
+or to `sites/token-exchange/markets.json` is merged to main, or when someone
+dispatches the workflow, so that may be days later; until then the group has
+a fixed size, as every group did before this step.
+
+**Never during a gateway rollout.** Two kinds of apply must not run while a
+GCP gateway rollout runs:
+
+- An apply that creates an autoscaler: the merge of this change, or the first
+  apply after a stockout run. A rollout reads whether a group is autoscaled
+  when it starts. An autoscaler created after the rollout's suspend step is
+  not suspended for that roll, and can add a VM mid-roll that the region's
+  gates never see.
+- An apply that changes the policy. The update sends the whole policy, the
+  mode as Terraform last read it included, so a mode the tooling changed
+  between the plan and the apply is put back. This is inferred from how the
+  provider updates the resource, not observed.
+
+CI's apply enforces this. `scripts/deploy/check_gateway_autoscaler_plan.py`
+runs in `infra-apply.yml` on the saved plan, after the deletion guard and
+just before `terraform apply`. If the plan creates, updates or deletes any
+`google_compute_region_autoscaler`, it refuses the apply while either of
+these shows a rollout:
+
+- The deploy journal
+  (`gs://tr-deploy-mutex-quill-cloud-proxy/locks/trusted-router-production.json`)
+  holds a lease on the gcp gateway lane, active or blocked. It is read the
+  way a gateway gate reads it (`cloud_rollout.py lanes`), so a lease that
+  names no component counts as the gateway's. A control-plane lease does
+  not count: it touches no gateway group.
+- A run of `deploy-enclave-gcp.yml` or `relieve-mig-stockout.yml` in the
+  gateway repository is queued, waiting or in progress. A rollout takes its
+  lease only after its build, and the stockout workflow takes none, so the
+  lease alone would miss both.
+
+Each read of the journal and of the runs is tried three times, a second
+and then three seconds apart, so one transient error does not refuse the
+apply. It fails closed: if it still cannot read the journal, the repository
+or a workflow's runs, it refuses. A plan that changes no autoscaler passes
+without reading anything, so the guard is no new way for an unrelated apply
+to fail. A refusal stops the whole apply, not just the autoscaler. An apply
+that runs during a rollout therefore applies nothing while its plan still
+changes an autoscaler (after a stockout run, every plan does until one
+applies). Dispatch the workflow (operation `terraform`) again once the
+rollout has finished.
+
+**It is a timing margin, not a lock.** Nothing stops a rollout that starts
+after the runs are listed. The fast case is a re-run
+(`gh run rerun --failed`, which is how most deploy attempts run). It skips
+the build: the lease is taken about 30 s after the run starts, and the
+first suspend comes about 140 s after it starts. The guard reads the journal
+last, after the runs. So a re-run that started before that read either holds
+the lease, which refuses, or started less than about 30 s earlier. The
+autoscalers depend on no other resource, so the apply that follows changes
+them in its first batch, about 10 to 30 s in. That is at most about a minute
+after such a rollout started, against about 140 s before its first suspend,
+which then holds them as usual. Terraform walks ten resources at a time, so
+a plan with many other independent changes can delay them and shrink that
+margin. A stockout run that starts after the listing holds no lease. Its
+tool checks for an autoscaler before it resizes or deletes anything, so one
+created after the workflow's detach step makes it refuse at its next check.
+The robust option is for infra-apply to take the gcp gateway lease itself
+around an apply that changes an autoscaler. This change does not do that.
+
+What it cannot see at all:
+
+- a recovery or roll run by hand from an operator's machine;
+- an apply run locally, which this root's rule already forbids.
+
+Draining has no such guard (below).
+
+Removing a group from `local.gateway_groups` plans its autoscaler's
+deletion, which the apply's plan guard refuses, so that removal becomes an
+operator's plan, like the rest of it (step 1).
+
+**Still open after the merge:**
+
+- **Draining, before `ON`.** The tooling sets `ON` once the setting is
+  `only`, and scale-in is the first deletion with no drain before it. So
+  lifting the refusal of `only` (step 4) also waits for draining, below.
+- **A group stays grown.** In scale-out only, nothing shrinks a group: not
+  the autoscaler, and not the deploy script, which never resizes an
+  autoscaled group. A group that grows keeps its size until scale-in.
 
 ### Draining
 
@@ -716,6 +924,8 @@ computed when its roll begins. Nothing enforces that.
 
 - The balancer bills a listener and each gigabyte through the proxy. API
   traffic is small in bytes, so this is minor next to the VMs it fronts.
+  The four test listeners add about $29 a month, an estimate (step 4,
+  "Test listeners").
 - No connection logs. A connection log line of the backend service carries
   the caller's address, and the decision is privacy first: the backend
   service keeps none, sampled or not, from before the first customer
@@ -734,6 +944,10 @@ computed when its roll begins. Nothing enforces that.
   in-place update, applied in 63 s, and read back disabled, and the next plan
   was empty. Turning connection logs on again, for an incident or a
   measurement, is a reviewed change to that file with the window it is for.
+- The autoscalers can grow each group from 2 VMs to 8, so the fleet from 8
+  to 32, and in scale-out only a grown group keeps its size (step 5). Each
+  region's quota for the machine type has to cover its ceiling, or a
+  scale-out stops at the quota.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
 - A gateway that has attested once but is otherwise broken stays in the

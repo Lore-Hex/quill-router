@@ -250,6 +250,7 @@ def test_featherless_discovers_only_first_party_models(
     manifest.write_text(json.dumps({"models": []}))
     monkeypatch.setattr(featherless.CATALOG, "manifest_path", manifest)
     listing = {
+        "pagination": {"current_page": 1, "per_page": 1000, "total_items": 3, "total_pages": 1},
         "data": [
             {
                 "id": "Qwen/Qwen3.8-27B",

@@ -343,6 +343,35 @@ def test_novita_api_price_rejects_all_zero_internal_rows() -> None:
     )
 
 
+@pytest.mark.parametrize(("reason", "eligible"), [
+    ("awaiting-price", True), ("price-unavailable", True),
+    ("provider-canary-failed", False), ("operator-held", False), (None, False),
+])
+def test_novita_late_account_price_releases_only_price_held_rows(tmp_path, monkeypatch, reason, eligible):
+    model = "example/new-chat"
+    path = tmp_path / "novita.json"
+    row = {"id": model, "routable": False}
+    if reason is not None:
+        row["routable_reason"] = reason
+    path.write_text(json.dumps({"models": [row]}))
+    monkeypatch.setattr(novita, "MANIFEST_PATH", path)
+    monkeypatch.setattr(novita, "EXPECTED_MODELS", [])
+    price = ModelPrice(prompt_micro_per_m=150_000, completion_micro_per_m=500_000)
+    monkeypatch.setattr(novita, "_live_catalog", lambda: (
+        {model: {"id": model, "upstream_id": model, "status": 1}}, {model: price},
+    ))
+    monkeypatch.setattr(novita, "fetch_provider", lambda **_: ProviderPricingResult(
+        slug="novita", prices={"example/unlisted": price}, fetched_url=novita.URL, source="html",
+    ))
+    if not eligible:
+        assert model not in novita._known_manifest_model_ids(api_price_eligible_only=True)
+        return
+    result = novita.fetch()
+    novita.write_provider_manifest(result)
+    saved, = json.loads(path.read_text())["models"]
+    assert saved.get("routable", True) and saved["input_token_price_per_m"] == 150_000
+
+
 def test_novita_zero_price_trial_is_classified_without_blocking_refresh(
     tmp_path: Path,
     monkeypatch,

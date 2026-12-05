@@ -32,7 +32,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": false,
+      "routable": true,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -50,9 +50,7 @@
       },
       "input_token_price_per_m": 148500,
       "output_token_price_per_m": 420000,
-      "cached_input_token_price_per_m": 57750,
-      "missing_since": "2026-12-05",
-      "routable_reason": "delisted-upstream"
+      "cached_input_token_price_per_m": 57750
     },
     {
       "display_name": "Openai: Gpt Oss 20b",
@@ -133,7 +131,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -151,7 +149,8 @@
       },
       "input_token_price_per_m": 76000,
       "output_token_price_per_m": 228000,
-      "cached_input_token_price_per_m": 38000
+      "cached_input_token_price_per_m": 38000,
+      "routable_reason": "provider-canary-failed"
     },
     {
       "display_name": "Qwen: Qwen3 30B A3B",
@@ -200,7 +199,8 @@
       },
       "input_token_price_per_m": 95000,
       "output_token_price_per_m": 285000,
-      "cached_input_token_price_per_m": 47500
+      "cached_input_token_price_per_m": 47500,
+      "missing_since": "2026-12-05"
     },
     {
       "display_name": "Qwen: Qwen3 32B",
@@ -504,7 +504,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-05T10:06:12Z",
+  "generated_at": "2026-12-05T18:59:54Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
