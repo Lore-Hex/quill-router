@@ -295,6 +295,9 @@ PATHS = (
     "/internal/gateway/settle",
     "/internal/gateway/refund",
     "/internal/gateway/heartbeat",
+    "/internal/gateway/heartbeat?attempt=2",
+    "/v1/internal/gateway/heartbeat",
+    "/internal/gateway/heartbeat/extra",
     "/internal/gateway/authorize/extra",
     "/v1/chat/completions",
 )
@@ -2238,6 +2241,52 @@ def test_gate_does_not_let_one_owner_retry_line_excuse_two_heartbeat_503s(tmp_pa
     )
     assert result.returncode == 1
     assert "heartbeat 503s: 2, paired with an owner-retry line: 1, unpaired: 1" in result.stdout
+
+
+def test_gate_excuses_at_most_the_allowance_of_owner_retry_503s(tmp_path: Path) -> None:
+    """Three paired heartbeat 503s pass; a fourth is a storm the candidate's
+    own load may have caused, and fails at once, with no line retries."""
+    traces = [TRACE, OTHER_TRACE, THIRD_TRACE, "8e3f0c1d2b4a59687766554433221100"]
+    (tmp_path / "three").mkdir()
+    (tmp_path / "four").mkdir()
+    passed, _calls = _run_gate(
+        tmp_path / "three",
+        requests=[_heartbeat_503(trace) for trace in traces[:3]],
+        lines=[_owner_retry_line_entry(trace) for trace in traces[:3]],
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    failed, calls = _run_gate(
+        tmp_path / "four",
+        requests=[_heartbeat_503(trace) for trace in traces],
+        lines=[_owner_retry_line_entry(trace) for trace in traces],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert failed.returncode == 1
+    assert "heartbeat 503s: 4, paired with an owner-retry line: 4, unpaired: 0" in failed.stdout
+    assert "heartbeat owner-retry 503s: 4, more than the 3 a rollout may excuse" in failed.stdout
+    assert "billing-path 5xx detected" in failed.stdout
+    assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+def test_the_owner_retry_allowance_can_be_set(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": "0"},
+    )
+    assert result.returncode == 1
+    assert "more than the 0 a rollout may excuse" in result.stdout
+
+
+def test_a_503_with_no_route_is_paired_with_nothing() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    retry, _ = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    headroom, _ = _rendered_headroom_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    bare = {"timestamp": "2026-11-13T13:04:15.208934Z", "trace": f"projects/quill-cloud-proxy/traces/{TRACE}"}
+    assert pairing.request_route(bare) is None
+    assert pairing.unpaired([bare], [app_line(retry), app_line(headroom)]) == [bare]
 
 
 def test_gate_passes_with_marked_authorize_and_heartbeat_503s_together(tmp_path: Path) -> None:

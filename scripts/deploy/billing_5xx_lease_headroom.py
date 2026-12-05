@@ -27,11 +27,13 @@ and _log_credit_headroom_raced):
     INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced ... trace=<32 hex>
 
 The heartbeat route answers one 503 by design that is the fast path's state,
-never the revision's: a leased stream's heartbeat whose front door answered
+not the revision's: a leased stream's heartbeat whose front door answered
 `retry` to the send and to its resend, because the lease's owner did not
 take it (unreached, past its cutoff, or its record not acknowledged within
 the owner wait; 2026-12-05). The enclave retries it with the same bytes.
-Its mark (_log_heartbeat_owner_retry):
+At most HEARTBEAT_OWNER_RETRY_ALLOWANCE of them are excused per revision
+(TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE): more is a storm the candidate's
+own load may have caused, and fails. Its mark (_log_heartbeat_owner_retry):
 
     INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry ... trace=<32 hex>
 
@@ -56,13 +58,15 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON
   REQUESTS_JSON: gcloud logging read --format=json of the authorize and
                  heartbeat 503s
   LINES_JSON:    gcloud logging read --format=json of the app's lines
-Exits 0 when every 503 is paired, 1 when any is not (printing those), and
-2 on unreadable input.
+Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
+unreadable input, and 3 when more heartbeat 503s are paired than the
+allowance excuses (no later line can change that).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from collections import Counter
@@ -82,6 +86,10 @@ LINE_PREFIXES = {
 }
 #: The line that excuses a heartbeat 503.
 HEARTBEAT_LINE_PREFIXES = {"heartbeat owner retry": HEARTBEAT_OWNER_RETRY_LINE_PREFIX}
+#: How many paired heartbeat 503s one revision's rollout may have excused.
+#: 2026-12-01..05 saw five owner retries fleet-wide in five days, one of
+#: them during a rollout.
+HEARTBEAT_OWNER_RETRY_ALLOWANCE = 3
 #: Which lines may excuse a 503 of each route.
 KINDS_BY_ROUTE = {
     "authorize": tuple(LINE_PREFIXES),
@@ -100,8 +108,8 @@ def request_trace(entry: dict[str, Any]) -> str | None:
 
 
 def request_route(entry: dict[str, Any]) -> str | None:
-    """"authorize" or "heartbeat" by the request log's URL, or None for any
-    other URL, which no line excuses."""
+    """The route of a request log entry by its URL: authorize or heartbeat,
+    or None for any other URL (or none), which no line excuses."""
     http = entry.get("httpRequest")
     url = http.get("requestUrl") if isinstance(http, dict) else None
     match = _REQUEST_ROUTE.search(url) if isinstance(url, str) else None
@@ -185,6 +193,8 @@ def main(argv: list[str]) -> int:
     kinds = ", ".join(f"{kind}: {excused[kind]}" for kind in LINE_PREFIXES)
     print(f"authorize 503s: {authorizes}, paired with a line of the app: "
           f"{authorizes - authorizes_left} ({kinds}), unpaired: {authorizes_left}")
+    allowance = int(os.environ.get("TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE",
+                                   HEARTBEAT_OWNER_RETRY_ALLOWANCE))
     if heartbeats:
         print(f"heartbeat 503s: {len(heartbeats)}, paired with an owner-retry line: "
               f"{len(heartbeats) - len(heartbeats_left)}, unpaired: {len(heartbeats_left)}")
@@ -192,7 +202,13 @@ def main(argv: list[str]) -> int:
         http = entry.get("httpRequest") or {}
         print(f"unpaired 503: {entry.get('timestamp')} {http.get('requestUrl')} "
               f"{http.get('status')} trace={entry.get('trace') or '-'}")
-    return 1 if left else 0
+    if left:
+        return 1
+    if excused["heartbeat owner retry"] > allowance:
+        print(f"heartbeat owner-retry 503s: {excused['heartbeat owner retry']}, "
+              f"more than the {allowance} a rollout may excuse")
+        return 3
+    return 0
 
 
 if __name__ == "__main__":

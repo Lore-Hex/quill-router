@@ -855,16 +855,18 @@ def _log_heartbeat_owner_retry(authorization_id: str, *, seq: int, trace_id: str
     not yet adopted, or its record not acknowledged within the owner wait
     (2026-12-05: a settle-log acknowledgement of about 1.3 s, past the resend
     too, rolled a healthy control-plane revision back). That is the owner's
-    state, never the request's: an owner refuses a heartbeat it cannot take
-    as `rejected`, a 409. The enclave retries the 503 with the same bytes,
-    which the owner takes as a replay.
+    state, not the request's content: an owner refuses a heartbeat whose
+    content it cannot take as `rejected` or `stale`, a 409, before it can
+    answer `retry`. A `retry` with no resend is not marked. The enclave
+    retries the 503 with the same bytes, which the owner takes as a replay.
 
     The answer is the route's 503 with Retry-After, unchanged, and the
     request log records only status and URL, so this line is what tells it
     from the heartbeat 503s a revision can cause itself (no front door
-    client, no front door answering in the budget, a basis that failed, the
-    kill switch): the billing 5xx deploy gate pairs it with the request log
-    by trace_id (scripts/deploy/billing_5xx_lease_headroom.py). Its prefix,
+    client, no front door answering in the budget, a budget too short for
+    the resend, a basis that failed, the kill switch): the billing 5xx
+    deploy gate pairs it with the request log by trace_id, and excuses at
+    most a few per rollout (scripts/deploy/billing_5xx_lease_headroom.py). Its prefix,
     "INFO <logger> billing.heartbeat_owner_retry ", and "trace=<id>" are
     read there, so a change to either is a change to the gate. It carries no
     key, amount or model."""

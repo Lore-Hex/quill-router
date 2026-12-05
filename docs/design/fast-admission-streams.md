@@ -295,7 +295,7 @@ reasons from its closed set.
 | accepted | `deadline_passed` | 409 `already_terminal` (§11 item 4) |
 | accepted | `rejected` | 409 `out_of_cohort`, logged as `fastpath.heartbeat_divergence` |
 | accepted | `invalid` | 409 `out_of_cohort`, logged and alerted: the envelope's seal failed |
-| accepted | `retry` twice (below), or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers; a `retry` twice is marked `billing.heartbeat_owner_retry ... trace=<id>`, which the billing 5xx deploy gate pairs with the 503 and excuses (2026-12-05); no answer is unmarked and counts |
+| accepted | `retry` twice (below), or no answer in the budget | 503 `Retry-After: 1`, as the kill switch answers; a `retry` to the send and to its resend is marked `billing.heartbeat_owner_retry ... trace=<id>`, which the billing 5xx deploy gate pairs with the 503 and excuses, at most three per rollout (2026-12-05); a `retry` with no resend, or no answer, is unmarked and counts |
 
 A `retry` is sent once more, the same bytes, within what remains of the
 same budget (§4.7), no sooner than 0.25 s after the first send and not with

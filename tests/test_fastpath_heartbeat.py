@@ -350,15 +350,36 @@ def test_an_owner_retry_503_is_marked_under_its_trace(
     """Both sends answered `retry`: the 503 carries the mark the billing 5xx
     deploy gate pairs with its request log entry (2026-12-05)."""
     _db, private, boot = _store(leased=True)
-    _use(monkeypatch, _client(_Door(RETRY)))
+    door = _Door(RETRY)
+    _use(monkeypatch, _client(door))
     with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
         HTTPException
     ) as raised:
         _beat_traced(private, boot, _raw())
     assert raised.value.status_code == 503 and raised.value.headers == {"Retry-After": "1"}
+    door_sends = len(door.seen)
+    assert door_sends == 2
     (mark,) = [record for record in caplog.records if OWNER_RETRY_MARK in record.getMessage()]
     assert mark.levelname == "INFO" and mark.name == "trusted_router.routes.internal.gateway"
     assert mark.getMessage() == f"{OWNER_RETRY_MARK} authorization_id={AUTH_ID} seq=1 trace={TRACE}"
+
+
+def test_a_retry_with_no_resend_writes_no_mark(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A budget too short for the resend (a revision's own setting can make
+    it so) answers 503 after one `retry`: not the owner's proven state, so
+    it stays unmarked and the gate counts it."""
+    _db, private, boot = _store(leased=True)
+    door = _Door(RETRY)
+    _use(monkeypatch, _client(door, timeout=0.3))
+    with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
+        HTTPException
+    ) as raised:
+        _beat_traced(private, boot, _raw())
+    assert raised.value.status_code == 503
+    assert len(door.seen) == 1
+    assert OWNER_RETRY_MARK not in caplog.text
 
 
 def test_a_retry_then_an_accepted_resend_writes_no_mark(
@@ -413,6 +434,8 @@ def test_forward_sets_owner_retry_only_for_a_front_doors_retry() -> None:
         "running": 1, "selected_endpoint_id": "anthropic/test",
     }
     assert fh.forward(_client(_Door(RETRY)), authorization, **kwargs).owner_retry is True
+    # One `retry` and no resend, the budget too short for it: not marked.
+    assert fh.forward(_client(_Door(RETRY), timeout=0.3), authorization, **kwargs).owner_retry is False
     assert fh.forward(_client(_Door(ACCEPT)), authorization, **kwargs).owner_retry is False
     assert fh.forward(_client(_Door({"Status": "stale"})), authorization, **kwargs).owner_retry is False
     assert fh.forward(_client(_Door({"Status": "busy"})), authorization, **kwargs).owner_retry is False

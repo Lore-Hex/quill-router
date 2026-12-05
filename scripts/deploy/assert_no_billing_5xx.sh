@@ -22,9 +22,11 @@
 # its record not acknowledged within the owner wait). That is the fast
 # path's state, not the candidate's, and the enclave retries it; on
 # 2026-12-05 one rolled a healthy revision back. It is paired, by trace,
-# with billing.heartbeat_owner_retry, and only with that line. The other
-# heartbeat 503s (no front door client, no front door answering, a basis
-# that failed, the kill switch) are unmarked and count.
+# with billing.heartbeat_owner_retry, and only with that line, and at most
+# TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per revision. The
+# other heartbeat 503s (no front door client, no front door answering, a
+# budget too short for the resend, a basis that failed, the kill switch)
+# are unmarked and count.
 #
 # Every other 5xx fails at once, and a designed-shape 503 with no line fails
 # after the line has had time to arrive.
