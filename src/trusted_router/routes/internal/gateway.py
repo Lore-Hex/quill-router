@@ -5439,13 +5439,18 @@ def _settle_gateway_authorization(
                 throughput=(body.output_count - 1) / (body.elapsed_seconds - body.first_token_seconds),
             )
         # Only a successful, committed selected route can refresh affinity.
-        # Implicit sessions need an observed, discounted cache hit.
+        # Implicit sessions need observed cache use (a read, or a write that
+        # the next turn can read) on a route that discounts cache reads. A
+        # write turn must pin too: otherwise turn two can land on another
+        # provider and pay the cache write again.
         discounted_cache = any(
             tier.prompt_cached_price_microdollars_per_million_tokens is not None
             and tier.prompt_cached_price_microdollars_per_million_tokens < tier.prompt_price_microdollars_per_million_tokens
             for tier in selected_endpoint.price_tiers
         )
-        if body.cache_affinity_key and (body.cache_affinity_explicit or (cache_read > 0 and discounted_cache)):
+        if body.cache_affinity_key and (
+            body.cache_affinity_explicit or ((cache_read > 0 or cache_creation > 0) and discounted_cache)
+        ):
             ROUTING_STATE.remember(
                 (authorization.key_hash, authorization.requested_model_id or authorization.model_id,
                  authorization.region or "", body.cache_affinity_key),
