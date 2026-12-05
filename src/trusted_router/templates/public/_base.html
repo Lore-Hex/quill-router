@@ -68,8 +68,9 @@
     {% else %}
     {# Inner pages: a short header as tall as its text. Brand-kit icon by page
        family, the page sentence (phones show the shorter one when the page has
-       it; the full sentence stays in the page), the two hero buttons, then the
-       top two rows of the Band. page_headers.py holds the icons and short lines. #}
+       it; the full sentence stays in the page), the free-tokens line, then the
+       top two rows of the Band. No buttons: the header Sign up is the page's
+       one sign-up action. page_headers.py holds the icons and short lines. #}
     {% set header_url = canonical_url|default(site_url, true) %}
     {% set short_line %}{% block header_short scoped %}{{ page_header_short_line(header_url) or "" }}{% endblock %}{% endset %}
     {% set short_line = short_line|trim %}
@@ -83,13 +84,6 @@
         <p class="lead"><span class="lead-full">{{ description }}</span><span class="lead-short">{{ short_line }}</span></p>
         {% else %}
         <p class="lead">{{ description }}</p>
-        {% endif %}
-        {# Guide pages have no header buttons: their sign-up is the closing band. #}
-        {% if not guide_page %}
-        <div class="hero-actions">
-          <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
-          <a class="btn" href="https://trust.trustedrouter.com">Verify gateway</a>
-        </div>
         {% endif %}
         {# Legal, careers and error pages empty this block: no offer line there. #}
         {% block hero_free_note %}{% if not guide_page %}<p class="hero-free-note">{{ free_tokens_line() }}</p>{% endif %}{% endblock %}
