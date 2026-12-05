@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-05T14:28:26Z",
+  "generated_at": "2026-12-05T17:26:11Z",
   "price_scale": "microdollars_per_million",
   "model_count": 27,
   "models": [
@@ -467,7 +467,7 @@
       ],
       "input_token_price_per_m": 1850000,
       "output_token_price_per_m": 9500000,
-      "cached_input_token_price_per_m": 185000
+      "cached_input_token_price_per_m": 140045
     },
     {
       "display_name": "Nemotron-3-Nano-Omni-30B",
@@ -762,7 +762,7 @@
       ],
       "input_token_price_per_m": 850000,
       "output_token_price_per_m": 2650000,
-      "cached_input_token_price_per_m": 85000
+      "cached_input_token_price_per_m": 30005
     },
     {
       "display_name": "zai-org/GLM-5.2-TEE-H200",
