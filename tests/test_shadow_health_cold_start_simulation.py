@@ -234,15 +234,14 @@ def test_injected_observation_ordering_fault(caplog, warm):
 # A stop after the last slot ended is discarded whatever the probes saw, since
 # owners may have ticked in the next slot.
 #
-# The budget is small because the healthy path is tight: the winning
-# observation must land within 250 ms of the boundary, but it waits behind
-# seven fake RPCs serialized on the database lock (a follower read, three
-# startup runtime-stop reads, the claim read and commit, another follower
-# read). That is about 155 ms after the boundary without timer slack and 190
-# to 215 ms on macOS; a 100 ms stall there fails a correct run. The budget
-# covers the whole window, not just its start: the winner's cycle must finish
-# within 500 ms of its admission, and its publish commit ends about 400 ms
-# after the boundary.
+# The budget sits well inside the healthy margin. The winning observation
+# must be stamped within 250 ms of the boundary, after the winner's own claim
+# read and its claim transaction (a read and a commit): about 90 ms after the
+# boundary on macOS, where every sleep wakes about 5 ms late. Other owners'
+# snapshot reads run alongside it (see RealDatabase). The budget covers the
+# whole window, not just its start: the winner's cycle must finish within
+# 500 ms of its admission, and its publish commit ends about 285 ms after the
+# boundary.
 STALL_ATTEMPTS = 3
 STALL_PROBE_SECONDS = .01
 STALL_LATE_SECONDS = .01
@@ -258,6 +257,7 @@ class StallProbe:
 
     def __init__(self):
         self.wakes = {"loop": [], "thread": []}  # (monotonic wake time, seconds late)
+        self.since = float("-inf")
         self.done = threading.Event()
         self.task = asyncio.create_task(self.watch_loop())
         self.thread = threading.Thread(target=self.watch_thread, daemon=True)
@@ -277,17 +277,37 @@ class StallProbe:
             woke = time.monotonic()
             self.wakes["thread"].append((woke, woke-before-STALL_PROBE_SECONDS))
 
+    async def sleep_until(self, boundary):
+        """Sleep until the wall-clock ``boundary``; only wakes from then on count.
+
+        The run's boundary wait goes through here, so the instant the summary
+        counts from is the one the run actually waited for. asyncio times the
+        sleep on the monotonic clock, and while NTP slews the wall clock it can
+        end a few milliseconds before the wall-clock boundary, starting the
+        owners in the previous slot; so wait out any remainder, but never more
+        than 50 ms past the boundary on the monotonic clock, so a wall clock
+        stepped back cannot stretch the wait.
+        """
+        self.since = time.monotonic()+boundary-time.time()
+        while (left := min(boundary-time.time(), self.since+.05-time.monotonic())) > 0:
+            await asyncio.sleep(left)
+
     async def stop(self):
         self.done.set()
         await self.task  # Its last wake still counts.
         self.thread.join()
 
+    def summary(self, **kwargs):
+        return stall_summary(self.wakes, since=self.since, **kwargs)
 
-def stall_summary(wakes, *, since=float("-inf"), overran=False, start_late=0., stop_late=0.):
+
+def stall_summary(wakes, *, since, overran=False, start_late=0., stop_late=0.):
     """Why the host stalled an attempt; no reasons means it did not (see above).
 
     Only wakes at or after ``since``, the slot boundary, count: a stall that
-    spans the boundary wakes after it.
+    spans the boundary wakes after it. ``since`` has no default, so a run
+    cannot summarize its probe without saying where to count from; the real
+    run uses StallProbe.summary, which counts from the boundary it waited for.
     """
     late = {name: [lag for woke, lag in samples if woke >= since] for name, samples in wakes.items()}
     lost = {name: round(sum(lag for lag in lags if lag > STALL_LATE_SECONDS), 3)
@@ -315,7 +335,7 @@ async def test_real_threads_asyncio_owner_smoke(caplog):
 def canned_attempt(attempt, *, loop=0., thread=0., overran=False, fails=False):
     """An attempt result with these probe losses, classified by stall_summary, in no real time."""
     wakes = {"loop": [(1., loop)], "thread": [(1., thread)]}
-    return SimpleNamespace(result=dict(attempt=attempt, stall=stall_summary(wakes, overran=overran)),
+    return SimpleNamespace(result=dict(attempt=attempt, stall=stall_summary(wakes, since=float("-inf"), overran=overran)),
                            fails=fails)
 
 
@@ -381,7 +401,7 @@ async def test_stall_probe_tells_a_host_stall_from_a_blocked_loop():
         block()
         await asyncio.sleep(.03)
         await watch.stop()
-        return stall_summary(watch.wakes)
+        return watch.summary()
 
     held = await probe(lambda: libc.usleep(150_000))
     assert held["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
@@ -392,6 +412,37 @@ async def test_stall_probe_tells_a_host_stall_from_a_blocked_loop():
     assert blocked["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
     assert blocked["lost_seconds"]["thread"] <= STALL_BUDGET_SECONDS
     assert not blocked["reasons"] and blocked["loop_only"]
+
+
+@pytest.mark.asyncio
+async def test_stall_probe_counts_only_wakes_from_the_boundary_on():
+    """Canned wakes: one before the boundary is dropped; one at it, or spanning it, counts in full.
+
+    A wake that spans the boundary began its sleep before it and woke after it,
+    so a host stall across the boundary is counted, not lost.
+    """
+    since = 100.
+    spanning = (since+.12, .2)  # Its sleep began at since-.09.
+    summary = stall_summary({"loop": [(since-.05, .3), (since, .02), spanning],
+                             "thread": [(since-.001, .3), spanning, (since+.2, .002)]}, since=since)
+    assert summary["lost_seconds"] == {"loop": .22, "thread": .2}
+    assert summary["reasons"] == ["thread_probe_lost_0.2s"] and summary["max_wake_late_seconds"] == .2
+
+    # The run's boundary wait sets the instant counted from, so a run cannot
+    # count from anywhere else. Canned wakes replace the stopped probe's own.
+    # A loop blocked across the boundary, as a stall would, must not move it:
+    # counting from the late wake instead would drop the stall's long wake.
+    watch = StallProbe()
+    await watch.stop()
+    before = time.monotonic()
+    boundary = time.time()+.02
+    after = time.monotonic()
+    asyncio.get_running_loop().call_later(.01, time.sleep, .1)
+    await watch.sleep_until(boundary)
+    assert time.monotonic() > after+.1
+    assert before+.018 <= watch.since <= after+.022
+    watch.wakes = {"loop": [(watch.since-.05, .3)], "thread": [(watch.since-.05, .3), (watch.since+.12, .2)]}
+    assert watch.summary()["lost_seconds"] == {"loop": 0, "thread": .2}
 
 
 async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, stall=None):
@@ -430,6 +481,9 @@ async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, 
 async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
     """Real time/delivery, with a serializable fake DB; no Spanner-lock claim.
 
+    Read-write transactions are serialized; snapshot reads run alongside them,
+    as in Spanner (see RealDatabase).
+
     Two-second slots are hard-coded in the contracts and cadence, so do not
     shorten them by patching constants. Only storage transport and evidence
     persistence are fake; Service.run/submit/publish/reply/accept are real.
@@ -459,13 +513,27 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
     class SerialLock:
         @staticmethod
         def acquire(tx, mode):
-            pass  # The database mutex encloses the whole transaction/snapshot.
+            pass  # The database mutex encloses the whole transaction.
 
         @staticmethod
         def release(tx):
             pass
 
     class RealDatabase(Database):
+        """Read-write transactions run one at a time; snapshot reads take no lock.
+
+        That is what Spanner does with a read-only snapshot: it takes no locks,
+        so it neither waits for read-write transactions nor holds them up, and
+        the fake's own Database.snapshot takes none either. Serializing
+        snapshots behind the mutex put every owner's startup runtime-stop read
+        and the followers' claim reads in front of the winner's claim and
+        observation, which Spanner would serve alongside them. Transactions stay
+        serialized, standing in for the row locks they contend on. A snapshot
+        reader only gets one row from the dict and appends to lists, and a
+        commit applies its rows in one dict update, so a read sees a commit
+        whole or not at all.
+        """
+
         def __init__(self):
             super().__init__(RealClock(), storage)
             self.mutex = threading.RLock()
@@ -476,9 +544,8 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
 
         @contextmanager
         def snapshot(self, *, min_read_timestamp=None):
-            with self.mutex:
-                self.worker_threads.add(threading.get_ident())
-                yield Reader(self, min_read_timestamp=min_read_timestamp)
+            self.worker_threads.add(threading.get_ident())
+            yield Reader(self, min_read_timestamp=min_read_timestamp)
 
         def run_in_transaction(self, callback, **options):
             with self.mutex:
@@ -522,9 +589,8 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
                     candidate += 1
                     svc.journal.boot = f"realtime-{index}-{candidate}"
         # Probe from before the boundary, so a stall spanning it is seen.
-        boundary_mono = time.monotonic()+first_slot*2-time.time()
         probe = StallProbe()
-        await asyncio.sleep(first_slot*2-time.time())
+        await probe.sleep_until(first_slot*2)
         started = time.monotonic()
         if stall is not None:
             stall(attempt, asyncio.get_running_loop())
@@ -556,7 +622,7 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         outcomes={name: sum(t["outcome"] == name for t in traces)
                   for name in ("published", "lost_claim", "failed", "missed")},
         invalid_publisher_reply_releases=len(releases), diagnostics=diagnostics,
-        stall=stall_summary(probe.wakes, since=boundary_mono, overran=stopped_at >= (first_slot+slots)*2,
+        stall=probe.summary(overran=stopped_at >= (first_slot+slots)*2,
                             start_late=start_late, stop_late=stopped_at-stop_at))
     return SimpleNamespace(result=result, traces=traces, db=db, services=services, deliveries=deliveries,
         publisher=publisher, first_slot=first_slot, slots=slots, releases=releases, diagnostics=diagnostics)
