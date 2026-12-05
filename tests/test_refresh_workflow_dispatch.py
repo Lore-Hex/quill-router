@@ -4,6 +4,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -167,6 +168,21 @@ def remove_publication_guard(script: str, guard: str) -> str:
         # Let the reproduction's time cost the round's poll budget nothing.
         before = "ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))"
         after = ":"
+    elif guard == "reproduce_tree_left":
+        # Leave the tree as the reproduction left it.
+        before, after = 'git reset -q --hard "${SNAPSHOT_SHA}" || return 1', ":"
+    elif guard == "reproduce_tree_unchecked":
+        # Trust the reset to have put the snapshot back.
+        before = '[ -n "$(git status --porcelain --untracked-files=no)" ]; then'
+        after = "false; then"
+    elif guard == "round_deadline_from_publication":
+        # Count the round deadline from publication, as before REFRESH_STARTED_AT.
+        before = "ROUND_START_DEADLINE=$(( REFRESH_STARTED_AT + 156 * 60 ))"
+        after = "ROUND_START_DEADLINE=$(( $(date +%s) + 150 * 60 ))"
+    elif guard == "no_ci_wait_deadline":
+        # Wait out every round's 480 polls whatever the time.
+        before = 'if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then'
+        after = "if false; then"
     else:
         raise AssertionError(f"Unknown mutation: {guard}")
     assert script.count(before) == 1, f"Mutation target missing or ambiguous: {guard}"
@@ -249,6 +265,9 @@ class PublicationRepo:
         poll_move: tuple[int, str] | None = None,
         reproduce: str | None = None,
         reproduce_seconds: int = 0,
+        reproduce_leaves_published: bool = False,
+        reset_fault: str | None = None,
+        started_minutes_ago: int | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if changed:
             snapshot = self.clone / "src/trusted_router/data/openrouter_snapshot.json"
@@ -274,6 +293,14 @@ class PublicationRepo:
             scenario["reproduce"] = reproduce
         if reproduce_seconds:
             scenario["reproduce_seconds"] = reproduce_seconds
+        if reproduce_leaves_published:
+            scenario["reproduce_leaves_published"] = True
+        if reset_fault is not None:
+            scenario["reset_fault"] = reset_fault
+        env = dict(self.env)
+        if started_minutes_ago is not None:
+            # The Load step's record of when the refresh began.
+            env["REFRESH_STARTED_AT"] = str(int(time.time()) - started_minutes_ago * 60)
         if move_main:
             peer = self.root / "peer"
             self.git("clone", "-q", str(self.root / "origin.git"), str(peer))
@@ -313,7 +340,8 @@ class PublicationRepo:
         (self.root / "scenario.json").write_text(json.dumps(scenario))
         script = remove_publication_guard(self.script, mutation) if mutation else self.script
         # Relocate only the workflow's fixed scratch paths. Gate logic and all
-        # polling iterations run verbatim; fake sleep removes the delay.
+        # polling iterations run verbatim; the fake sleep moves the fake
+        # clock on instead of waiting.
         for name in ("spike-summary.txt", "refresh-summary.txt", "commit-msg.txt", "refresh-inputs.txt"):
             script = script.replace(
                 f"/tmp/{name}", shlex.quote(str(self.root / name)),  # noqa: S108 -- relocate workflow paths
@@ -322,7 +350,7 @@ class PublicationRepo:
         script_path.write_text(script)
         result = subprocess.run(  # noqa: S603 -- real workflow, local git and fake gh only
             [str(self.root / "bin/bash"), "--noprofile", "--norc", str(script_path)],
-            cwd=self.clone, env=self.env, capture_output=True, text=True, timeout=60,
+            cwd=self.clone, env=env, capture_output=True, text=True, timeout=60,
         )
         # Every exit path must leave only main on the remote, including the
         # no-change path (which must not create a temporary branch at all).
@@ -364,16 +392,14 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
             (bin_dir / name).symlink_to(executable)
     # An allowlisted PATH prevents accidentally calling a real gh or another
     # network client if the workflow changes. Git only permits local transports.
-    # Date runs on a clock the fake uv can move on (refresh_publish_date.sh).
-    for name in ("gh", "git", "uv", "date"):
+    # Date runs on a fake clock that sleep and the fake uv move on instead of
+    # waiting (refresh_publish_date.sh, refresh_publish_sleep.sh).
+    for name in ("gh", "git", "uv", "date", "sleep"):
         path = bin_dir / name
         fixture = (ROOT / f"tests/fixtures/refresh_publish_{name}.sh").read_text()
         path.write_text(f"#!{commands['bash']}\n" + fixture.split("\n", 1)[1])
         path.chmod(0o700)
     shutil.copyfile(ROOT / "tests/fixtures/refresh_publish_events.sh", tmp_path / "record-event.sh")
-    sleep = bin_dir / "sleep"
-    sleep.write_text(f"#!{(bin_dir / 'bash').resolve()}\nexit 0\n")
-    sleep.chmod(0o700)
     empty = tmp_path / "empty"
     empty.mkdir()
     env = {
@@ -744,6 +770,107 @@ def test_a_carried_snapshot_is_reproduced_on_its_own_tree(
     else:
         assert "reproduce ran on a tree other than" in result.stderr
         assert len(reruns(publication_repo)) == 1
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_tree_left"])
+def test_a_reproduction_stopped_by_its_timeout_leaves_the_snapshot_tree(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # timeout(1) stopped the reproduction inside its control run (SIGTERM,
+    # then SIGKILL), with the published files in the tree and the index. The
+    # step puts the snapshot back after any exit and reruns the failed jobs.
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="timeout",
+                                  reproduce_leaves_published=True, mutation=mutation)
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    left = publication_repo.git("status", "--porcelain", "--untracked-files=no")
+    assert publication_repo.git("rev-parse", "HEAD") == publication_repo.dispatched_sha
+    assert (left == "") is (mutation is None), left
+
+
+@pytest.mark.parametrize("fault, mutation", [("noop", None), ("fails", None), ("noop", "reproduce_tree_unchecked")])
+def test_a_reproduction_whose_tree_cannot_be_put_back_answers_no(
+    publication_repo: PublicationRepo, fault: str, mutation: str | None,
+) -> None:
+    # The reproduction says reproduced, but the snapshot's tree could not be
+    # put back after it (the reset failed, or exited 0 having done nothing):
+    # that answers no, and the failed jobs are rerun as before.
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="fails",
+                                  reproduce_leaves_published=True, reset_fault=fault, mutation=mutation)
+    if mutation is None:
+        assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+        assert fault != "noop" or f"the working tree is not exactly {publication_repo.dispatched_sha}" in result.stdout
+    else:
+        # Trusting the reset, a tree that is not the snapshot's skips the rerun.
+        assert_snapshot_withheld(publication_repo, result)
+        assert reruns(publication_repo) == []
+
+
+@pytest.mark.parametrize("started, mutation, rounds", [
+    (150, None, 2),  # minute 150 of the refresh: a second round still starts
+    (157, None, 1),  # minute 157: no time remains for another exact-SHA CI run
+    (157, "round_deadline_from_publication", 2),  # counted from publication, as before
+])
+def test_a_round_starts_only_until_minute_156_of_the_refresh(
+    publication_repo: PublicationRepo, started: int, mutation: str | None, rounds: int,
+) -> None:
+    # The minutes before publication (quarantine re-checks among them) come
+    # out of the round deadline instead of pushing it out. Round 1 is
+    # superseded after four polls (a minute on the fake clock).
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, run_states=SLOW_RUN,
+                                  parser_change=True, started_minutes_ago=started, mutation=mutation)
+    if rounds == 2:
+        assert_snapshot_published(publication_repo, result, rounds=2)
+    else:
+        assert_snapshot_withheld(publication_repo, result, rounds=1)
+        assert "main advanced and no time remains for another exact-SHA CI run" in result.stdout
+
+
+# A run that passes at its tenth poll, 2.25 minutes on the fake clock.
+PASSES_AT_POLL_10 = [("in_progress", None)] * 9 + [("completed", "success")]
+
+
+@pytest.mark.parametrize("started, mutation, published", [
+    (207, None, True),  # its tenth poll comes before minute 210
+    (209, None, False),  # minute 210 comes at its fifth poll: the wait stops
+    (209, "no_ci_wait_deadline", True),  # waited out regardless
+])
+def test_a_round_waits_for_ci_only_until_minute_210_of_the_refresh(
+    publication_repo: PublicationRepo, started: int, mutation: str | None, published: bool,
+) -> None:
+    result = publication_repo.run(run_states=PASSES_AT_POLL_10, started_minutes_ago=started, mutation=mutation)
+    polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
+    if published:
+        assert_snapshot_published(publication_repo, result)
+        assert len(polls) == 10
+    else:
+        assert_snapshot_withheld(publication_repo, result)
+        assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
+        assert len(polls) == 4
+        assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+
+
+def test_the_publication_time_limits_fit_the_job_timeout() -> None:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-prices.yml").read_text())
+    job = workflow["jobs"]["refresh"]
+    steps = {step.get("name"): step for step in job["steps"]}
+    script = steps["Commit, verify, and push if changed"]["run"]
+
+    def minutes(name: str) -> int:
+        match = re.search(rf"{name}=\$\(\( REFRESH_STARTED_AT \+ (\d+) \* 60 \)\)", script)
+        assert match is not None, name
+        return int(match[1])
+
+    found = re.search(r"timeout -k (\d+) (\d+) uv run python -m scripts\.pricing\.quarantine reproduce", script)
+    assert found is not None
+    reproduce = (int(found[1]) + int(found[2])) / 60
+    after = max(steps["Wait for the accepted snapshot's own CI run"]["timeout-minutes"],
+                steps["Quarantine providers that failed snapshot CI"]["timeout-minutes"])
+    # Minutes before the Load step, of polls between deadline checks, of
+    # pushes and acceptance tries, and of the steps after these.
+    before_load, between_checks, pushes, later = 5, 2, 12, 5
+    worst = before_load + minutes("CI_WAIT_DEADLINE") + reproduce + between_checks + pushes + after + later
+    assert minutes("ROUND_START_DEADLINE") < minutes("CI_WAIT_DEADLINE")
+    assert worst <= job["timeout-minutes"] == 360
 
 
 def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRepo) -> None:

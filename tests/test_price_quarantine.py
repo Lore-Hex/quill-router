@@ -6,7 +6,10 @@ import contextlib
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -100,7 +103,14 @@ def test_a_lift_ends_the_entry_for_the_rest_of_the_run_and_only_that_entry(
     record = tmp_path / "lifted.json"
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
     monkeypatch.delenv("TR_PRICE_QUARANTINE_LIFTED", raising=False)
-    quarantine.lift([lifted])  # no record named: nothing changes
+    quarantine.lift([])  # nothing to record
+    # No record named: the lift cannot be recorded, says so, and changes nothing.
+    with pytest.raises(OSError, match="TR_PRICE_QUARANTINE_LIFTED"):
+        quarantine.lift([lifted])
+    assert quarantine.quarantined_providers(NOW) == {"gmi": "r", "nscale": "r"}
+    monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(tmp_path / "missing" / "lifted.json"))
+    with pytest.raises(OSError):
+        quarantine.lift([lifted])
     assert quarantine.quarantined_providers(NOW) == {"gmi": "r", "nscale": "r"}
     monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(record))
     # Another entry for the same provider (a newer quarantine) is not this one.
@@ -364,7 +374,7 @@ def test_a_flake_that_failed_ci_and_the_reproduction_then_passes_quarantines_not
     assert refresh.main([]) == 0
     runs: list[list[str]] = []
 
-    def flaky(tests: list[str], _timeout: float = 0) -> subprocess.CompletedProcess[str]:
+    def flaky(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun:
         runs.append(tests)
         return FAILED_AGAIN if len(runs) == 1 else PASSED_AGAIN
 
@@ -413,24 +423,30 @@ def test_diagnose_cli_writes_no_state_without_a_clean_attribution(
 def test_probes_run_without_the_refresh_jobs_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: dict[str, Any] = {}
 
-    def fake_run(command: list[str], **kwargs: Any) -> Any:
+    def fake_run_group(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.update(kwargs, command=command)
-        return type("Done", (), {"returncode": 1})()
+        # The probe's pytest writes its junit report where it was told to.
+        report = next(arg.removeprefix("--junitxml=") for arg in command if arg.startswith("--junitxml="))
+        Path(report).write_text('<testsuites><testsuite><testcase classname="tests.x" name="t">'
+                                '<failure message="boom"/></testcase></testsuite></testsuites>')
+        # A test can print anything; the report, not the output, is read.
+        return subprocess.CompletedProcess(command, 1, "PASSED tests/x.py::t\n", "")
 
     monkeypatch.setenv("TOGETHER_API_KEY", "secret-value")
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
-    monkeypatch.setattr(quarantine.subprocess, "run", fake_run)
+    monkeypatch.setattr(quarantine, "_run_group", fake_run_group)
+    assert quarantine._pytest(["tests/x.py::t"]) == quarantine.ProbeRun(1, {"tests/x.py::t": "failed"})
     assert quarantine._run_tests(["tests/x.py::t"]) is True
     assert "TOGETHER_API_KEY" not in seen["env"] and "GITHUB_ACTIONS" not in seen["env"]
     assert seen["env"]["TR_STORAGE_BACKEND"] == "memory"
     # Not the job's home: its gcloud login and credential files stay out of reach.
-    import os
     assert seen["env"]["HOME"] != os.environ.get("HOME")
     assert seen["env"]["CLOUDSDK_CONFIG"].startswith(seen["env"]["HOME"])
     assert seen["command"][-2:] == ["--", "tests/x.py::t"]
     assert quarantine.PROBE_MARKERS in seen["command"]
-    # Every test's outcome in the summary, which tests_fail and tests_pass read.
-    assert "-rA" in seen["command"] and seen["timeout"] == quarantine.PROBE_TIMEOUT_SECONDS
+    # Outcomes from the run's own junit report, with no configured prefix.
+    assert "--junit-prefix=" in seen["command"] and seen["timeout"] == quarantine.PROBE_TIMEOUT_SECONDS
+    assert not Path(seen["env"]["HOME"]).exists()  # the report went with the probe's home
 
 
 def test_prune_and_active_cli_keep_only_unexpired_entries(
@@ -450,32 +466,38 @@ def test_prune_and_active_cli_keep_only_unexpired_entries(
 
 # --- reproducing a snapshot CI failure before rerunning it --------------------
 
-def completed(returncode: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
-    return subprocess.CompletedProcess(["uv"], returncode, stdout, "")
+def completed(returncode: int, outcomes: dict[str, str] | None = None) -> quarantine.ProbeRun:
+    """A probe's answer: pytest's exit status and its junit outcomes."""
+    return quarantine.ProbeRun(returncode, dict(outcomes or {}))
 
 
-def passed(tests: list[str]) -> subprocess.CompletedProcess[str]:
-    """pytest -rA's answer when every one of TESTS passed."""
-    return completed(0, "".join(f"PASSED {test}\n" for test in tests) + f"{len(tests)} passed in 1.0s\n")
+def passed(tests: list[str]) -> quarantine.ProbeRun:
+    """The answer when every one of TESTS passed."""
+    return completed(0, dict.fromkeys(tests, "passed"))
 
 
-FAILED_AGAIN = completed(1, "F\nFAILED tests/a.py::t - AssertionError: 112 >= 120\n1 failed in 3.1s\n")
+FAILED_AGAIN = completed(1, {"tests/a.py::t": "failed"})
 PASSED_AGAIN = passed(["tests/a.py::t"])
+
+
+def ran(returncode: int, stdout: str = "") -> subprocess.CompletedProcess[str]:
+    """A finished gh or git command."""
+    return subprocess.CompletedProcess([], returncode, stdout, "")
 
 
 @pytest.mark.parametrize("result, verdict", [
     (FAILED_AGAIN, True),
-    (completed(0, "1 passed"), False),
+    (completed(0, {"tests/a.py::t": "passed"}), False),
     (None, None),  # timed out
-    (completed(1, "FAILED tests/other.py::t - boom"), None),  # not one of these tests
-    (completed(1, "ERROR tests/a.py::t - fixture 'db' not found"), None),  # this machine's setup
-    (completed(1, ""), None),  # exit 1 naming no test (uv itself, say)
-    (completed(2, "FAILED tests/a.py::t - boom"), None),  # interrupted: a collection error
-    (completed(4, ""), None),  # usage error: the node ID no longer exists
-    (completed(5, ""), None),  # no test collected
+    (completed(1, {"tests/other.py::t": "failed"}), None),  # not one of these tests
+    (completed(1, {"tests/a.py::t": "error"}), None),  # this machine's setup
+    (completed(1), None),  # exit 1 with no outcome for it (uv itself, say)
+    (completed(2, {"tests/a.py::t": "failed"}), None),  # interrupted: a collection error
+    (completed(4), None),  # usage error: the node ID no longer exists
+    (completed(5), None),  # no test collected
 ])
 def test_only_a_reported_failure_of_these_tests_counts_as_failing_again(
-    result: subprocess.CompletedProcess[str] | None, verdict: bool | None,
+    result: quarantine.ProbeRun | None, verdict: bool | None,
 ) -> None:
     assert quarantine.tests_fail(["tests/a.py::t"], lambda _tests, _timeout: result) is verdict
 
@@ -485,18 +507,15 @@ BOTH = ["tests/a.py::t", "tests/b.py::u[x y]"]
 
 @pytest.mark.parametrize("result, passes", [
     (passed(BOTH), True),
-    (completed(0, "PASSED tests/a.py::t\nSKIPPED [1] tests/b.py:3: needs TR_CONFORMANCE_POSTGRES_DSN\n"), False),
-    (completed(0, "PASSED tests/a.py::t\nXFAIL tests/b.py::u[x y] - known\n"), False),
-    (completed(0, "PASSED tests/a.py::t\n1 passed, 1 deselected\n"), False),  # one never ran
-    (completed(0, "2 passed\n"), False),  # nothing says which
-    (completed(5, "no tests ran\n"), False),
-    (completed(1, "PASSED tests/a.py::t\nFAILED tests/b.py::u[x y] - boom\n"), False),
-    (completed(1, "".join(f"PASSED {test}\n" for test in BOTH)), False),  # yet pytest failed
+    (completed(0, {"tests/a.py::t": "passed", "tests/b.py::u[x y]": "skipped"}), False),  # an xfail too
+    (completed(0, {"tests/a.py::t": "passed"}), False),  # one never ran (deselected, gone)
+    (completed(0), False),  # nothing says which
+    (completed(5), False),
+    (completed(1, {"tests/a.py::t": "passed", "tests/b.py::u[x y]": "failed"}), False),
+    (completed(1, dict.fromkeys(BOTH, "passed")), False),  # yet pytest failed
     (None, False),  # timed out
 ])
-def test_only_every_test_run_and_passed_is_a_pass(
-    result: subprocess.CompletedProcess[str] | None, passes: bool,
-) -> None:
+def test_only_every_test_run_and_passed_is_a_pass(result: quarantine.ProbeRun | None, passes: bool) -> None:
     assert quarantine.tests_pass(BOTH, run=lambda _tests, _timeout: result) is passes
     assert quarantine.tests_pass([], run=lambda _tests, _timeout: completed(0)) is False
 
@@ -505,11 +524,171 @@ def test_only_every_test_run_and_passed_is_a_pass(
     (completed(0), False), (completed(1), True), (completed(2), True), (completed(5), True), (None, True),
 ])
 def test_a_diagnosis_probe_fails_on_anything_but_exit_zero(
-    monkeypatch: pytest.MonkeyPatch, result: subprocess.CompletedProcess[str] | None, fails: bool,
+    monkeypatch: pytest.MonkeyPatch, result: quarantine.ProbeRun | None, fails: bool,
 ) -> None:
     # 5: nothing ran, so nothing passed.
     monkeypatch.setattr(quarantine, "_pytest", lambda _tests, _timeout=0: result)
     assert quarantine._run_tests(["tests/a.py::t"]) is fails
+
+
+# A test module whose outcomes pytest's output could misreport: a passing
+# test prints PASSED lines for others, parameters hold spaces and brackets,
+# and test_a / test_param are prefixes of tests that ran.
+FAKE_TESTS = """\
+import pytest
+
+
+def test_prints_a_fake_pass():
+    print("PASSED tests/test_fake.py::test_skipped")
+    print("PASSED tests/test_fake.py::test_param[x]y]")
+
+
+@pytest.mark.skip(reason="needs a database")
+def test_skipped():
+    pass
+
+
+@pytest.mark.parametrize("value", ["a b", "x]y"], ids=["a b", "x]y"])
+def test_param(value):
+    assert value != "x]y"
+
+
+def test_ab():
+    pass
+
+
+@pytest.mark.xfail(reason="known")
+def test_xfail():
+    assert False
+
+
+class TestGroup:
+    def test_in_class(self):
+        pass
+"""
+RAN = ["tests/test_fake.py::test_prints_a_fake_pass", "tests/test_fake.py::test_skipped",
+       "tests/test_fake.py::test_param[a b]", "tests/test_fake.py::test_param[x]y]",
+       "tests/test_fake.py::test_ab", "tests/test_fake.py::test_xfail", "tests/test_fake.py::TestGroup::test_in_class"]
+
+
+def junit_report(tmp_path: Path, *extra: str) -> Path:
+    """pytest's own junit report of FAKE_TESTS (captured output included)."""
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_fake.py").write_text(FAKE_TESTS)
+    report = tmp_path / "report.xml"
+    env = {name: value for name, value in os.environ.items() if not name.startswith("PYTEST_")}
+    subprocess.run(  # noqa: S603 -- pytest on a fixture module in tmp_path
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", f"--junitxml={report}",
+         "-o", "junit_logging=all", *extra, "--", *RAN],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120, check=False)
+    return report
+
+
+def test_outcomes_come_from_the_junit_report_never_from_the_output(tmp_path: Path) -> None:
+    report = junit_report(tmp_path, "--junit-prefix=")
+    # The printed PASSED lines are in the report too (junit_logging=all): only
+    # each testcase's own children count.
+    assert "PASSED tests/test_fake.py::test_skipped" in report.read_text()
+    asked = [*RAN, "tests/test_fake.py::test_a", "tests/test_fake.py::test_param"]
+    assert quarantine._junit_outcomes(report, asked) == {
+        "tests/test_fake.py::test_prints_a_fake_pass": "passed",
+        "tests/test_fake.py::test_skipped": "skipped",
+        "tests/test_fake.py::test_param[a b]": "passed",
+        "tests/test_fake.py::test_param[x]y]": "failed",
+        "tests/test_fake.py::test_ab": "passed",
+        "tests/test_fake.py::test_xfail": "skipped",
+        "tests/test_fake.py::TestGroup::test_in_class": "passed",
+        # test_a and test_param never ran: test_ab and test_param[a b] are not them.
+    }
+    outcomes = quarantine._junit_outcomes(report, asked)
+    run = lambda _tests, _timeout: quarantine.ProbeRun(0, outcomes)  # noqa: E731
+    assert quarantine.tests_pass(["tests/test_fake.py::test_param[a b]", "tests/test_fake.py::test_ab"], run=run)
+    for unproven in ("test_skipped", "test_xfail", "test_a", "test_param", "test_param[x]y]"):
+        assert not quarantine.tests_pass([f"tests/test_fake.py::{unproven}"], run=run)
+
+
+def test_a_report_with_a_prefix_names_no_test(tmp_path: Path) -> None:
+    # A configured --junit-prefix renames every testcase; the probe passes an
+    # empty one, and a report that still carries one proves nothing.
+    report = junit_report(tmp_path, "--junit-prefix=configured")
+    assert quarantine._junit_outcomes(report, RAN) == {}
+
+
+@pytest.mark.parametrize("body", [
+    "",  # pytest never wrote it
+    "<testsuites><testsuite>",  # cut short
+    '<!DOCTYPE x [<!ENTITY a "b">]><testsuites><testcase classname="tests.x" name="t"/></testsuites>',
+])
+def test_an_unreadable_report_names_no_test(tmp_path: Path, body: str) -> None:
+    report = tmp_path / "report.xml"
+    report.write_text(body)
+    assert quarantine._junit_outcomes(report, ["tests/x.py::t"]) == {}
+    assert quarantine._junit_outcomes(tmp_path / "missing.xml", ["tests/x.py::t"]) == {}
+
+
+def test_a_testcase_two_tests_could_name_counts_for_neither(tmp_path: Path) -> None:
+    report = tmp_path / "report.xml"
+    report.write_text('<testsuites><testsuite>'
+                      '<testcase classname="tests.x.C" name="t"/>'
+                      '<testcase classname="tests.y" name="t"/><testcase classname="tests.y" name="t"/>'
+                      '<testcase classname="tests.z" name="t"/>'
+                      '</testsuite></testsuites>')
+    # tests/x.py::C::t and tests/x/C.py::t both name ("tests.x.C", "t"); a
+    # testcase reported twice is not one outcome.
+    assert quarantine._junit_outcomes(report, ["tests/x.py::C::t", "tests/x/C.py::t", "tests/y.py::t",
+                                               "tests/z.py::t"]) == {"tests/z.py::t": "passed"}
+
+
+def gone(pid: int, within: float = 10.0) -> bool:
+    """Whether process PID has exited (and been reaped) within WITHIN seconds."""
+    deadline = time.monotonic() + within
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def sleeper_with_a_child(pidfile: Path) -> list[str]:
+    """A command that starts a child (as uv starts pytest), records both pids
+    in PIDFILE (its own, then the child's), and sleeps."""
+    code = ("import os, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+            f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
+            f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
+            "time.sleep(120)\n")
+    return [sys.executable, "-c", code]
+
+
+def started(pidfile: Path, within: float = 30.0) -> list[int]:
+    """The pids sleeper_with_a_child recorded, once it has."""
+    deadline = time.monotonic() + within
+    while not pidfile.exists():
+        assert time.monotonic() < deadline, "the probe never started"
+        time.sleep(0.05)
+    return [int(pid) for pid in pidfile.read_text().split()]
+
+
+def kill_all(pids: list[int]) -> None:
+    for pid in pids:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
+    pidfile = tmp_path / "probe.pids"
+    survivors: list[int] | None = None
+    try:
+        result = quarantine._run_group(sleeper_with_a_child(pidfile), cwd=tmp_path, env=dict(os.environ), timeout=3)
+        assert result is None
+        survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
+        assert not survivors, "the probe or its own child outlived its timeout"
+    finally:
+        if survivors is None and pidfile.exists():
+            survivors = started(pidfile)
+        kill_all(survivors or [])
 
 
 # One failed test as `gh run view --log-failed` prints it (pytest-xdist group suffix included).
@@ -519,8 +698,8 @@ FAILED_LOG = ("test (2)\tRun tests\t2026-12-05T16:52:48.2534422Z FAILED "
 
 def run_reproduce(
     *, log: str | None = FAILED_LOG, tree: bool = True,
-    result: subprocess.CompletedProcess[str] | None = FAILED_AGAIN,
-    published: subprocess.CompletedProcess[str] | None = PASSED_AGAIN,
+    result: quarantine.ProbeRun | None = FAILED_AGAIN,
+    published: quarantine.ProbeRun | None = PASSED_AGAIN,
     clock: Any = None,
 ) -> tuple[int, list[tuple[str, list[str], float]]]:
     """reproduce(), answering RESULT on the snapshot and PUBLISHED on the data it replaced."""
@@ -536,7 +715,7 @@ def run_reproduce(
         finally:
             where[0] = "snapshot"
 
-    def run(tests: list[str], timeout: float) -> subprocess.CompletedProcess[str] | None:
+    def run(tests: list[str], timeout: float) -> quarantine.ProbeRun | None:
         runs.append((where[0], tests, timeout))
         return result if where[0] == "snapshot" else published
 
@@ -558,18 +737,18 @@ def test_a_failure_the_fresh_data_causes_is_reproduced() -> None:
 
 
 def test_a_failure_that_passes_offline_is_a_flake() -> None:
-    code, runs = run_reproduce(result=completed(0, "1 passed"))
+    code, runs = run_reproduce(result=passed(["tests/a.py::t"]))
     assert code == quarantine.NOT_REPRODUCED != quarantine.REPRODUCED
     assert [where for where, _, _ in runs] == ["snapshot"]
 
 
 @pytest.mark.parametrize("published", [
     FAILED_AGAIN,  # it needs this machine's missing environment, whatever the data
-    completed(0, "SKIPPED [1] tests/a.py:3: needs TR_ENCLAVE_SOURCE_ROOT\n1 skipped\n"),
+    completed(0, {"tests/a.py::t": "skipped"}),  # it needs TR_ENCLAVE_SOURCE_ROOT
     None,  # timed out
 ])
 def test_a_failure_the_published_data_does_not_clear_is_not_the_datas(
-    published: subprocess.CompletedProcess[str] | None,
+    published: quarantine.ProbeRun | None,
 ) -> None:
     code, runs = run_reproduce(published=published)
     assert code == quarantine.NOT_CHECKED != quarantine.REPRODUCED
@@ -605,37 +784,109 @@ def test_both_runs_fit_in_the_reproduction_budget(times: list[float], timeouts: 
     assert (result, [timeout for _, _, timeout in runs]) == (code, timeouts)
 
 
+def snapshot_repo(root: Path) -> tuple[Any, str]:
+    """A repository at ROOT whose HEAD is a snapshot commit over a published
+    one: x.json changed, new.json added, gone.json removed. Returns its git
+    (local configuration only) and the snapshot's SHA."""
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+    def git(*args: str) -> str:
+        return subprocess.run(  # noqa: S603 -- a local repository in tmp_path
+            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],  # noqa: S607
+            cwd=root, env=env, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+
+    root.mkdir(exist_ok=True)
+    git("init", "-q")
+    (root / "x.json").write_text("published\n")
+    (root / "gone.json").write_text("published only\n")
+    git("add", "-A")
+    git("commit", "-qm", "published")
+    (root / "x.json").write_text("fresh\n")
+    (root / "new.json").write_text("snapshot only\n")
+    (root / "gone.json").unlink()
+    git("add", "-A")
+    git("commit", "-qm", "snapshot")
+    return git, git("rev-parse", "HEAD")
+
+
+def assert_snapshot_tree(root: Path, git: Any, sha: str) -> None:
+    """ROOT's files, index and HEAD are exactly SHA's."""
+    assert (root / "x.json").read_text() == "fresh\n"
+    assert (root / "new.json").exists() and not (root / "gone.json").exists()
+    assert git("status", "--porcelain", "--untracked-files=all") == ""
+    git("diff", "--cached", "--quiet", sha)  # the index too
+    assert git("rev-parse", "HEAD") == sha
+
+
 def test_the_control_runs_on_the_published_files_and_puts_the_snapshot_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-
-    def git(*args: str) -> str:
-        return subprocess.run(  # noqa: S603 -- a local repository in tmp_path
-            ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false", *args],  # noqa: S607
-            cwd=tmp_path, check=True, capture_output=True, text=True, timeout=60).stdout.strip()
-
-    git("init", "-q")
-    (tmp_path / "x.json").write_text("published\n")
-    (tmp_path / "gone.json").write_text("published only\n")
-    git("add", "-A")
-    git("commit", "-qm", "published")
-    (tmp_path / "x.json").write_text("fresh\n")
-    (tmp_path / "new.json").write_text("snapshot only\n")
-    (tmp_path / "gone.json").unlink()
-    git("add", "-A")
-    git("commit", "-qm", "snapshot")
-    sha = git("rev-parse", "HEAD")
+    git, sha = snapshot_repo(tmp_path)
     monkeypatch.setattr(quarantine, "ROOT", tmp_path)
     with pytest.raises(RuntimeError), quarantine._published_tree(sha):
         assert (tmp_path / "x.json").read_text() == "published\n"
         assert (tmp_path / "gone.json").exists() and not (tmp_path / "new.json").exists()
         assert git("rev-parse", "HEAD") == sha
         raise RuntimeError("the control run broke")
-    assert (tmp_path / "x.json").read_text() == "fresh\n"
-    assert (tmp_path / "new.json").exists() and not (tmp_path / "gone.json").exists()
-    assert git("status", "--porcelain") == "" and quarantine._tree_is(sha)
+    assert_snapshot_tree(tmp_path, git, sha)
+    assert quarantine._tree_is(sha)
+
+
+# The reproduce command as the publication step runs it, inside a control run
+# (a probe with a child of its own) on the published files: its repository is
+# ARGV[1], the probe's pid file ARGV[2].
+SIGTERM_CHILD = """
+import sys
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+repo, pidfile, log, sleeper = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4:]
+q.ROOT = repo
+runs = []
+
+def run(tests, timeout):
+    runs.append(tests)
+    if len(runs) == 1:
+        return q.ProbeRun(1, {"tests/a.py::t": "failed"})
+    return q._run_group(sleeper, cwd=repo, env=None, timeout=timeout)
+
+real = q.reproduce
+q.reproduce = lambda repo_name, ci_run, sha: real(repo_name, ci_run, sha, fetch_log=lambda *_: log, run=run)
+sys.exit(q.main(["reproduce", "--repo", "o/r", "--ci-run", "77", "--sha", q.subprocess.run(
+    ["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()]))
+"""
+
+
+def test_sigterm_during_the_control_run_puts_the_snapshot_back(tmp_path: Path) -> None:
+    # timeout(1) stops a reproduction that runs too long with SIGTERM. It
+    # unwinds: the probe's whole process group is killed and the published
+    # files the control run tested go, the snapshot's files and index back.
+    git, sha = snapshot_repo(tmp_path / "repo")
+    pidfile = tmp_path / "probe.pids"
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a repository in tmp_path
+        [sys.executable, "-c", SIGTERM_CHILD, str(tmp_path / "repo"), str(pidfile), FAILED_LOG,
+         *sleeper_with_a_child(pidfile)],
+        cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pids: list[int] = []
+    survivors: list[int] | None = None
+    try:
+        pids = started(pidfile)
+        assert (tmp_path / "repo" / "x.json").read_text() == "published\n"  # inside the control run
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        assert child.returncode == quarantine.NOT_CHECKED, output
+        assert_snapshot_tree(tmp_path / "repo", git, sha)
+        survivors = [pid for pid in pids if not gone(pid)]
+        assert not survivors, "the control run's probe outlived the SIGTERM"
+    finally:
+        kill_all(pids if survivors is None else survivors)
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
 
 
 def test_reproduce_cli_reruns_on_any_error(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -655,7 +906,7 @@ def test_an_unreadable_ci_log_is_no_reproduction(monkeypatch: pytest.MonkeyPatch
             raise subprocess.TimeoutExpired(command, 300)
         if fault == "missing":
             raise FileNotFoundError("gh")
-        return completed(1)
+        return ran(1)
 
     monkeypatch.setattr(quarantine.subprocess, "run", fake_run)
     assert quarantine._failed_log("o/r", "77") is None
@@ -666,7 +917,7 @@ def test_reproduction_needs_exactly_the_tested_tree(
     monkeypatch: pytest.MonkeyPatch, head: str, dirty: int, expected: bool,
 ) -> None:
     def fake_run(command: list[str], **_kwargs: Any) -> Any:
-        return completed(0, head + "\n") if command[1] == "rev-parse" else completed(dirty)
+        return ran(0, head + "\n") if command[1] == "rev-parse" else ran(dirty)
 
     monkeypatch.setattr(quarantine.subprocess, "run", fake_run)
     assert quarantine._tree_is("abc") is expected
@@ -712,10 +963,11 @@ def test_rechecks_share_one_time_budget() -> None:
 
 
 def test_recheck_keeps_an_entry_whose_tests_time_out(monkeypatch: pytest.MonkeyPatch) -> None:
-    def timeout(command: list[str], **_kwargs: Any) -> Any:
-        raise subprocess.TimeoutExpired(command, quarantine.PROBE_TIMEOUT_SECONDS)
+    def timeout(command: list[str], **kwargs: Any) -> None:
+        assert kwargs["timeout"] == quarantine.PROBE_TIMEOUT_SECONDS
+        return None  # what _run_group answers for a run it stopped
 
-    monkeypatch.setattr(quarantine.subprocess, "run", timeout)
+    monkeypatch.setattr(quarantine, "_run_group", timeout)
     entry = quarantine.Entry("gmi", "r", NOW + timedelta(hours=1), ("tests/x.py::t",))
     assert quarantine.recheck([entry]) == ([], [entry])
 
@@ -737,7 +989,7 @@ def offline_pytest(monkeypatch: pytest.MonkeyPatch, answer: Any) -> list[list[st
     """Every offline pytest run goes to ANSWER(tests); returns the runs."""
     runs: list[list[str]] = []
 
-    def run(tests: list[str], timeout: float = 0) -> subprocess.CompletedProcess[str] | None:
+    def run(tests: list[str], timeout: float = 0) -> quarantine.ProbeRun | None:
         assert timeout > 0
         runs.append(tests)
         return answer(tests)
@@ -780,6 +1032,45 @@ def held_quarantine_run(
 RECHECK_SECTION = "\nQuarantine re-check (scripts/pricing/quarantine.py):\n"
 
 
+def heal_parser(monkeypatch: pytest.MonkeyPatch, slug: str) -> None:
+    """SLUG's fetch comes back self-healed (a rewritten parser), as a
+    quarantined provider's can; the summary then reports it if its fresh data
+    stays."""
+    fetch = refresh._fetch_all_providers
+
+    def fetch_with_a_healed_parser() -> tuple[dict[str, ProviderPricingResult], list[tuple[str, str]]]:
+        results, failures = fetch()
+        if slug in results:
+            results[slug].heal_diff = f"--- a/{slug}.py\n+++ b/{slug}.py\n"
+        return results, failures
+
+    monkeypatch.setattr(refresh, "_fetch_all_providers", fetch_with_a_healed_parser)
+
+
+PUBLISHED_PRICING = {"prompt": "0.000003", "completion": "0.000004"}
+
+
+def disable_a_published_route(run: dict[str, Any], *slugs: str) -> None:
+    """Each of SLUGS's committed manifests marks one more model unroutable
+    (routable: false), whose route the published snapshot still carries."""
+    root = run["root"]
+    snapshot = json.loads(refresh.SNAPSHOT_PATH.read_text())
+    for slug in slugs:
+        path = root / "provider_models" / f"{slug}.json"
+        raw = json.loads(path.read_text())
+        raw["models"].append({**raw["models"][0], "id": f"acme/{slug}-dark", "routable": False})
+        path.write_text(json.dumps(raw, indent=1) + "\n")
+        run["before"][path.relative_to(root)] = path.read_bytes()
+        snapshot["models"].append({"id": f"acme/{slug}-dark", "pricing": PUBLISHED_PRICING, "endpoints": [
+            {"tr_provider_slug": slug, "model_id": f"native/{slug}-dark", "tag": "dark", "pricing": PUBLISHED_PRICING}]})
+    refresh.SNAPSHOT_PATH.write_text(json.dumps(snapshot))
+    run["before"][refresh.SNAPSHOT_PATH.relative_to(root)] = refresh.SNAPSHOT_PATH.read_bytes()
+
+
+def snapshot_ids(tree: dict[Path, bytes]) -> set[str]:
+    return {row["id"] for row in json.loads(tree[Path(refresh.SNAPSHOT_PATH.name)])["models"]}
+
+
 def test_a_quarantined_provider_whose_fresh_data_now_passes_is_lifted(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -796,7 +1087,7 @@ def test_a_quarantined_provider_whose_fresh_data_now_passes_is_lifted(
     refresh_run["manifest_failures"] = set()
     seen: list[tuple[list[str], str, bool]] = []
 
-    def check(tests: list[str]) -> subprocess.CompletedProcess[str]:
+    def check(tests: list[str]) -> quarantine.ProbeRun:
         # The check runs on the written snapshot, good_c's fresh data in it.
         manifest = json.loads((root / "provider_models/good_c.json").read_text())
         models = {row["id"] for row in json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]}
@@ -824,24 +1115,28 @@ def test_a_quarantined_provider_whose_fresh_data_now_passes_is_lifted(
     assert "Supplemental provider manifests:\n" in out and "  good_c: refreshed\n" in out
 
 
+@pytest.mark.parametrize("healed", [False, True])
 @pytest.mark.parametrize("outcome", ["fails", "skips", "raises"])
 def test_a_provider_whose_fresh_data_still_fails_ends_exactly_as_a_held_quarantine(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], outcome: str,
+    healed: bool,
 ) -> None:
     refresh_run["fetch_failures"].discard("bad_b")
+    if healed:  # its fresh parser goes with its fresh data, unreported
+        heal_parser(monkeypatch, "good_c")
     code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
     state = recheckable_state(tmp_path / "quarantine.json", ("good_c", ("tests/x.py::t",), timedelta(hours=1)))
     before_state = state.read_bytes()
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
     record = lift_record(tmp_path, monkeypatch)
 
-    def check(_tests: list[str]) -> subprocess.CompletedProcess[str]:
+    def check(_tests: list[str]) -> quarantine.ProbeRun:
         if outcome == "raises":
             raise OSError("uv is missing")
         # A skip (the test needs a database this machine lacks) proves nothing.
-        return {"fails": completed(1, "FAILED tests/x.py::t - boom\n"),
-                "skips": completed(0, "SKIPPED [1] tests/x.py:3: needs TR_CONFORMANCE_POSTGRES_DSN\n")}[outcome]
+        return {"fails": completed(1, {"tests/x.py::t": "failed"}),
+                "skips": completed(0, {"tests/x.py::t": "skipped"})}[outcome]
 
     offline_pytest(monkeypatch, check)
     assert refresh.main([]) == code == 0
@@ -870,7 +1165,7 @@ def test_one_lift_leaves_the_entry_kept_beside_it(
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
     record = lift_record(tmp_path, monkeypatch)
     runs = offline_pytest(monkeypatch, lambda tests: passed(tests) if tests == ["tests/b.py::t"]
-                          else completed(1, f"FAILED {tests[0]} - boom\n"))
+                          else completed(1, {tests[0]: "failed"}))
     assert refresh.main([]) == 0
     assert runs == [["tests/b.py::t"], ["tests/c.py::t"]]
     assert [entry.slug for entry in quarantine.load_state(record)] == ["good_b"]
@@ -929,7 +1224,7 @@ def test_the_recheck_runs_after_the_spike_holds_settle(
     lift_record(tmp_path, monkeypatch)
     seen: list[str] = []
 
-    def check(tests: list[str]) -> subprocess.CompletedProcess[str]:
+    def check(tests: list[str]) -> quarantine.ProbeRun:
         seen.append(json.loads((root / "provider_models/good_b.json").read_text())["generated_at"])
         return passed(tests)
 
@@ -957,12 +1252,15 @@ def test_no_lift_is_recorded_when_the_refresh_fails_after_the_recheck(
     assert set(quarantine.quarantined_providers()) == {"good_c"}
 
 
+@pytest.mark.parametrize("healed", [False, True])
 def test_a_probation_provider_counts_toward_the_majority_failure_rule(
     refresh_run: dict[str, Any],  # noqa: F811
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], healed: bool,
 ) -> None:
     # bad_a and bad_b fail to fetch and bad_c's manifest is rejected; a fourth,
     # quarantined provider makes a strict majority of seven, as it always has.
+    if healed:  # its self-healed parser is not reported as this run's
+        heal_parser(monkeypatch, "good_c")
     reference = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
     assert reference[0] == 1
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
@@ -971,6 +1269,82 @@ def test_a_probation_provider_counts_toward_the_majority_failure_rule(
     runs = offline_pytest(monkeypatch, passed)
     assert (refresh.main([]), tree_bytes(refresh_run["root"]), capsys.readouterr().out) == reference
     assert runs == [] and not record.exists()
+
+
+def test_without_a_lift_record_a_quarantine_with_tests_is_held_as_before(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A lift could not be recorded, so nothing goes on probation: no fresh
+    # data written, no re-check run.
+    refresh_run["fetch_failures"].discard("bad_b")
+    monkeypatch.delenv("TR_PRICE_QUARANTINE_LIFTED", raising=False)
+    reference = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
+        tmp_path / "quarantine.json", ("good_c", ("tests/x.py::t",), timedelta(hours=1)))))
+    runs = offline_pytest(monkeypatch, passed)
+    assert (refresh.main([]), tree_bytes(refresh_run["root"]), capsys.readouterr().out) == reference
+    assert runs == [] and set(quarantine.quarantined_providers()) == {"good_c"}
+
+
+@pytest.mark.parametrize("fault", ["record_unset", "record_unwritable"])
+def test_a_lift_that_cannot_be_recorded_keeps_the_provider_exactly_as_held(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str,
+) -> None:
+    # Its tests pass on its fresh data, but every later step still holds a
+    # provider whose lift is not recorded: it ends as a held quarantine.
+    refresh_run["fetch_failures"].discard("bad_b")
+    code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
+    state = recheckable_state(tmp_path / "quarantine.json", ("good_c", ("tests/x.py::t",), timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    record = lift_record(tmp_path, monkeypatch)
+    if fault == "record_unwritable":
+        record = tmp_path / "missing" / "lifted.json"
+        monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(record))
+
+    def check(tests: list[str]) -> quarantine.ProbeRun:
+        if fault == "record_unset":  # gone by the time the lift is recorded
+            monkeypatch.delenv("TR_PRICE_QUARANTINE_LIFTED")
+        return passed(tests)
+
+    runs = offline_pytest(monkeypatch, check)
+    assert refresh.main([]) == code == 0
+    assert runs == [["tests/x.py::t"]]
+    assert tree_bytes(refresh_run["root"]) == held_tree
+    assert not record.exists()
+    assert set(quarantine.quarantined_providers()) == {"good_c"}
+    out = capsys.readouterr().out
+    summary, _, recheck = out.partition(RECHECK_SECTION)
+    assert summary == held_summary
+    until = quarantine.load_state(state)[0].until.isoformat()
+    assert recheck == f"  good_c: kept until {until}; its recorded tests passed, but the lift could not be recorded\n"
+
+
+@pytest.mark.parametrize("spike", [None, "good_b"])
+def test_a_kept_probation_provider_keeps_published_routes_already_disabled_as_before(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spike: str | None,
+) -> None:
+    # good_c (on probation) and bad_a (failed) each have a published route
+    # their committed manifest marks routable: false. A held quarantine keeps
+    # both; only a genuine spike hold drops routes already disabled.
+    refresh_run["fetch_failures"].discard("bad_b")
+    disable_a_published_route(refresh_run, "good_c", "bad_a")
+    if spike:
+        monkeypatch.setattr(refresh, "_spiking_results", spike_on(spike))
+    code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
+    dark = {"acme/good_c-dark", "acme/bad_a-dark"}
+    assert (dark <= snapshot_ids(held_tree)) is (spike is None)
+    state = recheckable_state(tmp_path / "quarantine.json", ("good_c", ("tests/x.py::t",), timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    lift_record(tmp_path, monkeypatch)
+    runs = offline_pytest(monkeypatch, lambda tests: completed(1, dict.fromkeys(tests, "failed")))
+    assert refresh.main([]) == code == 0
+    assert runs == [["tests/x.py::t"]]
+    assert tree_bytes(refresh_run["root"]) == held_tree
+    summary, _, _recheck = capsys.readouterr().out.partition(RECHECK_SECTION)
+    assert summary == held_summary
 
 
 def test_rechecks_are_bounded_and_need_fresh_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -982,6 +1356,7 @@ def test_rechecks_are_bounded_and_need_fresh_data(tmp_path: Path, monkeypatch: p
         ("g", (), timedelta(hours=1)),  # no recorded tests: held as before
     )))
     monkeypatch.setattr(refresh, "PROVIDER_SLUGS", tuple("abcdefgh"))
+    record = lift_record(tmp_path, monkeypatch)
 
     def fetched() -> dict[str, ProviderPricingResult]:
         # a failed to fetch: no fresh data to check.
@@ -995,6 +1370,13 @@ def test_rechecks_are_bounded_and_need_fresh_data(tmp_path: Path, monkeypatch: p
     results, failures = fetched(), [("a", "fetch failed")]
     assert refresh._apply_quarantine(results, failures) == {}
     assert sorted(results) == ["f", "h"]
+    # Without a record for its lifts, nothing goes on probation: a lift that
+    # could not be recorded would be held anyway.
+    monkeypatch.delenv("TR_PRICE_QUARANTINE_LIFTED")
+    results, failures = fetched(), [("a", "fetch failed")]
+    assert refresh._apply_quarantine(results, failures, recheck=True) == {}
+    assert sorted(results) == ["f", "h"]
+    assert not record.exists()
 
 
 def test_a_summary_only_refresh_rechecks_nothing_and_reports_the_quarantine_as_before(
@@ -1033,6 +1415,9 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     # A broken load never blocks prices; it points the refresh at an empty state.
     assert load["continue-on-error"] is True
     run = load["run"]
+    # The publication step's time limits count from here, the job's first
+    # minutes: its first line, so a broken load still records it.
+    assert run.splitlines()[1] == 'echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"'
     assert run.index('echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"') < run.index("gh run")
     # Where refresh.py records its lifts (absent: nothing lifted).
     assert run.index('echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"') < run.index("gh run")
@@ -1088,10 +1473,20 @@ def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None
     function = run[run.index("failure_reproduces() {"):]
     function = function[:function.index("\n}\n")]
     # Exactly the tree the CI run tested, then the reproduction's own checks,
-    # the whole call bounded in time.
-    assert function.index("git reset -q --hard HEAD || return 1") < function.index(
-        "timeout 1200 uv run python -m scripts.pricing.quarantine reproduce")
-    assert function.rstrip().endswith('--repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}"')
+    # the whole call bounded in time (SIGKILL 30 s after its SIGTERM), then the
+    # tree put back at the tested SHA and checked, however the call ended.
+    order = ["git reset -q --hard HEAD || return 1",
+             "timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce",
+             '--repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?',
+             'git reset -q --hard "${SNAPSHOT_SHA}" || return 1',
+             '[ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ]',
+             '[ -n "$(git status --porcelain --untracked-files=no)" ]',
+             "return 1",
+             'return "${rc}"']
+    at = 0
+    for line in order:
+        at = function.index(line, at) + len(line)
+    assert function.rstrip().endswith('return "${rc}"')
     first_failure = run.index('if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then')
     assert first_failure < run.index('if failure_reproduces "${ci_run_id}"; then') < run.index(
         'gh run rerun "${ci_run_id}" --failed')
@@ -1114,6 +1509,10 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
     (bin_dir / "uv").chmod(0o700)
     if diagnosed:
         (tmp_path / "price-quarantine-next.json").write_text('{"quarantined": []}\n')
+    # refresh.py recorded a lift in every case: whether it is saved turns on
+    # the publication alone, never on the record existing.
+    (tmp_path / "price-quarantine-lifted.json").write_text(
+        json.dumps({"quarantined": [{"slug": "gmi", "reason": "r", "until": "2099-01-01T00:00:00+00:00"}]}))
     bash = shutil.which("bash")
     assert bash is not None
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved

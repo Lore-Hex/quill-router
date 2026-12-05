@@ -55,6 +55,9 @@ jobs:
   refresh:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-latest
+    # GitHub's limit for a hosted job, stated: the publication step's time
+    # limits (counted from REFRESH_STARTED_AT) keep the worst case within it.
+    timeout-minutes: 360
     env:
       # The smartest model available via TR's own API, used by the
       # self-heal flow to rewrite a broken parser. Override per env if
@@ -292,11 +295,14 @@ jobs:
         # "Keep the active provider quarantine" saves only if this run's
         # snapshot is published.
         # A state that cannot be read quarantines nothing.
+        # It also records when the refresh began (REFRESH_STARTED_AT), which
+        # the publication step's time limits count from.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
           echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"
           echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"
           # One evaluation time for the whole run: every step holds the same set.
@@ -601,7 +607,24 @@ jobs:
           MAX_ROUNDS=6
           # Carried pushes that main's next merge may race before a new round.
           MAX_ACCEPT_TRIES=5
-          ROUND_START_DEADLINE=$(( $(date +%s) + 150 * 60 ))
+          # The time limits count from the start of the refresh (the Load
+          # step's REFRESH_STARTED_AT), so the minutes the steps before this
+          # one take (up to 15 of quarantine re-checks among them) come out of
+          # them instead of pushing them out:
+          #   * a new round starts only until minute 156: 150 minutes after
+          #     publication begins, which is about minute 6 on a typical run;
+          #   * a round waits for its CI run only until minute 210.
+          # Worst case against the job's 360-minute timeout: about 5 minutes
+          # before the Load step; CI waits that end by minute 210, plus at most
+          # 22.5 more for a reproduction started just before the deadline and
+          # the polls between deadline checks; about 12 minutes of pushes and
+          # acceptance tries; the accepted snapshot's CI wait (its step stops
+          # at 100 minutes); about 5 minutes of later steps. About 355 in all.
+          case "${REFRESH_STARTED_AT:-}" in
+            ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
+          esac
+          ROUND_START_DEADLINE=$(( REFRESH_STARTED_AT + 156 * 60 ))
+          CI_WAIT_DEADLINE=$(( REFRESH_STARTED_AT + 210 * 60 ))
           refresh_inputs=()
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
@@ -699,11 +722,22 @@ jobs:
           # the data, or any error answers no, and the failed jobs are rerun
           # as before. Nothing here publishes: either way the run must still
           # conclude success. quarantine.py bounds its pytest runs to 15
-          # minutes; timeout bounds the whole call.
+          # minutes; timeout bounds the whole call (SIGTERM, then SIGKILL 30
+          # seconds later). Its control run puts the published files in the
+          # tree, so the tree is reset to SNAPSHOT_SHA after any exit, a
+          # killed one too, and anything but exactly that tree answers no.
           failure_reproduces() {
+            local rc=0
             git reset -q --hard HEAD || return 1
-            timeout 1200 uv run python -m scripts.pricing.quarantine reproduce \
-              --repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}"
+            timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce \
+              --repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?
+            git reset -q --hard "${SNAPSHOT_SHA}" || return 1
+            if [ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \
+               [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+              echo "the working tree is not exactly ${SNAPSHOT_SHA} after the reproduction"
+              return 1
+            fi
+            return "${rc}"
           }
 
           # Bridge ci run ci_run_id's success to main's required statuses on
@@ -858,10 +892,16 @@ jobs:
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
             ci_poll_limit=480
+            ci_wait_limit="120 minutes"
             # Keep exact-SHA completion mandatory, but allow the test matrix
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
             for poll in $(seq 1 480); do
               if [ "${poll}" -gt "${ci_poll_limit}" ]; then
+                break
+              fi
+              # The refresh's own time limit, read about once a minute.
+              if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+                ci_wait_limit="the refresh's time limit (minute 210)"
                 break
               fi
               if [ -n "${ci_run_id}" ]; then
@@ -954,7 +994,7 @@ jobs:
               continue
             fi
             if [ -z "${ci_passed}" ]; then
-              echo "generated snapshot CI did not pass within 120 minutes"
+              echo "generated snapshot CI did not pass within ${ci_wait_limit}"
               # Deleting the branch (the EXIT trap) does not cancel its run. A
               # run left queued or running here keeps its jobs in the
               # organization's Actions queue after nothing can use its result.

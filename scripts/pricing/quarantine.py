@@ -36,23 +36,27 @@ left the provider frozen for the rest of its 12 hours):
 * ``reproduce`` runs in the publication step when the snapshot's CI run fails
   for the first time. It reruns the failed tests the CI log names, offline,
   on the exact snapshot and then on the published data it replaced. Only
-  when pytest reports one of them failed again on the snapshot, and all of
-  them pass on the published data (so the fresh data, not this machine's
-  environment, breaks them), is the failure deterministic: the step then
+  when pytest's junit report records one of them failed again on the
+  snapshot, and all of them passed on the published data (so the fresh data,
+  not this machine's environment, breaks them), is the failure
+  deterministic: the step then
   skips its one rerun of the failed jobs (which could not pass) and goes
   straight to ``diagnose``. Anything else, including any error, reruns the
   failed jobs as before. ``diagnose`` still measures every probe itself, so
   a flake that failed CI and the reproduction quarantines nothing once it
-  passes.
+  passes. Stopped by SIGTERM (the step's timeout), it still puts the
+  snapshot's tree back and kills its pytest.
 * ``recheck`` lifts a quarantine early. An entry records the tests that
   quarantined it; refresh.py lets the provider's fresh data in on probation,
   runs those tests on the written snapshot, and keeps the entry (holding the
   provider as before) unless every one of them ran and passed. A lifted
   provider's fresh data then goes through the snapshot's exact-SHA CI like
   any other provider's. The lift is recorded beside the state
-  (TR_PRICE_QUARANTINE_LIFTED): this run's later steps honour it, and the
-  state saved for the next run drops the entry only when this run's snapshot
-  was published (``prune --lifted``); otherwise the next refresh re-checks it.
+  (TR_PRICE_QUARANTINE_LIFTED) before the snapshot is final, and a lift that
+  cannot be recorded keeps the provider held; a refresh that fails afterwards
+  discards the record. This run's later steps honour it, and the state saved
+  for the next run drops the entry only when this run's snapshot was
+  published (``prune --lifted``); otherwise the next refresh re-checks it.
 
 Usage:
   python -m scripts.pricing.quarantine active STATE
@@ -70,10 +74,12 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET  # noqa: S405 - parses only the junit report of this module's own pytest run
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
@@ -107,6 +113,8 @@ LOG_TIMEOUT_SECONDS = 300
 # wait.
 REPRODUCE_BUDGET_SECONDS = 900
 GIT_TIMEOUT_SECONDS = 120
+# How long a killed probe's process group may take to go before it is left.
+GROUP_REAP_SECONDS = 10
 
 
 # --- quarantine state -------------------------------------------------------
@@ -193,8 +201,7 @@ def quarantine_entries(now: datetime | None = None) -> list[Entry]:
             now = datetime.now(UTC)
         if now.tzinfo is None:
             now = datetime.now(UTC)
-    lifted_path = os.environ.get("TR_PRICE_QUARANTINE_LIFTED", "")
-    return without(active(load_state(Path(path)), now), Path(lifted_path) if lifted_path else None)
+    return without(active(load_state(Path(path)), now), lift_record())
 
 
 def without(entries: list[Entry], lifted: Path | None) -> list[Entry]:
@@ -241,17 +248,38 @@ def recheck(
     return lifted, kept
 
 
-def lift(lifted: Iterable[Entry]) -> None:
-    """Record lifted entries in TR_PRICE_QUARANTINE_LIFTED. This run's later
-    steps no longer hold them (``quarantine_entries``); the state itself is
-    unchanged, so the state saved for the next run drops them only when the
-    workflow says this run's snapshot was published (``prune --lifted``)."""
+def lift_record() -> Path | None:
+    """Where this run records its lifts (TR_PRICE_QUARANTINE_LIFTED), if anywhere.
+    Only refresh.py writes it, once per run."""
     path = os.environ.get("TR_PRICE_QUARANTINE_LIFTED", "")
+    return Path(path) if path else None
+
+
+def lift(lifted: Iterable[Entry]) -> None:
+    """Record lifted entries in the lift record. This run's later steps no
+    longer hold them (``quarantine_entries``); the state itself is unchanged,
+    so the state saved for the next run drops them only when the workflow says
+    this run's snapshot was published (``prune --lifted``).
+
+    Raises OSError when they cannot be recorded, a missing record included:
+    the caller must then keep holding their providers, which every later step
+    still treats as quarantined."""
+    path = lift_record()
     new = list(lifted)
-    if not path or not new:
+    if not new:
         return
-    recorded = load_state(Path(path))
-    dump_state(Path(path), [*recorded, *(entry for entry in new if entry not in recorded)])
+    if path is None:
+        raise FileNotFoundError("no lift record (TR_PRICE_QUARANTINE_LIFTED) to write to")
+    recorded = load_state(path)
+    dump_state(path, [*recorded, *(entry for entry in new if entry not in recorded)])
+
+
+def discard_lifts() -> None:
+    """Remove this run's lift record: the refresh that wrote it failed, so its
+    snapshot is not published and nothing it lifted may count as lifted."""
+    path = lift_record()
+    if path is not None:
+        path.unlink(missing_ok=True)
 
 
 # --- culprit search ---------------------------------------------------------
@@ -445,7 +473,93 @@ def restore_providers(baseline: Path, slugs: Iterable[str]) -> None:
         refresh._write_snapshot(merged)
 
 
-def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str] | None:
+@dataclass(frozen=True)
+class ProbeRun:
+    """One offline pytest run of some tests: pytest's exit status, and each
+    requested test's outcome in its junit report (passed, failed, error or
+    skipped). A test the report does not name exactly once is absent."""
+
+    returncode: int
+    outcomes: dict[str, str] = field(default_factory=dict)
+
+
+Runner = Callable[[list[str], float], ProbeRun | None]
+
+
+def _kill_group(process: subprocess.Popen[str]) -> None:
+    """Kill PROCESS's whole process group and reap PROCESS."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.communicate(timeout=GROUP_REAP_SECONDS)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _run_group(
+    command: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
+) -> subprocess.CompletedProcess[str] | None:
+    """Run COMMAND in a process group of its own; None when it did not finish
+    within TIMEOUT seconds. A run that ends early (the timeout, SIGTERM through
+    _exit_on_sigterm, any error) kills the whole group, not only the process
+    it started: uv's pytest, and anything pytest started, never outlive it to
+    overlap the next run."""
+    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,  # noqa: S603 - the probe command
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _kill_group(process)
+        return None
+    except BaseException:
+        _kill_group(process)
+        raise
+    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+
+
+def _junit_key(node_id: str) -> tuple[str, str]:
+    """(classname, name) of NODE_ID's testcase in pytest's junit report: its
+    mangle_test_address (_pytest/junitxml.py) with no --junit-prefix. The node
+    path becomes a dotted module, the parameters stay as they are."""
+    path, bracket, params = node_id.partition("[")
+    names = path.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += bracket + params
+    return ".".join(names[:-1]), names[-1]
+
+
+def _junit_outcomes(report: Path, tests: Iterable[str]) -> dict[str, str]:
+    """Each of TESTS's outcome in the junit report pytest wrote at REPORT.
+
+    Only the report's testcase elements count, never pytest's output, which a
+    test can print anything into. Each test maps to the (classname, name) pytest
+    gives its node ID; a testcase with a failure, error or skipped child (an
+    xfail is a skip) is not a pass. A test whose testcase is missing, or shared
+    with another test or another testcase, is left out, and an unreadable report
+    names none."""
+    try:
+        data = report.read_bytes()
+        # pytest writes no DTD; a report that declares one is not pytest's.
+        root = ET.fromstring(data) if b"<!" not in data else None  # noqa: S314 - this run's own report
+    except (OSError, ET.ParseError):
+        root = None
+    if root is None:
+        return {}
+    cases: dict[tuple[str, str], list[str]] = {}
+    for case in root.iter("testcase"):
+        tags = {child.tag for child in case}
+        outcome = next((name for tag, name in (("error", "error"), ("failure", "failed"), ("skipped", "skipped"))
+                        if tag in tags), "passed")
+        cases.setdefault((case.get("classname", ""), case.get("name", "")), []).append(outcome)
+    keys = {test: _junit_key(test) for test in tests}
+    shared = {key for key in keys.values() if list(keys.values()).count(key) > 1}
+    return {test: cases[key][0] for test, key in keys.items()
+            if key not in shared and len(cases.get(key, [])) == 1}
+
+
+def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeRun | None:
     """The tests run on the working tree, offline and without secrets; None
     when they did not finish within TIMEOUT seconds."""
     env = {name: os.environ[name] for name in PROBE_ENV_KEEP if name in os.environ}
@@ -460,20 +574,17 @@ def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> subproc
     env["HOME"] = home
     env["CLOUDSDK_CONFIG"] = str(Path(home) / "gcloud")
     env["XDG_CONFIG_HOME"] = str(Path(home) / ".config")
-    # -rA: the short summary names each test's outcome (PASSED, FAILED, ...),
-    # which `tests_fail` and `tests_pass` read.
-    command = ["uv", "run", "--frozen", "pytest", "-q", "-rA", "-p", "no:cacheprovider",
-               "-m", PROBE_MARKERS, "--", *tests]
+    # Outcomes come from the junit report, never from pytest's output, which a
+    # test can print anything into. --junit-prefix= undoes any configured
+    # prefix, so each testcase is named as _junit_key expects.
+    report = Path(home) / "probe-junit.xml"
+    command = ["uv", "run", "--frozen", "pytest", "-q", "-p", "no:cacheprovider", "-m", PROBE_MARKERS,
+               f"--junitxml={report}", "--junit-prefix=", "--", *tests]
     try:
-        return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,  # noqa: S603
-                              timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        return None
+        result = _run_group(command, cwd=ROOT, env=env, timeout=timeout)
+        return None if result is None else ProbeRun(result.returncode, _junit_outcomes(report, tests))
     finally:
         shutil.rmtree(home, ignore_errors=True)
-
-
-Runner = Callable[[list[str], float], subprocess.CompletedProcess[str] | None]
 
 
 def _run_tests(tests: list[str]) -> bool:
@@ -483,42 +594,23 @@ def _run_tests(tests: list[str]) -> bool:
     return result is None or result.returncode != 0
 
 
-_PASSED_LINE = re.compile(r"^PASSED (tests/\S.*)$")
-
-
-def _reported(output: str, outcome: str) -> set[str]:
-    """The tests pytest's short summary reports with OUTCOME (FAILED or PASSED)."""
-    reported: set[str] = set()
-    for raw in output.splitlines():
-        line = raw.strip()
-        if outcome == "PASSED":
-            passed = _PASSED_LINE.match(line)
-            node = passed.group(1) if passed is not None else None
-        else:
-            match = _SUMMARY_LINE.match(line)
-            node = match.group(2) if match is not None and match.group(1) == outcome else None
-        if node is not None:
-            reported.add(_runnable_node_id(node))
-    return reported
-
-
 def tests_fail(
     tests: list[str], run: Runner | None = None, timeout: float = PROBE_TIMEOUT_SECONDS,
 ) -> bool | None:
     """Whether the tests fail on the working tree, run offline.
 
-    True only when pytest ran them (exit 1) and its summary names one of them
-    FAILED (not ERROR: a setup error offline can be this machine's, not the
-    data's); False when every one passed (exit 0). Anything else is unknown
-    (None): a timeout, a collection or usage error, no test collected, a
-    failure pytest does not attribute to one of these tests.
+    True only when pytest ran them (exit 1) and its junit report records one
+    of them failed (not an error: a setup error offline can be this machine's,
+    not the data's); False when pytest passed (exit 0). Anything else is
+    unknown (None): a timeout, a collection or usage error, no test collected,
+    a failure the report does not give one of these tests.
     """
     result = (run if run is not None else _pytest)(tests, timeout)
     if result is None:
         return None
     if result.returncode == 0:
         return False
-    if result.returncode == 1 and _reported(result.stdout or "", "FAILED") & set(tests):
+    if result.returncode == 1 and any(result.outcomes.get(test) == "failed" for test in tests):
         return True
     return None
 
@@ -526,14 +618,14 @@ def tests_fail(
 def tests_pass(tests: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, run: Runner | None = None) -> bool:
     """Whether every one of the tests ran and passed on the working tree.
 
-    pytest must exit 0 and its summary must report each of them PASSED. A
-    test that skips (it needs a database this machine lacks, say), xfails, is
-    deselected or no longer exists is not a pass, nor is a timeout or any
+    pytest must exit 0 and its junit report must record each of them passed.
+    A test that skips (it needs a database this machine lacks, say), xfails,
+    is deselected or no longer exists is not a pass, nor is a timeout or any
     error: the quarantine stays.
     """
     result = (run if run is not None else _pytest)(tests, timeout)
     return (result is not None and result.returncode == 0
-            and bool(tests) and set(tests) <= _reported(result.stdout or "", "PASSED"))
+            and bool(tests) and all(result.outcomes.get(test) == "passed" for test in tests))
 
 
 def _failed_log(repo: str, ci_run: str) -> str | None:
@@ -638,6 +730,22 @@ def reproduce(
     return REPRODUCED
 
 
+def _exit_on_sigterm() -> None:
+    """Exit with NOT_CHECKED on SIGTERM, through Python's unwinding.
+
+    The publication step stops a reproduction that runs too long with
+    timeout(1), whose SIGTERM by default kills Python at once: no finally runs,
+    so _published_tree would leave the published files in the snapshot's tree.
+    Raising instead runs every finally (the tree is put back, the probe's
+    process group killed); a second SIGTERM is ignored so the cleanup can
+    finish. The step still resets the tree after any exit, SIGKILL included."""
+    def stop(_signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(NOT_CHECKED)
+
+    signal.signal(signal.SIGTERM, stop)
+
+
 def diagnose(baseline: Path, tests: list[str],
              run_tests: Callable[[list[str]], bool] = _run_tests) -> Diagnosis:
     """Find the providers to quarantine; leaves the working tree as it found it."""
@@ -695,6 +803,7 @@ def main(argv: list[str] | None = None) -> int:
     now = datetime.now(UTC)
 
     if args.command == "reproduce":
+        _exit_on_sigterm()
         try:
             return reproduce(args.repo, args.ci_run, args.sha)
         except Exception as exc:  # noqa: BLE001 - any error reruns the failed jobs as before

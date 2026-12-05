@@ -180,10 +180,15 @@ rules keep the race winnable without ever pushing an untested tree:
   merged onto a newer one. A snapshot that changes a parser, or whose
   acceptance is refused, keeps the exact-SHA path above.
 
-Rounds are bounded: at most six exact-SHA CI dispatches, and no new round
-after 150 minutes of publication. A run that runs out of rounds queues a fresh
-recomputation and ends green without validating, which the stale alert counts
-as no publication.
+Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
+count from the start of the refresh, which "Load provider quarantine" records
+in its first minutes (`REFRESH_STARTED_AT`), so the refresh and the quarantine
+re-check are charged too. No new round starts after minute 156, and no wait for
+a snapshot's CI runs past minute 210. The worst case after that (a 20.5-minute
+reproduction, the pushes, the accepted snapshot's own CI wait) fits the job's
+360-minute timeout. A run that runs out of rounds queues a fresh recomputation
+and ends green without validating, which the stale alert counts as no
+publication.
 
 ## Provider quarantine
 
@@ -218,6 +223,16 @@ instead of failing everything:
 
    Both runs share a 15-minute budget, and the step takes that time out of its
    120-minute wait for CI.
+
+   Outcomes come from each run's junit report, never from what the tests
+   print: a test passed only if its testcase in the report has no skipped,
+   failure or error element, and a test the report does not name is not a
+   pass. A run that times out has its whole process group killed. The step
+   bounds the call with `timeout -k 30 1200`; the SIGTERM unwinds the
+   reproduction, so the control's published files go and its probe is killed.
+   After any exit, SIGKILL included, the step resets the tree to the tested
+   SHA and checks HEAD and the tracked files, answering "not reproduced" if
+   they differ.
 2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
    the exact-SHA run failed: after its one rerun, or at once when step 1
    reproduced the failure. It works as follows:
@@ -271,9 +286,13 @@ instead of failing everything:
    no fresh data left: one a spike holds, or one whose manifest is rejected.
 
    The lift takes effect for the rest of the run at once. It is recorded in
-   `TR_PRICE_QUARANTINE_LIFTED`. The state saved for the next run drops the
-   entry only when this run's snapshot was published, or there was nothing to
-   publish. If the run fails later, the next refresh checks the entry again.
+   `TR_PRICE_QUARANTINE_LIFTED` as soon as the tests pass. A lift that cannot
+   be recorded keeps the provider held exactly as in step 4, since every later
+   step still treats it as quarantined; with no record named at all, nothing
+   goes on probation. If `refresh.py` fails after the re-check, it removes the
+   record. The state saved for the next run drops the entry only when this
+   run's snapshot was published, or there was nothing to publish. If the run
+   fails later, the next refresh checks the entry again.
 
    So a fix in code, or in the provider's data, ends the quarantine at the
    next refresh instead of up to 12 hours later.

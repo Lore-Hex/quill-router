@@ -2,7 +2,8 @@
 # Offline uv double for the publication step. Its one uv command is the
 # reproduction of a failed snapshot CI run (scripts/pricing/quarantine.py
 # reproduce), answered by the scenario's `reproduce`: "fails" (exit 0,
-# reproduced), "passes" (exit 3, the default: a flake) or "error" (exit 1).
+# reproduced), "passes" (exit 3, the default: a flake), "timeout" (exit 124,
+# as timeout(1) reports a run it stopped) or "error" (exit 1).
 # Fail closed on anything else.
 set -euo pipefail
 source "${TMPDIR}/record-event.sh"
@@ -19,15 +20,25 @@ if [ "$(git rev-parse HEAD)" != "${11}" ] || ! git diff --quiet HEAD --; then
   echo "reproduce ran on a tree other than ${11}" >&2
   exit 1
 fi
+scenario="${TMPDIR}/scenario.json"
 # A reproduction that takes time (the step charges it to its poll budget)
 # moves the fake clock (refresh_publish_date.sh) on instead of sleeping.
-seconds=$(jq -r '.reproduce_seconds // 0' "${TMPDIR}/scenario.json")
+seconds=$(jq -r '.reproduce_seconds // 0' "${scenario}")
 if [ "${seconds}" != 0 ]; then
   clock="${TMPDIR}/clock-offset"
-  echo $(( $(cat "${clock}" 2>/dev/null || echo 0) + seconds )) > "${clock}"
+  offset=0
+  if [ -f "${clock}" ]; then read -r offset < "${clock}"; fi
+  echo $(( offset + seconds )) > "${clock}"
 fi
-case "$(jq -r '.reproduce // "passes"' "${TMPDIR}/scenario.json")" in
+# A reproduction killed inside its control run leaves the published files
+# (SHA's parent) in the tree and the index, as `git read-tree -u --reset`
+# put them there.
+if [ "$(jq -r '.reproduce_leaves_published // false' "${scenario}")" = true ]; then
+  git read-tree -u --reset "${11}^"
+fi
+case "$(jq -r '.reproduce // "passes"' "${scenario}")" in
   fails) exit 0 ;;
   passes) exit 3 ;;
+  timeout) exit 124 ;;
   *) echo "simulated reproduction error" >&2; exit 1 ;;
 esac

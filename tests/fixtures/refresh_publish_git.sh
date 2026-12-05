@@ -7,9 +7,18 @@ for arg in "$@"; do
     break
   fi
 done
+scenario="${TMPDIR}/scenario.json"
+# A reset to an exact SHA (the step putting the snapshot back after its
+# reproduction) that fails, or that exits 0 having changed nothing
+# (scenario `reset_fault`: "fails" or "noop").
+if [ "$#" -eq 4 ] && [ "$1 $2 $3" = "reset -q --hard" ] && [ "$4" != HEAD ] && [ -f "${scenario}" ]; then
+  case "$(jq -r '.reset_fault // empty' "${scenario}")" in
+    fails) echo "simulated reset failure" >&2; exit 1 ;;
+    noop) exit 0 ;;
+  esac
+fi
 # GitHub's protected-branch hook, as seen by the step's main push: reject the
 # first `protection_rejects` main pushes with `protection_message`.
-scenario="${TMPDIR}/scenario.json"
 for arg in "$@"; do
   if [ "${arg}" = "HEAD:refs/heads/main" ] && [ -f "${scenario}" ]; then
     rejects=$(jq -r '.protection_rejects // 0' "${scenario}")
