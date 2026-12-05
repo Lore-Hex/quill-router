@@ -3027,9 +3027,21 @@ def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
     return left_name, right_name
 
 
-# Accurate on every comparison page: the side-by-side table and the hero's
-# "Switch by changing the model name." Each stays within the 40-character slack.
-_COMPARISON_DESCRIPTION_TAILS = ("See them side by side below.", "Switch by changing the model name.")
+# Each one is visible on every comparison page: the "Side by side:" table, the
+# note under it ("Price adds one million input and one million output tokens on
+# the cheapest route.") and the closing "Try {first} and {second} with one key."
+# Each stays within the 40-character slack.
+_COMPARISON_DESCRIPTION_TAILS = (
+    "See them side by side below.",
+    "Prices use each model's cheapest route.",
+    "Try both with one TrustedRouter key.",
+)
+# A featured snippet already ends by inviting a try, so its last tail points at
+# the table's price note and Context window and Privacy rows instead.
+_FEATURED_COMPARISON_DESCRIPTION_TAILS = (
+    *_COMPARISON_DESCRIPTION_TAILS[:2],
+    "Compare price, context, and privacy.",
+)
 
 
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
@@ -3041,25 +3053,31 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
         # Too long: keep the first sentence, so the snippet is not cut off with "...".
         first_sentence = lead.split(". ")[0].rstrip(".") + "." if lead else ""
         # Too thin: name both models.
-        named = f"Compare {compared} for {first} and {second} on TrustedRouter."
+        named = f"Compare {compared} for {first} and {second}"
         # One sentence listing several advantages can fill the snippet alone,
         # without its "(1,048,576 vs 262,144 tokens)" detail, or down to its
-        # first advantage, before any cut.
-        compact = re.sub(r" \([^)]*\)", "", first_sentence)
+        # first advantage, before any cut. Only that detail goes: a model name
+        # such as "Kimi-K3.1-Pro (US)" keeps its parentheses.
+        compact = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", first_sentence)
         first_claim = re.sub(r"^(.+? has .+?)(?:, | and ).*$", r"\1.", compact)
         return fit_seo_description(
             (
                 f"{lead} Compare {compared}.",
                 f"{first_sentence} Compare {compared}.",
-                f"{lead} {named}",
-                f"{first_sentence} {named}",
+                f"{lead} {named} on TrustedRouter.",
+                f"{first_sentence} {named} on TrustedRouter.",
+                # Any wording that names both models beats one that drops one.
+                *(
+                    f"{claim} {both}"
+                    for claim in (lead, first_sentence, compact, first_claim)
+                    for both in (f"{named}.", f"Compare {first} and {second}.")
+                ),
                 lead,
                 first_sentence,
                 compact,
                 f"{first_claim} Compare {compared}.",
             ),
             *_COMPARISON_DESCRIPTION_TAILS,
-            "One TrustedRouter key routes both.",
         )
 
     # Searchers type the bare "X vs Y": answer with both prices and both
@@ -3075,7 +3093,7 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
             f"{label}: both fit {left_window} tokens." if left_window == right_window
             else f"{label}: {left_window} vs {right_window} tokens."
         )
-    tails = (*_COMPARISON_DESCRIPTION_TAILS, "Compare price, context, and privacy.")
+    tails = _FEATURED_COMPARISON_DESCRIPTION_TAILS
     if not facts:
         return fit_seo_description(f"{first} vs {second} on TrustedRouter. Try both with one API key.", *tails)
     hook = (
@@ -5167,6 +5185,17 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     )
 
 
+# Each one states what the provider page's model table always shows: a rate per
+# row, a link from each row to its model page, and the Context and Cached input
+# columns. Each fits the 40-character slack.
+_PROVIDER_PRICING_DESCRIPTION_TAILS = (
+    "Compare model rates below.",
+    "Each row links to its model page.",
+    "The table lists context limits too.",
+    "Cached input rates are listed as well.",
+)
+
+
 def _provider_description(name: str, pricing_example: Mapping[str, object] | None) -> str:
     """Search snippet for /providers/{slug}, in range for any provider or catalog row.
 
@@ -5183,10 +5212,7 @@ def _provider_description(name: str, pricing_example: Mapping[str, object] | Non
                 f"{name} pricing for {model}: {prompt} input, {completion} output.",
                 f"{name} pricing for {model}.",
             ),
-            "Compare model rates below.",
-            "Each row links to its model page.",
-            "Privacy posture is shown on every route.",
-            "Regional availability is listed too.",
+            *_PROVIDER_PRICING_DESCRIPTION_TAILS,
         )
     explore = f"Explore {name} models on TrustedRouter"
     return fit_seo_description((
@@ -5374,7 +5400,9 @@ def _model_detail_description(name: str) -> str:
     ))
 
 
-# Accurate for any model page; each fits the 40-character slack.
+# For the launch-offer chat model page, which shows the Input, Output and Context
+# stats, each route's retention policy, the Modes row and an OpenAI SDK example.
+# Each fits the 40-character slack.
 _MODEL_PAGE_DESCRIPTION_TAILS = (
     "See token pricing and context limits.",
     "Check privacy policy and API support.",
@@ -7047,6 +7075,14 @@ def _model_section_links(
     return links
 
 
+# The rerank pricing section says "Prices are USD per million input tokens,
+# prepaid, counting the query once per document plus every document."
+_RERANK_PRICING_DESCRIPTION_TAILS = ("The query counts once per document.", "Prices are in US dollars.")
+# The rerank API section says "Rerank is not yet served on the AWS or Azure API
+# hosts." and links POST /v1/rerank to the docs.
+_RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the docs for the request format.")
+
+
 def _model_section_description(model: Model, section: str) -> str:
     name = _seo_model_name(model)
     label = MODEL_SEO_SECTION_LABELS[section].lower()
@@ -7080,14 +7116,12 @@ def _model_section_description(model: Model, section: str) -> str:
         ))
     if section == "pricing":
         if model.supports_rerank:
-            # The pricing section states both facts the tails repeat.
             return fit_seo_description(
                 (
                     f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts.",
                     f"Compare prepaid input-token prices for {name}.",
                 ),
-                "The query counts once per document.",
-                "Prices are in US dollars.",
+                *_RERANK_PRICING_DESCRIPTION_TAILS,
             )
         scope = _headline_prompt_scope(model, _credits_endpoints(endpoints_for_model(model.id)))
         compare = f"Compare prompt and completion token prices for every {name} route on TrustedRouter"
@@ -7118,8 +7152,7 @@ def _model_section_description(model: Model, section: str) -> str:
                     f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts.",
                     f"Call {name} through POST /v1/rerank.",
                 ),
-                "Rerank is not yet on AWS or Azure.",
-                "The query counts once per document.",
+                *_RERANK_API_DESCRIPTION_TAILS,
             )
         quickstart = f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter"
         return fit_seo_description((
