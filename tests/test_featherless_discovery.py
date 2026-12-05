@@ -7,7 +7,7 @@ from collections import Counter
 from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 import httpx
 import pytest
@@ -44,11 +44,14 @@ def catalog(monkeypatch, tmp_path):
     listing = [deepcopy(details[native]) for native in featherless.CURATED_NATIVE_MODELS]
     requests = []
 
-    def api(url, *, extra_headers):
+    def api(url, *, extra_headers, follow_redirects=True):
         assert extra_headers == {"Authorization": "Bearer test-key"}
         requests.append(url)
         if url.startswith(featherless.URL + "?"):
-            return {"data": listing, "total": 22_185}
+            assert not follow_redirects
+            return {"data": listing, "pagination": {
+                "current_page": 1, "per_page": 1000, "total_items": len(listing), "total_pages": 1,
+            }}
         payload = details[unquote(url.removeprefix(featherless.URL + "/"))]
         if isinstance(payload, Exception):
             raise payload
@@ -64,6 +67,56 @@ def catalog(monkeypatch, tmp_path):
     monkeypatch.setattr(featherless.CATALOG, "discovered_rows", {})
     monkeypatch.setattr(featherless.CATALOG, "_fetched", False)
     return details, listing, requests, manifest
+
+
+def test_discovers_eligible_models_beyond_first_page(monkeypatch):
+    pages_seen = []
+    ids = ["community/model", "Qwen/not-on-plan", "Qwen/later"]
+
+    def listing(url, *, extra_headers, follow_redirects):
+        assert extra_headers == {"Authorization": "Bearer test-key"}
+        assert not follow_redirects
+        parts = urlsplit(url)
+        assert f"{parts.scheme}://{parts.netloc}{parts.path}" == featherless.URL
+        query = parse_qs(parts.query)
+        assert query["available_on_current_plan"] == ["true"]
+        assert query["status"] == ["active"]
+        page = int(query["page"][0])
+        pages_seen.append(page)
+        rows = [{"id": ids[page - 1], "available_on_current_plan": page != 2}]
+        if page == 3:
+            rows.insert(0, {"id": ids[1], "available_on_current_plan": False})
+        return {"pagination": {"current_page": page, "per_page": 2, "total_pages": 3,
+                               "total_items": 5 if page == 2 else 6}, "data": rows}
+
+    monkeypatch.setattr(featherless, "fetch_json", listing)
+    assert list(featherless._listed_candidates("test-key")) == ["Qwen/later"]
+    assert pages_seen == [1, 2, 3]
+
+
+@pytest.mark.parametrize("broken", ["repeat", "short", "shift", "oversize", "missing", "overlap", "conflict"])
+def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
+    def listing(url, *, extra_headers, follow_redirects):
+        page = int(parse_qs(urlsplit(url).query)["page"][0])
+        meta = {"current_page": page, "per_page": 1, "total_pages": 2, "total_items": 2}
+        row = {"id": f"Qwen/model-{page}", "available_on_current_plan": True}
+        if page == 2:
+            if broken == "missing":
+                return {"data": [row]}
+            if broken == "short":
+                return {"pagination": meta, "data": []}
+            if broken in {"overlap", "conflict"}:
+                row["id"] = "Qwen/model-1"
+                row["available_on_current_plan"] = broken != "conflict"
+            if broken == "repeat":
+                meta["current_page"] = 1
+            if broken in {"shift", "oversize"}:
+                meta["total_pages"] = meta["total_items"] = 3 if broken == "shift" else 10000
+        return {"pagination": meta, "data": [row]}
+
+    monkeypatch.setattr(featherless, "fetch_json", listing)
+    with pytest.raises(RuntimeError, match="featherless:"):
+        featherless._listed_candidates("test-key")
 
 
 def test_fetch_keeps_committed_models_outside_discovery_window(catalog):
