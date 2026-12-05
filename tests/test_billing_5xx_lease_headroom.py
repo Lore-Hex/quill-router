@@ -2270,7 +2270,8 @@ def test_gate_excuses_at_most_the_allowance_of_owner_retry_503s(tmp_path: Path) 
 
 
 def test_gate_over_the_allowance_fails_at_once_though_a_503_is_unpaired(tmp_path: Path) -> None:
-    """A later line can only excuse more 503s, so over the allowance is final:
+    """More heartbeat 503s than the allowance were read, so no read of the
+    lines can pass them all: over the allowance is final, and
     no line retries are spent waiting for the unpaired one."""
     traces = [TRACE, OTHER_TRACE, THIRD_TRACE, "8e3f0c1d2b4a59687766554433221100"]
     result, calls = _run_gate(
@@ -2283,6 +2284,20 @@ def test_gate_over_the_allowance_fails_at_once_though_a_503_is_unpaired(tmp_path
     assert "authorize 503s: 1, paired with a line of the app: 0" in result.stdout
     assert "more than the 3 one region's rollout may excuse" in result.stdout
     assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+@pytest.mark.parametrize("value", ["three", "-1", "2 ", "1.5"])
+def test_a_bad_line_retry_count_fails_closed_at_once(tmp_path: Path, value: str) -> None:
+    """Not a whole number: refused before any read, never a retry loop that
+    runs until the job's timeout."""
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": value},
+    )
+    assert result.returncode == 1
+    assert "TR_BILLING_5XX_LINE_RETRIES must be a whole number" in result.stderr
+    assert calls == []
 
 
 def test_the_owner_retry_allowance_can_be_set(tmp_path: Path) -> None:

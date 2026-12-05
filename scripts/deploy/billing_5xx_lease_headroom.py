@@ -36,7 +36,9 @@ At most HEARTBEAT_OWNER_RETRY_ALLOWANCE of them are excused per gate call
 region's candidate revision since its rollout there began: a four-region
 rollout may excuse three in each region. More is a storm the candidate's
 own load may have caused, and fails at once (exit 3), whatever else is
-unpaired: later lines can only excuse more. Its mark (_log_heartbeat_owner_retry):
+unpaired: only a heartbeat 503 read in this call can be excused, so there
+are already more than the allowance, and no read of the lines can pass them
+all. Its mark (_log_heartbeat_owner_retry):
 
     INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry ... trace=<32 hex>
 
@@ -62,8 +64,8 @@ usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON
                  heartbeat 503s
   LINES_JSON:    gcloud logging read --format=json of the app's lines
 Exits 0 when every 503 is paired, 1 when any is not (printing those), 2 on
-unreadable input, and 3 when more heartbeat 503s are paired than the
-allowance excuses (no later line can change that).
+unreadable input or setting, and 3 when more heartbeat 503s are paired than
+the allowance excuses (no read of the lines can pass that).
 """
 
 from __future__ import annotations
@@ -225,8 +227,12 @@ def main(argv: list[str]) -> int:
         http = entry.get("httpRequest") or {}
         print(f"unpaired 503: {entry.get('timestamp')} {http.get('requestUrl')} "
               f"{http.get('status')} trace={entry.get('trace') or '-'}")
-    # Over the allowance is final: the requests were read once, and a later
-    # line can only excuse more of them, so it fails before any line retry.
+    # Over the allowance is final, so it fails before any line retry: only a
+    # heartbeat 503 read once above can be excused (KINDS_BY_ROUTE), so more
+    # than the allowance of them already exist, and passing would need every
+    # one of them paired, which is this same verdict. (A later read of the
+    # lines may hold fewer, its --limit taking the newest; it still cannot
+    # pass.)
     if excused["heartbeat owner retry"] > allowance:
         print(f"heartbeat owner-retry 503s: {excused['heartbeat owner retry']}, "
               f"more than the {allowance} one region's rollout may excuse")

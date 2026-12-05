@@ -44,6 +44,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEASE_503_LIMIT="${TR_BILLING_5XX_LEASE_503_LIMIT:-2000}"
 LINE_RETRIES="${TR_BILLING_5XX_LINE_RETRIES:-3}"
 LINE_RETRY_SECONDS="${TR_BILLING_5XX_LINE_RETRY_SECONDS:-15}"
+# A count that is not a whole number would make the retry test below an
+# error, which `if` reads as false, and the loop would retry until the job's
+# timeout. Refuse it at once instead.
+case "${LINE_RETRIES}" in
+  '' | *[!0-9]*)
+    echo "billing-path 5xx gate: TR_BILLING_5XX_LINE_RETRIES must be a whole number; failing closed" >&2
+    exit 1
+    ;;
+esac
 
 if [ "${TR_BILLING_5XX_GATE_SKIP:-false}" = "true" ]; then
   echo "hotfix mode: skipping historical billing-path 5xx gate for ${REGION}"
@@ -130,7 +139,7 @@ while :; do
   fi
   if [ "${status}" -ne 1 ]; then
     echo "${report}"
-    echo "billing-path 5xx gate could not evaluate ${REGION} revision ${REVISION} after ${SINCE} (exit ${status}: unreadable log read or setting); failing closed"
+    echo "billing-path 5xx gate could not evaluate ${REGION} revision ${REVISION} after ${SINCE} (helper exit ${status}; 2 is an unreadable log read or setting); failing closed"
     exit 1
   fi
   if [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
