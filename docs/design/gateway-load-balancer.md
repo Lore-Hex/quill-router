@@ -12,8 +12,12 @@ refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
 without the canonical name, and the backend service keeps no connection log.
+Each region also has a dark test listener (step 4, "Test listeners"), so the
+gates can test a region on the balancer's path before it takes balancer
+traffic.
 Four of the items step 3 left unverified were done in production on
-2026-12-04, and three are open (step 3, "Not verified").
+2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
+2026-12-05; two are open (step 3, "Not verified").
 
 ## Why
 
@@ -396,8 +400,8 @@ keeps the marker and the rule together.
 An apply that races a drain cannot silently undo it: with the rule it plans
 no backend change, and an update of another field carries the fingerprint of
 the state it read, so it fails if the rollout changed capacity in between.
-The second half is inferred from the provider's source and the API's
-documentation, not observed.
+Both halves were seen on 2026-12-05 on a throwaway backend service ("Not
+verified", below).
 
 Two applies get round the rule, and both are made by hand. An apply of
 `infra/` from a checkout older than this change knows neither the rule nor
@@ -465,7 +469,7 @@ are untouched. Step 5 has the analysis.
 
 Nothing in step 3 was run against production when it was built. Step 4
 needs each of these measured or seen. Four were done on 2026-12-04, with the
-setting `off`; three are open (the last three).
+setting `off`, and the stale fingerprint on 2026-12-05; two are open.
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's
@@ -514,8 +518,57 @@ setting `off`; three are open (the last three).
   the balancer, which first happens under `mixed`, and before `only`.
 - Open: that `get-health` and the backend service read the way the
   reconciler's account sees them in production.
-- Open: the update of a backend's capacity failing on a stale fingerprint,
-  and Terraform's doing the same.
+- **Seen: a capacity update with a stale fingerprint fails, and so does
+  Terraform's.** Tested on 2026-12-05 on a throwaway backend service in the
+  same project, shaped like this one (global, EXTERNAL_MANAGED, TCP,
+  UTILIZATION 0.8, draining 0, logging off, the backend set ignored), with
+  two empty instance groups as backends and no proxy or listener in front,
+  created and destroyed with Terraform from local state. An update that
+  leaves no backend above capacity 0 is refused with 400 ("None of the
+  backends have a valid capacity"), so here a drain of the last region still
+  above 0 would fail, and the drain flag with it.
+  - The same fingerprint used twice: the first update (one backend to
+    capacity 0) succeeded; the second, sent with the same fingerprint, was
+    refused with 412 `conditionNotMet` ("Invalid fingerprint."), and the
+    capacity was unchanged. A third update with the fresh fingerprint
+    succeeded, so the refusal was the fingerprint's.
+  - A saved Terraform plan applied after a drain also fails with 412. The
+    plan (provider 7.46.1) changed only the description and carried the
+    fingerprint it had read; a drain went in between; the apply was refused
+    with 412 `conditionNotMet`, and the drained backend stayed at 0.
+  - A PATCH without a fingerprint is accepted, so the protection holds only
+    for callers that send one.
+  - The fingerprint is a hash of the contents: once the contents return to
+    an earlier state, that state's fingerprint is accepted again. A write
+    made against identical contents changes nothing, so this costs nothing.
+
+  **Every capacity write of the gateway tooling sends one.** Read in
+  quill-cloud-proxy at main a577e1c7. There is one write:
+  `gcloud compute backend-services update-backend ... --capacity-scaler` in
+  `set_capacity`, `tools/gcp_gateway_balancer.py:667`. Its callers are
+  `tools/reconcile-enclave-dns.py:1084` (a drain sets 0), `:1165` (a clear
+  restores 1) and `:2316` (a change of the setting, from
+  `set-gateway-balancer-mode.yml`). The drain tooling
+  (`deploy-enclave-gcp.yml`, `relieve-mig-stockout.yml`, `deploy-gcp-mig.sh`,
+  `roll-secondary-region.sh`, `recover-gcp-region.sh`,
+  `cleanup-enclave-rollout-drains.sh`) reaches it only through
+  `--set-drain-region` and `--clear-drain-region`. Nothing else in `tools/`
+  or `.github/` writes a backend service. gcloud's `update-backend` reads the
+  backend service, copies it, changes the one backend and sends the whole
+  resource back with its Update request, the fingerprint of that read
+  included (Google Cloud SDK 591.0.0,
+  `lib/surface/compute/backend_services/update_backend.py`, `Run` and
+  `_Modify`). So a writer that gets in between that read and the write makes
+  the write fail, and `set_capacity` retries from a fresh read, three
+  attempts in all. Two limits. The fingerprint is gcloud's own read, taken
+  just before the write, not the tooling's earlier one: what the tooling
+  decided from its earlier read (whether the region is drained again before
+  a clear) rests on its own second read, as step 3 has it, not on the
+  fingerprint. And a write that sends none is not protected: an operator's
+  own REST call, or any future tool that patches without one. gcloud's
+  Update was read from its source, not replayed with a stale fingerprint;
+  that such a request is refused is what the API documents and what the
+  PATCH and Terraform tests showed.
 
 ## Step 4: cutover
 
@@ -540,6 +593,9 @@ until the reviewed change that lifts it.
   that canary carries a share of traffic; under `only` it would carry all of
   a region's. A dark listener per region would give the gates a path to
   test; it touches the "one balancer" tests in this repository.
+  **Built in this repository:** one dark test listener per region
+  (`infra/gateway_lb_regional_test.tf`; "Test listeners", below). The gates
+  that use them are the gateway tooling's.
 - **Liveness answers before a VM can attest.** A new VM answers its liveness
   port before its attestation endpoint is ready. In a rollout that is
   harmless, because new VMs appear only in a region at capacity 0. A VM that
@@ -571,9 +627,9 @@ Before `mixed`, also:
 - The list under "Not verified" in step 3 is measured or seen. Four of its
   items were done on 2026-12-04: the settle time (by hand, on one backend,
   sampling handshakes with that region's own server name), the capacity
-  readback, attestation for every derived name, and the page. Open:
-  `get-health` and the backend service as the reconciler's account reads
-  them, and the stale fingerprint. The renewal can only be watched once a
+  readback, attestation for every derived name, and the page; the stale
+  fingerprint on 2026-12-05. Open: `get-health` and the backend service as
+  the reconciler's account reads them. The renewal can only be watched once a
   name resolves to the balancer, so it is owed under `mixed` (below). The standing
   probe has reported no finding since 2026-12-02, in the one to three runs
   a day that GitHub actually makes of the five-minute schedule.
@@ -642,6 +698,49 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
+
+### Test listeners
+
+`infra/gateway_lb_regional_test.tf` gives each region of
+`local.gateway_groups` the balancer's path to that region alone: a global
+address and a TCP listener on 443, both named `tr-gateway-test-<key>`, a TCP
+proxy `tr-gateway-test-tcp-proxy-<key>`, and a backend service
+`tr-gateway-test-backend-<key>` that holds that region's group and nothing
+else. The gateway tooling looks them up by these names, so they are fixed.
+
+- **Never in DNS.** No record, alias or copy names these addresses, in any
+  setting, and this root outputs none of them. They carry no customer
+  traffic. Like the balancer's own address before `mixed`, they are
+  unpublished, not unreachable.
+- **The balancer's settings.** Each backend service copies
+  `tr-gateway-backend`'s scheme, protocol, named port, health check, idle
+  timeout, draining time (0), balancing mode and utilization, and keeps no
+  connection log; each proxy writes the PROXY line. The tests in
+  `tests/test_gateway_lb_terraform.py` hold the two files together, so a
+  region tested here meets the settings it meets on the balancer. The
+  draining time matters beyond the copy: a group waits out the longest
+  draining time of the backend services that name it, so step 5's hold has
+  to read all of them, these included.
+- **Full capacity, owned by Terraform.** The rollout drains and restores a
+  region on `tr-gateway-backend` only; the tooling names that backend service
+  and no other. These backends stay at capacity 1, with no lifecycle rule and
+  no `[gateway-rollout-owns-capacity]` marker, so a drained region, whose new
+  VMs are the ones a gate tests, is still reachable here once they answer
+  `/ready`.
+- **Nothing else changes.** `quill-allow-public-tls` already admits 443 from
+  everywhere, and `tr-gateway-lb-health` admits the health checkers, whose
+  check is the balancer's. Each backend service probes its own backends, so
+  a gateway's liveness port answers more probes than before.
+- **Removing a region** plans the deletion of its four resources here, which
+  the apply's plan guard refuses: an operator's plan, as for its autoscaler.
+
+**Cost, estimated.** From GCP's public list prices (US) as of 2026-12, not a
+quote. The project already has more than five global forwarding rules, so
+each of the four new rules bills at the additional-rule rate, $0.01 an hour:
+$0.04 an hour, about $29 a month at 730 hours. A static address assigned to
+a forwarding rule is not charged; the higher rate for a reserved, unassigned
+address applies only between an address's creation and its listener's. Bytes
+through the proxies are billed per gigabyte, and test traffic comes to cents.
 
 ## Step 5: autoscaling
 
@@ -825,6 +924,8 @@ computed when its roll begins. Nothing enforces that.
 
 - The balancer bills a listener and each gigabyte through the proxy. API
   traffic is small in bytes, so this is minor next to the VMs it fronts.
+  The four test listeners add about $29 a month, an estimate (step 4,
+  "Test listeners").
 - No connection logs. A connection log line of the backend service carries
   the caller's address, and the decision is privacy first: the backend
   service keeps none, sampled or not, from before the first customer
