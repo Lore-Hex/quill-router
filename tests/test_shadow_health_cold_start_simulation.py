@@ -284,10 +284,12 @@ class StallProbe:
         counts from is the one the run actually waited for. asyncio times the
         sleep on the monotonic clock, and while NTP slews the wall clock it can
         end a few milliseconds before the wall-clock boundary, starting the
-        owners in the previous slot; so wait out any remainder.
+        owners in the previous slot; so wait out any remainder, but never more
+        than 50 ms past the boundary on the monotonic clock, so a wall clock
+        stepped back cannot stretch the wait.
         """
         self.since = time.monotonic()+boundary-time.time()
-        while (left := boundary-time.time()) > 0:
+        while (left := min(boundary-time.time(), self.since+.05-time.monotonic())) > 0:
             await asyncio.sleep(left)
 
     async def stop(self):
@@ -299,11 +301,13 @@ class StallProbe:
         return stall_summary(self.wakes, since=self.since, **kwargs)
 
 
-def stall_summary(wakes, *, since=float("-inf"), overran=False, start_late=0., stop_late=0.):
+def stall_summary(wakes, *, since, overran=False, start_late=0., stop_late=0.):
     """Why the host stalled an attempt; no reasons means it did not (see above).
 
     Only wakes at or after ``since``, the slot boundary, count: a stall that
-    spans the boundary wakes after it.
+    spans the boundary wakes after it. ``since`` has no default, so a run
+    cannot summarize its probe without saying where to count from; the real
+    run uses StallProbe.summary, which counts from the boundary it waited for.
     """
     late = {name: [lag for woke, lag in samples if woke >= since] for name, samples in wakes.items()}
     lost = {name: round(sum(lag for lag in lags if lag > STALL_LATE_SECONDS), 3)
@@ -331,7 +335,7 @@ async def test_real_threads_asyncio_owner_smoke(caplog):
 def canned_attempt(attempt, *, loop=0., thread=0., overran=False, fails=False):
     """An attempt result with these probe losses, classified by stall_summary, in no real time."""
     wakes = {"loop": [(1., loop)], "thread": [(1., thread)]}
-    return SimpleNamespace(result=dict(attempt=attempt, stall=stall_summary(wakes, overran=overran)),
+    return SimpleNamespace(result=dict(attempt=attempt, stall=stall_summary(wakes, since=float("-inf"), overran=overran)),
                            fails=fails)
 
 
@@ -397,7 +401,7 @@ async def test_stall_probe_tells_a_host_stall_from_a_blocked_loop():
         block()
         await asyncio.sleep(.03)
         await watch.stop()
-        return stall_summary(watch.wakes)
+        return watch.summary()
 
     held = await probe(lambda: libc.usleep(150_000))
     assert held["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
@@ -426,11 +430,17 @@ async def test_stall_probe_counts_only_wakes_from_the_boundary_on():
 
     # The run's boundary wait sets the instant counted from, so a run cannot
     # count from anywhere else. Canned wakes replace the stopped probe's own.
+    # A loop blocked across the boundary, as a stall would, must not move it:
+    # counting from the late wake instead would drop the stall's long wake.
     watch = StallProbe()
     await watch.stop()
     before = time.monotonic()
-    await watch.sleep_until(time.time()+.02)
-    assert before+.01 < watch.since <= time.monotonic()+.002
+    boundary = time.time()+.02
+    after = time.monotonic()
+    asyncio.get_running_loop().call_later(.01, time.sleep, .1)
+    await watch.sleep_until(boundary)
+    assert time.monotonic() > after+.1
+    assert before+.018 <= watch.since <= after+.022
     watch.wakes = {"loop": [(watch.since-.05, .3)], "thread": [(watch.since-.05, .3), (watch.since+.12, .2)]}
     assert watch.summary()["lost_seconds"] == {"loop": 0, "thread": .2}
 
