@@ -13,7 +13,8 @@ takes the balancer's address, because the balancer can send a connection
 to an instance the policy probe has not covered. Attestation through the
 balancer passes for all fifteen names (step 3, "Not verified"). `only` stays
 refused by default: the workflow refuses it, and the reconciler refuses it
-unless an operator passes `--override-only-blockers`. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+unless an operator passes `--override-only-blockers`. Step 5's
+autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
 without the canonical name, and the backend service keeps no connection log.
