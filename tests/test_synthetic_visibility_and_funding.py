@@ -296,12 +296,12 @@ def test_zero_grant_setting_disables_funding() -> None:
 
 
 class _StreakStore:
-    def __init__(self, statuses_newest_first: list[str]) -> None:
+    def __init__(self, statuses_newest_first: list[str], probe_type: str = "openai_sdk_pong") -> None:
         now = utcnow()
         self.rows = [
             _sample(
                 id=f"syn_streak_{index}",
-                probe_type="openai_sdk_pong",
+                probe_type=probe_type,
                 status=status,
                 created_at=_recent(now, index),
             )
@@ -338,6 +338,22 @@ def test_alert_fires_at_exactly_the_third_consecutive_failure(
     assert "openai_sdk_pong" in sentry_events[0]
     assert store.queries[0]["probe_type"] == "openai_sdk_pong"
     assert store.queries[0]["target"] == "canonical"
+
+
+@pytest.mark.parametrize("probe", ["confidential_alias_pong", "trusted_alias_pong"])
+def test_privacy_alias_streak_has_its_own_sentry_issue(monkeypatch, probe):
+    import sentry_sdk
+
+    seen = []
+    def capture(_msg, level):
+        event = sentry_sdk.get_current_scope().apply_to_event({}, {})
+        seen.append((event["fingerprint"], level))
+
+    monkeypatch.setattr(sentry_sdk, "capture_message", capture)
+    store = _StreakStore(["down", "down", "down", "up"], probe)
+    assert alert_on_failure_streak(store, store.rows[0])
+    assert store.queries[0]["probe_type"] == probe
+    assert seen == [(["synthetic-streak", probe, "canonical"], "error")]
 
 
 def test_alert_stays_silent_below_threshold(sentry_events: list[str]) -> None:

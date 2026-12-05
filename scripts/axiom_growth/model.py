@@ -404,7 +404,7 @@ PUBLIC_LANDINGS = frozenset(('/' + p) for p in (
     'llm-document-processing', 'llm-failover', 'llm-provider-latency-benchmarks', 'llm-zero-data-retention',
     'minimax-m3-api', 'no-log-llm-api', 'openai-compatible-llm-api', 'openrouter-alternative',
     'portkey-alternative', 'private-llm-api', 'sign-in-with-trustedrouter', 'sillytavern-api',
-    'tinfoil-alternative', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',
+    'tinfoil-alternative', 'uncensored-ai-models', 'us-ai-models', 'vertex-ai-alternative', 'x402-llm-api',
 ))
 
 

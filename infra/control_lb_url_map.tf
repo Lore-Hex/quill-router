@@ -62,6 +62,7 @@ import {
 }
 
 resource "google_compute_url_map" "control" {
+  depends_on      = [google_compute_backend_bucket.webfonts, google_storage_bucket_iam_member.webfont_reader]
   name            = "trusted-router-control-map"
   default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
 
@@ -86,6 +87,11 @@ resource "google_compute_url_map" "control" {
   path_matcher {
     name            = "trusted-router-service-surfaces"
     default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
+
+    path_rule {
+      paths   = local.webfont_paths
+      service = local.webfont_link
+    }
 
     path_rule {
       paths = [
@@ -182,6 +188,14 @@ resource "google_compute_url_map" "control" {
     content {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
+
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
+        content {
+          paths   = local.webfont_paths
+          service = local.webfont_link
+        }
+      }
 
       # Use a matcher-level error policy, not the shared bucket's website fallback.
       dynamic "default_custom_error_response_policy" {
