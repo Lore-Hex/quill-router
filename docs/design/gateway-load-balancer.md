@@ -5,9 +5,13 @@ proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
 #3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
-name and its mirrors list the balancer beside the attested instances, and
-the confidential and trusted names still list only instances, because
-attestation through the balancer does not yet pass for them. `only` stays
+name and its mirrors list the balancer beside the attested instances. The
+policy names (the confidential and trusted names, and NYTE's confidential
+name) list only instances, in every setting: since
+Lore-Hex/quill-cloud-proxy#1012 (merged 2026-12-05), a policy name never
+takes the balancer's address, because the balancer can send a connection
+to an instance the policy probe has not covered. Attestation through the
+balancer passes for all fifteen names (step 3, "Not verified"). `only` stays
 refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
@@ -32,13 +36,9 @@ limits the fleet has outgrown:
   could only scale out, for the first reason.
 - **No locality.** Each new connection picks one of the canonical addresses
   at random, so one client's requests land in a different region from one
-  connection to the next. Two things key on where a request lands and can
-  miss when a session hops. One is upstream implicit prompt caches, such as
-  Google's for Gemini (google-ai-studio, where we cannot set a TTL or a
-  cache key), if they are local to the calling region or machine. The other
-  is the control plane's sticky routing: `routes/internal/gateway.py` keys a
-  session by `authorization.region`, so holding the region fixes that part
-  of the key. It does not fix `routing_state.py` being held per process.
+  connection to the next. An upstream implicit prompt cache can miss when a
+  session hops, if it is local to the calling region: Google's for Gemini,
+  for one (google-ai-studio, where we cannot set a TTL or a cache key).
   Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
   and 60 s gaps, each session with its own prefix, a new connection per
   request, both arms run at the same time. Through the canonical name, 26
@@ -47,14 +47,30 @@ limits the fleet has outgrown:
   66-69% cached. In the canonical arm, a turn that stayed in the previous
   turn's region hit 16 of 18 times; a turn that changed region hit 10 of
   30. The pinned sessions cost the caller 32% less. Region hopping is the
-  main cause of Neon cache misses here. A balancer in `UTILIZATION` mode sends a
-  client to its nearest region with room and spills only past
-  `max_utilization`, so under `only` a session would stay in one region
-  except during overflow and drains. GEO DNS
-  (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
-  same locality without the proxy; the reconciler refuses the two
-  together, so this is a choice between them. `mixed` does not give this: only a
-  small share of connections takes the balancer.
+  main cause of Neon cache misses here.
+
+  The gain is the provider's regional cache, not our sticky routing, which
+  does not hold a session even inside one region. `routes/internal/gateway.py`
+  keys a session by the API key, the model, `authorization.region` and the
+  request's `cache_affinity_key`. The gateway computes that key as an HMAC
+  under a secret that each enclave process draws at random when it starts
+  (quill-cloud-proxy `enclave-go/internal/trustedrouter/cache_affinity.go`),
+  so a new connection that reaches another VM of the same region carries
+  another key; and `routing_state.py` is held per control-plane process
+  besides. The one-region arm's sessions moved between that region's VMs
+  too, and still hit 44 of 48: the upstream cache follows the region, not
+  our machine.
+
+  A balancer in `UTILIZATION` mode sends a client to its nearest region with
+  room and spills only past `max_utilization`, so under `only` a session
+  would stay in one region except during overflow and drains. Inside that
+  region it can still reach another VM on each new connection: the balancer
+  sets no session affinity, so the affinity key still changes, which the
+  one-region arm shows does not cost this cache. GEO DNS (quill-cloud-proxy
+  `docs/runbooks/geo-canonical-dns.md`) would give the same locality without
+  the proxy; the reconciler refuses the two together, so this is a choice
+  between them. `mixed` does not give this: only a small share of
+  connections takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -668,26 +684,75 @@ is a reviewed change:
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
 - **Locality, measured.** "Why" counts locality as a benefit of `only`,
-  from the 2026-12-05 measurement. Repeat it through the balancer. From one client, with a new
-  connection per request, run `google/gemini-4-neon` sessions of 5 or more
-  turns, at least 20 sessions per gap (10 s and 60 s) per arm. Give every
-  session its own prefix of over 4,096 tokens, so sessions and arms cannot
-  warm the cache for each other. Record each response's gateway region and
-  `usage.prompt_tokens_details.cached_tokens`. The 2026-12-05 run compared
-  the canonical name with one region's own name (above): the one-region
-  arm won by 27 percentage points of cached share. Before `only`, add the
-  balancer's address as a third arm (`--connect-ip`, as in step 1; never logged or
-  committed): at least 95% of turns should land in the session's first
-  region, with a cached share within 5 percentage points of the one-region
-  arm. After `only`, the canonical arm is the balancer arm; rerun it once.
-  A region that holds while caching does not points to something else:
-  the machine within the region, eviction, or the provider's best effort.
-  Write the result down here. A run of this size costs about $5 to $10.
+  from the 2026-12-05 measurement, which compared the canonical name with
+  one region's own name: the one-region arm won by 27 percentage points of
+  cached share. Before `only`, repeat it with the balancer as a third arm.
+  After `only`, the canonical arm is the balancer arm; rerun it once. Write
+  each result down here.
+
+  Who runs it and who pays: an operator, by hand, with the owner's OK for
+  each run, using an API key of an internal test workspace, which is billed
+  for it. Never a customer's key, and never in CI or on a schedule. A run of
+  this size costs about $5 to $10.
+
+  The three arms run at the same time, from one client:
+  1. The canonical name, `https://api.trustedrouter.com`, as DNS resolves
+     it.
+  2. One region: the per-region name of the region nearest the client,
+     `https://api-<region>.quillrouter.com`, which is the region the
+     balancer should send that client to.
+  3. The balancer: the canonical URL, with the connection sent to the
+     balancer's address by curl's `--connect-to` (below). The server name,
+     the certificate checked and `Host` all stay `api.trustedrouter.com`.
+     Read the address with `gcloud compute addresses describe tr-gateway-lb
+     --global --format='value(address)'`. Under `mixed` it is public in
+     DNS, but it still goes in an environment variable only: not into this
+     repository, nor into the written result.
+
+  No tool in this repository runs the sessions. A short script would, for
+  each arm and each gap (10 s and 60 s), run at least 20 sessions of 5 or
+  more turns. Each session starts with its own prefix of over 4,096 tokens,
+  so sessions and arms cannot warm the cache for each other. Each turn is
+  its own `curl` process, so it opens a new connection. It posts
+  `"model": "google/gemini-4-neon"`, `"stream": false` and the session's
+  messages so far, and the script waits the gap before the next turn. A
+  balancer-arm turn, for example (the other arms leave out `--connect-to`,
+  and the one-region arm uses its own name in the URL):
+
+  ```sh
+  curl -sS https://api.trustedrouter.com/v1/chat/completions \
+    --connect-to "api.trustedrouter.com:443:$BALANCER_ADDRESS:443" \
+    -H "Authorization: Bearer $TEST_WORKSPACE_KEY" \
+    -H 'Content-Type: application/json' -d @turn.json
+  ```
+
+  From each response the script keeps three fields:
+  - `usage.provider_usage.gateway_region`: the region of the gateway that
+    served the turn, which the gateway sets from its own region
+    (quill-cloud-proxy `enclave-go/cmd/enclave/response_metadata.go`). A
+    turn without it counts as a change of region.
+  - `usage.prompt_tokens`.
+  - `usage.prompt_tokens_details.cached_tokens`. The gateway leaves
+    `prompt_tokens_details` out when nothing was cached; that is 0.
+
+  Then per arm: turns 2 onward are warm turns, and a warm turn hits when
+  its cached tokens are above 0. The cached share is the sum of cached
+  tokens over the sum of prompt tokens, across the warm turns. A session's
+  first region is turn 1's.
+
+  The balancer passes when at least 95% of its turns stay in the session's
+  first region, and its cached share is within 5 percentage points of the
+  one-region arm's. If the region holds and the cached share still falls
+  short, the region is not the cause: check that the balancer chose the
+  one-region arm's region, then look at eviction or the provider's best
+  effort.
+
   Three limits stay true whatever the result. The policy names
-  (`api.confidential.*`, `api.trusted.*`) keep instance addresses, so they
-  get none of this. A drain or an overflow still moves a session. And
-  nearest-region routing is not data residency: nothing here promises that
-  an EU caller stays in the EU.
+  (`api.confidential.*`, `api.trusted.*` and NYTE's confidential name)
+  never take the balancer's address, in any setting
+  (Lore-Hex/quill-cloud-proxy#1012), so they get none of this. A drain or
+  an overflow still moves a session. And nearest-region routing is not
+  data residency: nothing here promises that an EU caller stays in the EU.
 
 ## Step 5: autoscaling
 
