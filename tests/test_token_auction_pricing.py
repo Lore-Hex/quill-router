@@ -1,4 +1,4 @@
-"""Spare market money: every integer result checked against exact fractions."""
+"""Token auction money: every integer result checked against exact fractions."""
 
 from __future__ import annotations
 
@@ -78,6 +78,23 @@ def test_a_pegged_price_is_the_exact_fraction_rounded_down(index_level: int, per
     exact = Fraction(index_level * percent, BASIS_POINTS) / WEIGHTED_PER_TOKEN
 
     assert price_at(index_level, percent) == max(1, floor(exact))
+
+
+def test_a_bid_can_be_pegged_above_one_hundred_percent_of_the_index() -> None:
+    """Pegs above 100% of the index resolve above the index level, round-trip
+    through the display function, stay capped at their ceiling when the index
+    rises, and fund a hold that covers usage at the resolved price."""
+    index_level = 133_000_000
+    at_index = price_at(index_level, BASIS_POINTS)
+    above_120 = price_at(index_level, 12_000)
+
+    assert above_120 == 43_135_135
+    assert above_120 > at_index
+    assert pegged_bid_limit(index_level, 12_000, above_120) == above_120
+    assert pegged_bid_limit(150_000_000, 12_000, above_120) == above_120
+    assert percent_of_index_bps(above_120, index_level) == 12_000
+    hold = order_hold_microdollars(above_120, [(100_000, 10_000)])
+    assert hold >= usage_cost_microdollars(above_120, input_tokens=100_000, output_tokens=10_000)
 
 
 def test_the_smallest_peg_still_resolves_to_a_price_the_auction_accepts() -> None:
@@ -415,8 +432,11 @@ def test_a_hold_is_exact_at_the_largest_amounts(ceiling: int, input_tokens: int)
     assert request_hold_microdollars(ceiling, input_tokens=input_tokens, max_output_tokens=0) == ceil(exact)
 
 
-def test_a_hold_a_millionth_over_a_whole_microdollar_still_rounds_up() -> None:
+def test_a_hold_a_hundred_millionth_over_a_whole_microdollar_still_rounds_up() -> None:
     """The exact cost here is 999,999,999,989,000.00000001 microdollars."""
+    exact = Fraction(999_999_999_999 * 10 * 99_999_999_999, TOKENS_PER_BILLION)
+    assert exact == 999_999_999_989_000 + Fraction(1, 100_000_000)
+
     hold = request_hold_microdollars(999_999_999_999, input_tokens=99_999_999_999, max_output_tokens=0)
 
     assert hold == 999_999_999_989_001
@@ -564,3 +584,62 @@ def test_a_number_that_is_not_a_whole_number_is_refused(attempt: object) -> None
     an int passes. A float in, a float out, and an amount nobody rounded."""
     with pytest.raises(ValueError, match="whole number"):
         attempt()  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda f: weighted_tokens(input_tokens=f, output_tokens=0),
+        lambda f: weighted_tokens(input_tokens=0, output_tokens=f),
+        lambda f: weighted_tokens(input_tokens=0, output_tokens=0, cached_tokens=f),
+        lambda f: price_at(f, 4_000),
+        lambda f: price_at(133_000_000, f),
+        lambda f: pegged_bid_limit(f, 4_000, 50_000_000),
+        lambda f: pegged_bid_limit(133_000_000, f, 50_000_000),
+        lambda f: pegged_bid_limit(133_000_000, 4_000, f),
+        lambda f: percent_of_index_bps(f, 1),
+        lambda f: percent_of_index_bps(1, f),
+        lambda f: usage_cost_microdollars(f, input_tokens=1, output_tokens=1),
+        lambda f: usage_cost_microdollars(1, input_tokens=f, output_tokens=1),
+        lambda f: usage_cost_microdollars(1, input_tokens=1, output_tokens=f),
+        lambda f: usage_cost_microdollars(1, input_tokens=1, output_tokens=1, cached_tokens=f),
+        lambda f: request_hold_microdollars(f, input_tokens=1, max_output_tokens=1),
+        lambda f: request_hold_microdollars(1, input_tokens=f, max_output_tokens=1),
+        lambda f: request_hold_microdollars(1, input_tokens=1, max_output_tokens=f),
+        lambda f: order_hold_microdollars(f, [(1, 1)]),
+        lambda f: order_hold_microdollars(f, []),
+        lambda f: order_hold_microdollars(1, [(f, 1)]),
+        lambda f: order_hold_microdollars(1, [(1, f)]),
+        lambda f: split_fee(f, 100),
+        lambda f: split_fee(1, f),
+    ],
+    ids=[
+        "weighted_tokens.input_tokens",
+        "weighted_tokens.output_tokens",
+        "weighted_tokens.cached_tokens",
+        "price_at.index_level",
+        "price_at.percent_bps",
+        "pegged_bid_limit.index_level",
+        "pegged_bid_limit.percent_bps",
+        "pegged_bid_limit.ceiling",
+        "percent_of_index_bps.price",
+        "percent_of_index_bps.index_level",
+        "usage_cost_microdollars.price",
+        "usage_cost_microdollars.input_tokens",
+        "usage_cost_microdollars.output_tokens",
+        "usage_cost_microdollars.cached_tokens",
+        "request_hold_microdollars.ceiling",
+        "request_hold_microdollars.input_tokens",
+        "request_hold_microdollars.max_output_tokens",
+        "order_hold_microdollars.ceiling",
+        "order_hold_microdollars.ceiling_empty",
+        "order_hold_microdollars.request_input",
+        "order_hold_microdollars.request_max_output",
+        "split_fee.cost_microdollars",
+        "split_fee.fee_bps",
+    ],
+)
+def test_booleans_are_refused_for_every_numeric_argument(call: object, flag: bool) -> None:
+    with pytest.raises(ValueError, match="whole number"):
+        call(flag)  # type: ignore[operator]

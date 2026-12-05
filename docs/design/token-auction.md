@@ -1,26 +1,34 @@
-# NYTE Spare: a market for idle confidential capacity
+# The token auction: bids and offers for confidential inference
 
 Status: design, plus the first piece of code. `src/trusted_router/token_auction/`
 holds the rules as pure functions (the auction, an order's life, prices and
 charges) and the schema of the exchange database. Nothing calls them yet: no
 route, no service, no table in any deployed database. The sections marked
-"planned" describe what is not built. "NYTE Spare" is a working name.
+"planned" describe what is not built. The product has no public name yet;
+this document calls it the auction.
 
 ## Why
 
 Providers have confidential capacity that sits idle for part of every day, and
-buyers have work that does not need an answer now: evaluations, backfills,
-classification, document processing. Today the only way to connect them is the
-ordinary price list. This design lets a provider offer idle capacity through
-its dashboard at a price tied to the grade index, and lets a buyer post work
-with a price limit and a deadline. The buyer names a capability grade, not a
-model or a provider, and the work always runs in confidential compute.
+buyers have work that can wait: a minute, an hour, two days. Evaluations,
+backfills, classification, document processing, an agent's background steps.
+Today the only way to connect them is the ordinary price list. This design
+lets a provider offer capacity through its dashboard at a price tied to the
+grade index, and lets a buyer post work with a price limit and a deadline. The
+buyer names a capability grade, not a model or a provider, and the work always
+runs in confidential compute.
+
+The same auction prices a shortage. A bid may be above the index, and when
+there is less capacity than work the bids that pay most are served first, so
+the round's price says what a token is worth that minute. The market is
+therefore not only for idle capacity, and its price is published as its own
+series beside the index.
 
 Three things already exist and are reused, not replaced:
 
 - **The batch API** (quill-cloud-proxy, `docs/design/batch-api.md`): batches of
-  requests, stored encrypted, run by a worker inside the attested gateway. A
-  spare order is a batch with one more block.
+  requests, stored encrypted, run by a worker inside the attested gateway. An
+  order is a batch with one more block.
 - **Grades**: the index publishes four capability grades, and the catalog has an
   alias for each (`trustedrouter/frontier`, `advanced`, `professional`,
   `efficient`).
@@ -33,13 +41,14 @@ What is new is the part that decides who runs where, when, and at what price.
 
 | Term | Rule |
 | --- | --- |
-| Instrument | Work on one capability grade, run in confidential compute. B (Professional) and C (Efficient) first. |
+| Instrument | Work on one capability grade, run in confidential compute. Advanced, Professional and Efficient first: every grade with a member that a provider can serve in confidential compute. Frontier joins when one of its members can be. |
 | Deliverable | Any model on the grade's published, dated list. The grade is a floor (quality, context length, output length, features), not a model. An order that needs more than the floor is refused at entry, so every offer in a grade can serve every order in it. |
 | Quantity | Requests. One request occupies one slot of a provider's capacity until it finishes. |
 | Unit of charge | The weighted token: a cached input token counts 1, an uncached input token 10, an output token 40. |
 | Price | Microdollars per billion weighted tokens. Quoted to people as a percentage of the grade index. |
-| Order type | Limit only. A bid is good until its deadline, 2 to 48 hours out. |
-| Naming | Nobody is named before a fill. The result names the model that ran. |
+| Order type | Limit only, and the limit may be above the index. A bid is good until its deadline, from the next round (one minute) to 31 days out. |
+| At the deadline | Work still open runs at the spot price, in confidential compute, unless the buyer chose to cancel it instead. |
+| Naming | Nobody is named before a fill. The result names the model that ran, and the provider only if that provider opted in. |
 
 One number prices everything: at price `p` the input rate is `10p`, the output
 rate `40p` and the cached-input rate `p`, with no rounding between them. The
@@ -48,7 +57,12 @@ index quotes a blended token under its published mix (80 cached : 17 input :
 grade at $133 per billion tokens is a price of 35,945,945: $0.359 per million
 input tokens and $1.438 per million output tokens.
 
-The 1 : 10 : 40 shape is a choice, not a measurement (see Decisions).
+The mix is the index's own: it publishes 80 : 17 : 3 with every level and the
+auction uses the same one, so a job with that mix pays exactly the quoted
+percentage of the index. What the index does not publish is how much dearer
+an output token is than an input token. The 1 : 10 : 40 shape (output four
+times input, cached a tenth of it) is a common list-price shape and a choice,
+not a measurement of each grade's members (see Decisions).
 
 ## Orders and offers
 
@@ -66,12 +80,22 @@ what it funded. A buyer who types "40% of index" gets a ceiling of that
 percentage at the index level of the moment.
 
 **An offer** is a provider's limit for one model in one grade plus a ceiling on
-concurrent spare requests. Each round the offer's quantity is the ceiling less
-what is already running, never below zero, and an offer with nothing free
-stays out of the round. A provider pauses and resumes its own offer; the
-exchange can suspend one. A provider has one offer per model in a grade.
-Withdrawing ends an offer: its row stays for the grants that name it, and the
-model can be offered again as a new offer.
+the requests it runs at once for the auction. Each round the offer's quantity
+is the ceiling less the work already granted to it and not yet finished or
+handed back, never below zero, and an offer with nothing free stays out of
+the round. Capacity is taken when a round grants it, before any gateway has
+claimed the work, and comes back when the grant settles or lapses. A provider
+pauses and resumes its own offer; the exchange can suspend one. A provider
+has one offer per model in a grade, and an offer's provider and model never
+change. Withdrawing ends an offer: its row stays for the grants that name it,
+and the model can be offered again as a new offer.
+
+**Overload switches an offer off.** When a provider answers the auction's
+requests with overload errors (HTTP 529, or another status it uses for the
+same thing), the exchange pauses the offer itself, records why, and emails
+the provider. The work goes back to the book at no cost. The offer stays off
+until the provider turns it on again, after fixing what was wrong; the
+exchange does not try it again on a timer (planned, with the service).
 
 Bids and offers pegged to the index resolve through the same function, so
 equal percentages meet unless the bid's ceiling binds. An offer whose price
@@ -90,8 +114,7 @@ first expires what is past its deadline, then makes one call to
 1. Bids whose owner also has an offer in the round sit out. An account never
    trades with itself.
 2. Bids are ranked by higher limit, then earlier deadline, then earlier
-   arrival. Offers are ranked by lower limit, then other providers before the
-   operator's own capacity, then earlier arrival.
+   arrival. Offers are ranked by lower limit, then earlier arrival.
 3. The best bid is matched to the cheapest offer, and so on down both lists,
    while the bid's limit is at least the offer's.
 4. Every fill in the round trades at one price, the lowest that clears the
@@ -107,6 +130,12 @@ Four rounds, one provider offering 64 slots at 30:
 | The same, plus a second buyer at 45 | 64 to the first | 45 | Going first cost the second buyer's bid. |
 | The first buyer adds another order at 45 instead | 64 | 30 | The only buyer in a round is not bidding against itself. |
 | The first buyer, plus a buyer of 4 requests at 70 | 4, then 60 to the first | 50 | The first buyer is left wanting behind someone else, so its bid is the price. |
+
+A bid above the index is an ordinary bid. A buyer who needs the next round
+can bid 120% of the index: it is served before every lower bid and pays the
+round's price, never more than its limit. The price goes above the index
+only when a bid above the index is left wanting, which is what a shortage
+is, and that price is the information the market exists to publish.
 
 ### One exception to the textbook price
 
@@ -190,8 +219,9 @@ What the rule does not remove, each pinned by a test:
   thousand microdollars for an ordinary request at prices near the index.
 - **A provider's own offers set the price a lone buyer pays.** A provider
   can offer most of its capacity low and a little of it high: 64 slots at 30
-  and one at 49. A lone buyer whose limit is under 49 pays 30. One who can
-  pay 49 takes all 65 and pays 49 for each. That is a supply curve.
+  and one at 49. A lone buyer with a hundred requests and a limit from 30 to
+  48 fills 64 and pays 30. With a limit of 49 it takes all 65 and pays 49
+  for each. That is a supply curve.
   Competition between providers is what holds it down, and a grade with one
   provider has none.
 - **Against a lone buyer, offering below cost can pay.** The exception takes
@@ -204,16 +234,19 @@ What the rule does not remove, each pinned by a test:
   own bid of 3 would already be the price, and the cheaper offer could only
   lose.
 - **A buyer can claim an earlier deadline than it needs.** At a price the
-  earlier deadline goes first, the deadline is whatever the buyer says, and
-  an order that expires costs nothing. A buyer who could wait two days can
-  ask for two hours, go ahead of everyone at its price, and place the order
-  again when it runs out.
+  earlier deadline goes first, and the deadline is whatever the buyer says.
+  A buyer who chose to cancel at the deadline pays nothing for work still
+  open then, so one who could wait two days can ask for two hours, go ahead
+  of every order at its price with a later deadline, and place the order
+  again when it runs out. The default at the deadline, running the rest at
+  the spot price, takes most of the point out of it: a deadline claimed
+  early is then a deadline paid for.
 - **An offer that is never delivered still moves the price.** A fill counts
   in its round whether or not the work is later done. One provider offers
   ten slots at 10; one buyer bids 60 for ten requests and another 40 for
   five. The round clears ten at 40. Add five slots at 10 from an account
   that will not serve them, and it clears fifteen at 10: the first buyer
-  pays 10, and the five grants lapse at no cost to whoever offered them.
+  pays 10, and the grant of five lapses at no cost to whoever offered it.
   Only an admitted provider can offer. An offer whose grants lapse is a
   signal to watch and grounds to suspend it.
 
@@ -230,8 +263,7 @@ listed under Integrity.
 | Ties at a price go by time, or pro rata. | Earlier deadline first, then time. | At equal price the more urgent work goes first. Earliest-deadline-first is the usual discipline for deferrable loads (Bitar and Xu, arXiv:1407.1601, pair it with prices set per deadline; here the buyer sets the price, so that result does not carry over). It does not always finish the most orders: a large urgent order can hold back a small one. |
 | The best unfilled bid sets the price. | The same, except that the unfilled work of a round's only buyer does not count. | Above. |
 | Self-match prevention is mostly specified for continuous trading; some venues also apply it at auction order entry. | Written for the auction: the bid sits out, the offer stays. | A provider buying its own capacity would print volume and a price with no transfer behind them. |
-| An operator that also trades is treated as any member. | The operator's capacity is marked, used last at its price, and its share of each round's volume is published. | Benchmark principles ask that a published price be anchored in arm's-length transactions (IOSCO, Principles for Financial Benchmarks, principle 7). The operator selling into its own market is one conflict a reader should be able to see. Trades between related accounts are a separate matter, for surveillance. |
-| Index-linked trades are kept out of the index they reference. | Spare prices are a separate published series and never an input to the grade index. | Pegged orders reference the index; an index fed by them would chase itself. |
+| Index-linked trades are kept out of the index they reference. | Auction prices are a separate published series and never an input to the grade index. | Pegged orders reference the index; an index fed by them would chase itself. |
 
 ## An order's life
 
@@ -266,10 +298,13 @@ takes no cancel and no deadline.
   reopened: what is delivered is charged and what comes back is closed. The
   cancel is meant to withdraw the grants no gateway has claimed yet, so
   that only requests already running finish (planned, with the service).
-- At the deadline, open work is dropped. Running it at the ordinary price
-  instead is a planned choice at entry. It has to keep the work in
-  confidential compute, which the ordinary lane does not promise today (see
-  Open problems). An order whose work is all granted has nothing to drop:
+- At the deadline, open work leaves the auction. By default it then runs at
+  the spot price, the router's ordinary price for the grade; the buyer can
+  choose at entry to cancel it instead. Either way the order expires here,
+  and the run at the spot price is a separate purchase (planned): it has to
+  keep the work in confidential compute, which the ordinary lane does not
+  promise today, and it needs a funding check of its own (see Open
+  problems). An order whose work is all granted has nothing to drop:
   the model lets it expire, and the planned sweep leaves it alone, because
   if any of that work comes back the order is open again and the next round
   expires it before anything can match.
@@ -282,11 +317,14 @@ takes no cancel and no deadline.
   because the next round can fill the rest. After a cancel or a deadline
   the release waits for the granted work, and until then the unused part
   stays held. The release is written for every final order, with no
-  exceptions. For an order whose hold the ledger refused, or one canceled
-  before its hold landed, it finds nothing held and changes nothing. It is
-  written all the same so that a hold which lands late, after a cancel that
-  raced it, is still let go. That depends on the worker applying one
-  order's instructions in the order they were written (planned).
+  exceptions. Where the ledger refused the hold, the refusal is recorded on
+  the hold's own row and the release moves no money. Where an order was
+  canceled before its hold was answered, the hold can still land, and the
+  release then returns it: that is why it is written all the same. A
+  refused hold rejects the order only if it is still pending; an order
+  canceled in the meantime stays canceled. All of it depends on the worker
+  applying one order's instructions in the order they were written
+  (planned).
 
 `lifecycle.OrderState` is this model. It can be built only in a state its
 steps can reach, and the database's CHECK constraints accept exactly the
@@ -316,8 +354,9 @@ where a rule below says so.
   million requests, which together carry at most 10^15 weighted tokens in
   the worst case, so any grant, which is some of one order's requests, can be
   charged. An order's hold is at most 10^15 microdollars. An offer runs at
-  most a million requests at once. The index level is at most 10^12 and a
-  peg at most a hundred times the index. `pricing.py` and `lifecycle.py`
+  most a million requests at once. A deadline is at most 31 days after the
+  order arrives. The index level is at most 10^12 and a peg at most a
+  hundred times the index. `pricing.py` and `lifecycle.py`
   refuse anything outside these and the schema repeats each bound on the
   column that stores it. A peg can still resolve above the largest price:
   it is refused where it would become a ceiling, and an offer priced above
@@ -340,17 +379,18 @@ where a rule below says so.
   round, which is not built yet.
 
 The exchange asks the ledger for three things: one hold per order, one
-charge per grant and one release per order. It writes them as rows in
-`auction_ledger_outbox`, each with an idempotency key, and a worker (not built
-yet) applies them. Requests in a spare batch do not go through per-request
+charge per grant that cost anything, and one release per order. It writes
+them as rows in `auction_ledger_outbox`, each with an idempotency key, and a
+worker (not built yet) applies them. A grant whose charge rounds to zero gets
+no charge row. Requests in an auction order do not go through per-request
 authorize and settle. A grant usually covers many requests, but a round can
 split an order into grants as small as one request, so the charges are
 bounded by the order's requests and not by a constant. The ledger cannot
 apply these rows as it stands; what it needs is under Open problems.
 
 The outbox table bounds what the exchange can ask the ledger for. It allows
-one hold and one release per order and one charge per grant, whatever key a
-second attempt carries. A charge must name its grant's order and carry
+one hold and one release per order and at most one charge per grant,
+whatever key a second attempt carries. A charge must name its grant's order and carry
 exactly the amount that grant recorded, so only a settled grant with
 delivered work can be charged. Triggers keep it that way over time: a settled
 or lapsed grant never changes, and an outbox row is never deleted and changes
@@ -383,22 +423,26 @@ by removing its charge or requeueing it under another key.
 | Table | Holds |
 | --- | --- |
 | `auction_grades` | One row per grade. A round locks it, so one matcher clears a grade at a time. `halted` is the kill switch. |
-| `auction_offers` | Provider offers: limit, ceiling, running count, status. |
+| `auction_offers` | Provider offers: limit, ceiling, count of granted work, status, why the exchange paused it, whether the provider is named. |
 | `auction_orders` | Buyer orders: ceiling and optional peg, deadline, the four quantities, hold and charged. |
-| `auction_clears` | One row per round per grade: price, volume, imbalance, the operator's share. The tape. |
+| `auction_clears` | One row per round per grade: price, volume, imbalance. The tape. |
 | `auction_grants` | Fills waiting to be run, claimed under a lease, then settled with what was delivered. Each carries its round's grade and price and both parties by foreign key. |
-| `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, one charge per grant. |
+| `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, at most one charge per grant, and whether a hold was refused. |
 | `auction_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
 
 What the tables refuse by themselves: an order state the lifecycle model
-cannot reach; a round whose recorded volume is not the smaller of its
-recorded demand and supply; a grant outside its round's grade and price, or
-between one account's order and offer; a charge that is not the grant's
-weighted tokens at its price; a charge on an order none of whose work is
-done; a settled grant that names no gateway; a second offer of a model by a
-provider in a grade while the first is not withdrawn; a second charge for a
-grant; any change to a settled or lapsed grant, or to an outbox row beyond
-marking it applied; and a stored price, peg, index level, order size, order
+cannot reach; a deadline that is not after the order arrived, or is more
+than 31 days after it; a round whose recorded volume is not the smaller of
+its recorded demand and supply; a grant outside its round's grade and
+price, or between one account's order and offer; a charge that is not the
+grant's weighted tokens at its price; a charged total above zero on an
+order none of whose work is done; a settled grant that names no gateway; a
+second offer of a model by a provider in a grade while the first is not
+withdrawn; a pause cause on an offer that is not paused; a refusal recorded
+on an outbox row that is not an applied hold; a second charge for a grant;
+any change to an offer's id, grade, owner, provider or model, to a settled
+or lapsed grant, or to an outbox row beyond marking it applied (and, for a
+hold, refused); and a stored price, peg, index level, order size, order
 hold, offer capacity, grant size or grant usage above its bound. None of it
 can be sidestepped with a NULL. A CHECK passes when its condition comes out
 unknown, which a NULL in one of its columns can cause, and a foreign key is
@@ -409,15 +453,17 @@ the ones that may be empty.
 
 What they leave to the transaction that writes a round (step 2 below, to be
 tested against the pure model): that an offer enters the round with its
-free capacity, and not at all when it has none; that the book is small
-enough for the round's totals; that a round's totals are the book's, and
-that its grants add up to its volume and its house volume; that a grant's
-price is inside both limits and its quantity inside the order's open work
-and the offer's free capacity; that an order's charged
-total is the sum of its grants' charges; that a hold row carries the
-order's hold and the release what is left of it, neither of which the
-outbox checks; that the release is written when the order is final; and
-that a withdrawn offer is not revived.
+free capacity, and not at all when it has none; that a deadline is at
+least a minute away when the order arrives (the service's clock and the
+database's differ by a little, so the table checks only that it is after
+the order's arrival); that the book is small enough for the round's
+totals; that a round's totals are the book's, and that its grants add up
+to its volume; that a grant's price is inside both limits and its quantity
+inside the order's open work and the offer's free capacity; that an
+order's charged total is the sum of its grants' charges; that a hold row
+carries the order's hold and the release what is left of it, neither of
+which the outbox checks; that the release is written when the order is
+final; and that a withdrawn offer is not revived.
 
 Operating rules, from what goes wrong with queues in PostgreSQL: keep
 transactions short (a long one holds back vacuum for every table), poll
@@ -429,7 +475,7 @@ is under Open problems).
 ## How it runs (planned)
 
 ```
-buyer ──batch + spare block──▶ gateway enclave ──order──▶ exchange ──hold──▶ ledger
+buyer ─batch + auction block─▶ gateway enclave ──order──▶ exchange ──hold──▶ ledger
                                      ▲                       │ every 60 s: clear
                                      │                       ▼
 provider enclave ◀──requests── batch worker ◀──claim── grants
@@ -438,9 +484,22 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
                                   exchange ──charge / release──▶ ledger ──▶ provider earnings
 ```
 
-- **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and a
-  `spare` block (`max_price`, `finish_within`, `on_deadline`). The gateway
-  stores the batch as it does today and registers the order.
+- **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and
+  an `auction` block (`max_price`, `finish_within`, `on_deadline`). The
+  gateway stores the batch as it does today and registers the order.
+  `finish_within` runs from one minute (the next round) to 31 days; the
+  screens offer 1, 5 and 15 minutes, 1, 2, 4, 8, 24 and 48 hours, 7 days and
+  a month. An order of a week or a month is kept as long as the exchange can
+  keep it and no longer: a change to the grade's list, a halt or a gateway
+  release can end it early, and the buyer is told. A single chat request can
+  carry the same block, which makes it an order of one (planned).
+- **For agents.** The block is the whole interface: a grade alias, a price
+  as a percentage of the index, how long the answer can wait, and the
+  default that work still open at the deadline runs at the spot price. An
+  agent that bids at or below the index therefore never pays more than the
+  ordinary call; it only waits longer. The instructions are one short page
+  and a line in the catalog's machine-readable description (planned, with
+  the routes).
 - **Round.** A scheduled job per grade locks the grade row (`FOR NO KEY
   UPDATE`, which does not hold up new orders), reads the book,
   resolves pegs against the index, calls `clear`, and writes the round, its
@@ -449,18 +508,19 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   it claims video jobs today, runs the requests against the provider's
   attested endpoint, and reports delivered counts and token totals per grant.
 - **The request path is untouched.** No live request reads the exchange
-  database or waits on a round. Spare work uses capacity the provider declared
-  spare, behind its ceiling.
+  database or waits on a round. Auction work uses the capacity a provider
+  offered, behind its ceiling.
 
 ## Market data and integrity (planned)
 
-- **Per round, public:** price, volume, demand and supply at the price, the
-  operator's share. No identities.
+- **Per round, public:** price, volume, demand and supply at the price. No
+  identities.
 - **Per day, public:** volume-weighted price, volume and rounds traded per
   grade, as its own series.
 - **Audit:** every order, offer, round and grant event is appended in order.
   The engine is a pure function, so a round can be replayed from its inputs.
-- **Bounds:** bids above 100% of index are refused; each grade can be halted;
+- **Bounds:** a bid may be above the index, up to a hundred times it; each
+  grade can be halted;
   a buyer can cancel everything at once; a provider can pause.
 - **Not allowed:** trading with yourself or an affiliate, bids or offers
   placed to be withdrawn, arranged trades, trading to move the published
@@ -478,13 +538,22 @@ read even with cloud administrator rights:
 
 - the client verifies the gateway's attestation and seals each request to a
   key that exists only inside attested enclaves;
-- a job stays sealed while it waits, for hours or days;
+- a job stays sealed while it waits, however long;
 - results are sealed to a key the buyer generated.
 
 What stays visible is stated plainly: request counts and sizes, timing, the
 grade, and token totals for billing. The provider's enclave sees the request
-while it runs. The key-custody choice and the client change belong to the
-gateway repository's design.
+while it runs.
+
+Decided: the key is held by enclaves and passed from enclave to enclave. It
+is created inside a gateway enclave, and a running enclave hands it to
+another only after checking that enclave's attestation against the signed,
+publicly logged release list; that check is part of the measured code. No
+cloud key service can release it, so no administrator can. The cost is that
+if every enclave stops at once the key is gone, and queued jobs have to be
+submitted again. The scope is every batch, not only auction orders: text,
+image and video jobs are all to be sealed this way. The protocol and the
+client change belong to the gateway repository's design.
 
 ## What this change contains
 
@@ -501,10 +570,13 @@ gateway repository's design.
 1. This change: the rules and the schema.
 2. The book on PostgreSQL: place, cancel, run a round, claim, report, expire,
    each one transaction, tested against the pure model.
-3. The service and the internal routes; the `spare` block on batches; the
-   grant claim in the gateway worker (quill-cloud-proxy).
-4. The provider's offer screen, the buyer's order screen, the public tape.
-5. Sealed batches.
+3. The service and the internal routes; the `auction` block on batches and
+   on single requests; the run at the spot price at a missed deadline; the
+   grant claim in the gateway worker (quill-cloud-proxy); the pause on
+   overload errors and the email that goes with it.
+4. The provider's offer screen, the buyer's order screen, the public tape,
+   and the page of instructions for agents.
+5. Sealed batches, for every kind of batch.
 
 ## Open problems
 
@@ -513,10 +585,15 @@ builds the part it concerns, except the first, which decides how much of
 the ledger has to change and so comes before step 2.
 
 - **How the rows reach the ledger.** The ledger's reservation was made for
-  a request. It is taken for a workspace and an API key, it expires if it
-  is not settled in time (a sweep returns it), and it settles once, for one
-  amount. A spare order holds money for up to 48 hours and is charged once
-  per grant. Two ways to close the gap:
+  a request. It is taken for a workspace and an API key and it settles
+  once, for one amount. On the typed request path of the Spanner store it
+  also expires: a sweep returns a reservation that was not settled in
+  time, except one whose settlement instruction is still pending or dead.
+  The other stores have no expiry of their own. An auction order holds
+  money until it is final, which is its deadline plus however long its
+  last granted work takes to finish or be handed back, so up to 31 days
+  and a little more, and it is charged once per grant. Two ways to close
+  the gap:
   - *Settle once.* The hold is one reservation that lives as long as the
     order. The exchange adds up the grants' charges itself (it already
     keeps the order's charged total), and the release settles the
@@ -535,15 +612,23 @@ the ledger has to change and so comes before step 2.
 
   Either way the provider's side is new. The ledger pays earnings today
   for an app's markup and for a custom model, each under its own kind. A
-  provider's share of spare work needs a kind of its own, and it can be
+  provider's share of auction work needs a kind of its own, and it can be
   paid as one sum per provider per pass of the worker, not one write per
-  grant. And a reservation today names an API key: a spare order needs a
-  rule for which key that is, or a hold that belongs to the workspace
+  grant. And a reservation today names an API key: an auction order needs
+  a rule for which key that is, or a hold that belongs to the workspace
   alone.
-- **Refused holds, retries and races.** An outbox row has one mark,
-  `applied_at`, and it means the ledger has given its final answer. A hold
-  the ledger refuses for lack of funds is marked applied, and the order is
-  rejected in the same step. A failure that is not final, such as a
+
+  An order of a week or a month adds a question of its own: whether its
+  whole ceiling stays held the whole time. The alternative is a hold taken
+  for a shorter window and renewed, with the order ended when a renewal is
+  refused, which is one reason such orders are kept only as long as they
+  can be.
+- **Refused holds, retries and races.** An outbox row is marked once, with
+  `applied_at`, when the ledger has given its final answer, and a hold row
+  records in `refused` whether that answer was no. A hold the ledger
+  refuses for lack of funds is marked applied and refused, and the order
+  is rejected in the same step if it is still pending; an order canceled
+  in the meantime stays canceled. A failure that is not final, such as a
   timeout, leaves the row unmarked; the count of attempts and the time of
   the next one are kept beside the row, because the row itself changes
   once. A cancel can arrive while the hold of a `pending_new` order is
@@ -556,10 +641,12 @@ the ledger has to change and so comes before step 2.
   a second matcher out and lets new orders and offers in. A test shows
   both, and that `FOR UPDATE` would keep new orders out. The transactions
   of step 2 need one lock order to stay clear of deadlocks: grants, then
-  the order, then the offer. An offer's running count is one row that
-  every claim and every report for that offer updates. If a busy offer
-  makes it a bottleneck, the count can be derived from the offer's claimed
-  grants.
+  the order, then the offer. An offer's count of granted work is one row
+  that every round, every settlement and every lapse for that offer
+  updates: capacity is taken when the round grants it, not when a gateway
+  claims it, or a second round would grant the same slot again. If a busy
+  offer makes the row a bottleneck, the count can be derived from the
+  offer's grants that are offered or claimed.
 - **Retention.** Settled grants and ledger rows are to leave by partition.
   PostgreSQL requires the partition key in every unique key, and the
   outbox's limits (one hold and one release per order, one charge per
@@ -567,10 +654,13 @@ the ledger has to change and so comes before step 2.
   an order shares, such as the order's creation time, carried on its
   grants and ledger rows and tied to the order by the foreign key. An
   order's rows then leave together and the limits still hold.
-- **Which grant runs first.** A round's grants share one creation time, so
-  within a round a gateway takes them in id order. If gateways, and not
-  capacity, are what work waits for, a grant should carry its order's
-  deadline and be claimed earliest first. The indexes on a grant's offer
+- **Which grant runs first.** Nothing orders a claim unless the claim asks:
+  the query has to say `ORDER BY created_at, grant_id` with `FOR UPDATE
+  SKIP LOCKED`, and the index on unclaimed grants serves that order. A
+  round's grants share one creation time, so within a round they then go
+  in id order, apart from any that another gateway has locked. If
+  gateways, and not capacity, are what work waits for, a grant should
+  carry its order's deadline and be claimed earliest first. The indexes on a grant's offer
   and on its round come with the readers that need them (the provider's
   screen, the tape).
 - **Sizing a hold without knowing the model.** The hold is a ceiling on
@@ -579,40 +669,76 @@ the ledger has to change and so comes before step 2.
   that reasons spends output tokens the buyer never sees. The ceiling has
   to be stated in the grade's terms and enforced by the gateway as it runs
   each request. For a sealed batch only the gateway's enclave can count.
-- **Rolling over at the deadline.** Running unfinished work at the
-  ordinary price has to keep it in confidential compute. The ordinary
-  lane's grade aliases promise no privacy floor today, so a rollover needs
-  a route limited to confidential providers. It also needs a funding check
-  of its own, because the hold was sized at the order's limit and the
-  ordinary price is higher. And expiry has to run for a halted grade,
-  where no round does.
-- **Sealed batches that wait.** A sealed order can wait up to 48 hours.
-  The key that opens it has to outlive a gateway release and work for
+- **Running at the spot price at the deadline.** It is the default, so it
+  has to exist before the first order is taken. The run has to stay in
+  confidential compute, and the ordinary lane's grade aliases promise no
+  privacy floor today, so it needs a route limited to confidential
+  providers and a rule for which of the grade's models it picks. It needs
+  a funding check of its own, because the hold was sized at the order's
+  limit and the spot price can be higher: the buyer has to have agreed to
+  a ceiling for it, or the work is canceled and the buyer told. In a
+  shortage there may be no capacity at the spot price either, and then
+  the work fails the way an ordinary request does. And expiry has to run
+  for a halted grade, where no round does.
+- **Overload and the switch-off.** The rule is simple to state and needs
+  numbers: which answers count (529, and 503 or 429 where a provider uses
+  them for the same thing), how many in how long, and whether one bad
+  minute should take a provider out until somebody acts. The email needs
+  an address the provider confirmed, and one message per switch-off, not
+  one per error.
+- **An order of one request and one minute.** A chat request that waits
+  for the next round is held open by the gateway for up to a minute, then
+  runs on its grant or at the spot price. That is a connection held per
+  waiting request, a different load from a batch that sits in storage,
+  and it needs a limit of its own. Rounds could also run more often than
+  once a minute in the grades where such orders are common.
+- **Sealed batches that wait.** A sealed order can wait up to a month. The
+  key that opens it has to outlive a gateway release and work for
   whichever replica claims the grant, and the operator must not be able to
-  use it. That design belongs to the gateway repository.
+  use it. With the key held only by enclaves, every release has to hand it
+  to the next before the last old enclave stops, and a month is many
+  releases; an order that long is one more thing a full stop loses. That
+  design belongs to the gateway repository.
 
-## Decisions for the operator
+## Decisions
+
+Decided by the operator (2026-12-05):
+
+- **Bids above the index** are allowed. The auction is where a shortage is
+  priced.
+- **The rate card** uses the index's mix.
+- **What a fill reveals:** the model, in each result. The provider stays
+  hidden unless it opts in.
+- **Missed deadlines:** the work runs at the spot price unless the buyer
+  chose to cancel it.
+- **Deadlines** run from the next round to a month. A week or a month is
+  kept only as long as the exchange can keep it.
+- **Overload:** an offer that answers with overload errors is switched off,
+  the provider is emailed, and only the provider switches it on again.
+- **Grades:** Advanced, Professional and Efficient at launch.
+- **Sealed batches:** the key is held by enclaves, and every kind of batch
+  is to be sealed.
+
+Still open:
 
 - **Rate-card shape.** Cached 1, input 10, output 40 is a common list-price
-  shape, not derived from the grade's members. It could be set per grade.
+  shape, not derived from the grade's members. It could be set per grade
+  once the index publishes each grade's own relation.
 - **Price rule.** The rule above gives the room between an offer and a bid to
-  the buyer (the lowest clearing price) and spares a lone buyer from bidding
+  the buyer (the lowest clearing price) and keeps a lone buyer from bidding
   against itself. The alternatives: no exception (a lone buyer with a large
   batch pays its own limit), a midpoint (pays providers more, gives buyers
   more reason to shade), or a price per buyer (each pays the best bid it kept
   waiting: fewer reasons to shade, but two prices in one round).
-- **Tie-break.** Deadline before arrival is unusual, and a buyer can claim a
-  deadline it does not need. Arrival only is the conventional alternative
-  and cannot be claimed; smallest order first would finish more orders.
-- **Rounding.** A charge rounds to the nearest microdollar per grant. That
-  favors neither side on average and lets a buyer who splits work into tiny
-  orders shave up to half a microdollar per grant. Rounding up would close
-  that and would cost every buyer up to a microdollar per grant.
+- **Tie-break.** Deadline before arrival is unusual, and a buyer who cancels
+  at the deadline can claim one it does not need. Arrival only is the
+  conventional alternative and cannot be claimed; smallest order first would
+  finish more orders.
+- **Rounding.** A charge rounds to the nearest microdollar per grant, and an
+  exact half rounds up, in the provider's favor. A buyer who splits work
+  into tiny orders can shave up to half a microdollar per grant. Rounding up
+  would close that and would cost every buyer up to a microdollar per grant.
 - **Fee.** The split takes any rate; none is chosen.
-- **What a fill reveals.** The model, the provider, or both.
-- **The operator's own capacity.** Whether it may be offered at all, and
-  whether the published price should leave out rounds it supplied.
-- **Missed deadlines.** Drop by default, or roll to the ordinary price by
-  default once a rollover can stay in confidential compute.
 - **How the ledger is charged.** Settle each order once at the end, or
   capture each grant as it lands (Open problems, first item).
+- **The name.**

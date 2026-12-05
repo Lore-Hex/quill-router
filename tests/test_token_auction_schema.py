@@ -11,6 +11,7 @@ import os
 import re
 import uuid
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
 from itertools import product
 from pathlib import Path
 
@@ -24,7 +25,9 @@ from trusted_router.token_auction.clearing import Ask, Bid, Fill, clear
 from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
     MAX_OFFER_CONCURRENCY,
+    MAX_ORDER_DEADLINE_SECONDS,
     MAX_ORDER_REQUESTS,
+    OFFER_PAUSED_FOR_ERRORS,
     GrantStatus,
     OfferStatus,
     OnDeadline,
@@ -50,12 +53,13 @@ def _allowed(constraint: str) -> set[str]:
     """The quoted values of a named CHECK (... IN (...)) constraint."""
     match = re.search(rf"CONSTRAINT {constraint} CHECK \((\w+) IN \(([^)]*)\)\)", SCHEMA)
     assert match, f"{constraint} not found"
-    return set(re.findall(r"'([^']+)'", match.group(2)))
+    return set(re.findall(r"'([^']*)'", match.group(2)))
 
 
 def test_the_status_lists_are_the_ones_the_code_uses() -> None:
     assert _allowed("auction_orders_status") == {status.value for status in OrderStatus}
     assert _allowed("auction_offers_status") == {status.value for status in OfferStatus}
+    assert _allowed("auction_offers_paused_for") == {"", OFFER_PAUSED_FOR_ERRORS}
     assert _allowed("auction_grants_status") == {status.value for status in GrantStatus}
     assert _allowed("auction_orders_on_deadline") == {choice.value for choice in OnDeadline}
 
@@ -106,6 +110,11 @@ def test_the_bounds_in_the_schema_are_the_ones_the_code_checks() -> None:
     assert _bound("auction_offers_capacity", "in_flight") == MAX_OFFER_CONCURRENCY
     assert _bound("auction_grants_positive", "quantity") == min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)
 
+    deadline_body = SCHEMA.split("CONSTRAINT auction_orders_deadline_in_range CHECK", 1)[1].split("CONSTRAINT", 1)[0]
+    days = re.search(r"interval '(\d+) days'", deadline_body)
+    assert days, "auction_orders_deadline_in_range does not bound the deadline in days"
+    assert int(days.group(1)) * 24 * 3600 == MAX_ORDER_DEADLINE_SECONDS
+
 
 def test_every_statement_can_be_applied_again() -> None:
     creates = re.findall(r"^CREATE [^\n]*", SCHEMA, flags=re.MULTILINE)
@@ -147,7 +156,7 @@ def _order(db: psycopg.Connection, **columns: object) -> str:
         "status": "new",
         "limit_price": 14_378_378,
         "limit_bps": 4000,
-        "deadline": "2030-01-01T00:00:00Z",
+        "deadline": datetime.now(UTC) + timedelta(days=1),
         "quantity": 10,
         "open_quantity": 10,
         "hold_microdollars": 1_000_000,
@@ -281,21 +290,25 @@ COLUMN_TYPES = {
     "bigint": {
         "auction_offers": "limit_price sequence",
         "auction_orders": "limit_price hold_microdollars charged_microdollars sequence",
-        "auction_clears": "clear_id index_level price volume house_volume demand_at_price supply_at_price",
+        "auction_clears": "clear_id index_level price volume demand_at_price supply_at_price",
         "auction_grants": "clear_id price weighted_tokens charged_microdollars",
         "auction_ledger_outbox": "outbox_id amount_microdollars provider_microdollars fee_microdollars",
         "auction_events": "event_id clear_id",
     },
     "text": {
         "auction_grades": "grade halted_reason",
-        "auction_offers": "offer_id grade owner provider model status",
+        "auction_offers": "offer_id grade owner provider model status paused_for",
         "auction_orders": "order_id grade owner batch_id status on_deadline",
         "auction_clears": "grade",
         "auction_grants": "grant_id grade order_id buyer offer_id seller status claimed_by",
         "auction_ledger_outbox": "kind order_id grant_id idempotency_key",
         "auction_events": "kind grade order_id offer_id grant_id",
     },
-    "boolean": {"auction_grades": "halted", "auction_offers": "house"},
+    "boolean": {
+        "auction_grades": "halted",
+        "auction_offers": "reveal_provider",
+        "auction_ledger_outbox": "refused",
+    },
     "jsonb": {"auction_events": "detail"},
 }
 
@@ -315,7 +328,7 @@ def test_every_column_is_stored_as_the_type_its_values_need(db: psycopg.Connecti
 
 
 def test_a_deadline_is_the_same_instant_in_any_session_zone(db: psycopg.Connection) -> None:
-    order_id = _order(db, deadline="2030-01-01T00:00:00+05:00")
+    order_id = _order(db, created_at="2029-12-30T00:00:00Z", deadline="2030-01-01T00:00:00+05:00")
 
     with db.transaction():
         db.execute("SET LOCAL timezone = 'America/Los_Angeles'")
@@ -385,25 +398,25 @@ def test_what_a_row_starts_as(db: psycopg.Connection) -> None:
     offer = db.execute(
         "INSERT INTO auction_offers (offer_id, grade, owner, provider, model, limit_bps, max_concurrency) "
         "VALUES (%s, 'B', 'ws-provider', %s, 'example/model', 2500, 64) "
-        "RETURNING status, limit_price, in_flight, house",
+        "RETURNING status, paused_for, limit_price, in_flight, reveal_provider",
         [uuid.uuid4().hex, uuid.uuid4().hex],
     ).fetchone()
-    assert offer == ("paused", None, 0, False)
+    assert offer == ("paused", "", None, 0, False)
 
     order = db.execute(
         "INSERT INTO auction_orders (order_id, grade, owner, batch_id, limit_price, deadline, quantity, "
         "open_quantity, hold_microdollars) "
-        "VALUES (%s, 'B', 'ws-buyer', %s, 14378378, '2030-01-01T00:00:00Z', 10, 10, 1000000) "
+        "VALUES (%s, 'B', 'ws-buyer', %s, 14378378, now() + interval '1 day', 10, 10, 1000000) "
         "RETURNING status, on_deadline, limit_bps, granted_quantity, done_quantity, charged_microdollars",
         [uuid.uuid4().hex, uuid.uuid4().hex],
     ).fetchone()
-    assert order == ("pending_new", "cancel", None, 0, 0, 0)
+    assert order == ("pending_new", "spot", None, 0, 0, 0)
 
     round_ = db.execute(
         "INSERT INTO auction_clears (grade, cleared_at) VALUES ('B', clock_timestamp()) "
-        "RETURNING index_level, price, volume, house_volume, demand_at_price, supply_at_price"
+        "RETURNING index_level, price, volume, demand_at_price, supply_at_price"
     ).fetchone()
-    assert round_ == (None, None, 0, 0, 0, 0)
+    assert round_ == (None, None, 0, 0, 0)
 
     grant = db.execute(
         "SELECT status, claimed_by, lease_expires_at, delivered_quantity, weighted_tokens, charged_microdollars "
@@ -414,10 +427,11 @@ def test_what_a_row_starts_as(db: psycopg.Connection) -> None:
 
     instruction = db.execute(
         "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
-        "VALUES ('hold', %s, 1000000, %s) RETURNING grant_id, provider_microdollars, fee_microdollars, applied_at",
+        "VALUES ('hold', %s, 1000000, %s) "
+        "RETURNING grant_id, provider_microdollars, fee_microdollars, applied_at, refused",
         [_order(db), uuid.uuid4().hex],
     ).fetchone()
-    assert instruction == (None, 0, 0, None)
+    assert instruction == (None, 0, 0, None, False)
 
     event = db.execute(
         "INSERT INTO auction_events (kind, grade) VALUES ('order_accepted', 'B') "
@@ -468,15 +482,24 @@ def test_the_stored_arrival_numbers_decide_a_tie_in_the_auction(db: psycopg.Conn
     for these columns is what the auction takes."""
     first_offer, second_offer = "z" + uuid.uuid4().hex, "a" + uuid.uuid4().hex
     first_order, second_order = "z" + uuid.uuid4().hex, "a" + uuid.uuid4().hex
+    shared_deadline = datetime.now(UTC) + timedelta(days=1)
     for offer_id in (first_offer, second_offer):
         _offer(db, offer_id=offer_id, limit_bps=None, limit_price=30, max_concurrency=1)
     for order_id in (first_order, second_order):
-        _order(db, order_id=order_id, limit_bps=None, limit_price=30, quantity=1, open_quantity=1)
+        _order(
+            db,
+            order_id=order_id,
+            limit_bps=None,
+            limit_price=30,
+            deadline=shared_deadline,
+            quantity=1,
+            open_quantity=1,
+        )
 
     asks = [
-        Ask(offer_id, owner, limit_price, free_capacity(max_concurrency, in_flight), sequence, house)
-        for offer_id, owner, limit_price, max_concurrency, in_flight, sequence, house in db.execute(
-            "SELECT offer_id, owner, limit_price, max_concurrency, in_flight, sequence, house "
+        Ask(offer_id, owner, limit_price, free_capacity(max_concurrency, in_flight), sequence)
+        for offer_id, owner, limit_price, max_concurrency, in_flight, sequence in db.execute(
+            "SELECT offer_id, owner, limit_price, max_concurrency, in_flight, sequence "
             "FROM auction_offers WHERE offer_id = ANY(%s)",
             [[first_offer, second_offer]],
         )
@@ -570,6 +593,22 @@ SOME_DONE = {"status": "partially_filled", "open_quantity": 9, "done_quantity": 
     [
         ({"status": "open"}, "auction_orders_status"),
         ({"on_deadline": "retry"}, "auction_orders_on_deadline"),
+        (
+            {"created_at": "2030-01-01T00:00:00Z", "deadline": "2030-01-01T00:00:00Z"},
+            "auction_orders_deadline_in_range",
+        ),
+        (
+            {"created_at": "2030-01-01T00:00:00Z", "deadline": "2029-12-31T23:59:59Z"},
+            "auction_orders_deadline_in_range",
+        ),
+        (
+            {"created_at": "2030-01-01T00:00:00Z", "deadline": "2030-02-01T00:00:01Z"},
+            "auction_orders_deadline_in_range",
+        ),
+        (
+            {"created_at": "2030-01-01T00:00:00Z", "deadline": "2030-02-01T00:00:00.000001Z"},
+            "auction_orders_deadline_in_range",
+        ),
         ({"limit_price": 0}, "auction_orders_limit_in_range"),
         ({"limit_price": -1}, "auction_orders_limit_in_range"),
         ({"limit_price": MAX_PRICE + 1}, "auction_orders_limit_in_range"),
@@ -605,6 +644,26 @@ def test_a_bad_order_is_refused(db: psycopg.Connection, columns: dict[str, objec
         _order(db, **columns)
 
     assert refused.value.diag.constraint_name == constraint
+
+
+def test_an_orders_deadline_is_after_creation_and_at_most_31_days_out(db: psycopg.Connection) -> None:
+    """Exact edges of the deadline CHECK, including across DST transitions."""
+    created = datetime(2030, 1, 1, tzinfo=UTC)
+    _order(db, created_at=created, deadline=created + timedelta(microseconds=1), on_deadline="cancel")
+    _order(db, created_at=created, deadline=created + timedelta(seconds=60), on_deadline="spot")
+    _order(db, created_at=created, deadline=created + timedelta(seconds=MAX_ORDER_DEADLINE_SECONDS))
+
+    with db.transaction():
+        db.execute("SET LOCAL timezone = 'America/Los_Angeles'")
+        for start in (datetime(2026, 3, 1, tzinfo=UTC), datetime(2026, 11, 1, tzinfo=UTC)):
+            _order(db, created_at=start, deadline=start + timedelta(seconds=MAX_ORDER_DEADLINE_SECONDS))
+            with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+                _order(
+                    db,
+                    created_at=start,
+                    deadline=start + timedelta(seconds=MAX_ORDER_DEADLINE_SECONDS, microseconds=1),
+                )
+            assert refused.value.diag.constraint_name == "auction_orders_deadline_in_range"
 
 
 def test_an_order_is_charged_only_once_some_of_its_work_is_done(db: psycopg.Connection) -> None:
@@ -653,6 +712,10 @@ def test_a_batch_has_one_order(db: psycopg.Connection) -> None:
     ("columns", "constraint"),
     [
         ({"status": "open"}, "auction_offers_status"),
+        ({"status": "paused", "paused_for": "overload"}, "auction_offers_paused_for"),
+        ({"status": "live", "paused_for": "errors"}, "auction_offers_paused_for_only_when_paused"),
+        ({"status": "suspended", "paused_for": "errors"}, "auction_offers_paused_for_only_when_paused"),
+        ({"status": "withdrawn", "paused_for": "errors"}, "auction_offers_paused_for_only_when_paused"),
         ({"limit_bps": None}, "auction_offers_one_limit"),
         ({"limit_price": 1, "limit_bps": 1}, "auction_offers_one_limit"),
         ({"limit_bps": -5}, "auction_offers_limit_in_range"),
@@ -686,8 +749,86 @@ def test_an_offer_can_run_the_largest_number_of_requests_at_once(db: psycopg.Con
     _offer(db, max_concurrency=0)
 
 
+def test_an_offers_pause_cause_is_only_recorded_while_paused(db: psycopg.Connection) -> None:
+    for status in ("live", "paused", "suspended", "withdrawn"):
+        _offer(db, status=status, paused_for="")
+
+    offer_id = _offer(db, status="paused", paused_for=OFFER_PAUSED_FOR_ERRORS)
+
+    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+        db.execute("UPDATE auction_offers SET status = 'live' WHERE offer_id = %s", [offer_id])
+    assert refused.value.diag.constraint_name == "auction_offers_paused_for_only_when_paused"
+
+    db.execute("UPDATE auction_offers SET status = 'live', paused_for = '' WHERE offer_id = %s", [offer_id])
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        _offer(db, paused_for=None)
+
+
+def test_an_offer_hides_its_provider_by_default_and_refuses_null(db: psycopg.Connection) -> None:
+    default_offer = _offer(db)
+    opted_in = _offer(db, reveal_provider=True)
+
+    assert db.execute(
+        "SELECT reveal_provider FROM auction_offers WHERE offer_id = %s", [default_offer]
+    ).fetchone() == (False,)
+    assert db.execute(
+        "SELECT reveal_provider FROM auction_offers WHERE offer_id = %s", [opted_in]
+    ).fetchone() == (True,)
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        _offer(db, reveal_provider=None)
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("offer_id", "renamed-offer"),
+        ("grade", "A"),
+        ("owner", "ws-other-provider"),
+        ("provider", "other-provider"),
+        ("model", "example/other-model"),
+    ],
+)
+def test_an_offers_identity_cannot_be_changed(db: psycopg.Connection, column: str, value: str) -> None:
+    db.execute("INSERT INTO auction_grades (grade) VALUES ('A') ON CONFLICT DO NOTHING")
+    offer_id = _offer(db, status="live")
+
+    with pytest.raises(errors.RestrictViolation, match="cannot be changed"), db.transaction():
+        db.execute(
+            f"UPDATE auction_offers SET {column} = %s WHERE offer_id = %s",  # noqa: S608
+            [value, offer_id],
+        )
+
+    # A settled grant joined to this offer still cannot have its provider or model rewritten.
+    _grant(db, offer_id=offer_id, status="settled", **DELIVERED_ONE)
+    with pytest.raises(errors.RestrictViolation, match="cannot be changed"), db.transaction():
+        db.execute(
+            f"UPDATE auction_offers SET {column} = %s WHERE offer_id = %s",  # noqa: S608
+            [value, offer_id],
+        )
+
+
+def test_an_offers_ordinary_fields_can_still_be_changed(db: psycopg.Connection) -> None:
+    offer_id = _offer(db, status="paused", paused_for="", limit_bps=2500, max_concurrency=64, in_flight=0)
+
+    db.execute(
+        "UPDATE auction_offers SET status = 'paused', paused_for = 'errors', limit_bps = NULL, "
+        "limit_price = 50000, max_concurrency = 32, in_flight = 4, reveal_provider = true, "
+        "updated_at = now() WHERE offer_id = %s",
+        [offer_id],
+    )
+    db.execute(
+        "UPDATE auction_offers SET status = 'live', paused_for = '', limit_price = NULL, "
+        "limit_bps = 3000, sequence = nextval('auction_arrival_seq') WHERE offer_id = %s",
+        [offer_id],
+    )
+    db.execute("UPDATE auction_offers SET status = 'suspended' WHERE offer_id = %s", [offer_id])
+    db.execute("UPDATE auction_offers SET status = 'withdrawn' WHERE offer_id = %s", [offer_id])
+
+
 def test_an_offers_ceiling_can_be_lowered_below_what_is_running(db: psycopg.Connection) -> None:
-    """It then has nothing free (lifecycle.free_capacity) until work finishes."""
+    """It then has nothing free (lifecycle.free_capacity) until granted work settles or lapses."""
     offer_id = _offer(db, max_concurrency=8, in_flight=8)
 
     db.execute("UPDATE auction_offers SET max_concurrency = 2 WHERE offer_id = %s", [offer_id])
@@ -768,9 +909,21 @@ DELIVERED_ONE = {
         ({"status": "claimed"}, "auction_grants_lease_only_when_claimed"),
         ({"status": "claimed", "lease_expires_at": "2030-01-01T00:00:00Z"}, "auction_grants_lease_only_when_claimed"),
         ({"status": "lapsed", "lease_expires_at": "2030-01-01T00:00:00Z"}, "auction_grants_lease_only_when_claimed"),
+        (
+            {"status": "lapsed", "claimed_by": "gateway-1", "lease_expires_at": "2030-01-01T00:00:00Z"},
+            "auction_grants_lease_only_when_claimed",
+        ),
         ({"status": "settled", "lease_expires_at": "2030-01-01T00:00:00Z"}, "auction_grants_lease_only_when_claimed"),
+        (
+            {"status": "settled", "claimed_by": None, "lease_expires_at": "2030-01-01T00:00:00Z"},
+            "auction_grants_lease_only_when_claimed",
+        ),
         ({"lease_expires_at": "2030-01-01T00:00:00Z"}, "auction_grants_lease_only_when_claimed"),
         ({"claimed_by": "gateway-1"}, "auction_grants_lease_only_when_claimed"),
+        (
+            {"claimed_by": "gateway-1", "lease_expires_at": "2030-01-01T00:00:00Z"},
+            "auction_grants_lease_only_when_claimed",
+        ),
         ({"status": "claimed", "claimed_by": "gateway-1"}, "auction_grants_lease_only_when_claimed"),
         ({"status": "settled", "claimed_by": None}, "auction_grants_lease_only_when_claimed"),
         (
@@ -884,6 +1037,10 @@ def test_a_grant_can_lapse_before_or_after_it_is_claimed(db: psycopg.Connection)
         [claimed],
     )
 
+    with pytest.raises(errors.CheckViolation) as kept_lease, db.transaction():
+        db.execute("UPDATE auction_grants SET status = 'lapsed' WHERE grant_id = %s", [claimed])
+    assert kept_lease.value.diag.constraint_name == "auction_grants_lease_only_when_claimed"
+
     db.execute(
         "UPDATE auction_grants SET status = 'lapsed', lease_expires_at = NULL WHERE grant_id = ANY(%s)",
         [[unclaimed, claimed]],
@@ -894,6 +1051,36 @@ def test_a_grant_can_lapse_before_or_after_it_is_claimed(db: psycopg.Connection)
         [[unclaimed, claimed]],
     ).fetchall()
     assert rows == [("lapsed", None), ("lapsed", "gateway-1")]
+
+
+def test_every_grant_status_and_lease_combination_is_checked(db: psycopg.Connection) -> None:
+    """All 16 combinations of (status, claimed_by set?, lease set?): the exact
+    5 allowed ones succeed and the other 11 fail the lease CHECK."""
+    allowed = {
+        ("offered", False, False),
+        ("claimed", True, True),
+        ("settled", True, False),
+        ("lapsed", False, False),
+        ("lapsed", True, False),
+    }
+    accepted = set()
+    for status, has_gateway, has_lease in product(
+        [s.value for s in GrantStatus], [False, True], [False, True]
+    ):
+        cols: dict[str, object] = {
+            "status": status,
+            "claimed_by": "gateway-1" if has_gateway else None,
+            "lease_expires_at": "2030-01-01T00:00:00Z" if has_lease else None,
+        }
+        try:
+            with db.transaction():
+                _grant(db, **cols)
+        except errors.CheckViolation as refused:
+            assert refused.diag.constraint_name == "auction_grants_lease_only_when_claimed"
+            continue
+        accepted.add((status, has_gateway, has_lease))
+
+    assert accepted == allowed
 
 
 def test_a_grant_trades_at_its_rounds_price(db: psycopg.Connection) -> None:
@@ -1001,14 +1188,14 @@ def test_a_round_is_recorded_only_as_the_auction_can_report_it(
 def test_a_rounds_totals_can_pass_what_one_order_or_offer_may_hold(db: psycopg.Connection) -> None:
     """Three thousand orders of a million requests each are three billion
     requests of demand, more than a 32-bit column holds. The same goes for
-    supply, volume and the operator's share."""
+    supply and volume."""
     stored = db.execute(
-        "INSERT INTO auction_clears (grade, cleared_at, index_level, price, volume, house_volume, "
+        "INSERT INTO auction_clears (grade, cleared_at, index_level, price, volume, "
         "demand_at_price, supply_at_price) VALUES ('B', clock_timestamp(), 133000000, 30, 3000000000, "
-        "3000000000, 3000000001, 3000000000) RETURNING volume, house_volume, demand_at_price, supply_at_price"
+        "3000000001, 3000000000) RETURNING volume, demand_at_price, supply_at_price"
     ).fetchone()
 
-    assert stored == (3_000_000_000, 3_000_000_000, 3_000_000_001, 3_000_000_000)
+    assert stored == (3_000_000_000, 3_000_000_001, 3_000_000_000)
 
 
 def test_a_rounds_price_stays_inside_the_bound(db: psycopg.Connection) -> None:
@@ -1043,20 +1230,6 @@ def test_a_rounds_index_level_stays_inside_the_bound(db: psycopg.Connection, ind
             [index_level],
         )
     assert refused.value.diag.constraint_name == "auction_clears_index_in_range"
-
-
-@pytest.mark.parametrize("house_volume", [4, -1])
-def test_the_operators_share_of_a_round_is_between_nothing_and_the_round(
-    db: psycopg.Connection, house_volume: int
-) -> None:
-    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
-        db.execute(
-            "INSERT INTO auction_clears (grade, cleared_at, index_level, price, volume, house_volume, "
-            "demand_at_price, supply_at_price) VALUES ('B', clock_timestamp(), 133000000, 14378378, 3, %s, 3, 3)",
-            [house_volume],
-        )
-
-    assert refused.value.diag.constraint_name == "auction_clears_house_within_volume"
 
 
 def test_a_grade_clears_once_per_round(db: psycopg.Connection) -> None:
@@ -1284,9 +1457,9 @@ def test_a_ledger_instruction_cannot_be_rewritten_or_removed(db: psycopg.Connect
         db.execute(change, [outbox_id])  # type: ignore[arg-type]
 
 
-# Every column of a ledger instruction except applied_at, with a change to try
-# on it. outbox_id is an identity column: PostgreSQL lets a statement set it
-# to DEFAULT, which draws a new number, and to nothing else.
+# Every column of a ledger instruction except applied_at and refused, with a
+# change to try on it. outbox_id is an identity column: PostgreSQL lets a
+# statement set it to DEFAULT, which draws a new number, and to nothing else.
 OUTBOX_CHANGES = {
     "outbox_id": "DEFAULT",
     "kind": "'release'",
@@ -1311,7 +1484,7 @@ def test_every_column_of_a_ledger_instruction_is_covered(db: psycopg.Connection)
         )
     }
 
-    assert columns == set(OUTBOX_CHANGES) | {"applied_at"}
+    assert columns == set(OUTBOX_CHANGES) | {"applied_at", "refused"}
     with pytest.raises(errors.GeneratedAlways), db.transaction():
         db.execute("UPDATE auction_ledger_outbox SET outbox_id = outbox_id + 1000000")
 
@@ -1327,6 +1500,147 @@ def test_marking_a_ledger_instruction_applied_changes_nothing_else(db: psycopg.C
                 f"UPDATE auction_ledger_outbox SET {assignments} WHERE outbox_id = %s",  # noqa: S608
                 [outbox_id],
             )
+
+    hold_row = db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING outbox_id",
+        [_order(db), uuid.uuid4().hex],
+    ).fetchone()
+    assert hold_row is not None
+    hold_change = "grant_id = 'some-grant'" if column == "grant_id" else change
+    with pytest.raises(errors.RestrictViolation, match="only be marked applied"), db.transaction():
+        db.execute(
+            f"UPDATE auction_ledger_outbox SET applied_at = now(), refused = true, {hold_change} "  # noqa: S608
+            "WHERE outbox_id = %s",
+            [hold_row[0]],
+        )
+
+
+def test_a_hold_can_be_marked_applied_and_refused_once(db: psycopg.Connection) -> None:
+    hold = db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING outbox_id, refused",
+        [_order(db), uuid.uuid4().hex],
+    ).fetchone()
+    assert hold is not None and hold[1] is False
+    hold_id = int(hold[0])
+
+    # Cannot set refused without applied_at.
+    for assignment in ("refused = true", "refused = false"):
+        with pytest.raises(errors.RestrictViolation, match="only be marked applied"), db.transaction():
+            db.execute(
+                f"UPDATE auction_ledger_outbox SET {assignment} WHERE outbox_id = %s",  # noqa: S608
+                [hold_id],
+            )
+
+    # Marking applied and refused together succeeds.
+    db.execute(
+        "UPDATE auction_ledger_outbox SET applied_at = now(), refused = true WHERE outbox_id = %s",
+        [hold_id],
+    )
+    assert db.execute("SELECT refused FROM auction_ledger_outbox WHERE outbox_id = %s", [hold_id]).fetchone() == (
+        True,
+    )
+
+    # Once applied, refused cannot be changed back or updated again.
+    for assignment in ("refused = false", "applied_at = now(), refused = false", "applied_at = NULL, refused = false"):
+        with pytest.raises(errors.RestrictViolation, match="only be marked applied"), db.transaction():
+            db.execute(
+                f"UPDATE auction_ledger_outbox SET {assignment} WHERE outbox_id = %s",  # noqa: S608
+                [hold_id],
+            )
+
+    # An accepted hold also cannot be marked refused after it was applied.
+    accepted = db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING outbox_id",
+        [_order(db), uuid.uuid4().hex],
+    ).fetchone()
+    assert accepted is not None
+    db.execute("UPDATE auction_ledger_outbox SET applied_at = now() WHERE outbox_id = %s", [accepted[0]])
+    with pytest.raises(errors.RestrictViolation, match="only be marked applied"), db.transaction():
+        db.execute("UPDATE auction_ledger_outbox SET refused = true WHERE outbox_id = %s", [accepted[0]])
+
+    # Inserting an already-applied refused hold is allowed.
+    db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, "
+        "applied_at, refused) VALUES ('hold', %s, 1000000, %s, now(), true)",
+        [_order(db), uuid.uuid4().hex],
+    )
+
+
+def test_refused_is_only_allowed_on_an_applied_hold(db: psycopg.Connection) -> None:
+    order_id = _order(db)
+    grant_id, charge_order = _settled_grant(db, 19)
+
+    # Unapplied hold with refused = true.
+    with pytest.raises(errors.CheckViolation) as unapplied_hold, db.transaction():
+        db.execute(
+            "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, refused) "
+            "VALUES ('hold', %s, 1000000, %s, true)",
+            [order_id, uuid.uuid4().hex],
+        )
+    assert unapplied_hold.value.diag.constraint_name == "auction_ledger_outbox_refused_only_on_applied_hold"
+
+    # Non-hold inserts (applied or unapplied) with refused = true.
+    for applied in (None, datetime.now(UTC)):
+        with pytest.raises(errors.CheckViolation) as release_refused, db.transaction():
+            db.execute(
+                "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, "
+                "applied_at, refused) VALUES ('release', %s, 1000000, %s, %s, true)",
+                [order_id, uuid.uuid4().hex, applied],
+            )
+        assert release_refused.value.diag.constraint_name == "auction_ledger_outbox_refused_only_on_applied_hold"
+
+        with pytest.raises(errors.CheckViolation) as charge_refused, db.transaction():
+            db.execute(
+                "INSERT INTO auction_ledger_outbox (kind, order_id, grant_id, amount_microdollars, "
+                "provider_microdollars, fee_microdollars, idempotency_key, applied_at, refused) "
+                "VALUES ('charge', %s, %s, 19, 19, 0, %s, %s, true)",
+                [charge_order, grant_id, uuid.uuid4().hex, applied],
+            )
+        assert charge_refused.value.diag.constraint_name == "auction_ledger_outbox_refused_only_on_applied_hold"
+
+    # Marking a non-hold row applied with refused = true is refused by the CHECK.
+    release_row = db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('release', %s, 1000000, %s) RETURNING outbox_id",
+        [order_id, uuid.uuid4().hex],
+    ).fetchone()
+    assert release_row is not None
+    with pytest.raises(errors.CheckViolation) as upd_release, db.transaction():
+        db.execute(
+            "UPDATE auction_ledger_outbox SET applied_at = now(), refused = true WHERE outbox_id = %s",
+            [release_row[0]],
+        )
+    assert upd_release.value.diag.constraint_name == "auction_ledger_outbox_refused_only_on_applied_hold"
+
+    charge_id = _charged(db)
+    with pytest.raises(errors.CheckViolation) as upd_charge, db.transaction():
+        db.execute(
+            "UPDATE auction_ledger_outbox SET applied_at = now(), refused = true WHERE outbox_id = %s",
+            [charge_id],
+        )
+    assert upd_charge.value.diag.constraint_name == "auction_ledger_outbox_refused_only_on_applied_hold"
+
+    # NULL is refused on insert and update.
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key, refused) "
+            "VALUES ('hold', %s, 1000000, %s, NULL)",
+            [order_id, uuid.uuid4().hex],
+        )
+    hold_row = db.execute(
+        "INSERT INTO auction_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING outbox_id",
+        [order_id, uuid.uuid4().hex],
+    ).fetchone()
+    assert hold_row is not None
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            "UPDATE auction_ledger_outbox SET applied_at = now(), refused = NULL WHERE outbox_id = %s",
+            [hold_row[0]],
+        )
 
 
 def test_the_ledger_instructions_cannot_be_emptied(db: psycopg.Connection) -> None:

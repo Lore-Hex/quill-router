@@ -1,4 +1,4 @@
-"""NYTE Spare: the pure core of the spare-capacity market.
+"""The pure core of the token auction.
 
 Buyers post deadline orders for a capability grade; providers offer idle
 confidential capacity; a call auction clears each grade at one price per round.

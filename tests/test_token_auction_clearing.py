@@ -1,4 +1,4 @@
-"""The spare market's call auction: worked rounds, then properties.
+"""The token auction's call auction: worked rounds, then properties.
 
 The properties are checked against definitions written independently of the
 engine's walk (a demand and supply count at every price, an order statistic
@@ -16,7 +16,13 @@ from hypothesis import strategies as st
 
 from trusted_router.token_auction.clearing import Ask, Bid, Clearing, Fill, clear
 from trusted_router.token_auction.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
-from trusted_router.token_auction.pricing import MAX_PRICE, usage_cost_microdollars
+from trusted_router.token_auction.pricing import (
+    BASIS_POINTS,
+    MAX_PRICE,
+    percent_of_index_bps,
+    price_at,
+    usage_cost_microdollars,
+)
 
 BUYERS = ("w1", "w2", "w3", "w4")
 SELLERS = ("p1", "p2")
@@ -353,18 +359,40 @@ def test_the_records_of_a_round_are_never_changed_in_place() -> None:
         assert not hasattr(record, "__dict__")
 
 
-def test_the_operators_own_capacity_is_used_last_at_its_price() -> None:
-    result = clear(
-        [bid("o1", "w1", 40, 5)],
-        [
-            Ask("house", "operator", 30, 5, sequence=1, house=True),
-            ask("member", "p1", 30, 3, sequence=2),
-            ask("dearer", "p2", 31, 9, sequence=3),
-        ],
-    )
+def test_a_bid_above_the_index_outranks_a_lower_one_and_can_clear_above_the_index() -> None:
+    """Nothing caps a bid at 100% of the index. With less capacity than demand,
+    the bid pegged above 100% is served first, and the round clears above the
+    index level when another above-index bid is left wanting or an above-index
+    offer is needed."""
+    index_level = 133_000_000
+    at_index = price_at(index_level, BASIS_POINTS)
+    bid_120 = price_at(index_level, 12_000)
+    bid_110 = price_at(index_level, 11_000)
+    bid_90 = price_at(index_level, 9_000)
+    offer_80 = price_at(index_level, 8_000)
+    offer_105 = price_at(index_level, 10_500)
 
-    assert result.fills == (Fill("o1", "member", 3), Fill("o1", "house", 2))
-    assert result.price == 30
+    demand_driven = clear(
+        [
+            bid("above-120", "w1", bid_120, 5, sequence=1),
+            bid("above-110", "w2", bid_110, 5, sequence=2),
+            bid("below-90", "w3", bid_90, 5, sequence=3),
+        ],
+        [ask("a1", "p1", offer_80, 5)],
+    )
+    assert demand_driven.fills == (Fill("above-120", "a1", 5),)
+    assert demand_driven.price == bid_110
+    assert demand_driven.price > at_index
+    assert percent_of_index_bps(demand_driven.price, index_level) == 11_000
+
+    supply_driven = clear(
+        [bid("above-120", "w1", bid_120, 5, sequence=1), bid("below-90", "w2", bid_90, 5, sequence=2)],
+        [ask("a1", "p1", offer_105, 5)],
+    )
+    assert supply_driven.fills == (Fill("above-120", "a1", 5),)
+    assert supply_driven.price == offer_105
+    assert supply_driven.price > at_index
+    assert percent_of_index_bps(supply_driven.price, index_level) == 10_500
 
 
 def test_a_provider_cannot_buy_its_own_capacity() -> None:
@@ -440,6 +468,52 @@ def test_a_book_with_a_number_that_is_not_whole_is_refused(
         clear(bids, asks)
 
 
+@pytest.mark.parametrize("bad", [1j, "1", None])
+@pytest.mark.parametrize("field", ["limit_price", "quantity", "sequence"])
+def test_a_mixed_type_offer_book_raises_value_error_not_type_error(bad: object, field: str) -> None:
+    """Validation runs before sorting: a malformed offer alongside a good one
+    with the same priority prefix still raises ValueError, never TypeError."""
+    good = ask("good", "p2", 1, 1, sequence=0)
+    malformed = dataclasses.replace(ask("bad", "p1", 1, 1, sequence=0), **{field: bad})  # type: ignore[arg-type]
+
+    for offers in ([malformed, good], [good, malformed]):
+        with pytest.raises(ValueError, match="offer bad has a number that is not a whole number"):
+            clear([], offers)
+        with pytest.raises(ValueError, match="offer bad has a number that is not a whole number"):
+            clear([], iter(offers))
+
+
+@pytest.mark.parametrize("bad", [1j, "1", None])
+@pytest.mark.parametrize("field", ["limit_price", "quantity", "deadline", "sequence"])
+def test_a_mixed_type_bid_book_raises_value_error_not_type_error(bad: object, field: str) -> None:
+    good = bid("good", "w2", 1, 1, deadline=100, sequence=0)
+    malformed = dataclasses.replace(bid("bad", "w1", 1, 1, deadline=100, sequence=0), **{field: bad})  # type: ignore[arg-type]
+
+    for orders in ([malformed, good], [good, malformed]):
+        with pytest.raises(ValueError, match="order bad has a number that is not a whole number"):
+            clear(orders, [])
+        with pytest.raises(ValueError, match="order bad has a number that is not a whole number"):
+            clear(iter(orders), [])
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("field", ["limit_price", "quantity", "deadline", "sequence"])
+def test_booleans_are_refused_for_every_numeric_bid_field(field: str, flag: bool) -> None:
+    malformed = dataclasses.replace(bid("o1", "w1", 5, 1, deadline=100, sequence=0), **{field: flag})
+
+    with pytest.raises(ValueError, match="order o1 has a number that is not a whole number"):
+        clear([malformed], [ask("a1", "p1", 1, 1)])
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize("field", ["limit_price", "quantity", "sequence"])
+def test_booleans_are_refused_for_every_numeric_ask_field(field: str, flag: bool) -> None:
+    malformed = dataclasses.replace(ask("a1", "p1", 1, 1, sequence=0), **{field: flag})
+
+    with pytest.raises(ValueError, match="offer a1 has a number that is not a whole number"):
+        clear([bid("o1", "w1", 5, 1)], [malformed])
+
+
 def test_a_book_built_inside_the_bounds_clears_to_a_round_the_tables_can_store() -> None:
     """clear() bounds nothing itself. A bid's limit is at most MAX_PRICE and
     the price is never above a bid it fills; quantities are an order's open
@@ -505,7 +579,6 @@ def books(
             limit_price=draw(st.integers(1, 12)),
             quantity=draw(st.integers(1, 6)),
             sequence=arrived if arrival is None else draw(arrival),
-            house=draw(st.booleans()),
         )
         for i, arrived in enumerate(ask_arrivals)
     ]
@@ -675,7 +748,7 @@ def test_priority_is_never_jumped(book: tuple[list[Bid], list[Ask]]) -> None:
         assert not (short and by_order[b.order_id])
         short = short or by_order[b.order_id] < b.quantity
     short = False
-    for a in sorted(asks, key=lambda a: (a.limit_price, a.house, a.sequence)):
+    for a in sorted(asks, key=lambda a: (a.limit_price, a.sequence)):
         assert not (short and by_offer[a.offer_id])
         short = short or by_offer[a.offer_id] < a.quantity
 

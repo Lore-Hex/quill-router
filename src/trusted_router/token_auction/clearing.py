@@ -40,8 +40,7 @@ The design document gives a worked round for each, and a test pins each.
 Priority decides who is served when capacity is short:
 
 * bids: higher limit price, then earlier deadline, then earlier arrival;
-* offers: lower limit price, then other providers before the operator's own
-  capacity, then earlier arrival.
+* offers: lower limit price, then earlier arrival.
 
 Whatever is still tied goes by id, so the result is the same for any ordering
 of the inputs. Prices and quantities are integers in whatever unit the caller
@@ -71,19 +70,13 @@ class Bid:
 
 @dataclass(frozen=True, slots=True)
 class Ask:
-    """A provider's offer: the least it will accept, for capacity free this round.
-
-    ``house`` marks capacity the exchange operator itself is selling. It is
-    used last at its price, so the operator never takes a fill from a member
-    asking the same.
-    """
+    """A provider's offer: the least it will accept, for capacity free this round."""
 
     offer_id: str
     owner: str
     limit_price: int
     quantity: int
     sequence: int
-    house: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,8 +110,9 @@ class Clearing:
 def clear(bids: Iterable[Bid], asks: Iterable[Ask]) -> Clearing:
     """Clear one round. Raises ValueError for a book no round should see."""
     all_bids = list(bids)
-    book_asks = sorted(asks, key=_ask_priority)
-    _check_book(all_bids, book_asks)
+    all_asks = list(asks)
+    _check_book(all_bids, all_asks)
+    book_asks = sorted(all_asks, key=_ask_priority)
 
     # An account never trades with itself: a provider buying its own capacity
     # would print volume and a price with no economic transfer behind them.
@@ -186,8 +180,8 @@ def _bid_priority(bid: Bid) -> tuple[int, int, int, str]:
     return (-bid.limit_price, bid.deadline, bid.sequence, bid.order_id)
 
 
-def _ask_priority(ask: Ask) -> tuple[int, bool, int, str]:
-    return (ask.limit_price, ask.house, ask.sequence, ask.offer_id)
+def _ask_priority(ask: Ask) -> tuple[int, int, str]:
+    return (ask.limit_price, ask.sequence, ask.offer_id)
 
 
 def _check_book(bids: list[Bid], asks: list[Ask]) -> None:

@@ -34,12 +34,20 @@ class OrderStatus(StrEnum):
 
 
 class OfferStatus(StrEnum):
-    """LIVE offers are in the book. A provider pauses; the exchange suspends."""
+    """LIVE offers are in the book. A provider pauses and resumes its own
+    offer. The exchange also pauses an offer (with ``OFFER_PAUSED_FOR_ERRORS``)
+    when the provider answers with overload errors, tells the provider, and
+    only the provider turns it on again; going live clears the cause.
+    SUSPENDED is the exchange's own decision, which the provider cannot lift."""
 
     LIVE = "live"
     PAUSED = "paused"
     SUSPENDED = "suspended"
     WITHDRAWN = "withdrawn"
+
+
+# Cause recorded on a paused offer the exchange switched off after overload errors.
+OFFER_PAUSED_FOR_ERRORS = "errors"
 
 
 class GrantStatus(StrEnum):
@@ -53,12 +61,12 @@ class GrantStatus(StrEnum):
 
 
 class OnDeadline(StrEnum):
-    """What happens to work still open at the deadline: drop it, or run it at
-    the ordinary batch price. The second is planned and has to keep the work
-    in confidential compute, which the ordinary lane does not promise today."""
+    """What happens to work still open at the deadline: SPOT runs it at the
+    router's ordinary price for the grade, and has to keep the work in
+    confidential compute; CANCEL drops it."""
 
     CANCEL = "cancel"
-    STANDARD = "standard"
+    SPOT = "spot"
 
 
 # Statuses whose open quantity the auction may fill.
@@ -69,8 +77,14 @@ _ENDED = frozenset({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 # The most requests one order holds. The schema repeats the bound.
 MAX_ORDER_REQUESTS = 1_000_000
 
-# The most requests one offer runs at once. The schema repeats the bound.
+# The most requests one offer can hold in flight at once (offered grants as
+# well as claimed ones, until they settle or lapse). The schema repeats the bound.
 MAX_OFFER_CONCURRENCY = 1_000_000
+
+# An order's deadline runs from the next round (one minute) to 31 days out.
+# The schema repeats the upper bound and leaves the floor to the service.
+MIN_ORDER_DEADLINE_SECONDS = 60
+MAX_ORDER_DEADLINE_SECONDS = 31 * 24 * 3600
 
 
 class LifecycleError(ValueError):
@@ -132,9 +146,11 @@ class OrderState:
         """True once nothing more can happen to the order: it was rejected, or it
         ended or filled and none of its work is still granted. The release of
         its hold is written then and not before: an order with open work still
-        needs it. It is written for every final order. Where no hold ever
-        landed (the ledger refused it, or the order was canceled while still
-        pending) the release finds nothing held."""
+        needs it. It is written for every final order. A refused hold is
+        recorded on its outbox row: the order becomes rejected only if it was
+        still pending and stays canceled if it was canceled meanwhile. Where
+        the hold was refused the release moves no money, and where a hold lands
+        after a cancel the release returns it."""
         if self.status is OrderStatus.REJECTED:
             return True
         return self.status in _ENDED | {OrderStatus.FILLED} and self.granted == 0
@@ -211,16 +227,27 @@ class OrderState:
             raise LifecycleError("quantity must be positive")
 
 
+def deadline_allowed(seconds: int) -> bool:
+    """Whether an order deadline ``seconds`` from now is inside the allowed
+    window (one minute to 31 days)."""
+    if not is_whole(seconds):
+        raise ValueError("a deadline lifetime is a whole number of seconds")
+    return MIN_ORDER_DEADLINE_SECONDS <= seconds <= MAX_ORDER_DEADLINE_SECONDS
+
+
 def free_capacity(max_concurrency: int, in_flight: int) -> int:
     """How many more requests an offer can take on: what it brings to a round.
 
-    A provider can lower its ceiling below what is already running, so the
-    answer can be zero. An offer with nothing free stays out of the round.
+    ``in_flight`` counts work granted to the offer and not yet settled or
+    lapsed, offered grants as well as claimed ones: capacity is reserved when
+    a round grants it and returned when the grant settles or lapses. A provider
+    can lower its ceiling below ``in_flight``, so the answer can be zero. An
+    offer with nothing free stays out of the round.
     """
     if not is_whole(max_concurrency, in_flight):
-        raise ValueError("an offer's ceiling and its running count are whole numbers")
+        raise ValueError("an offer's ceiling and its in_flight count are whole numbers")
     if not 0 <= max_concurrency <= MAX_OFFER_CONCURRENCY:
         raise ValueError("an offer's ceiling is between zero and MAX_OFFER_CONCURRENCY")
     if not 0 <= in_flight <= MAX_OFFER_CONCURRENCY:
-        raise ValueError("an offer runs between zero and MAX_OFFER_CONCURRENCY requests")
+        raise ValueError("an offer's in_flight count is between zero and MAX_OFFER_CONCURRENCY")
     return max(0, max_concurrency - in_flight)

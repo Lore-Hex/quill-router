@@ -1,45 +1,49 @@
--- NYTE Spare exchange database. PostgreSQL 15 or later.
+-- Token auction exchange database. PostgreSQL 15 or later.
 --
 -- This is the exchange's own database, never the system of record. It decides
 -- who runs where and at what price, and tells the ledger what to hold, charge
 -- and release through auction_ledger_outbox, which bounds what it can ask for:
--- one hold and one release per order, one charge per grant, and a charge only
--- for what a settled grant recorded. Losing this database loses the open
--- orders and any instruction the ledger had not applied yet, so it needs
--- durable commits and a standby, and the outbox is drained continuously.
+-- one hold and one release per order, at most one charge per grant (none when
+-- a grant's charge rounds to zero), and a charge only for what a settled grant
+-- recorded. Losing this database loses the open orders and any instruction the
+-- ledger had not applied yet, so it needs durable commits and a standby, and
+-- the outbox is drained continuously.
 --
 -- Every statement is idempotent, so the file can be applied on every start.
 -- docs/design/token-auction.md explains the rules these tables encode.
 --
 -- What the tables refuse by themselves: an order state the lifecycle model
--- cannot reach; a round whose recorded volume is not the smaller of its
--- recorded demand and supply; a grant outside its round's grade and price, or
--- between one account's order and offer; a charge that is not the grant's
--- weighted tokens at its price; a charge on an order none of whose work is
--- done; a settled grant that names no gateway; a second offer of a model by
--- a provider in a grade while the first is not withdrawn; a second charge
--- for a grant; any change to a settled or lapsed grant, or to an outbox row
--- beyond marking it applied; and a stored price, peg, index level, order
--- size, order hold, offer capacity, grant size or grant usage above the
--- bound the code checks (pricing.py, lifecycle.py). None of it can be
--- sidestepped with a NULL. A CHECK passes when its condition comes out
--- unknown, which a NULL in one of its columns can cause, and a foreign key
--- is not looked up when one of its own columns is NULL. So a column may be
--- empty only where an empty value means something (no peg, nothing traded,
--- not yet claimed, not yet applied) and every other column is NOT NULL.
+-- cannot reach; a deadline not after creation or more than 31 days out; a round
+-- whose recorded volume is not the smaller of its recorded demand and supply; a
+-- grant outside its round's grade and price, or between one account's order and
+-- offer; a charge that is not the grant's weighted tokens at its price; a
+-- positive charged total on an order none of whose work is done; a settled
+-- grant that names no gateway; a second offer of a model by a provider in a
+-- grade while the first is not withdrawn; a pause cause on an offer that is not
+-- paused; a refused flag on an outbox row that is not an applied hold; a second
+-- charge for a grant; any change to an offer's identity, to a settled or lapsed
+-- grant, or to an outbox row beyond marking it applied (and a hold refused);
+-- and a stored price, peg, index level, order size, order hold, offer capacity,
+-- grant size or grant usage above the bound the code checks (pricing.py,
+-- lifecycle.py). None of it can be sidestepped with a NULL. A CHECK passes when
+-- its condition comes out unknown, which a NULL in one of its columns can
+-- cause, and a foreign key is not looked up when one of its own columns is
+-- NULL. So a column may be empty only where an empty value means something (no
+-- peg, nothing traded, not yet claimed, not yet applied) and every other column
+-- is NOT NULL.
 --
 -- What they leave to the transaction that writes a round, to be tested
 -- against the pure model: that an offer enters the round with its free
--- capacity, and not at all when it has none; that the book is small enough
--- for the round's totals (fewer than about nine trillion entries a side);
--- that a round's totals are the book's and its grants add up to its volume
--- and its house volume; that a grant's price is inside both limits and its
--- quantity inside the order's open work and the offer's free capacity; that
--- an order's charged total is the sum of its grants' charges; the amounts
--- of a hold and a release, which the outbox does not check: the order's
--- hold, and what is left of it once the order is final; that the release
--- is written when the order is final; and that a withdrawn offer is not
--- revived.
+-- capacity, and not at all when it has none; the one-minute deadline floor
+-- (the service's clock and the database's differ by a little); that the book is
+-- small enough for the round's totals (fewer than about nine trillion entries a
+-- side); that a round's totals are the book's and its grants add up to its
+-- volume; that a grant's price is inside both limits and its quantity inside
+-- the order's open work and the offer's free capacity; that an order's charged
+-- total is the sum of its grants' charges; the amounts of a hold and a release,
+-- which the outbox does not check: the order's hold, and what is left of it
+-- once the order is final; that the release is written when the order is final;
+-- and that a withdrawn offer is not revived.
 
 CREATE SEQUENCE IF NOT EXISTS auction_arrival_seq;
 
@@ -59,16 +63,24 @@ CREATE TABLE IF NOT EXISTS auction_grades (
 -- A provider's standing offer of idle capacity. Exactly one of limit_price
 -- (fixed) and limit_bps (basis points of the grade index, resolved each round)
 -- is set. sequence is arrival priority at a price; a price change takes a new
--- value and so goes to the back of its new level. house marks capacity the
--- exchange operator sells itself: it is used last at its price.
--- max_concurrency is the most requests the offer runs at once and in_flight
--- how many it is running (each at most lifecycle.MAX_OFFER_CONCURRENCY). A
--- provider may lower the first below the second: the offer then has nothing
--- free and stays out of rounds until enough of its work finishes. A provider
--- has one offer per model in a grade (the index below). Withdrawing ends an
--- offer: the row stays for the grants that name it, and the model can be
--- offered again in a new row. Nothing here stops a withdrawn offer being
--- revived; the service is to refuse that.
+-- value and so goes to the back of its new level.
+-- The exchange pauses an offer itself (status = 'paused', paused_for = 'errors')
+-- when the provider answers with overload errors, tells the provider, and only
+-- the provider turns it on again; going live clears the cause. 'suspended'
+-- keeps its meaning (the exchange's own decision, which the provider cannot
+-- lift). Results name the model; reveal_provider opts the provider in to being
+-- named too.
+-- max_concurrency is the most requests the offer takes on at once and in_flight
+-- counts work granted to the offer and not yet settled or lapsed, offered
+-- grants as well as claimed ones (capacity is reserved when a round grants it
+-- and returned when the grant settles or lapses; each is at most
+-- lifecycle.MAX_OFFER_CONCURRENCY). A provider may lower the first below the
+-- second: the offer then has nothing free and stays out of rounds until enough
+-- of its granted work settles or lapses. A provider has one offer per model in
+-- a grade (the index below). Withdrawing ends an offer: the row stays for the
+-- grants that name it, its identity never changes (trigger below), and the
+-- model can be offered again in a new row. Nothing here stops a withdrawn offer
+-- being revived; the service is to refuse that.
 CREATE TABLE IF NOT EXISTS auction_offers (
     offer_id        text PRIMARY KEY,
     grade           text NOT NULL REFERENCES auction_grades,
@@ -76,16 +88,19 @@ CREATE TABLE IF NOT EXISTS auction_offers (
     provider        text NOT NULL,
     model           text NOT NULL,
     status          text NOT NULL DEFAULT 'paused',
+    paused_for      text NOT NULL DEFAULT '',
     limit_price     bigint,
     limit_bps       integer,
     max_concurrency integer NOT NULL,
     in_flight       integer NOT NULL DEFAULT 0,
-    house           boolean NOT NULL DEFAULT false,
+    reveal_provider boolean NOT NULL DEFAULT false,
     sequence        bigint NOT NULL DEFAULT nextval('auction_arrival_seq'),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
     CONSTRAINT auction_offers_grade_and_owner UNIQUE (offer_id, grade, owner),
     CONSTRAINT auction_offers_status CHECK (status IN ('live', 'paused', 'suspended', 'withdrawn')),
+    CONSTRAINT auction_offers_paused_for CHECK (paused_for IN ('', 'errors')),
+    CONSTRAINT auction_offers_paused_for_only_when_paused CHECK (status = 'paused' OR paused_for = ''),
     CONSTRAINT auction_offers_one_limit CHECK ((limit_price IS NULL) <> (limit_bps IS NULL)),
     CONSTRAINT auction_offers_limit_in_range CHECK (
         COALESCE(limit_price, limit_bps) > 0
@@ -95,6 +110,28 @@ CREATE TABLE IF NOT EXISTS auction_offers (
         max_concurrency >= 0 AND max_concurrency <= 1000000
         AND in_flight >= 0 AND in_flight <= 1000000)
 );
+
+-- An offer's identity never changes: settled grants join to the offer to report
+-- the provider and model that ran, and foreign keys tie grants to its grade and
+-- owner.
+CREATE OR REPLACE FUNCTION auction_offers_refuse_identity_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'an offer''s offer_id, grade, owner, provider and model cannot be changed'
+        USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_offers_identity_does_not_change
+    BEFORE UPDATE ON auction_offers
+    FOR EACH ROW WHEN (
+        NEW.offer_id IS DISTINCT FROM OLD.offer_id
+        OR NEW.grade IS DISTINCT FROM OLD.grade
+        OR NEW.owner IS DISTINCT FROM OLD.owner
+        OR NEW.provider IS DISTINCT FROM OLD.provider
+        OR NEW.model IS DISTINCT FROM OLD.model
+    )
+    EXECUTE FUNCTION auction_offers_refuse_identity_change();
 
 CREATE INDEX IF NOT EXISTS auction_offers_book
     ON auction_offers (grade)
@@ -110,10 +147,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
 -- limit_bps, when set, pegs the order to the grade index (at most
 -- pricing.MAX_PERCENT_BPS); its limit in a round is then the lower of the peg
 -- and the ceiling, so a rising index cannot take an order past what it
--- funded. The quantity columns always account for every unit: open (in the
--- book), granted (matched to a provider), done (delivered), and the rest
--- closed unfilled. charged can never pass the hold taken at entry, and is
--- nothing until some of the order's work is done.
+-- funded. deadline is after created_at and at most 31 days after it
+-- (lifecycle.MAX_ORDER_DEADLINE_SECONDS); the one-minute floor
+-- (lifecycle.MIN_ORDER_DEADLINE_SECONDS) is left to the service, whose clock
+-- and the database's differ by a little. The quantity columns always account
+-- for every unit: open (in the book), granted (matched to a provider), done
+-- (delivered), and the rest closed unfilled. charged can never pass the hold
+-- taken at entry, and is nothing until some of the order's work is done.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,
@@ -123,7 +163,7 @@ CREATE TABLE IF NOT EXISTS auction_orders (
     limit_price          bigint NOT NULL,
     limit_bps            integer,
     deadline             timestamptz NOT NULL,
-    on_deadline          text NOT NULL DEFAULT 'cancel',
+    on_deadline          text NOT NULL DEFAULT 'spot',
     quantity             integer NOT NULL,
     open_quantity        integer NOT NULL,
     granted_quantity     integer NOT NULL DEFAULT 0,
@@ -137,7 +177,9 @@ CREATE TABLE IF NOT EXISTS auction_orders (
     CONSTRAINT auction_orders_grade_and_owner UNIQUE (order_id, grade, owner),
     CONSTRAINT auction_orders_status CHECK (status IN (
         'pending_new', 'new', 'partially_filled', 'filled', 'canceled', 'expired', 'rejected')),
-    CONSTRAINT auction_orders_on_deadline CHECK (on_deadline IN ('cancel', 'standard')),
+    CONSTRAINT auction_orders_on_deadline CHECK (on_deadline IN ('cancel', 'spot')),
+    CONSTRAINT auction_orders_deadline_in_range CHECK (
+        deadline > created_at AND deadline - created_at <= interval '31 days'),
     CONSTRAINT auction_orders_limit_in_range CHECK (
         limit_price > 0 AND limit_price <= 1000000000000
         AND (limit_bps IS NULL OR (limit_bps > 0 AND limit_bps <= 1000000))),
@@ -177,9 +219,6 @@ CREATE INDEX IF NOT EXISTS auction_orders_by_owner
 -- index_level is the index value the round's pegged limits were resolved at
 -- (at most pricing.MAX_INDEX_LEVEL), NULL when the index had not published
 -- and only fixed limits took part.
--- house_volume is the part of the volume the operator's own capacity supplied,
--- published with the price so a reader can see how much of the round the
--- operator itself sold. It says nothing about related accounts.
 -- At the price, the volume is all the willing demand or all the willing supply,
 -- whichever is smaller: anything less would have traded. The totals are bigint:
 -- a book's demand is a sum over orders and can pass what one order may hold.
@@ -190,13 +229,11 @@ CREATE TABLE IF NOT EXISTS auction_clears (
     index_level     bigint,
     price           bigint,
     volume          bigint NOT NULL DEFAULT 0,
-    house_volume    bigint NOT NULL DEFAULT 0,
     demand_at_price bigint NOT NULL DEFAULT 0,
     supply_at_price bigint NOT NULL DEFAULT 0,
     CONSTRAINT auction_clears_one_per_round UNIQUE (grade, cleared_at),
     CONSTRAINT auction_clears_price_of_round UNIQUE (clear_id, grade, price),
     CONSTRAINT auction_clears_index_in_range CHECK (index_level > 0 AND index_level <= 1000000000000),
-    CONSTRAINT auction_clears_house_within_volume CHECK (house_volume >= 0 AND house_volume <= volume),
     CONSTRAINT auction_clears_price_in_range CHECK (price <= 1000000000000),
     CONSTRAINT auction_clears_price_with_volume CHECK (CASE
         WHEN price IS NULL THEN volume = 0 AND demand_at_price = 0 AND supply_at_price = 0
@@ -288,22 +325,24 @@ CREATE INDEX IF NOT EXISTS auction_grants_by_order
     ON auction_grants (order_id);
 
 -- Instructions for the ledger, each applied once by its idempotency key. The
--- table allows one hold and one release per order and one charge per grant. A
--- charge names its grant's order and carries exactly the amount that grant
--- recorded, so only a settled grant with delivered work can be charged. A row
--- is never deleted and changes once at most, when it is marked applied, so a
--- grant cannot be charged again under another key. A charge always splits
--- exactly into provider earnings and the exchange fee. Left to the
--- transaction: the amounts of a hold and a release (the order's hold, and
--- what is left of it), and that the one release is written when the order is
--- final: rejected, or ended or filled with none of its work still granted.
--- It is written for every final order, so the rule has no exceptions: for an
--- order whose hold the ledger refused, or that was canceled before its hold
--- landed, the release finds nothing held. Left to the worker that applies
--- the rows: one order's instructions in the order they were written, so a
--- release never runs ahead of its hold or of a charge. applied_at records
--- that the ledger gave its final answer; for a hold that answer can be a
--- refusal, which the order's status (rejected) records.
+-- table allows one hold and one release per order and at most one charge per
+-- grant (none when a grant's charge rounds to zero). A charge names its
+-- grant's order and carries exactly the amount that grant recorded, so only a
+-- settled grant with delivered work can be charged. A row is never deleted
+-- and changes once at most, when it is marked applied (and for a hold,
+-- optionally marked refused at the same time), so a grant cannot be charged
+-- again under another key. A charge always splits exactly into provider
+-- earnings and the exchange fee. Left to the transaction: the amounts of a
+-- hold and a release (the order's hold, and what is left of it), and that the
+-- one release is written when the order is final: rejected, or ended or filled
+-- with none of its work still granted. It is written for every final order, so
+-- the rule has no exceptions. Left to the worker that applies the rows: one
+-- order's instructions in the order they were written, so a release never runs
+-- ahead of its hold or of a charge. applied_at records that the ledger gave
+-- its final answer. A refused hold is recorded on its row (refused = true);
+-- the order becomes rejected only if it was still pending and stays canceled
+-- if it was canceled meanwhile. Where the hold was refused the release moves
+-- no money, and where a hold lands after a cancel the release returns it.
 CREATE TABLE IF NOT EXISTS auction_ledger_outbox (
     outbox_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kind                  text NOT NULL,
@@ -315,6 +354,7 @@ CREATE TABLE IF NOT EXISTS auction_ledger_outbox (
     idempotency_key       text NOT NULL,
     created_at            timestamptz NOT NULL DEFAULT now(),
     applied_at            timestamptz,
+    refused               boolean NOT NULL DEFAULT false,
     CONSTRAINT auction_ledger_outbox_once UNIQUE (idempotency_key),
     CONSTRAINT auction_ledger_outbox_charges_what_the_grant_recorded
         FOREIGN KEY (grant_id, order_id, amount_microdollars)
@@ -326,7 +366,9 @@ CREATE TABLE IF NOT EXISTS auction_ledger_outbox (
         amount_microdollars >= 0 AND provider_microdollars >= 0 AND fee_microdollars >= 0),
     CONSTRAINT auction_ledger_outbox_charge_splits_exactly CHECK (CASE kind
         WHEN 'charge' THEN provider_microdollars + fee_microdollars = amount_microdollars
-        ELSE provider_microdollars = 0 AND fee_microdollars = 0 END)
+        ELSE provider_microdollars = 0 AND fee_microdollars = 0 END),
+    CONSTRAINT auction_ledger_outbox_refused_only_on_applied_hold CHECK (
+        NOT refused OR (kind = 'hold' AND applied_at IS NOT NULL))
 );
 
 CREATE OR REPLACE FUNCTION auction_ledger_outbox_refuse_change() RETURNS trigger
@@ -334,7 +376,8 @@ LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
         IF OLD.applied_at IS NULL AND NEW.applied_at IS NOT NULL
-            AND to_jsonb(NEW) - 'applied_at' = to_jsonb(OLD) - 'applied_at' THEN
+            AND to_jsonb(NEW) - ARRAY['applied_at', 'refused']
+                = to_jsonb(OLD) - ARRAY['applied_at', 'refused'] THEN
             RETURN NEW;
         END IF;
     END IF;

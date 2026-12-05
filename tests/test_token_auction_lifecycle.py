@@ -15,13 +15,17 @@ from trusted_router.token_auction import lifecycle
 from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
     MAX_OFFER_CONCURRENCY,
+    MAX_ORDER_DEADLINE_SECONDS,
     MAX_ORDER_REQUESTS,
+    MIN_ORDER_DEADLINE_SECONDS,
+    OFFER_PAUSED_FOR_ERRORS,
     GrantStatus,
     LifecycleError,
     OfferStatus,
     OnDeadline,
     OrderState,
     OrderStatus,
+    deadline_allowed,
     free_capacity,
     is_whole,
 )
@@ -207,6 +211,97 @@ def test_a_status_is_also_the_text_the_database_stores(statuses: type) -> None:
         assert f"{member}" == member.value
 
 
+def test_on_deadline_choices_are_cancel_and_spot() -> None:
+    assert {choice.value for choice in OnDeadline} == {"cancel", "spot"}
+    assert OnDeadline.CANCEL == "cancel"
+    assert OnDeadline.SPOT == "spot"
+
+
+def test_offer_paused_for_errors_constant() -> None:
+    assert OFFER_PAUSED_FOR_ERRORS == "errors"
+
+
+def test_deadline_bounds_and_validator_edges() -> None:
+    assert MIN_ORDER_DEADLINE_SECONDS == 60
+    assert MAX_ORDER_DEADLINE_SECONDS == 31 * 24 * 3600
+
+    for seconds in (
+        MIN_ORDER_DEADLINE_SECONDS,
+        MIN_ORDER_DEADLINE_SECONDS + 1,
+        3600,
+        MAX_ORDER_DEADLINE_SECONDS - 1,
+        MAX_ORDER_DEADLINE_SECONDS,
+    ):
+        assert deadline_allowed(seconds)
+
+    for seconds in (
+        -60,
+        -1,
+        0,
+        MIN_ORDER_DEADLINE_SECONDS - 1,
+        MAX_ORDER_DEADLINE_SECONDS + 1,
+    ):
+        assert not deadline_allowed(seconds)
+
+    for bad in (60.0, float(MAX_ORDER_DEADLINE_SECONDS), "60", None, True, False):
+        with pytest.raises(ValueError, match="whole number"):
+            deadline_allowed(bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize(
+    ("name", "call"),
+    [
+        (
+            "OrderState.quantity",
+            lambda f: OrderState(OrderStatus.NEW, quantity=f, open=int(f), granted=0, done=0),
+        ),
+        (
+            "OrderState.open",
+            lambda f: OrderState(
+                OrderStatus.PARTIALLY_FILLED if f else OrderStatus.FILLED,
+                quantity=2 if f else 1,
+                open=f,
+                granted=1,
+                done=0,
+            ),
+        ),
+        (
+            "OrderState.granted",
+            lambda f: OrderState(
+                OrderStatus.PARTIALLY_FILLED if f else OrderStatus.NEW,
+                quantity=2 if f else 1,
+                open=1,
+                granted=f,
+                done=0,
+            ),
+        ),
+        (
+            "OrderState.done",
+            lambda f: OrderState(
+                OrderStatus.PARTIALLY_FILLED if f else OrderStatus.NEW,
+                quantity=2 if f else 1,
+                open=1,
+                granted=0,
+                done=f,
+            ),
+        ),
+        ("OrderState.received", lambda f: OrderState.received(f)),
+        ("OrderState.filled", lambda f: working(5).filled(f)),
+        ("OrderState.delivered", lambda f: working(5).filled(3).delivered(f)),
+        ("OrderState.handed_back", lambda f: working(5).filled(3).handed_back(f)),
+        ("free_capacity.max_concurrency", lambda f: free_capacity(f, 0)),
+        ("free_capacity.in_flight", lambda f: free_capacity(1, f)),
+        ("deadline_allowed.seconds", lambda f: deadline_allowed(f)),
+    ],
+    ids=lambda item: item if isinstance(item, str) else "",
+)
+def test_booleans_are_refused_for_every_numeric_argument(name: str, call: object, flag: bool) -> None:
+    expected = LifecycleError if name.startswith("OrderState") else ValueError
+    with pytest.raises(expected, match="whole number"):
+        call(flag)  # type: ignore[operator]
+
+
 def test_an_order_state_is_never_changed_in_place() -> None:
     """Every step returns a new state, so a state read once stays what it
     was. It has no per-instance dictionary to hang anything else on."""
@@ -360,8 +455,8 @@ def test_an_offer_lowered_below_what_is_running_has_nothing_free() -> None:
     [
         (-1, 0, "ceiling"),
         (MAX_OFFER_CONCURRENCY + 1, 0, "ceiling"),
-        (0, -1, "runs between"),
-        (0, MAX_OFFER_CONCURRENCY + 1, "runs between"),
+        (0, -1, "in_flight"),
+        (0, MAX_OFFER_CONCURRENCY + 1, "in_flight"),
     ],
 )
 def test_an_offers_capacity_outside_the_bounds_is_refused(
@@ -392,7 +487,7 @@ def test_an_order_and_an_offer_are_each_held_to_their_own_bound(monkeypatch: pyt
     assert OrderState.received(6).open == 6
     with pytest.raises(ValueError, match="ceiling"):
         free_capacity(6, 0)
-    with pytest.raises(ValueError, match="runs between"):
+    with pytest.raises(ValueError, match="in_flight"):
         free_capacity(0, 6)
 
 

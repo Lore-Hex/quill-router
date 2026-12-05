@@ -1,4 +1,4 @@
-"""Prices and charges for the spare market. Integers only.
+"""Prices and charges for the token auction. Integers only.
 
 The unit of work is the weighted token: a cached input token counts 1, an
 uncached input token 10 and an output token 40. A price is microdollars per
@@ -161,6 +161,7 @@ def order_hold_microdollars(ceiling: int, requests: Iterable[tuple[int, int]]) -
     its requests together could exceed MAX_WEIGHTED_TOKENS, so that any grant
     can be charged, or if its hold would exceed MAX_HOLD_MICRODOLLARS.
     """
+    _check_price(ceiling)
     hold = units = count = 0
     for input_tokens, max_output_tokens in requests:
         count += 1
