@@ -22,9 +22,13 @@ import uuid
 from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Never, TypeVar, cast
+from typing import Any, ClassVar, Never, TypeVar, cast
 
 import psycopg
+from psycopg import pq
+from psycopg.abc import AdaptContext, Buffer
+from psycopg.abc import Loader as PsycopgLoader
+from psycopg.adapt import Loader
 from psycopg.types.numeric import Int8
 from psycopg_pool import ConnectionPool
 
@@ -330,6 +334,57 @@ def _int8_param(value: int | None) -> Int8 | None:
     """
 
     return None if value is None else Int8(value)
+
+
+_TIMESTAMPTZ_OID = psycopg.postgres.types["timestamptz"].oid
+
+
+def _default_timestamptz_loader(fmt: pq.Format) -> type[PsycopgLoader]:
+    loader = psycopg.adapters.get_loader(_TIMESTAMPTZ_OID, fmt)
+    if loader is None:
+        raise RuntimeError(f"psycopg has no timestamptz loader for format {fmt!r}")
+    return loader
+
+
+class _UtcTimestamptzLoader(Loader):
+    """Delegate TIMESTAMPTZ parsing to psycopg and convert the result to UTC.
+
+    psycopg decodes TIMESTAMPTZ in the session's time zone, which changes string
+    formatting and breaks Python datetime comparison, hashing, and arithmetic
+    across DST transitions because aware datetimes sharing one ZoneInfo compare
+    by wall clock and ignore fold. Converting client-side avoids issuing
+    ``SET TIME ZONE`` (backends such as Aurora DSQL reject session GUCs and this
+    store also runs through PGAdapter). Connections already in UTC skip
+    registration so psycopg's default C loaders run untouched.
+    """
+
+    _inner_cls: ClassVar[type[PsycopgLoader]]
+
+    def __init__(self, oid: int, context: AdaptContext | None = None) -> None:
+        super().__init__(oid, context)
+        self._inner = self._inner_cls(oid, context)
+
+    def load(self, data: Buffer) -> dt.datetime:
+        value = cast(dt.datetime, self._inner.load(data))
+        return value.astimezone(dt.UTC)
+
+
+class _UtcTimestamptzTextLoader(_UtcTimestamptzLoader):
+    format = pq.Format.TEXT
+    _inner_cls = _default_timestamptz_loader(pq.Format.TEXT)
+
+
+class _UtcTimestamptzBinaryLoader(_UtcTimestamptzLoader):
+    format = pq.Format.BINARY
+    _inner_cls = _default_timestamptz_loader(pq.Format.BINARY)
+
+
+def _configure_utc_timestamptz(conn: psycopg.Connection[Any]) -> None:
+    """Register UTC TIMESTAMPTZ loaders when the session is not already UTC."""
+    if conn.info.timezone is dt.UTC:
+        return
+    conn.adapters.register_loader(_TIMESTAMPTZ_OID, _UtcTimestamptzTextLoader)
+    conn.adapters.register_loader(_TIMESTAMPTZ_OID, _UtcTimestamptzBinaryLoader)
 
 
 class _IamTokenConnectionPool(ConnectionPool):
@@ -670,6 +725,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,
+                configure=_configure_utc_timestamptz,
             )
         elif postgres_iam_auth == _AWS_DSQL_IAM_AUTH:
             hostname, region = _aws_dsql_connection_details(
@@ -686,6 +742,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 min_size=pool_min_size,
                 max_size=pool_max_size,
                 open=True,
+                configure=_configure_utc_timestamptz,
             )
         else:
             raise ValueError(
@@ -7831,7 +7888,9 @@ class PostgresStore(OperationalAnalyticsReads):
             # Public pages must not run one historical JSON scan per provider.
             # Range-seek the recent index once, then cap each provider fairly.
             window = " AND indexed_at >= %s::timestamptz" if cutoff is not None else ""
-            params: tuple[Any, ...] = (cutoff,) if cutoff is not None else ()
+            params: tuple[Any, ...] = (
+                (_timestamp_string(cutoff),) if cutoff is not None else ()
+            )
             rows = conn.execute(
                 "WITH ranked AS ("  # noqa: S608 - fixed predicate; all values are bound.
                 "SELECT body, id, indexed_at, ROW_NUMBER() OVER ("
@@ -7881,7 +7940,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 ") SELECT body FROM ranked WHERE route_rank <= %s "
                 "ORDER BY indexed_at DESC, id DESC "
                 "LIMIT %s",
-                (cutoff, max(1, per_route_limit), max(1, limit)),
+                (_timestamp_string(cutoff), max(1, per_route_limit), max(1, limit)),
             ).fetchall()
             samples: list[ProviderBenchmarkSample] = []
             known = {field.name for field in dataclasses.fields(ProviderBenchmarkSample)}
@@ -7934,7 +7993,7 @@ class PostgresStore(OperationalAnalyticsReads):
                 "AND refused.model = organic.body ->> 'model'"
                 ") SELECT body FROM ranked WHERE route_rank <= %s "
                 "ORDER BY indexed_at DESC, id DESC LIMIT %s",
-                (cutoff, max(1, per_route_limit), max(1, limit)),
+                (_timestamp_string(cutoff), max(1, per_route_limit), max(1, limit)),
             ).fetchall()
             known = {field.name for field in dataclasses.fields(ProviderBenchmarkSample)}
             samples: list[ProviderBenchmarkSample] = []
@@ -8431,7 +8490,7 @@ def _parse_timestamp(value: str) -> dt.datetime:
 
 def _timestamp_string(value: dt.datetime | str) -> str:
     parsed = _parse_timestamp(value) if isinstance(value, str) else _as_utc(value)
-    return parsed.isoformat().replace("+00:00", "Z")
+    return parsed.astimezone(dt.UTC).isoformat().replace("+00:00", "Z")
 
 
 def _rollup_retention_cutoff(now: dt.datetime) -> dt.datetime:
