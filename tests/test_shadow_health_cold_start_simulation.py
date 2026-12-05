@@ -8,12 +8,16 @@ deadlock aborting the younger transaction through the real claim wrapper, the
 fake SDK's retry backoff), which the claim-contention and health simulations
 rely on. The rest run the real publisher and owner on it: a post-ack stall, a
 pre-boundary server stamp, an injected observation-ordering fault, and three
-real-thread asyncio owners for one wall-clock slot.
+real-thread asyncio owners for one wall-clock slot, rerun only when the host
+stalled them.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
+import time
+import warnings
 from contextlib import contextmanager
 from types import SimpleNamespace
 
@@ -213,6 +217,67 @@ def test_injected_observation_ordering_fault(caplog, warm):
     assert result["max_published_cycle_ms"] <= 500
 
 
+# A real-thread attempt that the host stalled is discarded, never asserted on.
+# Two harness-only probes, an event-loop task and an OS thread, sleep
+# STALL_PROBE_SECONDS at a time (the owners' own loop cadence) and record how
+# late they wake; neither touches a service or the database. A wake later than
+# STALL_LATE_SECONDS is a stall. Earlier ones are timer slack: thread sleeps on
+# macOS wake about 5 ms late, idle or loaded, and on Linux far less. The budget
+# is small because the healthy path is tight: the winning observation must
+# land within 250 ms of the boundary, but it waits behind seven fake RPCs
+# serialized on the database lock (a follower read, three startup runtime-stop
+# reads, the claim read and commit, another follower read). That is about
+# 155 ms after the boundary without timer slack and 190 to 215 ms on macOS, so
+# stalls over STALL_BUDGET_SECONDS in total, on either probe, discard the
+# attempt: a 100 ms stall there fails a correct run.
+STALL_ATTEMPTS = 3
+STALL_PROBE_SECONDS = .01
+STALL_LATE_SECONDS = .01
+STALL_BUDGET_SECONDS = .03
+
+
+class StallProbe:
+    """How late an idle event-loop task and an idle thread wake, in seconds."""
+
+    def __init__(self):
+        self.late = {"loop": [], "thread": []}
+        self.done = threading.Event()
+        self.task = asyncio.create_task(self.watch_loop())
+        self.thread = threading.Thread(target=self.watch_thread, daemon=True)
+        self.thread.start()
+
+    async def watch_loop(self):
+        while not self.done.is_set():
+            before = time.monotonic()
+            await asyncio.sleep(STALL_PROBE_SECONDS)
+            self.late["loop"].append(time.monotonic()-before-STALL_PROBE_SECONDS)
+
+    def watch_thread(self):
+        while not self.done.is_set():
+            before = time.monotonic()
+            time.sleep(STALL_PROBE_SECONDS)
+            self.late["thread"].append(time.monotonic()-before-STALL_PROBE_SECONDS)
+
+    async def stop(self):
+        self.done.set()
+        await self.task  # Its last wake still counts.
+        self.thread.join()
+
+    def summary(self, start_late, stop_late, stopped_at, window_end):
+        """Why the host stalled the attempt; no reasons means it did not."""
+        lost = {name: round(sum(lag for lag in lags if lag > STALL_LATE_SECONDS), 3)
+                for name, lags in (("loop", [start_late, *self.late["loop"]]),
+                                   ("thread", self.late["thread"]))}
+        reasons = [f"{name}_lost_{seconds}s" for name, seconds in lost.items()
+                   if seconds > STALL_BUDGET_SECONDS]
+        if stopped_at >= window_end:
+            # Owners may have ticked in the next slot before the stop reached them.
+            reasons.append("stopped_after_last_slot")
+        wakes = [start_late, *self.late["loop"], *self.late["thread"]]
+        return dict(reasons=reasons, lost_seconds=lost, start_late_seconds=round(start_late, 3),
+                    stop_late_seconds=round(stop_late, 3), max_wake_late_seconds=round(max(wakes), 3))
+
+
 @pytest.mark.asyncio
 async def test_real_threads_asyncio_owner_smoke(caplog):
     # One slot suffices: three real workers can claim, publish, lose and deliver
@@ -220,18 +285,68 @@ async def test_real_threads_asyncio_owner_smoke(caplog):
     await real_threads_asyncio_owner(caplog, slots=1)
 
 
-async def real_threads_asyncio_owner(caplog, *, slots):
+@pytest.mark.asyncio
+async def test_real_threads_asyncio_owner_retries_only_stalled_attempts(caplog):
+    """An injected event-loop stall is discarded and retried; a persistent one fails.
+
+    Blocking the loop for 300 ms before the owners' first ticks puts every
+    first tick past the 250 ms admission window, so that attempt fails the
+    smoke assertions: only the stall check keeps it from failing the test.
+    """
+    def stall(attempt, loop):
+        if attempt == 1:
+            loop.call_soon(time.sleep, .3)
+
+    with pytest.warns(UserWarning, match="stalled host"):
+        run, discarded = await real_threads_asyncio_owner(caplog, slots=1, stall=stall)
+    assert run.result["attempt"] >= 2 and not run.result["stall"]["reasons"]
+    injected = discarded[0]
+    assert injected.result["attempt"] == 1
+    assert any(reason.startswith("loop_lost_") for reason in injected.result["stall"]["reasons"])
+    with pytest.raises(AssertionError):
+        check_real_threads_asyncio_owner(injected)
+
+    with pytest.warns(UserWarning, match="stalled host"), \
+            pytest.raises(pytest.fail.Exception, match="every one of 1 real-thread attempts stalled"):
+        await real_threads_asyncio_owner(caplog, slots=1, attempts=1,
+                                         stall=lambda attempt, loop: loop.call_soon(time.sleep, .3))
+
+
+async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, stall=None):
+    """Assert fully on the first attempt that the host did not stall.
+
+    The slots are real, so a host that stops running this process for a while
+    makes owners miss their admission windows or tick past the last slot, and
+    no assertion can tell that from a defect. StallProbe measures it. A stalled
+    attempt is printed and warned about, then rerun, at most ``attempts``
+    times in all; if every attempt stalled, the test fails.
+    """
+    discarded = []
+    for attempt in range(1, attempts+1):
+        run = await real_threads_asyncio_run(caplog, slots=slots, attempt=attempt, stall=stall)
+        print(json.dumps(run.result))  # Captured: shown when the test fails.
+        if not run.result["stall"]["reasons"]:
+            check_real_threads_asyncio_owner(run)
+            return run, discarded
+        warnings.warn(f"real-thread attempt {attempt} discarded, stalled host: "
+                      f"{json.dumps(run.result['stall'])}", stacklevel=2)
+        discarded.append(run)
+    pytest.fail(f"every one of {attempts} real-thread attempts stalled, so none was asserted on: "
+                + json.dumps([run.result["stall"] for run in discarded]))
+
+
+async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
     """Real time/delivery, with a serializable fake DB; no Spanner-lock claim.
 
     Two-second slots are hard-coded in the contracts and cadence, so do not
     shorten them by patching constants. Only storage transport and evidence
     persistence are fake; Service.run/submit/publish/reply/accept are real.
+    ``stall(attempt, loop)`` is a test-only hook: it may schedule blocking work
+    on the event loop just before the owners start.
     """
-    import asyncio
-    import time
-
     from trusted_router.config import Settings
 
+    records = len(caplog.records)
     storage, publisher = modules()
     deliveries = {}
 
@@ -279,6 +394,7 @@ async def real_threads_asyncio_owner(caplog, *, slots):
 
     db = RealDatabase()
     services, tasks, traces = [], [], []
+    probe = None
     def capture(day, trace):
         PUBLISHER_SLOT_TRACE(trace)
         traces.append(dict(trace))
@@ -314,29 +430,47 @@ async def real_threads_asyncio_owner(caplog, *, slots):
                     svc.journal.boot = f"realtime-{index}-{candidate}"
         await asyncio.sleep(first_slot*2-time.time())
         started = time.monotonic()
+        start_late = time.time()-first_slot*2
+        probe = StallProbe()
+        if stall is not None:
+            stall(attempt, asyncio.get_running_loop())
         for svc in services:
             tasks.append(asyncio.create_task(svc.run()))
-        await asyncio.sleep((first_slot+slots-1)*2+.8-time.time())
+        stop_at = (first_slot+slots-1)*2+.8
+        await asyncio.sleep(stop_at-time.time())
     finally:
+        stopped_at = time.time()
         for svc in services:
             svc.stopped.set()
+        if probe is not None:
+            await probe.stop()
         await asyncio.gather(*tasks)
         for svc in services:
             if svc.publisher_job is not None:
                 await asyncio.wait_for(svc.publisher_job, 3)
             for executor in (svc.publisher_executor, svc.evidence_executor, svc.session_executor):
                 executor.shutdown(wait=True, cancel_futures=True)
+            await svc.runtime_stop.close()  # Its poller would outlive a discarded attempt.
 
     releases = [t for t in traces if t.get("release_reason") == "invalid_publisher_reply"]
-    diagnostics = [r.getMessage() for r in caplog.records
+    diagnostics = [r.getMessage() for r in caplog.records[records:]
                    if r.msg.startswith("shadow_v2_publisher_reply_rejected")]
-    result = dict(reproduction="real_threads_asyncio", services=len(services), slots=slots,
+    result = dict(reproduction="real_threads_asyncio", attempt=attempt, services=len(services), slots=slots,
         elapsed_seconds=round(time.monotonic()-started, 3), traces=len(traces),
         worker_threads=len(db.worker_threads), owner_deliveries={boot: len(ids) for boot, ids in deliveries.items()},
         outcomes={name: sum(t["outcome"] == name for t in traces)
                   for name in ("published", "lost_claim", "failed", "missed")},
-        invalid_publisher_reply_releases=len(releases), diagnostics=diagnostics)
-    print(json.dumps(result))  # Captured: shown when an assertion below fails.
+        invalid_publisher_reply_releases=len(releases), diagnostics=diagnostics,
+        stall=probe.summary(start_late, stopped_at-stop_at, stopped_at, (first_slot+slots)*2))
+    return SimpleNamespace(result=result, traces=traces, db=db, services=services, deliveries=deliveries,
+        publisher=publisher, first_slot=first_slot, slots=slots, releases=releases, diagnostics=diagnostics)
+
+
+def check_real_threads_asyncio_owner(run):
+    """Every smoke assertion, for an attempt the host did not stall."""
+    traces, db, services, deliveries = run.traces, run.db, run.services, run.deliveries
+    publisher, first_slot, slots = run.publisher, run.first_slot, run.slots
+    releases, diagnostics = run.releases, run.diagnostics
     assert len(traces) == len({(t["boot"], t["slot"]) for t in traces}) == len(services)*slots
     assert {t["slot"] for t in traces} == set(range(first_slot, first_slot+slots))
     assert len(db.worker_threads) >= 2 and threading.get_ident() not in db.worker_threads
