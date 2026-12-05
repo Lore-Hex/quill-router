@@ -24,6 +24,21 @@ AZURE_OPENROUTER_ABSENT_IDS = frozenset(
 AZURE_SPIKE_TARGET = "x-ai/grok-4.20-reasoning"
 
 
+@pytest.mark.parametrize(("route", "dimension", "old", "new"), [
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "prompt", "3.5e-8", "7e-8"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]", "completion", "1.405e-7", "2.81e-7"),
+    ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input", "prompt", "1.5e-9", "3e-9"),
+    ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+     "prompt", "4e-9", "8e-9"),
+])
+def test_dec5_novita_makora_verified_rates_are_exact(route, dimension, old, new):
+    prev = {"prompt": "1", "completion": "1", dimension: old}
+    cur = {**prev, dimension: new}
+    assert not check({route: prev}, {route: cur})[0]
+    assert check({route: prev}, {route: {**cur, dimension: str(Decimal(new) * 2)}})[0]
+    assert check({route + "-other": prev}, {route + "-other": cur})[0]
+
+
 @pytest.mark.parametrize(("suffix", "dimension", "old", "new"), [
     ("", "prompt", "0.00000004", "0.0000002"),
     ("", "completion", "0.00000015", "0.00000075"),

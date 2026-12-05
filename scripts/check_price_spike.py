@@ -60,6 +60,18 @@ MIN_REMOVED_MODELS_FOR_MASS_REMOVAL = 10
 # route, dimension, old value, or new value still fails closed.
 APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
     {
+        # 2026-12-05: Novita's /openai/v1/models agrees with novita.ai/pricing
+        # on HY4 Flash ($0.07 input / $0.281 output / $0.003 cached per M).
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "prompt", Decimal("3.5E-8"), Decimal("7E-8")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash]",
+         "completion", Decimal("1.405E-7"), Decimal("2.81E-7")),
+        ("tencent/hy4-flash [novita:novita:tencent/hy4-flash] cached-input",
+         "prompt", Decimal("1.5E-9"), Decimal("3E-9")),
+        # Makora's authenticated inference.makora.com/v1/models: only the
+        # MiMo V2.6 Flash RL cache-read price crossed the threshold ($0.008/M).
+        ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
+         "prompt", Decimal("4E-9"), Decimal("8E-9")),
         # Zro's public price table https://zro.moonmath.ai/docs/models and
         # https://zro.moonmath.ai/docs/models/abyss1, verified 2026-11-16:
         # Abyss 1 (the uncensored DeepSeek V4.1 Flash) is now billed at V4.1
