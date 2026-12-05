@@ -127,20 +127,27 @@ def _live_model_rows() -> dict[str, dict[str, Any]]:
             if not isinstance(raw_name, str):
                 continue
             native_id = raw_name.removeprefix("models/").strip()
-            if not native_id.casefold().startswith("gemini-"):
-                continue
             methods = source_row.get("supportedGenerationMethods")
-            if native_id == "gemini-decision-1":
+            is_native_decision = isinstance(methods, list) and "createDecision" in methods
+            if native_id == "gemini-decision-1" or (is_native_decision and "generateContent" not in methods):
                 if not isinstance(methods, list) or "createDecision" not in methods:
                     continue
+                if not re.fullmatch(r"[a-z][a-z0-9.-]*", native_id):
+                    raise ValueError("gemini: invalid Decisions model ID")
                 window = _positive_int(source_row.get("inputTokenLimit"))
                 if window is None:
                     raise ValueError("gemini: missing decision input limit")
-                rows[DECISION_ID] = {
-                    "id": DECISION_ID, "upstream_id": native_id, "display_name": "Gemini Decision 1",
+                public_id = f"google/{native_id}"
+                rows[public_id] = {
+                    "id": public_id, "upstream_id": native_id,
+                    "display_name": "Gemini Decision 1" if public_id == DECISION_ID else native_id,
                     "context_length": window, "model_type": "decision", "endpoints": ["decide"],
                     "input_modalities": ["text"], "output_modalities": ["decision"],
                 }
+                if public_id != DECISION_ID:
+                    rows[public_id].update(routable=False, routable_reason="unreviewed-decision-model")
+                continue
+            if not native_id.casefold().startswith("gemini-"):
                 continue
             if isinstance(methods, list) and "generateContent" not in methods:
                 continue
@@ -342,10 +349,13 @@ def fetch() -> ProviderPricingResult:
     )
     result.prices = {
         model_id: price for model_id, price in result.prices.items()
-        if model_id in live_rows and model_id not in SPEECH_MODELS
+        if model_id in live_rows and model_id not in SPEECH_MODELS and live_rows[model_id].get("model_type") != "decision"
     }
     if DECISION_ID in live_rows:
         result.prices[DECISION_ID] = _decision_price(fetch_html(DECISION_PRICE_URL))
+    unreviewed = sorted(mid for mid, row in live_rows.items() if row.get("routable_reason") == "unreviewed-decision-model")
+    if unreviewed:
+        result.notes.append("Decisions models awaiting native pricing and adapter review: " + ", ".join(unreviewed))
     result.prices, applied_aliases = apply_required_model_price_aliases(
         result.prices,
         frozenset(model_id for model_id in PRICE_ALIASES if model_id in live_rows),

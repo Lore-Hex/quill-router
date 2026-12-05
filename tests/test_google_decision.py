@@ -60,6 +60,17 @@ def test_decision_native_inventory_and_pricing(monkeypatch: pytest.MonkeyPatch, 
         recovered = next(r for r in json.loads(manifest.read_text())["models"] if r["id"] == gemini.DECISION_ID)
         assert recovered["routable"] is False and recovered["routable_reason"] == "decision-native-probe-required"
 
+    future = {**native, "name": "models/future-decision"}
+    steady = [{"name": "models/" + name, "supportedGenerationMethods": ["generateContent"]}
+              for name in ("gemini-2.5-pro", "gemini-2.5-flash")]
+    monkeypatch.setattr(gemini, "fetch_json", lambda *a, **kw: {"models": [*steady, native, future]})
+    result = gemini.fetch()
+    gemini.write_provider_manifest(result)
+    held = next(r for r in json.loads(manifest.read_text())["models"] if r["id"] == "google/future-decision")
+    assert not held["routable"] and held["routable_reason"] == "unreviewed-decision-model"
+    assert "input_token_price_per_m" not in held and held["id"] not in result.prices
+    assert any(held["id"] in note for note in result.notes)
+
 
 @pytest.mark.parametrize("released", [False, True])
 def test_google_decision_catalog_hold_and_exact_prepaid_tariff(monkeypatch, tmp_path, released):
@@ -100,3 +111,29 @@ def test_google_decision_catalog_hold_and_exact_prepaid_tariff(monkeypatch, tmp_
 def test_decision_tariff_requires_paid_input_only(old: str, new: str) -> None:
     with pytest.raises(ValueError):
         gemini._decision_price(TARIFF.replace(old, new))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("region,eligible", [
+    ("us-central1", True), ("us-east4", True), ("us-west1", True), ("europe-west4", True),
+    ("aws-eu-west-1", False), ("azure-uaenorth", False), ("unlisted", False), (None, False),
+])
+async def test_google_decision_gateway_authorization(monkeypatch, tmp_path, region, eligible):
+    from tests.pinned_manifests import serve_committed_route
+    from tests.test_decide_models import _authorize
+
+    endpoint = f"{gemini.DECISION_ID}@google-ai-studio/prepaid"
+    serve_committed_route(monkeypatch, tmp_path, endpoint)
+    prefs = {"only": ["google-ai-studio"], "allow_fallbacks": False, "usage": "credits"}
+    request = {"model": gemini.DECISION_ID, "route_type": "decide", "estimated_input_tokens": 200,
+               "max_output_tokens": 1, "provider": prefs, **({"region": region} if region else {})}
+    result = await _authorize(request)
+    if not eligible:
+        assert result.status_code == 400
+        return
+    assert result.status_code == 200, result.text
+    candidate, = result.json()["data"]["route_candidates"]
+    assert (candidate["model"], candidate["provider"], candidate["endpoint_id"], candidate["upstream_model"],
+            candidate["usage_type"]) == (gemini.DECISION_ID, "google-ai-studio", endpoint, "gemini-decision-1", "Credits")
+    assert (await _authorize({**request, "route_type": "chat.completions"})).status_code == 400
+    assert (await _authorize({**request, "provider": {**prefs, "min_privacy": "zdr"}})).status_code == 400

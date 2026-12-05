@@ -393,6 +393,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                 # Independent release contract, not the production allowlist:
                 # these native adapters are deployed and credentialed on GCP only.
                 if provider == "lyber" or (provider, model) in {
+                    ("google-ai-studio", "google/gemini-decision-1"),
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Baseten System One decisions (#2388): the adapter ships
