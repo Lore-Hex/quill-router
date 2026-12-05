@@ -58,11 +58,14 @@ grade at $133 per billion tokens is a price of 35,945,945: $0.359 per million
 input tokens and $1.438 per million output tokens.
 
 The mix is the index's own: it publishes 80 : 17 : 3 with every level and the
-auction uses the same one, so a job with that mix pays exactly the quoted
-percentage of the index. What the index does not publish is how much dearer
-an output token is than an input token. The 1 : 10 : 40 shape (output four
-times input, cached a tenth of it) is a common list-price shape and a choice,
-not a measurement of each grade's members (see Decisions).
+auction uses the same one, so a job with that mix pays the quoted percentage
+of the index to within rounding. A peg rounds down to a whole price and each
+grant's charge rounds to a microdollar, so a billion tokens in that mix at
+100% of a $133 index cost $132.999997. What the index does not publish is
+how much dearer an output token is than an input token. The 1 : 10 : 40
+shape (output four times input, cached a tenth of it) is a common list-price
+shape and a choice, not a measurement of each grade's members (see
+Decisions).
 
 ## Orders and offers
 
@@ -93,9 +96,12 @@ and the model can be offered again as a new offer.
 **Overload switches an offer off.** When a provider answers the auction's
 requests with overload errors (HTTP 529, or another status it uses for the
 same thing), the exchange pauses the offer itself, records why, and emails
-the provider. The work goes back to the book at no cost. The offer stays off
-until the provider turns it on again, after fixing what was wrong; the
-exchange does not try it again on a timer (planned, with the service).
+the provider. The work goes back to the book at no cost while its order is
+still working; if the order was canceled or expired meanwhile, the work
+closes instead, as handed-back work always does (see An order's life). The
+offer stays off until the provider turns it on again, after fixing what was
+wrong; the exchange does not try it again on a timer (planned, with the
+service).
 
 Bids and offers pegged to the index resolve through the same function, so
 equal percentages meet unless the bid's ceiling binds. An offer whose price
@@ -133,9 +139,13 @@ Four rounds, one provider offering 64 slots at 30:
 
 A bid above the index is an ordinary bid. A buyer who needs the next round
 can bid 120% of the index: it is served before every lower bid and pays the
-round's price, never more than its limit. The price goes above the index
-only when a bid above the index is left wanting, which is what a shortage
-is, and that price is the information the market exists to publish.
+round's price, never more than its limit. The price is above the index in
+two cases: the dearest offer the round had to use is priced above it, or a
+bid above it is left wanting and counts toward the price (the exception
+below says when a buyer's own unfilled work does not). One request bid at
+120% against one slot offered at 110% fills at 110%, with no bid left
+wanting. Either case is what a shortage looks like, and that price is the
+information the market exists to publish.
 
 ### One exception to the textbook price
 
@@ -495,11 +505,17 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   carry the same block, which makes it an order of one (planned).
 - **For agents.** The block is the whole interface: a grade alias, a price
   as a percentage of the index, how long the answer can wait, and the
-  default that work still open at the deadline runs at the spot price. An
-  agent that bids at or below the index therefore never pays more than the
-  ordinary call; it only waits longer. The instructions are one short page
-  and a line in the catalog's machine-readable description (planned, with
-  the routes).
+  default that work still open at the deadline runs at the spot price. A
+  limit is a percentage of the grade's index applied through the auction's
+  rate card, not a discount on a model's list price. The two differ by model
+  and by token mix, so a bid at or below the index does not bound a job's
+  cost by the ordinary call's: at a $133 index the auction's rate at 100% is
+  $0.359 per million input tokens, and a member that lists input at $0.10 is
+  cheaper for an input-heavy job. The instructions give the rate card in
+  dollars at the current index, so that an agent can compare before it bids
+  (Decisions lists a cap at the ordinary price as open). They are one short
+  page and a line in the catalog's machine-readable description (planned,
+  with the routes).
 - **Round.** A scheduled job per grade locks the grade row (`FOR NO KEY
   UPDATE`, which does not hold up new orders), reads the book,
   resolves pegs against the index, calls `clear`, and writes the round, its
@@ -519,9 +535,12 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   grade, as its own series.
 - **Audit:** every order, offer, round and grant event is appended in order.
   The engine is a pure function, so a round can be replayed from its inputs.
-- **Bounds:** a bid may be above the index, up to a hundred times it; each
-  grade can be halted;
-  a buyer can cancel everything at once; a provider can pause.
+- **Bounds:** a bid pegged to the index may be up to a hundred times it
+  (`MAX_PERCENT_BPS`). A bid with a fixed price is bounded only by the
+  ceiling on any price (`MAX_PRICE`), whatever the index is, so checking a
+  fixed price against the index at entry is left to the service (planned).
+  Each grade can be halted; a buyer can cancel everything at once; a
+  provider can pause.
 - **Not allowed:** trading with yourself or an affiliate, bids or offers
   placed to be withdrawn, arranged trades, trading to move the published
   price. Signals to watch: accounts whose bids often set the price and rarely
@@ -549,11 +568,19 @@ Decided: the key is held by enclaves and passed from enclave to enclave. It
 is created inside a gateway enclave, and a running enclave hands it to
 another only after checking that enclave's attestation against the signed,
 publicly logged release list; that check is part of the measured code. No
-cloud key service can release it, so no administrator can. The cost is that
-if every enclave stops at once the key is gone, and queued jobs have to be
-submitted again. The scope is every batch, not only auction orders: text,
-image and video jobs are all to be sealed this way. The protocol and the
-client change belong to the gateway repository's design.
+cloud key service can release it, so no cloud administrator can. What that
+leaves is the release list itself: whoever can add an image to it can add
+one that hands the key out, and a public log makes such a release visible,
+not impossible. So what this design supports as it stands is that nobody,
+the operator included, can read a job without first publishing a release
+that does it. Saying "cannot" needs a rule for who may authorize a new
+recipient of the key: an independent signer, a waiting period before a new
+release may receive it, or the buyer's consent. That rule is open (see
+Decisions). The cost of this custody is that if every enclave stops at once
+the key is gone, and queued jobs have to be submitted again. The scope is
+every batch, not only auction orders: text, image and video jobs are all to
+be sealed this way. The protocol and the client change belong to the
+gateway repository's design.
 
 ## What this change contains
 
@@ -653,7 +680,12 @@ the ledger has to change and so comes before step 2.
   grant) are unique keys. So the key has to be a value that every row of
   an order shares, such as the order's creation time, carried on its
   grants and ledger rows and tied to the order by the foreign key. An
-  order's rows then leave together and the limits still hold.
+  order's rows then leave together and the limits still hold. That settles
+  the unique keys only. Foreign keys are not settled: a detached partition
+  keeps its foreign keys, and PostgreSQL refuses to detach a partition that
+  rows elsewhere still reference. How the archive handles them (the order
+  in which partitions leave, or dropping the keys on a partition before it
+  goes) is still to be designed.
 - **Which grant runs first.** Nothing orders a claim unless the claim asks:
   the query has to say `ORDER BY created_at, grant_id` with `FOR UPDATE
   SKIP LOCKED`, and the index on unclaimed grants serves that order. A
@@ -716,6 +748,8 @@ Decided by the operator (2026-12-05):
 - **Overload:** an offer that answers with overload errors is switched off,
   the provider is emailed, and only the provider switches it on again.
 - **Grades:** Advanced, Professional and Efficient at launch.
+- **Who sells:** the operator sells no inference in this market. Only
+  admitted providers offer.
 - **Sealed batches:** the key is held by enclaves, and every kind of batch
   is to be sealed.
 
@@ -741,4 +775,12 @@ Still open:
 - **Fee.** The split takes any rate; none is chosen.
 - **How the ledger is charged.** Settle each order once at the end, or
   capture each grant as it lands (Open problems, first item).
+- **A cap at the ordinary price.** A bid at or below the index does not
+  bound a job's cost by the ordinary call's (How it runs, For agents).
+  Charging the lesser of the round's price and the ordinary price for the
+  model that ran would make that bound real. It needs a rule for who
+  absorbs the difference.
+- **Who may authorize a new recipient of the sealing key.** Until that
+  takes more than the operator's own release, the claim is that a job
+  cannot be read without a public release that does it (Sealed batches).
 - **The name.**

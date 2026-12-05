@@ -780,6 +780,7 @@ def test_an_offer_hides_its_provider_by_default_and_refuses_null(db: psycopg.Con
         _offer(db, reveal_provider=None)
 
 
+@pytest.mark.parametrize("status", [status.value for status in OfferStatus])
 @pytest.mark.parametrize(
     ("column", "value"),
     [
@@ -790,9 +791,12 @@ def test_an_offer_hides_its_provider_by_default_and_refuses_null(db: psycopg.Con
         ("model", "example/other-model"),
     ],
 )
-def test_an_offers_identity_cannot_be_changed(db: psycopg.Connection, column: str, value: str) -> None:
+def test_an_offers_identity_cannot_be_changed(
+    db: psycopg.Connection, status: str, column: str, value: str
+) -> None:
+    """In every status: a withdrawn offer's row is kept for the grants that name it."""
     db.execute("INSERT INTO auction_grades (grade) VALUES ('A') ON CONFLICT DO NOTHING")
-    offer_id = _offer(db, status="live")
+    offer_id = _offer(db, status=status)
 
     with pytest.raises(errors.RestrictViolation, match="cannot be changed"), db.transaction():
         db.execute(
