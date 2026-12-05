@@ -31,9 +31,12 @@ not the revision's: a leased stream's heartbeat whose front door answered
 `retry` to the send and to its resend, because the lease's owner did not
 take it (unreached, past its cutoff, or its record not acknowledged within
 the owner wait; 2026-12-05). The enclave retries it with the same bytes.
-At most HEARTBEAT_OWNER_RETRY_ALLOWANCE of them are excused per revision
-(TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE): more is a storm the candidate's
-own load may have caused, and fails. Its mark (_log_heartbeat_owner_retry):
+At most HEARTBEAT_OWNER_RETRY_ALLOWANCE of them are excused per gate call
+(TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE), and a gate call reads one
+region's candidate revision since its rollout there began: a four-region
+rollout may excuse three in each region. More is a storm the candidate's
+own load may have caused, and fails at once (exit 3), whatever else is
+unpaired: later lines can only excuse more. Its mark (_log_heartbeat_owner_retry):
 
     INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry ... trace=<32 hex>
 
@@ -70,6 +73,7 @@ import os
 import re
 import sys
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any
 
 LINE_PREFIX = "INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable "
@@ -86,7 +90,8 @@ LINE_PREFIXES = {
 }
 #: The line that excuses a heartbeat 503.
 HEARTBEAT_LINE_PREFIXES = {"heartbeat owner retry": HEARTBEAT_OWNER_RETRY_LINE_PREFIX}
-#: How many paired heartbeat 503s one revision's rollout may have excused.
+#: How many paired heartbeat 503s one gate call (one region's candidate
+#: revision) may excuse.
 #: 2026-12-01..05 saw five owner retries fleet-wide in five days, one of
 #: them during a rollout.
 HEARTBEAT_OWNER_RETRY_ALLOWANCE = 3
@@ -176,9 +181,29 @@ def _load(path: str) -> list[dict[str, Any]]:
     return data
 
 
+def heartbeat_retry_allowance(environ: Mapping[str, str]) -> int:
+    """TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE, a whole number of 0 or
+    more; unset or empty is HEARTBEAT_OWNER_RETRY_ALLOWANCE. Anything else
+    raises ValueError, which the gate reports as a setting it could not read
+    (exit 2), not as an unpaired 503 it would retry."""
+    raw = environ.get("TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE", "").strip()
+    if not raw:
+        return HEARTBEAT_OWNER_RETRY_ALLOWANCE
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(
+            f"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE={raw!r}: expected a whole number of 0 or more"
+        )
+    return int(raw)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 3:
         print("usage: billing_5xx_lease_headroom.py REQUESTS_JSON LINES_JSON", file=sys.stderr)
+        return 2
+    try:
+        allowance = heartbeat_retry_allowance(os.environ)
+    except ValueError as exc:
+        print(f"unreadable gate setting: {exc}")
         return 2
     try:
         requests, lines = _load(argv[1]), _load(argv[2])
@@ -193,8 +218,6 @@ def main(argv: list[str]) -> int:
     kinds = ", ".join(f"{kind}: {excused[kind]}" for kind in LINE_PREFIXES)
     print(f"authorize 503s: {authorizes}, paired with a line of the app: "
           f"{authorizes - authorizes_left} ({kinds}), unpaired: {authorizes_left}")
-    allowance = int(os.environ.get("TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE",
-                                   HEARTBEAT_OWNER_RETRY_ALLOWANCE))
     if heartbeats:
         print(f"heartbeat 503s: {len(heartbeats)}, paired with an owner-retry line: "
               f"{len(heartbeats) - len(heartbeats_left)}, unpaired: {len(heartbeats_left)}")
@@ -202,12 +225,14 @@ def main(argv: list[str]) -> int:
         http = entry.get("httpRequest") or {}
         print(f"unpaired 503: {entry.get('timestamp')} {http.get('requestUrl')} "
               f"{http.get('status')} trace={entry.get('trace') or '-'}")
-    if left:
-        return 1
+    # Over the allowance is final: the requests were read once, and a later
+    # line can only excuse more of them, so it fails before any line retry.
     if excused["heartbeat owner retry"] > allowance:
         print(f"heartbeat owner-retry 503s: {excused['heartbeat owner retry']}, "
-              f"more than the {allowance} a rollout may excuse")
+              f"more than the {allowance} one region's rollout may excuse")
         return 3
+    if left:
+        return 1
     return 0
 
 

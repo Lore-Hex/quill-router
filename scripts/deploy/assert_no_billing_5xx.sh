@@ -23,7 +23,8 @@
 # path's state, not the candidate's, and the enclave retries it; on
 # 2026-12-05 one rolled a healthy revision back. It is paired, by trace,
 # with billing.heartbeat_owner_retry, and only with that line, and at most
-# TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per revision. The
+# TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per call of this
+# gate: one region's candidate revision since its rollout there began. The
 # other heartbeat 503s (no front door client, no front door answering, a
 # budget too short for the resend, a basis that failed, the kill switch)
 # are unmarked and count.
@@ -122,7 +123,17 @@ while :; do
     echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry)"
     exit 0
   fi
-  if [ "${status}" -ne 1 ] || [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
+  if [ "${status}" -eq 3 ]; then
+    echo "${report}"
+    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: more heartbeat owner-retry 503s than one region's rollout may excuse (TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE)"
+    exit 1
+  fi
+  if [ "${status}" -ne 1 ]; then
+    echo "${report}"
+    echo "billing-path 5xx gate could not evaluate ${REGION} revision ${REVISION} after ${SINCE} (exit ${status}: unreadable log read or setting); failing closed"
+    exit 1
+  fi
+  if [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
     echo "${report}"
     echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: authorize 503 not paired with a lease-headroom, rebalance-busy, strict-budget-busy or headroom-raced line, or heartbeat 503 not paired with an owner-retry line"
     exit 1
