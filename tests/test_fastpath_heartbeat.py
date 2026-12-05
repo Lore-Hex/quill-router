@@ -21,6 +21,7 @@ from typing import Any
 import httpx
 import pytest
 from fastapi import HTTPException
+from starlette.requests import Request
 
 from tests.fakes.spanner import FakeSpannerDatabase, _ParamTypes, make_fake_store
 from tests.test_stage_d_heartbeat import NOW, _boot, _boot_auth_header, _json, _literal, _request
@@ -320,6 +321,102 @@ def test_a_front_door_that_always_answers_retry_is_503_after_one_resend_within_t
     assert isinstance(raised.value, ExpectedHTTPException)
     assert len(door.seen) == 2 and door.seen[0] == door.seen[1]
     assert elapsed < 1.5
+
+
+TRACE = "97947552453ac21dc57168fd64afffe7"
+OWNER_RETRY_MARK = "billing.heartbeat_owner_retry"
+
+
+def _beat_traced(private: Any, boot: Any, raw: bytes) -> dict[str, Any]:
+    """_beat, under a Cloud Run trace header."""
+    body = GatewayHeartbeatRequest.model_validate_json(raw)
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/internal/gateway/heartbeat",
+            "headers": [
+                (b"x-tr-boot-auth", _boot_auth_header(private, boot, raw).encode()),
+                (b"x-cloud-trace-context", f"{TRACE}/99;o=1".encode()),
+            ],
+        }
+    )
+    return gateway._heartbeat_gateway_sync(request, body, Settings(environment="test"), raw)
+
+
+def test_an_owner_retry_503_is_marked_under_its_trace(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both sends answered `retry`: the 503 carries the mark the billing 5xx
+    deploy gate pairs with its request log entry (2026-12-05)."""
+    _db, private, boot = _store(leased=True)
+    _use(monkeypatch, _client(_Door(RETRY)))
+    with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
+        HTTPException
+    ) as raised:
+        _beat_traced(private, boot, _raw())
+    assert raised.value.status_code == 503 and raised.value.headers == {"Retry-After": "1"}
+    (mark,) = [record for record in caplog.records if OWNER_RETRY_MARK in record.getMessage()]
+    assert mark.levelname == "INFO" and mark.name == "trusted_router.routes.internal.gateway"
+    assert mark.getMessage() == f"{OWNER_RETRY_MARK} authorization_id={AUTH_ID} seq=1 trace={TRACE}"
+
+
+def test_a_retry_then_an_accepted_resend_writes_no_mark(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    _db, private, boot = _store(leased=True)
+    _use(monkeypatch, _client(_Door(RETRY, ACCEPT)))
+    with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"):
+        _beat_traced(private, boot, _raw())
+    assert OWNER_RETRY_MARK not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["no_client", "unanswered", "basis_failed", "unknown_status", "malformed"],
+)
+def test_a_503_the_revision_may_cause_itself_writes_no_mark(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, case: str,
+) -> None:
+    """Only a front door's `retry` is the owner's state. No client, no answer
+    in the budget, a basis that failed, an unknown status or an unreadable
+    answer may be the candidate revision's own doing, so its 503 stays
+    unmarked and the gate counts it."""
+    _db, private, boot = _store(leased=True)
+    if case == "no_client":
+        _use(monkeypatch, None)
+    elif case == "unanswered":
+        _use(monkeypatch, _client(_Door(ACCEPT, delay=0.5), timeout=0.05))
+    elif case == "basis_failed":
+        _use(monkeypatch, _client(_Door(ACCEPT)))
+
+        def broken(*_args: Any, **_kwargs: Any) -> bytes:
+            raise ValueError("a price entry that does not encode")
+
+        monkeypatch.setattr(fh, "basis", broken)
+    elif case == "unknown_status":
+        _use(monkeypatch, _client(_Door({"Status": "busy"})))
+    else:
+        _use(monkeypatch, _client(_Door({"Status": "accepted", "Deadline": "not a time"})))
+    with caplog.at_level("INFO", logger="trusted_router.routes.internal.gateway"), pytest.raises(
+        HTTPException
+    ) as raised:
+        _beat_traced(private, boot, _raw())
+    assert raised.value.status_code == 503
+    assert OWNER_RETRY_MARK not in caplog.text
+
+
+def test_forward_sets_owner_retry_only_for_a_front_doors_retry() -> None:
+    authorization = _authorization(leased=True, boot_kid="boot-a")
+    kwargs: dict[str, Any] = {
+        "seq": 2, "digest": b"\0" * 32, "counts": {"input_tokens": 1, "output_tokens": 1},
+        "running": 1, "selected_endpoint_id": "anthropic/test",
+    }
+    assert fh.forward(_client(_Door(RETRY)), authorization, **kwargs).owner_retry is True
+    assert fh.forward(_client(_Door(ACCEPT)), authorization, **kwargs).owner_retry is False
+    assert fh.forward(_client(_Door({"Status": "stale"})), authorization, **kwargs).owner_retry is False
+    assert fh.forward(_client(_Door({"Status": "busy"})), authorization, **kwargs).owner_retry is False
+    assert fh.forward(None, authorization, **kwargs).owner_retry is False
 
 
 def test_a_resend_the_budget_cuts_short_is_503_by_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
