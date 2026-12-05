@@ -2,14 +2,14 @@
 --
 -- This is the exchange's own database, never the system of record. It decides
 -- who runs where and at what price, and tells the ledger what to hold, charge
--- and release through spare_ledger_outbox, which bounds what it can ask for:
+-- and release through auction_ledger_outbox, which bounds what it can ask for:
 -- one hold and one release per order, one charge per grant, and a charge only
 -- for what a settled grant recorded. Losing this database loses the open
 -- orders and any instruction the ledger had not applied yet, so it needs
 -- durable commits and a standby, and the outbox is drained continuously.
 --
 -- Every statement is idempotent, so the file can be applied on every start.
--- docs/design/spare-capacity-market.md explains the rules these tables encode.
+-- docs/design/token-auction.md explains the rules these tables encode.
 --
 -- What the tables refuse by themselves: an order state the lifecycle model
 -- cannot reach; a round whose recorded volume is not the smaller of its
@@ -41,19 +41,19 @@
 -- is written when the order is final; and that a withdrawn offer is not
 -- revived.
 
-CREATE SEQUENCE IF NOT EXISTS spare_arrival_seq;
+CREATE SEQUENCE IF NOT EXISTS auction_arrival_seq;
 
 -- One row per tradable grade. A round locks its row FOR NO KEY UPDATE, so one
 -- matcher clears a grade at a time. That lock lets new orders and offers in:
 -- their foreign key only needs the row to keep its key. FOR UPDATE would make
 -- every one of them wait for the round. halted is the kill switch: no new
 -- orders and no rounds.
-CREATE TABLE IF NOT EXISTS spare_grades (
+CREATE TABLE IF NOT EXISTS auction_grades (
     grade           text PRIMARY KEY,
     halted          boolean NOT NULL DEFAULT false,
     halted_reason   text NOT NULL DEFAULT '',
     last_cleared_at timestamptz,
-    CONSTRAINT spare_grades_reason_only_when_halted CHECK (halted OR halted_reason = '')
+    CONSTRAINT auction_grades_reason_only_when_halted CHECK (halted OR halted_reason = '')
 );
 
 -- A provider's standing offer of idle capacity. Exactly one of limit_price
@@ -69,9 +69,9 @@ CREATE TABLE IF NOT EXISTS spare_grades (
 -- offer: the row stays for the grants that name it, and the model can be
 -- offered again in a new row. Nothing here stops a withdrawn offer being
 -- revived; the service is to refuse that.
-CREATE TABLE IF NOT EXISTS spare_offers (
+CREATE TABLE IF NOT EXISTS auction_offers (
     offer_id        text PRIMARY KEY,
-    grade           text NOT NULL REFERENCES spare_grades,
+    grade           text NOT NULL REFERENCES auction_grades,
     owner           text NOT NULL,
     provider        text NOT NULL,
     model           text NOT NULL,
@@ -81,27 +81,27 @@ CREATE TABLE IF NOT EXISTS spare_offers (
     max_concurrency integer NOT NULL,
     in_flight       integer NOT NULL DEFAULT 0,
     house           boolean NOT NULL DEFAULT false,
-    sequence        bigint NOT NULL DEFAULT nextval('spare_arrival_seq'),
+    sequence        bigint NOT NULL DEFAULT nextval('auction_arrival_seq'),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT spare_offers_grade_and_owner UNIQUE (offer_id, grade, owner),
-    CONSTRAINT spare_offers_status CHECK (status IN ('live', 'paused', 'suspended', 'withdrawn')),
-    CONSTRAINT spare_offers_one_limit CHECK ((limit_price IS NULL) <> (limit_bps IS NULL)),
-    CONSTRAINT spare_offers_limit_in_range CHECK (
+    CONSTRAINT auction_offers_grade_and_owner UNIQUE (offer_id, grade, owner),
+    CONSTRAINT auction_offers_status CHECK (status IN ('live', 'paused', 'suspended', 'withdrawn')),
+    CONSTRAINT auction_offers_one_limit CHECK ((limit_price IS NULL) <> (limit_bps IS NULL)),
+    CONSTRAINT auction_offers_limit_in_range CHECK (
         COALESCE(limit_price, limit_bps) > 0
         AND (limit_price IS NULL OR limit_price <= 1000000000000)
         AND (limit_bps IS NULL OR limit_bps <= 1000000)),
-    CONSTRAINT spare_offers_capacity CHECK (
+    CONSTRAINT auction_offers_capacity CHECK (
         max_concurrency >= 0 AND max_concurrency <= 1000000
         AND in_flight >= 0 AND in_flight <= 1000000)
 );
 
-CREATE INDEX IF NOT EXISTS spare_offers_book
-    ON spare_offers (grade)
+CREATE INDEX IF NOT EXISTS auction_offers_book
+    ON auction_offers (grade)
     WHERE status = 'live';
 
-CREATE UNIQUE INDEX IF NOT EXISTS spare_offers_one_per_model
-    ON spare_offers (provider, model, grade)
+CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
+    ON auction_offers (provider, model, grade)
     WHERE status <> 'withdrawn';
 
 -- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
@@ -114,9 +114,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS spare_offers_one_per_model
 -- book), granted (matched to a provider), done (delivered), and the rest
 -- closed unfilled. charged can never pass the hold taken at entry, and is
 -- nothing until some of the order's work is done.
-CREATE TABLE IF NOT EXISTS spare_orders (
+CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
-    grade                text NOT NULL REFERENCES spare_grades,
+    grade                text NOT NULL REFERENCES auction_grades,
     owner                text NOT NULL,
     batch_id             text NOT NULL,
     status               text NOT NULL DEFAULT 'pending_new',
@@ -130,22 +130,22 @@ CREATE TABLE IF NOT EXISTS spare_orders (
     done_quantity        integer NOT NULL DEFAULT 0,
     hold_microdollars    bigint NOT NULL,
     charged_microdollars bigint NOT NULL DEFAULT 0,
-    sequence             bigint NOT NULL DEFAULT nextval('spare_arrival_seq'),
+    sequence             bigint NOT NULL DEFAULT nextval('auction_arrival_seq'),
     created_at           timestamptz NOT NULL DEFAULT now(),
     updated_at           timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT spare_orders_one_per_batch UNIQUE (batch_id),
-    CONSTRAINT spare_orders_grade_and_owner UNIQUE (order_id, grade, owner),
-    CONSTRAINT spare_orders_status CHECK (status IN (
+    CONSTRAINT auction_orders_one_per_batch UNIQUE (batch_id),
+    CONSTRAINT auction_orders_grade_and_owner UNIQUE (order_id, grade, owner),
+    CONSTRAINT auction_orders_status CHECK (status IN (
         'pending_new', 'new', 'partially_filled', 'filled', 'canceled', 'expired', 'rejected')),
-    CONSTRAINT spare_orders_on_deadline CHECK (on_deadline IN ('cancel', 'standard')),
-    CONSTRAINT spare_orders_limit_in_range CHECK (
+    CONSTRAINT auction_orders_on_deadline CHECK (on_deadline IN ('cancel', 'standard')),
+    CONSTRAINT auction_orders_limit_in_range CHECK (
         limit_price > 0 AND limit_price <= 1000000000000
         AND (limit_bps IS NULL OR (limit_bps > 0 AND limit_bps <= 1000000))),
-    CONSTRAINT spare_orders_quantities CHECK (
+    CONSTRAINT auction_orders_quantities CHECK (
         quantity > 0 AND quantity <= 1000000
         AND open_quantity >= 0 AND granted_quantity >= 0 AND done_quantity >= 0
         AND open_quantity + granted_quantity + done_quantity <= quantity),
-    CONSTRAINT spare_orders_status_matches_quantities CHECK (CASE status
+    CONSTRAINT auction_orders_status_matches_quantities CHECK (CASE status
         WHEN 'pending_new' THEN open_quantity = quantity
         WHEN 'new' THEN open_quantity = quantity
         WHEN 'partially_filled' THEN open_quantity > 0 AND open_quantity < quantity
@@ -153,11 +153,11 @@ CREATE TABLE IF NOT EXISTS spare_orders (
         WHEN 'filled' THEN open_quantity = 0 AND granted_quantity + done_quantity = quantity
         WHEN 'rejected' THEN open_quantity = 0 AND granted_quantity = 0 AND done_quantity = 0
         ELSE open_quantity = 0 END),
-    CONSTRAINT spare_orders_charge_within_hold CHECK (
+    CONSTRAINT auction_orders_charge_within_hold CHECK (
         charged_microdollars >= 0 AND charged_microdollars <= hold_microdollars),
-    CONSTRAINT spare_orders_charge_needs_delivery CHECK (
+    CONSTRAINT auction_orders_charge_needs_delivery CHECK (
         done_quantity > 0 OR charged_microdollars = 0),
-    CONSTRAINT spare_orders_hold_in_range CHECK (hold_microdollars <= 1000000000000000)
+    CONSTRAINT auction_orders_hold_in_range CHECK (hold_microdollars <= 1000000000000000)
 );
 
 -- The book a round reads, and the expiry sweep: orders with open work only, so
@@ -166,12 +166,12 @@ CREATE TABLE IF NOT EXISTS spare_orders (
 -- order past its deadline needs no sweep: its work is granted, and if any of
 -- it comes back the order has open work again and the next round expires it
 -- before anything can match.
-CREATE INDEX IF NOT EXISTS spare_orders_book
-    ON spare_orders (grade, deadline)
+CREATE INDEX IF NOT EXISTS auction_orders_book
+    ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
-CREATE INDEX IF NOT EXISTS spare_orders_by_owner
-    ON spare_orders (owner, created_at DESC);
+CREATE INDEX IF NOT EXISTS auction_orders_by_owner
+    ON auction_orders (owner, created_at DESC);
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at
@@ -183,9 +183,9 @@ CREATE INDEX IF NOT EXISTS spare_orders_by_owner
 -- At the price, the volume is all the willing demand or all the willing supply,
 -- whichever is smaller: anything less would have traded. The totals are bigint:
 -- a book's demand is a sum over orders and can pass what one order may hold.
-CREATE TABLE IF NOT EXISTS spare_clears (
+CREATE TABLE IF NOT EXISTS auction_clears (
     clear_id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    grade           text NOT NULL REFERENCES spare_grades,
+    grade           text NOT NULL REFERENCES auction_grades,
     cleared_at      timestamptz NOT NULL,
     index_level     bigint,
     price           bigint,
@@ -193,12 +193,12 @@ CREATE TABLE IF NOT EXISTS spare_clears (
     house_volume    bigint NOT NULL DEFAULT 0,
     demand_at_price bigint NOT NULL DEFAULT 0,
     supply_at_price bigint NOT NULL DEFAULT 0,
-    CONSTRAINT spare_clears_one_per_round UNIQUE (grade, cleared_at),
-    CONSTRAINT spare_clears_price_of_round UNIQUE (clear_id, grade, price),
-    CONSTRAINT spare_clears_index_in_range CHECK (index_level > 0 AND index_level <= 1000000000000),
-    CONSTRAINT spare_clears_house_within_volume CHECK (house_volume >= 0 AND house_volume <= volume),
-    CONSTRAINT spare_clears_price_in_range CHECK (price <= 1000000000000),
-    CONSTRAINT spare_clears_price_with_volume CHECK (CASE
+    CONSTRAINT auction_clears_one_per_round UNIQUE (grade, cleared_at),
+    CONSTRAINT auction_clears_price_of_round UNIQUE (clear_id, grade, price),
+    CONSTRAINT auction_clears_index_in_range CHECK (index_level > 0 AND index_level <= 1000000000000),
+    CONSTRAINT auction_clears_house_within_volume CHECK (house_volume >= 0 AND house_volume <= volume),
+    CONSTRAINT auction_clears_price_in_range CHECK (price <= 1000000000000),
+    CONSTRAINT auction_clears_price_with_volume CHECK (CASE
         WHEN price IS NULL THEN volume = 0 AND demand_at_price = 0 AND supply_at_price = 0
         ELSE price > 0 AND volume > 0 AND volume = LEAST(demand_at_price, supply_at_price) END)
 );
@@ -216,7 +216,7 @@ CREATE TABLE IF NOT EXISTS spare_clears (
 -- pricing.usage_cost_microdollars computes it; numeric keeps the product
 -- exact, and the bound on weighted_tokens (pricing.MAX_WEIGHTED_TOKENS)
 -- keeps the charge inside bigint.
-CREATE TABLE IF NOT EXISTS spare_grants (
+CREATE TABLE IF NOT EXISTS auction_grants (
     grant_id             text PRIMARY KEY,
     clear_id             bigint NOT NULL,
     grade                text NOT NULL,
@@ -234,58 +234,58 @@ CREATE TABLE IF NOT EXISTS spare_grants (
     charged_microdollars bigint NOT NULL DEFAULT 0,
     created_at           timestamptz NOT NULL DEFAULT now(),
     updated_at           timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT spare_grants_at_the_rounds_price
-        FOREIGN KEY (clear_id, grade, price) REFERENCES spare_clears (clear_id, grade, price),
-    CONSTRAINT spare_grants_for_the_buyers_order
-        FOREIGN KEY (order_id, grade, buyer) REFERENCES spare_orders (order_id, grade, owner),
-    CONSTRAINT spare_grants_from_the_sellers_offer
-        FOREIGN KEY (offer_id, grade, seller) REFERENCES spare_offers (offer_id, grade, owner),
-    CONSTRAINT spare_grants_charge_of_grant UNIQUE (grant_id, order_id, charged_microdollars),
-    CONSTRAINT spare_grants_two_parties CHECK (buyer <> seller),
-    CONSTRAINT spare_grants_status CHECK (status IN ('offered', 'claimed', 'settled', 'lapsed')),
-    CONSTRAINT spare_grants_positive CHECK (quantity > 0 AND quantity <= 1000000 AND price > 0),
-    CONSTRAINT spare_grants_lease_only_when_claimed CHECK (CASE status
+    CONSTRAINT auction_grants_at_the_rounds_price
+        FOREIGN KEY (clear_id, grade, price) REFERENCES auction_clears (clear_id, grade, price),
+    CONSTRAINT auction_grants_for_the_buyers_order
+        FOREIGN KEY (order_id, grade, buyer) REFERENCES auction_orders (order_id, grade, owner),
+    CONSTRAINT auction_grants_from_the_sellers_offer
+        FOREIGN KEY (offer_id, grade, seller) REFERENCES auction_offers (offer_id, grade, owner),
+    CONSTRAINT auction_grants_charge_of_grant UNIQUE (grant_id, order_id, charged_microdollars),
+    CONSTRAINT auction_grants_two_parties CHECK (buyer <> seller),
+    CONSTRAINT auction_grants_status CHECK (status IN ('offered', 'claimed', 'settled', 'lapsed')),
+    CONSTRAINT auction_grants_positive CHECK (quantity > 0 AND quantity <= 1000000 AND price > 0),
+    CONSTRAINT auction_grants_lease_only_when_claimed CHECK (CASE status
         WHEN 'offered' THEN claimed_by IS NULL AND lease_expires_at IS NULL
         WHEN 'claimed' THEN claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL
         WHEN 'settled' THEN claimed_by IS NOT NULL AND lease_expires_at IS NULL
         ELSE lease_expires_at IS NULL END),
-    CONSTRAINT spare_grants_delivery CHECK (
+    CONSTRAINT auction_grants_delivery CHECK (
         delivered_quantity >= 0 AND delivered_quantity <= quantity
         AND weighted_tokens >= 0 AND weighted_tokens <= 1000000000000000
         AND charged_microdollars >= 0),
-    CONSTRAINT spare_grants_results_only_when_settled CHECK (
+    CONSTRAINT auction_grants_results_only_when_settled CHECK (
         status = 'settled'
         OR (delivered_quantity = 0 AND weighted_tokens = 0 AND charged_microdollars = 0)),
-    CONSTRAINT spare_grants_settled_charge_needs_delivery CHECK (
+    CONSTRAINT auction_grants_settled_charge_needs_delivery CHECK (
         delivered_quantity > 0 OR (weighted_tokens = 0 AND charged_microdollars = 0)),
-    CONSTRAINT spare_grants_settled_charge_tokens_at_price CHECK (
+    CONSTRAINT auction_grants_settled_charge_tokens_at_price CHECK (
         charged_microdollars = div(weighted_tokens::numeric * price + 500000000, 1000000000))
 );
 
 -- A settled or lapsed grant is final. Nothing about it changes afterwards, so
 -- a charge always matches the row that justified it.
-CREATE OR REPLACE FUNCTION spare_grants_refuse_change_when_final() RETURNS trigger
+CREATE OR REPLACE FUNCTION auction_grants_refuse_change_when_final() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     RAISE EXCEPTION 'a settled or lapsed grant cannot be changed' USING ERRCODE = 'restrict_violation';
 END
 $$;
 
-CREATE OR REPLACE TRIGGER spare_grants_final_rows_do_not_change
-    BEFORE UPDATE OR DELETE ON spare_grants
+CREATE OR REPLACE TRIGGER auction_grants_final_rows_do_not_change
+    BEFORE UPDATE OR DELETE ON auction_grants
     FOR EACH ROW WHEN (OLD.status IN ('settled', 'lapsed'))
-    EXECUTE FUNCTION spare_grants_refuse_change_when_final();
+    EXECUTE FUNCTION auction_grants_refuse_change_when_final();
 
-CREATE INDEX IF NOT EXISTS spare_grants_to_claim
-    ON spare_grants (created_at, grant_id)
+CREATE INDEX IF NOT EXISTS auction_grants_to_claim
+    ON auction_grants (created_at, grant_id)
     WHERE status = 'offered';
 
-CREATE INDEX IF NOT EXISTS spare_grants_leases
-    ON spare_grants (lease_expires_at)
+CREATE INDEX IF NOT EXISTS auction_grants_leases
+    ON auction_grants (lease_expires_at)
     WHERE status = 'claimed';
 
-CREATE INDEX IF NOT EXISTS spare_grants_by_order
-    ON spare_grants (order_id);
+CREATE INDEX IF NOT EXISTS auction_grants_by_order
+    ON auction_grants (order_id);
 
 -- Instructions for the ledger, each applied once by its idempotency key. The
 -- table allows one hold and one release per order and one charge per grant. A
@@ -304,10 +304,10 @@ CREATE INDEX IF NOT EXISTS spare_grants_by_order
 -- release never runs ahead of its hold or of a charge. applied_at records
 -- that the ledger gave its final answer; for a hold that answer can be a
 -- refusal, which the order's status (rejected) records.
-CREATE TABLE IF NOT EXISTS spare_ledger_outbox (
+CREATE TABLE IF NOT EXISTS auction_ledger_outbox (
     outbox_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kind                  text NOT NULL,
-    order_id              text NOT NULL REFERENCES spare_orders,
+    order_id              text NOT NULL REFERENCES auction_orders,
     grant_id              text,
     amount_microdollars   bigint NOT NULL,
     provider_microdollars bigint NOT NULL DEFAULT 0,
@@ -315,21 +315,21 @@ CREATE TABLE IF NOT EXISTS spare_ledger_outbox (
     idempotency_key       text NOT NULL,
     created_at            timestamptz NOT NULL DEFAULT now(),
     applied_at            timestamptz,
-    CONSTRAINT spare_ledger_outbox_once UNIQUE (idempotency_key),
-    CONSTRAINT spare_ledger_outbox_charges_what_the_grant_recorded
+    CONSTRAINT auction_ledger_outbox_once UNIQUE (idempotency_key),
+    CONSTRAINT auction_ledger_outbox_charges_what_the_grant_recorded
         FOREIGN KEY (grant_id, order_id, amount_microdollars)
-        REFERENCES spare_grants (grant_id, order_id, charged_microdollars),
-    CONSTRAINT spare_ledger_outbox_kind CHECK (kind IN ('hold', 'charge', 'release')),
-    CONSTRAINT spare_ledger_outbox_charge_moves_money CHECK (kind <> 'charge' OR amount_microdollars > 0),
-    CONSTRAINT spare_ledger_outbox_charge_names_grant CHECK ((kind = 'charge') = (grant_id IS NOT NULL)),
-    CONSTRAINT spare_ledger_outbox_amounts CHECK (
+        REFERENCES auction_grants (grant_id, order_id, charged_microdollars),
+    CONSTRAINT auction_ledger_outbox_kind CHECK (kind IN ('hold', 'charge', 'release')),
+    CONSTRAINT auction_ledger_outbox_charge_moves_money CHECK (kind <> 'charge' OR amount_microdollars > 0),
+    CONSTRAINT auction_ledger_outbox_charge_names_grant CHECK ((kind = 'charge') = (grant_id IS NOT NULL)),
+    CONSTRAINT auction_ledger_outbox_amounts CHECK (
         amount_microdollars >= 0 AND provider_microdollars >= 0 AND fee_microdollars >= 0),
-    CONSTRAINT spare_ledger_outbox_charge_splits_exactly CHECK (CASE kind
+    CONSTRAINT auction_ledger_outbox_charge_splits_exactly CHECK (CASE kind
         WHEN 'charge' THEN provider_microdollars + fee_microdollars = amount_microdollars
         ELSE provider_microdollars = 0 AND fee_microdollars = 0 END)
 );
 
-CREATE OR REPLACE FUNCTION spare_ledger_outbox_refuse_change() RETURNS trigger
+CREATE OR REPLACE FUNCTION auction_ledger_outbox_refuse_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
@@ -343,29 +343,29 @@ BEGIN
 END
 $$;
 
-CREATE OR REPLACE TRIGGER spare_ledger_outbox_only_marked_applied
-    BEFORE UPDATE OR DELETE ON spare_ledger_outbox
-    FOR EACH ROW EXECUTE FUNCTION spare_ledger_outbox_refuse_change();
+CREATE OR REPLACE TRIGGER auction_ledger_outbox_only_marked_applied
+    BEFORE UPDATE OR DELETE ON auction_ledger_outbox
+    FOR EACH ROW EXECUTE FUNCTION auction_ledger_outbox_refuse_change();
 
-CREATE OR REPLACE TRIGGER spare_ledger_outbox_never_emptied
-    BEFORE TRUNCATE ON spare_ledger_outbox
-    FOR EACH STATEMENT EXECUTE FUNCTION spare_ledger_outbox_refuse_change();
+CREATE OR REPLACE TRIGGER auction_ledger_outbox_never_emptied
+    BEFORE TRUNCATE ON auction_ledger_outbox
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_ledger_outbox_refuse_change();
 
-CREATE UNIQUE INDEX IF NOT EXISTS spare_ledger_outbox_one_charge_per_grant
-    ON spare_ledger_outbox (grant_id)
+CREATE UNIQUE INDEX IF NOT EXISTS auction_ledger_outbox_one_charge_per_grant
+    ON auction_ledger_outbox (grant_id)
     WHERE kind = 'charge';
 
-CREATE UNIQUE INDEX IF NOT EXISTS spare_ledger_outbox_one_hold_one_release
-    ON spare_ledger_outbox (order_id, kind)
+CREATE UNIQUE INDEX IF NOT EXISTS auction_ledger_outbox_one_hold_one_release
+    ON auction_ledger_outbox (order_id, kind)
     WHERE kind <> 'charge';
 
-CREATE INDEX IF NOT EXISTS spare_ledger_outbox_pending
-    ON spare_ledger_outbox (outbox_id)
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending
+    ON auction_ledger_outbox (outbox_id)
     WHERE applied_at IS NULL;
 
 -- The audit trail: every order, offer, round and grant event, in order.
 -- Rows are never changed or removed; the trigger below refuses.
-CREATE TABLE IF NOT EXISTS spare_events (
+CREATE TABLE IF NOT EXISTS auction_events (
     event_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     at       timestamptz NOT NULL DEFAULT now(),
     kind     text NOT NULL,
@@ -377,17 +377,17 @@ CREATE TABLE IF NOT EXISTS spare_events (
     detail   jsonb NOT NULL DEFAULT '{}'::jsonb
 );
 
-CREATE INDEX IF NOT EXISTS spare_events_by_order
-    ON spare_events (order_id, event_id)
+CREATE INDEX IF NOT EXISTS auction_events_by_order
+    ON auction_events (order_id, event_id)
     WHERE order_id IS NOT NULL;
 
-CREATE OR REPLACE FUNCTION spare_events_refuse_change() RETURNS trigger
+CREATE OR REPLACE FUNCTION auction_events_refuse_change() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
-    RAISE EXCEPTION 'spare_events is append-only' USING ERRCODE = 'restrict_violation';
+    RAISE EXCEPTION 'auction_events is append-only' USING ERRCODE = 'restrict_violation';
 END
 $$;
 
-CREATE OR REPLACE TRIGGER spare_events_append_only
-    BEFORE UPDATE OR DELETE OR TRUNCATE ON spare_events
-    FOR EACH STATEMENT EXECUTE FUNCTION spare_events_refuse_change();
+CREATE OR REPLACE TRIGGER auction_events_append_only
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_events
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_events_refuse_change();

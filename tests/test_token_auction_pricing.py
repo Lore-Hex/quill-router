@@ -10,9 +10,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from trusted_router.spare_market.clearing import Ask, Bid, clear
-from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS
-from trusted_router.spare_market.pricing import (
+from trusted_router.token_auction.clearing import Ask, Bid, clear
+from trusted_router.token_auction.lifecycle import MAX_ORDER_REQUESTS
+from trusted_router.token_auction.pricing import (
     BASIS_POINTS,
     MAX_CHARGE_MICRODOLLARS,
     MAX_HOLD_MICRODOLLARS,

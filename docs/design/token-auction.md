@@ -1,6 +1,6 @@
 # NYTE Spare: a market for idle confidential capacity
 
-Status: design, plus the first piece of code. `src/trusted_router/spare_market/`
+Status: design, plus the first piece of code. `src/trusted_router/token_auction/`
 holds the rules as pure functions (the auction, an order's life, prices and
 charges) and the schema of the exchange database. Nothing calls them yet: no
 route, no service, no table in any deployed database. The sections marked
@@ -341,7 +341,7 @@ where a rule below says so.
 
 The exchange asks the ledger for three things: one hold per order, one
 charge per grant and one release per order. It writes them as rows in
-`spare_ledger_outbox`, each with an idempotency key, and a worker (not built
+`auction_ledger_outbox`, each with an idempotency key, and a worker (not built
 yet) applies them. Requests in a spare batch do not go through per-request
 authorize and settle. A grant usually covers many requests, but a round can
 split an order into grants as small as one request, so the charges are
@@ -382,13 +382,13 @@ by removing its charge or requeueing it under another key.
 
 | Table | Holds |
 | --- | --- |
-| `spare_grades` | One row per grade. A round locks it, so one matcher clears a grade at a time. `halted` is the kill switch. |
-| `spare_offers` | Provider offers: limit, ceiling, running count, status. |
-| `spare_orders` | Buyer orders: ceiling and optional peg, deadline, the four quantities, hold and charged. |
-| `spare_clears` | One row per round per grade: price, volume, imbalance, the operator's share. The tape. |
-| `spare_grants` | Fills waiting to be run, claimed under a lease, then settled with what was delivered. Each carries its round's grade and price and both parties by foreign key. |
-| `spare_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, one charge per grant. |
-| `spare_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
+| `auction_grades` | One row per grade. A round locks it, so one matcher clears a grade at a time. `halted` is the kill switch. |
+| `auction_offers` | Provider offers: limit, ceiling, running count, status. |
+| `auction_orders` | Buyer orders: ceiling and optional peg, deadline, the four quantities, hold and charged. |
+| `auction_clears` | One row per round per grade: price, volume, imbalance, the operator's share. The tape. |
+| `auction_grants` | Fills waiting to be run, claimed under a lease, then settled with what was delivered. Each carries its round's grade and price and both parties by foreign key. |
+| `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, one charge per grant. |
+| `auction_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
 
 What the tables refuse by themselves: an order state the lifecycle model
 cannot reach; a round whose recorded volume is not the smaller of its

@@ -50,7 +50,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS, is_whole
+from trusted_router.token_auction.lifecycle import MAX_ORDER_REQUESTS, is_whole
 
 CACHED_WEIGHT = 1
 INPUT_WEIGHT = 10

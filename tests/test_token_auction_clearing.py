@@ -14,9 +14,9 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from trusted_router.spare_market.clearing import Ask, Bid, Clearing, Fill, clear
-from trusted_router.spare_market.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
-from trusted_router.spare_market.pricing import MAX_PRICE, usage_cost_microdollars
+from trusted_router.token_auction.clearing import Ask, Bid, Clearing, Fill, clear
+from trusted_router.token_auction.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
+from trusted_router.token_auction.pricing import MAX_PRICE, usage_cost_microdollars
 
 BUYERS = ("w1", "w2", "w3", "w4")
 SELLERS = ("p1", "p2")

@@ -11,8 +11,8 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from trusted_router.spare_market import lifecycle
-from trusted_router.spare_market.lifecycle import (
+from trusted_router.token_auction import lifecycle
+from trusted_router.token_auction.lifecycle import (
     BOOK_STATUSES,
     MAX_OFFER_CONCURRENCY,
     MAX_ORDER_REQUESTS,

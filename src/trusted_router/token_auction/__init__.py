@@ -2,7 +2,7 @@
 
 Buyers post deadline orders for a capability grade; providers offer idle
 confidential capacity; a call auction clears each grade at one price per round.
-docs/design/spare-capacity-market.md is the specification.
+docs/design/token-auction.md is the specification.
 
 Nothing in this package does I/O, reads the clock or imports the control
 plane's stores, so the request path cannot depend on it by accident and every
