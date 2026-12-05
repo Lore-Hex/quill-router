@@ -201,13 +201,23 @@ instead of failing everything:
 
 1. **Reproduce before rerunning.** When the exact-SHA run fails for the first
    time, the publication step reruns the failed tests that the CI log names,
-   offline on that exact snapshot (`quarantine.py reproduce`). If pytest
-   reports one of them failed again, the failure is deterministic and a rerun
-   cannot pass, so the step skips the rerun of the failed jobs and goes
-   straight to the diagnosis. On 2026-12-05 that rerun cost 15 minutes. If
-   the tests pass offline (a flake), or the reproduction cannot give a clean
-   answer (log unreadable, timeout, collection error, a tree other than the
-   tested SHA), the failed jobs are rerun once as before.
+   offline (`quarantine.py reproduce`). It runs them twice. The first run is
+   on that exact snapshot. The second is on the published data the snapshot
+   replaced, as a control. Two results together make the failure the fresh
+   data's: pytest reports one of the tests failed again on the snapshot, and
+   every one of them passes on the published data. A rerun then cannot pass,
+   so the step skips the rerun of the failed jobs and goes straight to the
+   diagnosis. On 2026-12-05 that rerun cost 15 minutes.
+
+   Any other result reruns the failed jobs once, as before:
+   * The tests pass on the snapshot (a flake).
+   * They also fail on the published data, as a test does when it needs
+     something the offline environment lacks.
+   * The reproduction cannot give a clean answer: the log is unreadable, a run
+     times out, a collection error, or a tree other than the tested SHA.
+
+   Both runs share a 15-minute budget, and the step takes that time out of its
+   120-minute wait for CI.
 2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
    the exact-SHA run failed: after its one rerun, or at once when step 1
    reproduced the failure. It works as follows:
@@ -215,8 +225,10 @@ instead of failing everything:
    * Downloads that run's per-shard failure records (`test-failures-*`).
    * Reproduces the failed tests locally (`scripts/pricing/quarantine.py`).
      The probes run offline: the provider credentials are stripped from their
-     environment and storage is in memory. A reproduction step 1 already made
-     on this tree is reused, not run again.
+     environment and storage is in memory. Every probe runs here, including
+     the one step 1 already ran. Suppose a flake failed CI and step 1 and then
+     passes: with step 1's result reused, the search would name the first
+     provider. Measured here, the flake quarantines nothing.
    * Searches for the fewest changed providers whose committed state, restored
      the same way a failed fetch restores it, makes those tests pass.
 3. **Quarantine only on a clean attribution.** Three conditions must all hold:
@@ -244,14 +256,27 @@ instead of failing everything:
    through the whole exact-SHA CI gate. Nothing unverified is published, and
    the held provider keeps its last published prices.
 5. **Lift early.** Each entry records the failed tests. Every refresh lets
-   the fresh data of up to three such providers in on probation and, once the
-   snapshot is written, runs those tests on it offline. If they pass, the
-   entry is dropped and the provider's fresh data goes through the snapshot's
-   exact-SHA CI like any other provider's; a failure there quarantines it
-   again. If they still fail, time out or cannot run, the provider is held
-   exactly as in step 4 and the entry stays. So a fix in code, or in the
-   provider's data, ends the quarantine at the next refresh instead of up to
-   12 hours later.
+   the fresh data of up to three such providers in on probation. Once the
+   snapshot is written and any spike holds have settled, it runs those tests
+   on it offline, within 15 minutes for all of them.
+
+   The entry is lifted only if every one of the tests ran and passed. A skip
+   (a test that needs a database the runner lacks) does not count. A lifted
+   provider's fresh data goes through the snapshot's exact-SHA CI like any
+   other provider's, and a failure there quarantines it again.
+
+   Otherwise the provider is held exactly as in step 4, with the same summary
+   and the same count toward the majority rule, and the entry stays. That
+   covers tests that fail, skip, time out or cannot run, and a provider with
+   no fresh data left: one a spike holds, or one whose manifest is rejected.
+
+   The lift takes effect for the rest of the run at once. It is recorded in
+   `TR_PRICE_QUARANTINE_LIFTED`. The state saved for the next run drops the
+   entry only when this run's snapshot was published, or there was nothing to
+   publish. If the run fails later, the next refresh checks the entry again.
+
+   So a fix in code, or in the provider's data, ends the quarantine at the
+   next refresh instead of up to 12 hours later.
 6. **Expire.** A quarantine lasts 12 hours. After that the provider is
    refreshed again. If its data still fails, the next failed run quarantines
    it again.
@@ -266,8 +291,8 @@ Alerting stays loud:
 * The stale alert still measures publication.
 
 A quarantine lifts by itself within 12 hours of being set, or at the first
-refresh whose fresh data passes the recorded tests. An entry saved before the
-tests were recorded (2026-12-05) waits out its 12 hours. To lift one sooner,
+published refresh whose fresh data passes the recorded tests. An entry saved
+before the tests were recorded (2026-12-05) waits out its 12 hours. To lift one sooner,
 for example after fixing the data or the test, delete the `price-quarantine`
 artifacts of the last day's `refresh-prices.yml` runs. A run loads the newest
 artifact it finds from the last 24 hours, so deleting only the newest one is

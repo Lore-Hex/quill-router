@@ -287,7 +287,10 @@ jobs:
         # artifact of a recent run (only workflow runs can write one); each
         # entry expires after 12 hours and the provider is refreshed again.
         # refresh.py lifts an entry earlier once the provider's fresh data
-        # passes the tests that quarantined it.
+        # passes the tests that quarantined it; it records the lift in
+        # TR_PRICE_QUARANTINE_LIFTED, which this run's later steps honour and
+        # "Keep the active provider quarantine" saves only if this run's
+        # snapshot is published.
         # A state that cannot be read quarantines nothing.
         continue-on-error: true
         env:
@@ -295,6 +298,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"
+          echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"
           # One evaluation time for the whole run: every step holds the same set.
           echo "TR_PRICE_QUARANTINE_AT=$(date -u +%Y-%m-%dT%H:%M:%S+00:00)" >> "$GITHUB_ENV"
           printf '{"quarantined": []}\n' > /tmp/price-quarantine.json
@@ -687,16 +691,19 @@ jobs:
           }
 
           # Whether the failed tests of ci run $1 fail again offline on
-          # SNAPSHOT_SHA, the exact tree it tested (scripts/pricing/quarantine.py
-          # reproduce). On 2026-12-05 a description length the data broke
-          # failed the same way on the rerun, 15 minutes later. Only a clean
-          # reproduction answers yes; a pass (a flake) or any error answers
-          # no, and the failed jobs are rerun as before. Nothing here
-          # publishes: either way the run must still conclude success.
+          # SNAPSHOT_SHA, the exact tree it tested, and pass on the published
+          # data it replaced (scripts/pricing/quarantine.py reproduce). On
+          # 2026-12-05 a description length the data broke failed the same
+          # way on the rerun, 15 minutes later. Only a clean reproduction
+          # answers yes; a pass (a flake), a test that fails offline whatever
+          # the data, or any error answers no, and the failed jobs are rerun
+          # as before. Nothing here publishes: either way the run must still
+          # conclude success. quarantine.py bounds its pytest runs to 15
+          # minutes; timeout bounds the whole call.
           failure_reproduces() {
             git reset -q --hard HEAD || return 1
-            uv run python -m scripts.pricing.quarantine reproduce --repo "${GITHUB_REPOSITORY}" \
-              --ci-run "$1" --sha "${SNAPSHOT_SHA}" --out /tmp/snapshot-ci-repro.json
+            timeout 1200 uv run python -m scripts.pricing.quarantine reproduce \
+              --repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}"
           }
 
           # Bridge ci run ci_run_id's success to main's required statuses on
@@ -844,14 +851,19 @@ jobs:
             # rerun's attempt appears. It shares this round's 120-minute poll
             # budget, so MAX_ROUNDS and the round deadline bound it as before.
             # A failure that reproduces offline (failure_reproduces) is not
-            # rerun: it goes straight to the quarantine step.
+            # rerun: it goes straight to the quarantine step. The time the
+            # reproduction takes comes out of the same poll budget.
             ci_rerun_attempt=""
             ci_superseded=""
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
+            ci_poll_limit=480
             # Keep exact-SHA completion mandatory, but allow the test matrix
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
             for poll in $(seq 1 480); do
+              if [ "${poll}" -gt "${ci_poll_limit}" ]; then
+                break
+              fi
               if [ -n "${ci_run_id}" ]; then
                 # Once the listing has found the run, poll that run by id. A
                 # second dispatch on the same branch and SHA could otherwise be
@@ -912,9 +924,11 @@ jobs:
                     break
                   fi
                   if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then
+                    reproduce_started=$(date +%s)
                     if failure_reproduces "${ci_run_id}"; then
                       echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
                     else
+                      ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))
                       echo "::warning title=Snapshot CI rerun::ci run ${ci_run_id} attempt ${attempt} failed; rerunning its failed jobs once"
                       if ! gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
                         echo "could not rerun the failed jobs of ci run ${ci_run_id}"
@@ -1032,8 +1046,9 @@ jobs:
         # whether one provider's fresh data explains it: reproduce the failed
         # tests locally (offline, without this job's credentials) and search
         # for the fewest changed providers whose committed state makes them
-        # pass (scripts/pricing/quarantine.py). A reproduction the publication
-        # step already made on this tree (--reproduced) is not run again.
+        # pass (scripts/pricing/quarantine.py). Every probe runs here, even the
+        # one the publication step's reproduction already ran: a flake that
+        # failed both then passes, and must quarantine nothing.
         # Only a clean attribution quarantines anything; this run still
         # fails, so the refresh-failed alert fires. The recompute dispatched
         # below holds the quarantined providers and goes through the whole
@@ -1090,7 +1105,7 @@ jobs:
           uv run python -m scripts.pricing.quarantine diagnose \
             --baseline /tmp/quarantine-baseline --failures /tmp/snapshot-ci-failures \
             --state /tmp/price-quarantine.json --out /tmp/price-quarantine-next.json \
-            --ci-run "${CI_RUN}" --reproduced /tmp/snapshot-ci-repro.json | tee -a "$GITHUB_STEP_SUMMARY"
+            --ci-run "${CI_RUN}" | tee -a "$GITHUB_STEP_SUMMARY"
           rc=${PIPESTATUS[0]}
           set -e
           case "${rc}" in
@@ -1100,14 +1115,23 @@ jobs:
           esac
 
       - name: Keep the active provider quarantine
+        # The state for the next run: this run's (or the diagnosis's, which adds
+        # this run's quarantines to it). refresh.py's lifts (--lifted) drop out
+        # only when this run's snapshot was published, or there was nothing to
+        # publish; a lift whose snapshot did not get through is re-checked by
+        # the next refresh.
         if: always()
         continue-on-error: true
+        env:
+          PUBLISHED: ${{ steps.publication.outputs.validated }}
         run: |
           set -euo pipefail
           state=/tmp/price-quarantine.json
           if [ -s /tmp/price-quarantine-next.json ]; then state=/tmp/price-quarantine-next.json; fi
+          lifted=()
+          if [ "${PUBLISHED}" = true ]; then lifted=(--lifted /tmp/price-quarantine-lifted.json); fi
           mkdir -p /tmp/price-quarantine-save
-          uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json
+          uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json "${lifted[@]}"
 
       - name: Save the provider quarantine for the next run
         if: always()

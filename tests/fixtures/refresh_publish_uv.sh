@@ -10,8 +10,7 @@ record_event uv "$@"
 
 expected=(run python -m scripts.pricing.quarantine reproduce
           --repo "${GITHUB_REPOSITORY}" --ci-run)
-if [ "$#" -ne 13 ] || [ "${*:1:8}" != "${expected[*]}" ] || [ "${10}" != --sha ] || \
-   [ "${12}" != --out ]; then
+if [ "$#" -ne 11 ] || [ "${*:1:8}" != "${expected[*]}" ] || [ "${10}" != --sha ]; then
   echo "Unexpected uv command: $*" >&2
   exit 1
 fi
@@ -19,6 +18,13 @@ fi
 if [ "$(git rev-parse HEAD)" != "${11}" ] || ! git diff --quiet HEAD --; then
   echo "reproduce ran on a tree other than ${11}" >&2
   exit 1
+fi
+# A reproduction that takes time (the step charges it to its poll budget)
+# moves the fake clock (refresh_publish_date.sh) on instead of sleeping.
+seconds=$(jq -r '.reproduce_seconds // 0' "${TMPDIR}/scenario.json")
+if [ "${seconds}" != 0 ]; then
+  clock="${TMPDIR}/clock-offset"
+  echo $(( $(cat "${clock}" 2>/dev/null || echo 0) + seconds )) > "${clock}"
 fi
 case "$(jq -r '.reproduce // "passes"' "${TMPDIR}/scenario.json")" in
   fails) exit 0 ;;

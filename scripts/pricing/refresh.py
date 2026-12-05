@@ -1723,28 +1723,51 @@ class _QuarantineRecheck:
     The spike-hold loop asks for these holds only after the spike holds have
     settled, so the recorded tests run on the snapshot this run would
     publish. A provider whose tests still fail (or could not run) is held
-    exactly like a spiking provider, under its quarantine reason, so it ends
-    as the failed-provider path would have kept it. A lifted provider keeps
-    its fresh data, which the snapshot's exact-SHA CI then checks.
+    like a spiking provider. A lifted provider keeps its fresh data, which
+    the snapshot's exact-SHA CI then checks. ``settle`` then reports every
+    probation provider that was not lifted exactly as a quarantined one.
     """
 
     def __init__(self, probation: dict[str, QuarantineEntry]) -> None:
+        self.probation = dict(probation)
         self._pending = dict(probation)
         self.lifted: list[QuarantineEntry] = []
         self.kept: list[QuarantineEntry] = []
 
-    def holds(
-        self, results: dict[str, ProviderPricingResult], held: dict[str, list[str]],
-    ) -> dict[str, list[str]]:
+    def holds(self, results: dict[str, ProviderPricingResult]) -> dict[str, list[str]]:
         if not self._pending:
             return {}
-        # A provider already held (a spike) or dropped (a rejected manifest)
-        # has no fresh data in the tree to check; its entry stays as it is.
+        # Only fresh data in the tree is checked. A provider already held (a
+        # spike: the loop drops its result) or failed (a rejected manifest:
+        # dropped, or recovered from its committed state) has none; its entry
+        # stays as it is.
         entries = [entry for slug, entry in sorted(self._pending.items())
-                   if slug in results and slug not in held]
+                   if slug in results and not results[slug].source.startswith("stale_")]
         self._pending = {}
         self.lifted, self.kept = recheck_quarantine(entries)
         return {entry.slug: [f"refresh failed: quarantined: {entry.reason}"] for entry in self.kept}
+
+    def settle(
+        self, baseline: Path, results: dict[str, ProviderPricingResult], failures: list[tuple[str, str]],
+        failed: dict[str, list[str]], committed_snapshot: dict[str, Any],
+    ) -> set[str]:
+        """Turn every probation provider not lifted back into a quarantined
+        provider, as _apply_quarantine would have left it: committed files,
+        no fresh result (only a stale recovery, which never renews it), and
+        the quarantine as its one failure. Returns those providers."""
+        lifted = {entry.slug for entry in self.lifted}
+        settled = {slug: entry for slug, entry in self.probation.items() if slug not in lifted}
+        quarantined: list[tuple[str, str]] = []
+        for slug, entry in sorted(settled.items()):
+            _restore_published_files(baseline, slug)
+            results.pop(slug, None)
+            quarantined.append((slug, f"quarantined: {entry.reason}"))
+        if quarantined:
+            failures[:] = [(name, error) for name, error in failures if name not in settled] + quarantined
+            unrecovered = _apply_stale_fallbacks(results, quarantined, committed_snapshot)
+            for slug, error in [*quarantined, *unrecovered]:
+                failed[slug] = [f"refresh failed: {error}"]
+        return set(settled)
 
 
 def _refresh(*, summary_only: bool, baseline: Path) -> int:
@@ -1770,8 +1793,14 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         committed_snapshot,
     )
     manifest_notes: list[str] = []
+    # A probation provider's notes are reported only if its fresh data stays.
+    probation_notes: dict[str, list[str]] = {}
     if not summary_only:
-        manifest_notes, manifest_failures = _write_provider_manifests(results)
+        manifest_notes, manifest_failures = _write_provider_manifests(
+            {slug: res for slug, res in results.items() if slug not in recheck.probation})
+        for slug in sorted(recheck.probation.keys() & results.keys()):
+            probation_notes[slug], probation_failures = _write_provider_manifests({slug: results[slug]})
+            manifest_failures.extend(probation_failures)
         for slug, _error in manifest_failures:
             # Never merge fresh prices from a rejected manifest. Recovery must
             # prove a valid previous snapshot, or leave this provider absent.
@@ -1788,7 +1817,11 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
     failed = {slug: [f"refresh failed: {error}"] for slug, error in failures}
     for slug, error in unrecovered_failures:
         failed[slug] = [f"refresh failed: {error}"]
-    if len(failed) * 2 > len(PROVIDER_SLUGS):
+    # A quarantined provider counts as failed here as it always has, on
+    # probation or not.
+    if len(failed.keys() | recheck.probation.keys()) * 2 > len(PROVIDER_SLUGS):
+        settled = recheck.settle(baseline, results, failures, failed, committed_snapshot)
+        healed = [slug for slug in healed if slug not in settled]
         log.error(
             "pricing.refresh.systemic_failure failed=%d providers=%d failures=%s",
             len(failed), len(PROVIDER_SLUGS), failures,
@@ -1817,7 +1850,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         # spike gate still fails the run on any spike not held here.
         # A quarantined provider on probation is held the same way once the
         # spikes have settled, unless its recorded tests pass (_QuarantineRecheck).
-        while hold := _spiking_results(baseline, results, held) or recheck.holds(results, held):
+        while hold := _spiking_results(baseline, results, held) or recheck.holds(results):
             held.update(hold)
             for slug in hold:
                 _restore_published_files(baseline, slug)
@@ -1836,6 +1869,10 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
                 merged, committed_snapshot, all_held, disabled_routes=disabled,
             )
             _write_snapshot(merged)
+        # Probation providers not lifted (kept, spike-held, or failed) end as
+        # quarantined providers always have; the tree already holds them.
+        if recheck.settle(baseline, results, failures, failed, committed_snapshot):
+            id_mismatches = _cross_check_ids(results, or_snapshot)
         held.update(failed)
         if held and (changed := _held_routes_changed(baseline, held)):
             log.warning("pricing.hold_not_exact providers=%s routes=%s", sorted(held), changed[:20])
@@ -1870,6 +1907,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
     print()
     for line in summary:
         print(line)
+    manifest_notes += [note for entry in recheck.lifted for note in probation_notes.get(entry.slug, [])]
     if manifest_notes:
         print()
         print("Supplemental provider manifests:")
@@ -1904,11 +1942,12 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
             print(f"  {entry.slug}: lifted; its fresh data passes {', '.join(entry.tests[:3])}"
                   f"{', ...' if len(entry.tests) > 3 else ''}")
         for entry in recheck.kept:
-            print(f"  {entry.slug}: kept until {entry.until.isoformat()}; its fresh data still fails "
-                  "its recorded tests, or they could not run")
+            print(f"  {entry.slug}: kept until {entry.until.isoformat()}; its recorded tests did not "
+                  "all run and pass on its fresh data")
     if recheck.lifted:
-        # Only now, with the snapshot written: the later steps and the state
-        # saved for the next run treat the lifted providers like any other.
+        # Only here, past every early return: this run's later steps treat the
+        # lifted providers like any other, and the workflow saves the lift for
+        # the next run only if this snapshot is published (quarantine.lift).
         try:
             lift_quarantine(recheck.lifted)
         except OSError as exc:
