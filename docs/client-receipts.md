@@ -36,12 +36,15 @@ treat `verified=false` as hardware-anchored trust.
 The scheduled internal collector resolves every configured gateway endpoint to
 its A records, connects to each IP with the gateway hostname as TLS SNI and
 `Host`, and reads `/receipt-key`. On GCP it also resolves the per-region
-gateway names; when the canonical name holds no address they list (the
-gateway load balancer's address alone, docs/design/gateway-load-balancer.md),
-their addresses are collected too, so every gateway VM is still read on each
-pass. Cloud Scheduler invokes
+gateway names. When the canonical name is one address that no region's own
+record lists (the gateway load balancer's address under its setting `only`,
+docs/design/gateway-load-balancer.md), their addresses are collected too, so
+every gateway VM is still read on each pass; a per-region name that does not
+resolve then makes the pass incomplete. Otherwise the targets are the
+canonical name's, and a failed lookup is a warning. Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
-token; successful passes record the `job:receipt-key-collector` heartbeat. A
+token; only complete passes record the `job:receipt-key-collector`
+heartbeat: a target that fails makes the pass answer 503. A
 malformed `kid`, absent key commitment, or failed GCP chain check is skipped.
 Re-observing the same document advances only `last_seen`; a newly re-minted
 document for the same `kid` appends another row, and a `kid` collision never

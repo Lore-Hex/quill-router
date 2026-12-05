@@ -200,26 +200,42 @@ def _azure_payload(jwk: dict[str, str]) -> dict[str, object]:
 def _one_target(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         collector,
-        "discover_receipt_key_targets",
-        lambda _settings: [collector.ReceiptKeyTarget("api.example", "192.0.2.10")],
+        "discover_receipt_keys",
+        lambda _settings: collector.ReceiptKeyDiscovery(
+            [collector.ReceiptKeyTarget("api.example", "192.0.2.10")]
+        ),
     )
 
 
 def _dns(
     monkeypatch: pytest.MonkeyPatch,
-    records: dict[str, list[str]],
+    records: dict[str, list[str] | str],
+    *,
+    canonical_names: bool = True,
 ) -> list[str]:
     """Answer A lookups from ``records``; any other name fails as DNS does.
 
+    A list is the name's own A records. A string is a CNAME to that name, and
+    the answer is the target's records under the target's name, which
+    getaddrinfo reports as the canonical name of the first entry when asked
+    (AI_CANONNAME). ``canonical_names=False`` is a resolver that reports none.
     Returns the names looked up, in order.
     """
     looked_up: list[str] = []
 
-    def getaddrinfo(host: str, *_args, **_kwargs):
+    def getaddrinfo(host: str, *_args, flags: int = 0, **_kwargs):
         looked_up.append(host)
-        if host not in records:
+        name = host
+        while isinstance(records.get(name), str):
+            name = cast(str, records[name])
+        addresses = records.get(name)
+        if not isinstance(addresses, list):
             raise collector.socket.gaierror(8, "nodename nor servname provided, or not known")
-        return [(2, 1, 6, "", (address, 443)) for address in records[host]]
+        canonname = name if canonical_names and flags & collector.socket.AI_CANONNAME else ""
+        return [
+            (2, 1, 6, canonname if index == 0 else "", (address, 443))
+            for index, address in enumerate(addresses)
+        ]
 
     monkeypatch.setattr(collector.socket, "getaddrinfo", getaddrinfo)
     return looked_up
@@ -254,19 +270,34 @@ def test_discovery_resolves_canonical_and_regional_a_records(
 # publishes them (regional_host there: api-<region>.quillrouter.com), each
 # holding its own region's attested VMs in every balancer setting. Addresses
 # are documentation ranges; BALANCER stands for the load balancer's address.
-REGIONAL_RECORDS = {
+REGIONAL_RECORDS: dict[str, list[str] | str] = {
     "api-us-central1.quillrouter.com": ["192.0.2.11", "192.0.2.12"],
     "api-us-east4.quillrouter.com": ["192.0.2.21", "192.0.2.22"],
     "api-europe-west4.quillrouter.com": ["192.0.2.31", "192.0.2.32"],
     "api-us-west1.quillrouter.com": ["192.0.2.41", "192.0.2.42"],
 }
-FLEET = sorted(address for addresses in REGIONAL_RECORDS.values() for address in addresses)
+FLEET = sorted(
+    address for addresses in REGIONAL_RECORDS.values() for address in cast(list[str], addresses)
+)
+US_CENTRAL = ["192.0.2.11", "192.0.2.12"]
+US_WEST = ["192.0.2.41", "192.0.2.42"]
 BALANCER = "203.0.113.80"
 # A rollout of europe-west4: the region is drained from the canonical name, and
 # its own name lists the replacements the rollout's gates test by address.
 EU_REPLACEMENTS = ["192.0.2.33", "192.0.2.34"]
 DRAINED_EU = {**REGIONAL_RECORDS, "api-europe-west4.quillrouter.com": EU_REPLACEMENTS}
 SERVING_OUTSIDE_EU = [address for address in FLEET if not address.startswith("192.0.2.3")]
+# Two regions promoted (their own A records) and two still cold: their names
+# are CNAMEs to the canonical name. A rollout drains us-west1, whose own name
+# lists its replacements.
+WEST_REPLACEMENTS = ["192.0.2.43", "192.0.2.44"]
+TWO_HOT_TWO_COLD_ROLLOUT: dict[str, list[str] | str] = {
+    "api-us-central1.quillrouter.com": US_CENTRAL,
+    "api-us-east4.quillrouter.com": "api.example",
+    "api-europe-west4.quillrouter.com": "api.example",
+    "api-us-west1.quillrouter.com": WEST_REPLACEMENTS,
+}
+TWO_HOT_TWO_COLD = {**TWO_HOT_TWO_COLD_ROLLOUT, "api-us-west1.quillrouter.com": US_WEST}
 
 
 def _canonical_targets(addresses: list[str]) -> list[collector.ReceiptKeyTarget]:
@@ -288,6 +319,7 @@ def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
     ) == []
 
 
+@pytest.mark.parametrize("canonical_names", [True, False], ids=["canonname", "no-canonname"])
 @pytest.mark.parametrize(
     ("canonical", "regional"),
     [
@@ -295,92 +327,111 @@ def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
         (SERVING_OUTSIDE_EU, DRAINED_EU),
         ([*FLEET, BALANCER], REGIONAL_RECORDS),
         ([*SERVING_OUTSIDE_EU, BALANCER], DRAINED_EU),
+        # Three regions out of the canonical name (drains, exclusions, or an
+        # outage where the floor keeps one region), their names on last-good
+        # VMs. With GEO routing a control plane in us-central1 sees the same.
+        (US_CENTRAL, REGIONAL_RECORDS),
+        # One VM in the canonical name, its region's name listing it and one more.
+        (["192.0.2.11"], REGIONAL_RECORDS),
+        (US_CENTRAL, TWO_HOT_TWO_COLD_ROLLOUT),
+        ([*US_CENTRAL, *US_WEST, BALANCER], TWO_HOT_TWO_COLD),
     ],
-    ids=["off", "off-rollout-drains-a-region", "mixed", "mixed-rollout-drains-a-region"],
+    ids=[
+        "off",
+        "off-rollout-drains-a-region",
+        "mixed",
+        "mixed-rollout-drains-a-region",
+        "off-one-region-left",
+        "off-one-vm",
+        "off-two-hot-two-cold-rollout",
+        "mixed-two-hot-two-cold",
+    ],
 )
 def test_vm_addresses_under_the_canonical_name_keep_todays_targets(
     monkeypatch: pytest.MonkeyPatch,
     canonical: list[str],
-    regional: dict[str, list[str]],
+    regional: dict[str, list[str] | str],
+    canonical_names: bool,
 ) -> None:
     # The balancer settings `off` and `mixed`: the canonical name holds VM
     # addresses. Today's targets are the canonical name's addresses (under
     # `mixed` the balancer's among them), which is also what a deployment
-    # without regional names gets. A drained region's replacements, which only
-    # its own name lists, are not added: the canonical name still enumerates
-    # what its clients reach.
-    looked_up = _dns(monkeypatch, {"api.example": canonical, **regional})
+    # without regional names gets. Nothing a regional name alone lists is
+    # added: a drained region's replacements, or the last-good VMs of regions
+    # the canonical name has dropped. Also with a resolver that reports no
+    # canonical names, which cannot tell a cold region's CNAME from a record.
+    looked_up = _dns(
+        monkeypatch, {"api.example": canonical, **regional}, canonical_names=canonical_names
+    )
 
-    targets = collector.discover_receipt_key_targets(_gcp_settings())
+    discovery = collector.discover_receipt_keys(_gcp_settings())
 
-    assert targets == _canonical_targets(canonical)
+    assert discovery.targets == _canonical_targets(canonical)
+    assert discovery.unresolved == ()
     assert looked_up == ["api.example", *REGIONAL_RECORDS]
-    assert targets == collector.discover_receipt_key_targets(
+    assert discovery.targets == collector.discover_receipt_key_targets(
         _gcp_settings(synthetic_regional_probes_enabled=False)
     )
 
 
 @pytest.mark.parametrize(
-    ("regional", "expected"),
+    ("regional", "canonical_names", "expected"),
     [
-        (REGIONAL_RECORDS, [BALANCER, *FLEET]),
-        (DRAINED_EU, [BALANCER, *SERVING_OUTSIDE_EU, *EU_REPLACEMENTS]),
+        (REGIONAL_RECORDS, True, [BALANCER, *FLEET]),
+        (DRAINED_EU, True, [BALANCER, *SERVING_OUTSIDE_EU, *EU_REPLACEMENTS]),
+        (TWO_HOT_TWO_COLD_ROLLOUT, True, [BALANCER, *US_CENTRAL, *WEST_REPLACEMENTS]),
+        (REGIONAL_RECORDS, False, [BALANCER, *FLEET]),
     ],
-    ids=["only", "only-rollout-drains-a-region"],
+    ids=["only", "only-rollout-drains-a-region", "only-two-cold-cnames", "only-no-canonname"],
 )
 def test_a_canonical_name_of_one_balancer_address_adds_the_regional_names(
     monkeypatch: pytest.MonkeyPatch,
-    regional: dict[str, list[str]],
+    regional: dict[str, list[str] | str],
+    canonical_names: bool,
     expected: list[str],
 ) -> None:
     # Under `only` the canonical name is the balancer's one address, and a run
     # through it alone would reach one VM. Every VM a regional name lists is a
     # target of its own, under the canonical name as SNI and Host. The
-    # balancer's address stays a target, as it is today under `mixed`.
-    _dns(monkeypatch, {"api.example": [BALANCER], **regional})
+    # balancer's address stays a target, as it is today under `mixed`. A cold
+    # region's CNAME resolves to the balancer's address too, and does not
+    # count as a region listing it.
+    _dns(monkeypatch, {"api.example": [BALANCER], **regional}, canonical_names=canonical_names)
 
-    targets = collector.discover_receipt_key_targets(_gcp_settings())
+    discovery = collector.discover_receipt_keys(_gcp_settings())
 
-    assert targets == _canonical_targets(expected)
-
-
-def test_a_cold_regional_name_does_not_hide_the_balancer(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # A region's name starts life as a CNAME to the canonical name, so it
-    # resolves to whatever the canonical name holds: here the balancer.
-    records = {
-        **REGIONAL_RECORDS,
-        "api-us-west1.quillrouter.com": [BALANCER],
-        "api.example": [BALANCER],
-    }
-    _dns(monkeypatch, records)
-
-    targets = collector.discover_receipt_key_targets(_gcp_settings())
-
-    assert targets == _canonical_targets([BALANCER, *FLEET[:6]])
+    assert discovery.targets == _canonical_targets(expected)
+    assert discovery.unresolved == ()
 
 
-def test_a_failed_regional_lookup_is_a_warning_as_a_failed_canonical_one_is(
+def test_a_failed_regional_lookup_counts_only_while_the_regional_names_are_in_use(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     without_eu = dict(REGIONAL_RECORDS)
     del without_eu["api-europe-west4.quillrouter.com"]
 
-    # `off`: the targets are today's, the canonical name's, with one regional
-    # lookup failing or all of them.
+    # `off`: a warning, as a failed lookup always was, and today's targets,
+    # with one regional lookup failing or all of them.
     _dns(monkeypatch, {"api.example": FLEET, **without_eu})
     with caplog.at_level(logging.WARNING, logger=collector.__name__):
-        assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(FLEET)
+        discovery = collector.discover_receipt_keys(_gcp_settings())
+    assert discovery == collector.ReceiptKeyDiscovery(_canonical_targets(FLEET), ())
     assert "receipt_key_dns_failed host=api.example endpoint=api-europe-west4.quillrouter.com" in caplog.text
     _dns(monkeypatch, {"api.example": FLEET})
-    assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(FLEET)
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets(FLEET), ()
+    )
 
-    # `only`: that region's VMs are not reached in this run; the others are.
+    # `only`: that region's VMs are missed in this run, which the run reports.
     _dns(monkeypatch, {"api.example": [BALANCER], **without_eu})
-    assert collector.discover_receipt_key_targets(_gcp_settings()) == _canonical_targets(
-        [BALANCER, *SERVING_OUTSIDE_EU]
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER, *SERVING_OUTSIDE_EU]),
+        ("api-europe-west4.quillrouter.com",),
+    )
+    _dns(monkeypatch, {"api.example": [BALANCER]})
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER]), tuple(REGIONAL_RECORDS)
     )
 
 
@@ -397,20 +448,47 @@ def test_a_deployment_without_regional_names_looks_none_up(
     assert looked_up == ["api.example"]
 
 
-def test_the_regional_names_are_added_only_when_no_canonical_address_is_a_vm() -> None:
-    regional = [set(addresses) for addresses in REGIONAL_RECORDS.values()]
-    holds_no_vm = collector.canonical_name_holds_no_vm_address
-    assert holds_no_vm(set(FLEET), regional) is False
-    assert holds_no_vm(set(SERVING_OUTSIDE_EU), regional) is False
-    assert holds_no_vm({BALANCER, *FLEET}, regional) is False
-    # A VM its region's name does not list yet, beside ones it does.
-    assert holds_no_vm({"192.0.2.13", *FLEET}, regional) is False
-    assert holds_no_vm({BALANCER}, regional) is True
-    # A name listing every canonical address is no evidence either way.
-    assert holds_no_vm({BALANCER}, [*regional, {BALANCER}]) is True
-    assert holds_no_vm(set(FLEET), [set(FLEET)]) is True
+def test_the_regional_names_are_added_only_for_one_address_no_region_lists() -> None:
+    records = [set(cast(list[str], addresses)) for addresses in REGIONAL_RECORDS.values()]
+    is_the_balancers = collector.canonical_name_is_the_balancers
+    assert is_the_balancers(set(FLEET), records) is False
+    assert is_the_balancers(set(US_CENTRAL), records) is False
+    assert is_the_balancers({BALANCER, *FLEET}, records) is False
+    # Two or more addresses are never `only`, whatever the regional records say.
+    assert is_the_balancers({BALANCER, "198.51.100.9"}, records) is False
+    assert is_the_balancers(set(US_CENTRAL), []) is False
+    # One VM its region's own record lists.
+    assert is_the_balancers({"192.0.2.11"}, records) is False
+    assert is_the_balancers({BALANCER}, records) is True
+    assert is_the_balancers({BALANCER}, []) is True
     # Nothing resolved for the canonical name: nothing to add to, as today.
-    assert holds_no_vm(set(), regional) is False
+    assert is_the_balancers(set(), records) is False
+
+
+def test_a_regional_answer_is_its_own_only_under_its_own_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _dns(
+        monkeypatch,
+        {
+            "api.example": [BALANCER],
+            "api-us-central1.quillrouter.com": US_CENTRAL,
+            "api-us-east4.quillrouter.com": "api.example",
+        },
+    )
+    hot = collector._regional_answer("api.example", "api-us-central1.quillrouter.com")  # noqa: SLF001
+    cold = collector._regional_answer("api.example", "api-us-east4.quillrouter.com")  # noqa: SLF001
+    gone = collector._regional_answer("api.example", "api-us-west1.quillrouter.com")  # noqa: SLF001
+    assert (hot.addresses, hot.own_record, hot.failed) == (frozenset(US_CENTRAL), True, False)
+    assert (cold.addresses, cold.own_record, cold.failed) == (frozenset({BALANCER}), False, False)
+    assert (gone.addresses, gone.own_record, gone.failed) == (frozenset(), False, True)
+    # Case and the root's trailing dot do not make a name another.
+    assert collector._same_host("API-us-central1.quillrouter.com.", "api-us-central1.quillrouter.com")  # noqa: SLF001
+    # A resolver that names no canonical host: the answer is taken as the
+    # name's own, which keeps the targets of `off` and `mixed` today's.
+    _dns(monkeypatch, {"api-us-east4.quillrouter.com": US_CENTRAL}, canonical_names=False)
+    unnamed = collector._regional_answer("api.example", "api-us-east4.quillrouter.com")  # noqa: SLF001
+    assert (unnamed.own_record, unnamed.failed) == (True, False)
 
 
 def test_collection_through_the_balancer_records_each_vm_once_and_fails_closed(
@@ -450,6 +528,35 @@ def test_collection_through_the_balancer_records_each_vm_once_and_fails_closed(
     assert result["errors"] == 1
     assert _kid(_jwk(FLEET[0].encode())) not in {row.kid for row in failing.list_receipt_keys()}
     assert len(failing.list_receipt_keys()) == len(FLEET) - 1
+
+    # A regional name that does not resolve is a region missed: an error, so
+    # the pass is incomplete, while the other regions' keys are still kept.
+    unreachable.clear()
+    without_eu = {name: value for name, value in REGIONAL_RECORDS.items() if "europe" not in name}
+    _dns(monkeypatch, {"api.example": [BALANCER], **without_eu})
+    missed = InMemoryStore()
+    result = collector.collect_receipt_keys(_gcp_settings(), store=missed)
+    assert result["errors"] == 1
+    assert result["discovered"] == len(SERVING_OUTSIDE_EU) + 1
+    assert len(missed.list_receipt_keys()) == len(SERVING_OUTSIDE_EU)
+
+
+def test_a_failed_regional_lookup_does_not_fail_collection_under_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    without_eu = {name: value for name, value in REGIONAL_RECORDS.items() if "europe" not in name}
+    _dns(monkeypatch, {"api.example": FLEET, **without_eu})
+    monkeypatch.setattr(
+        collector,
+        "_fetch_receipt_key",
+        lambda target, **_kwargs: _gcp_payload(_jwk(target.connect_ip.encode())),
+    )
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+
+    result = collector.collect_receipt_keys(_gcp_settings(), store=InMemoryStore())
+
+    assert result["errors"] == 0
+    assert result["discovered"] == result["appended"] == len(FLEET)
 
 
 def test_instance_fetch_connects_by_ip_with_gateway_sni_and_host(

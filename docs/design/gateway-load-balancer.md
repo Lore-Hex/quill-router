@@ -9,8 +9,8 @@ nothing a client sees has changed. Steps 4 and 5 are planned here and not
 built; each section lists what has to be true first. Of step 4's
 prerequisites, this repository's two are done in the change that carries
 this revision: the receipt-key collector enumerates the VMs without the
-canonical name, and the backend service keeps no connection log. Five of the
-items step 3 left unverified were done in production on 2026-12-04, and two
+canonical name, and the backend service keeps no connection log. Four of the
+items step 3 left unverified were done in production on 2026-12-04, and three
 are open (step 3, "Not verified").
 
 ## Why
@@ -462,8 +462,8 @@ are untouched. Step 5 has the analysis.
 ### Not verified
 
 Nothing in step 3 was run against production when it was built. Step 4
-needs each of these measured or seen. Five were done on 2026-12-04, with the
-setting `off`; two are open (the last two).
+needs each of these measured or seen. Four were done on 2026-12-04, with the
+setting `off`; three are open (the last three).
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's
@@ -496,19 +496,20 @@ setting `off`; two are open (the last two).
   Every binding passed, the TLS exporter binding and the serving release's
   image digest among them. The negative control, a name the gateways do not
   serve, failed with a TLS alert.
-- **Analysed, not observed: certificate renewal while a canonical name
-  resolves to the balancer.** On GCP the gateway runs a DNS-01 renewer
-  beside autocert's TLS-ALPN-01, and both write the shared sealed cache
-  (`enclave-go/cmd/enclave/main.go` in quill-cloud-proxy). DNS-01 does not
-  depend on where the A records point. TLS-ALPN-01 already lands on
-  whichever VM round-robin DNS gives the CA, and the balancer relays TLS
-  unchanged, so it changes nothing for renewal. No renewal has been watched
-  on the balancer's path.
 - **Seen: the page for the EMERGENCY line.** One synthetic entry carrying the
   line's exact prefix, written to the `enclave-dns-reconciler` job's stderr
   log and labelled as a test, raised the CRITICAL security alert, and its
   email reached the security channel within about two minutes. The incident
   closes on its own.
+- Open, analysed but not observed: a certificate renewal while a canonical
+  name resolves to the balancer. On GCP the gateway runs a DNS-01 renewer
+  beside autocert's TLS-ALPN-01, and both write the shared sealed cache
+  (`enclave-go/cmd/enclave/main.go` in quill-cloud-proxy). DNS-01 does not
+  depend on where the A records point. TLS-ALPN-01 already lands on
+  whichever VM round-robin DNS gives the CA, and the balancer relays TLS
+  unchanged, so the analysis says the balancer changes nothing for renewal.
+  It is owed as an observation: a renewal watched while a name resolves to
+  the balancer, which first happens under `mixed`, and before `only`.
 - Open: that `get-health` and the backend service read the way the
   reconciler's account sees them in production.
 - Open: the update of a backend's capacity failing on a stale fingerprint,
@@ -556,12 +557,13 @@ Before `mixed`, also:
   after it.
 - No deploy run from before step 3 is queued. Such a run cannot roll while the
   setting is on, and must not be re-run.
-- The list under "Not verified" in step 3 is measured or seen. Five of its
+- The list under "Not verified" in step 3 is measured or seen. Four of its
   items were done on 2026-12-04: the settle time (by hand, on one backend,
   sampling handshakes with that region's own server name), the capacity
-  readback, attestation for every derived name, the analysis of renewal and
-  the page. Two are open: `get-health` and the backend service as the
-  reconciler's account reads them, and the stale fingerprint. The standing
+  readback, attestation for every derived name, and the page. Open:
+  `get-health` and the backend service as the reconciler's account reads
+  them, and the stale fingerprint. The renewal can only be watched once a
+  name resolves to the balancer, so it is owed under `mixed` (below). The standing
   probe has reported no finding since 2026-12-02, in the one to three runs
   a day that GitHub actually makes of the five-minute schedule.
 - Done: the decision on connection logs. The backend service keeps none
@@ -580,31 +582,51 @@ is a reviewed change:
   address alone, nothing attested can take its place, and the pass leaves it
   as it is. Whether that is right, or what should be published instead, has
   to be decided before `only` can be set.
+- **A certificate renewal on the balancer's path, observed.** Analysed in
+  step 3 ("Not verified") and not yet seen: under `mixed`, watch a renewal
+  complete while the canonical name resolves to the balancer.
 
 - **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
   in the change that carries this revision). The control plane's collector
   resolved the canonical name and fetched one receipt key per address, so
   with the balancer's address alone it would have seen one VM per run. It now
   also resolves the four per-region names (`api-<region>.quillrouter.com`),
-  which hold their region's attested VMs in every setting. While the
-  canonical name holds VM addresses, under `off` and `mixed`, its targets are
-  exactly what they were: a drained region's replacements, which only its own
-  name lists, are not added. When the canonical name resolves to no address a
-  regional name lists, which under `only` is the balancer's one address,
-  every address the regional names list becomes a target too, with the
-  canonical name as server name and `Host`, as before. A regional name that
-  lists every canonical address is not counted: a cold region's name is a
-  CNAME to the canonical name. The balancer's address stays a target, as it
-  is today under `mixed`; the key it returns is one VM's, reached twice, and
-  one document in the log. Each target fails closed as before, and a failed
-  lookup is a warning, as it always was (under `only`, that region's VMs are
-  missed for that run). One consequence under `only` to watch: during a
-  rollout a region's name can still list a VM its group has just deleted,
-  until the reconciler's next pass, and a run in that window reports the
-  collection incomplete (503, no heartbeat). One such run is not a page; two
-  in a row leave the collector's heartbeat stale past its 11 minutes, and
-  the remediator pages. Today the canonical name drops a drained region
-  before its VMs are deleted, so this does not happen under `off`.
+  which hold their region's attested VMs in every setting, and adds their
+  addresses only when the canonical name is one address that no region's own
+  A record lists: the balancer's, under `only`. Under `off` and `mixed` the
+  targets stay exactly what they were. The canonical name holds two or more
+  addresses there (the reconciler's floor keeps two VMs, and `mixed` adds the
+  balancer beside them), and a single address that is a VM is listed by its
+  region's record. So nothing a regional name alone lists is added while the
+  canonical name holds VMs: not a drained region's replacements, nor the
+  last-good VMs of regions an incident has taken out of the canonical name.
+  The one state that would add them is a canonical name of a single VM that
+  its region's record does not list yet, which the floor does not publish.
+
+  A cold region's name is a CNAME to the canonical name, and under `only` it
+  resolves to the balancer's address too. The collector tells it from a
+  promoted region directly: it asks the resolver for the canonical name of
+  each answer (`AI_CANONNAME`), and an answer under another name is an
+  alias, not a region's own record. glibc, the control plane's resolver,
+  always reports it; an answer without one is taken as the region's own,
+  which errs toward today's targets.
+
+  Under `only`, every address the regional names list becomes a target, with
+  the canonical name as server name and `Host`, as before. The balancer's
+  address stays a target, as it is today under `mixed`; the key it returns is
+  one VM's, reached twice, and one document in the log. Each target fails
+  closed as before. A regional name that does not resolve is an error while
+  the regional names are in use (under `only`, that region's VMs are missed,
+  so the run reports itself incomplete and records no heartbeat); otherwise
+  it is a warning, as a failed lookup always was.
+
+  One consequence under `only` to watch: during a rollout a region's name
+  can still list a VM its group has just deleted, until the reconciler's
+  next pass, and a run in that window reports the collection incomplete
+  (503, no heartbeat). One such run is not a page; two in a row leave the
+  collector's heartbeat stale past its 11 minutes, and the remediator pages.
+  Today the canonical name drops a drained region before its VMs are
+  deleted, so this does not happen under `off`.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
@@ -695,7 +717,12 @@ computed when its roll begins. Nothing enforces that.
   (`infra/gateway_balancer_alerts.tf`), and no log metric, sink or exclusion
   of this root names the balancer, which the same test file holds. The
   health check still logs backend health transitions, which name instances,
-  not callers. Turning connection logs on again, for an incident or a
+  not callers. The change itself was proven on a scratch backend service on
+  2026-12-04, with the same scheme and protocol (global, EXTERNAL_MANAGED,
+  TCP) and provider 7.46.1: created with logging on at sample rate 1.0, the
+  live state matched this one's; the edit to `enable = false` planned one
+  in-place update, applied in 63 s, and read back disabled, and the next plan
+  was empty. Turning connection logs on again, for an incident or a
   measurement, is a reviewed change to that file with the window it is for.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
