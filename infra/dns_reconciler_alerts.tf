@@ -45,8 +45,8 @@
 # which is the way back, and whenever the balancer is withdrawn, which has its
 # own policy.
 #
-# Lookbacks: ten minutes at most, no PromQL or MQL, so the retest windows are
-# accepted at create time.
+# Lookbacks: ten minutes at most, no PromQL or MQL, so the Monitoring API
+# accepts the retest windows (it checks them only when a policy is made).
 
 locals {
   dns_reconciler_job_filter = join(" AND ", [

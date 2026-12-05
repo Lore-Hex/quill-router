@@ -57,15 +57,15 @@
 # policies: each location's latest result (ALIGN_NEXT_OLDER over a 20-minute
 # window, so a late point is not read as a missing one), the failures counted
 # (REDUCE_COUNT_FALSE). No PromQL or MQL, and no lookback longer than 20
-# minutes, so the retest window (`duration`) is accepted at create time.
+# minutes, so the Monitoring API accepts the retest window (`duration`).
 # A failure is visible in about three to four minutes: the next check, and two
 # minutes of it.
 #
 # WHAT THE APPLY NEEDS
 #
 # The applying identity's role (trustedRouterAlertReconciler,
-# scripts/deploy/gateway_reliability_iam.sh) has to hold
-# monitoring.uptimeCheckConfigs.create, get, list and update before the first
+# scripts/deploy/gateway_reliability_iam.sh) has to hold the
+# monitoring.uptimeCheckConfigs permissions, all but delete, before the first
 # apply of this file; a project IAM administrator runs that script with
 # --apply. Like the policies, it cannot delete one: taking a name out of the
 # map below plans deletions, which infra-apply's plan guard refuses, and is an
