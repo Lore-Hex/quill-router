@@ -49,9 +49,9 @@ CURATED_NATIVE_MODELS = (
     "zai-org/GLM-5.3-Flash",
 )
 
-# Featherless serves tens of thousands of community fine-tunes. Scan a bounded
-# release window, but only admit first-party model publishers we route elsewhere.
-# Recheck committed routes independently of this window. Required models above
+# Featherless serves tens of thousands of community fine-tunes. Only admit
+# first-party model publishers we route elsewhere, across the complete listing.
+# Recheck committed routes independently of the listing. Required models above
 # remain fail-closed; other committed routes use the normal delisting policy.
 DISCOVERY_NATIVE_OWNERS = frozenset(
     {
@@ -65,6 +65,7 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
     }
 )
 DISCOVERY_PAGE_SIZE = 1000
+_MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
 
 # Shared serving is 256K; the API currently reports the base model's 1M.
@@ -102,29 +103,62 @@ def _committed_native_models() -> list[str]:
     return native_ids
 
 
-def _load_rows(api_key: str) -> list[dict[str, Any]]:
-    _PRESERVED_NATIVE_IDS.clear()
-    query = urlencode(
-        {
+def _listed_candidates(api_key: str) -> dict[str, dict[str, Any]]:
+    candidates: dict[str, dict[str, Any]] = {}
+    seen: set[str] = set()
+    expected_shape: tuple[int, int] | None = None
+    for page in range(1, _MAX_DISCOVERY_PAGES + 1):
+        query = urlencode({
             "available_on_current_plan": "true",
             "status": "active",
             "sort": "-hf_created_at",
-            "page": "1",
+            "page": str(page),
             "per_page": str(DISCOVERY_PAGE_SIZE),
-        }
-    )
-    listing = fetch_json(
-        f"{URL}?{query}",
-        extra_headers={"Authorization": f"Bearer {api_key}"},
-    )
-    if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
-        raise RuntimeError("featherless: invalid paginated model catalog")
+        })
+        listing = fetch_json(
+            f"{URL}?{query}", extra_headers={"Authorization": f"Bearer {api_key}"},
+            follow_redirects=False,
+        )
+        if not isinstance(listing, dict) or not isinstance(listing.get("data"), list):
+            raise RuntimeError("featherless: invalid paginated model catalog")
+        meta = listing.get("pagination")
+        if not isinstance(meta, dict) or not all(
+            type(meta.get(field)) is int and meta[field] > 0
+            for field in ("current_page", "total_pages", "total_items", "per_page")
+        ):
+            raise RuntimeError("featherless: missing or invalid pagination metadata")
+        total, size, pages = meta["total_items"], meta["per_page"], meta["total_pages"]
+        if (meta["current_page"] != page or pages != (total + size - 1) // size
+                or not page <= pages <= _MAX_DISCOVERY_PAGES or size > DISCOVERY_PAGE_SIZE
+                or (expected_shape is not None and (pages, size) != expected_shape)
+                or not 0 < len(listing["data"]) <= size):
+            raise RuntimeError("featherless: inconsistent or oversized catalog pagination")
+        expected_shape = (pages, size)
+        before = len(seen)
+        for row in listing["data"]:
+            native_id = row.get("id") if isinstance(row, dict) else None
+            if not isinstance(native_id, str) or not native_id:
+                raise RuntimeError("featherless: missing paginated model id")
+            eligible = _is_discovery_candidate(row)
+            if native_id in seen:
+                if (native_id in candidates) != eligible or (eligible and candidates[native_id] != row):
+                    raise RuntimeError("featherless: conflicting duplicate paginated model")
+                continue
+            seen.add(native_id)
+            if eligible:
+                candidates[native_id] = row
+        if len(seen) == before:
+            raise RuntimeError("featherless: catalog page made no progress")
+        # The account listing can return fewer rows than per_page even on
+        # intermediate pages. Only the provider's last page ends the walk.
+        if page == pages:
+            return candidates
+    raise RuntimeError("featherless: incomplete paginated model catalog")
 
-    rows_by_id = {
-        str(row["id"]): row
-        for row in listing["data"]
-        if isinstance(row, dict) and _is_discovery_candidate(row)
-    }
+
+def _load_rows(api_key: str) -> list[dict[str, Any]]:
+    _PRESERVED_NATIVE_IDS.clear()
+    rows_by_id = _listed_candidates(api_key)
     for native_id in dict.fromkeys((*CURATED_NATIVE_MODELS, *_committed_native_models())):
         try:
             payload = fetch_json(
