@@ -100,6 +100,20 @@ _NEW_AUTOMATIC_FEED_ROWS = _NEW_AUTOMATIC_FEED_MODELS | _NEW_AUTOMATIC_FEED_ALIA
 
 
 def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict:
+    extra_feeds = {
+        "https://api.atlascloud.ai/v1/models": "anthropic/claude-haiku-4.5-20251001",
+        "https://llm.chutes.ai/v1/models": "deepseek-ai/DeepSeek-V3.2-TEE",
+        "https://api.deepinfra.com/v1/openai/models": "anthropic/claude-fable-5",
+        "https://inference.do-ai.run/v1/models": "minimax-m2.5",
+        "https://api.jina.ai/v1/models": "jina-clip-v1",
+        "https://api.morphllm.com/v1/models": "morph-ergo",
+        "https://integrate.api.nvidia.com/v1/models": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "https://api.stepfun.ai/v1/models": "step-3.5-flash",
+        "https://inference.tinfoil.sh/v1/models": "gemma4-31b",
+        "https://api.inceptron.io/v1/models": "moonshotai/Kimi-K2.6",
+    }
+    if url in extra_feeds:
+        return {"data": [{"id": extra_feeds[url]}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",

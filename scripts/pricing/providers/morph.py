@@ -16,6 +16,7 @@ from scripts.pricing.base import (
     fetch_provider,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 
@@ -79,7 +80,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(
+        response = catalog_get(client,
             MODELS_URL,
             headers={
                 "Authorization": f"Bearer {api_key}",

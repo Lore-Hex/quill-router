@@ -25,6 +25,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.openai_catalog import discover_openai_chat_catalog
 from trusted_router.provider_contracts import (
@@ -191,7 +192,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         response.raise_for_status()
         payload = response.json()
 

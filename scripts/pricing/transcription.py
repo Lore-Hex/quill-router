@@ -13,6 +13,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from scripts.pricing.base import safe_exception_summary
+from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
@@ -109,7 +110,9 @@ def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) ->
 def _fetch_text(url: str) -> str:
     response = requests.get(url, timeout=30)
     response.raise_for_status()
-    return response.text
+    return collect_text_pages(url, response, lambda target: requests.get(
+        target, timeout=30, allow_redirects=False,
+    ))
 
 
 def _require_scheduled_mistral_retirement(today: date) -> None:

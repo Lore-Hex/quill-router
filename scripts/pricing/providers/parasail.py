@@ -45,6 +45,7 @@ from scripts.pricing.base import (
     reconcile_manifest_tombstones,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from trusted_router.provider_lifecycle import provider_model_retired
 
@@ -395,7 +396,7 @@ def fetch() -> ProviderPricingResult:
     live_native: set[str] = set()
     try:
         with _http_client() as client:
-            response = client.get(URL, headers=headers)
+            response = catalog_get(client, URL, headers=headers)
             response.raise_for_status()
             payload = response.json()
         rows = payload.get("data") or []

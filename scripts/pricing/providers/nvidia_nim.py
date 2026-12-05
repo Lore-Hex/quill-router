@@ -25,6 +25,7 @@ from scripts.pricing.base import (
     fetch_html,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     models_requiring_canary,
@@ -220,7 +221,7 @@ def fetch() -> ProviderPricingResult:
         raise RuntimeError("nvidia-nim: NVIDIA_NIM_API_KEY is required")
 
     with httpx.Client(timeout=20, follow_redirects=False) as client:
-        response = client.get(
+        response = catalog_get(client,
             CATALOG_URL,
             headers={"Authorization": f"Bearer {key}"},
         )

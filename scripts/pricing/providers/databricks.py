@@ -19,6 +19,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.manifest import (
     set_manifest_model_canary_states,
     write_discovered_chat_manifest,
@@ -383,15 +384,15 @@ def fetch() -> ProviderPricingResult:
         transport=transport,
         headers={"User-Agent": PROVIDER_FETCH_UA},
     ) as client:
-        pricing_response = client.get(PRICING_URL, headers={"Accept": "text/html"})
-        pricing_response.raise_for_status()
-        models_response = client.get(
-            SUPPORTED_MODELS_URL,
-            headers={"Accept": "text/html"},
-        )
-        models_response.raise_for_status()
+        def document(url: str) -> str:
+            headers = {"Accept": "text/html"}
+            response = client.get(url, headers=headers)
+            response.raise_for_status()
+            return collect_text_pages(
+                url, response, lambda target: client.get(target, headers=headers, follow_redirects=False),
+            )
 
-    prices, discovered = _parse_catalog(pricing_response.text, models_response.text)
+        prices, discovered = _parse_catalog(document(PRICING_URL), document(SUPPORTED_MODELS_URL))
     _DISCOVERED_MANIFEST_ROWS = discovered
     errors = validate(prices, EXPECTED_MODELS)
     if errors:

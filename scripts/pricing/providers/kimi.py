@@ -23,12 +23,14 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     _coerce_to_model_prices,
     fetch_html,
-    fetch_json,
     log,
     parser_path,
     reconcile_manifest_tombstones,
     runtime_required_models,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 
 SLUG = "kimi"

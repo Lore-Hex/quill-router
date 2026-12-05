@@ -13,8 +13,10 @@ from scripts.pricing.base import (
     PROVIDER_FETCH_UA,
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import write_discovered_embedding_manifest
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int

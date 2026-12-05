@@ -25,6 +25,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     set_manifest_canary_state,
     write_discovered_chat_manifest,
@@ -100,7 +101,7 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        response = client.get(URL, headers=headers)
+        response = catalog_get(client, URL, headers=headers)
         if getattr(response, "status_code", None) in {401, 403}:
             _LIVE_CANARY_OK = False
             return ProviderPricingResult(

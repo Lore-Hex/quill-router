@@ -16,8 +16,10 @@ from typing import Any
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import canonicalize_native_model_id

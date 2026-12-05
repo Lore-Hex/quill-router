@@ -30,6 +30,12 @@ import httpx
 
 from trusted_router.model_aliases import merge_openrouter_model_rows
 
+if not __package__:
+    # Support the documented standalone "python scripts/..." entry point.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from scripts.pricing.catalog_pages import catalog_get  # noqa: E402
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT_PATH = REPO_ROOT / "src" / "trusted_router" / "data" / "openrouter_snapshot.json"
 
@@ -177,7 +183,7 @@ ENDPOINT_FIELDS = (
 
 
 def fetch_models(client: httpx.Client) -> list[dict[str, Any]]:
-    response = client.get(f"{OPENROUTER_BASE}/models")
+    response = catalog_get(client, f"{OPENROUTER_BASE}/models")
     response.raise_for_status()
     payload = response.json()
     return list(payload.get("data") or [])
@@ -185,7 +191,7 @@ def fetch_models(client: httpx.Client) -> list[dict[str, Any]]:
 
 def fetch_endpoints(client: httpx.Client, model_id: str) -> list[dict[str, Any]] | None:
     """Return a listed model's endpoints, or None when OpenRouter 404s the lookup."""
-    response = client.get(f"{OPENROUTER_BASE}/models/{model_id}/endpoints")
+    response = catalog_get(client, f"{OPENROUTER_BASE}/models/{model_id}/endpoints")
     if response.status_code == 404:
         return None
     response.raise_for_status()

@@ -22,6 +22,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     fetch_html,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.transcription import parse_price as parse_audio_price
@@ -117,7 +118,7 @@ def fetch() -> ProviderPricingResult:
     if not key:
         raise RuntimeError("privatemode: PRIVATEMODE_API_KEY is required")
     with httpx.Client(timeout=PROVIDER_FETCH_TIMEOUT, follow_redirects=False) as client:
-        response = client.get(CATALOG_URL, headers={"Authorization": f"Bearer {key}"})
+        response = catalog_get(client, CATALOG_URL, headers={"Authorization": f"Bearer {key}"})
         response.raise_for_status()
     payload = response.json()
     rows = payload.get("data") if isinstance(payload, dict) else None

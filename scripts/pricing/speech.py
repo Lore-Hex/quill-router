@@ -20,6 +20,7 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from scripts.pricing.base import safe_exception_summary
+from scripts.pricing.catalog_pages import collect_text_pages
 from trusted_router.pricing_approvals import approved_dated_price_transition
 from trusted_router.provider_lifecycle import MISTRAL_VOXTRAL_TTS_2603_RETIREMENT_AT
 
@@ -395,7 +396,9 @@ def _fetch_text(url: str) -> str:
     headers = {"User-Agent": "Mozilla/5.0"} if url == ELEVENLABS_URL else {}
     response = requests.get(url, headers=headers, timeout=30)
     response.raise_for_status()
-    return response.text
+    return collect_text_pages(url, response, lambda target: requests.get(
+        target, headers=headers, timeout=30, allow_redirects=False,
+    ))
 
 
 def _character_source(model: str) -> Updates:

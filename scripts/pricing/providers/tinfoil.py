@@ -23,8 +23,10 @@ from typing import Any
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id

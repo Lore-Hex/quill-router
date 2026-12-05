@@ -9,9 +9,11 @@ from typing import Any
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     fetch_provider,
     runtime_required_models,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import price_aliases_for_versioned_families, remember_upstream_id

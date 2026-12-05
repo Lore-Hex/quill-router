@@ -19,6 +19,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 from trusted_router.provider_contracts import (
@@ -250,7 +251,7 @@ def fetch() -> ProviderPricingResult:
             "User-Agent": PROVIDER_FETCH_UA,
         },
     ) as client:
-        response = client.get(url)
+        response = catalog_get(client, url)
         response.raise_for_status()
         payload = response.json()
         # A native extraction canary, never a chat PONG request. Price refresh
