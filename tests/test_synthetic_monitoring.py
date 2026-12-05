@@ -6,6 +6,7 @@ import contextlib
 import dataclasses
 import datetime as dt
 import json
+import logging
 import random
 import threading
 import time
@@ -3800,8 +3801,16 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
             assert _rotation_max_tokens(provider, model) == 2048, (provider, model)
     # Pre-thinking Gemini releases and non-Gemini names keep their budgets.
     assert _rotation_max_tokens("google-vertex", "google/gemini-2.0-flash") == 16
-    assert _rotation_max_tokens("google-ai-studio", "google/gemini-flash-latest") == 16
-    assert _rotation_max_tokens("google-ai-studio", "google/gemini-omni-1.2-flash") == 16
+    # These two used to assert 16, to guard the version regex against
+    # matching a number that is not the release right after "gemini-". That
+    # guard now points the other way on purpose: a Gemini name without a
+    # leading release version is assumed to think (gemini-robotics-er-2-preview
+    # and the -latest aliases exhausted 16 tokens, Sentry QUILL-ROUTER-MV), and
+    # the larger cap costs nothing on a model that does not think because the
+    # probe asks for a one-word answer. "1.2" in gemini-omni-1.2-flash is still
+    # not read as a release, so it does not pull the name down to 16 either.
+    assert _rotation_max_tokens("google-ai-studio", "google/gemini-flash-latest") == 2048
+    assert _rotation_max_tokens("google-ai-studio", "google/gemini-omni-1.2-flash") == 2048
     assert _rotation_max_tokens("together", "google/gemma-4-31b-it") == 512
     assert _rotation_max_tokens("cerebras", "cerebras/gpt-oss-120b") == 512
     assert _rotation_max_tokens("cerebras", "z-ai/glm-4.7") == 512
@@ -3830,6 +3839,55 @@ def test_rotation_probe_uses_reasoning_safe_request_budget() -> None:
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.7")
     assert _rotation_omits_temperature("anthropic", "anthropic/claude-opus-4.8")
     assert not _rotation_omits_temperature("openai", "openai/gpt-4.1-mini")
+
+
+@pytest.mark.parametrize("provider", ["google-ai-studio", "google-vertex"])
+@pytest.mark.parametrize(
+    "model",
+    [
+        # Sentry QUILL-ROUTER-MV: a thinking model with no version after "gemini-".
+        "google/gemini-robotics-er-2-preview",
+        # Its predecessor carries "1.5", but that is the Robotics-ER version,
+        # not a Gemini release, and it thinks too.
+        "google/gemini-robotics-er-1.5-preview",
+        "google/gemini-flash-latest",
+        "google/gemini-pro-latest",
+        "gemini-pro-latest",
+        # A future name of the same shape must not need another rule.
+        "google/gemini-foo-3-preview",
+    ],
+)
+def test_rotation_max_tokens_gives_unversioned_gemini_names_the_thinking_budget(
+    provider: str, model: str,
+) -> None:
+    assert _rotation_max_tokens(provider, model) == 2048
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        # An explicit Gemini release below 2.5 keeps the small budget.
+        ("google/gemini-2.0-flash", 16),
+        ("google/gemini-2.0-flash-lite-001", 16),
+        ("google/gemini-1.5-pro", 16),
+        ("gemini-1.5-flash", 16),
+        # Other reasoning markers still apply to old releases.
+        ("google/gemini-2.0-flash-thinking-exp", 512),
+        # 2.5 is the first thinking release.
+        ("google/gemini-2.5-flash-lite", 2048),
+        # Gemma is not Gemini.
+        ("google/gemma-3-27b-it", 16),
+        ("google/gemma-4-31b-it", 512),
+        # "gemini" inside another name is not Gemini either: the name must
+        # start a path segment and end at "-" or the end of the id.
+        ("acme/notgemini-chat", 16),
+        ("acme/gemininext-1", 16),
+    ],
+)
+def test_rotation_max_tokens_keeps_explicit_pre_thinking_gemini_releases_small(
+    model: str, expected: int,
+) -> None:
+    assert _rotation_max_tokens("google-ai-studio", model) == expected
 
 
 def test_gmi_deepseek_probe_leaves_sampling_to_provider() -> None:
@@ -4177,6 +4235,568 @@ async def test_provider_rotation_probe_records_empty_stream() -> None:
     assert sample.error_status is None
     assert sample.source == "synthetic"
     assert sample.first_token_milliseconds is None
+
+
+# A thinking model's whole budget spent on hidden reasoning: a role delta, then
+# finish_reason=length with no visible token.
+_LENGTH_BEFORE_ANY_TOKEN = (
+    b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+    b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+    b"data: [DONE]\n\n"
+)
+# A name no budget rule in _rotation_max_tokens knows, so it starts at 16.
+_UNKNOWN_ROTATION_MODEL = "acme/brand-new-model-1"
+_ESCALATION_LOGGER = "trusted_router.synthetic.probes"
+
+
+@dataclasses.dataclass
+class _VirtualClock:
+    now: float = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _ClockedStream(httpx.AsyncByteStream):
+    """Yields each chunk after moving a virtual clock forward by its delay."""
+
+    def __init__(self, clock: _VirtualClock, events: list[tuple[float, bytes]]) -> None:
+        self._clock = clock
+        self._events = events
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for delay, chunk in self._events:
+            self._clock.now += delay
+            yield chunk
+
+
+async def _rotation_probe_with_handler(
+    handler: Any,
+    *,
+    provider: str = "acme",
+    model: str = _UNKNOWN_ROTATION_MODEL,
+    clock: _VirtualClock | None = None,
+) -> ProviderBenchmarkSample:
+    target = SyntheticTarget("rotation", "https://api.trustedrouter.com/v1", "us-central1")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        return await provider_rotation_probe(
+            client,
+            target,
+            monitor_region="us-central1",
+            api_key="sk-test",  # noqa: S106 - test placeholder.
+            provider=provider,
+            model=model,
+            **({} if clock is None else {"clock": clock}),
+        )
+
+
+def _escalation_logs(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [
+        record
+        for record in caplog.records
+        if record.name == _ESCALATION_LOGGER and "budget escalation" in record.getMessage()
+    ]
+
+
+def _json_response(status: int, body: dict[str, Any]) -> Any:
+    return lambda _request: httpx.Response(status, json=body)
+
+
+def _read_timeout(request: httpx.Request) -> httpx.Response:
+    raise httpx.ReadTimeout("timed out", request=request)
+
+
+def _connect_error(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("gateway connection failed", request=request)
+
+
+# The attested gateway's masked answer for an out-of-funds provider account:
+# its fixed message, a null code and param, and no metadata.
+_GATEWAY_FUNDING_MASK = {
+    "error": {
+        "message": (
+            "The provider for this model is temporarily unavailable. "
+            "Retry later or choose another model."
+        ),
+        "type": "provider_error",
+        "code": None,
+        "param": None,
+    }
+}
+# Failures that are not an exhausted budget, and what the probe records for
+# each on its own. They take the existing error paths on either attempt.
+_NON_BUDGET_FAILURES = [
+    pytest.param(
+        _json_response(500, {"error": {"type": "provider_error", "message": "upstream failed"}}),
+        "provider_error", "error", id="http_500",
+    ),
+    pytest.param(
+        _json_response(429, {"error": {"type": "rate_limit_error", "message": "slow down"}}),
+        "rate_limit_error", "error", id="http_429",
+    ),
+    pytest.param(
+        _json_response(
+            400, {"error": {"type": "invalid_request_error", "message": "messages: field required"}}
+        ),
+        "probe_config_error", "unsupported", id="http_400",
+    ),
+    pytest.param(
+        _json_response(
+            402,
+            {"error": {"message": "Insufficient balance", "type": "provider_error",
+                       "source": "provider", "status": 402}},
+        ),
+        "provider_funding", "error", id="provider_funding_402",
+    ),
+    pytest.param(
+        _json_response(503, _GATEWAY_FUNDING_MASK),
+        "provider_funding", "error", id="gateway_masked_503",
+    ),
+    pytest.param(
+        lambda _request: httpx.Response(
+            200,
+            content=b'data: {"error":{"message":"provider error","type":"provider_error"}}\n\n',
+        ),
+        "provider_error", "error", id="sse_error",
+    ),
+    pytest.param(_connect_error, "ConnectError", "error", id="transport_error"),
+]
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_retries_once_at_2048_when_the_budget_runs_out_before_a_token(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock = _VirtualClock()
+    captured: list[dict[str, Any]] = []
+    headers = {
+        "x-trustedrouter-provider": "acme",
+        "x-trustedrouter-served-model": _UNKNOWN_ROTATION_MODEL,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            # Seven virtual seconds of hidden thinking, then the cap.
+            clock.now += 5.0
+            return httpx.Response(
+                200,
+                headers=headers,
+                stream=_ClockedStream(clock, [(2.0, _LENGTH_BEFORE_ANY_TOKEN)]),
+            )
+        clock.now += 0.25
+        return httpx.Response(
+            200,
+            headers=headers,
+            stream=_ClockedStream(
+                clock,
+                [
+                    (0.1, b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'),
+                    (0.2, b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n'),
+                    (
+                        0.05,
+                        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                        b"data: [DONE]\n\n",
+                    ),
+                ],
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler, clock=clock)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # The retry is the same request with only the cap raised.
+    assert {key: value for key, value in captured[1].items() if key != "max_tokens"} == {
+        key: value for key, value in captured[0].items() if key != "max_tokens"
+    }
+    assert sample.status == "success"
+    assert sample.error_type is None
+    # The stored sample says the retry was needed, so escalations can be
+    # counted per route from the samples themselves.
+    assert sample.error_message == "probe_budget_escalated max_tokens=16->2048"
+    assert sample.finish_reason == "stop"
+    assert sample.provider == "acme"
+    assert sample.model == _UNKNOWN_ROTATION_MODEL
+    # The retry's own timings, from the retry's start. The seven seconds the
+    # first attempt spent are not in them.
+    assert sample.ttfb_milliseconds == 350
+    assert sample.first_token_milliseconds == 550
+    assert sample.elapsed_milliseconds == 600
+    # The marker never turns the success into a failure for uptime.
+    from trusted_router.provider_reliability import FailureOwner, classify_provider_failure
+    from trusted_router.synthetic.leaderboard import _excluded_from_uptime
+
+    attribution = classify_provider_failure(
+        status=sample.status,
+        error_type=sample.error_type,
+        error_status=sample.error_status,
+        error_message=sample.error_message,
+    )
+    assert attribution.owner == FailureOwner.NONE
+    assert attribution.counts_toward_provider_availability
+    assert not _excluded_from_uptime(sample)
+    # WARNING, because the GCP monitor CLI configures no logging and drops INFO.
+    logs = _escalation_logs(caplog)
+    assert [record.levelno for record in logs] == [logging.WARNING]
+    assert (
+        f"provider=acme model={_UNKNOWN_ROTATION_MODEL} max_tokens=16->2048 outcome=success"
+        in logs[0].getMessage()
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "model", "budget"),
+    [("kimi", "moonshotai/kimi-k2.6", 128), ("cerebras", "cerebras/gpt-oss-120b", 512)],
+)
+async def test_rotation_probe_escalates_any_budget_below_2048(
+    provider: str, model: str, budget: int,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return httpx.Response(
+            200,
+            content=b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\ndata: [DONE]\n\n',
+        )
+
+    sample = await _rotation_probe_with_handler(handler, provider=provider, model=model)
+
+    assert [body["max_tokens"] for body in captured] == [budget, 2048]
+    assert sample.status == "success"
+    assert sample.error_message == f"probe_budget_escalated max_tokens={budget}->2048"
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_reports_the_final_budget_when_the_retry_also_runs_out(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_exhausted max_tokens=2048"
+    assert sample.error_status is None
+    assert sample.first_token_milliseconds is None
+    assert "max_tokens=16->2048 outcome=probe_budget_exhausted" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("respond", "error_type", "status"),
+    [
+        *_NON_BUDGET_FAILURES,
+        pytest.param(
+            # The cap was hit, but the stream also carried an error frame: the
+            # error path owns it.
+            lambda _request: httpx.Response(
+                200,
+                content=(
+                    b'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\n'
+                    b'data: {"error":{"message":"provider error","type":"provider_error"}}\n\n'
+                ),
+            ),
+            "provider_error", "error", id="length_then_sse_error",
+        ),
+        pytest.param(
+            lambda _request: httpx.Response(
+                200,
+                content=b'data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}]}\n\n',
+            ),
+            "empty_stream", "error", id="empty_stream",
+        ),
+        pytest.param(_read_timeout, "ReadTimeout", "error", id="first_attempt_timeout"),
+    ],
+)
+async def test_rotation_probe_does_not_retry_failures_other_than_an_exhausted_budget(
+    caplog: pytest.LogCaptureFixture,
+    respond: Any,
+    error_type: str,
+    status: str,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return respond(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert len(captured) == 1
+    assert captured[0]["max_tokens"] == 16
+    assert sample.status == status
+    assert sample.error_type == error_type
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_does_not_retry_when_a_token_arrived_before_the_cap(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"content":"PO"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert len(captured) == 1
+    assert sample.status == "success"
+    assert sample.finish_reason == "length"
+    assert sample.error_message is None
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+async def test_rotation_probe_does_not_retry_a_budget_that_is_already_2048(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(
+            handler, provider="google-ai-studio", model="google/gemini-2.5-flash",
+        )
+
+    assert [body["max_tokens"] for body in captured] == [2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_exhausted max_tokens=2048"
+    assert _escalation_logs(caplog) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("respond", "error_type", "status"), _NON_BUDGET_FAILURES)
+async def test_rotation_probe_retry_failure_takes_the_existing_error_path(
+    caplog: pytest.LogCaptureFixture,
+    respond: Any,
+    error_type: str,
+    status: str,
+) -> None:
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return respond(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # The same classification the failure gets on a first attempt.
+    assert sample.error_type == error_type
+    assert sample.status == status
+    assert sample.first_token_milliseconds is None
+    assert f"max_tokens=16->2048 outcome={error_type}" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("retry", "message", "outcome"),
+    [
+        pytest.param(
+            _read_timeout, "probe_budget_escalation_timeout max_tokens=2048", "timeout",
+            id="retry_timeout",
+        ),
+        pytest.param(
+            lambda _request: httpx.Response(
+                200,
+                content=b'data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}]}\n\n',
+            ),
+            "probe_budget_escalation_empty max_tokens=2048",
+            "empty_stream",
+            id="retry_empty",
+        ),
+    ],
+)
+async def test_rotation_probe_retry_that_times_out_or_comes_back_empty_is_a_probe_config_error(
+    caplog: pytest.LogCaptureFixture,
+    retry: Any,
+    message: str,
+    outcome: str,
+) -> None:
+    """The first attempt already showed the provider generating tokens, so a
+    retry that runs out of time or streams nothing is our budget, not an
+    outage: it must not count against uptime or feed a route hold."""
+    from trusted_router.provider_reliability import FailureOwner, classify_provider_failure
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return retry(request)
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.status == "unsupported"
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == message
+    assert sample.error_status is None
+    attribution = classify_provider_failure(
+        status=sample.status,
+        error_type=sample.error_type,
+        error_status=sample.error_status,
+        error_message=sample.error_message,
+    )
+    assert attribution.owner == FailureOwner.CONFIGURATION
+    assert not attribution.counts_toward_provider_availability
+    logs = _escalation_logs(caplog)
+    assert len(logs) == 1
+    assert logs[0].getMessage().endswith(f"outcome={outcome}")
+    assert "outcome=success" not in logs[0].getMessage()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_ends_at", "retry_events", "expected"),
+    [
+        # Deadlines are 40 s to a first token and 50 s to completion, as a
+        # catalog endpoint may set them. A first attempt that runs out of
+        # budget ends inside its 40 s first-token deadline, so time is short
+        # only when completion is close to it.
+        # 30 s spent: the retry gets the 20 s left (under its 40 s first-token
+        # deadline), and its first token moves it to the same absolute
+        # completion deadline, start + 50.
+        pytest.param(30, [(45, "content"), (46, "done")], "success", id="retry_gets_the_time_left"),
+        # The retry runs past the shared deadline: a probe config error, not a
+        # provider timeout.
+        pytest.param(30, [(51, "content")], "escalation_timeout", id="retry_runs_out_of_time"),
+        # 15 s left is under half the 40 s first-token deadline: no retry.
+        pytest.param(35, [], "skipped", id="too_little_time_left"),
+    ],
+)
+async def test_rotation_probe_retry_shares_the_first_attempts_completion_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    first_ends_at: int,
+    retry_events: list[tuple[int, str]],
+    expected: str,
+) -> None:
+    from trusted_router.provider_reliability import ModelDeadlines
+    from trusted_router.synthetic import probes as probes_module
+
+    start = 1_000.0
+    now = start
+    delays: list[float] = []
+    extensions: list[float] = []
+
+    class VirtualTimeout:
+        def __init__(self, delay: float) -> None:
+            self.deadline = now + delay
+
+        async def __aenter__(self) -> VirtualTimeout:
+            return self
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+        def reschedule(self, when: float) -> None:
+            extensions.append(when)
+            self.deadline = when
+
+    deadlines: list[VirtualTimeout] = []
+
+    class VirtualAsyncio:
+        """asyncio as probes.py sees it: virtual timeouts and loop clock."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(asyncio, name)
+
+        def timeout(self, delay: float) -> VirtualTimeout:
+            delays.append(delay)
+            deadlines.append(VirtualTimeout(delay))
+            return deadlines[-1]
+
+        def get_running_loop(self) -> VirtualAsyncio:
+            return self
+
+        def time(self) -> float:
+            return now
+
+    chunks = {
+        "length": _LENGTH_BEFORE_ANY_TOKEN,
+        "content": b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n',
+        "done": b"data: [DONE]\n\n",
+    }
+
+    class TimedStream(httpx.AsyncByteStream):
+        def __init__(self, events: list[tuple[int, str]]) -> None:
+            self._events = events
+
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal now
+            for elapsed, kind in self._events:
+                now = start + elapsed
+                if now > deadlines[-1].deadline:
+                    raise TimeoutError("virtual stream deadline exceeded")
+                yield chunks[kind]
+
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        events = [(first_ends_at, "length")] if len(captured) == 1 else retry_events
+        return httpx.Response(200, stream=TimedStream(events))
+
+    monkeypatch.setattr(probes_module, "asyncio", VirtualAsyncio())
+    monkeypatch.setattr(
+        probes_module, "model_deadlines", lambda *_args, **_kwargs: ModelDeadlines(40, 50)
+    )
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler)
+
+    if expected == "skipped":
+        assert [body["max_tokens"] for body in captured] == [16]
+        assert delays == [40]
+        assert sample.error_type == "probe_config_error"
+        assert sample.error_message == "probe_budget_exhausted max_tokens=16"
+        assert "outcome=skipped_deadline" in caplog.text
+        return
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    # First attempt: the full 40 s first-token deadline. Retry: only the 20 s
+    # left before the shared completion deadline.
+    assert delays == [40, 20]
+    assert deadlines[1].deadline == start + 50
+    if expected == "success":
+        assert extensions == [start + 50]
+        assert sample.status == "success"
+        assert sample.error_message == "probe_budget_escalated max_tokens=16->2048"
+    else:
+        assert extensions == []
+        assert sample.status == "unsupported"
+        assert sample.error_type == "probe_config_error"
+        assert sample.error_message == "probe_budget_escalation_timeout max_tokens=2048"
 
 
 @pytest.mark.asyncio
