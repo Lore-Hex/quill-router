@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+import dns.exception
+import dns.resolver
 import httpx
 
 from trusted_router.config import Settings, parse_gateway_region_targets
@@ -36,6 +38,9 @@ RECEIPT_KEY_FETCH_TIMEOUT_SECONDS = 10.0
 RECEIPT_KEY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 RECEIPT_KEY_MAX_HISTORY_ENTRIES = 64
 RECEIPT_KEY_MAX_TARGETS = 128
+# infra/gateway_balancer_name.tf publishes this prefix on the canonical name.
+BALANCER_NAME_PREFIX = "_gateway-balancer."
+BALANCER_LOOKUP_SECONDS = 3.0
 
 
 @dataclass(frozen=True, order=True)
@@ -100,36 +105,16 @@ def regional_gateway_hosts(settings: Settings) -> list[str]:
 
 @dataclass(frozen=True)
 class RegionalAnswer:
-    """One per-region name's IPv4 addresses, and whether they are its own.
-
-    ``own_record`` is false when the resolver names another host as the
-    canonical name (AI_CANONNAME): the name is an alias. A region that has not
-    been promoted yet keeps its name as a CNAME to the canonical API name, so
-    it resolves to whatever that name holds, the balancer's address included.
-    glibc, the control plane's resolver, always reports the canonical name. An
-    answer without one is taken as the name's own: a cold region cannot then
-    be told from a promoted one, and the collector errs toward today's targets.
-    """
+    """One per-region name's IPv4 addresses, or the fact that it did not resolve."""
 
     host: str
     addresses: frozenset[str]
-    own_record: bool
     failed: bool
-
-
-def _same_host(left: str, right: str) -> bool:
-    return left.rstrip(".").casefold() == right.rstrip(".").casefold()
 
 
 def _regional_answer(canonical_host: str, host: str) -> RegionalAnswer:
     try:
-        answers = socket.getaddrinfo(
-            host,
-            443,
-            family=socket.AF_INET,
-            type=socket.SOCK_STREAM,
-            flags=socket.AI_CANONNAME,
-        )
+        return RegionalAnswer(host, frozenset(_ipv4_addresses(host)), failed=False)
     except OSError as exc:
         logger.warning(
             "receipt_key_dns_failed host=%s endpoint=%s error=%s",
@@ -137,63 +122,89 @@ def _regional_answer(canonical_host: str, host: str) -> RegionalAnswer:
             host,
             exc,
         )
-        return RegionalAnswer(host, frozenset(), own_record=False, failed=True)
-    canonname = next((answer[3] for answer in answers if answer[3]), "")
-    return RegionalAnswer(
-        host,
-        frozenset(str(answer[4][0]) for answer in answers),
-        own_record=not canonname or _same_host(canonname, host),
-        failed=False,
-    )
+        return RegionalAnswer(host, frozenset(), failed=True)
 
 
-def canonical_name_is_the_balancers(canonical: set[str], vm_records: list[set[str]]) -> bool:
-    """Whether the canonical name is one address that no region's own record lists.
+def gateway_balancer_name(canonical_host: str) -> str:
+    """The name that resolves to the gateway load balancer's address alone.
 
-    That is the gateway load balancer's setting `only`: the canonical name
-    holds the balancer's address alone, and a run through it reaches one VM.
-    Under `off` and `mixed` the canonical name holds VM addresses, and the
-    collector's targets must stay exactly what they were. Two conditions keep
-    them so, either of which is enough:
-
-    - The canonical name holds two or more addresses. The reconciler never
-      shrinks it below two VMs, and `mixed` adds the balancer's beside them.
-    - Its one address is a VM that its region's own A record lists.
-
-    ``vm_records`` are the address sets of the per-region names that resolved
-    to records of their own (RegionalAnswer.own_record). A cold region's
-    CNAME is left out of them: it resolves to the canonical name's addresses,
-    the balancer's included.
+    infra/gateway_balancer_name.tf publishes it, bound to the balancer's
+    address resource, in every setting of the balancer. Nothing else writes
+    it, and no client connects to it: it says which address is the
+    balancer's, so the collector does not have to infer that from the shape
+    of the canonical name's answer.
     """
 
-    if len(canonical) != 1:
-        return False
-    return all(canonical.isdisjoint(addresses) for addresses in vm_records)
+    return BALANCER_NAME_PREFIX + canonical_host.rstrip(".")
+
+
+def _balancer_address(canonical_host: str) -> str | None:
+    """The balancer's one IPv4 address, or None when it cannot be told.
+
+    A name that does not exist, an empty answer, a timeout, a resolver
+    failure or more than one address are all None: the caller then cannot
+    tell a canonical name of one address from the balancer's, and fails the
+    run instead of guessing.
+    """
+
+    name = gateway_balancer_name(canonical_host)
+    try:
+        # Absolute name and no search list: one query for this name only.
+        answer = dns.resolver.resolve(
+            name + ".", "A", lifetime=BALANCER_LOOKUP_SECONDS, search=False
+        )
+        addresses = {str(ipaddress.IPv4Address(record.to_text())) for record in answer}
+    except (dns.exception.DNSException, OSError, ValueError) as exc:
+        logger.warning(
+            "receipt_key_balancer_unknown name=%s error=%s", name, type(exc).__name__
+        )
+        return None
+    if len(addresses) != 1:
+        logger.warning(
+            "receipt_key_balancer_unknown name=%s error=%d addresses", name, len(addresses)
+        )
+        return None
+    return addresses.pop()
 
 
 @dataclass(frozen=True)
 class ReceiptKeyDiscovery:
-    """One run's targets, and the per-region names it needed and could not resolve."""
+    """One run's targets, and what the run needed and could not get.
+
+    Each entry of ``incomplete`` is a (name, reason) pair that the collection
+    counts as an error, so the run reports itself incomplete (503) and
+    records no heartbeat.
+    """
 
     targets: list[ReceiptKeyTarget]
-    unresolved: tuple[str, ...] = ()
+    incomplete: tuple[tuple[str, str], ...] = ()
 
 
 def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     """Resolve the gateway endpoints into one target per A record.
 
-    The canonical name and every configured region target, as always. The GCP
-    per-region names are added when the canonical name is the gateway load
-    balancer's one address (canonical_name_is_the_balancers). Their targets
-    carry the canonical name as SNI and Host, as a canonical target does, so
-    an address both resolve to is one target. The balancer's address stays a
-    target: the key it returns is one VM's, reached twice, and one document in
-    the log, whose identity is (kid, att_sha256).
+    The canonical name and every configured region target, as always. When
+    the canonical name is one address and the deployment has per-region
+    names, the collector looks up the balancer's address
+    (gateway_balancer_name):
 
-    While the per-region names are in use, a name that does not resolve is a
-    region whose VMs this run misses: it is returned as unresolved, and the
-    collection counts it as an error. Otherwise a failed lookup is a warning,
-    as it always was.
+    - The canonical name is the balancer's address: the setting is `only`,
+      and a run through it alone would reach one VM. Every per-region answer
+      that does not contain the balancer's address is a region's VM record,
+      and its addresses are added as targets, with the canonical name as SNI
+      and Host. An answer that contains it is an alias of the canonical name
+      (a cold region's CNAME, or an answer flattened or cached from `mixed`)
+      and adds nothing. A per-region name that does not resolve, or no VM
+      record at all, makes the run incomplete. The balancer's address stays
+      a target: the key it returns is one VM's, reached twice, and one
+      document in the log, whose identity is (kid, att_sha256).
+    - The canonical name is another address, a VM (a GEO survivor, say):
+      today's targets.
+    - The balancer's address cannot be told: today's targets, and the run is
+      incomplete.
+
+    A canonical name of two or more addresses is never the balancer's alone,
+    so it needs no lookup and keeps today's targets.
     """
 
     canonical_host = urlsplit(settings.api_base_url).hostname
@@ -208,22 +219,42 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
         for address in _resolve(public_host, entry.connect_host):
             targets.add(ReceiptKeyTarget(host=public_host, connect_ip=address))
 
-    regional = [
-        _regional_answer(canonical_host, regional_host)
-        for regional_host in regional_gateway_hosts(settings)
-    ]
-    unresolved: tuple[str, ...] = ()
-    vm_records = [set(answer.addresses) for answer in regional if answer.own_record]
-    if canonical_name_is_the_balancers(set(canonical), vm_records):
-        logger.info(
-            "receipt_key_regional_names_added host=%s names=%d",
-            canonical_host,
-            len(regional),
-        )
-        for answer in regional:
-            for address in answer.addresses:
-                targets.add(ReceiptKeyTarget(host=canonical_host, connect_ip=address))
-        unresolved = tuple(answer.host for answer in regional if answer.failed)
+    incomplete: list[tuple[str, str]] = []
+    regional_hosts = regional_gateway_hosts(settings)
+    if len(canonical) == 1 and regional_hosts:
+        balancer = _balancer_address(canonical_host)
+        if balancer is None:
+            incomplete.append((
+                gateway_balancer_name(canonical_host),
+                "the balancer's address is unknown, so the canonical name's one "
+                "address cannot be told from it",
+            ))
+        elif canonical == [balancer]:
+            regional = [_regional_answer(canonical_host, host) for host in regional_hosts]
+            vm_records = [
+                answer for answer in regional
+                if not answer.failed and balancer not in answer.addresses
+            ]
+            logger.info(
+                "receipt_key_regional_names_added host=%s names=%d vm_records=%d",
+                canonical_host,
+                len(regional),
+                len(vm_records),
+            )
+            for answer in vm_records:
+                for address in answer.addresses:
+                    targets.add(ReceiptKeyTarget(host=canonical_host, connect_ip=address))
+            incomplete.extend(
+                (answer.host, "the per-region name did not resolve while the canonical "
+                 "name is the balancer's")
+                for answer in regional if answer.failed
+            )
+            if not vm_records:
+                incomplete.append((
+                    canonical_host,
+                    "the canonical name is the balancer's and no per-region name "
+                    "lists a VM",
+                ))
     ordered = sorted(targets)
     if len(ordered) > RECEIPT_KEY_MAX_TARGETS:
         logger.error(
@@ -231,7 +262,7 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
             len(ordered),
             RECEIPT_KEY_MAX_TARGETS,
         )
-    return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], unresolved)
+    return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], tuple(incomplete))
 
 
 def discover_receipt_key_targets(settings: Settings) -> list[ReceiptKeyTarget]:
@@ -446,14 +477,12 @@ def collect_receipt_keys(
         "skipped": 0,
         "errors": 0,
     }
-    for regional_host in discovery.unresolved:
-        # The canonical name is the balancer's: this region's VMs are not
-        # reached in this run, so the run is incomplete.
+    for name, reason in discovery.incomplete:
         result["errors"] += 1
         logger.warning(
-            "receipt_key_collection_failed host=%s ip=none error=the per-region "
-            "name did not resolve while the canonical name is the balancer's",
-            regional_host,
+            "receipt_key_collection_failed host=%s ip=none error=%s",
+            name,
+            reason,
         )
     plane = urlsplit(settings.api_base_url).hostname or settings.trusted_domain
     for target in targets:

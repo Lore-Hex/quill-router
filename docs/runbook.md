@@ -728,6 +728,22 @@ The collector verifies every key before append (kid derivation, commitment
 set membership, GCP attestation chain); a kid observed with a different key
 logs `ALERT receipt_key_kid_collision` and never replaces the stored key.
 
+When the canonical API name is one address, the collector also reads
+`_gateway-balancer.api.trustedrouter.com` (`infra/gateway_balancer_name.tf`)
+to tell whether that address is the gateway load balancer's
+([design](design/gateway-load-balancer.md), step 4, "Receipt keys"). A run
+that logs `receipt_key_balancer_unknown` could not read one address there and
+answers 503. Check the record with
+`dig +short _gateway-balancer.api.trustedrouter.com A`: it must list exactly
+one address, the same as `terraform output -raw gateway_lb_address` in
+`infra/`. If it is missing, restore it through the `infra/` apply, not by hand;
+a resolver that cached its absence keeps failing runs until the zone's
+negative-answer lifetime ends. A canonical name of one address happens under
+the balancer's setting `only`, and with GEO routing when the reconciler keeps
+a single VM, so the floor does not rule it out. Under `only`, the run is also
+incomplete when a per-region name (`api-<region>.quillrouter.com`) does not
+resolve or none lists a VM: check those names before the collector.
+
 ## <a id="azure-deploy"></a>Deploying the Azure control plane
 
 The Azure control plane is the Container App `tr-azure-vnet` in resource group

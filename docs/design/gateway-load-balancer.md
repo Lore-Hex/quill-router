@@ -600,36 +600,43 @@ is a reviewed change:
 - **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
   in the change that carries this revision). The control plane's collector
   resolved the canonical name and fetched one receipt key per address, so
-  with the balancer's address alone it would have seen one VM per run. It now
-  also resolves the four per-region names (`api-<region>.quillrouter.com`),
-  which hold their region's attested VMs in every setting, and adds their
-  addresses only when the canonical name is one address that no region's own
-  A record lists: the balancer's, under `only`. Under `off` and `mixed` the
-  targets stay exactly what they were. The canonical name holds two or more
-  addresses there (the reconciler's floor keeps two VMs, and `mixed` adds the
-  balancer beside them), and a single address that is a VM is listed by its
-  region's record. So nothing a regional name alone lists is added while the
-  canonical name holds VMs: not a drained region's replacements, nor the
-  last-good VMs of regions an incident has taken out of the canonical name.
-  The one state that would add them is a canonical name of a single VM that
-  its region's record does not list yet, which the floor does not publish.
+  with the balancer's address alone it would have seen one VM per run. It
+  now tells the balancer's address from a VM's by a name of its own:
+  `_gateway-balancer.api.trustedrouter.com` (`infra/gateway_balancer_name.tf`),
+  an A record whose value is the balancer's address resource, published in
+  every setting and read by nothing else. Neither the reconciler's setting
+  nor the shape of the canonical name's answer decides anything.
 
-  A cold region's name is a CNAME to the canonical name, and under `only` it
-  resolves to the balancer's address too. The collector tells it from a
-  promoted region directly: it asks the resolver for the canonical name of
-  each answer (`AI_CANONNAME`), and an answer under another name is an
-  alias, not a region's own record. glibc, the control plane's resolver,
-  always reports it; an answer without one is taken as the region's own,
-  which errs toward today's targets.
+  When the canonical name is one address, the collector looks that name up.
+  If the address is the balancer's, the setting is `only`, and the collector
+  resolves the four per-region names (`api-<region>.quillrouter.com`). Every
+  answer without the balancer's address is a region's VM record, a record of
+  one VM included, and each of its addresses becomes a target, with the
+  canonical name as server name and `Host`, as before. An answer with the
+  balancer's address is an alias of the canonical name, a cold region's
+  CNAME or a copy flattened or cached from `mixed`, and adds none of its
+  addresses. If the one address is not the balancer's, it is a VM (with GEO
+  routing the reconciler can publish a canonical name of one VM, since the
+  floor does not apply there), and the targets stay the canonical name's.
+  A canonical name of two or more addresses is never the balancer's alone:
+  no lookup, and today's targets. So under `off` and `mixed` nothing a
+  regional name alone lists is added: not a drained region's replacements,
+  nor the last-good VMs of regions an incident has taken out of the
+  canonical name.
 
-  Under `only`, every address the regional names list becomes a target, with
-  the canonical name as server name and `Host`, as before. The balancer's
-  address stays a target, as it is today under `mixed`; the key it returns is
-  one VM's, reached twice, and one document in the log. Each target fails
-  closed as before. A regional name that does not resolve is an error while
-  the regional names are in use (under `only`, that region's VMs are missed,
-  so the run reports itself incomplete and records no heartbeat); otherwise
-  it is a warning, as a failed lookup always was.
+  A run fails (503, no heartbeat) rather than guess when it cannot tell:
+  the balancer's name gives no single address (it does not exist, a
+  negative answer is cached, the lookup fails, or it lists more than one),
+  or, under `only`, a per-region name does not resolve or no per-region name
+  lists a VM, which would leave one key, reached through the balancer, as
+  the whole run. The decision follows the addresses through a rollback too:
+  going from `only` back to `off`, the reconciler writes its setting before
+  the A records change, and while a resolver still answers the balancer's
+  address for the canonical name the run still collects the regions.
+
+  The balancer's address stays a target: the key it returns is one VM's,
+  reached twice, and one document in the log. Each target fails closed as
+  before.
 
   One consequence under `only` to watch: during a rollout a region's name
   can still list a VM its group has just deleted, until the reconciler's

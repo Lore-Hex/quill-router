@@ -136,6 +136,9 @@ data "google_compute_region_instance_group" "gateway" {
   region  = each.value.region
 }
 
+# infra/gateway_balancer_name.tf publishes this address under a name of its
+# own, for the receipt-key collector. The description below cannot change in
+# place: rewording it plans a replacement, which prevent_destroy refuses.
 resource "google_compute_global_address" "gateway" {
   project      = local.gcp_project_id
   name         = "tr-gateway-lb"
