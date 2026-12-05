@@ -626,6 +626,28 @@ def test_an_unreadable_report_names_no_test(tmp_path: Path, body: str) -> None:
     assert quarantine._junit_outcomes(tmp_path / "missing.xml", ["tests/x.py::t"]) == {}
 
 
+# One testcase, declared UTF-16: DOCTYPE and BODY fill in a DTD and its use.
+UTF16_REPORT = ('<?xml version="1.0" encoding="UTF-16"?>{doctype}<testsuites><testsuite>'
+                '<testcase classname="tests.x" name="t">{body}</testcase></testsuite></testsuites>')
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-le", "utf-16-be"])  # with a BOM, then without one
+@pytest.mark.parametrize("doctype, body", [
+    ("", ""),  # no DTD: read like any report
+    ("<!DOCTYPE testsuites>", ""),  # a bare DTD
+    ('<!DOCTYPE t [<!ENTITY ok "">]>', "&ok;"),  # an entity it defines and uses
+])
+def test_a_report_is_read_in_its_own_encoding_but_a_dtd_never_is(
+    tmp_path: Path, encoding: str, doctype: str, body: str,
+) -> None:
+    # UTF-16 hides "<!" from a byte search; the parser refuses the DTD itself.
+    report = tmp_path / "report.xml"
+    report.write_bytes(UTF16_REPORT.format(doctype=doctype, body=body).encode(encoding))
+    assert b"<!" not in report.read_bytes()
+    expected = {} if doctype else {"tests/x.py::t": "passed"}
+    assert quarantine._junit_outcomes(report, ["tests/x.py::t"]) == expected
+
+
 def test_a_testcase_two_tests_could_name_counts_for_neither(tmp_path: Path) -> None:
     report = tmp_path / "report.xml"
     report.write_text('<testsuites><testsuite>'
@@ -689,6 +711,69 @@ def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
         if survivors is None and pidfile.exists():
             survivors = started(pidfile)
         kill_all(survivors or [])
+
+
+# A probe owner with no SIGTERM handler of its own (refresh.py's recheck, the
+# diagnose command), stopped while its probe runs: ARGV[1] names the owner,
+# the rest is the probe (sleeper_with_a_child) its pytest would have been.
+SIGTERM_OWNER = """
+import json, sys, tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+owner, probe = sys.argv[1], sys.argv[2:]
+real = q._run_group
+q._run_group = lambda command, **kwargs: real(probe, **kwargs)
+if owner == "recheck":
+    q.recheck([q.Entry("gmi", "r", datetime.now(UTC) + timedelta(hours=1), ("tests/x.py::t",))])
+else:
+    work = Path(tempfile.mkdtemp())
+    (work / "f").mkdir()
+    (work / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
+    q.diagnose = lambda _baseline, tests: q.Diagnosis("culprits" if q._run_tests(tests) else "no_tests", [])
+    sys.exit(q.main(["diagnose", "--baseline", str(work), "--failures", str(work / "f"), "--state",
+                     str(work / "in.json"), "--out", str(work / "out.json"), "--ci-run", "1"]))
+"""
+
+
+@pytest.mark.parametrize("owner", ["recheck", "diagnose"])
+def test_sigterm_to_any_probe_owner_kills_its_probe(tmp_path: Path, owner: str) -> None:
+    # The probe runs in a session of its own, so the owner's SIGTERM never
+    # reaches it; Python's default SIGTERM would leave it running.
+    pidfile = tmp_path / "probe.pids"
+    child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a probe that only sleeps
+        [sys.executable, "-c", SIGTERM_OWNER, owner, *sleeper_with_a_child(pidfile)],
+        cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pids: list[int] = []
+    survivors: list[int] | None = None
+    try:
+        pids = started(pidfile)
+        child.send_signal(signal.SIGTERM)
+        output, _ = child.communicate(timeout=60)
+        assert child.returncode == quarantine.TERMINATED, output
+        survivors = [pid for pid in pids if not gone(pid)]
+        assert not survivors, f"the {owner} probe outlived the SIGTERM"
+    finally:
+        kill_all(pids if survivors is None else survivors)
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
+
+
+def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(tmp_path: Path) -> None:
+    def owners(_signum: int, _frame: object) -> None:
+        raise AssertionError("not called")
+
+    previous = signal.getsignal(signal.SIGTERM)
+    try:
+        for handler in (signal.SIG_DFL, owners):
+            signal.signal(signal.SIGTERM, handler)
+            quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=60)
+            assert signal.getsignal(signal.SIGTERM) is handler
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 # One failed test as `gh run view --log-failed` prints it (pytest-xdist group suffix included).
@@ -1415,9 +1500,9 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     # A broken load never blocks prices; it points the refresh at an empty state.
     assert load["continue-on-error"] is True
     run = load["run"]
-    # The publication step's time limits count from here, the job's first
-    # minutes: its first line, so a broken load still records it.
-    assert run.splitlines()[1] == 'echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"'
+    # The time limits count from the job's first step, not from here.
+    assert steps[0]["run"] == 'echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"'
+    assert "REFRESH_STARTED_AT" not in run
     assert run.index('echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"') < run.index("gh run")
     # Where refresh.py records its lifts (absent: nothing lifted).
     assert run.index('echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"') < run.index("gh run")
@@ -1474,14 +1559,15 @@ def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None
     function = function[:function.index("\n}\n")]
     # Exactly the tree the CI run tested, then the reproduction's own checks,
     # the whole call bounded in time (SIGKILL 30 s after its SIGTERM), then the
-    # tree put back at the tested SHA and checked, however the call ended.
+    # tree put back at the tested SHA and checked, however the call ended: a
+    # tree that is not exactly that stops the job (exit, not return).
     order = ["git reset -q --hard HEAD || return 1",
              "timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce",
              '--repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?',
-             'git reset -q --hard "${SNAPSHOT_SHA}" || return 1',
-             '[ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ]',
-             '[ -n "$(git status --porcelain --untracked-files=no)" ]',
-             "return 1",
+             'if ! git reset -q --hard "${SNAPSHOT_SHA}" || \\',
+             '[ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \\',
+             '[ -n "$(git status --porcelain --untracked-files=no)" ]; then',
+             "stopping without publishing\"\n    exit 1\n",
              'return "${rc}"']
     at = 0
     for line in order:

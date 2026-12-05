@@ -36,6 +36,11 @@ fi
 if [ "$(jq -r '.reproduce_leaves_published // false' "${scenario}")" = true ]; then
   git read-tree -u --reset "${11}^"
 fi
+# A reproduction that left HEAD on another commit (SHA's parent), with a
+# clean tree there.
+if [ "$(jq -r '.reproduce_moves_head // false' "${scenario}")" = true ]; then
+  git checkout -q --detach "${11}^"
+fi
 case "$(jq -r '.reproduce // "passes"' "${scenario}")" in
   fails) exit 0 ;;
   passes) exit 3 ;;

@@ -181,14 +181,18 @@ rules keep the race winnable without ever pushing an untested tree:
   acceptance is refused, keeps the exact-SHA path above.
 
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
-count from the start of the refresh, which "Load provider quarantine" records
-in its first minutes (`REFRESH_STARTED_AT`), so the refresh and the quarantine
-re-check are charged too. No new round starts after minute 156, and no wait for
-a snapshot's CI runs past minute 210. The worst case after that (a 20.5-minute
-reproduction, the pushes, the accepted snapshot's own CI wait) fits the job's
-360-minute timeout. A run that runs out of rounds queues a fresh recomputation
-and ends green without validating, which the stale alert counts as no
-publication.
+count from the job's first step, which records `REFRESH_STARTED_AT` before
+the checkout, so setup, the refresh and the quarantine re-check are all
+charged. No new round starts after minute 156, and no snapshot CI run is
+dispatched from minute 210. A wait for a snapshot's CI run stops at minute
+210 once the run is found, and the step then cancels it. A run dispatched
+just before minute 210 is looked for up to 10 minutes longer, so it can still
+be found and cancelled. The worst case after that (a 20.5-minute
+reproduction, the pushes) ends near minute 245. The accepted snapshot's own
+CI wait stops by minute 345, cancelling its run, so everything fits the job's
+360-minute timeout. A run that runs out of rounds queues a fresh
+recomputation and ends green without validating, which the stale alert
+counts as no publication.
 
 ## Provider quarantine
 
@@ -227,12 +231,17 @@ instead of failing everything:
    Outcomes come from each run's junit report, never from what the tests
    print: a test passed only if its testcase in the report has no skipped,
    failure or error element, and a test the report does not name is not a
-   pass. A run that times out has its whole process group killed. The step
-   bounds the call with `timeout -k 30 1200`; the SIGTERM unwinds the
-   reproduction, so the control's published files go and its probe is killed.
-   After any exit, SIGKILL included, the step resets the tree to the tested
-   SHA and checks HEAD and the tracked files, answering "not reproduced" if
-   they differ.
+   pass. The report is read in its own encoding (UTF-8 or UTF-16, with or
+   without a byte-order mark), and a report with any DTD is refused, so no
+   entity can stand in for an outcome. A run that times out has its whole
+   process group killed. The step bounds the call with `timeout -k 30 1200`;
+   the SIGTERM unwinds the reproduction, so the control's published files go
+   and its probe is killed. The same holds for every quarantine command that
+   runs probes (the diagnosis and the lift re-check too): a SIGTERM kills the
+   running probe's process group before the command exits. After any exit,
+   SIGKILL included, the step resets the tree to the tested SHA and checks
+   HEAD and the tracked files. If the tree cannot be put back, the job stops
+   with a "Snapshot tree not restored" error and publishes nothing.
 2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
    the exact-SHA run failed: after its one rerun, or at once when step 1
    reproduced the failure. It works as follows:

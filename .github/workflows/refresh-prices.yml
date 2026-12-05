@@ -55,8 +55,10 @@ jobs:
   refresh:
     if: github.repository == 'Lore-Hex/quill-router'
     runs-on: ubuntu-latest
-    # GitHub's limit for a hosted job, stated: the publication step's time
-    # limits (counted from REFRESH_STARTED_AT) keep the worst case within it.
+    # GitHub's limit for a hosted job, stated: the time limits of the
+    # publication step and of the accepted snapshot's CI wait count from
+    # REFRESH_STARTED_AT (this job's first step) and keep the worst case
+    # within it.
     timeout-minutes: 360
     env:
       # The smartest model available via TR's own API, used by the
@@ -71,6 +73,11 @@ jobs:
       # unrelated AI Studio key. Production Gemini inference uses global.
       VERTEX_PROJECT_ID: quill-cloud-proxy
     steps:
+      - name: Record when the refresh began
+        # The first step: every time limit below counts from here, so slow
+        # setup (dependencies, credentials) is charged too, never added on top.
+        run: echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Need full history so the auto-commit can push.
@@ -295,14 +302,11 @@ jobs:
         # "Keep the active provider quarantine" saves only if this run's
         # snapshot is published.
         # A state that cannot be read quarantines nothing.
-        # It also records when the refresh began (REFRESH_STARTED_AT), which
-        # the publication step's time limits count from.
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
           echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"
           echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"
           # One evaluation time for the whole run: every step holds the same set.
@@ -607,19 +611,23 @@ jobs:
           MAX_ROUNDS=6
           # Carried pushes that main's next merge may race before a new round.
           MAX_ACCEPT_TRIES=5
-          # The time limits count from the start of the refresh (the Load
-          # step's REFRESH_STARTED_AT), so the minutes the steps before this
-          # one take (up to 15 of quarantine re-checks among them) come out of
-          # them instead of pushing them out:
+          # The time limits count from the job's first step
+          # (REFRESH_STARTED_AT), so the minutes everything before this step
+          # takes (setup, the refresh, up to 15 of quarantine re-checks) come
+          # out of them instead of pushing them out:
           #   * a new round starts only until minute 156: 150 minutes after
-          #     publication begins, which is about minute 6 on a typical run;
-          #   * a round waits for its CI run only until minute 210.
-          # Worst case against the job's 360-minute timeout: about 5 minutes
-          # before the Load step; CI waits that end by minute 210, plus at most
-          # 22.5 more for a reproduction started just before the deadline and
-          # the polls between deadline checks; about 12 minutes of pushes and
-          # acceptance tries; the accepted snapshot's CI wait (its step stops
-          # at 100 minutes); about 5 minutes of later steps. About 355 in all.
+          #     publication begins, which is about minute 8 on a typical run;
+          #   * no CI run is dispatched from minute 210, and a round waits for
+          #     its CI run only until then. A run dispatched just before is
+          #     still looked for (up to 10 minutes) so that it can be
+          #     cancelled by id.
+          # Worst case against the job's 360-minute timeout: CI waits that end
+          # by minute 210, plus at most 22.5 more for a reproduction started
+          # just before the deadline and the polls between deadline checks;
+          # about 12 minutes of pushes and acceptance tries (about minute 245
+          # in all). Then either the accepted snapshot's CI wait, which stops
+          # (cancelling its run) by minute 345, or the 45-minute quarantine
+          # step; then later steps, with 14 minutes to spare after minute 345.
           case "${REFRESH_STARTED_AT:-}" in
             ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
           esac
@@ -724,18 +732,20 @@ jobs:
           # conclude success. quarantine.py bounds its pytest runs to 15
           # minutes; timeout bounds the whole call (SIGTERM, then SIGKILL 30
           # seconds later). Its control run puts the published files in the
-          # tree, so the tree is reset to SNAPSHOT_SHA after any exit, a
-          # killed one too, and anything but exactly that tree answers no.
+          # tree and the index, so after any exit, a killed one too, the tree
+          # is reset to SNAPSHOT_SHA and checked. A tree that is not exactly
+          # SNAPSHOT_SHA then stops the job, publishing nothing: a rerun, a
+          # carry or a push must never start from the published files.
           failure_reproduces() {
             local rc=0
             git reset -q --hard HEAD || return 1
             timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce \
               --repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?
-            git reset -q --hard "${SNAPSHOT_SHA}" || return 1
-            if [ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \
+            if ! git reset -q --hard "${SNAPSHOT_SHA}" || \
+               [ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \
                [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-              echo "the working tree is not exactly ${SNAPSHOT_SHA} after the reproduction"
-              return 1
+              echo "::error title=Snapshot tree not restored::the working tree is not exactly ${SNAPSHOT_SHA} after the reproduction of ci run $1; stopping without publishing"
+              exit 1
             fi
             return "${rc}"
           }
@@ -863,6 +873,11 @@ jobs:
               echo "  main gained no refresh-input changes; carried the snapshot onto ${main_sha}"
             fi
 
+            # A CI run dispatched now could not be waited for: no time remains.
+            if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+              queue_recompute "no time remains to wait for an exact-SHA CI run"
+              exit 0
+            fi
             SNAPSHOT_SHA=$(git rev-parse HEAD)
             # The SHA and parent this round's CI run checks.
             TESTED_SHA="${SNAPSHOT_SHA}"
@@ -899,10 +914,18 @@ jobs:
               if [ "${poll}" -gt "${ci_poll_limit}" ]; then
                 break
               fi
-              # The refresh's own time limit, read about once a minute.
+              # The refresh's own time limit, read about once a minute. A run
+              # dispatched before it but not listed yet is still looked for,
+              # for up to 10 minutes, so that it can be cancelled by id below.
               if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
-                ci_wait_limit="the refresh's time limit (minute 210)"
-                break
+                if [ -n "${ci_run_id}" ]; then
+                  ci_wait_limit="the refresh's time limit (minute 210)"
+                  break
+                fi
+                if [ "$(date +%s)" -ge $(( CI_WAIT_DEADLINE + 10 * 60 )) ]; then
+                  ci_wait_limit="the refresh's time limit (minute 210), its run never listed"
+                  break
+                fi
               fi
               if [ -n "${ci_run_id}" ]; then
                 # Once the listing has found the run, poll that run by id. A
@@ -1070,14 +1093,21 @@ jobs:
         # push: deploy.yml deploys nothing without it, and a red one fails
         # this run loudly with the revert to make
         # (scripts/pricing/accepted_snapshot_ci.py).
+        # It stops by minute 345 of the job (REFRESH_STARTED_AT), cancelling
+        # the run, so the job's timeout never cuts it off mid-wait.
         if: steps.publication.outputs.accepted_sha != ''
         timeout-minutes: 100
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           ACCEPTED_SHA: ${{ steps.publication.outputs.accepted_sha }}
-        run: >-
-          python3 -m scripts.pricing.accepted_snapshot_ci --repo "${GITHUB_REPOSITORY}"
-          --sha "${ACCEPTED_SHA}" --branch "automation/price-refresh-${GITHUB_RUN_ID}"
+        run: |
+          set -euo pipefail
+          case "${REFRESH_STARTED_AT:-}" in
+            ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
+          esac
+          python3 -m scripts.pricing.accepted_snapshot_ci --repo "${GITHUB_REPOSITORY}" \
+            --sha "${ACCEPTED_SHA}" --branch "automation/price-refresh-${GITHUB_RUN_ID}" \
+            --deadline "$(( REFRESH_STARTED_AT + 345 * 60 ))"
 
       - name: Quarantine providers that failed snapshot CI
         id: quarantine
@@ -1156,8 +1186,8 @@ jobs:
 
       - name: Keep the active provider quarantine
         # The state for the next run: this run's (or the diagnosis's, which adds
-        # this run's quarantines to it). refresh.py's lifts (--lifted) drop out
-        # only when this run's snapshot was published, or there was nothing to
+        # this run's quarantines to it). refresh.py's lifts (--lifted) are left
+        # out only when this run's snapshot was published, or there was nothing to
         # publish; a lift whose snapshot did not get through is re-checked by
         # the next refresh.
         if: always()

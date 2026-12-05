@@ -12,6 +12,7 @@ from scripts.pricing import accepted_snapshot_ci as check
 REPO = "fixture/quill-router"
 SHA = "a" * 40
 BRANCH = "automation/price-refresh-42"
+EPOCH = 1_800_000_000.0  # the wall clock when the wait starts
 
 
 def run(status: str, conclusion: str | None = None, attempt: int = 1, sha: str = SHA, run_id: int = 7) -> dict:
@@ -57,6 +58,7 @@ def gh(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(check, "_gh", fake)
         monkeypatch.setattr(check, "_sleep", fake.sleep)
         monkeypatch.setattr(check, "_now", lambda: fake.clock)
+        monkeypatch.setattr(check, "_wall", lambda: EPOCH + fake.clock)
         return fake
     return install
 
@@ -121,6 +123,32 @@ def test_a_run_that_never_finishes_is_cancelled(gh) -> None:
     assert check.wait(REPO, SHA, BRANCH) == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
     assert fake.clock >= check.TIMEOUT_SECONDS
+
+
+def test_the_refresh_jobs_deadline_stops_the_wait_and_cancels_the_run(
+    gh, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The job's own time limit comes before TIMEOUT_SECONDS: the run is
+    # cancelled by id then, not left going when the job's timeout kills it.
+    fake = gh([run("in_progress")])
+    assert check.main(["--repo", REPO, "--sha", SHA, "--branch", BRANCH,
+                       "--deadline", str(EPOCH + 30 * 60)]) == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert 30 * 60 <= fake.clock < 30 * 60 + check.POLL_SECONDS < check.TIMEOUT_SECONDS
+    assert "did not finish in the refresh job's time limit; cancelling it" in capsys.readouterr().out
+
+
+def test_a_deadline_before_the_run_appears_fails_at_the_deadline(gh, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = gh([None])
+    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + 5 * 60) == 1
+    assert 5 * 60 <= fake.clock < 5 * 60 + check.POLL_SECONDS < check.FIND_SECONDS
+    assert "before the refresh job ran out of time" in capsys.readouterr().out
+
+
+def test_a_later_deadline_changes_nothing(gh) -> None:
+    fake = gh([run("in_progress")] * 3 + [run("completed", "success")])
+    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.TIMEOUT_SECONDS) == 0
+    assert "run cancel" not in verbs(fake)
 
 
 def test_a_view_of_another_sha_fails(gh) -> None:

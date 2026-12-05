@@ -45,7 +45,9 @@ left the provider frozen for the rest of its 12 hours):
   failed jobs as before. ``diagnose`` still measures every probe itself, so
   a flake that failed CI and the reproduction quarantines nothing once it
   passes. Stopped by SIGTERM (the step's timeout), it still puts the
-  snapshot's tree back and kills its pytest.
+  snapshot's tree back and kills its pytest. Every probe, whoever runs it
+  (``reproduce``, ``diagnose``, refresh.py's ``recheck``), has its process
+  group killed when its owner is stopped by SIGTERM.
 * ``recheck`` lifts a quarantine early. An entry records the tests that
   quarantined it; refresh.py lets the provider's fresh data in on probation,
   runs those tests on the written snapshot, and keeps the entry (holding the
@@ -78,14 +80,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-import xml.etree.ElementTree as ET  # noqa: S405 - parses only the junit report of this module's own pytest run
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from xml.parsers import expat
 
 ROOT = Path(__file__).resolve().parents[2]
 QUARANTINE_HOURS = 12
@@ -115,6 +118,8 @@ REPRODUCE_BUDGET_SECONDS = 900
 GIT_TIMEOUT_SECONDS = 120
 # How long a killed probe's process group may take to go before it is left.
 GROUP_REAP_SECONDS = 10
+# The exit status of a process stopped by SIGTERM while a probe ran.
+TERMINATED = 128 + signal.SIGTERM
 
 
 # --- quarantine state -------------------------------------------------------
@@ -498,24 +503,57 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
         pass
 
 
+@contextmanager
+def _sigterm_unwinds() -> Iterator[None]:
+    """While a probe runs, SIGTERM raises SystemExit(TERMINATED) instead of
+    killing Python outright, so _run_group's cleanup kills the probe's group.
+
+    The probe runs in a session of its own (it must not get the signals
+    meant for its owner), so nothing else would stop it: its owner's default
+    SIGTERM skips every finally and leaves it running. Any owner gets this:
+    reproduce, diagnose and refresh.py's recheck. An owner with a SIGTERM
+    handler of its own (reproduce's _exit_on_sigterm) keeps it; off the main
+    thread no handler can be set, and none is."""
+    if (threading.current_thread() is not threading.main_thread()
+            or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL):
+        yield
+        return
+
+    def stop(_signum: int, _frame: object) -> None:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(TERMINATED)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        # A SIGTERM taken here already exits; keep ignoring any other.
+        if signal.getsignal(signal.SIGTERM) is stop:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+
+
 def _run_group(
     command: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run COMMAND in a process group of its own; None when it did not finish
-    within TIMEOUT seconds. A run that ends early (the timeout, SIGTERM through
-    _exit_on_sigterm, any error) kills the whole group, not only the process
-    it started: uv's pytest, and anything pytest started, never outlive it to
-    overlap the next run."""
-    process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,  # noqa: S603 - the probe command
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_group(process)
-        return None
-    except BaseException:
-        _kill_group(process)
-        raise
+    within TIMEOUT seconds. A run that ends early (the timeout, SIGTERM to its
+    owner, any error) kills the whole group, not only the process it started:
+    uv's pytest, and anything pytest started, never outlive it to overlap the
+    next run or the job."""
+    process: subprocess.Popen[str] | None = None
+    with _sigterm_unwinds():
+        try:
+            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,  # noqa: S603 - the probe command
+                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            assert process is not None
+            _kill_group(process)
+            return None
+        except BaseException:
+            if process is not None:
+                _kill_group(process)
+            raise
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
@@ -530,6 +568,63 @@ def _junit_key(node_id: str) -> tuple[str, str]:
     return ".".join(names[:-1]), names[-1]
 
 
+class _NotPytestsReport(Exception):
+    """A junit report declares a DTD or an entity, which pytest never writes."""
+
+
+def _junit_testcases(data: bytes) -> list[tuple[str, str, str]] | None:
+    """(classname, name, outcome) of each testcase element of a junit report,
+    in document order; None when it is not well-formed XML or declares a DTD
+    or an entity.
+
+    expat reads the encoding itself (a byte order mark, UTF-16 without one,
+    an encoding declaration), and the DTD is refused at the parser's own
+    doctype event, in whatever encoding it is written, before anything in it
+    can define or expand an entity. The outcome is "error", "failed" or
+    "skipped" for a testcase with such a child (an xfail is a skip), else
+    "passed"."""
+    parser = expat.ParserCreate()
+
+    def forbidden(*_args: object) -> None:
+        raise _NotPytestsReport
+
+    parser.StartDoctypeDeclHandler = forbidden
+    parser.EntityDeclHandler = forbidden
+    parser.UnparsedEntityDeclHandler = forbidden
+    parser.ExternalEntityRefHandler = forbidden
+    parser.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    cases: list[tuple[str, str, str]] = []
+    # The testcase being read: classname, name, its children's tags, its depth.
+    case: list[Any] = []
+    depth = 0
+
+    def start(tag: str, attributes: dict[str, str]) -> None:
+        nonlocal depth
+        if tag == "testcase" and not case:
+            case[:] = [attributes.get("classname", ""), attributes.get("name", ""), set(), depth]
+        elif case and depth == case[3] + 1:
+            case[2].add(tag)
+        depth += 1
+
+    def end(_tag: str) -> None:
+        nonlocal depth
+        depth -= 1
+        if case and depth == case[3]:
+            classname, name, tags, _ = case
+            cases.append((classname, name, next(
+                (outcome for tag, outcome in (("error", "error"), ("failure", "failed"), ("skipped", "skipped"))
+                 if tag in tags), "passed")))
+            case.clear()
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = end
+    try:
+        parser.Parse(data, True)
+    except (expat.ExpatError, ValueError, LookupError, _NotPytestsReport):
+        return None
+    return cases
+
+
 def _junit_outcomes(report: Path, tests: Iterable[str]) -> dict[str, str]:
     """Each of TESTS's outcome in the junit report pytest wrote at REPORT.
 
@@ -537,22 +632,17 @@ def _junit_outcomes(report: Path, tests: Iterable[str]) -> dict[str, str]:
     test can print anything into. Each test maps to the (classname, name) pytest
     gives its node ID; a testcase with a failure, error or skipped child (an
     xfail is a skip) is not a pass. A test whose testcase is missing, or shared
-    with another test or another testcase, is left out, and an unreadable report
-    names none."""
+    with another test or another testcase, is left out, and a report that is
+    unreadable or declares a DTD (_junit_testcases) names none."""
     try:
-        data = report.read_bytes()
-        # pytest writes no DTD; a report that declares one is not pytest's.
-        root = ET.fromstring(data) if b"<!" not in data else None  # noqa: S314 - this run's own report
-    except (OSError, ET.ParseError):
-        root = None
-    if root is None:
+        found = _junit_testcases(report.read_bytes())
+    except OSError:
+        found = None
+    if found is None:
         return {}
     cases: dict[tuple[str, str], list[str]] = {}
-    for case in root.iter("testcase"):
-        tags = {child.tag for child in case}
-        outcome = next((name for tag, name in (("error", "error"), ("failure", "failed"), ("skipped", "skipped"))
-                        if tag in tags), "passed")
-        cases.setdefault((case.get("classname", ""), case.get("name", "")), []).append(outcome)
+    for classname, name, outcome in found:
+        cases.setdefault((classname, name), []).append(outcome)
     keys = {test: _junit_key(test) for test in tests}
     shared = {key for key in keys.values() if list(keys.values()).count(key) > 1}
     return {test: cases[key][0] for test, key in keys.items()

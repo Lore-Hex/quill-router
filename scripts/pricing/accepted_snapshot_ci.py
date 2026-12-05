@@ -20,7 +20,13 @@ One rerun of only the failed jobs absorbs a single flaky shard, as the
 snapshot's own CI poll does. The run is found by the refresh branch and the
 exact SHA, then polled by id.
 
-    python3 -m scripts.pricing.accepted_snapshot_ci --repo OWNER/NAME --sha SHA --branch BRANCH
+    python3 -m scripts.pricing.accepted_snapshot_ci --repo OWNER/NAME --sha SHA --branch BRANCH \
+        [--deadline EPOCH_SECONDS]
+
+With --deadline (the refresh job's own time limit, less room for the steps
+after this one), the wait stops by then as it does at TIMEOUT_SECONDS:
+the run is cancelled and the refresh fails, before the job's timeout could
+cut the wait off and leave the run going.
 
 Exit 0 when the run concluded success, 1 otherwise. Stdlib only.
 """
@@ -42,9 +48,10 @@ TIMEOUT_SECONDS: float = 90 * 60
 FIND_SECONDS: float = 10 * 60
 RUN_FIELDS = "databaseId,headSha,status,conclusion,attempt"
 
-# The pause and the clock (patched in tests).
+# The pause, the clock and the wall clock for --deadline (patched in tests).
 _sleep = time.sleep
 _now = time.monotonic
+_wall = time.time
 
 
 def _gh(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -108,22 +115,24 @@ def revert_hint(sha: str) -> str:
             f"the cause, revert it: git revert --no-edit {sha}")
 
 
-def wait(repo: str, sha: str, branch: str) -> int:
+def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int:
     start = _now()
     run_id: int | None = None
     rerun_attempt: int | None = None
     while True:
         elapsed = _now() - start
+        out_of_time = deadline is not None and _wall() >= deadline
         if run_id is None:
-            if elapsed >= FIND_SECONDS:
-                print(f"::error title=Accepted snapshot CI::no ci.yml run of {sha} on {branch} appeared; "
-                      + revert_hint(sha))
+            if elapsed >= FIND_SECONDS or out_of_time:
+                print(f"::error title=Accepted snapshot CI::no ci.yml run of {sha} on {branch} appeared"
+                      f"{' before the refresh job ran out of time' if out_of_time else ''}; " + revert_hint(sha))
                 return 1
             run = find_run(repo, branch, sha)
         else:
-            if elapsed >= TIMEOUT_SECONDS:
+            if elapsed >= TIMEOUT_SECONDS or out_of_time:
+                limit = "the refresh job's time limit" if out_of_time else f"{TIMEOUT_SECONDS / 60:g} minutes"
                 print(f"::error title=Accepted snapshot CI::ci run {run_id} of {sha} did not finish in "
-                      f"{TIMEOUT_SECONDS / 60:g} minutes; cancelling it. " + revert_hint(sha))
+                      f"{limit}; cancelling it. " + revert_hint(sha))
                 _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
                 return 1
             run = view_run(repo, run_id)
@@ -159,8 +168,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--branch", required=True)
+    parser.add_argument("--deadline", type=float, default=None,
+                        help="epoch seconds by which to stop waiting, cancelling the run")
     args = parser.parse_args(argv)
-    return wait(args.repo, args.sha, args.branch)
+    return wait(args.repo, args.sha, args.branch, args.deadline)
 
 
 if __name__ == "__main__":

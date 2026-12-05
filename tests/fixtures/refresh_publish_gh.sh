@@ -37,9 +37,48 @@ while [ "$#" -gt 0 ]; do
 done
 
 # A later merge lands at a given poll of the first CI run (`poll_move`).
+# The answer to poll $1 of the current dispatch for the jq FILTER $2 over the
+# scenario's `polls`, as `jq -c --argjson index ... "$3"` computes it. From
+# the sequence's last entry on, every poll answers the same, so that answer
+# is computed once per dispatch and filter and then read back: a long wait
+# (480 polls) spends its time in the step, not in this double's jq.
+poll_answer() {
+  local poll=$1 key=$2 program=$3 total='' dispatch=0 cache='' cached_key='' cached=''
+  if [ -f "${TMPDIR}/poll-total" ]; then IFS= read -r total < "${TMPDIR}/poll-total" || true; fi
+  if [ -f "${TMPDIR}/dispatch-count" ]; then IFS= read -r dispatch < "${TMPDIR}/dispatch-count" || true; fi
+  if [ -n "${total}" ] && [ "${poll}" -ge "${total}" ]; then
+    cache="${TMPDIR}/poll-answer-${dispatch}"
+  fi
+  if [ -n "${cache}" ] && [ -f "${cache}" ]; then
+    { IFS= read -r cached_key || true; IFS= read -r cached || true; } < "${cache}"
+    if [ "${cached_key}" = "${key}" ]; then
+      answer=${cached}
+      return 0
+    fi
+  fi
+  answer=$(jq -c --argjson index "$((poll - 1))" "${program}" "${scenario}")
+  if [ -n "${cache}" ]; then printf '%s\n%s\n' "${key}" "${answer}" > "${cache}"; fi
+}
+
+# Main's head on the fixture's origin: its loose ref, as the step's pushes
+# leave it, read without a git process; git only for a packed one.
+origin_main() {
+  local ref="${TMPDIR}/origin.git/refs/heads/main"
+  if [ -f "${ref}" ]; then
+    IFS= read -r main_sha < "${ref}"
+  else
+    main_sha=$("${REAL_GIT}" --git-dir="${TMPDIR}/origin.git" rev-parse refs/heads/main)
+  fi
+}
+
 poll_move() {
-  local at path peer dispatch=0
-  at=$(jq -r '.poll_move.poll // empty' "${scenario}")
+  local at='' path peer dispatch=0
+  # Read once per dispatch (below): a poll runs no jq it does not need.
+  if [ -f "${TMPDIR}/poll-move-at" ]; then
+    IFS= read -r at < "${TMPDIR}/poll-move-at" || true
+  else
+    at=$(jq -r '.poll_move.poll // empty' "${scenario}")
+  fi
   if [ -z "${at}" ] || [ "$1" != "${at}" ]; then return 0; fi
   if [ -f "${TMPDIR}/dispatch-count" ]; then read -r dispatch < "${TMPDIR}/dispatch-count"; fi
   if [ "${dispatch}" != 1 ]; then return 0; fi
@@ -75,6 +114,17 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
         "${scenario}.template" > "${scenario}.new"
       # Use cat rather than mv so the harness only needs the workflow's tools.
       cat "${scenario}.new" > "${scenario}"
+      # What every poll of this dispatch reads, read once.
+      jq -r '.poll_move.poll // empty' "${scenario}" > "${TMPDIR}/poll-move-at"
+      jq -r '.polls | length' "${scenario}" > "${TMPDIR}/poll-total"
+      # A dispatch that takes time (`dispatch_seconds`) moves the fake clock
+      # (refresh_publish_date.sh) on: the step's next poll comes that much later.
+      seconds=$(jq -r '.dispatch_seconds // 0' "${scenario}")
+      if [ "${seconds}" != 0 ]; then
+        offset=0
+        if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
+        printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+      fi
       move_sha=$(jq -r '.move_main.sha // empty' "${scenario}")
       if [ -n "${move_sha}" ]; then
         peer=$(jq -r .move_main.clone "${scenario}")
@@ -130,11 +180,11 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then
   poll_move "${poll}"
   # Apply the caller's actual jq expression, including its headSha selection.
   # Once the sequence ends, repeat its last answer (also covers all 180 polls).
-  answer=$(jq -c --argjson index "$((poll - 1))" \
-    ".polls[([\$index, (.polls | length) - 1] | min)] | ${filter}" "${scenario}")
+  poll_answer "${poll}" "list ${filter}" \
+    ".polls[([\$index, (.polls | length) - 1] | min)] | ${filter}"
   main_sha=''
   if [ -n "${answer}" ]; then
-    main_sha=$("${REAL_GIT}" --git-dir="${TMPDIR}/origin.git" rev-parse refs/heads/main)
+    origin_main
   fi
   record_event poll "${poll}" "${answer}" "${main_sha}"
   printf '%s\n' "${answer}"
@@ -146,12 +196,14 @@ elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
-  answer=$(jq -c --argjson index "$((poll - 1))" --arg id "${third}" \
-    '.polls[([$index, (.polls | length) - 1] | min)] | map(select((.databaseId | tostring) == $id))[0] // empty' \
-    "${scenario}")
+  case "${third}" in
+    ''|*[!0-9]*) echo "Unexpected run id: ${third}" >&2; exit 1 ;;
+  esac
+  poll_answer "${poll}" "view ${third}" \
+    ".polls[([\$index, (.polls | length) - 1] | min)] | map(select((.databaseId | tostring) == \"${third}\"))[0] // empty"
   main_sha=''
   if [ -n "${answer}" ]; then
-    main_sha=$("${REAL_GIT}" --git-dir="${TMPDIR}/origin.git" rev-parse refs/heads/main)
+    origin_main
   fi
   record_event poll "${poll}" "${answer}" "${main_sha}"
   printf '%s\n' "${answer}"
