@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+import dns.exception
+import dns.resolver
 import httpx
 
 from trusted_router.config import Settings, parse_gateway_region_targets
@@ -36,6 +38,9 @@ RECEIPT_KEY_FETCH_TIMEOUT_SECONDS = 10.0
 RECEIPT_KEY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 RECEIPT_KEY_MAX_HISTORY_ENTRIES = 64
 RECEIPT_KEY_MAX_TARGETS = 128
+# quill-cloud-proxy's DNS reconciler publishes this prefix on the canonical name.
+MEMBERSHIP_PREFIX = "_gateway-vms."
+MEMBERSHIP_LOOKUP_SECONDS = 3.0
 
 
 @dataclass(frozen=True, order=True)
@@ -98,132 +103,105 @@ def regional_gateway_hosts(settings: Settings) -> list[str]:
     ]
 
 
-@dataclass(frozen=True)
-class RegionalAnswer:
-    """One per-region name's IPv4 addresses, and whether they are its own.
+def gateway_membership_name(canonical_host: str) -> str:
+    """The name quill-cloud-proxy's DNS reconciler publishes the attested gateways under.
 
-    ``own_record`` is false when the resolver names another host as the
-    canonical name (AI_CANONNAME): the name is an alias. A region that has not
-    been promoted yet keeps its name as a CNAME to the canonical API name, so
-    it resolves to whatever that name holds, the balancer's address included.
-    glibc, the control plane's resolver, always reports the canonical name. An
-    answer without one is taken as the name's own: a cold region cannot then
-    be told from a promoted one, and the collector errs toward today's targets.
+    An A record beside the canonical name (_gateway-vms.api.trustedrouter.com
+    for api.trustedrouter.com), holding exactly the instances the canonical
+    name would get with the gateway load balancer `off`: attested in the
+    reconciler's last pass, in a region that gets canonical traffic, and not
+    leaving their group. It never holds the balancer's address, and it keeps
+    its last-good value below the reconciler's floor, as the canonical name
+    does (docs/design/gateway-load-balancer.md, "Receipt keys").
     """
 
-    host: str
-    addresses: frozenset[str]
-    own_record: bool
-    failed: bool
+    return MEMBERSHIP_PREFIX + canonical_host.rstrip(".")
 
 
-def _same_host(left: str, right: str) -> bool:
-    return left.rstrip(".").casefold() == right.rstrip(".").casefold()
+def _membership_addresses(canonical_host: str) -> list[str] | None:
+    """The membership record's IPv4 addresses, or None when it cannot be read.
 
+    A name that does not exist, an empty answer, a timeout, a resolver failure
+    or an address that is not IPv4 are all None: the run then cannot know
+    which gateways it should have read, and reports itself incomplete.
+    """
 
-def _regional_answer(canonical_host: str, host: str) -> RegionalAnswer:
+    name = gateway_membership_name(canonical_host)
     try:
-        answers = socket.getaddrinfo(
-            host,
-            443,
-            family=socket.AF_INET,
-            type=socket.SOCK_STREAM,
-            flags=socket.AI_CANONNAME,
+        # Absolute name and no search list: one query for this name only.
+        answer = dns.resolver.resolve(
+            name + ".", "A", lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False
         )
-    except OSError as exc:
+        addresses = {str(ipaddress.IPv4Address(record.to_text())) for record in answer}
+    except (dns.exception.DNSException, OSError, ValueError) as exc:
         logger.warning(
-            "receipt_key_dns_failed host=%s endpoint=%s error=%s",
-            canonical_host,
-            host,
-            exc,
+            "receipt_key_membership_unreadable name=%s error=%s", name, type(exc).__name__
         )
-        return RegionalAnswer(host, frozenset(), own_record=False, failed=True)
-    canonname = next((answer[3] for answer in answers if answer[3]), "")
-    return RegionalAnswer(
-        host,
-        frozenset(str(answer[4][0]) for answer in answers),
-        own_record=not canonname or _same_host(canonname, host),
-        failed=False,
-    )
-
-
-def canonical_name_is_the_balancers(canonical: set[str], vm_records: list[set[str]]) -> bool:
-    """Whether the canonical name is one address that no region's own record lists.
-
-    That is the gateway load balancer's setting `only`: the canonical name
-    holds the balancer's address alone, and a run through it reaches one VM.
-    Under `off` and `mixed` the canonical name holds VM addresses, and the
-    collector's targets must stay exactly what they were. Two conditions keep
-    them so, either of which is enough:
-
-    - The canonical name holds two or more addresses. The reconciler never
-      shrinks it below two VMs, and `mixed` adds the balancer's beside them.
-    - Its one address is a VM that its region's own A record lists.
-
-    ``vm_records`` are the address sets of the per-region names that resolved
-    to records of their own (RegionalAnswer.own_record). A cold region's
-    CNAME is left out of them: it resolves to the canonical name's addresses,
-    the balancer's included.
-    """
-
-    if len(canonical) != 1:
-        return False
-    return all(canonical.isdisjoint(addresses) for addresses in vm_records)
+        return None
+    if not addresses:
+        logger.warning("receipt_key_membership_unreadable name=%s error=empty", name)
+        return None
+    return sorted(addresses)
 
 
 @dataclass(frozen=True)
 class ReceiptKeyDiscovery:
-    """One run's targets, and the per-region names it needed and could not resolve."""
+    """One run's targets, and what the run needed and could not get.
+
+    Each entry of ``incomplete`` is a (name, reason) pair that the collection
+    counts as an error, so the run reports itself incomplete (503) and
+    records no heartbeat.
+    """
 
     targets: list[ReceiptKeyTarget]
-    unresolved: tuple[str, ...] = ()
+    incomplete: tuple[tuple[str, str], ...] = ()
 
 
 def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
-    """Resolve the gateway endpoints into one target per A record.
+    """Resolve the gateways into one target per address.
 
-    The canonical name and every configured region target, as always. The GCP
-    per-region names are added when the canonical name is the gateway load
-    balancer's one address (canonical_name_is_the_balancers). Their targets
-    carry the canonical name as SNI and Host, as a canonical target does, so
-    an address both resolve to is one target. The balancer's address stays a
-    target: the key it returns is one VM's, reached twice, and one document in
-    the log, whose identity is (kid, att_sha256).
+    On GCP the gateways are the addresses of the membership record
+    (gateway_membership_name), each a target with the canonical name as SNI
+    and Host. The canonical name itself is not read: under the gateway load
+    balancer's setting `only` it is the balancer's address alone, through
+    which a run would reach one gateway, and in every setting the membership
+    holds every gateway it holds by its own address. The per-region names are
+    not read either: they can list a gateway that is no longer a member, or
+    miss one that is. A membership record that cannot be read makes the run
+    incomplete.
 
-    While the per-region names are in use, a name that does not resolve is a
-    region whose VMs this run misses: it is returned as unresolved, and the
-    collection counts it as an error. Otherwise a failed lookup is a warning,
-    as it always was.
+    A standalone deployment (TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false, as
+    for the per-region names) has no reconciler and no membership record:
+    its targets are the canonical name's A records, as always.
+
+    Every configured region target is added in both cases, as always.
     """
 
     canonical_host = urlsplit(settings.api_base_url).hostname
     if not canonical_host:
         raise ValueError("TR_API_BASE_URL has no hostname")
-    canonical = _resolve(canonical_host, canonical_host)
-    targets: set[ReceiptKeyTarget] = {
-        ReceiptKeyTarget(host=canonical_host, connect_ip=address) for address in canonical
-    }
+    targets: set[ReceiptKeyTarget] = set()
+    incomplete: list[tuple[str, str]] = []
+    if settings.synthetic_regional_probes_enabled:
+        members = _membership_addresses(canonical_host)
+        if members is None:
+            incomplete.append((
+                gateway_membership_name(canonical_host),
+                "the gateway membership record could not be read",
+            ))
+        else:
+            targets.update(
+                ReceiptKeyTarget(host=canonical_host, connect_ip=address) for address in members
+            )
+    else:
+        targets.update(
+            ReceiptKeyTarget(host=canonical_host, connect_ip=address)
+            for address in _resolve(canonical_host, canonical_host)
+        )
     for entry in parse_gateway_region_targets(settings.synthetic_gateway_region_targets):
         public_host = entry.public_host or canonical_host
         for address in _resolve(public_host, entry.connect_host):
             targets.add(ReceiptKeyTarget(host=public_host, connect_ip=address))
-
-    regional = [
-        _regional_answer(canonical_host, regional_host)
-        for regional_host in regional_gateway_hosts(settings)
-    ]
-    unresolved: tuple[str, ...] = ()
-    vm_records = [set(answer.addresses) for answer in regional if answer.own_record]
-    if canonical_name_is_the_balancers(set(canonical), vm_records):
-        logger.info(
-            "receipt_key_regional_names_added host=%s names=%d",
-            canonical_host,
-            len(regional),
-        )
-        for answer in regional:
-            for address in answer.addresses:
-                targets.add(ReceiptKeyTarget(host=canonical_host, connect_ip=address))
-        unresolved = tuple(answer.host for answer in regional if answer.failed)
     ordered = sorted(targets)
     if len(ordered) > RECEIPT_KEY_MAX_TARGETS:
         logger.error(
@@ -231,7 +209,7 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
             len(ordered),
             RECEIPT_KEY_MAX_TARGETS,
         )
-    return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], unresolved)
+    return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], tuple(incomplete))
 
 
 def discover_receipt_key_targets(settings: Settings) -> list[ReceiptKeyTarget]:
@@ -446,14 +424,12 @@ def collect_receipt_keys(
         "skipped": 0,
         "errors": 0,
     }
-    for regional_host in discovery.unresolved:
-        # The canonical name is the balancer's: this region's VMs are not
-        # reached in this run, so the run is incomplete.
+    for name, reason in discovery.incomplete:
         result["errors"] += 1
         logger.warning(
-            "receipt_key_collection_failed host=%s ip=none error=the per-region "
-            "name did not resolve while the canonical name is the balancer's",
-            regional_host,
+            "receipt_key_collection_failed host=%s ip=none error=%s",
+            name,
+            reason,
         )
     plane = urlsplit(settings.api_base_url).hostname or settings.trusted_domain
     for target in targets:

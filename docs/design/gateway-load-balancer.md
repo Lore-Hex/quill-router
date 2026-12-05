@@ -654,46 +654,43 @@ is a reviewed change:
   complete while the canonical name resolves to the balancer.
 
 - **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
-  in the change that carries this revision). The control plane's collector
-  resolved the canonical name and fetched one receipt key per address, so
-  with the balancer's address alone it would have seen one VM per run. It now
-  also resolves the four per-region names (`api-<region>.quillrouter.com`),
-  which hold their region's attested VMs in every setting, and adds their
-  addresses only when the canonical name is one address that no region's own
-  A record lists: the balancer's, under `only`. Under `off` and `mixed` the
-  targets stay exactly what they were. The canonical name holds two or more
-  addresses there (the reconciler's floor keeps two VMs, and `mixed` adds the
-  balancer beside them), and a single address that is a VM is listed by its
-  region's record. So nothing a regional name alone lists is added while the
-  canonical name holds VMs: not a drained region's replacements, nor the
-  last-good VMs of regions an incident has taken out of the canonical name.
-  The one state that would add them is a canonical name of a single VM that
-  its region's record does not list yet, which the floor does not publish.
+  in the change that carries this revision, with Lore-Hex/quill-cloud-proxy#1019).
+  The control plane's collector resolved the canonical name and fetched one
+  receipt key per address, so with the balancer's address alone it would
+  have seen one VM per run. It now reads the gateways from a record the DNS
+  reconciler publishes for that purpose: `_gateway-vms.api.trustedrouter.com`
+  (and the same beside the mirror), an A record holding exactly the
+  instances the canonical name would get with `off`, attested in the
+  reconciler's last pass, in a region that gets canonical traffic, and not
+  leaving their group. It is written in every setting, just before the
+  canonical record, and never holds the balancer's address. Below the floor
+  it keeps its last-good value, as the canonical name does.
 
-  A cold region's name is a CNAME to the canonical name, and under `only` it
-  resolves to the balancer's address too. The collector tells it from a
-  promoted region directly: it asks the resolver for the canonical name of
-  each answer (`AI_CANONNAME`), and an answer under another name is an
-  alias, not a region's own record. glibc, the control plane's resolver,
-  always reports it; an answer without one is taken as the region's own,
-  which errs toward today's targets.
+  Every address it lists is a target, with the canonical name as server name
+  and `Host`, as before, and a run is complete when every one was read. The
+  canonical name is no longer read, nor are the per-region names: they can
+  list a VM that is no longer a member (a cold alias cached from `off`, a
+  region's last-good record), miss one that is (a promoted region's cached
+  alias, a VM whose regional certificate is not ready), and keep a region
+  that stopped qualifying on its last-good record indefinitely. Membership
+  comes from the reconciler's current pass instead, and a VM it excludes
+  leaves the record on the next pass, within the record's 60 s lifetime.
 
-  Under `only`, every address the regional names list becomes a target, with
-  the canonical name as server name and `Host`, as before. The balancer's
-  address stays a target, as it is today under `mixed`; the key it returns is
-  one VM's, reached twice, and one document in the log. Each target fails
-  closed as before. A regional name that does not resolve is an error while
-  the regional names are in use (under `only`, that region's VMs are missed,
-  so the run reports itself incomplete and records no heartbeat); otherwise
-  it is a warning, as a failed lookup always was.
+  A record that cannot be read (it does not exist, a negative answer is
+  cached, the lookup fails, it is empty) makes the run incomplete (503, no
+  heartbeat): the run cannot know which VMs it missed. A standalone
+  deployment without the reconciler (`TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false`)
+  reads the canonical name's A records, as before. The record is written by
+  the reconciler change above, which has to be live before this collector:
+  merged, the reconciler job redeployed, and the record resolving.
 
-  One consequence under `only` to watch: during a rollout a region's name
-  can still list a VM its group has just deleted, until the reconciler's
-  next pass, and a run in that window reports the collection incomplete
-  (503, no heartbeat). One such run is not a page; two in a row leave the
+  One consequence to watch: a VM the record lists that is deleted before the
+  reconciler's next pass (within its two minutes and the record's lifetime)
+  makes a run incomplete. One such run is not a page; two in a row leave the
   collector's heartbeat stale past its 11 minutes, and the remediator pages.
-  Today the canonical name drops a drained region before its VMs are
-  deleted, so this does not happen under `off`.
+  The canonical name has the same window today. A reconciler rolled back to
+  a release from before the record leaves it frozen; the reconciler's
+  runbook says to delete it then, so that runs fail loudly.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name

@@ -728,6 +728,21 @@ The collector verifies every key before append (kid derivation, commitment
 set membership, GCP attestation chain); a kid observed with a different key
 logs `ALERT receipt_key_kid_collision` and never replaces the stored key.
 
+On GCP the collector reads the gateways from
+`_gateway-vms.api.trustedrouter.com`, the attested membership quill-cloud-proxy's
+DNS reconciler publishes beside the canonical name in every balancer setting
+([design](design/gateway-load-balancer.md), step 4, "Receipt keys"). A run
+that logs `receipt_key_membership_unreadable` could not read it and answers
+503. Check it with `dig +short _gateway-vms.api.trustedrouter.com A | wc -l`
+(the instance count; no need to paste the addresses). If it is missing, the
+reconciler is not writing it: look at the reconciler job's
+`reconcile: membership` lines (quill-cloud-proxy
+`docs/runbooks/gateway-balancer.md`, "The membership record"). A resolver that
+cached its absence keeps failing runs until the zone's negative-answer
+lifetime ends. A run whose only errors are members that refuse connections
+during a rollout is the window that runbook describes, and clears with the
+reconciler's next pass.
+
 ## <a id="azure-deploy"></a>Deploying the Azure control plane
 
 The Azure control plane is the Container App `tr-azure-vnet` in resource group
