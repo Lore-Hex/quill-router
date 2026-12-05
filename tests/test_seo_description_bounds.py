@@ -1,0 +1,710 @@
+"""Search snippets built from catalog data stay in the sitemap's range for any data.
+
+The 2026-12-05 hourly price refresh repriced BytePlus, so the provider page's
+snippet, which quotes the first priced catalog row, fell to 112 characters. The
+sitemap hygiene test (120 to 160 characters) failed the snapshot, provider
+quarantine froze BytePlus prices and the refresh lost an hour. A cosmetic string
+must never block a price publish, so every builder that puts catalog or refresh
+data in a description goes through `fit_seo_description`, and these tests drive
+each one with adversarial values instead of today's catalog.
+"""
+
+from __future__ import annotations
+
+import re
+import string
+from collections.abc import Callable
+from itertools import product
+from pathlib import Path
+
+import pytest
+from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
+from hypothesis import given
+from hypothesis import settings as hypothesis_settings
+from hypothesis import strategies as st
+
+from tests.fixture_routes import bypass_catalog_caches
+from tests.rerank_manifest_fixtures import install_public_rerank_models
+from tests.test_sitemap_seo_hygiene import _SeoParser
+from trusted_router import dashboard
+from trusted_router.catalog import MODELS, Model, is_publicly_listed
+from trusted_router.fortanix_launch import LaunchOfferFacts
+from trusted_router.seo_meta import (
+    SEO_DESCRIPTION_MAX_LENGTH,
+    SEO_DESCRIPTION_MIN_LENGTH,
+    SEO_TITLE_MAX_LENGTH,
+    fit_seo_description,
+    seo_title,
+    truncate_seo_text,
+)
+
+LOW, HIGH = SEO_DESCRIPTION_MIN_LENGTH, SEO_DESCRIPTION_MAX_LENGTH
+SLACK = HIGH - LOW
+
+SPACED_80 = "Extraordinarily Long Experimental Mixture of Experts Instruct Preview Model 2026"
+assert len(SPACED_80) == 80
+NAMES = (
+    "",
+    "X",
+    "GLM 5.3",
+    "DeepSeek V4.1 Flash 1017 Ultra-fast on Fireworks",
+    SPACED_80,
+    "A" * 80,  # one 80-character token: no word boundary to cut on
+)
+# Names a real catalog row could carry: the snippet must read whole for these.
+NORMAL_NAMES = ("X", "glm-5-4", "dola-seed-2-1-turbo", "DeepSeek V4.1 Flash 1017 Ultra-fast on Fireworks")
+PRICES = ("$0/1M", "$1.477/1M", "$0.5275/1M to $2.6375/1M", "$123,456.789/1M to $987,654.321/1M")
+NORMAL_PRICES = PRICES[:3]
+
+_catalog_text = st.text(alphabet=string.ascii_letters + string.digits + " -./$,:()&'", max_size=120)
+_property = hypothesis_settings(max_examples=150, deadline=None)
+
+
+def assert_in_range(text: str) -> None:
+    assert LOW <= len(text) <= HIGH, (len(text), text)
+
+
+def assert_whole(text: str) -> None:
+    """In range, a finished sentence, and never cut with "..."."""
+    assert_in_range(text)
+    assert text.endswith(".") and not text.endswith("..."), text
+
+
+def test_bounds_match_the_sitemap_hygiene_rule() -> None:
+    assert (LOW, HIGH, SEO_TITLE_MAX_LENGTH) == (120, 160, 60)
+
+
+# --- the helper ----------------------------------------------------------------
+
+IN_RANGE_CORE = (
+    "Compare every TrustedRouter route for Hermes 4 405B, including token pricing, "
+    "context limits, privacy policy, and its regional availability."
+)
+assert LOW <= len(IN_RANGE_CORE) <= HIGH
+
+
+def test_fit_returns_the_first_phrasing_in_range_unchanged() -> None:
+    assert fit_seo_description(IN_RANGE_CORE, "Never appended.") == IN_RANGE_CORE
+    too_long = IN_RANGE_CORE + " " + IN_RANGE_CORE
+    assert fit_seo_description((too_long, IN_RANGE_CORE, "Short.")) == IN_RANGE_CORE
+    # Whitespace from multi-line literals is normalized, as the template does.
+    assert fit_seo_description(IN_RANGE_CORE.replace(" ", "  \n")) == IN_RANGE_CORE
+
+
+def test_fit_appends_tails_in_order_only_while_short() -> None:
+    core = "BytePlus ModelArk pricing: glm-5-4 costs $1.477/1M input and $4.642/1M output tokens."
+    tails = ("Compare model rates below.", "Each row links to its model page.", "Never needed.")
+    assert fit_seo_description(core, *tails) == f"{core} {tails[0]} {tails[1]}"
+
+
+def test_fit_skips_a_tail_that_would_overflow_and_uses_a_later_one() -> None:
+    core = (
+        "Review independent benchmark scores and TrustedRouter route measurements for "
+        "Claude Opus 4.8, with cited sources."
+    )
+    assert len(core) == 113
+    result = fit_seo_description(core, "This tail sentence is much too long to fit in the room left.", "It fits.")
+    assert result == f"{core} It fits."
+
+
+def test_fit_pads_the_longest_phrasing_that_fits_when_none_is_in_range() -> None:
+    middle = "This phrasing fits but is short of the minimum."
+    tails = ("The first tail is a sentence.", "The second tail is one too.", "The third tail is as well.")
+    result = fit_seo_description(("Word " * 40, middle, "Short."), *tails)
+    assert result == " ".join((middle, *tails))
+    assert_in_range(result)
+
+
+def test_fit_cuts_on_a_word_boundary_only_when_every_phrasing_is_too_long() -> None:
+    words = " ".join(f"word{index}" for index in range(60))
+    result = fit_seo_description((words + " extra", words))
+    assert_in_range(result)
+    assert result.endswith("...")
+    kept = result.removesuffix("...")
+    assert words.startswith(kept) and words[len(kept)] == " "
+
+
+def test_fit_cuts_inside_one_long_token_rather_than_fall_short() -> None:
+    assert_in_range(fit_seo_description("A" * 300))
+    assert_in_range(fit_seo_description("Short lead. " + "B" * 300))
+    # A tail longer than the slack that cannot fit is cut rather than dropped short.
+    assert_in_range(fit_seo_description("C" * 100, "D" * 90))
+
+
+def test_fit_needs_a_core_phrasing() -> None:
+    with pytest.raises(ValueError):
+        fit_seo_description(())
+
+
+def test_truncate_min_length_cuts_inside_a_word_only_when_needed() -> None:
+    text = "Short " + "B" * 200
+    assert truncate_seo_text(text, HIGH) == "Short..."  # unchanged default
+    assert_in_range(truncate_seo_text(text, HIGH, min_length=LOW))
+    sentence = " ".join(["word"] * 60)
+    assert truncate_seo_text(sentence, HIGH, min_length=LOW) == truncate_seo_text(sentence, HIGH)
+
+
+_words = st.lists(st.text(alphabet="abcdefghij", min_size=1, max_size=14), max_size=30).map(" ".join)
+_short_tail = st.text(alphabet="abcdefghij ", min_size=1, max_size=SLACK - 1).map(
+    lambda text: (" ".join(text.split()) or "x") + "."
+)
+
+
+@_property
+@given(core=_words, tails=st.lists(_short_tail, max_size=8))
+def test_fit_holds_the_bound_whenever_callers_follow_its_rules(core: str, tails: list[str]) -> None:
+    # The caller rules: every tail fits the slack, and core plus tails reach the minimum.
+    filler = (f"Another accurate tail sentence {index}." for index in range(LOW))
+    while len(" ".join(part for part in (" ".join(core.split()), *tails) if part)) < LOW:
+        tails.append(next(filler))
+    result = fit_seo_description(core, *tails)
+    assert_in_range(result)
+    if len(" ".join(core.split())) <= HIGH:
+        assert not result.endswith("...")
+
+
+# --- provider pages: /providers/{slug} and /providers/{slug}/performance --------
+
+
+@pytest.mark.parametrize("provider_name", ["BytePlus ModelArk", "B", "", SPACED_80])
+@pytest.mark.parametrize("model_name", NAMES)
+def test_byteplus_pricing_snippet_is_in_range_for_any_row(provider_name: str, model_name: str) -> None:
+    for prompt, completion in product(PRICES, PRICES):
+        row = {"name": model_name, "prompt_price": prompt, "completion_price": completion}
+        assert_in_range(dashboard._provider_description(provider_name, row))
+
+
+@pytest.mark.parametrize("model_name", NORMAL_NAMES)
+def test_byteplus_pricing_snippet_reads_whole_and_quotes_the_row(model_name: str) -> None:
+    for prompt, completion in product(NORMAL_PRICES, NORMAL_PRICES):
+        row = {"name": model_name, "prompt_price": prompt, "completion_price": completion}
+        text = dashboard._provider_description("BytePlus ModelArk", row)
+        assert_whole(text)
+        assert text.startswith(
+            f"BytePlus ModelArk pricing: {model_name} costs {prompt} input and {completion} output tokens."
+        )
+
+
+def test_byteplus_snippet_for_the_2026_12_05_refresh_row() -> None:
+    row = {"name": "glm-5-4", "prompt_price": "$1.477/1M", "completion_price": "$4.642/1M"}
+    legacy = (
+        "BytePlus ModelArk pricing: glm-5-4 costs $1.477/1M input and $4.642/1M output tokens. "
+        "Compare model rates below."
+    )
+    assert len(legacy) == 112  # what the snapshot rendered
+    assert dashboard._provider_description("BytePlus ModelArk", row) == (
+        f"{legacy} Each row links to its model page."
+    )
+
+
+@_property
+@given(provider_name=_catalog_text, model_name=_catalog_text, prompt=_catalog_text, completion=_catalog_text)
+def test_byteplus_pricing_snippet_property(provider_name: str, model_name: str, prompt: str, completion: str) -> None:
+    row = {"name": model_name, "prompt_price": prompt, "completion_price": completion}
+    assert_in_range(dashboard._provider_description(provider_name, row))
+
+
+def test_provider_snippets_are_in_range_for_any_name_length() -> None:
+    for length in range(201):
+        name = " ".join(["Provider"] * 30)[:length].strip()
+        for text in (dashboard._provider_description(name, None), dashboard._provider_performance_description(name)):
+            assert_in_range(text)
+            if len(name) <= 80:
+                assert_whole(text)
+                assert name in text
+
+
+def test_provider_snippets_keep_todays_copy_for_short_names() -> None:
+    assert dashboard._provider_description("Groq", None) == (
+        "Explore Groq models on TrustedRouter with current routes, token pricing, policy sources, "
+        "privacy posture, regional availability, and API support."
+    )
+    assert dashboard._provider_performance_description("Groq") == (
+        "Review measured TTFT, effective throughput, uptime, and sampled model routes for Groq on "
+        "TrustedRouter using metadata-only production probes."
+    )
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_provider_snippets_hold_for_adversarial_names(name: str) -> None:
+    assert_in_range(dashboard._provider_description(name, None))
+    assert_in_range(dashboard._provider_performance_description(name))
+    assert_in_range(dashboard._provider_description(name, {}))  # no priced row
+
+
+# --- model pages --------------------------------------------------------------------
+
+
+def test_model_detail_snippet_is_in_range_for_any_name_length() -> None:
+    for length in range(201):
+        name = " ".join(["Model"] * 40)[:length].strip()
+        text = dashboard._model_detail_description(name)
+        assert_in_range(text)
+        if len(name) <= 80:
+            assert_whole(text)
+            assert text.startswith(f"Compare every TrustedRouter route for {name}")
+
+
+def _model(name: str, *, rerank: bool = False) -> Model:
+    return Model(id="test/adversarial", name=name, provider="test", context_length=0, supports_rerank=rerank)
+
+
+SCOPES = ("", "for prompts up to 200,000 tokens", "for prompts up to 1,000,000,000 tokens")
+
+
+@pytest.mark.parametrize("section", dashboard.MODEL_SEO_SECTIONS)
+@pytest.mark.parametrize("rerank", [False, True])
+def test_model_section_snippets_are_in_range_for_any_model(
+    monkeypatch: pytest.MonkeyPatch, section: str, rerank: bool,
+) -> None:
+    for scope, length in product(SCOPES, range(0, 141, 3)):
+        monkeypatch.setattr(dashboard, "_headline_prompt_scope", lambda model, endpoints, scope=scope: scope)
+        name = " ".join(["Model"] * 30)[:length].strip()
+        text = dashboard._model_section_description(_model(name, rerank=rerank), section)
+        assert_in_range(text)
+        if length <= 80:
+            assert_whole(text)
+            assert name in text
+        if scope and section == "pricing" and not rerank and length <= 60:
+            assert text.startswith(f"Headline prices apply {scope}.")
+    for name in NAMES:
+        assert_in_range(dashboard._model_section_description(_model(name, rerank=rerank), section))
+
+
+def _offer(name: str, provider_name: str, *, split_price: bool, lowest: bool) -> LaunchOfferFacts:
+    return LaunchOfferFacts(
+        model_id="fortanix/glm-5.3-flash",
+        model_name=name,
+        provider_name=provider_name,
+        input_microdollars=10_000,
+        output_microdollars=1_234_567_890 if split_price else 10_000,
+        others_input_microdollars=2_000_000_000 if lowest else None,
+        others_output_microdollars=2_000_000_000 if lowest else None,
+    )
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_launch_offer_snippet_and_title_are_in_range(name: str) -> None:
+    for provider_name, split_price, lowest in product(["Fortanix", "", SPACED_80], [False, True], [False, True]):
+        offer = _offer(name, provider_name, split_price=split_price, lowest=lowest)
+        assert offer.lowest is lowest
+        title, description = dashboard._launch_offer_title_description(offer)
+        assert_in_range(description)
+        assert 0 < len(seo_title(title)) <= SEO_TITLE_MAX_LENGTH
+
+
+def test_launch_offer_snippet_keeps_the_lowest_claim_whenever_it_fits() -> None:
+    # A provider name this long puts the wording without the claim in range too.
+    provider_name = "Fortanix Confidential AI Inference Hub"
+    _, without = dashboard._launch_offer_title_description(_offer("GLM", provider_name, split_price=False, lowest=False))
+    assert_whole(without)
+    _, description = dashboard._launch_offer_title_description(_offer("GLM", provider_name, split_price=False, lowest=True))
+    assert description == without.replace(
+        "in and out.", "in and out, the lowest GLM price on TrustedRouter.",
+    )
+    assert_whole(description)
+
+
+def test_launch_offer_snippet_without_the_lowest_claim_is_padded_whole() -> None:
+    _, description = dashboard._launch_offer_title_description(
+        _offer("GLM 5.3 Flash", "Fortanix", split_price=False, lowest=False)
+    )
+    assert description == (
+        "GLM 5.3 Flash on Fortanix: 1¢ per million tokens in and out. Zero data retention. "
+        "Ends Nov 27, 2026. See token pricing and context limits."
+    )
+
+
+# --- comparison pages -------------------------------------------------------------
+
+SUMMARIES = (
+    "",
+    "Each model is served by one provider.",
+    "Beta has more providers to fall back on.",
+    "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on "
+    "and the larger context window (1,048,576 vs 262,144 tokens). Beta has the shorter median "
+    "time to first token on its fastest sampled route.",
+    "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on, "
+    "the larger context window (1,048,576 vs 262,144 tokens) and the shorter median time to "
+    "first token on its fastest sampled route.",
+    "Z " * 200,
+)
+
+
+@pytest.mark.parametrize("summary", SUMMARIES)
+def test_comparison_snippet_is_in_range_for_any_pair(summary: str) -> None:
+    for left_name, right_name, both_timed in product(NAMES, ["Y", SPACED_80], [False, True]):
+        left = Model(id="test/left", name=left_name, provider="test", context_length=0)
+        right = Model(id="test/right", name=right_name, provider="test", context_length=0)
+        comparison = {"summary": summary, "both_timed": both_timed}
+        assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
+
+
+@pytest.mark.parametrize("pair", sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3])
+def test_featured_comparison_snippet_and_title_are_in_range(pair: tuple[str, str]) -> None:
+    for left_name, right_name, contexts, prices in product(
+        NAMES,
+        ["Y", SPACED_80],
+        [(0, 0), (8_192, 8_192), (1_048_576, 2_000)],
+        [(None, None), ("$0.23", "$2.80"), ("$123,456.78", "$0.0000001")],
+    ):
+        left = Model(id=pair[0], name=left_name, provider="test", context_length=contexts[0])
+        right = Model(id=pair[1], name=right_name, provider="test", context_length=contexts[1])
+        comparison = {"summary": "", "left_price": prices[0], "right_price": prices[1]}
+        assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
+        # The hygiene test's title rule: identity first; past 60 characters, nothing else.
+        title = dashboard._seo_comparison_title(left, right, comparison)
+        identity = " ".join(" vs ".join(dashboard._comparison_heading_names(left, right)).split())
+        assert title.startswith(identity)
+        assert len(title) <= SEO_TITLE_MAX_LENGTH or title == identity
+
+
+def test_comparison_snippets_read_whole_for_real_pair_shapes() -> None:
+    alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
+    beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
+
+    def snippet(summary: str, left: Model = alpha) -> str:
+        return dashboard._seo_comparison_description(left, beta, {"summary": summary})
+
+    for summary in SUMMARIES[:5]:
+        assert_whole(snippet(summary))
+    # The first sentence alone would fill the snippet with one name; both names
+    # take the place of its token counts.
+    first_sentence = SUMMARIES[3].split(" Beta has")[0]
+    assert_whole(first_sentence)
+    assert snippet(SUMMARIES[3]) == (
+        f"{first_sentence.replace(' (1,048,576 vs 262,144 tokens)', '')} Compare Alpha and Beta."
+    )
+    # Too long even alone: drop the token-count detail, keeping every claim, when
+    # the names are too long to add.
+    summary = (
+        "Z.AI GLM 5.3 Flash has the lower price per 1M input + 1M output tokens, more providers "
+        "to fall back on and the larger context window (1,048,576 vs 65,536 tokens)."
+    )
+    assert len(summary) > HIGH
+    long_alpha = Model(id="test/alpha", name="Alpha " * 15, provider="test", context_length=200_000)
+    assert snippet(summary, long_alpha) == summary.replace(" (1,048,576 vs 65,536 tokens)", "")
+    # With room for both names, they follow the same claims.
+    assert snippet(summary) == (
+        f"{summary.replace(' (1,048,576 vs 65,536 tokens)', '')} Compare Alpha and Beta."
+    )
+    # Four advantages: keep the first one whole rather than cut the list.
+    assert snippet(SUMMARIES[4]) == (
+        "Alpha has the lower price per 1M input + 1M output tokens. "
+        "Compare price, context, and privacy for Alpha and Beta. See them side by side below."
+    )
+
+
+CLAIMS_FOUR = (
+    "has the lower price per 1M input + 1M output tokens, more providers to fall back on, "
+    "the larger context window (1,048,576 vs 65,536 tokens) and the shorter median time to "
+    "first token on its fastest sampled route."
+)
+CLAIMS_THREE = (
+    "has the lower price per 1M input + 1M output tokens, more providers to fall back on "
+    "and the larger context window (1,048,576 vs 65,536 tokens)."
+)
+
+
+# Real catalog names whose parentheses are part of the name, not detail to drop.
+PARENTHESIZED_NAMES = (
+    "Kimi-K3.1-Pro (US)",
+    "Decision Models s1-fast (EU)",
+    "GLM 5.3 Flash (Fortanix)",
+    "DeepSeek v4.1 Flash (1017)",
+    "Aion-RP 1.0 (8B)",
+    "Decision Models s1-vision (GLOBAL)",
+)
+
+
+def _assert_names_whole(text: str, *names: str) -> None:
+    for name in names:
+        bare = name.rpartition(" (")[0]
+        assert bare not in text.replace(name, ""), (name, text)
+
+
+@pytest.mark.parametrize(
+    ("left_name", "right_name"), list(zip(PARENTHESIZED_NAMES, PARENTHESIZED_NAMES[::-1], strict=True)),
+)
+def test_comparison_snippet_keeps_parenthesized_model_names_in_every_wording(
+    left_name: str, right_name: str,
+) -> None:
+    left = Model(id="test/left", name=left_name, provider="test", context_length=1_048_576)
+    right = Model(id="test/right", name=right_name, provider="test", context_length=65_536)
+    for (left_total, right_total), (left_routes, right_routes), measured in product(
+        [(100, 200), (200, 100), (100, 100), (0, 100)],
+        [(3, 1), (1, 3), (2, 2), (1, 1), (0, 1)],
+        [(None, None), (100, 200), (200, 100), (100, 100)],
+    ):
+        summary = dashboard._comparison_summary(
+            left, right, left_total=left_total, right_total=right_total, left_routes=left_routes,
+            right_routes=right_routes, left_measured=measured[0], right_measured=measured[1],
+        )
+        text = dashboard._seo_comparison_description(
+            left, right, {"summary": summary, "both_timed": measured[0] is not None},
+        )
+        assert_whole(text)
+        _assert_names_whole(text, left_name, right_name)
+    # The first sentence with every claim keeps the parentheses whatever it drops.
+    for claims in (CLAIMS_FOUR, CLAIMS_THREE):
+        _assert_names_whole(
+            dashboard._seo_comparison_description(left, right, {"summary": f"{left_name} {claims}"}),
+            left_name, right_name,
+        )
+
+
+def test_comparison_snippet_wordings_drop_only_the_token_counts() -> None:
+    kimi = Model(id="test/left", name="Kimi-K3.1-Pro (US)", provider="test", context_length=1_048_576)
+    s1 = Model(id="test/right", name="Decision Models s1-fast (EU)", provider="test", context_length=65_536)
+    long_s1 = Model(id="test/right", name="Decision Models s1-fast (EU) " * 3, provider="test", context_length=65_536)
+
+    def snippet(claims: str, right: Model) -> str:
+        return dashboard._seo_comparison_description(kimi, right, {"summary": f"Kimi-K3.1-Pro (US) {claims}"})
+
+    first_claim = "Kimi-K3.1-Pro (US) has the lower price per 1M input + 1M output tokens."
+    # The first claim and both names.
+    assert snippet(CLAIMS_FOUR, s1) == f"{first_claim} Compare Kimi-K3.1-Pro (US) and Decision Models s1-fast (EU)."
+    # Names too long to add: every claim without the token counts, or the first claim.
+    assert snippet(CLAIMS_THREE, long_s1) == (
+        "Kimi-K3.1-Pro (US) has the lower price per 1M input + 1M output tokens, more providers to fall back on "
+        "and the larger context window."
+    )
+    assert snippet(CLAIMS_FOUR, long_s1) == (
+        f"{first_claim} Compare price, context, and privacy. See them side by side below."
+    )
+
+
+def test_comparison_snippet_names_both_models_whenever_they_fit() -> None:
+    alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
+    beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
+    for summary in SUMMARIES[:5]:
+        text = dashboard._seo_comparison_description(alpha, beta, {"summary": summary})
+        assert "Alpha" in text and "Beta" in text, text
+
+
+# --- core pages whose snippet quotes data --------------------------------------------
+
+
+@pytest.mark.parametrize("floor", ["", "1¢", "0.5¢", "12.5¢", "$1.23", "$123,456.78", "x" * 40, "y" * 200])
+def test_free_llm_api_snippet_is_in_range_for_any_floor(floor: str) -> None:
+    page = dashboard._free_llm_api_page(dashboard.PUBLIC_PAGES["free-llm-api"], floor)
+    assert_in_range(page.description)
+    if len(floor) <= 30:
+        assert_whole(page.description)
+    if floor and len(floor) <= 30:
+        assert f"models start at {floor} per million tokens" in page.description
+
+
+@pytest.mark.parametrize("period", ["", "May 2026", "September 2026", "Q" * 60])
+@pytest.mark.parametrize("count", ["0", "44", "1,234,567", "9" * 40])
+def test_benchmark_report_snippet_is_in_range(period: str, count: str) -> None:
+    view = {"period_label": period, "provider_count_label": count, "model_count_label": count}
+    text = dashboard._benchmark_report_description(view)
+    assert_in_range(text)
+    if len(period) <= 14 and len(count) <= 9:
+        assert_whole(text)
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_data_derived_titles_fit_the_title_budget(name: str) -> None:
+    for title in (
+        f"{name} Models, Pricing & Privacy | TrustedRouter",
+        f"{name} Speed, Uptime and Throughput | TrustedRouter",
+        f"{name} API, Pricing and Providers | TrustedRouter",
+        f"{name} Pricing | TrustedRouter",
+        f"{name} LLM Provider Benchmark Report | TrustedRouter",
+    ):
+        assert 0 < len(seo_title(title)) <= SEO_TITLE_MAX_LENGTH
+
+
+# --- the rendered BytePlus page --------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model_name", "prompt", "completion"),
+    [
+        ("glm-5-4", "$1.477/1M", "$4.642/1M"),  # the 2026-12-05 refresh row (112 characters before)
+        ("x", "$0/1M", "$0/1M"),
+        ("", "", ""),
+        (SPACED_80, "$0.5275/1M to $2.6375/1M", "$123,456.789/1M to $987,654.321/1M"),
+        ("A" * 80, "$1/1M", "$2/1M"),
+    ],
+)
+def test_rendered_byteplus_page_snippet_survives_any_priced_row(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, model_name: str, prompt: str, completion: str,
+) -> None:
+    real_rows = dashboard._provider_model_rows
+
+    def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
+        copies = [dict(row) for row in real_rows(provider_slug, test_mode=test_mode)]
+        priced = next(row for row in copies if row["min_prompt_microdollars"] is not None)
+        priced.update(name=model_name, prompt_price=prompt, completion_price=completion)
+        return copies
+
+    monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
+    response = client.get("/providers/byteplus")
+    assert response.status_code == 200
+    page = _SeoParser()
+    page.feed(response.text)
+    assert_in_range(page.description or "")
+
+
+# --- every tail states a fact its page shows -------------------------------------------
+#
+# A tail pads a short snippet with one more sentence about the page. Each test
+# below renders a page whose snippet carries tails, then checks the page for the
+# fact behind every tail its builder can add, so an untrue tail fails here.
+
+PageFacts = dict[str, Callable[[BeautifulSoup], object]]
+
+
+def _rendered(client: TestClient, path: str) -> tuple[str, BeautifulSoup]:
+    response = client.get(path)
+    assert response.status_code == 200, path
+    seo = _SeoParser()
+    seo.feed(response.text)
+    return seo.description or "", BeautifulSoup(response.text, "html.parser")
+
+
+def _assert_tails_are_facts(
+    description: str, soup: BeautifulSoup, tails: tuple[str, ...], facts: PageFacts, *, emitted: int,
+) -> None:
+    assert set(facts) == set(tails), "a new tail needs a fact check here"
+    assert_in_range(description)
+    # The page under test really carries the first `emitted` tails, in order.
+    assert description.endswith(" ".join(tails[:emitted])), description
+    for tail in tails:
+        assert facts[tail](soup), tail
+
+
+def _model_table_headers(soup: BeautifulSoup) -> list[str]:
+    return [cell.get_text(strip=True) for cell in soup.select(".model-catalog thead th")]
+
+
+def _model_table_rows_link_their_model_pages(soup: BeautifulSoup) -> bool:
+    rows = soup.select(".model-catalog tbody tr")
+    return bool(rows) and all(
+        row.select_one(f'a[href="/models/{str(row["id"]).removeprefix("model-")}"]') for row in rows
+    )
+
+
+PROVIDER_TAIL_FACTS: PageFacts = {
+    "Compare model rates below.": lambda soup: {"Input", "Output"} <= set(_model_table_headers(soup)),
+    "Each row links to its model page.": _model_table_rows_link_their_model_pages,
+    "The table lists context limits too.": lambda soup: "Context" in _model_table_headers(soup),
+    "Cached input rates are listed as well.": lambda soup: "Cached input" in _model_table_headers(soup),
+}
+
+
+@pytest.mark.parametrize(
+    ("row", "emitted"),
+    [
+        ({"name": "glm-5-4", "prompt_price": "$1.477/1M", "completion_price": "$4.642/1M"}, 2),
+        ({"name": "", "prompt_price": "", "completion_price": ""}, 3),
+    ],
+)
+def test_byteplus_snippet_tails_are_true_on_its_page(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, row: dict[str, str], emitted: int,
+) -> None:
+    real_rows = dashboard._provider_model_rows
+
+    def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
+        copies = [dict(item) for item in real_rows(provider_slug, test_mode=test_mode)]
+        next(item for item in copies if item["min_prompt_microdollars"] is not None).update(row)
+        return copies
+
+    monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
+    description, soup = _rendered(client, "/providers/byteplus")
+    # The fourth tail only pads a provider name much shorter than "BytePlus ModelArk".
+    _assert_tails_are_facts(
+        description, soup, dashboard._PROVIDER_PRICING_DESCRIPTION_TAILS, PROVIDER_TAIL_FACTS, emitted=emitted,
+    )
+
+
+def _closing_band_tries_both(soup: BeautifulSoup) -> bool:
+    band = soup.select_one(".compare-band h2")
+    return band is not None and re.fullmatch(r"Try .+ and .+ with one key\.", band.get_text(strip=True)) is not None
+
+
+COMPARISON_TAIL_FACTS: PageFacts = {
+    "See them side by side below.": lambda soup: (
+        soup.select_one("#compare-table-heading").get_text(strip=True) == "Side by side:"
+        and soup.select_one("table.compare-table")
+    ),
+    "Prices use each model's cheapest route.": lambda soup: (
+        "on the cheapest route" in soup.select_one(".compare-note").get_text()
+    ),
+    "Try both with one TrustedRouter key.": _closing_band_tries_both,
+    "Compare price, context, and privacy.": lambda soup: (
+        "Price adds one million input" in soup.select_one(".compare-note").get_text()
+        and soup.select_one("tr.compare-row-context")
+        and soup.select_one("tr.compare-row-privacy")
+    ),
+}
+
+
+def _comparison_path(*, featured: bool) -> str:
+    left, right = next(
+        (left, right) for left, right in dashboard._model_comparison_pairs()
+        if ((left.id, right.id) in dashboard._FEATURED_COMPARISON_PAIRS) is featured
+    )
+    return f"/compare/models/{left.id}/vs/{right.id}"
+
+
+def test_comparison_snippet_tails_are_true_on_its_page(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    # No summary and names too long to quote leave every tail in the snippet.
+    monkeypatch.setattr(dashboard, "_comparison_summary", lambda *args, **kwargs: "")
+    monkeypatch.setattr(dashboard, "_comparison_heading_names", lambda left, right: (SPACED_80, SPACED_80))
+    description, soup = _rendered(client, _comparison_path(featured=False))
+    assert description.startswith("Compare price")
+    tails = dashboard._COMPARISON_DESCRIPTION_TAILS
+    _assert_tails_are_facts(
+        description, soup, tails, {tail: COMPARISON_TAIL_FACTS[tail] for tail in tails}, emitted=len(tails),
+    )
+
+
+def test_featured_comparison_snippet_tails_are_true_on_its_page(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # One-letter names leave the facts and the hook short of the minimum.
+    monkeypatch.setattr(dashboard, "_comparison_heading_names", lambda left, right: ("A", "B"))
+    description, soup = _rendered(client, _comparison_path(featured=True))
+    tails = dashboard._FEATURED_COMPARISON_DESCRIPTION_TAILS
+    _assert_tails_are_facts(
+        description, soup, tails, {tail: COMPARISON_TAIL_FACTS[tail] for tail in tails}, emitted=1,
+    )
+
+
+def _muted_copy(soup: BeautifulSoup) -> str:
+    return " ".join(node.get_text(" ", strip=True) for node in soup.select(".muted-copy"))
+
+
+RERANK_TAIL_FACTS: PageFacts = {
+    "The query counts once per document.": lambda soup: "counting the query once per document" in _muted_copy(soup),
+    "Prices are in US dollars.": lambda soup: "Prices are USD per million input tokens" in _muted_copy(soup),
+    "Rerank is not yet on AWS or Azure.": lambda soup: (
+        "Rerank is not yet served on the AWS or Azure API hosts." in _muted_copy(soup)
+    ),
+    "See the docs for the request format.": lambda soup: soup.select_one('.muted-copy a[href="/docs#rerank"]'),
+}
+
+
+@pytest.mark.parametrize(
+    ("section", "tails", "emitted"),
+    [
+        ("pricing", dashboard._RERANK_PRICING_DESCRIPTION_TAILS, 2),
+        ("api", dashboard._RERANK_API_DESCRIPTION_TAILS, 1),
+    ],
+)
+def test_rerank_section_snippet_tails_are_true_on_its_page(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    section: str, tails: tuple[str, ...], emitted: int,
+) -> None:
+    bypass_catalog_caches(monkeypatch)
+    install_public_rerank_models(monkeypatch, tmp_path)
+    model = next(model for model in MODELS.values() if model.supports_rerank and is_publicly_listed(model))
+    description, soup = _rendered(client, f"/models/{model.id}/{section}")
+    _assert_tails_are_facts(
+        description, soup, tails, {tail: RERANK_TAIL_FACTS[tail] for tail in tails}, emitted=emitted,
+    )
