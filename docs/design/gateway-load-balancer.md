@@ -58,20 +58,23 @@ limits the fleet has outgrown:
   so a new connection that reaches another VM of the same region carries
   another key; and `routing_state.py` is held per control-plane process
   besides. The one-region arm's sessions very likely moved between that
-  region's VMs too (the run recorded the region, not the VM), and still hit
-  44 of 48: the upstream cache appears to follow the region, not our
-  machine. A later run should record a per-VM signal to confirm this.
+  region's VMs too, and still hit 44 of 48. So our working hypothesis is
+  that the upstream cache follows the region, not our machine. The run
+  recorded the region, not the VM, so this is not yet shown: a later run
+  should record a per-VM signal to confirm it. The counts above are from
+  one manual run, recorded here; no code reproduces them.
 
-  A balancer in `UTILIZATION` mode sends a client to its nearest region with
-  room and spills only past `max_utilization`, so under `only` a session
-  would stay in one region except during overflow and drains. Inside that
-  region it can still reach another VM on each new connection: the balancer
-  sets no session affinity, so the affinity key still changes, which the
-  one-region arm shows does not cost this cache. GEO DNS (quill-cloud-proxy
-  `docs/runbooks/geo-canonical-dns.md`) would give the same locality without
-  the proxy; the reconciler refuses the two together, so this is a choice
-  between them. `mixed` does not give this: only a small share of
-  connections takes the balancer.
+  A balancer in `UTILIZATION` mode prefers the client's nearest healthy
+  region that has capacity. It sends new connections elsewhere when that
+  region is unhealthy, drained, or past `max_utilization`, so under `only`
+  a session usually stays in one region, but nothing guarantees it. Inside
+  that region it can still reach another VM on each new connection: the
+  balancer sets no session affinity, so the affinity key still changes,
+  which the one-region arm suggests does not cost this cache. GEO DNS
+  (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
+  same locality without the proxy; the reconciler refuses the two together,
+  so this is a choice between them. `mixed` does not give this: only a
+  small share of connections takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -694,7 +697,7 @@ is a reviewed change:
   Who runs it and who pays: an operator, by hand, with the owner's OK for
   each run, using an API key of an internal test workspace, which is billed
   for it. Never a customer's key, and never in CI or on a schedule. A run of
-  this size costs about $5 to $10.
+  the fixed size below costs about $5 to $10 at Neon's list prices.
 
   The three arms run at the same time, from one client:
   1. The canonical name, `https://api.trustedrouter.com`, as DNS resolves
@@ -711,12 +714,15 @@ is a reviewed change:
      repository, nor into the written result.
 
   No tool in this repository runs the sessions. A short script would, for
-  each arm and each gap (10 s and 60 s), run at least 20 sessions of 5 or
-  more turns. Each session starts with its own prefix of over 4,096 tokens,
-  so sessions and arms cannot warm the cache for each other. Each turn is
-  its own `curl` process, so it opens a new connection. It posts
-  `"model": "google/gemini-4-neon"`, `"stream": false` and the session's
-  messages so far, and the script waits the gap before the next turn. A
+  each arm and each gap (10 s and 60 s), run exactly 20 sessions of 5
+  turns: 600 requests in all. Each session starts with its own prefix of
+  about 4,500 tokens, so sessions and arms cannot warm the cache for each
+  other. Each turn is its own `curl` process, so it opens a new connection.
+  It posts `"model": "google/gemini-4-neon"`, `"stream": false`,
+  `"max_tokens": 32` and the session's messages so far, and the script
+  waits the gap before the next turn. Set the cap: without it the gateway
+  keeps the provider's default output limit. Stop the run if its cost
+  passes $10. A
   balancer-arm turn, for example (the other arms leave out `--connect-to`,
   and the one-region arm uses its own name in the URL):
 
@@ -741,9 +747,13 @@ is a reviewed change:
   tokens over the sum of prompt tokens, across the warm turns. A session's
   first region is turn 1's.
 
-  The balancer passes when at least 95% of its turns stay in the session's
-  first region, and its cached share is within 5 percentage points of the
-  one-region arm's. If the region holds and the cached share still falls
+  The one-region arm is the positive control. If fewer than 70% of its
+  warm turns hit, at either gap, the run is inconclusive: the cache was not
+  working, so the run says nothing about the balancer. Otherwise the
+  balancer passes when at least 95% of its turns stay in the session's
+  first region, and its cached share is no more than 5 percentage points
+  below the one-region arm's (doing better than the control also passes).
+  If the region holds and the cached share still falls
   short, the region is not the cause: check that the balancer chose the
   one-region arm's region, then look at eviction or the provider's best
   effort.
