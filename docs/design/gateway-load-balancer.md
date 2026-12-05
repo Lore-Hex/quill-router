@@ -12,7 +12,8 @@ Lore-Hex/quill-cloud-proxy#1012 (merged 2026-12-05), a policy name never
 takes the balancer's address, because the balancer can send a connection
 to an instance the policy probe has not covered. Attestation through the
 balancer passes for all fifteen names (step 3, "Not verified"). `only` stays
-refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+refused by default: the workflow refuses it, and the reconciler refuses it
+unless an operator passes `--override-only-blockers`. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
 without the canonical name, and the backend service keeps no connection log.
@@ -34,9 +35,10 @@ limits the fleet has outgrown:
   cannot hand new connections to a region with room.
 - **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
   could only scale out, for the first reason.
-- **No locality.** Each new connection picks one of the canonical addresses
-  at random, so one client's requests land in a different region from one
-  connection to the next. An upstream implicit prompt cache can miss when a
+- **No locality.** The canonical name lists addresses in several regions,
+  and which one a new connection uses depends on the client's resolver,
+  address ordering and DNS cache. So one client's connections may land in
+  different regions. An upstream implicit prompt cache can miss when a
   session hops, if it is local to the calling region: Google's for Gemini,
   for one (google-ai-studio, where we cannot set a TTL or a cache key).
   Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
@@ -46,11 +48,13 @@ limits the fleet has outgrown:
   changed region. Through `api-us-west1.quillrouter.com`, 44 of 48 hit, with
   66-69% cached. In the canonical arm, a turn that stayed in the previous
   turn's region hit 16 of 18 times; a turn that changed region hit 10 of
-  30. The pinned sessions cost the caller 32% less. Region hopping is the
-  main cause of Neon cache misses here.
+  30. The pinned sessions cost the caller 32% less. In this run, region
+  hopping went with most of the Neon cache misses; that is a correlation
+  from one manual run, not a controlled test.
 
-  The gain is the provider's regional cache, not our sticky routing, which
-  does not hold a session even inside one region. `routes/internal/gateway.py`
+  Our working hypothesis is that the gain comes from the provider's
+  regional cache, not our sticky routing, which does not hold a session
+  even inside one region. `routes/internal/gateway.py`
   keys a session by the API key, the model, `authorization.region` and the
   request's `cache_affinity_key`. The gateway computes that key as an HMAC
   under a secret that each enclave process draws at random when it starts
@@ -73,8 +77,9 @@ limits the fleet has outgrown:
   which the one-region arm suggests does not cost this cache. GEO DNS
   (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
   same locality without the proxy; the reconciler refuses the two together,
-  so this is a choice between them. `mixed` does not give this: only a
-  small share of connections takes the balancer.
+  so this is a choice between them. `mixed` does not give this: the
+  balancer is one address among several, so only some connections take it,
+  and how many depends on clients' resolvers.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -750,13 +755,14 @@ is a reviewed change:
   The one-region arm is the positive control. If fewer than 70% of its
   warm turns hit, at either gap, the run is inconclusive: the cache was not
   working, so the run says nothing about the balancer. Otherwise the
-  balancer passes when at least 95% of its turns stay in the session's
-  first region, and its cached share is no more than 5 percentage points
-  below the one-region arm's (doing better than the control also passes).
-  If the region holds and the cached share still falls
-  short, the region is not the cause: check that the balancer chose the
-  one-region arm's region, then look at eviction or the provider's best
-  effort.
+  balancer passes only if, at each gap separately, at least 95% of its
+  turns stay in the session's first region, and its cached share is no
+  more than 5 percentage points below the one-region arm's at that gap
+  (doing better than the control also passes). Do not pool the gaps: a
+  good 10 s result can hide a bad 60 s one. If the region holds and the
+  cached share still falls short, region changes do not explain the
+  shortfall: check that the balancer chose the one-region arm's region,
+  then look at eviction or the provider's best effort.
 
   Three limits stay true whatever the result. The policy names
   (`api.confidential.*`, `api.trusted.*` and NYTE's confidential name)
