@@ -49,10 +49,22 @@ DIVERGENCES = frozenset({frontdoor.REJECTED, frontdoor.INVALID})
 @dataclass(frozen=True)
 class Forwarded:
     """What the route answers: the deadline of an accepted heartbeat, or the
-    reason of a rejection, or neither (retry, a 503)."""
+    reason of a rejection, or neither (retry, a 503).
+
+    owner_retry is set only when a front door answered `retry` to the send
+    and to its resend (answer.resent): the lease's owner did not take the
+    heartbeat (unreached, past its cutoff, its lease not yet adopted, or its
+    record not acknowledged within the owner wait). An owner refuses a
+    heartbeat whose content it cannot take as `rejected` or `stale` before
+    it can answer `retry`, so that answer is the owner's state, not this
+    request's content. A `retry` with no resend (a budget too short for
+    one, which a revision's own setting can cause) leaves it unset, as does
+    every other 503: no front door client, no answer in the budget, a basis
+    that failed, an unknown status."""
 
     deadline: datetime | None = None
     reason: str | None = None
+    owner_retry: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -172,4 +184,4 @@ def forward(
         logger.warning(
             "fastpath heartbeat %s authorization_id=%s seq=%d", answer.status, authorization.id, seq,
         )
-    return Forwarded(reason=reason)
+    return Forwarded(reason=reason, owner_retry=answer.status == frontdoor.RETRY and answer.resent)

@@ -302,8 +302,11 @@ count, actual capacity and ten-times-traffic safety. Do not raise caps without
 checking Spanner contention, pool/admission limits and the existing CPU budget.
 
 `assert_no_billing_5xx.sh` checks candidate revision request logs separately per
-region, after its grace period, for any gateway HTTP status >=500. Keep this
-gate unchanged. Once terminals centralize, non-Iowa regions see fewer terminal
+region, after its grace period, for any gateway HTTP status >=500. It sets
+aside only the designed 503s it pairs, by trace, with the app's marks: the
+four authorize marks, and a leased heartbeat the fast-path owner answered
+`retry` (`billing.heartbeat_owner_retry`). Do not loosen it further for
+centralization. Once terminals centralize, non-Iowa regions see fewer terminal
 calls; a clean regional gate can mean no traffic, not healthy terminal billing.
 Require successful terminal samples in Iowa and end-to-end enclave probes from
 each caller region. Check sample counts as well as zero errors; observe rollback

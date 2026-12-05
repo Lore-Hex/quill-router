@@ -793,6 +793,7 @@ def _heartbeat_gateway_sync(
             # prompt, takes the charge clamped to the cap, which is what its
             # reap would charge either way.
             running=min(int(result.running_micro), int(result.cap_micro)),
+            trace_id=_cloud_trace_id(request),
         )
     return {
         "accepted": True,
@@ -810,13 +811,15 @@ def _forward_leased_heartbeat(
     *,
     canonical_body: bytes,
     running: int,
+    trace_id: str = "-",
 ) -> int:
     """The owner's answer to a leased heartbeat today's transaction accepted:
     its deadline in epoch milliseconds, else today's rejection, else 503 with
     Retry-After as the heartbeat kill switch answers, which the enclave
     retries within its budget and then stops the stream. A front door's
     `retry` is sent once more within the same front door budget before it
-    is a 503 (FrontDoorClient.heartbeat)."""
+    is a 503 (FrontDoorClient.heartbeat); a 503 for a `retry` to both is
+    marked with _log_heartbeat_owner_retry under the request's trace_id."""
     from trusted_router.services import fastpath_heartbeat
 
     forwarded = fastpath_heartbeat.forward(
@@ -834,11 +837,42 @@ def _forward_leased_heartbeat(
         raise _heartbeat_rejection(forwarded.reason)
     # fastpath_heartbeat.forward logged why the owner did not answer; the
     # enclave retries this 503 within its budget. It is not a Sentry error.
+    if forwarded.owner_retry:
+        _log_heartbeat_owner_retry(authorization.id, seq=int(body.seq), trace_id=trace_id)
     raise expected_api_error(
         503,
         "Stage D heartbeat owner unavailable; retry",
         ErrorType.SERVICE_UNAVAILABLE,
         headers={"Retry-After": "1"},
+    )
+
+
+def _log_heartbeat_owner_retry(authorization_id: str, *, seq: int, trace_id: str = "-") -> None:
+    """The mark of the owner-retry heartbeat 503: a leased stream's heartbeat
+    that today's transaction accepted, and whose front door answered `retry`
+    to the send and to its resend (fastpath_heartbeat.Forwarded.owner_retry).
+    The lease's owner did not take it: unreached, past its cutoff, its lease
+    not yet adopted, or its record not acknowledged within the owner wait
+    (2026-12-05: a settle-log acknowledgement of about 1.3 s, past the resend
+    too, rolled a healthy control-plane revision back). That is the owner's
+    state, not the request's content: an owner refuses a heartbeat whose
+    content it cannot take as `rejected` or `stale`, a 409, before it can
+    answer `retry`. A `retry` with no resend is not marked. The enclave
+    retries the 503 with the same bytes, which the owner takes as a replay.
+
+    The answer is the route's 503 with Retry-After, unchanged, and the
+    request log records only status and URL, so this line is what tells it
+    from the heartbeat 503s a revision can cause itself (no front door
+    client, no front door answering in the budget, a budget too short for
+    the resend, a basis that failed, the kill switch): the billing 5xx
+    deploy gate pairs it with the request log by trace_id, and excuses at
+    most a few per rollout (scripts/deploy/billing_5xx_lease_headroom.py). Its prefix,
+    "INFO <logger> billing.heartbeat_owner_retry ", and "trace=<id>" are
+    read there, so a change to either is a change to the gate. It carries no
+    key, amount or model."""
+    logger.info(
+        "billing.heartbeat_owner_retry authorization_id=%s seq=%d trace=%s",
+        _log_value(authorization_id), seq, _log_value(trace_id),
     )
 
 
