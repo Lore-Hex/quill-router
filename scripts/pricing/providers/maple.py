@@ -19,9 +19,12 @@ from scripts.pricing.manifest import write_discovered_chat_manifest
 from trusted_router.provider_contracts import (
     MAPLE_ERGO_MODEL_ID,
     MAPLE_ERGO_NATIVE_ID,
+    MAPLE_INKLING_MODEL_ID,
+    MAPLE_INKLING_NATIVE_ID,
     MAPLE_MODEL_ID,
     MAPLE_NATIVE_ID,
     maple_gateway_regions,
+    maple_managed_endpoint,
 )
 from trusted_router.provider_manifest_policy import UNSERVED_ROUTE_HOLD_REASON
 
@@ -52,7 +55,7 @@ _CHAT_MODELS = {
     # stock Thinking Machines weights. Held like every row but the qualified
     # workload above.
     "inkling-2-small": ("thinkingmachines/inkling-2-small", "Inkling 2 Small"),
-    "inkling-2-small-uncensored": ("benthecarman/inkling-2-small-uncensored", "Inkling 2 Small Uncensored"),
+    MAPLE_INKLING_NATIVE_ID: (MAPLE_INKLING_MODEL_ID, "Inkling 2 Small Uncensored"),
 }
 UPSTREAM_ID_MAP = {canonical: native for native, (canonical, _) in _CHAT_MODELS.items()}
 # Release only after the matching measured gateway image passes every cloud.
@@ -269,7 +272,7 @@ def parse_catalog(html: str) -> dict[str, dict[str, Any]]:
             }
             # Vendor capabilities are not proof of TR's encrypted adapter or
             # downstream privacy. Advertise only the measured adapter's scope.
-            if native in {NATIVE_ID, MAPLE_ERGO_NATIVE_ID} and maple_gateway_regions(canonical):
+            if maple_managed_endpoint(canonical, native, "Credits") and maple_gateway_regions(canonical):
                 row["routable"] = canonical not in _PENDING_ENCLAVE_MODELS
                 row.pop("routable_reason")
                 if not row["routable"]:

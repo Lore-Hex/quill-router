@@ -95,8 +95,8 @@ FROZEN_GATEWAY = _load_frozen()
 
 # Independent reference: the measured gateway's table, verbatim, not the
 # control-plane implementation. A catalog refresh may not extend this ceiling.
-_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_b032fe23.go.txt").read_bytes()
-assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "c986052a349d0cce19d32df11483a7cdd1838ff463e2fe430643f3458a5bbc85"
+_GATEWAY_TABLE = (FROZEN.parent / "confidential_routes_9797ec38.go.txt").read_bytes()
+assert hashlib.sha256(_GATEWAY_TABLE).hexdigest() == "b310e3f34f24695576aaac82b51dda6f5515ea4aa14d8fb709ddacdf05bb41b2"
 _PRIVATE_IDENTITIES = {
     (provider, model, upstream, usage)
     for provider, model, upstream, byok in re.findall(
@@ -382,10 +382,9 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
 
             def reference_available(provider: str, model: str, region: str) -> bool:
                 if provider == "maple":
-                    if model == "amazon/ergo":
-                        # Managed Ergo (#3101): its own reviewed Maple front and
-                        # dedicated worker, qualified on the four GCP gateway
-                        # regions only; it never inherits DeepSeek's regions.
+                    if model in {"amazon/ergo", "benthecarman/inkling-2-small-uncensored"}:
+                        # These dedicated workers have GCP-only contracts
+                        # (#3101, #3176); neither inherits DeepSeek's fleets.
                         return body.region in {"us-central1", "us-east4", "us-west1", "europe-west4"}
                     return model == "dealignai/deepseek-v4.1-flash-1017-uncensored" and body.region in {
                         "us-central1", "us-east4", "us-west1", "europe-west4",
@@ -604,6 +603,20 @@ def test_lyber_ergo_requires_a_qualified_origin(monkeypatch, caplog, tmp_path, r
     case = {"model": "lyber/ergo-abliterated", "route_type": "chat.completions", "region": region,
             "provider": {"only": ["lyber"], "allow_fallbacks": False, "usage": "credits"}}
     assert _compare([case], "memory", monkeypatch, caplog) == {expected: 1}
+
+
+@pytest.mark.parametrize("backend", ["memory", "typed"])
+@pytest.mark.parametrize("region,expected", [
+    (None, 400), ("unknown-region", 400), ("eu-west-1", 400), ("australiaeast", 400),
+    ("us-central1", 200), ("us-east4", 200), ("us-west1", 200), ("europe-west4", 200),
+])
+def test_dedicated_inkling_origin_contract_is_byte_identical(backend, region, expected, monkeypatch, caplog, tmp_path):
+    model = "benthecarman/inkling-2-small-uncensored"
+    serve_committed_route(monkeypatch, tmp_path, f"{model}@maple/prepaid")
+    case = {"model": model, "route_type": "chat.completions", "region": region,
+            "provider": {"only": ["maple"], "allow_fallbacks": False, "usage": "credits",
+                         "min_privacy": "confidential", "data_collection": "deny"}}
+    assert _compare([case], backend, monkeypatch, caplog) == {expected: 1}
 
 
 def test_the_comparison_rejects_missing_native_origin_guard(monkeypatch, caplog, tmp_path) -> None:
