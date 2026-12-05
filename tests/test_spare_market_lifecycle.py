@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import dataclasses
+from decimal import Decimal
+from fractions import Fraction
 from itertools import product
 
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from trusted_router.spare_market import lifecycle
 from trusted_router.spare_market.lifecycle import (
     BOOK_STATUSES,
     MAX_OFFER_CONCURRENCY,
     MAX_ORDER_REQUESTS,
+    GrantStatus,
     LifecycleError,
+    OfferStatus,
+    OnDeadline,
     OrderState,
     OrderStatus,
     free_capacity,
+    is_whole,
 )
 
 
@@ -128,6 +135,76 @@ def test_no_work_finishes_or_comes_back_on_an_order_that_never_entered_the_book(
         getattr(OrderState.received(5), step)(1)
     with pytest.raises(LifecycleError, match="not allowed while the order is rejected"):
         getattr(OrderState.received(5).rejected(), step)(1)
+
+
+def test_a_filled_order_takes_no_more_fills() -> None:
+    """Refused for its status, before its quantities are looked at."""
+    with pytest.raises(LifecycleError, match="not allowed while the order is filled"):
+        working(5).filled(5).filled(1)
+
+
+@pytest.mark.parametrize(
+    ("status", "open_"),
+    [("filled", 0), ("rejected", 0), ("canceled", 0), ("new", 1), ("no_such_status", 0), (None, 0)],
+)
+def test_a_status_is_the_enum_member_not_its_name(status: object, open_: int) -> None:
+    """A row read from the database carries its status as text. Text equals
+    the member without being it, so it is refused, not half understood: each
+    of these would otherwise be accepted."""
+    with pytest.raises(LifecycleError, match="OrderStatus"):
+        OrderState(status, quantity=1, open=open_, granted=0, done=0)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("stand_in", [1.0, True])
+@pytest.mark.parametrize("place", ["quantity", "open", "granted", "done"])
+def test_an_orders_quantities_are_whole_numbers(place: str, stand_in: object) -> None:
+    """A float that equals one, or True, in any one place. The quantities
+    would otherwise add up, so nothing else refuses the order."""
+    counts: dict[str, object] = {"quantity": 2, "open": 1, "granted": 1, "done": 0}
+    if place == "quantity":
+        counts = {"quantity": stand_in, "open": 1, "granted": 0, "done": 0}
+    elif place == "done":
+        counts = {"quantity": 2, "open": 1, "granted": 0, "done": stand_in}
+    else:
+        counts[place] = stand_in
+    status = OrderStatus.NEW if place == "quantity" else OrderStatus.PARTIALLY_FILLED
+
+    with pytest.raises(LifecycleError, match="quantities are whole numbers"):
+        OrderState(status, **counts)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("quantity", [1.0, True])
+@pytest.mark.parametrize("step", ["filled", "delivered", "handed_back"])
+def test_a_step_moves_a_whole_number_of_units(step: str, quantity: object) -> None:
+    order = working(5) if step == "filled" else working(5).filled(3)
+
+    with pytest.raises(LifecycleError, match="quantity must be a whole number"):
+        getattr(order, step)(quantity)
+
+
+def test_a_whole_number_is_an_int_and_nothing_that_only_equals_one() -> None:
+    assert is_whole(0) and is_whole(-3, 10**30)
+    for stand_in in (1.0, True, False, "1", None, Fraction(2), Decimal(1)):
+        assert not is_whole(stand_in)
+    assert not is_whole(1, 2.0) and not is_whole(2.0, 1)
+
+
+def test_a_refused_step_is_a_value_error() -> None:
+    """Callers that check input catch ValueError, and a step that is not
+    allowed is bad input."""
+    assert issubclass(LifecycleError, ValueError)
+    with pytest.raises(ValueError, match="not allowed while the order is pending_new"):
+        OrderState.received(1).filled(1)
+
+
+@pytest.mark.parametrize("statuses", [OrderStatus, OfferStatus, GrantStatus, OnDeadline])
+def test_a_status_is_also_the_text_the_database_stores(statuses: type) -> None:
+    """Each member is a str equal to its value, so it can be written to a
+    column and compared with what comes back."""
+    for member in statuses:
+        assert isinstance(member, str)
+        assert member == member.value
+        assert f"{member}" == member.value
 
 
 def test_an_order_state_is_never_changed_in_place() -> None:
@@ -292,6 +369,31 @@ def test_an_offers_capacity_outside_the_bounds_is_refused(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         free_capacity(max_concurrency, in_flight)
+
+
+@pytest.mark.parametrize(
+    ("max_concurrency", "in_flight"), [(8.0, 0), (8, 0.0), (True, 0), (8, True)]
+)
+def test_an_offers_capacity_is_counted_in_whole_requests(max_concurrency: object, in_flight: object) -> None:
+    with pytest.raises(ValueError, match="whole numbers"):
+        free_capacity(max_concurrency, in_flight)  # type: ignore[arg-type]
+
+
+def test_an_order_and_an_offer_are_each_held_to_their_own_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The two bounds are the same number today. Each is still its own rule:
+    lower one, and the other side is not affected."""
+    monkeypatch.setattr(lifecycle, "MAX_ORDER_REQUESTS", 5)
+    assert free_capacity(6, 6) == 0
+    with pytest.raises(LifecycleError, match="MAX_ORDER_REQUESTS"):
+        OrderState.received(6)
+    monkeypatch.undo()
+
+    monkeypatch.setattr(lifecycle, "MAX_OFFER_CONCURRENCY", 5)
+    assert OrderState.received(6).open == 6
+    with pytest.raises(ValueError, match="ceiling"):
+        free_capacity(6, 0)
+    with pytest.raises(ValueError, match="runs between"):
+        free_capacity(0, 6)
 
 
 STEPS = st.lists(

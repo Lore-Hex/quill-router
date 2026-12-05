@@ -54,7 +54,8 @@ class GrantStatus(StrEnum):
 
 class OnDeadline(StrEnum):
     """What happens to work still open at the deadline: drop it, or run it at
-    the ordinary batch price."""
+    the ordinary batch price. The second is planned and has to keep the work
+    in confidential compute, which the ordinary lane does not promise today."""
 
     CANCEL = "cancel"
     STANDARD = "standard"
@@ -76,6 +77,13 @@ class LifecycleError(ValueError):
     """The transition is not allowed from the order's current state."""
 
 
+def is_whole(*numbers: object) -> bool:
+    """True when every argument is an int. A bool is not one here (True would
+    count as one unit), and neither is a float, even 2.0: every count and
+    amount in the market is exact."""
+    return all(type(number) is int for number in numbers)
+
+
 @dataclass(frozen=True, slots=True)
 class OrderState:
     status: OrderStatus
@@ -85,6 +93,10 @@ class OrderState:
     done: int
 
     def __post_init__(self) -> None:
+        if not isinstance(self.status, OrderStatus):
+            raise LifecycleError("an order's status is an OrderStatus, not its name")
+        if not is_whole(self.quantity, self.open, self.granted, self.done):
+            raise LifecycleError("an order's quantities are whole numbers")
         if self.quantity <= 0:
             raise LifecycleError("an order needs a positive quantity")
         if self.quantity > MAX_ORDER_REQUESTS:
@@ -118,8 +130,11 @@ class OrderState:
     @property
     def is_final(self) -> bool:
         """True once nothing more can happen to the order: it was rejected, or it
-        ended or filled and none of its work is still granted. Its hold is
-        released then and not before: an order with open work still needs it."""
+        ended or filled and none of its work is still granted. The release of
+        its hold is written then and not before: an order with open work still
+        needs it. It is written for every final order. Where no hold ever
+        landed (the ledger refused it, or the order was canceled while still
+        pending) the release finds nothing held."""
         if self.status is OrderStatus.REJECTED:
             return True
         return self.status in _ENDED | {OrderStatus.FILLED} and self.granted == 0
@@ -190,6 +205,8 @@ class OrderState:
 
     @staticmethod
     def _positive(quantity: int) -> None:
+        if not is_whole(quantity):
+            raise LifecycleError("quantity must be a whole number")
         if quantity <= 0:
             raise LifecycleError("quantity must be positive")
 
@@ -200,6 +217,8 @@ def free_capacity(max_concurrency: int, in_flight: int) -> int:
     A provider can lower its ceiling below what is already running, so the
     answer can be zero. An offer with nothing free stays out of the round.
     """
+    if not is_whole(max_concurrency, in_flight):
+        raise ValueError("an offer's ceiling and its running count are whole numbers")
     if not 0 <= max_concurrency <= MAX_OFFER_CONCURRENCY:
         raise ValueError("an offer's ceiling is between zero and MAX_OFFER_CONCURRENCY")
     if not 0 <= in_flight <= MAX_OFFER_CONCURRENCY:

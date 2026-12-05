@@ -189,6 +189,26 @@ def test_a_charge_of_exactly_half_a_microdollar_rounds_up(price: int, expected: 
 
 
 @pytest.mark.parametrize(
+    ("price", "cached_tokens", "expected"),
+    [
+        (499_999_999, 1, 0),  # 0.499999999 microdollars: the nearest a charge comes to half from below
+        (500_000_000, 1, 1),
+        (1_499_999_999, 1, 1),
+        (1_000_000_001, 1_499_999_999, 1_500_000_000),  # 1,500,000,000.499999999
+    ],
+)
+def test_a_charge_a_billionth_of_a_microdollar_under_half_rounds_down(
+    price: int, cached_tokens: int, expected: int
+) -> None:
+    """A cached token is one weighted token, so these land on the last
+    billionth before the half. No database is needed to see it."""
+    exact = Fraction(price * cached_tokens, TOKENS_PER_BILLION)
+
+    assert floor(exact + Fraction(1, 2)) == expected
+    assert usage_cost_microdollars(price, input_tokens=0, output_tokens=0, cached_tokens=cached_tokens) == expected
+
+
+@pytest.mark.parametrize(
     ("ceiling", "expected"),
     [
         (100_000_000, 1),  # exactly one microdollar: nothing to round
@@ -312,6 +332,21 @@ def test_an_order_is_refused_if_its_requests_together_could_not_be_charged_as_on
         order_hold_microdollars(1, [(MAX_WEIGHTED_TOKENS // 10, 0)] * 2)
 
 
+def test_output_tokens_count_toward_what_one_grant_can_carry() -> None:
+    """The bound is on weighted tokens, so output counts forty to one. One
+    request with the most output a grant can carry fits; two do not, and
+    neither does that much output with one more input token."""
+    most_output = MAX_WEIGHTED_TOKENS // 40
+
+    assert order_hold_microdollars(1, [(0, most_output)]) == 1_000_000
+    with pytest.raises(ValueError, match="one grant"):
+        order_hold_microdollars(1, [(0, most_output)] * 2)
+    with pytest.raises(ValueError, match="one grant"):
+        order_hold_microdollars(1, [(0, most_output), (1, 0)])
+    with pytest.raises(ValueError, match="one grant"):
+        order_hold_microdollars(1, [(1, most_output)])
+
+
 def test_an_order_is_refused_if_its_hold_would_pass_the_largest_hold() -> None:
     tokens = MAX_HOLD_MICRODOLLARS // 10 // 1_000  # at MAX_PRICE one weighted token costs 1,000 microdollars
 
@@ -359,6 +394,101 @@ def test_a_hold_is_the_worst_case_rounded_up(limit_price: int, input_tokens: int
     assert request_hold_microdollars(limit_price, input_tokens=input_tokens, max_output_tokens=max_output) == ceil(exact)
 
 
+# Past 2**53 a float no longer holds every integer, so amounts this large are
+# where arithmetic that left the integers would show. Each case below was
+# picked because the same division done in floating point gives another answer.
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "input_tokens"),
+    [
+        (999_999_999_999, 99_999_999_999),
+        (894_631_060_835, 87_723_573_803_224),
+        (117_277_357_122, 62_331_665_244_955),
+        (726_705_182_963, 14_927_213_486_566),
+        (MAX_PRICE, MAX_WEIGHTED_TOKENS // 10),
+    ],
+)
+def test_a_hold_is_exact_at_the_largest_amounts(ceiling: int, input_tokens: int) -> None:
+    exact = Fraction(ceiling * 10 * input_tokens, TOKENS_PER_BILLION)
+
+    assert request_hold_microdollars(ceiling, input_tokens=input_tokens, max_output_tokens=0) == ceil(exact)
+
+
+def test_a_hold_a_millionth_over_a_whole_microdollar_still_rounds_up() -> None:
+    """The exact cost here is 999,999,999,989,000.00000001 microdollars."""
+    hold = request_hold_microdollars(999_999_999_999, input_tokens=99_999_999_999, max_output_tokens=0)
+
+    assert hold == 999_999_999_989_001
+    assert order_hold_microdollars(999_999_999_999, [(99_999_999_999, 0)]) == hold
+
+
+@pytest.mark.parametrize(
+    ("price", "output_tokens"),
+    [
+        (386_420_279_320, 19_462_513_615_650),
+        (538_198_211_840, 13_768_655_919_531),
+        (559_136_332_663, 11_998_236_208_015),
+        (MAX_PRICE, MAX_WEIGHTED_TOKENS // 40),
+    ],
+)
+def test_a_charge_is_exact_at_the_largest_amounts(price: int, output_tokens: int) -> None:
+    exact = Fraction(price * 40 * output_tokens, TOKENS_PER_BILLION)
+
+    charge = usage_cost_microdollars(price, input_tokens=0, output_tokens=output_tokens)
+
+    assert charge == floor(exact + Fraction(1, 2))
+
+
+@pytest.mark.parametrize(
+    ("index_level", "percent"),
+    [
+        (945_566_028_254, 727_803),
+        (757_462_954_812, 895_011),
+        (570_349_160_470, 898_551),
+        (MAX_INDEX_LEVEL, MAX_PERCENT_BPS),
+    ],
+)
+def test_a_pegged_price_is_exact_at_the_largest_index_and_peg(index_level: int, percent: int) -> None:
+    exact = Fraction(index_level * percent, BASIS_POINTS) / WEIGHTED_PER_TOKEN
+
+    assert price_at(index_level, percent) == floor(exact)
+
+
+@pytest.mark.parametrize(
+    ("price", "index_level"),
+    [(4_823_998_959_965, 28), (8_660_035_058_396, 122), (2_953_785_568_161, 29)],
+)
+def test_a_displayed_percentage_is_exact_however_large(price: int, index_level: int) -> None:
+    exact = Fraction(price, index_level) * WEIGHTED_PER_TOKEN * BASIS_POINTS
+
+    assert percent_of_index_bps(price, index_level) == floor(exact + Fraction(1, 2))
+
+
+def test_a_percentage_is_displayed_for_a_price_or_an_index_above_its_bound() -> None:
+    """It is for display and has no upper bound: a peg can resolve above the
+    largest price, and the tape has to be able to show it."""
+    assert percent_of_index_bps(MAX_PRICE + 1, 1) == 37_000_000_000_037_000
+    assert percent_of_index_bps(1, MAX_INDEX_LEVEL + 1) == 0
+    assert percent_of_index_bps(37 * (MAX_PRICE + 1), 10 * (MAX_INDEX_LEVEL + 1)) == 136_900
+
+
+@pytest.mark.parametrize(
+    ("cost", "fee_bps"),
+    [
+        (916_873_537_591_391_504, 9_434),
+        (222_601_199_217_527_036, 5_108),
+        (480_932_774_746_432_573, 4_030),
+        (MAX_CHARGE_MICRODOLLARS, BASIS_POINTS - 1),
+    ],
+)
+def test_a_fee_split_is_exact_at_the_largest_charges(cost: int, fee_bps: int) -> None:
+    provider, fee = split_fee(cost, fee_bps)
+
+    assert fee == floor(Fraction(cost * fee_bps, BASIS_POINTS))
+    assert provider + fee == cost
+
+
 @given(st.integers(0, 10**13), st.integers(0, BASIS_POINTS))
 def test_a_fee_split_loses_nothing_and_rounds_toward_the_provider(cost: int, fee_bps: int) -> None:
     provider, fee = split_fee(cost, fee_bps)
@@ -403,4 +533,34 @@ def test_a_fee_split_loses_nothing_and_rounds_toward_the_provider(cost: int, fee
 )
 def test_nonsense_inputs_are_refused(attempt: object) -> None:
     with pytest.raises(ValueError):
+        attempt()  # type: ignore[operator]
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        lambda: weighted_tokens(input_tokens=1.0, output_tokens=0),  # type: ignore[arg-type]
+        lambda: weighted_tokens(input_tokens=0, output_tokens=1.0),  # type: ignore[arg-type]
+        lambda: weighted_tokens(input_tokens=0, output_tokens=0, cached_tokens=1.0),  # type: ignore[arg-type]
+        lambda: weighted_tokens(input_tokens=True, output_tokens=0),
+        lambda: price_at(133_000_000.0, 4_000),  # type: ignore[arg-type]
+        lambda: price_at(133_000_000, 4_000.0),  # type: ignore[arg-type]
+        lambda: pegged_bid_limit(133_000_000, 4_000, 50_000_000.0),  # type: ignore[arg-type]
+        lambda: percent_of_index_bps(1.0, 1),  # type: ignore[arg-type]
+        lambda: percent_of_index_bps(1, 1.0),  # type: ignore[arg-type]
+        lambda: usage_cost_microdollars(1.0, input_tokens=1, output_tokens=1),  # type: ignore[arg-type]
+        lambda: usage_cost_microdollars(1, input_tokens=1.0, output_tokens=1),  # type: ignore[arg-type]
+        lambda: request_hold_microdollars(1.0, input_tokens=1, max_output_tokens=1),  # type: ignore[arg-type]
+        lambda: request_hold_microdollars(1, input_tokens=1, max_output_tokens=1.0),  # type: ignore[arg-type]
+        lambda: order_hold_microdollars(1.0, [(1, 1)]),  # type: ignore[arg-type]
+        lambda: order_hold_microdollars(1, [(1.0, 1)]),  # type: ignore[list-item]
+        lambda: split_fee(1.0, 100),  # type: ignore[arg-type]
+        lambda: split_fee(1, 100.0),  # type: ignore[arg-type]
+        lambda: split_fee(True, 100),
+    ],
+)
+def test_a_number_that_is_not_a_whole_number_is_refused(attempt: object) -> None:
+    """Every one of these would otherwise compute: 1.0 passes any range check
+    an int passes. A float in, a float out, and an amount nobody rounded."""
+    with pytest.raises(ValueError, match="whole number"):
         attempt()  # type: ignore[operator]

@@ -15,30 +15,39 @@
 -- cannot reach; a round whose recorded volume is not the smaller of its
 -- recorded demand and supply; a grant outside its round's grade and price, or
 -- between one account's order and offer; a charge that is not the grant's
--- weighted tokens at its price; a second charge for a grant; any change to a
--- settled or lapsed grant, or to an outbox row beyond marking it applied; and
--- a stored price, peg, index level, order size, order hold, offer capacity,
--- grant size or grant usage above the bound the code checks (pricing.py,
--- lifecycle.py). None of it can be sidestepped with a NULL. PostgreSQL does
--- not judge a foreign key or a CHECK for a row with a NULL in it, so a
--- column may be empty only where an empty value means something (no peg,
--- nothing traded, not yet claimed, not yet applied) and every other column
--- is NOT NULL.
+-- weighted tokens at its price; a charge on an order none of whose work is
+-- done; a settled grant that names no gateway; a second offer of a model by
+-- a provider in a grade while the first is not withdrawn; a second charge
+-- for a grant; any change to a settled or lapsed grant, or to an outbox row
+-- beyond marking it applied; and a stored price, peg, index level, order
+-- size, order hold, offer capacity, grant size or grant usage above the
+-- bound the code checks (pricing.py, lifecycle.py). None of it can be
+-- sidestepped with a NULL. A CHECK passes when its condition comes out
+-- unknown, which a NULL in one of its columns can cause, and a foreign key
+-- is not looked up when one of its own columns is NULL. So a column may be
+-- empty only where an empty value means something (no peg, nothing traded,
+-- not yet claimed, not yet applied) and every other column is NOT NULL.
 --
 -- What they leave to the transaction that writes a round, to be tested
 -- against the pure model: that an offer enters the round with its free
--- capacity, and not at all when it has none; that a round's totals are the
--- book's and its grants add up to its volume and its house volume; that a
--- grant's price is inside both limits and its quantity inside the order's
--- open work and the offer's free capacity; that an order's charged total is
--- the sum of its grants' charges; and the amounts of a hold and a release,
--- which the outbox does not check: the order's hold, and what is left of it
--- once the order is final.
+-- capacity, and not at all when it has none; that the book is small enough
+-- for the round's totals (fewer than about nine trillion entries a side);
+-- that a round's totals are the book's and its grants add up to its volume
+-- and its house volume; that a grant's price is inside both limits and its
+-- quantity inside the order's open work and the offer's free capacity; that
+-- an order's charged total is the sum of its grants' charges; the amounts
+-- of a hold and a release, which the outbox does not check: the order's
+-- hold, and what is left of it once the order is final; that the release
+-- is written when the order is final; and that a withdrawn offer is not
+-- revived.
 
 CREATE SEQUENCE IF NOT EXISTS spare_arrival_seq;
 
--- One row per tradable grade. A round locks its row, so one matcher clears a
--- grade at a time. halted is the kill switch: no new orders and no rounds.
+-- One row per tradable grade. A round locks its row FOR NO KEY UPDATE, so one
+-- matcher clears a grade at a time. That lock lets new orders and offers in:
+-- their foreign key only needs the row to keep its key. FOR UPDATE would make
+-- every one of them wait for the round. halted is the kill switch: no new
+-- orders and no rounds.
 CREATE TABLE IF NOT EXISTS spare_grades (
     grade           text PRIMARY KEY,
     halted          boolean NOT NULL DEFAULT false,
@@ -55,7 +64,11 @@ CREATE TABLE IF NOT EXISTS spare_grades (
 -- max_concurrency is the most requests the offer runs at once and in_flight
 -- how many it is running (each at most lifecycle.MAX_OFFER_CONCURRENCY). A
 -- provider may lower the first below the second: the offer then has nothing
--- free and stays out of rounds until enough of its work finishes.
+-- free and stays out of rounds until enough of its work finishes. A provider
+-- has one offer per model in a grade (the index below). Withdrawing ends an
+-- offer: the row stays for the grants that name it, and the model can be
+-- offered again in a new row. Nothing here stops a withdrawn offer being
+-- revived; the service is to refuse that.
 CREATE TABLE IF NOT EXISTS spare_offers (
     offer_id        text PRIMARY KEY,
     grade           text NOT NULL REFERENCES spare_grades,
@@ -71,7 +84,6 @@ CREATE TABLE IF NOT EXISTS spare_offers (
     sequence        bigint NOT NULL DEFAULT nextval('spare_arrival_seq'),
     created_at      timestamptz NOT NULL DEFAULT now(),
     updated_at      timestamptz NOT NULL DEFAULT now(),
-    CONSTRAINT spare_offers_one_per_model UNIQUE (provider, model, grade),
     CONSTRAINT spare_offers_grade_and_owner UNIQUE (offer_id, grade, owner),
     CONSTRAINT spare_offers_status CHECK (status IN ('live', 'paused', 'suspended', 'withdrawn')),
     CONSTRAINT spare_offers_one_limit CHECK ((limit_price IS NULL) <> (limit_bps IS NULL)),
@@ -88,6 +100,10 @@ CREATE INDEX IF NOT EXISTS spare_offers_book
     ON spare_offers (grade)
     WHERE status = 'live';
 
+CREATE UNIQUE INDEX IF NOT EXISTS spare_offers_one_per_model
+    ON spare_offers (provider, model, grade)
+    WHERE status <> 'withdrawn';
+
 -- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
 -- requests. limit_price is the ceiling the hold was sized for, at most
 -- pricing.MAX_PRICE; the hold is at most pricing.MAX_HOLD_MICRODOLLARS.
@@ -96,7 +112,8 @@ CREATE INDEX IF NOT EXISTS spare_offers_book
 -- and the ceiling, so a rising index cannot take an order past what it
 -- funded. The quantity columns always account for every unit: open (in the
 -- book), granted (matched to a provider), done (delivered), and the rest
--- closed unfilled. charged can never pass the hold taken at entry.
+-- closed unfilled. charged can never pass the hold taken at entry, and is
+-- nothing until some of the order's work is done.
 CREATE TABLE IF NOT EXISTS spare_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES spare_grades,
@@ -138,6 +155,8 @@ CREATE TABLE IF NOT EXISTS spare_orders (
         ELSE open_quantity = 0 END),
     CONSTRAINT spare_orders_charge_within_hold CHECK (
         charged_microdollars >= 0 AND charged_microdollars <= hold_microdollars),
+    CONSTRAINT spare_orders_charge_needs_delivery CHECK (
+        done_quantity > 0 OR charged_microdollars = 0),
     CONSTRAINT spare_orders_hold_in_range CHECK (hold_microdollars <= 1000000000000000)
 );
 
@@ -185,16 +204,18 @@ CREATE TABLE IF NOT EXISTS spare_clears (
 );
 
 -- A fill waiting to be run. Gateways claim grants with FOR UPDATE SKIP LOCKED
--- under a lease; a settled grant records what was delivered and charged. A
--- grant carries its round's grade and price and both parties, each by foreign
--- key, so the table refuses a grant across grades, at any price but the
--- round's, or between one account's order and offer. Its quantity is some of
--- one order's requests on one offer, so at most what either may hold
--- (lifecycle.MAX_ORDER_REQUESTS, lifecycle.MAX_OFFER_CONCURRENCY). The
--- charge is the grant's weighted tokens at that price to the nearest
--- microdollar, half up, as pricing.usage_cost_microdollars computes it;
--- numeric keeps the product exact, and the bound on weighted_tokens
--- (pricing.MAX_WEIGHTED_TOKENS) keeps the charge inside bigint.
+-- under a lease; a settled grant records what was delivered and charged and
+-- names the gateway that ran it, while a lapsed one may never have been
+-- claimed. A grant carries its round's grade and price and both parties,
+-- each by foreign key, so the table refuses a grant across grades, at any
+-- price but the round's, or between one account's order and offer. Its
+-- quantity is some of one order's requests on one offer, so at most what
+-- either may hold (lifecycle.MAX_ORDER_REQUESTS,
+-- lifecycle.MAX_OFFER_CONCURRENCY). The charge is the grant's weighted
+-- tokens at that price to the nearest microdollar, half up, as
+-- pricing.usage_cost_microdollars computes it; numeric keeps the product
+-- exact, and the bound on weighted_tokens (pricing.MAX_WEIGHTED_TOKENS)
+-- keeps the charge inside bigint.
 CREATE TABLE IF NOT EXISTS spare_grants (
     grant_id             text PRIMARY KEY,
     clear_id             bigint NOT NULL,
@@ -226,6 +247,7 @@ CREATE TABLE IF NOT EXISTS spare_grants (
     CONSTRAINT spare_grants_lease_only_when_claimed CHECK (CASE status
         WHEN 'offered' THEN claimed_by IS NULL AND lease_expires_at IS NULL
         WHEN 'claimed' THEN claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL
+        WHEN 'settled' THEN claimed_by IS NOT NULL AND lease_expires_at IS NULL
         ELSE lease_expires_at IS NULL END),
     CONSTRAINT spare_grants_delivery CHECK (
         delivered_quantity >= 0 AND delivered_quantity <= quantity
@@ -275,6 +297,13 @@ CREATE INDEX IF NOT EXISTS spare_grants_by_order
 -- transaction: the amounts of a hold and a release (the order's hold, and
 -- what is left of it), and that the one release is written when the order is
 -- final: rejected, or ended or filled with none of its work still granted.
+-- It is written for every final order, so the rule has no exceptions: for an
+-- order whose hold the ledger refused, or that was canceled before its hold
+-- landed, the release finds nothing held. Left to the worker that applies
+-- the rows: one order's instructions in the order they were written, so a
+-- release never runs ahead of its hold or of a charge. applied_at records
+-- that the ledger gave its final answer; for a hold that answer can be a
+-- refusal, which the order's status (rejected) records.
 CREATE TABLE IF NOT EXISTS spare_ledger_outbox (
     outbox_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kind                  text NOT NULL,

@@ -19,17 +19,23 @@ The consequences:
 * when several buyers are served and the last of them is left wanting, the
   price is that buyer's own limit, as in any uniform-price auction;
 * splitting an order into pieces that keep its place in the queue changes
-  nothing.
+  neither the price nor the fill (each piece's charge still rounds on its
+  own: pricing.py).
 
 The exception is narrow on purpose. If no served buyer's remainder counted, a
 buyer could bid high, take most of a round, leave one slot to the buyer behind
 it, and pay only the provider's price.
 
 What the rule leaves, as any uniform-price auction does: bidding below your
-value, or for less work, can pay. Two more things follow from how a round
-counts. The exception follows the account, so orders pooled in one account
-are one buyer. And a round counts requests while a charge counts tokens, so a
-buyer can put its own larger requests first by bidding more for them.
+value, or for less work, can pay. More follows from how a round counts. The
+exception follows the account, so orders pooled in one account are one buyer.
+A round counts requests while a charge counts tokens, so a buyer can put its
+own larger requests first by bidding more for them. A lone buyer pays the
+dearest offer used, so a provider's own offers set that price: a little
+capacity offered high, or even below cost at that buyer's limit, can pay. At
+a price the earlier deadline goes first, and the deadline is the buyer's
+word. And a fill moves the price whether or not its work is later delivered.
+The design document gives a worked round for each, and a test pins each.
 
 Priority decides who is served when capacity is short:
 
@@ -39,9 +45,10 @@ Priority decides who is served when capacity is short:
 
 Whatever is still tied goes by id, so the result is the same for any ordering
 of the inputs. Prices and quantities are integers in whatever unit the caller
-uses; nothing here rounds, and nothing here bounds them. A round fits the
-exchange's tables when its book is built from bounded orders and offers
-(pricing.py says how).
+uses, and a number that is not an int is refused; nothing here rounds, and
+nothing here bounds them. A round fits the exchange's tables when its book is
+built from bounded orders and offers and is not too large (pricing.py says
+how). The book may be any iterable: it is read once.
 """
 
 from __future__ import annotations
@@ -191,8 +198,17 @@ def _check_book(bids: list[Bid], asks: list[Ask]) -> None:
     if len(set(offer_ids)) != len(offer_ids):
         raise ValueError("duplicate offer_id in the book")
     for bid in bids:
+        if not (
+            type(bid.limit_price) is int
+            and type(bid.quantity) is int
+            and type(bid.deadline) is int
+            and type(bid.sequence) is int
+        ):
+            raise ValueError(f"order {bid.order_id} has a number that is not a whole number")
         if bid.quantity <= 0 or bid.limit_price <= 0:
             raise ValueError(f"order {bid.order_id} needs a positive quantity and limit price")
     for ask in asks:
+        if not (type(ask.limit_price) is int and type(ask.quantity) is int and type(ask.sequence) is int):
+            raise ValueError(f"offer {ask.offer_id} has a number that is not a whole number")
         if ask.quantity <= 0 or ask.limit_price <= 0:
             raise ValueError(f"offer {ask.offer_id} needs a positive quantity and limit price")

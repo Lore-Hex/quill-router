@@ -32,20 +32,25 @@ MAX_HOLD_MICRODOLLARS. The index level is at most MAX_INDEX_LEVEL and a peg
 at most MAX_PERCENT_BPS. A peg can still resolve above MAX_PRICE: it is
 refused where it would become a ceiling, and an offer priced above MAX_PRICE
 can meet no bid. ``percent_of_index_bps`` is for display and has no upper
-bound.
+bound. Every function here also refuses a number that is not an int (a
+float, even 2.0, or a bool), so no amount is computed outside the integers.
 
 clearing.py checks none of this: it takes any integers. A round fits the
 tables because of what its book is built from. A bid's limit is at most its
 ceiling and the round's price is never above a bid it fills; a bid's
 quantity is an order's open work and an offer's is its free capacity
-(lifecycle.free_capacity), so no fill passes either bound.
+(lifecycle.free_capacity), so no fill passes either bound. The round's
+totals are sums over the book, at most a million for each order or offer,
+so they fit a 64-bit column while a side of the book has fewer than about
+nine trillion entries. Nothing checks that today: the transaction that
+builds the book is to refuse a larger one.
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 
-from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS
+from trusted_router.spare_market.lifecycle import MAX_ORDER_REQUESTS, is_whole
 
 CACHED_WEIGHT = 1
 INPUT_WEIGHT = 10
@@ -78,6 +83,8 @@ MAX_PERCENT_BPS = 1_000_000
 
 def weighted_tokens(*, input_tokens: int, output_tokens: int, cached_tokens: int = 0) -> int:
     """Usage in weighted tokens. ``input_tokens`` excludes cached input."""
+    if not is_whole(input_tokens, output_tokens, cached_tokens):
+        raise ValueError("token counts are whole numbers")
     if min(input_tokens, output_tokens, cached_tokens) < 0:
         raise ValueError("token counts cannot be negative")
     return cached_tokens * CACHED_WEIGHT + input_tokens * INPUT_WEIGHT + output_tokens * OUTPUT_WEIGHT
@@ -91,6 +98,8 @@ def price_at(index_level: int, percent_bps: int) -> int:
     never below 1, the smallest price, so every peg resolves to a price the
     auction accepts. It can be above MAX_PRICE: see the module docstring.
     """
+    if not is_whole(index_level, percent_bps):
+        raise ValueError("the index level and percent_bps are whole numbers")
     if not 0 < index_level <= MAX_INDEX_LEVEL:
         raise ValueError("the index level must be positive and at most MAX_INDEX_LEVEL")
     if not 0 < percent_bps <= MAX_PERCENT_BPS:
@@ -110,6 +119,8 @@ def pegged_bid_limit(index_level: int, percent_bps: int, ceiling: int) -> int:
 
 def percent_of_index_bps(price: int, index_level: int) -> int:
     """A price as basis points of the index, to the nearest point, for display."""
+    if not is_whole(price, index_level):
+        raise ValueError("a price and the index level are whole numbers")
     if price < 0 or index_level <= 0:
         raise ValueError("price cannot be negative and the index level must be positive")
     numerator = price * _MIX_WEIGHTED * BASIS_POINTS
@@ -174,6 +185,8 @@ def split_fee(cost_microdollars: int, fee_bps: int) -> tuple[int, int]:
     The fee rounds down, so a remainder smaller than a microdollar stays with
     the provider.
     """
+    if not is_whole(cost_microdollars, fee_bps):
+        raise ValueError("a charge and fee_bps are whole numbers")
     if not 0 <= cost_microdollars <= MAX_CHARGE_MICRODOLLARS:
         raise ValueError("a charge cannot be negative or above MAX_CHARGE_MICRODOLLARS")
     if not 0 <= fee_bps <= BASIS_POINTS:
@@ -183,6 +196,8 @@ def split_fee(cost_microdollars: int, fee_bps: int) -> tuple[int, int]:
 
 
 def _check_price(price: int) -> None:
+    if not is_whole(price):
+        raise ValueError("a price is a whole number")
     if not 0 < price <= MAX_PRICE:
         raise ValueError("a price must be positive and at most MAX_PRICE")
 

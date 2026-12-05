@@ -67,14 +67,19 @@ percentage at the index level of the moment.
 
 **An offer** is a provider's limit for one model in one grade plus a ceiling on
 concurrent spare requests. Each round the offer's quantity is the ceiling less
-what is already running. A provider pauses and resumes its own offer; the
-exchange can suspend one.
+what is already running, never below zero, and an offer with nothing free
+stays out of the round. A provider pauses and resumes its own offer; the
+exchange can suspend one. A provider has one offer per model in a grade.
+Withdrawing ends an offer: its row stays for the grants that name it, and the
+model can be offered again as a new offer.
 
 Bids and offers pegged to the index resolve through the same function, so
-equal percentages meet unless the bid's ceiling binds. A price change takes a
-new arrival priority, as on any exchange. If the index has not published,
-pegged orders sit out; fixed ones still trade, and the round records no index
-level.
+equal percentages meet unless the bid's ceiling binds. An offer whose price
+is changed takes a new arrival priority, as on any exchange. An order's
+price is not changed in place: its hold was sized for its ceiling, so a new
+price means canceling it and placing a new order. If the index has not
+published, pegged orders sit out; fixed ones still trade, and the round
+records no index level.
 
 ## A round
 
@@ -142,7 +147,8 @@ written independently of the engine:
 - At the price, the volume is all the willing demand or all the willing
   supply, whichever is smaller.
 - With requests of one size, bidding above your value never pays, to within
-  the rounding of charges (half a microdollar per grant; see below).
+  the rounding of charges (half a microdollar for each grant in either
+  outcome; see below).
 - Splitting an order into pieces that keep its place in the queue changes
   neither the price nor the fill.
 - Raising the limit of an order that is already filled in full changes
@@ -174,7 +180,42 @@ What the rule does not remove, each pinned by a test:
   that cost exactly 3 microdollars are charged 2 + 2 when two providers
   serve them and 3 when one does. Six that cost exactly 7.5 are charged 7
   when three grants carry one, one and four of them, and 9 when each
-  carries two.
+  carries two. Two things follow. Bidding above your value can move an
+  order onto other providers and so change its rounding: six requests that
+  cost 1.25 each are charged 9 in grants of two, two and two, and 7 in
+  grants of one and five. And a buyer can split work into tiny orders on
+  purpose: a hundred orders of one request that costs 0.4 microdollars are
+  charged nothing, where one order of the hundred is charged 40. Either
+  way the most to be had is half a microdollar per grant, against about a
+  thousand microdollars for an ordinary request at prices near the index.
+- **A provider's own offers set the price a lone buyer pays.** A provider
+  can offer most of its capacity low and a little of it high: 64 slots at 30
+  and one at 49. A lone buyer whose limit is under 49 pays 30. One who can
+  pay 49 takes all 65 and pays 49 for each. That is a supply curve.
+  Competition between providers is what holds it down, and a grade with one
+  provider has none.
+- **Against a lone buyer, offering below cost can pay.** The exception takes
+  that buyer's waiting work out of the price, so an offer placed at the
+  buyer's limit sets the price in its place. A provider has five slots that
+  cost it 2 and three that cost it 6, and one buyer bids 5 for two requests
+  and 3 for four. With the dear slots offered at 6, five requests clear at 2.
+  With them offered at 3, six clear at 3: the provider loses 3 on the sixth
+  and gains 1 on each of the other five. Under the textbook rule the buyer's
+  own bid of 3 would already be the price, and the cheaper offer could only
+  lose.
+- **A buyer can claim an earlier deadline than it needs.** At a price the
+  earlier deadline goes first, the deadline is whatever the buyer says, and
+  an order that expires costs nothing. A buyer who could wait two days can
+  ask for two hours, go ahead of everyone at its price, and place the order
+  again when it runs out.
+- **An offer that is never delivered still moves the price.** A fill counts
+  in its round whether or not the work is later done. One provider offers
+  ten slots at 10; one buyer bids 60 for ten requests and another 40 for
+  five. The round clears ten at 40. Add five slots at 10 from an account
+  that will not serve them, and it clears fifteen at 10: the first buyer
+  pays 10, and the five grants lapse at no cost to whoever offered them.
+  Only an admitted provider can offer. An offer whose grants lapse is a
+  signal to watch and grounds to suspend it.
 
 A known weakness: a seller with a second account could lift the price a lone
 buyer pays, by bidding just under it or by buying a little ahead of it each
@@ -212,6 +253,12 @@ received ──funded──▶ new ──fill──▶ partially_filled ──fi
                  cancel / deadline from any working status ──▶ canceled / expired
 ```
 
+The diagram leaves out three steps the model allows. A fill of the whole
+order takes `new` straight to `filled`. Work handed back in full takes an
+order back to `new`. And an order can be canceled while it is still
+`pending_new`. A `filled` order whose work is all delivered is complete and
+takes no cancel and no deadline.
+
 - An order enters the book only when its hold has landed.
 - Work a provider fails to deliver goes back to open at no cost, so `filled`
   can step back to `partially_filled`.
@@ -219,8 +266,13 @@ received ──funded──▶ new ──fill──▶ partially_filled ──fi
   reopened: what is delivered is charged and what comes back is closed. The
   cancel is meant to withdraw the grants no gateway has claimed yet, so
   that only requests already running finish (planned, with the service).
-- At the deadline, open work is dropped, or (the buyer's choice at entry) run
-  in the ordinary batch lane at the ordinary price.
+- At the deadline, open work is dropped. Running it at the ordinary price
+  instead is a planned choice at entry. It has to keep the work in
+  confidential compute, which the ordinary lane does not promise today (see
+  Open problems). An order whose work is all granted has nothing to drop:
+  the model lets it expire, and the planned sweep leaves it alone, because
+  if any of that work comes back the order is open again and the next round
+  expires it before anything can match.
 - After cancel or expiry nothing reopens.
 - The hold is released once, in one instruction, when the order is final:
   rejected, or completed, canceled or expired with none of its work still
@@ -229,8 +281,12 @@ received ──funded──▶ new ──fill──▶ partially_filled ──fi
   has open work keeps its whole hold however much has been delivered,
   because the next round can fill the rest. After a cancel or a deadline
   the release waits for the granted work, and until then the unused part
-  stays held. An order rejected, or canceled before its hold landed, has
-  nothing to release.
+  stays held. The release is written for every final order, with no
+  exceptions. For an order whose hold the ledger refused, or one canceled
+  before its hold landed, it finds nothing held and changes nothing. It is
+  written all the same so that a hold which lands late, after a cancel that
+  raced it, is still let go. That depends on the worker applying one
+  order's instructions in the order they were written (planned).
 
 `lifecycle.OrderState` is this model. It can be built only in a state its
 steps can reach, and the database's CHECK constraints accept exactly the
@@ -240,7 +296,9 @@ and compare what each accepts with the reachable set.
 
 ## Money
 
-All arithmetic is in integers.
+All arithmetic is in integers, and the code refuses a number that is not
+one: a float, even 2.0, or a true/false value. Nothing is rounded except
+where a rule below says so.
 
 - **Charge** for a grant: weighted tokens times the round's price, to the
   nearest microdollar, once per grant. A grant's price is its round's price by
@@ -271,16 +329,24 @@ All arithmetic is in integers.
   work and an offer's is its free capacity, the requests it can still take
   on, so no fill passes a million. An offer with nothing free stays out of
   the round, which includes one whose provider lowered its ceiling below
-  what is already running. The round's totals are sums over the book and
-  are stored as 64-bit integers. Building the book this way is the job of
-  the transaction that writes a round, which is not built yet.
+  what is already running. The round's totals (its volume, and the demand
+  and supply at its price) are sums over the book, at most a million for
+  each order or offer, and are stored as 64-bit integers. So they fit while
+  a side of the book has fewer than about nine trillion entries (2^63
+  divided by a million). Nothing checks that today. A larger book would
+  corrupt nothing, because the insert of the round would fail, but the
+  round would not be written. Building the book inside these bounds, and
+  refusing one too large, is the job of the transaction that writes a
+  round, which is not built yet.
 
-The ledger of record is unchanged and is touched a bounded number of times:
-one hold per order, one charge per grant (a grant covers many requests), one
-release per order. The exchange writes these as rows in
+The exchange asks the ledger for three things: one hold per order, one
+charge per grant and one release per order. It writes them as rows in
 `spare_ledger_outbox`, each with an idempotency key, and a worker (not built
 yet) applies them. Requests in a spare batch do not go through per-request
-authorize and settle.
+authorize and settle. A grant usually covers many requests, but a round can
+split an order into grants as small as one request, so the charges are
+bounded by the order's requests and not by a constant. The ledger cannot
+apply these rows as it stands; what it needs is under Open problems.
 
 The outbox table bounds what the exchange can ask the ledger for. It allows
 one hold and one release per order and one charge per grant, whatever key a
@@ -328,31 +394,37 @@ What the tables refuse by themselves: an order state the lifecycle model
 cannot reach; a round whose recorded volume is not the smaller of its
 recorded demand and supply; a grant outside its round's grade and price, or
 between one account's order and offer; a charge that is not the grant's
-weighted tokens at its price; a second charge for a grant; any change to a
-settled or lapsed grant, or to an outbox row beyond marking it applied; and a
-stored price, peg, index level, order size, order hold, offer capacity,
-grant size or grant usage above its bound. None of it can be sidestepped
-with a NULL: PostgreSQL does not judge a foreign key or a CHECK for a row
-with a NULL in it, so a column may be empty only where an empty value means
-something (no peg, nothing traded, not yet claimed, not yet applied), every
-other column is NOT NULL, and a test lists the ones that may be empty.
+weighted tokens at its price; a charge on an order none of whose work is
+done; a settled grant that names no gateway; a second offer of a model by a
+provider in a grade while the first is not withdrawn; a second charge for a
+grant; any change to a settled or lapsed grant, or to an outbox row beyond
+marking it applied; and a stored price, peg, index level, order size, order
+hold, offer capacity, grant size or grant usage above its bound. None of it
+can be sidestepped with a NULL. A CHECK passes when its condition comes out
+unknown, which a NULL in one of its columns can cause, and a foreign key is
+not looked up when one of its own columns is NULL. So a column may be empty
+only where an empty value means something (no peg, nothing traded, not yet
+claimed, not yet applied), every other column is NOT NULL, and a test lists
+the ones that may be empty.
 
 What they leave to the transaction that writes a round (step 2 below, to be
 tested against the pure model): that an offer enters the round with its
-free capacity, and not at all when it has none; that a round's totals are
-the book's, and that its grants add up to its volume and its house volume;
-that a grant's price is inside both limits and its quantity inside the
-order's open work and the offer's free capacity; that an order's charged
+free capacity, and not at all when it has none; that the book is small
+enough for the round's totals; that a round's totals are the book's, and
+that its grants add up to its volume and its house volume; that a grant's
+price is inside both limits and its quantity inside the order's open work
+and the offer's free capacity; that an order's charged
 total is the sum of its grants' charges; that a hold row carries the
 order's hold and the release what is left of it, neither of which the
-outbox checks; and that the release is written when the order is final.
+outbox checks; that the release is written when the order is final; and
+that a withdrawn offer is not revived.
 
 Operating rules, from what goes wrong with queues in PostgreSQL: keep
 transactions short (a long one holds back vacuum for every table), poll
-instead of `LISTEN/NOTIFY`, and move finished rows out by time partition
-before the tables grow (planned: settled grants and ledger instructions are
-never deleted, so they leave by detaching a partition, and the unique keys
-and foreign keys above will have to carry the partition key).
+instead of `LISTEN/NOTIFY`, and move finished rows out by partition before
+the tables grow (planned: settled grants and ledger instructions are never
+deleted, so they leave by detaching a partition; which key to partition on
+is under Open problems).
 
 ## How it runs (planned)
 
@@ -369,7 +441,8 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 - **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and a
   `spare` block (`max_price`, `finish_within`, `on_deadline`). The gateway
   stores the batch as it does today and registers the order.
-- **Round.** A scheduled job per grade locks the grade row, reads the book,
+- **Round.** A scheduled job per grade locks the grade row (`FOR NO KEY
+  UPDATE`, which does not hold up new orders), reads the book,
   resolves pegs against the index, calls `clear`, and writes the round, its
   grants and its events in one transaction.
 - **Run.** The batch worker inside the gateway enclave claims grants, the way
@@ -392,8 +465,10 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 - **Not allowed:** trading with yourself or an affiliate, bids or offers
   placed to be withdrawn, arranged trades, trading to move the published
   price. Signals to watch: accounts whose bids often set the price and rarely
-  fill, small orders that keep trading just ahead of one large buyer, and
-  fills between related accounts.
+  fill, small orders that keep trading just ahead of one large buyer, fills
+  between related accounts, offers whose grants lapse undelivered, a
+  provider's dear offer that trades only against a lone buyer, and orders
+  that expire and come straight back with a short deadline.
 
 ## Sealed batches (planned, in quill-cloud-proxy)
 
@@ -431,6 +506,91 @@ gateway repository's design.
 4. The provider's offer screen, the buyer's order screen, the public tape.
 5. Sealed batches.
 
+## Open problems
+
+Review turned these up. None is settled. Each belongs to the step that
+builds the part it concerns, except the first, which decides how much of
+the ledger has to change and so comes before step 2.
+
+- **How the rows reach the ledger.** The ledger's reservation was made for
+  a request. It is taken for a workspace and an API key, it expires if it
+  is not settled in time (a sweep returns it), and it settles once, for one
+  amount. A spare order holds money for up to 48 hours and is charged once
+  per grant. Two ways to close the gap:
+  - *Settle once.* The hold is one reservation that lives as long as the
+    order. The exchange adds up the grants' charges itself (it already
+    keeps the order's charged total), and the release settles the
+    reservation for that total, which returns the rest. The ledger then
+    writes the buyer's balance twice per order however many grants there
+    are, which matters because live requests write the same row. The
+    charge rows become the record that total is checked against and what
+    providers are paid from. The buyer sees the whole hold as reserved
+    until the order ends, and the reservation needs a life longer than a
+    request's and a sweep that leaves it alone.
+  - *Capture as you go.* Each charge row takes its part of the hold when
+    its grant settles. The buyer's balance follows the work, and a lost
+    exchange database leaves less uncollected. But the ledger needs a
+    reservation that can be drawn down in parts, and every grant writes
+    the buyer's balance.
+
+  Either way the provider's side is new. The ledger pays earnings today
+  for an app's markup and for a custom model, each under its own kind. A
+  provider's share of spare work needs a kind of its own, and it can be
+  paid as one sum per provider per pass of the worker, not one write per
+  grant. And a reservation today names an API key: a spare order needs a
+  rule for which key that is, or a hold that belongs to the workspace
+  alone.
+- **Refused holds, retries and races.** An outbox row has one mark,
+  `applied_at`, and it means the ledger has given its final answer. A hold
+  the ledger refuses for lack of funds is marked applied, and the order is
+  rejected in the same step. A failure that is not final, such as a
+  timeout, leaves the row unmarked; the count of attempts and the time of
+  the next one are kept beside the row, because the row itself changes
+  once. A cancel can arrive while the hold of a `pending_new` order is
+  still on its way. The release written for every final order covers that,
+  provided the worker applies one order's rows in the order they were
+  written. The alternative is to take the hold in the request that places
+  the order, before the order is written: no order then waits on a hold,
+  at the price of a ledger call on the way in.
+- **Locks.** A round locks its grade row `FOR NO KEY UPDATE`, which keeps
+  a second matcher out and lets new orders and offers in. A test shows
+  both, and that `FOR UPDATE` would keep new orders out. The transactions
+  of step 2 need one lock order to stay clear of deadlocks: grants, then
+  the order, then the offer. An offer's running count is one row that
+  every claim and every report for that offer updates. If a busy offer
+  makes it a bottleneck, the count can be derived from the offer's claimed
+  grants.
+- **Retention.** Settled grants and ledger rows are to leave by partition.
+  PostgreSQL requires the partition key in every unique key, and the
+  outbox's limits (one hold and one release per order, one charge per
+  grant) are unique keys. So the key has to be a value that every row of
+  an order shares, such as the order's creation time, carried on its
+  grants and ledger rows and tied to the order by the foreign key. An
+  order's rows then leave together and the limits still hold.
+- **Which grant runs first.** A round's grants share one creation time, so
+  within a round a gateway takes them in id order. If gateways, and not
+  capacity, are what work waits for, a grant should carry its order's
+  deadline and be claimed earliest first. The indexes on a grant's offer
+  and on its round come with the readers that need them (the provider's
+  screen, the tape).
+- **Sizing a hold without knowing the model.** The hold is a ceiling on
+  the order's weighted tokens, and the buyer does not know which model
+  will run. The members of a grade count tokens differently, and a model
+  that reasons spends output tokens the buyer never sees. The ceiling has
+  to be stated in the grade's terms and enforced by the gateway as it runs
+  each request. For a sealed batch only the gateway's enclave can count.
+- **Rolling over at the deadline.** Running unfinished work at the
+  ordinary price has to keep it in confidential compute. The ordinary
+  lane's grade aliases promise no privacy floor today, so a rollover needs
+  a route limited to confidential providers. It also needs a funding check
+  of its own, because the hold was sized at the order's limit and the
+  ordinary price is higher. And expiry has to run for a halted grade,
+  where no round does.
+- **Sealed batches that wait.** A sealed order can wait up to 48 hours.
+  The key that opens it has to outlive a gateway release and work for
+  whichever replica claims the grant, and the operator must not be able to
+  use it. That design belongs to the gateway repository.
+
 ## Decisions for the operator
 
 - **Rate-card shape.** Cached 1, input 10, output 40 is a common list-price
@@ -441,11 +601,18 @@ gateway repository's design.
   batch pays its own limit), a midpoint (pays providers more, gives buyers
   more reason to shade), or a price per buyer (each pays the best bid it kept
   waiting: fewer reasons to shade, but two prices in one round).
-- **Tie-break.** Deadline before arrival is unusual. Arrival only is the
-  conventional alternative; smallest order first would finish more orders.
+- **Tie-break.** Deadline before arrival is unusual, and a buyer can claim a
+  deadline it does not need. Arrival only is the conventional alternative
+  and cannot be claimed; smallest order first would finish more orders.
+- **Rounding.** A charge rounds to the nearest microdollar per grant. That
+  favors neither side on average and lets a buyer who splits work into tiny
+  orders shave up to half a microdollar per grant. Rounding up would close
+  that and would cost every buyer up to a microdollar per grant.
 - **Fee.** The split takes any rate; none is chosen.
 - **What a fill reveals.** The model, the provider, or both.
 - **The operator's own capacity.** Whether it may be offered at all, and
   whether the published price should leave out rounds it supplied.
-- **Missed deadlines.** Drop by default, or roll to the ordinary lane by
-  default.
+- **Missed deadlines.** Drop by default, or roll to the ordinary price by
+  default once a rollover can stay in confidential compute.
+- **How the ledger is charged.** Settle each order once at the end, or
+  capture each grant as it lands (Open problems, first item).
