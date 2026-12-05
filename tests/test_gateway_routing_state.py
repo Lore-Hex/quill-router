@@ -196,15 +196,19 @@ def test_implicit_cache_write_seeds_affinity_like_a_read(monkeypatch):
             for tier in endpoint.price_tiers
         )
 
-    def settle(**cache_counts: int) -> None:
+    def settle(*, want_discounted: bool = True, **cache_counts: int) -> None:
         response = client.post("/v1/internal/gateway/authorize", json=body)
         assert response.status_code == 200, response.text
         data = response.json()["data"]
         selected = next(
-            (route["endpoint_id"] for route in data["route_candidates"] if discounted(route["endpoint_id"])),
+            (
+                route["endpoint_id"]
+                for route in data["route_candidates"]
+                if discounted(route["endpoint_id"]) == want_discounted
+            ),
             None,
         )
-        assert selected is not None, "fixture model needs a cache-discounted route"
+        assert selected is not None, "fixture model needs both discounted and full-price routes"
         response = client.post(
             "/v1/internal/gateway/settle",
             json={
@@ -222,6 +226,9 @@ def test_implicit_cache_write_seeds_affinity_like_a_read(monkeypatch):
         assert response.status_code == 200, response.text
 
     settle()
+    assert state.session_count == 0
+    # A write on a route that bills cache reads at full price is not a reason to pin.
+    settle(want_discounted=False, cache_creation_input_tokens=8)
     assert state.session_count == 0
     settle(cache_creation_input_tokens=8)
     assert state.session_count == 1
