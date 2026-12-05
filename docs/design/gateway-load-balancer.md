@@ -25,7 +25,7 @@ Four of the items step 3 left unverified were done in production on
 
 The GCP gateways are four regional groups of two Confidential Space VMs.
 Clients reach them through DNS: quill-cloud-proxy's reconciler attests each
-VM and publishes the VMs' own addresses under the API names. That has three
+VM and publishes the VMs' own addresses under the API names. That has four
 limits the fleet has outgrown:
 
 - **No scale-in, and slow rollouts.** DNS cannot stop sending a VM new
@@ -256,8 +256,9 @@ planned.
 
 Three values. `off` is what the fleet did before: the API names resolve to
 the attested VMs' own addresses. `mixed` publishes the balancer's address
-beside them, so about one client in N+1 takes the balancer: a canary with no
-routing policy. `only` publishes the balancer's address alone. It applies to
+beside them, so some clients take the balancer: a canary with no routing
+policy. How many depends on clients' resolvers and address choice, not a
+fixed fraction. `only` publishes the balancer's address alone. It applies to
 the canonical name and the names derived from it. The per-region names keep
 VM addresses in every setting: the rollout's gates and the regional monitors
 need them.
