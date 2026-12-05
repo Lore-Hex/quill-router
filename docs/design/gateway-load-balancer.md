@@ -632,7 +632,11 @@ is a reviewed change:
   the whole run. The decision follows the addresses through a rollback too:
   going from `only` back to `off`, the reconciler writes its setting before
   the A records change, and while a resolver still answers the balancer's
-  address for the canonical name the run still collects the regions.
+  address for the canonical name the run still collects the regions. What
+  a resolver caches can still cost one record lifetime: a region promoted
+  from cold while its alias is cached is missed until that answer expires,
+  and a cold region's answer cached from `off` lists VMs, which are
+  collected, and fail the run if they are gone.
 
   The balancer's address stays a target: the key it returns is one VM's,
   reached twice, and one document in the log. Each target fails closed as
