@@ -272,6 +272,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/opencode-deepseek",
     "/docs/deepseek-harness",
     "/docs/gomodel",
+    "/docs/agentrun",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -1703,6 +1704,21 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I send a GoModel request to TrustedRouter?",
              "Name a TrustedRouter model such as trustedrouter/auto, or prefix a catalog model "
              "with the provider name, as in trustedrouter/anthropic/claude-sonnet-4.6."),
+        ),
+    ),
+    "docs/agentrun": PublicPage(
+        template="public/agentrun_docs.html",
+        title="AgentRun with TrustedRouter: model gateway setup",
+        description="Run AgentRun's pi, Codex, OpenCode and Claude harnesses on one TrustedRouter key: save it as the model gateway, pick a default model, and choose who sees prompts.",
+        faq_items=(
+            ("How do I use TrustedRouter in AgentRun?",
+             "Open Settings, Model keys, and choose Use a model gateway. Enter the address "
+             "https://api.trustedrouter.com/v1 and a TrustedRouter key, choose Test, pick a "
+             "default model such as openai/gpt-6.1-terra, and save."),
+            ("Does AgentRun's Claude harness work through TrustedRouter?",
+             "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
+             "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
+             "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -3621,7 +3637,7 @@ def public_page_html(
         extra_context=(
             (opencode_context() | gateway_cost_context())
             if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
-            else opencode_context() if page_key == "coding-agent-api-keys"
+            else opencode_context() if page_key in {"coding-agent-api-keys", "docs/agentrun"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
@@ -5861,6 +5877,8 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         "custom model API setup, config file, and trustedrouter/trusted for confidential open models.",
         f"- [GoModel with TrustedRouter](https://{domain}/docs/gomodel): "
         "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
+        f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
+        "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",
