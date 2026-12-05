@@ -247,6 +247,13 @@ STALL_PROBE_SECONDS = .01
 STALL_LATE_SECONDS = .01
 STALL_BUDGET_SECONDS = .03
 
+# A test-only latency guard on the winner, far tighter than the product's
+# 250 ms bound. The winner observes about 90 ms after the boundary, and under
+# heavy load at most about 150 ms, so the 250 ms bound alone would let some
+# 150 ms of added latency pass; this one catches about 90 ms or more. It is
+# not a production contract.
+OBSERVED_WITHIN_SECONDS = .18
+
 
 class HostStallWarning(UserWarning):
     """A real-thread attempt was discarded because the host stalled it."""
@@ -277,7 +284,7 @@ class StallProbe:
             woke = time.monotonic()
             self.wakes["thread"].append((woke, woke-before-STALL_PROBE_SECONDS))
 
-    async def sleep_until(self, boundary):
+    async def sleep_until(self, boundary, *, cap=.05):
         """Sleep until the wall-clock ``boundary``; only wakes from then on count.
 
         The run's boundary wait goes through here, so the instant the summary
@@ -285,11 +292,11 @@ class StallProbe:
         sleep on the monotonic clock, and while NTP slews the wall clock it can
         end a few milliseconds before the wall-clock boundary, starting the
         owners in the previous slot; so wait out any remainder, but never more
-        than 50 ms past the boundary on the monotonic clock, so a wall clock
+        than ``cap`` past the boundary on the monotonic clock, so a wall clock
         stepped back cannot stretch the wait.
         """
         self.since = time.monotonic()+boundary-time.time()
-        while (left := min(boundary-time.time(), self.since+.05-time.monotonic())) > 0:
+        while (left := min(boundary-time.time(), self.since+cap-time.monotonic())) > 0:
             await asyncio.sleep(left)
 
     async def stop(self):
@@ -443,6 +450,13 @@ async def test_stall_probe_counts_only_wakes_from_the_boundary_on():
     assert before+.018 <= watch.since <= after+.022
     watch.wakes = {"loop": [(watch.since-.05, .3)], "thread": [(watch.since-.05, .3), (watch.since+.12, .2)]}
     assert watch.summary()["lost_seconds"] == {"loop": 0, "thread": .2}
+
+    # With nothing blocking, the wait ends at the boundary: never before it,
+    # and not at the cap, widened here so that only a wait that runs to the cap
+    # can miss it, not a slow wake on a loaded host.
+    boundary = time.time()+.02
+    await watch.sleep_until(boundary, cap=1.)
+    assert boundary <= time.time() < boundary+.5
 
 
 async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, stall=None):
@@ -638,6 +652,9 @@ def check_real_threads_asyncio_owner(run):
     assert len(db.worker_threads) >= 2 and threading.get_ident() not in db.worker_threads
     published = [t for t in traces if t["outcome"] == "published"]
     assert len(published) == len({t["slot"] for t in published}) > 0
+    late = [(t["boot"], (t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6) for t in published
+            if t["observed_at_ns"] > t["slot"]*2_000_000_000+round(OBSERVED_WITHIN_SECONDS*1e9)]
+    assert not late, f"published observations later than {OBSERVED_WITHIN_SECONDS}s after the boundary (ms): {late}"
     assert db.claim_commits > 0
     assert any(t["outcome"] == "lost_claim" for t in traces)
     assert len(diagnostics) >= len(releases)
