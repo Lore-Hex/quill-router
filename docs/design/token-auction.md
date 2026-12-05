@@ -61,11 +61,11 @@ The mix is the index's own: it publishes 80 : 17 : 3 with every level and the
 auction uses the same one, so a job with that mix pays the quoted percentage
 of the index to within rounding. A peg rounds down to a whole price and each
 grant's charge rounds to a microdollar, so a billion tokens in that mix at
-100% of a $133 index cost $132.999997. What the index does not publish is
-how much dearer an output token is than an input token. The 1 : 10 : 40
-shape (output four times input, cached a tenth of it) is a common list-price
-shape and a choice, not a measurement of each grade's members (see
-Decisions).
+100% of a $133 index, charged in one grant, cost $132.999997. What the index
+does not publish is how much dearer an output token is than an input token.
+The 1 : 10 : 40 shape (output four times input, cached a tenth of it) is a
+common list-price shape and a choice, not a measurement of each grade's
+members (see Decisions).
 
 ## Orders and offers
 
