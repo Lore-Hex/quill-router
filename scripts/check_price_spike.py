@@ -199,6 +199,21 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
             "prompt", Decimal("0.00000005"), Decimal("0.00000010"),
         ),
         # Featherless's authenticated GET https://api.featherless.ai/v1/models,
+        # 2026-12-05 authenticated per-model details: these six continuing
+        # input/output rates were individually approved. No cache or tier change.
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "prompt", Decimal("2.64e-7"), Decimal("9e-7")),
+        ("deepseek/deepseek-v3.2 [featherless:featherless:deepseek-ai/DeepSeek-V3.2]",
+         "completion", Decimal("4.1e-7"), Decimal("1.6e-6")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "prompt", Decimal("1.5e-7"), Decimal("5e-7")),
+        ("xiaomi/mimo-v2.6-flash-mopd [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-MOPD]",
+         "completion", Decimal("4.2e-7"), Decimal("1e-6")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "prompt", Decimal("1.078e-7"), Decimal("2.5e-7")),
+        ("xiaomi/mimo-v2.6-flash-rl [featherless:featherless:XiaomiMiMo/MiMo-V2.6-Flash-RL]",
+         "completion", Decimal("2.8e-7"), Decimal("8e-7")),
+        # Prior, independently verified exception:
         # verified 2026-10-11: XiaomiMiMo/MiMo-V2.6-Distill-Qwen-9B reports
         # prompt=0.0000004312 and completion=0.00000112 USD/token (4x), with
         # model_class=qwen3_5-9b. Its docs describe niche-model multipliers:
