@@ -188,15 +188,24 @@ resource "google_compute_firewall" "gateway_health" {
 resource "google_compute_health_check" "gateway" {
   project             = local.gcp_project_id
   name                = "tr-gateway-liveness"
-  description         = "The gateway workload's liveness answer (200 serving, 503 draining), from the load balancer's probers"
+  description         = "The gateway workload's readiness answer (200 ready once it has served an attestation, 503 starting or draining), from the load balancer's probers"
   check_interval_sec  = 5
   timeout_sec         = 5
   healthy_threshold   = 2
   unhealthy_threshold = 2
 
+  # /ready answers 200 with the body "ready" only once the gateway has served
+  # an attestation over its TLS listener, and 503 while starting or draining
+  # (Lore-Hex/quill-cloud-proxy#1005). A VM a group adds or replaces therefore
+  # takes no balancer connection before it can attest. Requiring the body
+  # keeps an older image, which answers "ok" on every path, out of the
+  # balancer. The gateway tooling refuses the setting mixed or only unless the
+  # check reads exactly this. The resource keeps its old name: renaming would
+  # replace the check on the backend service.
   http_health_check {
     port         = local.gateway_health_port
-    request_path = "/"
+    request_path = "/ready"
+    response     = "ready"
   }
 
   # Health transitions of the backends (an instance going healthy or

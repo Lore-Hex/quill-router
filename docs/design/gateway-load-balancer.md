@@ -546,6 +546,15 @@ until the reviewed change that lifts it.
   balancer for those minutes: every name moves to VM addresses and back.
   Either liveness comes to mean "can attest", or item 4 gets an allowance for
   an instance's first minutes.
+  **Built:** the gateway answers `/ready` on its health port with 200 and
+  the body `ready` only once it has served an attestation (503 while
+  starting or draining), and item 4 judges only the instances the balancer
+  reports HEALTHY (Lore-Hex/quill-cloud-proxy#1005). The balancer's health
+  check asks for `/ready` and requires the body `ready` (this repository's
+  `infra/gateway_lb.tf`), applied only once every region runs that release:
+  an older image answers `ok` on every path and so fails the check. The
+  gateway tooling refuses `mixed` and `only`, and every pass with the
+  setting on withdraws, unless the check reads exactly that.
 
 Before `mixed`, also:
 
