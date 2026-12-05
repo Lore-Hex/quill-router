@@ -247,12 +247,15 @@ STALL_PROBE_SECONDS = .01
 STALL_LATE_SECONDS = .01
 STALL_BUDGET_SECONDS = .03
 
-# A test-only latency guard on the winner, far tighter than the product's
-# 250 ms bound. The winner observes about 90 ms after the boundary, and under
-# heavy load at most about 150 ms, so the 250 ms bound alone would let some
-# 150 ms of added latency pass; this one catches about 90 ms or more. It is
-# not a production contract.
-OBSERVED_WITHIN_SECONDS = .18
+# A test-only latency guard on the winner's observe path, from its admitted
+# cycle start (the trace's claim_start_us) to its observation; the product's
+# 250 ms bound from the slot boundary stays as it is. The fake serves that path
+# in about 85 ms (at most 94 ms under heavy load), and this bound leaves room for
+# a host stall within the probe's 30 ms budget on top. The 250 ms bound alone
+# would let some 150 ms of added latency pass; this one catches about 45 ms or
+# more. Measured from the owner's own start, it does not fail a correct owner
+# that a loaded host starts late. It is not a production contract.
+OBSERVE_PATH_WITHIN_SECONDS = .13
 
 
 class HostStallWarning(UserWarning):
@@ -284,7 +287,7 @@ class StallProbe:
             woke = time.monotonic()
             self.wakes["thread"].append((woke, woke-before-STALL_PROBE_SECONDS))
 
-    async def sleep_until(self, boundary, *, cap=.05):
+    async def sleep_until(self, boundary, *, clock=None):
         """Sleep until the wall-clock ``boundary``; only wakes from then on count.
 
         The run's boundary wait goes through here, so the instant the summary
@@ -292,12 +295,15 @@ class StallProbe:
         sleep on the monotonic clock, and while NTP slews the wall clock it can
         end a few milliseconds before the wall-clock boundary, starting the
         owners in the previous slot; so wait out any remainder, but never more
-        than ``cap`` past the boundary on the monotonic clock, so a wall clock
-        stepped back cannot stretch the wait.
+        than 50 ms past the boundary on the monotonic clock, so a wall clock
+        stepped back cannot stretch the wait. A test of the wait itself passes
+        ``clock``, with ``time``, ``monotonic`` and an async ``sleep``.
         """
-        self.since = time.monotonic()+boundary-time.time()
-        while (left := min(boundary-time.time(), self.since+cap-time.monotonic())) > 0:
-            await asyncio.sleep(left)
+        wall, mono, sleep = ((time.time, time.monotonic, asyncio.sleep) if clock is None
+                             else (clock.time, clock.monotonic, clock.sleep))
+        self.since = mono()+boundary-wall()
+        while (left := min(boundary-wall(), self.since+.05-mono())) > 0:
+            await sleep(left)
 
     async def stop(self):
         self.done.set()
@@ -451,12 +457,52 @@ async def test_stall_probe_counts_only_wakes_from_the_boundary_on():
     watch.wakes = {"loop": [(watch.since-.05, .3)], "thread": [(watch.since-.05, .3), (watch.since+.12, .2)]}
     assert watch.summary()["lost_seconds"] == {"loop": 0, "thread": .2}
 
-    # With nothing blocking, the wait ends at the boundary: never before it,
-    # and not at the cap, widened here so that only a wait that runs to the cap
-    # can miss it, not a slow wake on a loaded host.
-    boundary = time.time()+.02
-    await watch.sleep_until(boundary, cap=1.)
-    assert boundary <= time.time() < boundary+.5
+
+class SteppedClock:
+    """Wall and monotonic clocks that move only when slept on.
+
+    Each ``wall_lag`` entry holds the wall clock back by that much on one
+    sleep, as NTP slewing or a step back would; later sleeps move both alike.
+    """
+
+    def __init__(self, *wall_lag):
+        self.wall, self.mono, self.wall_lag, self.sleeps = 1024., 64., list(wall_lag), []
+
+    def time(self):
+        return self.wall
+
+    def monotonic(self):
+        return self.mono
+
+    async def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.mono += seconds
+        self.wall += seconds-(self.wall_lag.pop(0) if self.wall_lag else 0)
+
+
+async def test_boundary_wait_ends_at_the_boundary_and_never_past_its_cap():
+    """A controlled clock, so a descheduled host cannot fail it: the wait ends
+    exactly at the wall-clock boundary, waits out a sleep the wall clock cut
+    short, and never runs more than 50 ms past the boundary on the monotonic
+    clock. The offsets are binary fractions, so the clock arithmetic is exact.
+    """
+    watch = StallProbe()
+    await watch.stop()
+
+    clock = SteppedClock()
+    await watch.sleep_until(clock.wall+2**-6, clock=clock)
+    assert watch.since == clock.mono == 64+2**-6 and clock.sleeps == [2**-6]
+
+    # A slewing wall clock ends the monotonic sleep early: wait out the rest.
+    clock = SteppedClock(2**-8)
+    boundary = clock.wall+2**-6
+    await watch.sleep_until(boundary, clock=clock)
+    assert clock.wall == boundary and clock.sleeps == [2**-6, 2**-8]
+
+    # A wall clock stepped back half a second stops the wait at the cap.
+    clock = SteppedClock(.5)
+    await watch.sleep_until(clock.wall+2**-6, clock=clock)
+    assert clock.sleeps == [2**-6, pytest.approx(.05)] and clock.mono == pytest.approx(watch.since+.05)
 
 
 async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, stall=None):
@@ -652,9 +698,9 @@ def check_real_threads_asyncio_owner(run):
     assert len(db.worker_threads) >= 2 and threading.get_ident() not in db.worker_threads
     published = [t for t in traces if t["outcome"] == "published"]
     assert len(published) == len({t["slot"] for t in published}) > 0
-    late = [(t["boot"], (t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6) for t in published
-            if t["observed_at_ns"] > t["slot"]*2_000_000_000+round(OBSERVED_WITHIN_SECONDS*1e9)]
-    assert not late, f"published observations later than {OBSERVED_WITHIN_SECONDS}s after the boundary (ms): {late}"
+    slow = [(t["boot"], (t["observed_at_ns"]-t["claim_start_us"]*1000)/1e6) for t in published
+            if t["observed_at_ns"]-t["claim_start_us"]*1000 > round(OBSERVE_PATH_WITHIN_SECONDS*1e9)]
+    assert not slow, f"observe paths over {OBSERVE_PATH_WITHIN_SECONDS}s from the admitted start (ms): {slow}"
     assert db.claim_commits > 0
     assert any(t["outcome"] == "lost_claim" for t in traces)
     assert len(diagnostics) >= len(releases)
