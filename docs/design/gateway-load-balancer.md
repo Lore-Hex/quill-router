@@ -30,6 +30,24 @@ limits the fleet has outgrown:
   cannot hand new connections to a region with room.
 - **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
   could only scale out, for the first reason.
+- **No locality.** Each new connection picks one of the eight addresses at
+  random, so one client's requests land in a different region from one
+  connection to the next. Two things key on the region and miss when a
+  session hops. One is upstream implicit prompt caches: Google's implicit
+  cache for Gemini (google-ai-studio, where we cannot set a TTL or a cache
+  key) appears to be local to the region that calls it. The other is the
+  control plane's sticky routing: `routing_state.py` is held in each
+  process, and `routes/internal/gateway.py` keys a session by
+  `authorization.region`. A pilot on 2026-12-05 sent 5-turn Neon sessions
+  with a new connection per request: through the canonical name, 3 of 4
+  warm turns hit and 49% of input tokens were cached; through
+  `api-us-west1.quillrouter.com`, 4 of 4 and 73%, level with OpenRouter's
+  72%. That is one run per cell, so treat it as a lead, not a measurement
+  ("Before `only`", the locality check). A balancer in `UTILIZATION` mode
+  sends a client to its nearest region with room and spills only past
+  `max_utilization`, so under `only` a session stays in one region except
+  during overflow and drains. `mixed` does not give this: about one
+  connection in nine takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -642,6 +660,24 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
+- **Locality, measured.** "Why" counts locality as a benefit of `only`,
+  measured so far by one small pilot. Before `only` is set, and again after
+  it is set, check it. From one client, with a new connection per request,
+  send at least 20 sessions of 5 or more turns of `google/gemini-4-neon` on
+  a shared prefix of over 4,096 tokens, with gaps of 10 s and 60 s. Record
+  each response's gateway region and `usage.prompt_tokens_details.cached_tokens`.
+  Run the same sessions three ways: through the canonical name, through
+  one region's own name, and through the balancer's address (`--connect-ip`,
+  as in step 1; never logged or committed). The check passes when, through
+  the balancer, at least 95% of turns land in the session's first region
+  and the cached share is within 5 points of the one-region run. If the
+  region holds but the cached share does not, the cache is per VM, not per
+  region, and locality alone will not fix it. Write the result down here.
+  A run of this size costs under $2. Three limits stay true whatever the
+  result. The policy names (`api.confidential.*`, `api.trusted.*`) keep
+  instance addresses, so they get none of this. A drain or an overflow
+  still moves a session. And nearest-region routing is not data residency:
+  nothing here promises that an EU caller stays in the EU.
 
 ## Step 5: autoscaling
 
