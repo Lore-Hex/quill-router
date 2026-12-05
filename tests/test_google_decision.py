@@ -93,6 +93,18 @@ def test_google_decision_catalog_hold_and_exact_prepaid_tariff(monkeypatch, tmp_
     assert set(endpoints) == {f"{model.id}@google-ai-studio/prepaid"}
     assert model.prompt_price_microdollars_per_million_tokens == 105500
     assert model.completion_price_microdollars_per_million_tokens == 0
+    from trusted_router.catalog_deployment import apply_gateway_admission_holds
+
+    monkeypatch.setenv("TR_ENVIRONMENT", "production")
+    monkeypatch.setenv("TR_PRIMARY_REGION", "")
+    for region, visible in [
+        ("us-central1", True), ("europe-west4", True), ("southamerica-east1", True),
+        ("eu-west-3", False), ("australiaeast", False), ("unknown", False), ("", False),
+    ]:
+        monkeypatch.setenv("TR_SERVING_REGION", region)
+        regional_models, regional_endpoints = dict(models), dict(endpoints)
+        apply_gateway_admission_holds(regional_models, regional_endpoints)
+        assert bool(regional_endpoints) == visible and (model.id in regional_models) == visible
 
 
 @pytest.mark.parametrize("old,new", [("per 1M", "per 1k"), ("USD", "EUR"), ("$0.10", "$0"), ("0 output tokens", "charged"), ("Standard", "Batch")])
