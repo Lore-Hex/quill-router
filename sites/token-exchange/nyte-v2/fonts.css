@@ -82,3 +82,32 @@ body[data-market="new-york"] {
   --sans: "ABC Pelikan", "Helvetica Neue", Arial, sans-serif;
   --mono: "ABC Pelikan Mono", ui-monospace, monospace;
 }
+
+/* Other exchanges reuse some New York HTML. Keep their pre-Pelikan stacks. */
+body[data-market]:not([data-market="new-york"]) {
+  --font-sans: "Helvetica Neue", Arial, sans-serif;
+  --font-condensed: "Arial Narrow", sans-serif;
+  --font-mono: Menlo, monospace;
+  --sans: var(--font-sans);
+  --mono: var(--font-mono);
+}
+
+/* Keep the original mobile line lengths with the narrow cut, not smaller text. */
+@media (max-width: 359px) {
+  body[data-market="new-york"] .hdr > .btn-sm,
+  body[data-market="new-york"] .buy-seller,
+  body[data-market="new-york"] .v3-case-proof .v3-big {
+    font-family: "ABC Pelikan Condensed", var(--sans);
+  }
+}
+
+@media (max-width: 480px) {
+  body[data-market="new-york"] .cw-hero h1,
+  body[data-market="new-york"] .mv3-hero h1,
+  body[data-market="new-york"] .bv3-hero h1 {
+    font-family: "ABC Pelikan Condensed", var(--sans);
+  }
+  body[data-market="new-york"] .bv3-settings code {
+    font-family: "ABC Pelikan Condensed", var(--mono);
+  }
+}
