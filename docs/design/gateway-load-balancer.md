@@ -30,6 +30,31 @@ limits the fleet has outgrown:
   cannot hand new connections to a region with room.
 - **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
   could only scale out, for the first reason.
+- **No locality.** Each new connection picks one of the canonical addresses
+  at random, so one client's requests land in a different region from one
+  connection to the next. Two things key on where a request lands and can
+  miss when a session hops. One is upstream implicit prompt caches, such as
+  Google's for Gemini (google-ai-studio, where we cannot set a TTL or a
+  cache key), if they are local to the calling region or machine. The other
+  is the control plane's sticky routing: `routes/internal/gateway.py` keys a
+  session by `authorization.region`, so holding the region fixes that part
+  of the key. It does not fix `routing_state.py` being held per process.
+  Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
+  and 60 s gaps, each session with its own prefix, a new connection per
+  request, both arms run at the same time. Through the canonical name, 26
+  of 48 warm turns hit, with 39-42% of input cached, and every session
+  changed region. Through `api-us-west1.quillrouter.com`, 44 of 48 hit, with
+  66-69% cached. In the canonical arm, a turn that stayed in the previous
+  turn's region hit 16 of 18 times; a turn that changed region hit 10 of
+  30. The pinned sessions cost the caller 32% less. Region hopping is the
+  main cause of Neon cache misses here. A balancer in `UTILIZATION` mode sends a
+  client to its nearest region with room and spills only past
+  `max_utilization`, so under `only` a session would stay in one region
+  except during overflow and drains. GEO DNS
+  (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
+  same locality without the proxy; the reconciler refuses the two
+  together, so this is a choice between them. `mixed` does not give this: only a
+  small share of connections takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -642,6 +667,27 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
+- **Locality, measured.** "Why" counts locality as a benefit of `only`,
+  from the 2026-12-05 measurement. Repeat it through the balancer. From one client, with a new
+  connection per request, run `google/gemini-4-neon` sessions of 5 or more
+  turns, at least 20 sessions per gap (10 s and 60 s) per arm. Give every
+  session its own prefix of over 4,096 tokens, so sessions and arms cannot
+  warm the cache for each other. Record each response's gateway region and
+  `usage.prompt_tokens_details.cached_tokens`. The 2026-12-05 run compared
+  the canonical name with one region's own name (above): the one-region
+  arm won by 27 percentage points of cached share. Before `only`, add the
+  balancer's address as a third arm (`--connect-ip`, as in step 1; never logged or
+  committed): at least 95% of turns should land in the session's first
+  region, with a cached share within 5 percentage points of the one-region
+  arm. After `only`, the canonical arm is the balancer arm; rerun it once.
+  A region that holds while caching does not points to something else:
+  the machine within the region, eviction, or the provider's best effort.
+  Write the result down here. A run of this size costs about $5 to $10.
+  Three limits stay true whatever the result. The policy names
+  (`api.confidential.*`, `api.trusted.*`) keep instance addresses, so they
+  get none of this. A drain or an overflow still moves a session. And
+  nearest-region routing is not data residency: nothing here promises that
+  an EU caller stays in the EU.
 
 ## Step 5: autoscaling
 
