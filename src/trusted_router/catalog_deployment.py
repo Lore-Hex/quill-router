@@ -37,6 +37,7 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
     if _gateway_cloud_upgraded():
         return frozenset()
     return frozenset({
+        ("google/gemini-decision-1", "google-ai-studio"),
         ("deepseek/deepseek-ocr-2", "privatemode"),
         ("nomic-ai/nomic-embed-text", "tinfoil"),
         ("qwen/qwen3-embedding-4b", "privatemode"),
