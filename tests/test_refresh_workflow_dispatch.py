@@ -23,7 +23,8 @@ PARSER = "scripts/pricing/parsers/fixture.py"
 VECTORS = "fastpath/testdata/model_alias_vectors_v1.json"
 PUBLICATION_COMMANDS = {
     "bash": "real", "git": "wrapped", "jq": "real", "cat": "real",
-    "date": "real", "seq": "real", "mktemp": "real", "grep": "real", "gh": "fake", "sleep": "fake",
+    "date": "wrapped", "seq": "real", "mktemp": "real", "grep": "real", "gh": "fake", "sleep": "fake",
+    "uv": "fake", "timeout": "real",
 }
 
 
@@ -159,6 +160,13 @@ def remove_publication_guard(script: str, guard: str) -> str:
         # Leave the accepted SHA without its own exact-SHA CI run.
         before = 'if gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" -f scope=paths; then'
         after = "if true; then"
+    elif guard == "reproduce_unreset_tree":
+        # Reproduce on the working tree as the refresh left it, not the tested SHA's.
+        before, after = "git reset -q --hard HEAD || return 1", ":"
+    elif guard == "reproduce_free":
+        # Let the reproduction's time cost the round's poll budget nothing.
+        before = "ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))"
+        after = ":"
     else:
         raise AssertionError(f"Unknown mutation: {guard}")
     assert script.count(before) == 1, f"Mutation target missing or ambiguous: {guard}"
@@ -239,6 +247,8 @@ class PublicationRepo:
         main_ci: list[dict[str, object]] | None = None,
         main_ci_fault: str | None = None,
         poll_move: tuple[int, str] | None = None,
+        reproduce: str | None = None,
+        reproduce_seconds: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         if changed:
             snapshot = self.clone / "src/trusted_router/data/openrouter_snapshot.json"
@@ -258,6 +268,12 @@ class PublicationRepo:
         }] for state in states]}
         if rerun_fault:
             scenario["rerun_fault"] = rerun_fault
+        if reproduce is not None:
+            # The offline reproduction of a failed run (fake uv): fails,
+            # passes (the default, a flake) or error.
+            scenario["reproduce"] = reproduce
+        if reproduce_seconds:
+            scenario["reproduce_seconds"] = reproduce_seconds
         if move_main:
             peer = self.root / "peer"
             self.git("clone", "-q", str(self.root / "origin.git"), str(peer))
@@ -344,11 +360,12 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
             if real_git.is_file():
                 executable = str(real_git.resolve())
             commands[name] = executable
-        else:
+        elif PUBLICATION_COMMANDS[name] != "wrapped":
             (bin_dir / name).symlink_to(executable)
     # An allowlisted PATH prevents accidentally calling a real gh or another
     # network client if the workflow changes. Git only permits local transports.
-    for name in ("gh", "git"):
+    # Date runs on a clock the fake uv can move on (refresh_publish_date.sh).
+    for name in ("gh", "git", "uv", "date"):
         path = bin_dir / name
         fixture = (ROOT / f"tests/fixtures/refresh_publish_{name}.sh").read_text()
         path.write_text(f"#!{commands['bash']}\n" + fixture.split("\n", 1)[1])
@@ -364,7 +381,7 @@ def publication_repo(tmp_path: Path, publication_script: str) -> PublicationRepo
         "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
         "GIT_TEMPLATE_DIR": str(empty), "GIT_ALLOW_PROTOCOL": "file",
         "GIT_EXEC_PATH": git_exec_path,
-        "REAL_GIT": commands["git"],
+        "REAL_GIT": commands["git"], "REAL_DATE": commands["date"],
         "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.hooksPath",
         "GIT_CONFIG_VALUE_0": str(empty), "GIT_CONFIG_KEY_1": "commit.gpgsign",
         "GIT_CONFIG_VALUE_1": "false", "GIT_AUTHOR_NAME": "Test",
@@ -600,6 +617,8 @@ def test_publication_rejects_unsuccessful_ci(publication_repo: PublicationRepo, 
     assert_snapshot_withheld(publication_repo, result)
     assert f"CI concluded '{conclusion}'" in result.stdout
     assert len(reruns(publication_repo)) == (1 if conclusion == "failure" else 0)
+    # Only a failure is reproduced offline (the default answer here: a flake).
+    assert len(reproductions(publication_repo)) == (1 if conclusion == "failure" else 0)
     # A failed run (never a cancelled one) names itself for the quarantine
     # step, which reads its failure records.
     output = Path(publication_repo.env["GITHUB_OUTPUT"])
@@ -661,6 +680,72 @@ def test_a_failed_rerun_request_withholds_the_snapshot(publication_repo: Publica
     assert "could not rerun the failed jobs of ci run 1234" in result.stdout
 
 
+def reproductions(repo: PublicationRepo) -> list[list[str]]:
+    return [event[1:] for event in repo.events if event[0] == "uv"]
+
+
+def test_a_failure_that_reproduces_offline_is_not_rerun(publication_repo: PublicationRepo) -> None:
+    # 2026-12-05: a description length the data broke failed the rerun the
+    # same way 15 minutes later. A failure that fails again offline on the
+    # exact snapshot goes straight to the quarantine step.
+    result = publication_repo.run(run_states=[("completed", "failure", 1)], reproduce="fails")
+    assert_snapshot_withheld(publication_repo, result)
+    assert reruns(publication_repo) == []
+    assert Path(publication_repo.env["GITHUB_OUTPUT"]).read_text() == "snapshot_ci_failed=1234\n"
+    repo = publication_repo.env["GITHUB_REPOSITORY"]
+    assert reproductions(publication_repo) == [[
+        "run", "python", "-m", "scripts.pricing.quarantine", "reproduce", "--repo", repo, "--ci-run", "1234",
+        "--sha", publication_repo.dispatched_sha,
+    ]]
+    assert "fail again offline" in result.stdout
+    assert "rerunning its failed jobs once" not in result.stdout
+
+
+@pytest.mark.parametrize("reproduce", ["passes", "error"])
+def test_a_failure_that_does_not_reproduce_is_rerun_as_before(
+    publication_repo: PublicationRepo, reproduce: str,
+) -> None:
+    # A flake passes offline; a reproduction that cannot run decides nothing.
+    states = flaky_then_green()
+    result = publication_repo.run(run_states=states, reproduce=reproduce)
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert_ci_completed_before_publication(publication_repo, states)
+    events = publication_repo.events
+    reproduced_at = [i for i, event in enumerate(events) if event[0] == "uv"]
+    rerun_at = [i for i, event in enumerate(events) if event[:3] == ["gh", "run", "rerun"]]
+    assert len(reproduced_at) == len(rerun_at) == 1 and reproduced_at[0] < rerun_at[0]
+
+
+def test_only_the_first_failure_is_reproduced(publication_repo: PublicationRepo) -> None:
+    states: list[tuple[str, str | None, int]] = [("completed", "failure", 1), ("completed", "failure", 2)]
+    result = publication_repo.run(run_states=states)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reproductions(publication_repo)) == len(reruns(publication_repo)) == 1
+    assert "snapshot_ci_failed=1234" in Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_unreset_tree"])
+def test_a_carried_snapshot_is_reproduced_on_its_own_tree(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # Carrying moves HEAD onto the newer main without touching the working
+    # tree, whose files main changed are then stale. The fake uv answers only
+    # on exactly the tested SHA's tree.
+    states: list[tuple[str, str | None, int]] = [("completed", "failure", 1), ("completed", "failure", 2)]
+    result = publication_repo.run(premove="docs/unrelated.md", run_states=states, reproduce="fails",
+                                  mutation=mutation)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert publication_repo.main == publication_repo.moved
+    assert publication_repo.git("rev-parse", f"{publication_repo.dispatched_sha}^") == publication_repo.moved
+    assert not any(call[0] == "api" for call in publication_repo.calls)
+    assert "snapshot_ci_failed=1234" in Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
+    if mutation is None:
+        assert reruns(publication_repo) == []
+    else:
+        assert "reproduce ran on a tree other than" in result.stderr
+        assert len(reruns(publication_repo)) == 1
+
+
 def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRepo) -> None:
     # A rerun that never finishes still stops at the 120-minute (480-poll)
     # limit, and the run it waited for is cancelled by id.
@@ -671,6 +756,22 @@ def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRep
     assert len([call for call in calls if call[:2] in (["run", "list"], ["run", "view"])]) == 480
     assert len(reruns(publication_repo)) == 1
     assert calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_free"])
+def test_the_reproduction_spends_the_round_poll_budget(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The reproduction (here 16 seconds on the fake clock, one 15-second poll)
+    # comes out of the 480-poll budget the rerun then shares, so the job's
+    # time limit holds.
+    result = publication_repo.run(run_states=[("completed", "failure", 1), ("in_progress", None, 2)],
+                                  reproduce_seconds=16, mutation=mutation)
+    assert_snapshot_withheld(publication_repo, result)
+    assert "CI did not pass within 120 minutes" in result.stdout
+    polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
+    assert len(polls) == (480 if mutation else 479)
+    assert len(reproductions(publication_repo)) == len(reruns(publication_repo)) == 1
 
 
 def test_publication_times_out_when_only_another_sha_passed(publication_repo: PublicationRepo) -> None:

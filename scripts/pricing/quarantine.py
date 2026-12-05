@@ -29,12 +29,38 @@ its data still fails CI, the next failed run quarantines it again (and the
 refresh-failed alert fires again). The state travels between runs as the
 ``price-quarantine`` workflow artifact, which only workflow runs can write.
 
+Two shortcuts keep a data-caused failure from costing more time than it must
+(2026-12-05: a rerun that could not pass spent 15 minutes, then a fix in code
+left the provider frozen for the rest of its 12 hours):
+
+* ``reproduce`` runs in the publication step when the snapshot's CI run fails
+  for the first time. It reruns the failed tests the CI log names, offline,
+  on the exact snapshot and then on the published data it replaced. Only
+  when pytest reports one of them failed again on the snapshot, and all of
+  them pass on the published data (so the fresh data, not this machine's
+  environment, breaks them), is the failure deterministic: the step then
+  skips its one rerun of the failed jobs (which could not pass) and goes
+  straight to ``diagnose``. Anything else, including any error, reruns the
+  failed jobs as before. ``diagnose`` still measures every probe itself, so
+  a flake that failed CI and the reproduction quarantines nothing once it
+  passes.
+* ``recheck`` lifts a quarantine early. An entry records the tests that
+  quarantined it; refresh.py lets the provider's fresh data in on probation,
+  runs those tests on the written snapshot, and keeps the entry (holding the
+  provider as before) unless every one of them ran and passed. A lifted
+  provider's fresh data then goes through the snapshot's exact-SHA CI like
+  any other provider's. The lift is recorded beside the state
+  (TR_PRICE_QUARANTINE_LIFTED): this run's later steps honour it, and the
+  state saved for the next run drops the entry only when this run's snapshot
+  was published (``prune --lifted``); otherwise the next refresh re-checks it.
+
 Usage:
   python -m scripts.pricing.quarantine active STATE
-  python -m scripts.pricing.quarantine prune STATE OUT
+  python -m scripts.pricing.quarantine prune STATE OUT [--lifted LIFTED]
   python -m scripts.pricing.quarantine diagnose --baseline DIR --failures DIR \
       --state STATE --out STATE --ci-run ID
   python -m scripts.pricing.quarantine failures-from-log LOG OUT
+  python -m scripts.pricing.quarantine reproduce --repo OWNER/NAME --ci-run ID --sha SHA
 """
 
 from __future__ import annotations
@@ -47,7 +73,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Iterable
+import time
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -66,6 +94,19 @@ PROBE_TIMEOUT_SECONDS = 600
 # every provider credential; the probes need none of it.
 PROBE_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "UV_CACHE_DIR")
 PROBE_MARKERS = "not provider_health and not proof_oracle"
+# A refresh re-checks at most this many entries (one local pytest run each),
+# within RECHECK_BUDGET_SECONDS in all; the rest stay held until they expire,
+# as before.
+MAX_RECHECKS = 3
+RECHECK_BUDGET_SECONDS = 900
+# `reproduce` exit statuses. Only REPRODUCED skips the rerun of the failed jobs.
+REPRODUCED, NOT_REPRODUCED, NOT_CHECKED = 0, 3, 4
+LOG_TIMEOUT_SECONDS = 300
+# Both of `reproduce`'s pytest runs finish within this budget, or the failed
+# jobs are rerun as before; the publication step charges the time to its CI
+# wait.
+REPRODUCE_BUDGET_SECONDS = 900
+GIT_TIMEOUT_SECONDS = 120
 
 
 # --- quarantine state -------------------------------------------------------
@@ -75,9 +116,23 @@ class Entry:
     slug: str
     reason: str
     until: datetime
+    # The failed tests that quarantined the provider, which a refresh re-runs
+    # on its fresh data (recheck). None recorded: held until it expires.
+    tests: tuple[str, ...] = ()
 
-    def as_json(self) -> dict[str, str]:
-        return {"slug": self.slug, "reason": self.reason, "until": self.until.isoformat()}
+    def as_json(self) -> dict[str, Any]:
+        body: dict[str, Any] = {"slug": self.slug, "reason": self.reason, "until": self.until.isoformat()}
+        if self.tests:
+            body["tests"] = list(self.tests)
+        return body
+
+
+def _recorded_tests(raw: object) -> tuple[str, ...]:
+    """An entry's recorded tests. A malformed list records none: the entry is
+    then held until it expires, never re-checked against part of its tests."""
+    if not isinstance(raw, list) or not all(isinstance(test, str) and _FAILED_TEST.match(test) for test in raw):
+        return ()
+    return tuple(raw)
 
 
 def load_state(path: Path) -> list[Entry]:
@@ -93,7 +148,7 @@ def load_state(path: Path) -> list[Entry]:
             until = datetime.fromisoformat(item["until"])
             if until.tzinfo is None:
                 continue
-            entries.append(Entry(str(item["slug"]), str(item["reason"]), until))
+            entries.append(Entry(str(item["slug"]), str(item["reason"]), until, _recorded_tests(item.get("tests"))))
         except (AttributeError, KeyError, TypeError, ValueError):
             continue
     return entries
@@ -118,17 +173,19 @@ def dump_state(path: Path, entries: Iterable[Entry]) -> None:
                     encoding="utf-8")
 
 
-def quarantined_providers(now: datetime | None = None) -> dict[str, str]:
-    """Active quarantine named by TR_PRICE_QUARANTINE: slug -> reason.
+def quarantine_entries(now: datetime | None = None) -> list[Entry]:
+    """Active entries of the quarantine named by TR_PRICE_QUARANTINE.
 
     Activity is judged at TR_PRICE_QUARANTINE_AT, the time the workflow
     loaded the state, so every step of one run sees the same quarantine even
     when an entry expires mid-run (refresh.py discarding a provider's fresh
-    data and a later step then editing its committed manifest).
+    data and a later step then editing its committed manifest). Only a lift
+    (``lift``, after refresh.py kept the provider's fresh data) changes it:
+    the entries named in TR_PRICE_QUARANTINE_LIFTED are no longer active.
     """
     path = os.environ.get("TR_PRICE_QUARANTINE", "")
     if not path:
-        return {}
+        return []
     if now is None:
         try:
             now = datetime.fromisoformat(os.environ["TR_PRICE_QUARANTINE_AT"])
@@ -136,7 +193,65 @@ def quarantined_providers(now: datetime | None = None) -> dict[str, str]:
             now = datetime.now(UTC)
         if now.tzinfo is None:
             now = datetime.now(UTC)
-    return {e.slug: e.reason for e in active(load_state(Path(path)), now)}
+    lifted_path = os.environ.get("TR_PRICE_QUARANTINE_LIFTED", "")
+    return without(active(load_state(Path(path)), now), Path(lifted_path) if lifted_path else None)
+
+
+def without(entries: list[Entry], lifted: Path | None) -> list[Entry]:
+    """ENTRIES minus those a lift record names (exactly: a newer quarantine of
+    the same provider is not the lifted one)."""
+    gone = set(load_state(lifted)) if lifted is not None else set()
+    return [entry for entry in entries if entry not in gone]
+
+
+def quarantined_providers(now: datetime | None = None) -> dict[str, str]:
+    """Active quarantine named by TR_PRICE_QUARANTINE: slug -> reason."""
+    return {e.slug: e.reason for e in quarantine_entries(now)}
+
+
+# --- lifting a quarantine early ---------------------------------------------
+
+def recheck(
+    entries: Iterable[Entry], passes: Callable[..., bool] | None = None, *,
+    budget: float = RECHECK_BUDGET_SECONDS, clock: Callable[[], float] = time.monotonic,
+) -> tuple[list[Entry], list[Entry]]:
+    """(lifted, kept): re-run each entry's recorded tests on the working tree.
+
+    refresh.py calls this once it has written the snapshot with these
+    providers' fresh data (on probation). An entry is lifted only when every
+    one of its tests ran and passed (``tests_pass``); the fresh data then
+    goes through the snapshot's exact-SHA CI like any provider's, and a
+    failure there quarantines it again. Tests that fail, skip, time out or
+    cannot run, an entry without recorded tests, an entry the BUDGET (seconds
+    for all the runs) no longer covers, and any error keep the entry until it
+    expires, as before.
+    """
+    run = passes if passes is not None else tests_pass
+    deadline = clock() + budget
+    lifted: list[Entry] = []
+    kept: list[Entry] = []
+    for entry in entries:
+        left = deadline - clock()
+        try:
+            ok = (bool(entry.tests) and left > 0
+                  and run(list(entry.tests), timeout=min(PROBE_TIMEOUT_SECONDS, left)) is True)
+        except Exception:  # noqa: BLE001 - a check that cannot run keeps the quarantine
+            ok = False
+        (lifted if ok else kept).append(entry)
+    return lifted, kept
+
+
+def lift(lifted: Iterable[Entry]) -> None:
+    """Record lifted entries in TR_PRICE_QUARANTINE_LIFTED. This run's later
+    steps no longer hold them (``quarantine_entries``); the state itself is
+    unchanged, so the state saved for the next run drops them only when the
+    workflow says this run's snapshot was published (``prune --lifted``)."""
+    path = os.environ.get("TR_PRICE_QUARANTINE_LIFTED", "")
+    new = list(lifted)
+    if not path or not new:
+        return
+    recorded = load_state(Path(path))
+    dump_state(Path(path), [*recorded, *(entry for entry in new if entry not in recorded)])
 
 
 # --- culprit search ---------------------------------------------------------
@@ -164,7 +279,9 @@ def find_culprits(
     passed CI); the caller's exact-SHA CI of the next snapshot is the proof.
     Each culprit is found by binary search over a prefix of the remaining
     units: the smallest prefix whose restoration passes ends in a unit that
-    is needed.
+    is needed. Every probe is measured here, the first one too: taking it
+    from an earlier run (the publication step's reproduction) would let a
+    flake that failed twice and then passes name the first unit a culprit.
     """
     cache: dict[frozenset[str], bool] = {}
 
@@ -328,8 +445,9 @@ def restore_providers(baseline: Path, slugs: Iterable[str]) -> None:
         refresh._write_snapshot(merged)
 
 
-def _run_tests(tests: list[str]) -> bool:
-    """Whether the tests fail on the working tree, run offline without secrets."""
+def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> subprocess.CompletedProcess[str] | None:
+    """The tests run on the working tree, offline and without secrets; None
+    when they did not finish within TIMEOUT seconds."""
     env = {name: os.environ[name] for name in PROBE_ENV_KEEP if name in os.environ}
     env["TR_STORAGE_BACKEND"] = "memory"
     # A fresh home and gcloud configuration: the refresh job's gcloud login
@@ -342,16 +460,182 @@ def _run_tests(tests: list[str]) -> bool:
     env["HOME"] = home
     env["CLOUDSDK_CONFIG"] = str(Path(home) / "gcloud")
     env["XDG_CONFIG_HOME"] = str(Path(home) / ".config")
-    command = ["uv", "run", "--frozen", "pytest", "-q", "-p", "no:cacheprovider",
+    # -rA: the short summary names each test's outcome (PASSED, FAILED, ...),
+    # which `tests_fail` and `tests_pass` read.
+    command = ["uv", "run", "--frozen", "pytest", "-q", "-rA", "-p", "no:cacheprovider",
                "-m", PROBE_MARKERS, "--", *tests]
     try:
-        result = subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,  # noqa: S603
-                                timeout=PROBE_TIMEOUT_SECONDS, check=False)
+        return subprocess.run(command, cwd=ROOT, env=env, capture_output=True, text=True,  # noqa: S603
+                              timeout=timeout, check=False)
     except subprocess.TimeoutExpired:
-        return True
+        return None
     finally:
         shutil.rmtree(home, ignore_errors=True)
-    return result.returncode != 0
+
+
+Runner = Callable[[list[str], float], subprocess.CompletedProcess[str] | None]
+
+
+def _run_tests(tests: list[str]) -> bool:
+    """Whether the tests fail on the working tree (diagnose's probes). Any
+    exit but 0 counts as failing, a timeout and "no tests ran" (5) too."""
+    result = _pytest(tests)
+    return result is None or result.returncode != 0
+
+
+_PASSED_LINE = re.compile(r"^PASSED (tests/\S.*)$")
+
+
+def _reported(output: str, outcome: str) -> set[str]:
+    """The tests pytest's short summary reports with OUTCOME (FAILED or PASSED)."""
+    reported: set[str] = set()
+    for raw in output.splitlines():
+        line = raw.strip()
+        if outcome == "PASSED":
+            passed = _PASSED_LINE.match(line)
+            node = passed.group(1) if passed is not None else None
+        else:
+            match = _SUMMARY_LINE.match(line)
+            node = match.group(2) if match is not None and match.group(1) == outcome else None
+        if node is not None:
+            reported.add(_runnable_node_id(node))
+    return reported
+
+
+def tests_fail(
+    tests: list[str], run: Runner | None = None, timeout: float = PROBE_TIMEOUT_SECONDS,
+) -> bool | None:
+    """Whether the tests fail on the working tree, run offline.
+
+    True only when pytest ran them (exit 1) and its summary names one of them
+    FAILED (not ERROR: a setup error offline can be this machine's, not the
+    data's); False when every one passed (exit 0). Anything else is unknown
+    (None): a timeout, a collection or usage error, no test collected, a
+    failure pytest does not attribute to one of these tests.
+    """
+    result = (run if run is not None else _pytest)(tests, timeout)
+    if result is None:
+        return None
+    if result.returncode == 0:
+        return False
+    if result.returncode == 1 and _reported(result.stdout or "", "FAILED") & set(tests):
+        return True
+    return None
+
+
+def tests_pass(tests: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, run: Runner | None = None) -> bool:
+    """Whether every one of the tests ran and passed on the working tree.
+
+    pytest must exit 0 and its summary must report each of them PASSED. A
+    test that skips (it needs a database this machine lacks, say), xfails, is
+    deselected or no longer exists is not a pass, nor is a timeout or any
+    error: the quarantine stays.
+    """
+    result = (run if run is not None else _pytest)(tests, timeout)
+    return (result is not None and result.returncode == 0
+            and bool(tests) and set(tests) <= _reported(result.stdout or "", "PASSED"))
+
+
+def _failed_log(repo: str, ci_run: str) -> str | None:
+    """`gh run view --log-failed` of the CI run; None (reason printed) on any failure."""
+    try:
+        result = subprocess.run(  # noqa: S603 - fixed gh invocation; arguments are a run id and a repo name
+            ["gh", "run", "view", ci_run, "--repo", repo, "--log-failed"],  # noqa: S607
+            capture_output=True, text=True, errors="replace", timeout=LOG_TIMEOUT_SECONDS, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f"Could not read the failed logs of ci run {ci_run}: {exc}")
+        return None
+    if result.returncode != 0:
+        print(f"Could not read the failed logs of ci run {ci_run}: {result.stderr.strip()[:300]}")
+        return None
+    return result.stdout
+
+
+def _tree_is(sha: str) -> bool:
+    """Whether HEAD is SHA and no tracked file differs from it."""
+    try:
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True,  # noqa: S603, S607
+                              text=True, timeout=60, check=False)
+        clean = subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=ROOT,  # noqa: S603, S607
+                               capture_output=True, timeout=60, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return head.returncode == 0 and head.stdout.strip() == sha and clean.returncode == 0
+
+
+def _git(*args: str) -> None:
+    subprocess.run(["git", *args], cwd=ROOT, capture_output=True,  # noqa: S603, S607 - fixed git invocations
+                   timeout=GIT_TIMEOUT_SECONDS, check=True)
+
+
+@contextmanager
+def _published_tree(sha: str) -> Iterator[None]:
+    """The tracked files as SHA's parent has them: the published catalog the
+    snapshot commit SHA replaced, under the same code. HEAD does not move;
+    the files are put back to SHA afterwards, whatever happens."""
+    try:
+        _git("read-tree", "-u", "--reset", f"{sha}^")
+        yield
+    finally:
+        _git("reset", "-q", "--hard", sha)
+
+
+def reproduce(
+    repo: str, ci_run: str, sha: str, *,
+    fetch_log: Callable[[str, str], str | None] = _failed_log,
+    tree_is: Callable[[str], bool] = _tree_is,
+    run: Runner | None = None,
+    published_tree: Callable[[str], AbstractContextManager[object]] = _published_tree,
+    clock: Callable[[], float] = time.monotonic,
+) -> int:
+    """Whether the failed tests of CI run CI_RUN fail again offline on SHA
+    because of SHA's data.
+
+    The publication step asks this when the snapshot's CI run fails for the
+    first time, before it reruns the failed jobs. REPRODUCED needs both:
+    pytest, run on exactly SHA's tree, reports a test the CI log names as
+    FAILED again; and every one of those tests passes on the published data
+    SHA replaced (``tests_pass`` on SHA's parent). The failure is then the
+    fresh data's, deterministic, and a rerun cannot pass, so the step goes
+    straight to the quarantine. A test that fails offline whatever the data
+    (it needs this machine's missing environment) is not reproduced by the
+    second run. NOT_REPRODUCED (they all passed on SHA: a flake) and
+    NOT_CHECKED (anything that stops a clean answer, including the
+    REPRODUCE_BUDGET_SECONDS running out) rerun the failed jobs as before.
+    """
+    deadline = clock() + REPRODUCE_BUDGET_SECONDS
+    if not tree_is(sha):
+        print(f"The working tree is not exactly {sha}; not reproducing ci run {ci_run}.")
+        return NOT_CHECKED
+    text = fetch_log(repo, ci_run)
+    if text is None:
+        return NOT_CHECKED
+    record = failures_from_log(text)
+    tests = sorted({_runnable_node_id(test) for test in record["failed"]})
+    if record["collection_errors"] or not tests:
+        print(f"The log of ci run {ci_run} names {len(tests)} failed test(s) and "
+              f"{len(record['collection_errors'])} collection error(s); not reproducing.")
+        return NOT_CHECKED
+    print(f"Reproducing {len(tests)} failed test(s) of ci run {ci_run} offline on {sha}:")
+    for test in tests[:20]:
+        print(f"  {test}")
+    left = deadline - clock()
+    verdict = tests_fail(tests, run, timeout=min(PROBE_TIMEOUT_SECONDS, left)) if left > 0 else None
+    print(f"Offline on the snapshot: {({True: 'fails', False: 'passes', None: 'unknown'})[verdict]}")
+    if verdict is not True:
+        return NOT_REPRODUCED if verdict is False else NOT_CHECKED
+    left = deadline - clock()
+    if left <= 0:
+        print("No time left to run them on the published data; not reproduced.")
+        return NOT_CHECKED
+    with published_tree(sha):
+        control = tests_pass(tests, timeout=min(PROBE_TIMEOUT_SECONDS, left), run=run)
+    print(f"Offline on the published data: {'passes' if control else 'does not pass'}")
+    if not control:
+        print("They do not pass without the fresh data either; the failure may be this machine's.")
+        return NOT_CHECKED
+    return REPRODUCED
 
 
 def diagnose(baseline: Path, tests: list[str],
@@ -390,6 +674,8 @@ def main(argv: list[str] | None = None) -> int:
     prune = sub.add_parser("prune", help="write only the active entries of a state, for the next run")
     prune.add_argument("state", type=Path)
     prune.add_argument("out", type=Path)
+    prune.add_argument("--lifted", type=Path,
+                       help="this run's lift record; give it only when this run's snapshot was published")
     run = sub.add_parser("diagnose", help="quarantine the providers that failed snapshot CI")
     run.add_argument("--baseline", type=Path, required=True,
                      help="directory with the published snapshot, provider_models/ and parsers/")
@@ -401,8 +687,19 @@ def main(argv: list[str] | None = None) -> int:
                               help="write the failure record pytest's summary in a CI log implies")
     from_log.add_argument("log", type=Path, help="output of gh run view --log-failed")
     from_log.add_argument("out", type=Path, help="failures.json to write")
+    again = sub.add_parser("reproduce", help="exit 0 only if a CI run's failed tests fail again offline")
+    again.add_argument("--repo", required=True)
+    again.add_argument("--ci-run", required=True)
+    again.add_argument("--sha", required=True, help="the commit the CI run tested; must be checked out")
     args = parser.parse_args(argv)
     now = datetime.now(UTC)
+
+    if args.command == "reproduce":
+        try:
+            return reproduce(args.repo, args.ci_run, args.sha)
+        except Exception as exc:  # noqa: BLE001 - any error reruns the failed jobs as before
+            print(f"Could not reproduce ci run {args.ci_run}: {type(exc).__name__}: {exc}")
+            return NOT_CHECKED
 
     if args.command == "failures-from-log":
         record = failures_from_log(args.log.read_text(encoding="utf-8", errors="replace"))
@@ -417,7 +714,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{entry.slug}: {entry.reason} (until {entry.until.isoformat()})")
         return 0
     if args.command == "prune":
-        dump_state(args.out, active(load_state(args.state), now))
+        dump_state(args.out, without(active(load_state(args.state), now), args.lifted))
         return 0
 
     tests, collection_errors = failed_tests(args.failures)
@@ -435,11 +732,15 @@ def main(argv: list[str] | None = None) -> int:
     reason = (f"its fresh data failed snapshot CI run {args.ci_run} "
               f"({', '.join(tests[:3])}{', ...' if len(tests) > 3 else ''})")
     until = now + timedelta(hours=QUARANTINE_HOURS)
-    entries = active([*load_state(args.state), *(Entry(slug, reason, until) for slug in result.culprits)], now)
+    # Each entry records the failed tests: a later refresh lifts it early
+    # once its fresh data passes them (recheck).
+    entries = active([*load_state(args.state),
+                      *(Entry(slug, reason, until, tuple(tests)) for slug in result.culprits)], now)
     dump_state(args.out, entries)
     for slug in result.culprits:
         print(f"::error title=Provider quarantined from price refresh::{slug}: {reason}. "
-              f"The next refreshes keep its committed prices until {until.isoformat()}.")
+              f"The next refreshes keep its committed prices until {until.isoformat()}, "
+              "or until its fresh data passes those tests.")
     return 0
 
 
