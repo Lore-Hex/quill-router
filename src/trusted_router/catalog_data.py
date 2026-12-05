@@ -2545,8 +2545,9 @@ PROVIDERS: dict[str, Provider] = {
         provider_policy=(
             "On qualified gateways, the managed uncensored DeepSeek, Amazon Ergo and Inkling 2 Small Uncensored "
             "routes use Maple Transport V2 from inside TrustedRouter's measured enclave. "
-            "Each request verifies the Maple front against that model's measurement "
-            "policy. Ergo requires the reviewed front that pins its dedicated GPU worker. "
+            "Each request verifies the Maple front's AWS Nitro attestation and accepts "
+            "only a measurement Maple has signed for production or TrustedRouter has "
+            "reproduced, the check Maple's own SDK clients run. "
             "Unexpected measurements fail closed; "
             "there is no plaintext fallback. API prompt/response zero retention "
             "was confirmed for TrustedRouter's account on October 28, 2026. "
