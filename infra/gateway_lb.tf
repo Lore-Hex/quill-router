@@ -199,6 +199,9 @@ resource "google_compute_health_check" "gateway" {
     request_path = "/"
   }
 
+  # Health transitions of the backends (an instance going healthy or
+  # unhealthy), written by Google's probers. No client connection appears
+  # in them.
   log_config {
     enable = true
   }
@@ -249,14 +252,19 @@ resource "google_compute_backend_service" "gateway" {
     }
   }
 
-  # Every connection is logged while the balancer is dark, when the only
-  # connections are the proof's own and whoever scans the address. A log line
-  # carries the caller's address. Whether to keep, sample or stop these once
-  # customers' connections arrive is a decision of the cutover (step 4), for
-  # privacy first and cost second.
+  # No connection logs. A connection log line of this backend service
+  # carries the caller's address, and the decision for the cutover (step 4
+  # of the design note) is privacy first: none are written, sampled or not,
+  # from before the first customer connection arrives. Nothing read them:
+  # the alerts on the balancer (gateway_balancer_alerts.tf) read the DNS
+  # reconciler's own lines, and no log metric, sink or exclusion in this
+  # root names this balancer (tests/test_gateway_lb_terraform.py).
+  #
+  # Written out, not left out: the provider takes log_config as computed, so
+  # deleting the block would plan nothing and leave logging as it is live.
+  # The health check's logs (above) are its own and carry no caller.
   log_config {
-    enable      = true
-    sample_rate = 1.0
+    enable = false
   }
 
   lifecycle {
