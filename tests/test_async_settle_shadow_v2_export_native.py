@@ -281,10 +281,30 @@ def test_live_cli_prints_plan_before_read_and_nonzero_on_gap(monkeypatch, tmp_pa
 
 
 def test_streaming_memory_does_not_scale_with_day_bodies(tmp_path):
+    import multiprocessing
+
+    # The tracer measures an interpreter, not a thread or a pytest item.
+    # Keep the full export under the same cap on its own heap.
+    probe = multiprocessing.get_context('spawn').Process(target=_measure_streaming_export, args=(tmp_path,))
+    probe.start()
+    try:
+        probe.join(12)
+        assert probe.exitcode == 0, f'export memory probe exit: {probe.exitcode}'
+    finally:
+        if probe.is_alive():
+            probe.kill()
+            probe.join()
+        probe.close()
+    peak = int((tmp_path / 'peak-bytes').read_text())
+    assert peak < 4_000_000, peak  # 13 MiB of bodies, one record at a time.
+
+
+def _measure_streaming_export(tmp_path):
     import tracemalloc
     payload = 'x'*65536
     db = Database([(DAY_KINDS[0], DAY+f'/{i:04}', payload) for i in range(201)])
     port = native(db)
+    tracemalloc.stop()  # The child may inherit PYTHONTRACEMALLOC.
     tracemalloc.start()
     try:
         result = export_day(port, DAY, completed_at_us=1, object_keys=(), spool_dir=tmp_path/'sources')
@@ -293,7 +313,7 @@ def test_streaming_memory_does_not_scale_with_day_bodies(tmp_path):
         tracemalloc.stop()
     assert not result.gaps
     assert result.transport_path.stat().st_size > 13_000_000
-    assert peak < 4_000_000, peak  # 13 MiB of bodies, one record at a time.
+    (tmp_path / 'peak-bytes').write_text(str(peak))
 
 
 def test_native_snapshot_change_on_empty_page_is_failure():
