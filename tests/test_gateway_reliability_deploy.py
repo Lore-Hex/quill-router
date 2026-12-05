@@ -141,11 +141,18 @@ def test_gateway_alert_iam_is_least_privilege_and_dry_run_by_default() -> None:
         "monitoring.notificationChannels.create",
         "monitoring.notificationChannels.get",
         "monitoring.notificationChannels.list",
+        # infra/gateway_uptime_checks.tf: the apply creates and updates the
+        # API names' uptime checks.
+        "monitoring.uptimeCheckConfigs.create",
+        "monitoring.uptimeCheckConfigs.get",
+        "monitoring.uptimeCheckConfigs.list",
+        "monitoring.uptimeCheckConfigs.update",
     ):
         assert permission in script
     assert "logging.logEntries.list" not in script
     assert "logging.logMetrics.delete" not in script
     assert "monitoring.alertPolicies.delete" not in script
+    assert "monitoring.uptimeCheckConfigs.delete" not in script
     assert "resourcemanager.projects.setIamPolicy" not in script
     assert "roles/logging.admin" not in script
     assert "roles/monitoring.admin" not in script

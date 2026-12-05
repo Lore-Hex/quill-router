@@ -1,0 +1,169 @@
+# Whether quill-cloud-proxy's DNS reconciler is doing its job, watched.
+#
+# The reconciler (tools/reconcile-enclave-dns.py there) runs as the Cloud Run
+# job enclave-dns-reconciler, scheduled every two minutes. Each pass attests
+# every gateway, publishes the ones that pass under the API names, and with
+# its balancer setting on, checks the gateway load balancer and withdraws it
+# from DNS when a check fails (gateway_balancer_alerts.tf watches that
+# verdict). If passes stop finishing, nothing withdraws anything: every name
+# keeps whatever the last pass left in it, the balancer's address included.
+# Two policies here, both on the channel the balancer's own alerts use.
+#
+# FATAL. A pass that stops on one of the reconciler's guards exits through
+# sys.exit("[FAIL] ..."), which Python writes to stderr and Cloud Run keeps as
+# the entry's textPayload, starting with the marker:
+#
+#   [FAIL] only 1 healthy (< MIN_HEALTHY=2); refusing to shrink DNS ...
+#   [FAIL] no running enclave instances discovered
+#   [FAIL] trust digest set looks wrong: ...
+#
+# The first leaves the last-good instance addresses in place and, with the
+# balancer setting on, takes the balancer's address out of them. The filter is anchored at the start of the line on purpose:
+# every pass also lists each instance it attested, indented, and an instance
+# that does not attest is listed as `  [FAIL] <region> <address> <name>`.
+# That line is routine (an instance booting during a rollout writes it many
+# times a day) and must not page. No pass ended on a fatal line in the 30
+# days before this file was written; any one now notifies.
+#
+# STALLED. Every pass that finishes, whatever it published, hands its lease
+# back with the line
+#
+#   reconcile: single-flight released into cooldown for 24.6s
+#
+# (finish_reconcile_lease). A pass that stops on an exception or a fatal
+# guard writes `released into failure cooldown` instead, and an execution
+# that finds the lease held writes neither. So that line is the success
+# line: no pass has finished while it is absent. The policy fires when it has
+# been missing for ten minutes, five scheduled passes. Over the seven days
+# before this file was written the longest gap between two of them was four
+# and a half minutes. The line exists only while the job holds a lease
+# (QUILL_RECONCILE_LOCK_BUCKET, set on the job); a job run without one writes
+# no line, and this policy would fire on it.
+#
+# Neither policy reads the balancer verdict line (`balancer setting is mixed;
+# verified with ...`) as success: it is absent whenever the setting is off,
+# which is the way back, and whenever the balancer is withdrawn, which has its
+# own policy.
+#
+# Lookbacks: ten minutes at most, no PromQL or MQL, so the retest windows are
+# accepted at create time.
+
+locals {
+  dns_reconciler_job_filter = join(" AND ", [
+    "resource.type=\"cloud_run_job\"",
+    "resource.labels.job_name=\"${local.gateway_balancer_reconciler_job}\"",
+  ])
+  dns_reconciler_filters = {
+    # A regular expression, so that `^` keeps the indented per-instance lines
+    # out. In the filter it reads textPayload=~"^\[FAIL\] ".
+    fatal     = "${local.dns_reconciler_job_filter} AND textPayload=~\"^\\[FAIL\\] \""
+    completed = "${local.dns_reconciler_job_filter} AND textPayload:\"reconcile: single-flight released into cooldown \""
+  }
+  dns_reconciler_runbook = "docs/runbooks/gateway-balancer.md in Lore-Hex/quill-cloud-proxy"
+}
+
+resource "google_logging_metric" "dns_reconciler_fatal" {
+  project     = local.gcp_project_id
+  name        = "dns_reconciler_fatal"
+  description = "A pass of the enclave DNS reconciler stopped on one of its [FAIL] guards and left the last-good records in place. One line a pass."
+  filter      = local.dns_reconciler_filters["fatal"]
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_logging_metric" "dns_reconciler_pass_completed" {
+  project     = local.gcp_project_id
+  name        = "dns_reconciler_pass_completed"
+  description = "A pass of the enclave DNS reconciler finished and released its lease into the ordinary cooldown. One line a pass."
+  filter      = local.dns_reconciler_filters["completed"]
+
+  metric_descriptor {
+    metric_kind = "DELTA"
+    value_type  = "INT64"
+    unit        = "1"
+  }
+}
+
+resource "google_monitoring_alert_policy" "dns_reconciler_fatal" {
+  project      = local.gcp_project_id
+  display_name = "TR Gateway: the DNS reconciler stopped a pass on a [FAIL] guard"
+  combiner     = "OR"
+  severity     = "CRITICAL"
+
+  conditions {
+    display_name = "A reconciler pass wrote a [FAIL] line"
+    condition_threshold {
+      filter = join(" AND ", [
+        "resource.type = \"cloud_run_job\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.dns_reconciler_fatal.name}\"",
+      ])
+      comparison      = "COMPARISON_GT"
+      threshold_value = 0
+      duration        = "0s"
+
+      aggregations {
+        alignment_period     = "600s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "A pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) stopped on a `[FAIL]` guard before it reconciled the canonical names. `only N healthy (< MIN_HEALTHY=2)`: fewer than two gateways attested, so the API names keep their last-good instance addresses, and with the balancer setting on its address was taken out of them; look for a failed rollout or an image the trust page does not list. `no running enclave instances discovered`: the instance listing came back empty. `trust digest set looks wrong`: the signed digest list on the trust page is unreadable or malformed. The job's lines before the `[FAIL]` show each instance's result. The metric is `logging.googleapis.com/user/dns_reconciler_fatal`. Steps for the balancer: ${local.dns_reconciler_runbook}. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]
+}
+
+resource "google_monitoring_alert_policy" "dns_reconciler_stalled" {
+  project      = local.gcp_project_id
+  display_name = "TR Gateway: no DNS reconciler pass has finished in ten minutes"
+  combiner     = "OR"
+  severity     = "CRITICAL"
+
+  conditions {
+    display_name = "No reconciler pass released its lease into cooldown for ten minutes"
+    condition_absent {
+      filter = join(" AND ", [
+        "resource.type = \"cloud_run_job\"",
+        "metric.type = \"logging.googleapis.com/user/${google_logging_metric.dns_reconciler_pass_completed.name}\"",
+      ])
+      duration = "600s"
+
+      aggregations {
+        alignment_period     = "60s"
+        per_series_aligner   = "ALIGN_SUM"
+        cross_series_reducer = "REDUCE_SUM"
+      }
+
+      trigger {
+        count = 1
+      }
+    }
+  }
+
+  alert_strategy {
+    auto_close = "1800s"
+  }
+
+  documentation {
+    content   = "No pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) has finished for ten minutes, five scheduled passes. Every API name keeps the records the last pass left, the gateway load balancer's address included if it is published, and nothing withdraws a failing balancer or instance. Read the job's executions: no executions at all is its Cloud Scheduler trigger; `reconcile: REFUSED` on every pass is a drain record that keeps changing; `single-flight skip` on every pass is a lease held by an execution that never finished (it expires on its own); a traceback is a bug or a permission. Setting the balancer `off` also needs a finished pass. If the balancer is published and must come out before the job runs again, its address has to be taken out of the records by hand; the setting and what it publishes: ${local.dns_reconciler_runbook}. The metric is `logging.googleapis.com/user/dns_reconciler_pass_completed`. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
+    mime_type = "text/markdown"
+  }
+
+  notification_channels = [data.google_monitoring_notification_channel.security_alerts.name]
+}

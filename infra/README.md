@@ -27,7 +27,11 @@ gateways' liveness port). That balancer is dark: no DNS name points at it; see
 with the four groups and then ignores its backend set: which groups are
 backends, and each one's capacity, are the gateway rollout's and the
 operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
-gateway's DNS reconciler says about the balancer.
+gateway's DNS reconciler says about the balancer, `dns_reconciler_alerts.tf`
+notifies when a reconciler pass stops on a `[FAIL]` guard or none finishes for
+ten minutes, and `gateway_uptime_checks.tf` checks `/health` on the API names
+every minute from four Cloud Monitoring locations (its first apply needs the
+uptime-check permissions in `scripts/deploy/gateway_reliability_iam.sh`).
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
