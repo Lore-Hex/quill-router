@@ -212,6 +212,7 @@ def _dns(
     records: dict[str, list[str] | str],
     *,
     canonical_names: bool = True,
+    drain: tuple[str, ...] | Exception = (),
 ) -> list[str]:
     """Answer A lookups from ``records``; any other name fails as DNS does.
 
@@ -219,9 +220,18 @@ def _dns(
     the answer is the target's records under the target's name, which
     getaddrinfo reports as the canonical name of the first entry when asked
     (AI_CANONNAME). ``canonical_names=False`` is a resolver that reports none.
-    Returns the names looked up, in order.
+    ``drain`` is the TXT values of the reconciler's drain record, which
+    carries the balancer setting (none: no record, `off`), or the error its
+    lookup raises. Returns the names looked up, in order, a TXT lookup as
+    ``"TXT <name>"``.
     """
     looked_up: list[str] = []
+
+    def drain_record_values(name: str) -> list[str]:
+        looked_up.append(f"TXT {name}")
+        if isinstance(drain, Exception):
+            raise drain
+        return list(drain)
 
     def getaddrinfo(host: str, *_args, flags: int = 0, **_kwargs):
         looked_up.append(host)
@@ -238,6 +248,7 @@ def _dns(
         ]
 
     monkeypatch.setattr(collector.socket, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(collector, "_drain_record_values", drain_record_values)
     return looked_up
 
 
@@ -384,7 +395,9 @@ def test_vm_addresses_under_the_canonical_name_keep_todays_targets(
     # floor does not publish. Its targets are still today's.
     unnamed = tuple(REGIONAL_RECORDS) if len(canonical) == 1 and not canonical_names else ()
     assert discovery.unnamed == unnamed
-    assert looked_up == ["api.example", *REGIONAL_RECORDS]
+    # The balancer setting is read only for one canonical address.
+    setting = ["TXT _rollout-drain.api.example"] if len(canonical) == 1 else []
+    assert looked_up == ["api.example", *REGIONAL_RECORDS, *setting]
     assert discovery.targets == collector.discover_receipt_key_targets(
         _gcp_settings(synthetic_regional_probes_enabled=False)
     )
@@ -495,6 +508,128 @@ def test_a_flattened_cold_answer_does_not_hide_only(monkeypatch: pytest.MonkeyPa
     assert discovery == collector.ReceiptKeyDiscovery(
         _canonical_targets([BALANCER, *US_CENTRAL, *US_WEST]), (), ()
     )
+
+
+# During the move from `mixed` to `only`, with a DNS provider that flattens
+# the cold regions' CNAMEs: the canonical name is already the balancer alone,
+# and the mirror the cold names follow still holds the balancer and a VM. The
+# cold answers come back under their own names.
+FLATTENED_MIRROR_SKEW: dict[str, list[str] | str] = {
+    "api-us-central1.quillrouter.com": US_CENTRAL,
+    "api-us-east4.quillrouter.com": [BALANCER, "192.0.2.21"],
+    "api-europe-west4.quillrouter.com": [BALANCER, "192.0.2.21"],
+    "api-us-west1.quillrouter.com": US_WEST,
+}
+
+
+@pytest.mark.parametrize("canonical_names", [True, False], ids=["canonname", "no-canonname"])
+@pytest.mark.parametrize(
+    "drain",
+    [("v3;balancer=only;us-west1=rollout:7",), ("v3;balancer=mixed",)],
+    # The record changes before the canonical name, so a cache can still
+    # hold `mixed` while the canonical name is the balancer alone.
+    ids=["setting-only", "setting-mixed-cached"],
+)
+def test_a_flattened_answer_of_an_out_of_sync_mirror_does_not_hide_only(
+    monkeypatch: pytest.MonkeyPatch,
+    canonical_names: bool,
+    drain: tuple[str, ...],
+) -> None:
+    # Neither exact match nor the canonical names can tell these answers from
+    # regions' records. The setting can: with the balancer published, the
+    # canonical name's one address is the balancer's, and no region's own
+    # record lists it.
+    looked_up = _dns(
+        monkeypatch,
+        {"api.example": [BALANCER], **FLATTENED_MIRROR_SKEW},
+        canonical_names=canonical_names,
+        drain=drain,
+    )
+
+    discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    assert discovery == collector.ReceiptKeyDiscovery(
+        _canonical_targets([BALANCER, "192.0.2.21", *US_CENTRAL, *US_WEST]),
+        (),
+        () if canonical_names else tuple(REGIONAL_RECORDS),
+    )
+    assert looked_up[-1] == "TXT _rollout-drain.api.example"
+
+
+@pytest.mark.parametrize(
+    "drain",
+    [collector.dns.exception.Timeout(), OSError("no resolver"), ("v9;balancer=only",), ("v2", "v2")],
+    ids=["timeout", "os-error", "unsupported", "two-values"],
+)
+def test_an_unreadable_balancer_setting_fails_a_run_with_one_canonical_address(
+    monkeypatch: pytest.MonkeyPatch,
+    drain: tuple[str, ...] | Exception,
+) -> None:
+    _dns(
+        monkeypatch, {"api.example": [BALANCER], **FLATTENED_MIRROR_SKEW}, drain=drain
+    )
+    monkeypatch.setattr(
+        collector,
+        "_fetch_receipt_key",
+        lambda target, **_kwargs: _gcp_payload(_jwk(target.connect_ip.encode())),
+    )
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+
+    discovery = collector.discover_receipt_keys(_gcp_settings())
+    result = collector.collect_receipt_keys(_gcp_settings(), store=InMemoryStore())
+
+    # The run falls back to the rules without the setting and reports itself
+    # incomplete: one error for the setting, none of its targets failing.
+    assert discovery.setting_unread is True
+    assert discovery.targets == _canonical_targets([BALANCER])
+    assert result["errors"] == 1
+
+
+def test_the_balancer_setting_is_read_only_for_one_canonical_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # `off` and `mixed`: two or more canonical addresses, no read, so an
+    # unreadable record is no new way for those runs to fail.
+    for canonical in (FLEET, [*FLEET, BALANCER]):
+        looked_up = _dns(
+            monkeypatch, {"api.example": canonical, **REGIONAL_RECORDS}, drain=OSError("down")
+        )
+        discovery = collector.discover_receipt_keys(_gcp_settings())
+        assert discovery == collector.ReceiptKeyDiscovery(_canonical_targets(canonical))
+        assert not any(name.startswith("TXT ") for name in looked_up)
+
+
+def test_the_balancer_setting_is_the_drain_records_payload_version() -> None:
+    parse = collector.balancer_setting_from_txt
+    assert parse([]) == "off"
+    assert parse(["v1;us-west1"]) == "off"
+    assert parse(["v2"]) == "off"
+    assert parse(["v2;us-west1=operator"]) == "off"
+    assert parse(["v3;balancer=mixed"]) == "mixed"
+    assert parse(['"v3;balancer=only;europe-west4=rollout:12"']) == "only"
+    for unknown in (["v3;balancer=off"], ["v3"], ["v3;mode=only"], ["v4;balancer=only"], ["v2", "v2"]):
+        assert parse(unknown) is None
+
+
+def test_the_drain_record_is_read_as_txt_without_a_search_list(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asked: list[tuple[str, str, bool]] = []
+
+    def resolve(name: str, rdtype: str, *, lifetime: float, search: bool):
+        asked.append((name, rdtype, search))
+        if name.startswith("_rollout-drain.missing"):
+            raise collector.dns.resolver.NXDOMAIN()
+        return [SimpleNamespace(strings=(b"v3;balancer=", b"only"))]
+
+    monkeypatch.setattr(collector.dns.resolver, "resolve", resolve)
+
+    assert collector.balancer_setting("api.example") == "only"
+    assert collector.balancer_setting("missing.example") == "off"
+    assert asked == [
+        ("_rollout-drain.api.example.", "TXT", False),
+        ("_rollout-drain.missing.example.", "TXT", False),
+    ]
 
 
 def test_a_failed_regional_lookup_counts_only_while_the_regional_names_are_in_use(
@@ -622,6 +757,10 @@ def test_exactly_the_canonical_names_one_address_is_no_region_record() -> None:
         assert counts(answer(US_CENTRAL, own=True, named=named), frozenset({US_CENTRAL[0]})) is True
         # Two or more canonical addresses: every own answer counts, as always.
         assert counts(answer(US_CENTRAL, own=True, named=named), frozenset(US_CENTRAL)) is True
+        # With the balancer known, no answer that lists it is a record.
+        skewed = answer([BALANCER, "192.0.2.21"], own=True, named=named)
+        assert counts(skewed, balancer, BALANCER) is False
+        assert counts(answer(US_CENTRAL, own=True, named=named), balancer, BALANCER) is True
 
 
 def test_collection_through_the_balancer_records_each_vm_once_and_fails_closed(

@@ -13,6 +13,8 @@ from datetime import datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 
+import dns.exception
+import dns.resolver
 import httpx
 
 from trusted_router.config import Settings, parse_gateway_region_targets
@@ -36,6 +38,12 @@ RECEIPT_KEY_FETCH_TIMEOUT_SECONDS = 10.0
 RECEIPT_KEY_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 RECEIPT_KEY_MAX_HISTORY_ENTRIES = 64
 RECEIPT_KEY_MAX_TARGETS = 128
+# The DNS reconciler's drain record, `_rollout-drain.<canonical API name>`,
+# also carries the gateway load balancer's setting: `v1` and `v2` payloads (or
+# no record) mean `off`, `v3;balancer=<mixed|only>;...` names the setting
+# (quill-cloud-proxy tools/gcp_gateway_balancer.py, split_state_payload).
+BALANCER_SETTING_RECORD_PREFIX = "_rollout-drain."
+BALANCER_SETTING_LOOKUP_SECONDS = 3.0
 
 
 @dataclass(frozen=True, order=True)
@@ -151,7 +159,69 @@ def _regional_answer(canonical_host: str, host: str) -> RegionalAnswer:
     )
 
 
-def counts_as_region_record(answer: RegionalAnswer, canonical: frozenset[str]) -> bool:
+def balancer_setting_from_txt(values: list[str]) -> str | None:
+    """The balancer setting a drain record's TXT values carry, or None.
+
+    No value is `off`, as the reconciler reads a missing record. More than
+    one value, or a payload it would refuse, is None: unknown.
+    """
+
+    if not values:
+        return "off"
+    if len(values) != 1:
+        return None
+    parts = values[0].strip().strip('"').split(";")
+    if parts[0] in {"v1", "v2"}:
+        return "off"
+    if parts[0] == "v3" and len(parts) >= 2:
+        key, separator, mode = parts[1].partition("=")
+        if key == "balancer" and separator and mode in {"mixed", "only"}:
+            return mode
+    return None
+
+
+def _drain_record_values(name: str) -> list[str]:
+    """A name's TXT values; none when the name or the record does not exist."""
+
+    try:
+        answer = dns.resolver.resolve(
+            name.rstrip(".") + ".",
+            "TXT",
+            lifetime=BALANCER_SETTING_LOOKUP_SECONDS,
+            search=False,
+        )
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        return []
+    return [
+        b"".join(getattr(record, "strings", ())).decode("ascii", "replace") for record in answer
+    ]
+
+
+def balancer_setting(canonical_host: str) -> str | None:
+    """The gateway load balancer's setting, from the reconciler's drain record.
+
+    `off`, `mixed` or `only`; None when the record cannot be read or parsed.
+    It is the record every reconciler pass reads together with the drains,
+    and it is public DNS, so reading it needs no grant and no deploy setting.
+    """
+
+    name = BALANCER_SETTING_RECORD_PREFIX + canonical_host
+    try:
+        values = _drain_record_values(name)
+    except (dns.exception.DNSException, OSError) as exc:
+        logger.warning("receipt_key_balancer_setting_unread record=%s error=%s", name, exc)
+        return None
+    setting = balancer_setting_from_txt(values)
+    if setting is None:
+        logger.warning("receipt_key_balancer_setting_unread record=%s error=unsupported", name)
+    return setting
+
+
+def counts_as_region_record(
+    answer: RegionalAnswer,
+    canonical: frozenset[str],
+    balancer: str | None = None,
+) -> bool:
     """Whether a per-region answer counts as its region's own A record.
 
     An answer filed under another name is an alias and does not. One filed
@@ -165,11 +235,13 @@ def counts_as_region_record(answer: RegionalAnswer, canonical: frozenset[str]) -
 
     The exact match holds only while the mirror equals the canonical name. The
     reconciler writes the mirror as a separate record, so for a moment it can
-    differ (the balancer and a VM, against the balancer alone). An unnamed
-    answer in that window still counts here, so discover_receipt_keys reports
-    every unnamed answer whenever the canonical name is one address. A named
-    answer is an alias, as it should be, whatever the mirror holds; only a
-    flattened answer of an out-of-sync mirror is not caught.
+    differ (the balancer and a VM, against the balancer alone). So when the
+    balancer's address is known (``balancer``, from the reconciler's setting:
+    discover_receipt_keys), no answer that lists it is a region's record,
+    whatever else it lists: a region's own record lists VMs only, in every
+    setting. That catches a flattened answer of an out-of-sync mirror too. An
+    unnamed answer is also reported by discover_receipt_keys whenever the
+    canonical name is one address.
 
     With two or more canonical addresses (`off`, `mixed`) every own answer
     counts, as it always did; canonical_name_is_the_balancers is false there
@@ -177,6 +249,8 @@ def counts_as_region_record(answer: RegionalAnswer, canonical: frozenset[str]) -
     """
 
     if not answer.own_record:
+        return False
+    if balancer is not None and balancer in answer.addresses:
         return False
     return len(canonical) != 1 or answer.addresses != canonical
 
@@ -212,12 +286,15 @@ class ReceiptKeyDiscovery:
     ``unresolved`` did not resolve. ``unnamed`` resolved without a canonical
     name while the canonical name is one address, so the run cannot tell
     whether each is a region's own record or a cold region's CNAME, which is
-    what deciding `only` rests on.
+    what deciding `only` rests on. ``setting_unread`` is true when the
+    canonical name is one address and the balancer setting could not be read,
+    so the run cannot tell whether that address is the balancer's.
     """
 
     targets: list[ReceiptKeyTarget]
     unresolved: tuple[str, ...] = ()
     unnamed: tuple[str, ...] = ()
+    setting_unread: bool = False
 
 
 def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
@@ -236,11 +313,19 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     collection counts it as an error. Otherwise a failed lookup is a warning,
     as it always was.
 
-    Whenever the canonical name is one address, every per-region answer that
-    carries no canonical name is returned as unnamed, and the collection
-    counts it as an error. Deciding `only` rests on telling a cold region's
-    CNAME from a promoted region's record, which such an answer cannot show,
-    so the run never accepts it silently, whichever way the decision went.
+    Whenever the canonical name is one address, the balancer setting is read
+    from the reconciler's drain record. While it is `mixed` or `only` the
+    reconciler never publishes the canonical name as one VM (under `mixed`
+    the floor keeps VM addresses there), so that one address is the
+    balancer's, and no answer that lists it counts as a region's record
+    (counts_as_region_record). `mixed` counts too because the record changes
+    before the canonical name does, and a cache can still hold it. A record
+    that cannot be read is an error. Also whenever the canonical name is one
+    address, every per-region answer that carries no canonical name is
+    returned as unnamed, and the collection counts it as an error. Deciding
+    `only` rests on telling a cold region's CNAME from a promoted region's
+    record, which such an answer cannot show, so the run never accepts it
+    silently, whichever way the decision went.
     Under `off` and `mixed` the canonical name holds two or more addresses,
     and nothing is reported.
     """
@@ -263,15 +348,22 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     ]
     unresolved: tuple[str, ...] = ()
     unnamed: tuple[str, ...] = ()
+    setting_unread = False
+    balancer: str | None = None
     canonical_addresses = frozenset(canonical)
-    if len(canonical_addresses) == 1:
+    if len(canonical_addresses) == 1 and regional:
         unnamed = tuple(
             answer.host for answer in regional if not answer.failed and not answer.named
         )
+        setting = balancer_setting(canonical_host)
+        if setting is None:
+            setting_unread = True
+        elif setting != "off":
+            (balancer,) = canonical_addresses
     vm_records = [
         set(answer.addresses)
         for answer in regional
-        if counts_as_region_record(answer, canonical_addresses)
+        if counts_as_region_record(answer, canonical_addresses, balancer)
     ]
     if canonical_name_is_the_balancers(set(canonical), vm_records):
         logger.info(
@@ -290,7 +382,9 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
             len(ordered),
             RECEIPT_KEY_MAX_TARGETS,
         )
-    return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], unresolved, unnamed)
+    return ReceiptKeyDiscovery(
+        ordered[:RECEIPT_KEY_MAX_TARGETS], unresolved, unnamed, setting_unread
+    )
 
 
 def discover_receipt_key_targets(settings: Settings) -> list[ReceiptKeyTarget]:
@@ -523,6 +617,15 @@ def collect_receipt_keys(
             "receipt_key_collection_failed host=%s ip=none error=the per-region "
             "answer carried no canonical name while the canonical name is one address",
             regional_host,
+        )
+    if discovery.setting_unread:
+        # The canonical name is one address, and without the setting the run
+        # cannot tell whether it is the balancer's. The run is incomplete.
+        result["errors"] += 1
+        logger.warning(
+            "receipt_key_collection_failed host=%s ip=none error=the balancer setting "
+            "could not be read while the canonical name is one address",
+            BALANCER_SETTING_RECORD_PREFIX + (urlsplit(settings.api_base_url).hostname or ""),
         )
     plane = urlsplit(settings.api_base_url).hostname or settings.trusted_domain
     for target in targets:

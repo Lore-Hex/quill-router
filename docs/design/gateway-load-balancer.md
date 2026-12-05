@@ -632,10 +632,27 @@ is a reviewed change:
   resolve is: the run cannot tell a cold region from a promoted one without
   it, so it reports itself incomplete instead of accepting the answer,
   whichever way it decided. Under `off` and `mixed` such an answer changes
-  nothing. One case is left: a flattened answer while the mirror differs
-  from the canonical name reads as a region's record, and that run collects
-  through the balancer alone without an error. The runbook's "carried no
-  canonical name" entry covers the error.
+  nothing.
+
+  Neither rule catches a flattened answer while the mirror differs from the
+  canonical name (the balancer and a VM, against the balancer alone, during
+  the move from `mixed` to `only`). So the collector also identifies the
+  balancer without comparing answers: when the canonical name is one
+  address, it reads the setting from the drain record,
+  `_rollout-drain.<canonical name>` (step 3, "The setting"). While the
+  setting is `mixed` or `only`, the reconciler never publishes the canonical
+  name as one VM, so that address is the balancer's, and no answer that
+  lists it counts as a region's record: a region's own record lists VMs
+  only. `mixed` counts too because the record changes before the canonical
+  name does, and a cache can still hold it. The record is public DNS, so
+  this needs no grant and no deploy setting, and the balancer's address
+  appears in no configuration. A record that cannot be read or parsed is an
+  error, as an unnamed answer is. Off a single canonical address the record
+  is not read, so `off` and `mixed` gain no new way to fail. What is left:
+  a cache still holding `off` while the canonical name is already the
+  balancer alone, which only a move from `off` straight to `only` within the
+  record's 30 s lifetime would give. The runbook's "carried no canonical
+  name" entry covers both errors.
 
   Under `only`, every address the regional names list becomes a target, with
   the canonical name as server name and `Host`, as before. The balancer's

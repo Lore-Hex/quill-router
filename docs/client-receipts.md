@@ -42,8 +42,10 @@ docs/design/gateway-load-balancer.md), their addresses are collected too, so
 every gateway VM is still read on each pass; a per-region name that does not
 resolve then makes the pass incomplete. Otherwise the targets are the
 canonical name's, and a failed lookup is a warning. While the canonical name
-is one address, a per-region answer that carries no canonical name also makes
-the pass incomplete. Cloud Scheduler invokes
+is one address, the collector reads the balancer setting from the DNS
+reconciler's drain record to identify the balancer's address, and a
+per-region answer that carries no canonical name, or a setting it cannot
+read, also makes the pass incomplete. Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
 token; only complete passes record the `job:receipt-key-collector`
 heartbeat: a target that fails makes the pass answer 503. A

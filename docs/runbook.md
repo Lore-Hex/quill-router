@@ -765,6 +765,37 @@ The way back that needs nothing from this repository is the reconciler's
 setting `off`: the canonical name returns to VM addresses within one pass and
 one record lifetime, and the runs stop reporting.
 
+### <a id="receipt-key-setting-unread"></a>Collector logs "the balancer setting could not be read"
+
+**What pages.** The same as above: 503, no heartbeat, a page after about
+11 min. The line, once per run:
+
+```
+receipt_key_collection_failed host=_rollout-drain.api.trustedrouter.com ip=none error=the balancer setting could not be read while the canonical name is one address
+```
+
+with `receipt_key_balancer_setting_unread record=... error=...` before it
+giving the lookup error, or `error=unsupported` for a payload the collector
+does not know.
+
+**Cause.** With the canonical name at one address, the collector reads the
+balancer setting from the reconciler's drain record to know whether that
+address is the balancer's (docs/design/gateway-load-balancer.md, "Receipt
+keys"). The lookup failed, the record held more than one value, or its
+payload is a version the collector does not parse: a reconciler change that
+added a payload version needs the same change in
+`balancer_setting_from_txt`.
+
+**What to check.**
+1. `dig +short TXT _rollout-drain.api.trustedrouter.com`: one value,
+   `v2;...` (`off`) or `v3;balancer=<mixed|only>;...`.
+2. If the value is a new version, update `balancer_setting_from_txt` and its
+   test, then deploy.
+3. If the lookup itself fails, check the control plane's DNS (other
+   `receipt_key_dns_failed` lines in the same run).
+
+The way back is the same: the reconciler's setting `off`.
+
 ## <a id="azure-deploy"></a>Deploying the Azure control plane
 
 The Azure control plane is the Container App `tr-azure-vnet` in resource group
