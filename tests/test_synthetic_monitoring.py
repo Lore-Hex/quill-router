@@ -4679,6 +4679,75 @@ async def test_rotation_probe_retry_that_times_out_or_comes_back_empty_is_a_prob
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("provider", "model", "budget"),
+    [("acme", _UNKNOWN_ROTATION_MODEL, 16), ("kimi", "moonshotai/kimi-k2.6", 128)],
+)
+async def test_rotation_probe_retry_capped_after_a_visible_token_still_carries_the_marker(
+    caplog: pytest.LogCaptureFixture, provider: str, model: str, budget: int,
+) -> None:
+    """A retry that streams a visible token and then stops at the 2048 cap
+    answered the probe: it is a success, and it still needed the retry."""
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            return httpx.Response(200, content=_LENGTH_BEFORE_ANY_TOKEN)
+        return httpx.Response(
+            200,
+            content=(
+                b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                b'data: {"choices":[{"delta":{"content":"PONG"}}]}\n\n'
+                b'data: {"choices":[{"delta":{},"finish_reason":"length","index":0}]}\n\n'
+                b"data: [DONE]\n\n"
+            ),
+        )
+
+    with caplog.at_level(logging.INFO, logger=_ESCALATION_LOGGER):
+        sample = await _rotation_probe_with_handler(handler, provider=provider, model=model)
+
+    assert [body["max_tokens"] for body in captured] == [budget, 2048]
+    assert sample.status == "success"
+    assert sample.error_type is None
+    assert sample.first_token_milliseconds is not None
+    assert sample.finish_reason == "length"
+    assert sample.error_message == f"probe_budget_escalated max_tokens={budget}->2048"
+    logs = _escalation_logs(caplog)
+    assert len(logs) == 1
+    assert logs[0].getMessage().endswith(f"max_tokens={budget}->2048 outcome=success")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_seconds", [3.25, 12.5])
+async def test_rotation_probe_escalation_timeout_records_the_retrys_own_elapsed_time(
+    retry_seconds: float,
+) -> None:
+    """The timeout sample is timed from the retry's start, like a probe
+    without a retry: not a fixed value, and not the time since the probe
+    started (which includes the first attempt's seven seconds)."""
+    clock = _VirtualClock()
+    captured: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(json.loads(request.content.decode("utf-8")))
+        if len(captured) == 1:
+            clock.now += 5.0
+            return httpx.Response(
+                200, stream=_ClockedStream(clock, [(2.0, _LENGTH_BEFORE_ANY_TOKEN)])
+            )
+        clock.now += retry_seconds
+        raise httpx.ReadTimeout("timed out", request=request)
+
+    sample = await _rotation_probe_with_handler(handler, clock=clock)
+
+    assert [body["max_tokens"] for body in captured] == [16, 2048]
+    assert sample.error_type == "probe_config_error"
+    assert sample.error_message == "probe_budget_escalation_timeout max_tokens=2048"
+    assert sample.elapsed_milliseconds == round(retry_seconds * 1000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("first_ends_at", "retry_events", "expected"),
     [
         # Deadlines are 40 s to a first token and 50 s to completion, as a
