@@ -2773,6 +2773,14 @@
       ],
       "default_effort": "high"
     },
+    "stealth/tinsel-alpha": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max"
+      ],
+      "default_effort": "max"
+    },
     "stepfun/step-3.7-flash": {
       "mandatory": true,
       "default_enabled": false,
@@ -3037,12 +3045,6 @@
       "default_effort": "high"
     },
     "xiaomi/mimo-v2.6-flash": {
-      "mandatory": false,
-      "default_enabled": false,
-      "supported_efforts": [],
-      "default_effort": null
-    },
-    "xiaomi/mimo-v2.6-flash-mopd": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],

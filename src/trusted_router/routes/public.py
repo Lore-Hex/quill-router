@@ -174,12 +174,13 @@ from trusted_router.request_limits import normalized_client_identity
 from trusted_router.routes.mcp import MCP_PROTOCOL_VERSION
 from trusted_router.routes.notes import register_notes
 from trusted_router.scopes import KNOWN_SCOPES
-from trusted_router.services.email import EmailMessage, get_email_service
+from trusted_router.services.email import EmailMessage, get_email_service, sendable_address
 from trusted_router.services.reserved_tokens import (
     ReservationRequest,
     create_reservation_checkout,
     reservation_quote,
 )
+from trusted_router.services.support_mail import support_display
 from trusted_router.services.trust_release import (
     ResolvedTrustRelease,
     TrustReleaseResolver,
@@ -726,7 +727,7 @@ async def _handle_support_inquiry(
         not name
         or not subject
         or not message
-        or not _EMAIL_RE.fullmatch(email)
+        or sendable_address(email) is None
         or category_label is None
     ):
         return JSONResponse({"ok": False, "error": "missing_fields"}, status_code=422)
@@ -735,21 +736,24 @@ async def _handle_support_inquiry(
     if not _inquiry_rate_ok(f"support:{client_ip}"):
         return JSONResponse({"ok": False, "error": "rate_limited"}, status_code=429)
 
+    verified_display = support_display(verified_account_email) if verified_account_email else "(not verified for this request)"
     text_body = (
         "New TrustedRouter support request\n\n"
-        f"Verified account email: {verified_account_email or '(not verified for this request)'}\n\n"
-        "Submitted contact details:\n"
+        f"Verified account email: {verified_display}\n\n"
+        "Submitted contact details (untrusted; addresses shown as text):\n"
         f"Category:   {category_label}\n"
-        f"Name:       {name}\n"
-        f"Email:      {email}\n"
-        f"Request ID: {request_id or '(not given)'}\n\n"
-        f"Subject: {subject}\n\n"
-        f"Message:\n{message}\n"
+        f"Name:       {support_display(name)}\n"
+        f"Email:      {support_display(email)}\n"
+        f"Request ID: {support_display(request_id) or '(not given)'}\n\n"
+        f"Subject: {support_display(subject)}\n\n"
+        f"Message:\n{support_display(message, multiline=True)}\n"
     )
     support_message = EmailMessage(
         to=settings.support_email,
         reply_to=email,
-        subject=f"TrustedRouter support: {category_label}: {subject}",
+        # No submitter-controlled headers besides the validated Reply-To. Use a
+        # first-party reference so unrelated reports do not share one thread.
+        subject=f"TrustedRouter support: {category_label} [{uuid.uuid4().hex[:16]}]",
         text_body=text_body,
         mail_class="support_inquiry",
     )
@@ -1494,6 +1498,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     def gomodel_docs() -> str:
         return public_page_html(settings, "docs/gomodel")
 
+    @public_html_route("/docs/agentrun")
+    def agentrun_docs() -> str:
+        return public_page_html(settings, "docs/agentrun")
+
     @public_html_route("/docs/cut-llm-api-costs")
     def cut_llm_api_costs_docs() -> str:
         return public_page_html(settings, "docs/cut-llm-api-costs")
@@ -1627,6 +1635,10 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
     @public_html_route("/deepseek-api-privacy")
     def seo_deepseek_api_privacy() -> str:
         return public_page_html(settings, "deepseek-api-privacy")
+
+    @public_html_route("/uncensored-ai-models")
+    def seo_uncensored_ai_models() -> str:
+        return public_page_html(settings, "uncensored-ai-models")
 
     @public_html_route("/abliterated-deepseek")
     def seo_abliterated_deepseek() -> str:

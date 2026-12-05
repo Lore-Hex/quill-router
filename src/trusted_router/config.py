@@ -2268,6 +2268,8 @@ class Settings(BaseSettings):
             "provider_fallback",
             "openai_sdk_pong",
             "responses_pong",
+            "confidential_alias_pong",
+            "trusted_alias_pong",
         }:
             raise ValueError(
                 "TR_SYNTHETIC_STATUS_PROBE_TYPES contains an unknown transaction probe"

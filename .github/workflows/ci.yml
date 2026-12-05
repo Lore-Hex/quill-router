@@ -1076,6 +1076,8 @@ jobs:
       # backend) and waits on /health — no DB service containers needed.
       - name: Homepage JavaScript regression checks
         run: node --test tests/js/homepage_*.test.cjs
+      - name: Stage verified webfonts in the browser test checkout
+        run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke
         run: npm run test:browser
 
@@ -1123,6 +1125,8 @@ jobs:
           '
       - name: Homepage JavaScript regression checks
         run: node --test tests/js/homepage_*.test.cjs
+      - name: Stage verified webfonts in the browser test checkout
+        run: python3 scripts/deploy/verify_pelikan.py --stage-tr-preview
       - name: Browser smoke with every scheduled cutover already past
         run: npm run test:browser
 

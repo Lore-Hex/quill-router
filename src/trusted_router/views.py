@@ -34,6 +34,7 @@ def _auth_styles_version() -> str:
     static_dir = Path(__file__).parent / "static"
     # Every asset auth/_base.html versions with this fingerprint.
     sheets = [
+        "fonts/pelikan.css",
         "tokens.css",
         "brand.css",
         "auth.css",

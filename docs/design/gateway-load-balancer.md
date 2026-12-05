@@ -4,11 +4,16 @@ Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
 proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
-the change that carries this revision of the note. The reconciler's setting
-is `off`: no name points at the balancer, and nothing a client sees has
-changed. Step 4 is planned here and not built. Step 5's autoscalers are
-`infra/gateway_autoscalers.tf`, in a change that is not merged until the
-three conditions its section lists hold.
+#3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
+name and its mirrors list the balancer beside the attested instances, and
+the confidential and trusted names still list only instances, because
+attestation through the balancer does not yet pass for them. `only` stays
+refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+the three conditions its section lists held. Of step 4's prerequisites, this
+repository's two are done: the receipt-key collector enumerates the VMs
+without the canonical name, and the backend service keeps no connection log.
+Four of the items step 3 left unverified were done in production on
+2026-12-04, and three are open (step 3, "Not verified").
 
 ## Why
 
@@ -335,7 +340,10 @@ line has to complete in the same run, or "refused" could mean "down".
   repository's logs and issues are public.
 
 While the setting is `off` the scheduled job does not probe, so nothing pages:
-the failing workflow step is the only signal in the dark stage.
+the failing workflow step is the only signal in the dark stage. And that
+workflow runs less often than its name says: GitHub drops scheduled runs,
+and its schedule has in fact run one to three times a day. Every run since
+2026-12-02 has reported the probe ok.
 
 ### Drains
 
@@ -455,24 +463,59 @@ are untouched. Step 5 has the analysis.
 
 ### Not verified
 
-Nothing in step 3 was run against production. What is still unmeasured or
-unseen, each of which step 4 needs:
+Nothing in step 3 was run against production when it was built. Step 4
+needs each of these measured or seen. Four were done on 2026-12-04, with the
+setting `off`; three are open (the last three).
 
-- how long a capacity change takes to stop new connections (the 90 s settle
-  time is a guess), and that open connections continue;
-- how the API reports a backend at capacity 0. The tooling takes a capacity
-  it cannot read as unknown and fails closed: if the field were left out at
-  0, a drain would not read back, the drain flag would fail, and no rollout
-  could start while the setting is on. The measurement above shows it;
-- that `get-health` and the backend service read the way the reconciler's
-  account sees them in production;
-- attestation through the balancer for each derived name, with the exporter
-  binding;
-- a certificate renewal (TLS-ALPN-01) for a canonical name while it resolves
-  to the balancer;
-- the update of a backend's capacity failing on a stale fingerprint, and
-  Terraform's doing the same;
-- the page for the EMERGENCY line arriving.
+- **Measured: how long a capacity change takes to stop new connections.**
+  With the setting `off` and no rollout running, an operator set us-west1's
+  backend from capacity 1 to 0 by hand, and later back to 1. Throughout, a
+  client opened a TLS handshake through the balancer every 0.5 s with
+  us-west1's own regional server name, which only that region's VMs accept;
+  before the change the balancer sent every one of that client's handshakes
+  to us-west1. To 0: the update call took 38 s, and the last handshake to
+  reach us-west1 came 69 s after the write began, 31 s after the call
+  returned. Every handshake after it reached another region, whose VMs
+  refused the regional name with a TLS alert; no connection was refused or
+  reset. Back to 1: handshakes reached us-west1 again 62 s after the write
+  began, and all of them within 76 s. The tooling's settle wait starts once
+  the update has returned and read back, so the 90 s settle time holds with
+  margin: new connections had stopped 31 s into it. Each handshake was a new
+  connection, so this measured when new connections move, and that none was
+  refused or reset on the way; no connection was held open across the
+  change.
+- **Measured: how the API reports a backend at capacity 0.** As
+  `capacityScaler: 0.0`, with the field present. The tooling takes a
+  capacity it cannot read as unknown and fails closed (if the field were
+  left out at 0, a drain would not read back, the drain flag would fail,
+  and no rollout could start while the setting is on); with the field
+  present, its readback works.
+- **Seen: attestation through the balancer for every derived name.**
+  `tools/verify-attestation.py` from main, with `--connect-ip` at the
+  balancer's address and `--samples 2`, passed for all fifteen API names:
+  `api.`, `api.confidential.` and `api.trusted.` under trustedrouter.com,
+  quillrouter.com, allyrouter.com, uptimerouter.com and nytokenexchange.com.
+  Every binding passed, the TLS exporter binding and the serving release's
+  image digest among them. The negative control, a name the gateways do not
+  serve, failed with a TLS alert.
+- **Seen: the page for the EMERGENCY line.** One synthetic entry carrying the
+  line's exact prefix, written to the `enclave-dns-reconciler` job's stderr
+  log and labelled as a test, raised the CRITICAL security alert, and its
+  email reached the security channel within about two minutes. The incident
+  closes on its own.
+- Open, analysed but not observed: a certificate renewal while a canonical
+  name resolves to the balancer. On GCP the gateway runs a DNS-01 renewer
+  beside autocert's TLS-ALPN-01, and both write the shared sealed cache
+  (`enclave-go/cmd/enclave/main.go` in quill-cloud-proxy). DNS-01 does not
+  depend on where the A records point. TLS-ALPN-01 already lands on
+  whichever VM round-robin DNS gives the CA, and the balancer relays TLS
+  unchanged, so the analysis says the balancer changes nothing for renewal.
+  It is owed as an observation: a renewal watched while a name resolves to
+  the balancer, which first happens under `mixed`, and before `only`.
+- Open: that `get-health` and the backend service read the way the
+  reconciler's account sees them in production.
+- Open: the update of a backend's capacity failing on a stale fingerprint,
+  and Terraform's doing the same.
 
 ## Step 4: cutover
 
@@ -485,7 +528,8 @@ Two things that step 3 did not build are prerequisites of this step. Under
 than under `only`. Whether `mixed` may begin before they are done is to be
 decided when this step starts; this note does not decide it. The tooling
 refuses `only` outright, and gives the first of these and the receipt keys
-(below) as its reasons.
+(below) as its reasons. The receipt keys are now done; the refusal names them
+until the reviewed change that lifts it.
 
 - **A way to test a region through the balancer before it takes balancer
   traffic.** One global backend service cannot be steered to one region, and
@@ -504,6 +548,15 @@ refuses `only` outright, and gives the first of these and the receipt keys
   balancer for those minutes: every name moves to VM addresses and back.
   Either liveness comes to mean "can attest", or item 4 gets an allowance for
   an instance's first minutes.
+  **Built:** the gateway answers `/ready` on its health port with 200 and
+  the body `ready` only once it has served an attestation (503 while
+  starting or draining), and item 4 judges only the instances the balancer
+  reports HEALTHY (Lore-Hex/quill-cloud-proxy#1005). The balancer's health
+  check asks for `/ready` and requires the body `ready` (this repository's
+  `infra/gateway_lb.tf`), applied only once every region runs that release:
+  an older image answers `ok` on every path and so fails the check. The
+  gateway tooling refuses `mixed` and `only`, and every pass with the
+  setting on withdraws, unless the check reads exactly that.
 
 Before `mixed`, also:
 
@@ -515,13 +568,17 @@ Before `mixed`, also:
   after it.
 - No deploy run from before step 3 is queued. Such a run cannot roll while the
   setting is on, and must not be re-run.
-- The list under "Not verified" in step 3 is measured or seen. For the settle
-  time: with the setting `off` and no rollout running, an operator sets one
-  backend to capacity 0 by hand and samples handshakes through the balancer
-  with that region's own server name, which only that region's VMs accept,
-  until they stop; then restores it. For the page: one synthetic log entry.
-  The standing probe has reported no finding for days.
-- The decision on connection logs (below).
+- The list under "Not verified" in step 3 is measured or seen. Four of its
+  items were done on 2026-12-04: the settle time (by hand, on one backend,
+  sampling handshakes with that region's own server name), the capacity
+  readback, attestation for every derived name, and the page. Open:
+  `get-health` and the backend service as the reconciler's account reads
+  them, and the stale fingerprint. The renewal can only be watched once a
+  name resolves to the balancer, so it is owed under `mixed` (below). The standing
+  probe has reported no finding since 2026-12-02, in the one to three runs
+  a day that GitHub actually makes of the five-minute schedule.
+- Done: the decision on connection logs. The backend service keeps none
+  ("Costs and limits").
 - **The backup domains below the floor.** The Route 53 copy runs after a pass
   that succeeds. A pass below the floor fails, so the backup names keep their
   last copy, the balancer's address included, while the canonical record
@@ -536,11 +593,51 @@ is a reviewed change:
   address alone, nothing attested can take its place, and the pass leaves it
   as it is. Whether that is right, or what should be published instead, has
   to be decided before `only` can be set.
+- **A certificate renewal on the balancer's path, observed.** Analysed in
+  step 3 ("Not verified") and not yet seen: under `mixed`, watch a renewal
+  complete while the canonical name resolves to the balancer.
 
-- **Receipt keys.** The control plane's collector resolves the canonical name
-  and fetches one receipt key per address. With the balancer's address alone
-  it would see one VM per run. It needs another way to enumerate the VMs; the
-  per-region names would do. `mixed` is not affected.
+- **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
+  in the change that carries this revision). The control plane's collector
+  resolved the canonical name and fetched one receipt key per address, so
+  with the balancer's address alone it would have seen one VM per run. It now
+  also resolves the four per-region names (`api-<region>.quillrouter.com`),
+  which hold their region's attested VMs in every setting, and adds their
+  addresses only when the canonical name is one address that no region's own
+  A record lists: the balancer's, under `only`. Under `off` and `mixed` the
+  targets stay exactly what they were. The canonical name holds two or more
+  addresses there (the reconciler's floor keeps two VMs, and `mixed` adds the
+  balancer beside them), and a single address that is a VM is listed by its
+  region's record. So nothing a regional name alone lists is added while the
+  canonical name holds VMs: not a drained region's replacements, nor the
+  last-good VMs of regions an incident has taken out of the canonical name.
+  The one state that would add them is a canonical name of a single VM that
+  its region's record does not list yet, which the floor does not publish.
+
+  A cold region's name is a CNAME to the canonical name, and under `only` it
+  resolves to the balancer's address too. The collector tells it from a
+  promoted region directly: it asks the resolver for the canonical name of
+  each answer (`AI_CANONNAME`), and an answer under another name is an
+  alias, not a region's own record. glibc, the control plane's resolver,
+  always reports it; an answer without one is taken as the region's own,
+  which errs toward today's targets.
+
+  Under `only`, every address the regional names list becomes a target, with
+  the canonical name as server name and `Host`, as before. The balancer's
+  address stays a target, as it is today under `mixed`; the key it returns is
+  one VM's, reached twice, and one document in the log. Each target fails
+  closed as before. A regional name that does not resolve is an error while
+  the regional names are in use (under `only`, that region's VMs are missed,
+  so the run reports itself incomplete and records no heartbeat); otherwise
+  it is a warning, as a failed lookup always was.
+
+  One consequence under `only` to watch: during a rollout a region's name
+  can still list a VM its group has just deleted, until the reconciler's
+  next pass, and a run in that window reports the collection incomplete
+  (503, no heartbeat). One such run is not a page; two in a row leave the
+  collector's heartbeat stale past its 11 minutes, and the remediator pages.
+  Today the canonical name drops a drained region before its VMs are
+  deleted, so this does not happen under `off`.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
@@ -560,7 +657,9 @@ merged until all three of these hold:
 
 The first two are the first way out of step 4's second prerequisite: the
 health check then passes only once a VM can attest, so a VM a scale-out adds
-takes no balancer connection before it can. The third is for scale-in: a VM
+takes no balancer connection before it can, and the pass judges only
+HEALTHY instances (step 4), so such a VM does not withdraw the balancer
+while it starts either. The third is for scale-in: a VM
 the group is deleting is otherwise still listed by its region's name until a
 pass drops it.
 
@@ -673,12 +772,6 @@ operator's plan, like the rest of it (step 1).
 - **Draining, before `ON`.** The tooling sets `ON` once the setting is
   `only`, and scale-in is the first deletion with no drain before it. So
   lifting the refusal of `only` (step 4) also waits for draining, below.
-- **Scale-out under `mixed`.** Item 4 of the pass requires every instance the
-  balancer lists to attest, whatever its health state. A VM a scale-out adds
-  is listed before it attests, so under `mixed` each scale-out still
-  withdraws the balancer until the VM attests, unless item 4 leaves out
-  instances the readiness check does not yet pass. With the setting `off`
-  the pass does not read the balancer, and nothing changes.
 - **A group stays grown.** In scale-out only, nothing shrinks a group: not
   the autoscaler, and not the deploy script, which never resizes an
   autoscaled group. A group that grows keeps its size until scale-in.
@@ -732,25 +825,43 @@ computed when its roll begins. Nothing enforces that.
 
 - The balancer bills a listener and each gigabyte through the proxy. API
   traffic is small in bytes, so this is minor next to the VMs it fronts.
-- The backend service logs every connection while dark, and a log line
-  carries the caller's address. Keeping, sampling or stopping that once
-  customers' connections arrive is a cutover decision, for privacy first.
+- No connection logs. A connection log line of the backend service carries
+  the caller's address, and the decision is privacy first: the backend
+  service keeps none, sampled or not, from before the first customer
+  connection (`infra/gateway_lb.tf`; `tests/test_gateway_lb_terraform.py`
+  pins it). It logged every connection while dark, until the apply of the
+  change that carries this revision; entries already written stay until the
+  log bucket's retention ends them. Nothing depended on these logs: the
+  balancer's alerts read the DNS reconciler's own lines
+  (`infra/gateway_balancer_alerts.tf`), and no log metric, sink or exclusion
+  of this root names the balancer, which the same test file holds. The
+  health check still logs backend health transitions, which name instances,
+  not callers. The change itself was proven on a scratch backend service on
+  2026-12-04, with the same scheme and protocol (global, EXTERNAL_MANAGED,
+  TCP) and provider 7.46.1: created with logging on at sample rate 1.0, the
+  live state matched this one's; the edit to `enable = false` planned one
+  in-place update, applied in 63 s, and read back disabled, and the next plan
+  was empty. Turning connection logs on again, for an incident or a
+  measurement, is a reviewed change to that file with the window it is for.
 - The autoscalers can grow each group from 2 VMs to 8, so the fleet from 8
   to 32, and in scale-out only a grown group keeps its size (step 5). Each
   region's quota for the machine type has to cover its ceiling, or a
   scale-out stops at the quota.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
-- A gateway that accepts connections but is otherwise broken stays in the
-  balancer: the check is liveness. The reconciler keeps attesting every VM,
+- A gateway that has attested once but is otherwise broken stays in the
+  balancer: the check is readiness, latched at its first served
+  attestation, not a continuous attestation. The reconciler keeps attesting
+  every VM,
   and when one fails, the pass stops publishing the balancer's address
   (step 3).
 
 ## Decisions for the operator
 
 - Step 2 needs a gateway release, with the per-image grants a release needs.
-- Whether the balancer logs customers' connections (their addresses) after
-  the cutover, and at what sample rate.
+- Decided: the balancer does not log customers' connections (their
+  addresses), at any sample rate. Connection logging is off before the
+  cutover ("Costs and limits").
 - When the gateway's public trust page says that an API name may resolve to
   a load balancer that relays TCP and holds no key. Step 3 leaves that text
   as it is: it is a public statement of how clients are served, and it is

@@ -61,6 +61,7 @@ jobs:
         env:
           NODE_PATH: /tmp/exchange-browser/node_modules
         run: |
+          python scripts/deploy/verify_pelikan.py --stage-nyte-preview /tmp/token-exchange-build
           python -m http.server 8089 --bind 127.0.0.1 --directory /tmp/token-exchange-build &
           static_pid=$!
           trap 'kill "$static_pid"' EXIT

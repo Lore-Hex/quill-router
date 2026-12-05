@@ -4,9 +4,9 @@ infra/gateway_lb.tf puts a proxy Network Load Balancer in front of the GCP
 gateways (docs/design/gateway-load-balancer.md). These are the properties a
 later edit must not lose without saying so: TLS ends in the measured workload,
 the liveness port is reachable by Google's health checkers only, the balancer
-writes the PROXY line a gateway release requires from it, and the backend set
+writes the PROXY line a gateway release requires from it, the backend set
 is left to the gateway rollout, which drains a region by its backend's
-capacity.
+capacity, and the balancer keeps no log of who connects.
 """
 
 from __future__ import annotations
@@ -174,6 +174,36 @@ def backend_check_condition(text: str) -> list[str]:
     conditions = re.findall(r"^    condition = \(\n(.*?)^    \)$", backend_check(text), re.MULTILINE | re.DOTALL)
     assert len(conditions) == 1, "the check has one parenthesised condition"
     return [line.strip() for line in conditions[0].splitlines()]
+
+
+def connection_logging(text: str) -> list[list[str]]:
+    """The settings of each log_config block of the backend service, a line each."""
+    backend = resource(text, "google_compute_backend_service", "gateway")
+    return [
+        [line.strip() for line in body.splitlines() if line.strip()]
+        for body in re.findall(r"^  log_config \{\n(.*?)^  \}$", backend, re.MULTILINE | re.DOTALL)
+    ]
+
+
+# What would read the balancer's connection logs: its three resources by
+# their names in GCP (a log filter names them as resource labels) and the
+# log resource types of Google's proxy balancers.
+CONNECTION_LOG_REFERENCES = (
+    "tr-gateway-backend",
+    "tr-gateway-tcp-proxy",
+    "tr-gateway-tls",
+    "l4_proxy_rule",
+    "tcp_ssl_proxy_rule",
+)
+
+
+def others_reading_connection_logs(files: dict[str, str]) -> set[str]:
+    """Files other than gateway_lb.tf that name what a filter on the balancer's logs would."""
+    return {
+        name
+        for name, text in files.items()
+        if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in CONNECTION_LOG_REFERENCES)
+    }
 
 
 def health_sources(text: str) -> str:
@@ -364,6 +394,34 @@ def test_the_balancer_writes_the_proxy_line() -> None:
     assert "ignore_changes" not in proxy
 
 
+def test_the_health_check_asks_for_readiness_and_its_body() -> None:
+    # /ready answers 200 "ready" only once the gateway has served an
+    # attestation (Lore-Hex/quill-cloud-proxy#1005). The body matters: an
+    # older image answers "ok" with 200 on every path, so a path check alone
+    # would admit it. The gateway tooling refuses the setting mixed or only
+    # unless the check reads exactly HTTP, the health port, /ready and ready.
+    check = resource(source(), "google_compute_health_check", "gateway")
+    http = re.search(r"http_health_check\s*\{(.*?)\}", check, re.DOTALL)
+    assert http is not None
+    body = http.group(1)
+    assert re.findall(r'^\s*request_path\s*=\s*"([^"]*)"\s*$', body, re.MULTILINE) == ["/ready"]
+    assert re.findall(r'^\s*response\s*=\s*"([^"]*)"\s*$', body, re.MULTILINE) == ["ready"]
+    assert re.search(r"^\s*port\s*=\s*local\.gateway_health_port\s*$", body, re.MULTILINE)
+    # One HTTP check, nothing else (the tooling reads exactly one).
+    assert len(re.findall(r"^\s*(https?|http2|tcp|ssl|grpc)_health_check\s*\{", check, re.MULTILINE)) == 1
+
+
+def test_the_readiness_pin_rejects_a_liveness_check() -> None:
+    # Negative control: the pin above fails for today's liveness check and
+    # for a path without the body.
+    for http in ('request_path = "/"', 'request_path = "/ready"'):
+        check = f"http_health_check {{\n    port = local.gateway_health_port\n    {http}\n  }}"
+        body = re.search(r"http_health_check\s*\{(.*?)\}", check, re.DOTALL)
+        assert body is not None
+        found = re.findall(r'^\s*response\s*=\s*"([^"]*)"\s*$', body.group(1), re.MULTILINE)
+        assert found != ["ready"]
+
+
 def test_the_health_check_carries_no_proxy_line() -> None:
     # A health check has a proxy_header of its own, separate from the proxy's.
     # The liveness port answers plain HTTP and does not read a PROXY line, so
@@ -396,6 +454,29 @@ def test_draining_does_not_slow_a_gateway_rollout_yet() -> None:
     # the gateway change that made the room.
     backend = resource(source(), "google_compute_backend_service", "gateway")
     assert re.findall(r"^\s*connection_draining_timeout_sec\s*=\s*(\d+)$", backend, re.MULTILINE) == ["0"]
+
+
+def test_the_balancer_keeps_no_connection_log() -> None:
+    # A connection log line of the backend service carries the caller's
+    # address. The cutover's decision is privacy first: no connection logs,
+    # sampled or not, from before the first customer connection
+    # (docs/design/gateway-load-balancer.md, "Decisions for the operator").
+    # The block is written out with logging off, because the provider takes
+    # log_config as computed: a configuration without the block plans nothing
+    # and leaves whatever production holds. One block, one setting, so a
+    # sample rate or a second block cannot sit beside it.
+    assert connection_logging(source()) == [["enable = false"]]
+
+
+def test_nothing_reads_the_balancers_connection_logs() -> None:
+    # The logs were turned off on the ground that nothing depends on them: the
+    # balancer's alerts read the DNS reconciler's lines
+    # (infra/gateway_balancer_alerts.tf), and no log metric, sink or
+    # exclusion names this balancer. A file that starts to read them belongs
+    # in the same change as turning them back on.
+    files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
+    assert "gateway_balancer_alerts.tf" in files
+    assert others_reading_connection_logs(files) == set()
 
 
 def test_the_address_cannot_be_released_by_a_plan() -> None:
@@ -518,3 +599,26 @@ def test_the_checks_find_what_they_guard_against() -> None:
     assert backend_check(bare).count("try(regex(") == 0
     assert capacity_owner(text.replace(" " + CAPACITY_OWNER_MARKER, "")) == (False, True)
     assert capacity_owner(text + f'\nlocals {{\n  second = "x {CAPACITY_OWNER_MARKER}"\n}}\n') == (False, True)
+    # Connection logging: back on, sampled, or the block gone (which plans
+    # nothing and leaves it as it is live). The health check's own log_config
+    # is not the backend service's.
+    logging_off = "  log_config {\n    enable = false\n  }\n"
+    assert text.count(logging_off) == 1
+    for other in (
+        "  log_config {\n    enable = true\n  }\n",
+        "  log_config {\n    enable      = true\n    sample_rate = 0.01\n  }\n",
+        "  log_config {\n    enable      = false\n    sample_rate = 1.0\n  }\n",
+        "",
+    ):
+        assert connection_logging(text.replace(logging_off, other)) != [["enable = false"]]
+    assert connection_logging(text.replace(logging_off, logging_off + "\n" + logging_off)) != [["enable = false"]]
+    assert others_reading_connection_logs(
+        {
+            "gateway_lb.tf": text,
+            "by_backend.tf": '  filter = "resource.labels.backend_service_name=\\"tr-gateway-backend\\""\n',
+            "by_rule.tf": '  filter = "resource.labels.forwarding_rule_name=\\"tr-gateway-tls\\""\n',
+            "by_type.tf": '  filter = "resource.type=\\"l4_proxy_rule\\""\n',
+            "in_a_comment.tf": "# tr-gateway-tls logs nothing\n",
+            "unrelated.tf": '  filter = "resource.type=\\"http_load_balancer\\""\n',
+        }
+    ) == {"by_backend.tf", "by_rule.tf", "by_type.tf"}

@@ -295,6 +295,9 @@ PATHS = (
     "/internal/gateway/settle",
     "/internal/gateway/refund",
     "/internal/gateway/heartbeat",
+    "/internal/gateway/heartbeat?attempt=2",
+    "/v1/internal/gateway/heartbeat",
+    "/internal/gateway/heartbeat/extra",
     "/internal/gateway/authorize/extra",
     "/v1/chat/completions",
 )
@@ -406,6 +409,32 @@ def _rendered_raced_line(trace_header: dict[str, str] | None) -> tuple[str, str]
     gateway.logger.setLevel(logging.INFO)
     try:
         gateway._log_credit_headroom_raced("ws-1", request_id="req-1", trace_id=trace_id)
+    finally:
+        gateway.logger.removeHandler(handler)
+        gateway.logger.setLevel(previous)
+    (record,) = records
+    formatter = _ApplicationConsoleFormatter("%(levelname)s %(name)s %(message)s")
+    return formatter.format(record), trace_id
+
+
+def _rendered_owner_retry_line(trace_header: dict[str, str] | None) -> tuple[str, str]:
+    """The line _log_heartbeat_owner_retry writes for a request, as Cloud
+    Run keeps it, and the trace it was given."""
+    headers = [(name.lower().encode(), value.encode()) for name, value in (trace_header or {}).items()]
+    request = Request({"type": "http", "method": "POST", "path": "/", "headers": headers})
+    trace_id = gateway._cloud_trace_id(request)
+    records: list[logging.LogRecord] = []
+
+    class _Keep(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record)
+
+    handler = _Keep(logging.INFO)
+    previous = gateway.logger.level
+    gateway.logger.addHandler(handler)
+    gateway.logger.setLevel(logging.INFO)
+    try:
+        gateway._log_heartbeat_owner_retry("gwa-1", seq=3, trace_id=trace_id)
     finally:
         gateway.logger.removeHandler(handler)
         gateway.logger.setLevel(previous)
@@ -587,6 +616,64 @@ def test_lines_that_are_not_the_raced_mark_are_not_counted() -> None:
     ):
         assert not matches(counter, app_line(text)), text
     assert not matches(counter, app_line(line, service="trusted-router-public"))
+
+
+def test_the_owner_retry_line_is_what_the_gate_reads_and_no_counter_counts() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    line, trace_id = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    assert trace_id == TRACE
+    assert line == (
+        "INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry "
+        f"authorization_id=gwa-1 seq=3 trace={TRACE}"
+    )
+    assert line.startswith(pairing.HEARTBEAT_OWNER_RETRY_LINE_PREFIX)
+    # It is no authorize mark: every authorize counter, and so the
+    # authorize-503 policy that subtracts them, leaves it alone.
+    for name, counter in _metric_filters().items():
+        assert not matches(counter, app_line(line)), name
+    # The gate pairs it with the heartbeat 503's request log entry.
+    request = request_log(503, "/internal/gateway/heartbeat")
+    assert pairing.line_kind(app_line(line)) == "heartbeat owner retry"
+    assert pairing.request_route(request) == "heartbeat"
+    assert pairing.line_trace(app_line(line)) == pairing.request_trace(request) == TRACE
+    assert pairing.pair([request], [app_line(line)]) == ([], {"heartbeat owner retry": 1})
+
+
+def test_a_mark_excuses_only_a_503_of_its_own_route() -> None:
+    """The owner-retry line never excuses an authorize 503 under its trace,
+    nor an authorize mark a heartbeat 503."""
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    retry, _ = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    raced, _ = _rendered_raced_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    authorize = request_log(503, "/internal/gateway/authorize")
+    heartbeat = request_log(503, "/internal/gateway/heartbeat")
+    assert pairing.unpaired([authorize], [app_line(retry)]) == [authorize]
+    assert pairing.unpaired([heartbeat], [app_line(raced)]) == [heartbeat]
+    # Each with its own, under one trace, both are excused.
+    assert pairing.unpaired([authorize, heartbeat], [app_line(raced), app_line(retry)]) == []
+    # A 503 of any other route is excused by nothing.
+    settle = request_log(503, "/internal/gateway/settle")
+    assert pairing.request_route(settle) is None
+    assert pairing.unpaired([settle], [app_line(retry), app_line(raced)]) == [settle]
+
+
+def test_lines_that_are_not_the_owner_retry_mark_are_not_paired() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    line, _trace = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    heartbeat = request_log(503, "/internal/gateway/heartbeat")
+    for text in (
+        # fastpath_heartbeat.forward's own warnings name no trace.
+        "WARNING trusted_router.fastpath fastpath heartbeat retry authorization_id=gwa-1 seq=3",
+        f"WARNING trusted_router.fastpath fastpath heartbeat unanswered authorization_id=gwa-1 seq=3 trace={TRACE}",
+        line.replace("INFO ", "WARNING ", 1),
+        line.replace("trusted_router.routes.internal.gateway", "trusted_router.fastpath", 1),
+        line.replace("billing.heartbeat_owner_retry ", "billing.heartbeat_owner_retry_v2 "),
+        line.replace(f" trace={TRACE}", " trace=-"),
+    ):
+        assert pairing.unpaired([heartbeat], [app_line(text)]) == [heartbeat], text
 
 
 def test_each_line_is_counted_by_its_own_counter_alone() -> None:
@@ -1601,13 +1688,13 @@ set -euo pipefail
 printf '%s\n' "$*" | tr '\n' ' ' >>"$STUB_LOG"; printf '\n' >>"$STUB_LOG"
 query="$3"
 case "$query" in
-  *"NOT (httpRequest.status=503"*) cat "$STUB_DIR/other.txt" ;;
+  *"NOT (httpRequest.status=503"*) printf '%s' "$query" >"$STUB_DIR/immediate_query.txt"; cat "$STUB_DIR/other.txt" ;;
   *"billing.lease_headroom_unavailable"*"billing.credit_rebalance_busy"*"billing.strict_budget_busy"*"billing.credit_headroom_raced"*)
     printf '%s' "$query" >"$STUB_DIR/line_query.txt"
     n="$(cat "$STUB_DIR/line_calls" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$STUB_DIR/line_calls"
     if [ -f "$STUB_DIR/lines.$n.json" ]; then cat "$STUB_DIR/lines.$n.json"; else cat "$STUB_DIR/lines.json"; fi ;;
-  *"httpRequest.status=503"*) cat "$STUB_DIR/requests.json" ;;
+  *"httpRequest.status=503"*) printf '%s' "$query" >"$STUB_DIR/read_query.txt"; cat "$STUB_DIR/requests.json" ;;
   *) echo "unexpected query: $query" >&2; exit 3 ;;
 esac
 """
@@ -2076,6 +2163,268 @@ def test_gate_hotfix_skip_is_unchanged(tmp_path: Path) -> None:
     result, calls = _run_gate(tmp_path, other="x\n", env={"TR_BILLING_5XX_GATE_SKIP": "true"})
     assert result.returncode == 0
     assert calls == []
+
+
+def _heartbeat_503(trace: str | None = TRACE) -> dict[str, Any]:
+    entry = request_log(503, "/internal/gateway/heartbeat", trace=trace)
+    return {key: entry[key] for key in ("timestamp", "trace", "httpRequest") if key in entry}
+
+
+def _owner_retry_line_entry(trace: str) -> dict[str, Any]:
+    return {
+        "timestamp": "2026-11-13T13:04:15.233651Z",
+        "textPayload": (
+            "INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry "
+            f"authorization_id=gwa-1 seq=1 trace={trace}"
+        ),
+    }
+
+
+def test_gate_passes_when_a_heartbeat_503_is_owner_retry(tmp_path: Path) -> None:
+    """The 2026-12-05 rollback: one leased heartbeat 503, both sends answered
+    `retry` by the front door while the owner's settle-log acknowledgement
+    took about 1.3 s. With its mark, it is excused."""
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "heartbeat 503s: 1, paired with an owner-retry line: 1, unpaired: 0" in result.stdout
+    assert "authorize 503s: 0," in result.stdout
+
+
+def test_gate_fails_on_an_unmarked_heartbeat_503(tmp_path: Path) -> None:
+    """The mutant: a heartbeat 503 the revision may have caused itself (no
+    front door answering, a basis that failed), which writes no mark."""
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE), _heartbeat_503(OTHER_TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 1
+    assert "heartbeat 503s: 2, paired with an owner-retry line: 1, unpaired: 1" in result.stdout
+    assert f"traces/{OTHER_TRACE}" in result.stdout
+    assert "or heartbeat 503 not paired with an owner-retry line" in result.stdout
+
+
+def test_gate_does_not_let_an_authorize_mark_excuse_a_heartbeat_503(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_line_entry(TRACE), _busy_line_entry(TRACE), _strict_line_entry(TRACE), _raced_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 1
+    assert "unpaired: 1" in result.stdout
+
+
+def test_gate_does_not_let_the_owner_retry_mark_excuse_an_authorize_503(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 1
+    assert "authorize 503s: 1, paired with a line of the app: 0" in result.stdout
+
+
+def test_gate_does_not_let_one_owner_retry_line_excuse_two_heartbeat_503s(tmp_path: Path) -> None:
+    """The enclave's retry under one trace: two 503s, one mark."""
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE), _heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "0"},
+    )
+    assert result.returncode == 1
+    assert "heartbeat 503s: 2, paired with an owner-retry line: 1, unpaired: 1" in result.stdout
+
+
+def test_gate_excuses_at_most_the_allowance_of_owner_retry_503s(tmp_path: Path) -> None:
+    """Three paired heartbeat 503s pass; a fourth is a storm the candidate's
+    own load may have caused, and fails at once, with no line retries."""
+    traces = [TRACE, OTHER_TRACE, THIRD_TRACE, "8e3f0c1d2b4a59687766554433221100"]
+    (tmp_path / "three").mkdir()
+    (tmp_path / "four").mkdir()
+    passed, _calls = _run_gate(
+        tmp_path / "three",
+        requests=[_heartbeat_503(trace) for trace in traces[:3]],
+        lines=[_owner_retry_line_entry(trace) for trace in traces[:3]],
+    )
+    assert passed.returncode == 0, passed.stdout + passed.stderr
+    failed, calls = _run_gate(
+        tmp_path / "four",
+        requests=[_heartbeat_503(trace) for trace in traces],
+        lines=[_owner_retry_line_entry(trace) for trace in traces],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert failed.returncode == 1
+    assert "heartbeat 503s: 4, paired with an owner-retry line: 4, unpaired: 0" in failed.stdout
+    assert "heartbeat owner-retry 503s: 4, more than the 3 one region's rollout may excuse" in failed.stdout
+    assert "more heartbeat owner-retry 503s than one region's rollout may excuse" in failed.stdout
+    assert "not paired with" not in failed.stdout
+    assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+def test_gate_over_the_allowance_fails_at_once_though_a_503_is_unpaired(tmp_path: Path) -> None:
+    """More heartbeat 503s than the allowance were read, so no read of the
+    lines can pass them all: over the allowance is final, and
+    no line retries are spent waiting for the unpaired one."""
+    traces = [TRACE, OTHER_TRACE, THIRD_TRACE, "8e3f0c1d2b4a59687766554433221100"]
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[*(_heartbeat_503(trace) for trace in traces), _authorize_503("1f2e3d4c5b6a79880011223344556677")],
+        lines=[_owner_retry_line_entry(trace) for trace in traces],
+        env={"TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert result.returncode == 1
+    assert "authorize 503s: 1, paired with a line of the app: 0" in result.stdout
+    assert "more than the 3 one region's rollout may excuse" in result.stdout
+    assert sum("billing.heartbeat_owner_retry" in call for call in calls) == 1
+
+
+@pytest.mark.parametrize("value", ["three", "-1", "2 ", "1.5"])
+def test_a_bad_line_retry_count_fails_closed_at_once(tmp_path: Path, value: str) -> None:
+    """Not a whole number: refused before any read, never a retry loop that
+    runs until the job's timeout."""
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        env={"TR_BILLING_5XX_LINE_RETRIES": value},
+    )
+    assert result.returncode == 1
+    assert "TR_BILLING_5XX_LINE_RETRIES must be a whole number" in result.stderr
+    assert calls == []
+
+
+def test_the_owner_retry_allowance_can_be_set(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": "0"},
+    )
+    assert result.returncode == 1
+    assert "more than the 0 one region's rollout may excuse" in result.stdout
+
+
+@pytest.mark.parametrize("value", ["", "  ", "5", " 2 "])
+def test_an_empty_or_whole_number_allowance_is_read(value: str) -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    expected = int(value) if value.strip() else pairing.HEARTBEAT_OWNER_RETRY_ALLOWANCE
+    assert pairing.heartbeat_retry_allowance({"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": value}) == expected
+    assert pairing.heartbeat_retry_allowance({}) == pairing.HEARTBEAT_OWNER_RETRY_ALLOWANCE
+
+
+@pytest.mark.parametrize("value", ["three", "-1", "2.5", "0x3", "\u0663"])
+def test_a_bad_allowance_fails_closed_as_a_setting_not_a_503(tmp_path: Path, value: str) -> None:
+    """A bad setting is exit 2, reported as the setting: never an unpaired
+    503 the gate would retry and then blame on a healthy revision. It is
+    read before anything else, so even a clean authorize-only read fails."""
+    result, calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE)],
+        lines=[_line_entry(TRACE)],
+        env={"TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE": value, "TR_BILLING_5XX_LINE_RETRIES": "3"},
+    )
+    assert result.returncode == 1
+    assert "unreadable gate setting: TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE=" in result.stdout
+    assert "could not evaluate us-central1 revision trusted-router-02000-new" in result.stdout
+    assert "billing-path 5xx detected" not in result.stdout
+    assert "Traceback" not in result.stdout + result.stderr
+    assert sum("billing.lease_headroom_unavailable" in call for call in calls) == 1
+
+
+def test_a_503_with_no_route_is_paired_with_nothing() -> None:
+    from scripts.deploy import billing_5xx_lease_headroom as pairing
+
+    retry, _ = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    headroom, _ = _rendered_headroom_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    bare = {"timestamp": "2026-11-13T13:04:15.208934Z", "trace": f"projects/quill-cloud-proxy/traces/{TRACE}"}
+    assert pairing.request_route(bare) is None
+    assert pairing.unpaired([bare], [app_line(retry), app_line(headroom)]) == [bare]
+
+
+def test_gate_passes_with_marked_authorize_and_heartbeat_503s_together(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_authorize_503(TRACE), _heartbeat_503(OTHER_TRACE)],
+        lines=[_owner_retry_line_entry(OTHER_TRACE), _busy_line_entry(TRACE)],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (
+        "authorize 503s: 1, paired with a line of the app: 1 "
+        "(lease headroom: 0, rebalance busy: 1, strict budget busy: 0, headroom raced: 0), unpaired: 0"
+    ) in result.stdout
+    assert "heartbeat 503s: 1, paired with an owner-retry line: 1, unpaired: 0" in result.stdout
+
+
+def test_gate_waits_for_an_owner_retry_line_ingested_late(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[],
+        later_lines=[_owner_retry_line_entry(TRACE)],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_gates_queries_set_aside_exactly_the_designed_503_shapes(tmp_path: Path) -> None:
+    """The immediate query and the 503 read the gate sends, evaluated
+    against the corpus: the immediate query takes every gateway 5xx of the
+    candidate but the authorize and heartbeat 503s, and the read takes
+    exactly those two, so nothing is set aside without being paired."""
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    immediate = (tmp_path / "immediate_query.txt").read_text(encoding="utf-8")
+    read = (tmp_path / "read_query.txt").read_text(encoding="utf-8")
+    designed = re.compile(r"/internal/gateway/(authorize|heartbeat)([?].*)?$")
+    seen_designed = seen_immediate = 0
+    for entry in CORPUS:
+        url = entry["httpRequest"]["requestUrl"]
+        status = entry["httpRequest"]["status"]
+        ours = entry["resource"]["labels"]["service_name"] == "trusted-router"
+        gateway_5xx = ours and status >= 500 and "/internal/gateway/" in url
+        is_designed = ours and status == 503 and designed.search(url) is not None
+        assert matches(immediate, entry) == (gateway_5xx and not is_designed), entry
+        assert matches(read, entry) == is_designed, entry
+        seen_designed += is_designed
+        seen_immediate += gateway_5xx and not is_designed
+    # Both sides of each query were exercised, heartbeats among them.
+    assert seen_designed and seen_immediate
+    assert matches(read, request_log(503, "/internal/gateway/heartbeat"))
+    assert not matches(immediate, request_log(503, "/internal/gateway/heartbeat"))
+    assert matches(immediate, request_log(500, "/internal/gateway/heartbeat"))
+    assert matches(immediate, request_log(503, "/internal/gateway/settle"))
+    # Another revision's 503 is not this rollout's.
+    assert not matches(read, request_log(503, "/internal/gateway/heartbeat", revision="trusted-router-01999-old"))
+
+
+def test_the_gates_line_read_takes_the_owner_retry_mark(tmp_path: Path) -> None:
+    result, _calls = _run_gate(
+        tmp_path,
+        requests=[_heartbeat_503(TRACE)],
+        lines=[_owner_retry_line_entry(TRACE)],
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    query = (tmp_path / "line_query.txt").read_text(encoding="utf-8")
+    line, _ = _rendered_owner_retry_line({"X-Cloud-Trace-Context": f"{TRACE}/99;o=1"})
+    entry = request_log(503, "/internal/gateway/heartbeat")
+    entry.pop("httpRequest")
+    assert matches(query, {**entry, "textPayload": line}, allow_or=True)
+    for text in (
+        line.replace("INFO ", "WARNING ", 1),
+        "WARNING trusted_router.fastpath fastpath heartbeat retry authorization_id=gwa-1 seq=3",
+    ):
+        assert not matches(query, {**entry, "textPayload": text}, allow_or=True), text
 
 
 # ---------------------------------------------------------------------------

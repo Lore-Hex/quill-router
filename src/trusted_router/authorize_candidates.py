@@ -49,6 +49,7 @@ from trusted_router.catalog_data import PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.custom_model_billing import custom_model_cost_microdollars
 from trusted_router.errors import api_error
+from trusted_router.gateway_confidential_routes import gateway_supports_floor
 from trusted_router.openai_service_tiers import (
     OPENAI_PRIORITY_MAX_PROMPT_TOKENS,
     OPENAI_SERVICE_TIERS,
@@ -67,6 +68,7 @@ from trusted_router.routing import (
     NormalizedRoutingInputs,
     RoutePreferences,
     _apply_endpoint_provider_filters,
+    _required_privacy_postures,
     candidates_fitting_context,
     chat_route_endpoint_candidates,
     decide_route_endpoint_candidates,
@@ -368,9 +370,15 @@ def resolve_candidates(
             raise api_error(
                 400, "Model does not support chat completions", ErrorType.MODEL_NOT_SUPPORTED
             )
+    requirements = _required_privacy_postures(effective_preferences)
+    admitted = [
+        pair for pair in endpoint_candidates if gateway_supports_floor(pair[1], requirements)
+    ] if effective_preferences.measured_privacy_pool else endpoint_candidates
+    if endpoint_candidates and not admitted:
+        raise api_error(503, "No verified route is available for the requested privacy floor.", ErrorType.SERVICE_UNAVAILABLE)
     candidates = [
         (candidate_model, candidate_endpoint)
-        for candidate_model, candidate_endpoint in endpoint_candidates
+        for candidate_model, candidate_endpoint in admitted
         if provider_model_available_from_gateway_region(
             candidate_endpoint.provider,
             candidate_endpoint.model_id,

@@ -62,6 +62,7 @@ import {
 }
 
 resource "google_compute_url_map" "control" {
+  depends_on      = [google_compute_backend_bucket.webfonts, google_storage_bucket_iam_member.webfont_reader]
   name            = "trusted-router-control-map"
   default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
 
@@ -175,6 +176,13 @@ resource "google_compute_url_map" "control" {
         }
       }
     }
+
+    # Keep every existing path_rule at its state index; Terraform models these
+    # as a list even though the LB selects the most specific matching path.
+    path_rule {
+      paths   = local.webfont_paths
+      service = local.webfont_link
+    }
   }
 
   dynamic "path_matcher" {
@@ -230,6 +238,14 @@ resource "google_compute_url_map" "control" {
               path_prefix_rewrite = "/${path_matcher.value.slug}/${path_rule.value.file}"
             }
           }
+        }
+      }
+
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
+        content {
+          paths   = local.webfont_paths
+          service = local.webfont_link
         }
       }
     }

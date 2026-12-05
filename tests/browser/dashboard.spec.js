@@ -44,12 +44,23 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   expect(faintTextContrast.note).toBeGreaterThanOrEqual(4.5);
   expect(faintTextContrast.press).toBeGreaterThanOrEqual(4.5);
 
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("button", { name: "Sign up", exact: true }).click();
   await expect(page.locator("#signinModal")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Get your API key" })).toBeVisible();
+  await page.locator("#signinModal [data-switch-mode]").click();
   await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
 
   await page.getByRole("button", { name: /MetaMask/ }).click();
   await expect(page.locator("#signinError")).toContainText("MetaMask is not installed");
+});
+
+test("app sign-in flow keeps the header on Sign in", async ({ page }) => {
+  // Visitors sent by another app's "Sign in with TrustedRouter" button are signing in.
+  await page.goto("/pricing?next=%2Fauth%3Fclient_id%3Dexample");
+  const headerButton = page.locator(".trnav [data-action='open-signin']");
+  await expect(headerButton).toHaveText("Sign in");
+  await headerButton.click();
+  await expect(page.getByRole("heading", { name: "Sign in" })).toBeVisible();
 });
 
 test("paid search quickstart copies runnable code and opens key creation", async ({
@@ -251,16 +262,16 @@ test("only choosing MetaMask contacts Cloudflare, even with the wallet check on"
     await untouched(path);
   }
   await page.goto("/");
-  await page.getByRole("banner").getByRole("button", { name: "Sign in" }).click();
+  await page.getByRole("banner").getByRole("button", { name: "Sign up" }).click();
   await expect(metamask).toBeVisible();
-  await page.getByRole("button", { name: "Create an account" }).click();
   await page.locator('[data-switch-mode="signin"]').click();
+  await page.getByRole("button", { name: "Create an account" }).click();
   await metamask.hover();
   await metamask.focus();
   await page.keyboard.press("Tab");
   await page.keyboard.press("Shift+Tab");
   await expect(page.locator("#signinHumanCheck")).toBeHidden();
-  await untouched("header sign-in, mode switches, MetaMask hover, focus and Tab");
+  await untouched("header sign-up, mode switches, MetaMask hover, focus and Tab");
   // The sign-up calls to action ("Start building") open the dialog in sign-up mode.
   await page.goto("/");
   await page.locator('#top [data-action="open-signin"][data-signin-mode="signup"]').first().click();

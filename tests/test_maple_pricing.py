@@ -271,6 +271,7 @@ def test_live_catalog_inventories_inkling_2_small_as_a_held_row(monkeypatch, tmp
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset())
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", frozenset())
     monkeypatch.setattr(maple, "MANIFEST_PATH", tmp_path / "maple.json")
     monkeypatch.setattr(maple, "_DISCOVERED", {})
     monkeypatch.setattr(maple, "fetch_html", live_maple_pages().__getitem__)
@@ -316,6 +317,7 @@ def test_qualifying_ergo_promotes_text_and_tools_only_on_its_own_worker(monkeypa
     from trusted_router import provider_contracts
 
     monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset({"us-central1"}))
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", frozenset())
     rows = maple.parse_catalog(live_maple_pages()[maple.MODEL_DOCS_URL])
     assert {model for model, row in rows.items() if row["routable"]} == {maple.MODEL_ID, "amazon/ergo"}
     ergo = rows["amazon/ergo"]
@@ -323,6 +325,20 @@ def test_qualifying_ergo_promotes_text_and_tools_only_on_its_own_worker(monkeypa
     assert ergo["input_modalities"] == ["text"] and ergo["supports_tools"] and not ergo["supports_reasoning"]
     assert ergo["supported_parameters"] == ["tools", "tool_choice"]
     assert not rows[maple.MODEL_ID]["supports_tools"]
+
+
+def test_dedicated_inkling_qualification_never_promotes_shared_inkling_or_vendor_capabilities(monkeypatch):
+    from trusted_router import provider_contracts
+
+    monkeypatch.setattr(provider_contracts, "MAPLE_ERGO_GATEWAY_REGIONS", frozenset())
+    monkeypatch.setattr(provider_contracts, "MAPLE_INKLING_GATEWAY_REGIONS", frozenset({"us-central1"}))
+    rows = maple.parse_catalog(live_maple_pages()[maple.MODEL_DOCS_URL])
+    assert {model for model, row in rows.items() if row["routable"]} == {maple.MODEL_ID, maple.MAPLE_INKLING_MODEL_ID}
+    row = rows[maple.MAPLE_INKLING_MODEL_ID]
+    assert (row["upstream_id"], row["endpoints"]) == ("inkling-2-small-uncensored", ["chat/completions"])
+    assert row["input_modalities"] == row["output_modalities"] == ["text"]
+    assert not row["supports_tools"] and not row["supports_reasoning"]
+    assert rows["thinkingmachines/inkling-2-small"]["routable_reason"] == "attested-enclave-qualification-pending"
 
 
 INKLING_PRICE = ModelPrice(450_000, 1_500_000, prompt_cached_micro_per_m=50_000)
@@ -545,6 +561,7 @@ def test_expanded_discovery_does_not_reuse_state_after_a_price_failure(monkeypat
 @pytest.mark.parametrize("model,native,tariff", [
     (maple.MODEL_ID, maple.NATIVE_ID, (685_750, 137_150, 1_529_750)),
     ("amazon/ergo", "ergo", (1_055_000, 105_500, 3_165_000)),
+    (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, (474_750, 52_750, 1_582_500)),
 ])
 def test_published_maple_route_uses_standard_retail_markup_without_request_minimum(
     monkeypatch, tmp_path, uncached, cached, output, model, native, tariff,
@@ -554,10 +571,10 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
 
     # The committed tariff of each published Maple route, whether or not the
     # hourly refresh holds one this hour because Maple refuses it.
-    for published in (maple.MODEL_ID, "amazon/ergo"):
+    for published in (maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID):
         serve_committed_route(monkeypatch, tmp_path / published.replace("/", "_"), f"{published}@maple/prepaid")
     maple_rows = [row for row in MODEL_ENDPOINTS.values() if row.provider == "maple"]
-    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo"}
+    assert {row.model_id for row in maple_rows} == {maple.MODEL_ID, "amazon/ergo", maple.MAPLE_INKLING_MODEL_ID}
     endpoint, = [row for row in maple_rows if row.model_id == model]
     assert endpoint.upstream_id == native and endpoint.usage_type == "Credits"
     expected = sum(int((Decimal(count) * Decimal(rate) / 1_000_000).quantize(Decimal(1), rounding=ROUND_HALF_UP))
@@ -572,6 +589,7 @@ def test_published_maple_route_uses_standard_retail_markup_without_request_minim
 @pytest.mark.parametrize("model,native,display,rates", [
     (maple.MODEL_ID, maple.NATIVE_ID, maple.DISPLAY_NAME, (650_000, 130_000, 1_450_000)),
     ("amazon/ergo", "ergo", "Amazon Ergo", (1_000_000, 100_000, 3_000_000)),
+    (maple.MAPLE_INKLING_MODEL_ID, maple.MAPLE_INKLING_NATIVE_ID, "Inkling 2 Small Uncensored", (450_000, 50_000, 1_500_000)),
 ])
 def test_maple_bills_actual_cache_meters_without_provider_credit_rounding(uncached, cached, output, model, native, display, rates):
     from trusted_router.authorize_candidates import endpoint_cost_microdollars

@@ -14,9 +14,23 @@
 # paired, by trace, with the line the app writes for it,
 # billing.lease_headroom_unavailable, billing.credit_rebalance_busy,
 # billing.strict_budget_busy or billing.credit_headroom_raced
-# (billing_5xx_lease_headroom.py). Every other
-# 5xx fails at once, and an authorize 503 with no line fails after the line
-# has had time to arrive.
+# (billing_5xx_lease_headroom.py).
+#
+# One heartbeat 503 is excused the same way: a leased stream's heartbeat
+# whose fast-path front door answered `retry` to the send and to its resend,
+# because the lease's owner did not take it (unreached, past its cutoff, or
+# its record not acknowledged within the owner wait). That is the fast
+# path's state, not the candidate's, and the enclave retries it; on
+# 2026-12-05 one rolled a healthy revision back. It is paired, by trace,
+# with billing.heartbeat_owner_retry, and only with that line, and at most
+# TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE (3) are excused per call of this
+# gate: one region's candidate revision since its rollout there began. The
+# other heartbeat 503s (no front door client, no front door answering, a
+# budget too short for the resend, a basis that failed, the kill switch)
+# are unmarked and count.
+#
+# Every other 5xx fails at once, and a designed-shape 503 with no line fails
+# after the line has had time to arrive.
 set -euo pipefail
 
 REGION="${1:?usage: assert_no_billing_5xx.sh REGION SINCE_TIMESTAMP REVISION}"
@@ -30,6 +44,15 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LEASE_503_LIMIT="${TR_BILLING_5XX_LEASE_503_LIMIT:-2000}"
 LINE_RETRIES="${TR_BILLING_5XX_LINE_RETRIES:-3}"
 LINE_RETRY_SECONDS="${TR_BILLING_5XX_LINE_RETRY_SECONDS:-15}"
+# A count that is not a whole number would make the retry test below an
+# error, which `if` reads as false, and the loop would retry until the job's
+# timeout. Refuse it at once instead.
+case "${LINE_RETRIES}" in
+  '' | *[!0-9]*)
+    echo "billing-path 5xx gate: TR_BILLING_5XX_LINE_RETRIES must be a whole number; failing closed" >&2
+    exit 1
+    ;;
+esac
 
 if [ "${TR_BILLING_5XX_GATE_SKIP:-false}" = "true" ]; then
   echo "hotfix mode: skipping historical billing-path 5xx gate for ${REGION}"
@@ -44,15 +67,18 @@ resource.labels.service_name=\"${SERVICE}\"
 resource.labels.location=\"${REGION}\"
 resource.labels.revision_name=\"${REVISION}\"
 timestamp>=\"${SINCE}\""
-# The request-log shape of the four designed 503s. It alone is set aside
-# below; the alert (gateway-alerts/billing-5xx.yaml) sets aside the same shape.
+# The request-log shapes of the designed 503s: authorize (four marks) and
+# heartbeat (one). Only these are set aside below, and each is set aside
+# only when paired with its mark. The alert (gateway-alerts/billing-5xx.yaml)
+# sets aside the same authorize shape; it does not read heartbeats.
 lease_503_shape='httpRequest.status=503
-httpRequest.requestUrl=~"/internal/gateway/authorize([?].*)?$"'
+httpRequest.requestUrl=~"/internal/gateway/(authorize|heartbeat)([?].*)?$"'
 
 query="${revision_scope}
 httpRequest.status>=500
 httpRequest.requestUrl:\"/internal/gateway/\"
-NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/authorize([?].*)?$\")"
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/authorize([?].*)?$\")
+NOT (httpRequest.status=503 AND httpRequest.requestUrl=~\"/internal/gateway/heartbeat([?].*)?$\")"
 
 failure="$(gcloud logging read "${query}" \
   --project="${PROJECT_ID}" \
@@ -81,14 +107,14 @@ if [ "${count}" -eq 0 ]; then
   exit 0
 fi
 if [ "${count}" -ge "${LEASE_503_LIMIT}" ]; then
-  echo "billing-path 5xx gate: ${count} authorize 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
+  echo "billing-path 5xx gate: ${count} authorize and heartbeat 503s in ${REGION} revision ${REVISION} after ${SINCE} reach the read limit; cannot pair them all"
   exit 1
 fi
 
-# Any of the app's four lines. The parentheses keep the ORs inside this one
+# Any of the app's five lines. The parentheses keep the ORs inside this one
 # term.
 line_query="${revision_scope}
-(textPayload:\"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced \")"
+(textPayload:\"INFO trusted_router.routes.internal.gateway billing.lease_headroom_unavailable \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_rebalance_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.strict_budget_busy \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.credit_headroom_raced \" OR textPayload:\"INFO trusted_router.routes.internal.gateway billing.heartbeat_owner_retry \")"
 
 attempt=0
 while :; do
@@ -103,12 +129,22 @@ while :; do
   set -e
   if [ "${status}" -eq 0 ]; then
     echo "${report}"
-    echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced)"
+    echo "billing-path 5xx gate passed for ${REGION} revision ${REVISION} (authorize 503s all lease headroom, rebalance busy, strict budget busy or headroom raced; heartbeat 503s all owner retry)"
     exit 0
   fi
-  if [ "${status}" -ne 1 ] || [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
+  if [ "${status}" -eq 3 ]; then
     echo "${report}"
-    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: authorize 503 not paired with a lease-headroom, rebalance-busy, strict-budget-busy or headroom-raced line"
+    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: more heartbeat owner-retry 503s than one region's rollout may excuse (TR_BILLING_5XX_HEARTBEAT_RETRY_ALLOWANCE)"
+    exit 1
+  fi
+  if [ "${status}" -ne 1 ]; then
+    echo "${report}"
+    echo "billing-path 5xx gate could not evaluate ${REGION} revision ${REVISION} after ${SINCE} (helper exit ${status}; 2 is an unreadable log read or setting); failing closed"
+    exit 1
+  fi
+  if [ "${attempt}" -ge "${LINE_RETRIES}" ]; then
+    echo "${report}"
+    echo "billing-path 5xx detected in ${REGION} revision ${REVISION} after ${SINCE}: authorize 503 not paired with a lease-headroom, rebalance-busy, strict-budget-busy or headroom-raced line, or heartbeat 503 not paired with an owner-retry line"
     exit 1
   fi
   attempt=$((attempt + 1))

@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from trusted_router.job_exit import run_job
 from trusted_router.storage_gcp import SpannerStore
 from trusted_router.storage_models import ProviderAccessGrant, User
 
@@ -97,4 +98,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # The store's grpc channel can hang Python's own exit after the work is
+    # done (trusted_router.job_exit), and the deploy step then hits its timeout.
+    run_job(main)

@@ -212,6 +212,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/coding-agent-api-keys",
 
     "/abliterated-deepseek",
+    "/uncensored-ai-models",
     "/azure-openai-alternative",
     "/deepseek-api-privacy",
     "/glm-5-api",
@@ -271,6 +272,7 @@ SEO_CORE_PATHS: tuple[str, ...] = (
     "/docs/opencode-deepseek",
     "/docs/deepseek-harness",
     "/docs/gomodel",
+    "/docs/agentrun",
     "/docs/cut-llm-api-costs",
     "/llm-gateway-pricing",
     "/terms",
@@ -889,6 +891,17 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
                 "How does TrustedRouter handle capacity and quotas?",
                 "Routes are served across multiple providers. When a provider goes down, requests roll over to another provider serving the route automatically. Latency is measured from real routed requests and published on the latency benchmarks page. Payment is prepaid credits through Stripe, bring-your-own provider keys, or crypto pay-per-request through x402.",
             ),
+        ),
+    ),
+    "uncensored-ai-models": PublicPage(
+        template="public/seo_uncensored_ai_models.html",
+        title="Uncensored & Abliterated AI Models: APIs, Prices & Privacy",
+        description="Every uncensored and abliterated AI model on one API, including DeepSeek and Abliteration. See model IDs, live prices, context length and provider privacy.",
+        faq_items=(
+            ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
+            ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
+            ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
+            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Confidential routing on any request."),
         ),
     ),
     "abliterated-deepseek": PublicPage(
@@ -1665,17 +1678,18 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "docs/deepseek-harness": PublicPage(
         template="public/deepseek_harness_docs.html",
         title="DeepSeek Harness with TrustedRouter: setup and models",
-        description="Add TrustedRouter to DeepSeek Harness as a custom model API, choose DeepSeek V4.1 Flash or a ZDR, E2E or EU pool, and set it up in the app or config.",
+        description="Add TrustedRouter to DeepSeek Harness as a custom model API and keep prompts on confidential GPUs with trustedrouter/trusted.",
         faq_items=(
             ("How do I use TrustedRouter in DeepSeek Harness?",
              "Open Settings, Models, Add model provider, and choose Custom model API. Enter the "
              "Provider ID trustedrouter, the base URL https://api.trustedrouter.com/v1, the "
              "OpenAI Chat Completions protocol and a TrustedRouter key, then fetch models."),
             ("Which providers serve DeepSeek through TrustedRouter?",
-             "A specific model ID can be served by any provider on its model page. To keep that "
-             "model and limit who sees a prompt, set provider.min_privacy, for example zdr or e2e. "
-             "The trustedrouter/zdr and trustedrouter/e2e pools also restrict providers, but they "
-             "choose the model too, so they may not answer with DeepSeek."),
+             "A specific model ID can be served by any provider on its model page. For private "
+             "work, choose trustedrouter/trusted: it runs only on Trusted-tier confidential "
+             "endpoints from Tinfoil and Privatemode, prefers DeepSeek V4.1 Flash, and fails "
+             "instead of falling back to a less private provider. The trustedrouter/zdr and "
+             "trustedrouter/e2e pools also restrict providers. All three choose the model too."),
         ),
     ),
     "docs/gomodel": PublicPage(
@@ -1690,6 +1704,21 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("How do I send a GoModel request to TrustedRouter?",
              "Name a TrustedRouter model such as trustedrouter/auto, or prefix a catalog model "
              "with the provider name, as in trustedrouter/anthropic/claude-sonnet-4.6."),
+        ),
+    ),
+    "docs/agentrun": PublicPage(
+        template="public/agentrun_docs.html",
+        title="AgentRun with TrustedRouter: model gateway setup",
+        description="Run AgentRun's pi, Codex, OpenCode and Claude harnesses on one TrustedRouter key: save it as the model gateway, pick a default model, and choose who sees prompts.",
+        faq_items=(
+            ("How do I use TrustedRouter in AgentRun?",
+             "Open Settings, Model keys, and choose Use a model gateway. Enter the address "
+             "https://api.trustedrouter.com/v1 and a TrustedRouter key, choose Test, pick a "
+             "default model such as openai/gpt-6.1-terra, and save."),
+            ("Does AgentRun's Claude harness work through TrustedRouter?",
+             "Yes. Name the model agent-model/anthropic/claude-sonnet-5.5 so it goes through the "
+             "gateway, or set ANTHROPIC_BASE_URL to https://api.trustedrouter.com and "
+             "ANTHROPIC_API_KEY to a TrustedRouter key where AgentRun starts."),
         ),
     ),
     "llm-gateway-pricing": PublicPage(
@@ -3608,7 +3637,7 @@ def public_page_html(
         extra_context=(
             (opencode_context() | gateway_cost_context())
             if page_key in {"docs/opencode", "docs/opencode-deepseek", "docs/deepseek-harness"}
-            else opencode_context() if page_key == "coding-agent-api-keys"
+            else opencode_context() if page_key in {"coding-agent-api-keys", "docs/agentrun"}
             else claude_code_context() if page_key == "docs/claude-code"
             else gateway_cost_context()
             if page_key in {"llm-gateway-pricing", "docs/cut-llm-api-costs"}
@@ -5778,6 +5807,7 @@ def llms_txt(settings: Settings) -> str:
         f"- [Machine-readable URL list](https://{domain}/sitemap.xml)",
         "",
         "## Model API Guides",
+        f"- [Uncensored AI models](https://{domain}/uncensored-ai-models): compare checkpoints, API capabilities and provider privacy.",
         f"- [Abliterated / uncensored DeepSeek for cyberdefense](https://{domain}/abliterated-deepseek): dealignai's modified checkpoint, Maple API instructions, SOC triage and incident-response examples.",
         f"- [DeepSeek API privacy](https://{domain}/deepseek-api-privacy): provider policy and routing controls.",
         f"- [GPT-OSS 120B API](https://{domain}/gpt-oss-120b-api): current routes, pricing and integration guide.",
@@ -5844,9 +5874,11 @@ def _llms_agent_cost_guides(domain: str) -> list[str]:
         f"- [DeepSeek in OpenCode](https://{domain}/docs/opencode-deepseek): "
         "direct, OpenRouter and TrustedRouter credentials, selectors, and configuration.",
         f"- [DeepSeek Harness with TrustedRouter](https://{domain}/docs/deepseek-harness): "
-        "custom model API setup, config file, model and privacy pool choices.",
+        "custom model API setup, config file, and trustedrouter/trusted for confidential open models.",
         f"- [GoModel with TrustedRouter](https://{domain}/docs/gomodel): "
         "environment variable or config.yaml setup, model selectors, privacy pools and cost tracking.",
+        f"- [AgentRun with TrustedRouter](https://{domain}/docs/agentrun): "
+        "model gateway setup for the pi, Codex, OpenCode and Claude harnesses.",
         f"- [Cut LLM API costs](https://{domain}/docs/cut-llm-api-costs): "
         "cheaper models, fallback, quality escalation, prompt caching, and Batch examples.",
         "",

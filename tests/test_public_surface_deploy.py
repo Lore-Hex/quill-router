@@ -45,7 +45,7 @@ BASE_ENV = {
     "TR_REGIONS": "us-central1,us-east4,europe-west4,southamerica-east1",
     "TR_PRIMARY_REGION": "us-central1",
     "TR_SYNTHETIC_STATUS_PROBE_TYPES": (
-        "gateway_authorize,gateway_settle,provider_fallback,openai_sdk_pong,responses_pong"
+        "gateway_authorize,gateway_settle,provider_fallback,openai_sdk_pong,responses_pong,confidential_alias_pong,trusted_alias_pong"
     ),
     "TR_STORAGE_BACKEND": "spanner-clickhouse",
     "TR_SPANNER_INSTANCE_ID": "trusted-router-nam6",

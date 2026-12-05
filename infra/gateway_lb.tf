@@ -150,10 +150,12 @@ resource "google_compute_global_address" "gateway" {
   }
 }
 
-# The gateways' liveness port, from Google's health checkers only. The
-# listener answers every path with 200 "ok", or 503 "draining" once the
-# workload has been told to stop; it reads nothing from the request and
-# returns nothing else, which is why it may be plaintext. Nothing on the
+# The gateways' health port, from Google's health checkers only. The
+# listener answers /ready with 200 "ready" once the gateway has served an
+# attestation (503 "starting" before that), every other path with 200 "ok",
+# and 503 "draining" once the workload has been told to stop; it reads
+# nothing else from the request and returns nothing else, which is why it may
+# be plaintext. Nothing on the
 # Internet can reach it: this rule admits only the checker ranges
 # (local.google_lb_ranges, fastpath_edge_backend.tf), which cannot be sourced
 # from outside Google. Inside the network, default-allow-internal already
@@ -174,12 +176,13 @@ resource "google_compute_firewall" "gateway_health" {
   target_tags   = [local.gateway_network_tag]
 }
 
-# The workload's own answer on its liveness port: it starts answering after
-# its start has finished, just before it accepts on 443, and turns to 503 the
-# moment it is told to stop, so the balancer stops handing it new connections
-# while it finishes the ones it has.
+# The workload's own readiness answer on its health port: 200 "ready" only
+# once it has served an attestation over its TLS listener, and 503 the moment
+# it is told to stop, so the balancer never hands a new VM connections before
+# it can attest and stops handing a stopping one new connections while it
+# finishes the ones it has.
 #
-# It says the workload is up and accepting, and nothing more. A probe of 443
+# It says the workload has attested once and is accepting, and nothing more. A probe of 443
 # itself could say no more than that either: a probe cannot send the server
 # name the gateway's certificate selection requires, so a TLS or HTTPS check
 # fails against a healthy gateway. What an instance IS (its image digest, its
@@ -188,17 +191,29 @@ resource "google_compute_firewall" "gateway_health" {
 resource "google_compute_health_check" "gateway" {
   project             = local.gcp_project_id
   name                = "tr-gateway-liveness"
-  description         = "The gateway workload's liveness answer (200 serving, 503 draining), from the load balancer's probers"
+  description         = "The gateway workload's readiness answer (200 ready once it has served an attestation, 503 starting or draining), from the load balancer's probers"
   check_interval_sec  = 5
   timeout_sec         = 5
   healthy_threshold   = 2
   unhealthy_threshold = 2
 
+  # /ready answers 200 with the body "ready" only once the gateway has served
+  # an attestation over its TLS listener, and 503 while starting or draining
+  # (Lore-Hex/quill-cloud-proxy#1005). A VM a group adds or replaces therefore
+  # takes no balancer connection before it can attest. Requiring the body
+  # keeps an older image, which answers "ok" on every path, out of the
+  # balancer. The gateway tooling refuses the setting mixed or only unless the
+  # check reads exactly this. The resource keeps its old name: renaming would
+  # replace the check on the backend service.
   http_health_check {
     port         = local.gateway_health_port
-    request_path = "/"
+    request_path = "/ready"
+    response     = "ready"
   }
 
+  # Health transitions of the backends (an instance going healthy or
+  # unhealthy), written by Google's probers. No client connection appears
+  # in them.
   log_config {
     enable = true
   }
@@ -249,14 +264,19 @@ resource "google_compute_backend_service" "gateway" {
     }
   }
 
-  # Every connection is logged while the balancer is dark, when the only
-  # connections are the proof's own and whoever scans the address. A log line
-  # carries the caller's address. Whether to keep, sample or stop these once
-  # customers' connections arrive is a decision of the cutover (step 4), for
-  # privacy first and cost second.
+  # No connection logs. A connection log line of this backend service
+  # carries the caller's address, and the decision for the cutover (step 4
+  # of the design note) is privacy first: none are written, sampled or not,
+  # from before the first customer connection arrives. Nothing read them:
+  # the alerts on the balancer (gateway_balancer_alerts.tf) read the DNS
+  # reconciler's own lines, and no log metric, sink or exclusion in this
+  # root names this balancer (tests/test_gateway_lb_terraform.py).
+  #
+  # Written out, not left out: the provider takes log_config as computed, so
+  # deleting the block would plan nothing and leave logging as it is live.
+  # The health check's logs (above) are its own and carry no caller.
   log_config {
-    enable      = true
-    sample_rate = 1.0
+    enable = false
   }
 
   lifecycle {

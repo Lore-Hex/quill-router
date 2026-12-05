@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 18,
+    "model_count": 17,
     "name": "Chutes",
     "privacy": "Confidential + ZDR",
-    "route_count": 36,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -334,10 +334,10 @@
   },
   "gmi": {
     "card_version": 2,
-    "model_count": 43,
+    "model_count": 44,
     "name": "GMI Cloud",
     "privacy": "Policy documented",
-    "route_count": 50,
+    "route_count": 51,
     "route_mode": "Prepaid + BYOK",
     "slug": "gmi"
   },
@@ -361,10 +361,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -496,10 +496,10 @@
   },
   "lyber": {
     "card_version": 2,
-    "model_count": 5,
+    "model_count": 4,
     "name": "Lyber",
     "privacy": "Policy documented",
-    "route_count": 5,
+    "route_count": 4,
     "route_mode": "Prepaid",
     "slug": "lyber"
   },
@@ -532,10 +532,10 @@
   },
   "maple": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 3,
     "name": "Maple",
     "privacy": "Confidential + ZDR",
-    "route_count": 1,
+    "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "maple"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 10,
+    "model_count": 9,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 10,
+    "route_count": 9,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },
