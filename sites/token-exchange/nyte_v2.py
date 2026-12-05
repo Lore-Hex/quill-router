@@ -99,14 +99,6 @@ PAGES = {
         "builder": "index",
         "body": "index-page.html",
     },
-    "proofofgeography": {
-        "route": "/proofofgeography",
-        "label": None,
-        "title": "Proof of Geography | New York Token Exchange",
-        "description": "Explore the live anchor map and see how signed latency measurements bound a server's possible location.",
-        "group": "exchange",
-        "menu_description": "",
-    },
     "reserved-terms": {
         "route": "/reserved-tokens-terms",
         "label": None,
@@ -478,9 +470,6 @@ def render_nyte(
         not_found_version = hashlib.sha256((SOURCE / "not-found.css").read_bytes()).hexdigest()[:12]
         extra_head += '<meta name="robots" content="noindex">'
         late_head += f'<link rel="stylesheet" href="/assets/nyte-v2/not-found.css?v={not_found_version}">'
-    if page == "proofofgeography":
-        image_url = "https://proofofgeography.com/og-image.png?v=2"
-        late_head += "<style>" + (SOURCE / "proofofgeography.css").read_text() + "</style>"
     if page == "manage":
         manage_version = hashlib.sha256((SOURCE / "manage.js").read_bytes()).hexdigest()[:12]
         extra_head += f'<meta name="referrer" content="no-referrer"><meta name="robots" content="noindex"><script src="/assets/nyte-v2/manage.js?v={manage_version}" defer></script>'
@@ -523,8 +512,6 @@ def render_nyte(
         content = (SOURCE / body).read_text().replace("{{index_panel}}", index_panel())
     if page == "not-found":
         content = content.replace("{{band_ink}}", band_svg("band-ink.svg"))
-    if page == "proofofgeography":
-        content = content.replace("{{band_lime}}", band_svg("band-lime.svg"))
     if v3_body:
         content = (content.replace("{{band_purple}}", band_svg("band-purple.svg"))
                    .replace("{{band_ink}}", band_svg("band-ink.svg"))
@@ -559,9 +546,6 @@ def render_nyte(
     evidence_version = hashlib.sha256((HERE / "live-evidence.js").read_bytes()).hexdigest()[:12]
     for key, value in dict(domain=market["domain"], market=market["slug"], region=html.escape(market.get("logo_place", market["region"])), brand_class=" brand-one" if market.get("logo_one_line") else "", exchange_name=html.escape(market["name"]), host_brand="" if city or page == "home" else host_brand_script(page), nav=render_nav(), footer_links=render_footer_links(), sign_in=SIGN_IN, buyer_deck=buyer_deck_html(), extra_head=extra_head, image_url=html.escape(image_url, quote=True), title=html.escape(title), description=html.escape(description, quote=True), path=path, page=page, version=version, content=content, markets=market_links, evidence_script='<script src="/assets/nyte-v2/live-evidence.js?v=' + evidence_version + '" defer></script>' if page == "api" else "").items():
         result = result.replace("{{" + key + "}}", value)
-    if page == "proofofgeography":
-        result = result.replace(f'property="og:url" content="https://{market["domain"]}{path}"',
-                                f'property="og:url" content="https://{market["canonical_domain"]}{path}"')
     # A page may share a shorter line than its search title and description.
     for field in ("title", "description"):
         if f"og_{field}" in entry:
