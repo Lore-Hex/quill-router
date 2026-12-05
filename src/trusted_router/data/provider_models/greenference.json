@@ -32,7 +32,7 @@
       "deprecation_at": null,
       "retirement_at": null,
       "replacement_model_id": null,
-      "routable": true,
+      "routable": false,
       "reliability": {
         "first_token_timeout_seconds": 30.0,
         "completion_timeout_seconds": 300.0,
@@ -51,7 +51,8 @@
       "input_token_price_per_m": 148500,
       "output_token_price_per_m": 420000,
       "cached_input_token_price_per_m": 57750,
-      "missing_since": "2026-12-05"
+      "missing_since": "2026-12-05",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Openai: Gpt Oss 20b",
@@ -503,7 +504,7 @@
     }
   ],
   "source": "https://llm.eu.greenference.com/trustedrouter/v1/models",
-  "generated_at": "2026-12-05T09:28:38Z",
+  "generated_at": "2026-12-05T10:06:12Z",
   "price_scale": "microdollars_per_million",
   "model_count": 10
 }
