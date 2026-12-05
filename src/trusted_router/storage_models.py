@@ -1543,7 +1543,9 @@ class ProviderBenchmarkSample:
     error_status: int | None = None
     # Truncated upstream/provider error detail from synthetic probes. Organic
     # samples leave it None; privacy-safe because this is a provider error
-    # string, never tenant content.
+    # string, never tenant content. A synthetic success that needed the probe's
+    # budget retry carries "probe_budget_escalated max_tokens=N->2048" here;
+    # readers classify a sample by status first.
     error_message: str | None = None
     region: str | None = None
     # Internal-only provenance: "organic" (real production traffic),

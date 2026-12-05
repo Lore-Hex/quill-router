@@ -229,7 +229,7 @@
     "model_id_pattern": "^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*$",
     "owner_pattern": "^[a-z0-9][a-z0-9._-]*$"
   },
-  "contract_version": "140a537ec03396bbe27757ab0bfc1201782434dd21dd22ae119c2308479170a6",
+  "contract_version": "6ff045974749f13d2425f0bbfa004978b0eb4192e5f82c9a56c653533ef4ff1a",
   "decision_tables": [
     {
       "max_tokens": 512,
@@ -276,6 +276,24 @@
     {
       "max_tokens": 16,
       "model": "google/gemini-2.0-flash",
+      "omits_temperature": false,
+      "provider": "generic"
+    },
+    {
+      "max_tokens": 2048,
+      "model": "google/gemini-robotics-er-2-preview",
+      "omits_temperature": false,
+      "provider": "generic"
+    },
+    {
+      "max_tokens": 2048,
+      "model": "google/gemini-flash-latest",
+      "omits_temperature": false,
+      "provider": "generic"
+    },
+    {
+      "max_tokens": 16,
+      "model": "google/gemini-1.5-pro",
       "omits_temperature": false,
       "provider": "generic"
     },
