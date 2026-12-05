@@ -1,15 +1,18 @@
 """The DNS reconciler's failure and stall alerts (infra/dns_reconciler_alerts.tf).
 
 The lines are written by quill-cloud-proxy's tools/reconcile-enclave-dns.py,
-which this repository cannot import, so samples of them are written out below,
-as the job's log carries them (the instance lines with their addresses
-replaced). What is held here: the fatal filter is the anchored `[FAIL]`
-expression, confined to the reconciler's job, and matches the pass-ending
-guards but not the routine per-instance line; the completion filter matches a
-finished pass and nothing a failed or skipped execution writes; the fatal
-policy notifies on the first line; the stall policy notifies after ten minutes
-without a finished pass; both use the security channel; and nothing in the file
-can run into the retest-window limit.
+which this repository cannot import, so samples of them are written out below
+in the shape the job's log carries them, with addresses, instance and
+execution names and counts replaced by placeholders.
+
+What is held here: the fatal filter is the anchored `[FAIL]` expression,
+confined to the reconciler's job, and matches the pass-ending guards but not
+the routine per-instance line; the completion filter matches a finished pass
+and nothing a failed or skipped execution writes; the fatal policy notifies on
+the first line; the stall policy notifies after ten minutes without a finished
+pass; both use the security channel; nothing in the file can run into the
+retest-window limit; and the stall policy's arming limit is written down where
+whoever applies looks for it (infra/README.md).
 """
 
 from __future__ import annotations
@@ -31,24 +34,24 @@ FATAL = [
 ]
 # The line every finished pass writes as it hands its lease back.
 COMPLETED = [
-    "reconcile: single-flight released into cooldown for 24.6s",
+    "reconcile: single-flight released into cooldown for 1.5s",
     "reconcile: single-flight released into cooldown for 0.0s",
 ]
 # Lines of the same job that are neither.
 OTHER = [
-    "  [FAIL] europe-west4   <address>  quill-enclave-mig-eu-fp1c",
-    "  [ok ] us-central1    <address>  quill-enclave-mig-us-xd9l",
+    "  [FAIL] europe-west4   <address>  <instance>",
+    "  [ok ] us-central1    <address>  <instance>",
     "  [probe-error] <address>: TimeoutError: timed out",
-    "reconcile: single-flight released into failure cooldown for 30.0s",
-    "reconcile: single-flight acquired owner=enclave-dns-reconciler-8cdsg",
-    "reconcile: single-flight skip; owner=enclave-dns-reconciler-8cdsg state=running expires_in=200.0s",
+    "reconcile: single-flight released into failure cooldown for 1.5s",
+    "reconcile: single-flight acquired owner=<execution>",
+    "reconcile: single-flight skip; owner=<execution> state=running expires_in=1.5s",
     "reconcile: single-flight contention; another execution won",
-    "reconcile: balancer setting is mixed; verified with 8 attested instance(s) behind it",
+    "reconcile: balancer setting is mixed; verified with <n> attested instance(s) behind it",
     "reconcile: BALANCER WITHDRAWN (setting mixed): an instance behind the balancer was not attested"
     " in this pass. Publishing instance addresses.",
     "reconcile: REFUSED: persistent drains changed during this pass: us-west1 (rollout:1) -> <none>.",
-    "reconcile: canonical api.trustedrouter.com. already correct (9 A)",
-    "reconcile: NYTE certificate delegation failed: gcloud dns record-sets list failed after 3 attempts",
+    "reconcile: canonical api.trustedrouter.com. already correct (<n> A)",
+    "reconcile: NYTE certificate delegation failed: gcloud dns record-sets list failed after <n> attempts",
     "Container called exit(1).",
 ]
 
@@ -224,3 +227,18 @@ def test_the_file_declares_these_four_and_names_no_address() -> None:
         ("google_monitoring_alert_policy", "dns_reconciler_stalled"),
     ]
     assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", TERRAFORM.read_text(encoding="utf-8"))
+
+
+def test_the_stall_policys_arming_check_is_written_down() -> None:
+    # A metric-absence condition watches only a series it has seen since the
+    # policy was made or changed, so an apply during a stall leaves it silent.
+    # The Terraform says so and points at the check; the README holds it.
+    raw = TERRAFORM.read_text(encoding="utf-8")
+    assert "infra/README.md, \"After an apply\"" in " ".join(raw.replace("#", " ").split())
+    readme = (ROOT / "infra" / "README.md").read_text(encoding="utf-8")
+    section = readme.split("## After an apply\n", 1)
+    assert len(section) == 2, "infra/README.md has no After an apply section"
+    body = " ".join(section[1].split("\n## ", 1)[0].split())
+    assert "google_monitoring_alert_policy.dns_reconciler_stalled" in body
+    assert "logging.googleapis.com/user/dns_reconciler_pass_completed" in body
+    assert "do not count on the stall alert until it does" in body

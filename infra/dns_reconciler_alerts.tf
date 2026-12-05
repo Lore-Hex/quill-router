@@ -18,27 +18,35 @@
 #   [FAIL] trust digest set looks wrong: ...
 #
 # The first leaves the last-good instance addresses in place and, with the
-# balancer setting on, takes the balancer's address out of them. The filter is anchored at the start of the line on purpose:
-# every pass also lists each instance it attested, indented, and an instance
-# that does not attest is listed as `  [FAIL] <region> <address> <name>`.
-# That line is routine (an instance booting during a rollout writes it many
-# times a day) and must not page. No pass ended on a fatal line in the 30
-# days before this file was written; any one now notifies.
+# balancer setting on, takes the balancer's address out of them. The filter
+# is anchored at the start of the line on purpose: every pass also lists each
+# instance it attested, indented, and an instance that does not attest is
+# listed as `  [FAIL] <region> <address> <name>`. That line is routine (an
+# instance booting during a rollout writes it) and must not page. Any fatal
+# line notifies.
 #
 # STALLED. Every pass that finishes, whatever it published, hands its lease
 # back with the line
 #
-#   reconcile: single-flight released into cooldown for 24.6s
+#   reconcile: single-flight released into cooldown for <seconds>s
 #
 # (finish_reconcile_lease). A pass that stops on an exception or a fatal
 # guard writes `released into failure cooldown` instead, and an execution
 # that finds the lease held writes neither. So that line is the success
 # line: no pass has finished while it is absent. The policy fires when it has
-# been missing for ten minutes, five scheduled passes. Over the seven days
-# before this file was written the longest gap between two of them was four
-# and a half minutes. The line exists only while the job holds a lease
-# (QUILL_RECONCILE_LOCK_BUCKET, set on the job); a job run without one writes
-# no line, and this policy would fire on it.
+# been missing for ten minutes, five scheduled passes. The line exists only
+# while the job holds a lease (QUILL_RECONCILE_LOCK_BUCKET, set on the job); a
+# job run without one writes no line, and this policy would fire on it.
+#
+# THE STALL POLICY ARMS ON ITS FIRST POINT. A metric-absence condition only
+# watches a series it has seen since the policy was created or last changed
+# (Cloud Monitoring's documented limit). If the job is already stalled when an
+# apply creates or edits this policy, it stays silent however long the stall
+# lasts, until a first completion point arrives. After any apply that touches
+# this file, confirm that
+# logging.googleapis.com/user/dns_reconciler_pass_completed has a point newer
+# than the apply (infra/README.md, "After an apply"), and do not count on this
+# policy until it does.
 #
 # Neither policy reads the balancer verdict line (`balancer setting is mixed;
 # verified with ...`) as success: it is absent whenever the setting is off,
