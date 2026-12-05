@@ -39,7 +39,9 @@ Priority decides who is served when capacity is short:
 
 Whatever is still tied goes by id, so the result is the same for any ordering
 of the inputs. Prices and quantities are integers in whatever unit the caller
-uses; nothing here rounds.
+uses; nothing here rounds, and nothing here bounds them. A round fits the
+exchange's tables when its book is built from bounded orders and offers
+(pricing.py says how).
 """
 
 from __future__ import annotations

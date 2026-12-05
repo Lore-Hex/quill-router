@@ -17,15 +17,23 @@
 -- between one account's order and offer; a charge that is not the grant's
 -- weighted tokens at its price; a second charge for a grant; any change to a
 -- settled or lapsed grant, or to an outbox row beyond marking it applied; and
--- a stored price, peg, index level, order size, order hold or grant usage
--- above the bound the code checks (pricing.py, lifecycle.py). What they leave
--- to the transaction that writes a round, to be tested against the pure
--- model: that a round's totals are the book's and its grants add up to its
--- volume and its house volume; that a grant's price is inside both limits and
--- its quantity inside the order's open work and the offer's free capacity;
--- that an order's charged total is the sum of its grants' charges; and the
--- amounts of a hold and a release, which the outbox does not check: the
--- order's hold, and what is left of it once the order is final.
+-- a stored price, peg, index level, order size, order hold, offer capacity,
+-- grant size or grant usage above the bound the code checks (pricing.py,
+-- lifecycle.py). None of it can be sidestepped with a NULL. PostgreSQL does
+-- not judge a foreign key or a CHECK for a row with a NULL in it, so a
+-- column may be empty only where an empty value means something (no peg,
+-- nothing traded, not yet claimed, not yet applied) and every other column
+-- is NOT NULL.
+--
+-- What they leave to the transaction that writes a round, to be tested
+-- against the pure model: that an offer enters the round with its free
+-- capacity, and not at all when it has none; that a round's totals are the
+-- book's and its grants add up to its volume and its house volume; that a
+-- grant's price is inside both limits and its quantity inside the order's
+-- open work and the offer's free capacity; that an order's charged total is
+-- the sum of its grants' charges; and the amounts of a hold and a release,
+-- which the outbox does not check: the order's hold, and what is left of it
+-- once the order is final.
 
 CREATE SEQUENCE IF NOT EXISTS spare_arrival_seq;
 
@@ -44,6 +52,10 @@ CREATE TABLE IF NOT EXISTS spare_grades (
 -- is set. sequence is arrival priority at a price; a price change takes a new
 -- value and so goes to the back of its new level. house marks capacity the
 -- exchange operator sells itself: it is used last at its price.
+-- max_concurrency is the most requests the offer runs at once and in_flight
+-- how many it is running (each at most lifecycle.MAX_OFFER_CONCURRENCY). A
+-- provider may lower the first below the second: the offer then has nothing
+-- free and stays out of rounds until enough of its work finishes.
 CREATE TABLE IF NOT EXISTS spare_offers (
     offer_id        text PRIMARY KEY,
     grade           text NOT NULL REFERENCES spare_grades,
@@ -67,7 +79,9 @@ CREATE TABLE IF NOT EXISTS spare_offers (
         COALESCE(limit_price, limit_bps) > 0
         AND (limit_price IS NULL OR limit_price <= 1000000000000)
         AND (limit_bps IS NULL OR limit_bps <= 1000000)),
-    CONSTRAINT spare_offers_capacity CHECK (max_concurrency >= 0 AND in_flight >= 0)
+    CONSTRAINT spare_offers_capacity CHECK (
+        max_concurrency >= 0 AND max_concurrency <= 1000000
+        AND in_flight >= 0 AND in_flight <= 1000000)
 );
 
 CREATE INDEX IF NOT EXISTS spare_offers_book
@@ -81,8 +95,8 @@ CREATE INDEX IF NOT EXISTS spare_offers_book
 -- pricing.MAX_PERCENT_BPS); its limit in a round is then the lower of the peg
 -- and the ceiling, so a rising index cannot take an order past what it
 -- funded. The quantity columns always account for every unit: open (in the
--- book), granted (running), done (delivered), and the rest closed unfilled.
--- charged can never pass the hold taken at entry.
+-- book), granted (matched to a provider), done (delivered), and the rest
+-- closed unfilled. charged can never pass the hold taken at entry.
 CREATE TABLE IF NOT EXISTS spare_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES spare_grades,
@@ -130,7 +144,7 @@ CREATE TABLE IF NOT EXISTS spare_orders (
 -- The book a round reads, and the expiry sweep: orders with open work only, so
 -- both stay proportional to open work however much history accumulates. A
 -- round expires what is past its deadline before it reads the book. A filled
--- order past its deadline needs no sweep: its work is running, and if any of
+-- order past its deadline needs no sweep: its work is granted, and if any of
 -- it comes back the order has open work again and the next round expires it
 -- before anything can match.
 CREATE INDEX IF NOT EXISTS spare_orders_book
@@ -174,11 +188,13 @@ CREATE TABLE IF NOT EXISTS spare_clears (
 -- under a lease; a settled grant records what was delivered and charged. A
 -- grant carries its round's grade and price and both parties, each by foreign
 -- key, so the table refuses a grant across grades, at any price but the
--- round's, or between one account's order and offer. The charge is the
--- grant's weighted tokens at that price to the nearest microdollar, half up,
--- as pricing.usage_cost_microdollars computes it; numeric keeps the product
--- exact, and the bound on weighted_tokens (pricing.MAX_WEIGHTED_TOKENS) keeps
--- the charge inside bigint.
+-- round's, or between one account's order and offer. Its quantity is some of
+-- one order's requests on one offer, so at most what either may hold
+-- (lifecycle.MAX_ORDER_REQUESTS, lifecycle.MAX_OFFER_CONCURRENCY). The
+-- charge is the grant's weighted tokens at that price to the nearest
+-- microdollar, half up, as pricing.usage_cost_microdollars computes it;
+-- numeric keeps the product exact, and the bound on weighted_tokens
+-- (pricing.MAX_WEIGHTED_TOKENS) keeps the charge inside bigint.
 CREATE TABLE IF NOT EXISTS spare_grants (
     grant_id             text PRIMARY KEY,
     clear_id             bigint NOT NULL,
@@ -206,7 +222,7 @@ CREATE TABLE IF NOT EXISTS spare_grants (
     CONSTRAINT spare_grants_charge_of_grant UNIQUE (grant_id, order_id, charged_microdollars),
     CONSTRAINT spare_grants_two_parties CHECK (buyer <> seller),
     CONSTRAINT spare_grants_status CHECK (status IN ('offered', 'claimed', 'settled', 'lapsed')),
-    CONSTRAINT spare_grants_positive CHECK (quantity > 0 AND price > 0),
+    CONSTRAINT spare_grants_positive CHECK (quantity > 0 AND quantity <= 1000000 AND price > 0),
     CONSTRAINT spare_grants_lease_only_when_claimed CHECK (CASE status
         WHEN 'offered' THEN claimed_by IS NULL AND lease_expires_at IS NULL
         WHEN 'claimed' THEN claimed_by IS NOT NULL AND lease_expires_at IS NOT NULL
@@ -258,7 +274,7 @@ CREATE INDEX IF NOT EXISTS spare_grants_by_order
 -- exactly into provider earnings and the exchange fee. Left to the
 -- transaction: the amounts of a hold and a release (the order's hold, and
 -- what is left of it), and that the one release is written when the order is
--- final: ended, with none of its work still running.
+-- final: rejected, or ended or filled with none of its work still granted.
 CREATE TABLE IF NOT EXISTS spare_ledger_outbox (
     outbox_id             bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     kind                  text NOT NULL,

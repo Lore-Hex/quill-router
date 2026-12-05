@@ -6,7 +6,7 @@ exchange: a fill here is a promise of work, not a finished trade. So the
 quantity of an order is split four ways and every unit is in exactly one place:
 
 * ``open``: resting in the book, waiting for capacity at its price;
-* ``granted``: matched to a provider and running, or waiting for its result;
+* ``granted``: matched to a provider and not yet delivered or handed back;
 * ``done``: delivered and charged;
 * closed: whatever is left, removed without being delivered.
 
@@ -68,6 +68,9 @@ _ENDED = frozenset({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 # The most requests one order holds. The schema repeats the bound.
 MAX_ORDER_REQUESTS = 1_000_000
 
+# The most requests one offer runs at once. The schema repeats the bound.
+MAX_OFFER_CONCURRENCY = 1_000_000
+
 
 class LifecycleError(ValueError):
     """The transition is not allowed from the order's current state."""
@@ -90,6 +93,22 @@ class OrderState:
             raise LifecycleError("an order cannot give up more work than it has in that place")
         if self.open + self.granted + self.done > self.quantity:
             raise LifecycleError("an order cannot hold more than it asked for")
+        if not self._status_fits():
+            raise LifecycleError(f"a {self.status.value} order cannot hold these quantities")
+
+    def _status_fits(self) -> bool:
+        """What each status says about the quantities. The schema repeats the
+        rule, so an order can be built in exactly the states its table stores,
+        which are the states the steps below can reach."""
+        if self.status in (OrderStatus.PENDING_NEW, OrderStatus.NEW):
+            return self.open == self.quantity
+        if self.status is OrderStatus.PARTIALLY_FILLED:
+            return 0 < self.open < self.quantity and self.closed == 0
+        if self.status is OrderStatus.FILLED:
+            return self.open == 0 and self.closed == 0
+        if self.status is OrderStatus.REJECTED:
+            return self.open == self.granted == self.done == 0
+        return self.open == 0
 
     @property
     def closed(self) -> int:
@@ -98,8 +117,9 @@ class OrderState:
 
     @property
     def is_final(self) -> bool:
-        """True once nothing more can happen to the order. Its hold is released
-        then and not before: an order with open work still needs it."""
+        """True once nothing more can happen to the order: it was rejected, or it
+        ended or filled and none of its work is still granted. Its hold is
+        released then and not before: an order with open work still needs it."""
         if self.status is OrderStatus.REJECTED:
             return True
         return self.status in _ENDED | {OrderStatus.FILLED} and self.granted == 0
@@ -123,21 +143,14 @@ class OrderState:
         """The auction granted ``quantity`` units to a provider."""
         self._require(*BOOK_STATUSES)
         self._positive(quantity)
-        return self._working(
-            open=self.open - quantity, granted=self.granted + quantity, done=self.done
-        )
+        return self._working(open=self.open - quantity, granted=self.granted + quantity)
 
     def delivered(self, quantity: int) -> OrderState:
-        """Granted work finished and was charged. Allowed after cancel or expiry."""
+        """Granted work finished and was charged. Allowed after cancel or expiry.
+        The status stays as it is: the work was counted when it was granted."""
         self._require(*_WORKING, *_ENDED)
         self._positive(quantity)
-        if self.status in _ENDED:
-            return dataclasses.replace(
-                self, granted=self.granted - quantity, done=self.done + quantity
-            )
-        return self._working(
-            open=self.open, granted=self.granted - quantity, done=self.done + quantity
-        )
+        return dataclasses.replace(self, granted=self.granted - quantity, done=self.done + quantity)
 
     def handed_back(self, quantity: int) -> OrderState:
         """Granted work came back undelivered: the provider failed or its lease lapsed."""
@@ -145,16 +158,14 @@ class OrderState:
         self._positive(quantity)
         if self.status in _ENDED:
             return dataclasses.replace(self, granted=self.granted - quantity)
-        return self._working(
-            open=self.open + quantity, granted=self.granted - quantity, done=self.done
-        )
+        return self._working(open=self.open + quantity, granted=self.granted - quantity)
 
     def canceled(self) -> OrderState:
         """The buyer withdrew the order. Open work leaves the book at once."""
         return self._end(OrderStatus.CANCELED, OrderStatus.PENDING_NEW)
 
     def expired(self) -> OrderState:
-        """The deadline passed with work still open or running."""
+        """The deadline passed with work still open or granted."""
         return self._end(OrderStatus.EXPIRED)
 
     def _end(self, status: OrderStatus, *also_from: OrderStatus) -> OrderState:
@@ -163,14 +174,15 @@ class OrderState:
             raise LifecycleError("the order is already complete")
         return dataclasses.replace(self, status=status, open=0)
 
-    def _working(self, *, open: int, granted: int, done: int) -> OrderState:
-        if granted + done == 0:
+    def _working(self, *, open: int, granted: int) -> OrderState:
+        """A working order with this much open and granted, under the status that fits."""
+        if granted + self.done == 0:
             status = OrderStatus.NEW
         elif open > 0:
             status = OrderStatus.PARTIALLY_FILLED
         else:
             status = OrderStatus.FILLED
-        return dataclasses.replace(self, status=status, open=open, granted=granted, done=done)
+        return dataclasses.replace(self, status=status, open=open, granted=granted)
 
     def _require(self, *statuses: OrderStatus) -> None:
         if self.status not in statuses:
@@ -180,3 +192,16 @@ class OrderState:
     def _positive(quantity: int) -> None:
         if quantity <= 0:
             raise LifecycleError("quantity must be positive")
+
+
+def free_capacity(max_concurrency: int, in_flight: int) -> int:
+    """How many more requests an offer can take on: what it brings to a round.
+
+    A provider can lower its ceiling below what is already running, so the
+    answer can be zero. An offer with nothing free stays out of the round.
+    """
+    if not 0 <= max_concurrency <= MAX_OFFER_CONCURRENCY:
+        raise ValueError("an offer's ceiling is between zero and MAX_OFFER_CONCURRENCY")
+    if not 0 <= in_flight <= MAX_OFFER_CONCURRENCY:
+        raise ValueError("an offer runs between zero and MAX_OFFER_CONCURRENCY requests")
+    return max(0, max_concurrency - in_flight)

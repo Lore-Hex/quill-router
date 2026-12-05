@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 import re
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from itertools import product
 from pathlib import Path
 
@@ -19,13 +19,14 @@ import pytest
 from psycopg import errors
 
 import trusted_router.spare_market as spare_market
+from tests.test_spare_market_lifecycle import reachable_order_states
 from trusted_router.spare_market.lifecycle import (
+    BOOK_STATUSES,
+    MAX_OFFER_CONCURRENCY,
     MAX_ORDER_REQUESTS,
     GrantStatus,
-    LifecycleError,
     OfferStatus,
     OnDeadline,
-    OrderState,
     OrderStatus,
 )
 from trusted_router.spare_market.pricing import (
@@ -57,6 +58,28 @@ def test_the_status_lists_are_the_ones_the_code_uses() -> None:
     assert _allowed("spare_orders_on_deadline") == {choice.value for choice in OnDeadline}
 
 
+def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
+    """A round reads live offers and the orders the auction may fill; a gateway
+    reads grants waiting to be claimed; the sweeps read leases that can lapse
+    and ledger instructions not yet applied. An index that left rows out
+    would make its reader scan the table, and one that took more in would
+    grow with history. The outbox's two unique indexes each cover the
+    instructions their rule is about."""
+    predicates = dict(re.findall(r"INDEX IF NOT EXISTS (\w+)\n[^;]*\n\s+WHERE ([^;]*);", SCHEMA))
+    book = ", ".join(sorted(f"'{status.value}'" for status in BOOK_STATUSES))
+
+    assert predicates == {
+        "spare_offers_book": f"status = '{OfferStatus.LIVE.value}'",
+        "spare_orders_book": f"status IN ({book})",
+        "spare_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
+        "spare_grants_leases": f"status = '{GrantStatus.CLAIMED.value}'",
+        "spare_ledger_outbox_one_charge_per_grant": "kind = 'charge'",
+        "spare_ledger_outbox_one_hold_one_release": "kind <> 'charge'",
+        "spare_ledger_outbox_pending": "applied_at IS NULL",
+        "spare_events_by_order": "order_id IS NOT NULL",
+    }
+
+
 def _bound(constraint: str, column: str) -> int:
     """The upper bound a named CHECK puts on a column."""
     body = SCHEMA.split(f"CONSTRAINT {constraint} CHECK", 1)[1].split("CONSTRAINT", 1)[0]
@@ -75,6 +98,9 @@ def test_the_bounds_in_the_schema_are_the_ones_the_code_checks() -> None:
     assert _bound("spare_offers_limit_in_range", "limit_bps") == MAX_PERCENT_BPS
     assert _bound("spare_clears_index_in_range", "index_level") == MAX_INDEX_LEVEL
     assert _bound("spare_orders_quantities", "quantity") == MAX_ORDER_REQUESTS
+    assert _bound("spare_offers_capacity", "max_concurrency") == MAX_OFFER_CONCURRENCY
+    assert _bound("spare_offers_capacity", "in_flight") == MAX_OFFER_CONCURRENCY
+    assert _bound("spare_grants_positive", "quantity") == min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)
 
 
 def test_every_statement_can_be_applied_again() -> None:
@@ -180,33 +206,178 @@ def _grant(db: psycopg.Connection, **columns: object) -> str:
     return grant_id
 
 
-def _reachable_order_states(largest: int) -> set[tuple[str, int, int, int, int]]:
-    """Every state the lifecycle model can reach for orders of up to ``largest`` units."""
-    seen: set[OrderState] = set()
-    frontier = [OrderState.received(quantity) for quantity in range(1, largest + 1)]
-    while frontier:
-        state = frontier.pop()
-        if state in seen:
-            continue
-        seen.add(state)
-        for step in ("funded", "rejected", "canceled", "expired"):
-            try:
-                frontier.append(getattr(state, step)())
-            except LifecycleError:
-                pass
-        for step, amount in product(("filled", "delivered", "handed_back"), range(1, largest + 1)):
-            try:
-                frontier.append(getattr(state, step)(amount))
-            except LifecycleError:
-                pass
-    return {(s.status.value, s.quantity, s.open, s.granted, s.done) for s in seen}
+# The columns that may be empty. Every other column always has a value, and
+# three rules lean on that: PostgreSQL does not check a foreign key for a row
+# with a NULL in one of its columns, a CHECK passes when its answer is unknown,
+# and a unique key admits any number of NULLs.
+MAY_BE_EMPTY = {
+    "spare_grades": {"last_cleared_at"},
+    "spare_offers": {"limit_price", "limit_bps"},
+    "spare_orders": {"limit_bps"},
+    "spare_clears": {"index_level", "price"},
+    "spare_grants": {"claimed_by", "lease_expires_at"},
+    "spare_ledger_outbox": {"grant_id", "applied_at"},
+    "spare_events": {"order_id", "offer_id", "clear_id", "grant_id"},
+}
+
+
+def test_only_the_listed_columns_may_be_empty(db: psycopg.Connection) -> None:
+    empty: dict[str, set[str]] = {}
+    for table, column, nullable in db.execute(
+        "SELECT table_name, column_name, is_nullable FROM information_schema.columns "
+        "WHERE table_schema = current_schema()"
+    ):
+        empty.setdefault(table, set()).update({column} if nullable == "YES" else ())
+
+    assert empty == MAY_BE_EMPTY
+
+
+def test_every_time_is_stored_as_an_instant(db: psycopg.Connection) -> None:
+    """With its zone, never as a wall-clock time that reads differently from
+    one session to the next."""
+    kinds: dict[str, set[str]] = {}
+    for table, column, kind in db.execute(
+        "SELECT table_name, column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND data_type LIKE 'timestamp%'"
+    ):
+        kinds.setdefault(kind, set()).add(f"{table}.{column}")
+
+    assert kinds == {
+        "timestamp with time zone": {
+            "spare_grades.last_cleared_at",
+            "spare_offers.created_at",
+            "spare_offers.updated_at",
+            "spare_orders.deadline",
+            "spare_orders.created_at",
+            "spare_orders.updated_at",
+            "spare_clears.cleared_at",
+            "spare_grants.lease_expires_at",
+            "spare_grants.created_at",
+            "spare_grants.updated_at",
+            "spare_ledger_outbox.created_at",
+            "spare_ledger_outbox.applied_at",
+            "spare_events.at",
+        }
+    }
+
+
+def test_a_deadline_is_the_same_instant_in_any_session_zone(db: psycopg.Connection) -> None:
+    order_id = _order(db, deadline="2030-01-01T00:00:00+05:00")
+
+    with db.transaction():
+        db.execute("SET LOCAL timezone = 'America/Los_Angeles'")
+        same = db.execute(
+            "SELECT deadline = '2029-12-31T19:00:00Z'::timestamptz FROM spare_orders WHERE order_id = %s",
+            [order_id],
+        ).fetchone()
+
+    assert same == (True,)
+
+
+@pytest.mark.parametrize(
+    "insert",
+    [
+        "INSERT INTO spare_clears (clear_id, grade, cleared_at) VALUES (1000000, 'B', clock_timestamp())",
+        "INSERT INTO spare_ledger_outbox (outbox_id, kind, order_id, amount_microdollars, idempotency_key) "
+        "SELECT 1000000, 'hold', order_id, 1, 'numbered' FROM spare_orders LIMIT 1",
+        "INSERT INTO spare_events (event_id, kind, grade) VALUES (1000000, 'order_accepted', 'B')",
+    ],
+    ids=["round", "ledger instruction", "event"],
+)
+def test_rounds_ledger_instructions_and_events_are_numbered_by_the_database(
+    db: psycopg.Connection, insert: str
+) -> None:
+    """A writer cannot pick a number, so the numbers follow the order the rows
+    were written in."""
+    _order(db)
+
+    with pytest.raises(errors.GeneratedAlways), db.transaction():
+        db.execute(insert)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("column", ["clear_id", "grade", "order_id", "buyer", "offer_id", "seller", "price"])
+def test_a_grant_always_names_its_round_its_order_and_its_offer(db: psycopg.Connection, column: str) -> None:
+    """Each of these is part of a foreign key, and a grant with a NULL in one
+    would not be checked against its round, its order or its offer at all."""
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        _grant(db, **{column: None})
+
+
+@pytest.mark.parametrize(
+    "insert",
+    [
+        lambda db: _order(db, grade="no-such-grade"),
+        lambda db: _offer(db, grade="no-such-grade"),
+        lambda db: _round(db, grade="no-such-grade"),
+    ],
+    ids=["order", "offer", "round"],
+)
+def test_orders_offers_and_rounds_belong_to_a_grade_that_exists(
+    db: psycopg.Connection, insert: Callable[[psycopg.Connection], object]
+) -> None:
+    with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+        insert(db)
+
+
+def test_what_a_row_starts_as(db: psycopg.Connection) -> None:
+    """What the tables fill in when a row does not say. An offer starts paused
+    and an order pending, so neither is in the book until something puts it
+    there. A grant starts offered, with no lease and nothing delivered."""
+    grade = db.execute(
+        "INSERT INTO spare_grades (grade) VALUES (%s) RETURNING halted, halted_reason, last_cleared_at",
+        [uuid.uuid4().hex],
+    ).fetchone()
+    assert grade == (False, "", None)
+
+    offer = db.execute(
+        "INSERT INTO spare_offers (offer_id, grade, owner, provider, model, limit_bps, max_concurrency) "
+        "VALUES (%s, 'B', 'ws-provider', %s, 'example/model', 2500, 64) "
+        "RETURNING status, limit_price, in_flight, house",
+        [uuid.uuid4().hex, uuid.uuid4().hex],
+    ).fetchone()
+    assert offer == ("paused", None, 0, False)
+
+    order = db.execute(
+        "INSERT INTO spare_orders (order_id, grade, owner, batch_id, limit_price, deadline, quantity, "
+        "open_quantity, hold_microdollars) "
+        "VALUES (%s, 'B', 'ws-buyer', %s, 14378378, '2030-01-01T00:00:00Z', 10, 10, 1000000) "
+        "RETURNING status, on_deadline, limit_bps, granted_quantity, done_quantity, charged_microdollars",
+        [uuid.uuid4().hex, uuid.uuid4().hex],
+    ).fetchone()
+    assert order == ("pending_new", "cancel", None, 0, 0, 0)
+
+    round_ = db.execute(
+        "INSERT INTO spare_clears (grade, cleared_at) VALUES ('B', clock_timestamp()) "
+        "RETURNING index_level, price, volume, house_volume, demand_at_price, supply_at_price"
+    ).fetchone()
+    assert round_ == (None, None, 0, 0, 0, 0)
+
+    grant = db.execute(
+        "SELECT status, claimed_by, lease_expires_at, delivered_quantity, weighted_tokens, charged_microdollars "
+        "FROM spare_grants WHERE grant_id = %s",
+        [_grant(db)],
+    ).fetchone()
+    assert grant == ("offered", None, None, 0, 0, 0)
+
+    instruction = db.execute(
+        "INSERT INTO spare_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING grant_id, provider_microdollars, fee_microdollars, applied_at",
+        [_order(db), uuid.uuid4().hex],
+    ).fetchone()
+    assert instruction == (None, 0, 0, None)
+
+    event = db.execute(
+        "INSERT INTO spare_events (kind, grade) VALUES ('order_accepted', 'B') "
+        "RETURNING order_id, offer_id, clear_id, grant_id, detail"
+    ).fetchone()
+    assert event == (None, None, None, None, {})
 
 
 def test_the_database_stores_exactly_the_order_states_the_model_can_reach(db: psycopg.Connection) -> None:
     """Every (status, quantities) combination up to three units is tried: the
     table accepts a row if and only if the lifecycle model can produce it."""
     largest = 3
-    reachable = _reachable_order_states(largest)
+    reachable = reachable_order_states(largest)
     amounts = range(largest + 1)
 
     stored = set()
@@ -241,6 +412,15 @@ def test_the_database_stores_exactly_the_order_states_the_model_can_reach(db: ps
         ({"limit_bps": 0}, "spare_orders_limit_in_range"),
         ({"limit_bps": MAX_PERCENT_BPS + 1}, "spare_orders_limit_in_range"),
         ({"quantity": 0, "open_quantity": 0}, "spare_orders_quantities"),
+        ({"open_quantity": -1}, "spare_orders_quantities"),
+        (
+            {"status": "canceled", "open_quantity": 0, "granted_quantity": -1, "done_quantity": 1},
+            "spare_orders_quantities",
+        ),
+        (
+            {"status": "canceled", "open_quantity": 0, "granted_quantity": 1, "done_quantity": -1},
+            "spare_orders_quantities",
+        ),
         (
             {"quantity": MAX_ORDER_REQUESTS + 1, "open_quantity": MAX_ORDER_REQUESTS + 1},
             "spare_orders_quantities",
@@ -259,12 +439,30 @@ def test_a_bad_order_is_refused(db: psycopg.Connection, columns: dict[str, objec
 
 def test_an_order_always_has_a_ceiling_and_may_have_a_peg(db: psycopg.Connection) -> None:
     _order(db, limit_bps=None)
+    _order(db, limit_price=1, limit_bps=None)
     _order(db, limit_price=MAX_PRICE, hold_microdollars=MAX_HOLD_MICRODOLLARS)
+    _order(db, limit_bps=1)
     _order(db, limit_bps=MAX_PERCENT_BPS)
     _order(db, quantity=MAX_ORDER_REQUESTS, open_quantity=MAX_ORDER_REQUESTS)
 
     with pytest.raises(errors.NotNullViolation), db.transaction():
         _order(db, limit_price=None)
+
+
+def test_an_order_stores_the_largest_quantity_wherever_its_requests_are(db: psycopg.Connection) -> None:
+    """Open, granted or done, and charged up to the largest hold."""
+    largest = MAX_ORDER_REQUESTS
+
+    _order(db, status="filled", quantity=largest, open_quantity=0, granted_quantity=largest)
+    _order(
+        db,
+        status="filled",
+        quantity=largest,
+        open_quantity=0,
+        done_quantity=largest,
+        hold_microdollars=MAX_HOLD_MICRODOLLARS,
+        charged_microdollars=MAX_HOLD_MICRODOLLARS,
+    )
 
 
 def test_a_batch_has_one_order(db: psycopg.Connection) -> None:
@@ -287,6 +485,8 @@ def test_a_batch_has_one_order(db: psycopg.Connection) -> None:
         ({"limit_bps": None, "limit_price": MAX_PRICE + 1}, "spare_offers_limit_in_range"),
         ({"max_concurrency": -1}, "spare_offers_capacity"),
         ({"in_flight": -1}, "spare_offers_capacity"),
+        ({"max_concurrency": MAX_OFFER_CONCURRENCY + 1}, "spare_offers_capacity"),
+        ({"in_flight": MAX_OFFER_CONCURRENCY + 1}, "spare_offers_capacity"),
     ],
 )
 def test_a_bad_offer_is_refused(db: psycopg.Connection, columns: dict[str, object], constraint: str) -> None:
@@ -303,6 +503,18 @@ def test_an_offer_is_priced_by_a_peg_or_by_a_fixed_price_up_to_the_largest(db: p
     _offer(db, limit_bps=None, limit_price=MAX_PRICE)
 
 
+def test_an_offer_can_run_the_largest_number_of_requests_at_once(db: psycopg.Connection) -> None:
+    _offer(db, max_concurrency=MAX_OFFER_CONCURRENCY, in_flight=MAX_OFFER_CONCURRENCY)
+    _offer(db, max_concurrency=0)
+
+
+def test_an_offers_ceiling_can_be_lowered_below_what_is_running(db: psycopg.Connection) -> None:
+    """It then has nothing free (lifecycle.free_capacity) until work finishes."""
+    offer_id = _offer(db, max_concurrency=8, in_flight=8)
+
+    db.execute("UPDATE spare_offers SET max_concurrency = 2 WHERE offer_id = %s", [offer_id])
+
+
 def test_a_provider_has_one_offer_per_model_in_a_grade(db: psycopg.Connection) -> None:
     _offer(db, provider="provider-once", model="example/model")
 
@@ -310,12 +522,19 @@ def test_a_provider_has_one_offer_per_model_in_a_grade(db: psycopg.Connection) -
         _offer(db, provider="provider-once", model="example/model")
     assert refused.value.diag.constraint_name == "spare_offers_one_per_model"
 
+    # Another model in the grade, and the same model in another grade, are other offers.
+    elsewhere = uuid.uuid4().hex
+    db.execute("INSERT INTO spare_grades (grade) VALUES (%s)", [elsewhere])
+    _offer(db, provider="provider-once", model="example/other")
+    _offer(db, provider="provider-once", model="example/model", grade=elsewhere)
+
 
 @pytest.mark.parametrize(
     ("columns", "constraint"),
     [
         ({"status": "running"}, "spare_grants_status"),
         ({"quantity": 0}, "spare_grants_positive"),
+        ({"quantity": min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY) + 1}, "spare_grants_positive"),
         ({"price": 0}, "spare_grants_positive"),
         ({"status": "claimed"}, "spare_grants_lease_only_when_claimed"),
         ({"status": "claimed", "lease_expires_at": "2030-01-01T00:00:00Z"}, "spare_grants_lease_only_when_claimed"),
@@ -326,6 +545,8 @@ def test_a_provider_has_one_offer_per_model_in_a_grade(db: psycopg.Connection) -
         ({"status": "settled", "delivered_quantity": 6}, "spare_grants_delivery"),
         ({"status": "settled", "delivered_quantity": -1}, "spare_grants_delivery"),
         ({"status": "settled", "delivered_quantity": 1, "weighted_tokens": -1}, "spare_grants_delivery"),
+        ({"status": "settled", "delivered_quantity": 1, "charged_microdollars": -1}, "spare_grants_delivery"),
+        ({"weighted_tokens": 1}, "spare_grants_results_only_when_settled"),
         ({"delivered_quantity": 1}, "spare_grants_results_only_when_settled"),
         ({"charged_microdollars": 1}, "spare_grants_results_only_when_settled"),
         ({"status": "settled", "charged_microdollars": 1}, "spare_grants_settled_charge_needs_delivery"),
@@ -375,6 +596,16 @@ def test_a_grant_stays_inside_one_grade(db: psycopg.Connection, elsewhere: str, 
         )
 
     assert refused.value.diag.constraint_name == constraint
+
+
+def test_a_grant_carries_from_one_request_to_as_many_as_an_order_or_an_offer_holds(
+    db: psycopg.Connection,
+) -> None:
+    largest = min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)
+
+    _grant(db, quantity=1)
+    _grant(db, quantity=largest)
+    _grant(db, quantity=largest, status="settled", delivered_quantity=largest)
 
 
 def test_a_grant_never_joins_one_accounts_order_and_offer(db: psycopg.Connection) -> None:
@@ -491,8 +722,11 @@ def test_a_settled_grant_is_charged_exactly_what_the_pricing_function_says(
     ("price", "volume", "demand", "supply"),
     [
         (None, 3, 3, 3),
+        (None, 1, 0, 0),
         (None, 0, 1, 0),
         (None, 0, 0, 1),
+        (None, 0, -1, 0),
+        (None, 0, 0, -1),
         (14_378_378, 0, 0, 0),
         (0, 3, 3, 3),
         (14_378_378, 3, 2, 3),
@@ -564,11 +798,15 @@ def test_a_rounds_index_level_stays_inside_the_bound(db: psycopg.Connection, ind
     assert refused.value.diag.constraint_name == "spare_clears_index_in_range"
 
 
-def test_the_operators_share_of_a_round_cannot_exceed_the_round(db: psycopg.Connection) -> None:
+@pytest.mark.parametrize("house_volume", [4, -1])
+def test_the_operators_share_of_a_round_is_between_nothing_and_the_round(
+    db: psycopg.Connection, house_volume: int
+) -> None:
     with pytest.raises(errors.CheckViolation) as refused, db.transaction():
         db.execute(
             "INSERT INTO spare_clears (grade, cleared_at, index_level, price, volume, house_volume, "
-            "demand_at_price, supply_at_price) VALUES ('B', clock_timestamp(), 133000000, 14378378, 3, 4, 3, 3)"
+            "demand_at_price, supply_at_price) VALUES ('B', clock_timestamp(), 133000000, 14378378, 3, %s, 3, 3)",
+            [house_volume],
         )
 
     assert refused.value.diag.constraint_name == "spare_clears_house_within_volume"
@@ -583,6 +821,14 @@ def test_a_grade_clears_once_per_round(db: psycopg.Connection) -> None:
 
     with pytest.raises(errors.UniqueViolation), db.transaction():
         db.execute(insert)
+
+    # Another grade clears at the same instant.
+    elsewhere = uuid.uuid4().hex
+    db.execute("INSERT INTO spare_grades (grade) VALUES (%s)", [elsewhere])
+    db.execute(
+        "INSERT INTO spare_clears (grade, cleared_at, index_level) VALUES (%s, '2030-01-01T00:00:00Z', 133000000)",
+        [elsewhere],
+    )
 
 
 CHARGE = (
@@ -629,6 +875,18 @@ def test_the_outbox_takes_the_split_the_code_computes_and_no_other(
     db.execute(CHARGE, [order_id, grant_id, cost, provider, fee, f"charge:{grant_id}"])
 
 
+@pytest.mark.parametrize(("provider", "fee"), [(-1, 20), (20, -1)])
+def test_neither_side_of_a_split_can_be_negative_even_when_the_sum_is_exact(
+    db: psycopg.Connection, provider: int, fee: int
+) -> None:
+    grant_id, order_id = _settled_grant(db, 19)
+
+    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+        db.execute(CHARGE, [order_id, grant_id, 19, provider, fee, uuid.uuid4().hex])
+
+    assert refused.value.diag.constraint_name == "spare_ledger_outbox_amounts"
+
+
 def test_a_grant_is_charged_once_whatever_key_the_second_attempt_carries(db: psycopg.Connection) -> None:
     grant_id, order_id = _settled_grant(db, 19)
     db.execute(CHARGE, [order_id, grant_id, 19, 19, 0, f"charge:{grant_id}"])
@@ -641,6 +899,32 @@ def test_a_grant_is_charged_once_whatever_key_the_second_attempt_carries(db: psy
     with pytest.raises(errors.UniqueViolation) as refused, db.transaction():
         db.execute(CHARGE, [other_order, other, 19, 19, 0, f"charge:{grant_id}"])
     assert refused.value.diag.constraint_name == "spare_ledger_outbox_once"
+
+
+def test_an_order_is_charged_once_for_each_of_its_grants(db: psycopg.Connection) -> None:
+    """One hold and one release per order, and as many charges as it has grants."""
+    first, order_id = _settled_grant(db, 19)
+    second = _grant(
+        db,
+        order_id=order_id,
+        status="settled",
+        delivered_quantity=1,
+        price=TOKENS_PER_BILLION,
+        weighted_tokens=7,
+        charged_microdollars=7,
+    )
+
+    db.execute(CHARGE, [order_id, first, 19, 19, 0, f"charge:{first}"])
+    db.execute(CHARGE, [order_id, second, 7, 7, 0, f"charge:{second}"])
+
+
+def test_a_ledger_instruction_names_an_order_that_exists(db: psycopg.Connection) -> None:
+    with pytest.raises(errors.ForeignKeyViolation), db.transaction():
+        db.execute(
+            "INSERT INTO spare_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+            "VALUES ('hold', 'no-such-order', 1000000, %s)",
+            [uuid.uuid4().hex],
+        )
 
 
 def test_a_charge_is_for_its_grants_order_and_exactly_what_the_grant_recorded(db: psycopg.Connection) -> None:
@@ -743,9 +1027,10 @@ def test_a_ledger_instruction_cannot_be_rewritten_or_removed(db: psycopg.Connect
 
 
 # Every column of a ledger instruction except applied_at, with a change to try
-# on it. outbox_id is an identity column, which PostgreSQL never lets a
-# statement set.
+# on it. outbox_id is an identity column: PostgreSQL lets a statement set it
+# to DEFAULT, which draws a new number, and to nothing else.
 OUTBOX_CHANGES = {
+    "outbox_id": "DEFAULT",
     "kind": "'release'",
     "order_id": "order_id || 'x'",
     "grant_id": "NULL",
@@ -768,7 +1053,7 @@ def test_every_column_of_a_ledger_instruction_is_covered(db: psycopg.Connection)
         )
     }
 
-    assert columns == set(OUTBOX_CHANGES) | {"outbox_id", "applied_at"}
+    assert columns == set(OUTBOX_CHANGES) | {"applied_at"}
     with pytest.raises(errors.GeneratedAlways), db.transaction():
         db.execute("UPDATE spare_ledger_outbox SET outbox_id = outbox_id + 1000000")
 
@@ -810,6 +1095,29 @@ def test_an_order_has_one_hold_and_one_release(db: psycopg.Connection) -> None:
         assert refused.value.diag.constraint_name == "spare_ledger_outbox_one_hold_one_release"
 
 
+@pytest.mark.parametrize("kind", ["hold", "release"])
+@pytest.mark.parametrize(
+    ("amount", "fee", "constraint"),
+    [
+        (-1, 0, "spare_ledger_outbox_amounts"),
+        (5, 1, "spare_ledger_outbox_charge_splits_exactly"),
+    ],
+)
+def test_a_hold_or_a_release_moves_no_negative_amount_and_carries_no_fee(
+    db: psycopg.Connection, kind: str, amount: int, fee: int, constraint: str
+) -> None:
+    order_id = _order(db)
+
+    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+        db.execute(
+            "INSERT INTO spare_ledger_outbox (kind, order_id, amount_microdollars, fee_microdollars, "
+            "idempotency_key) VALUES (%s, %s, %s, %s, %s)",
+            [kind, order_id, amount, fee, uuid.uuid4().hex],
+        )
+
+    assert refused.value.diag.constraint_name == constraint
+
+
 @pytest.mark.parametrize(
     ("kind", "with_grant", "provider", "constraint"),
     [
@@ -832,6 +1140,29 @@ def test_a_bad_ledger_instruction_is_refused(
         )
 
     assert refused.value.diag.constraint_name == constraint
+
+
+@pytest.mark.parametrize("column", ["kind", "order_id", "amount_microdollars", "idempotency_key"])
+def test_a_ledger_instruction_always_says_what_it_moves_and_carries_its_key(
+    db: psycopg.Connection, column: str
+) -> None:
+    """A charge with no amount would escape the amount its grant recorded, and
+    instructions with no key could repeat."""
+    grant_id, order_id = _settled_grant(db, 19)
+    row: dict[str, object] = {
+        "kind": "charge",
+        "order_id": order_id,
+        "grant_id": grant_id,
+        "amount_microdollars": 19,
+        "provider_microdollars": 19,
+        "idempotency_key": uuid.uuid4().hex,
+    } | {column: None}
+
+    with pytest.raises(errors.NotNullViolation), db.transaction():
+        db.execute(
+            f"INSERT INTO spare_ledger_outbox ({', '.join(row)}) VALUES ({', '.join(['%s'] * len(row))})",  # noqa: S608
+            list(row.values()),
+        )
 
 
 def test_a_halt_reason_needs_a_halt(db: psycopg.Connection) -> None:
@@ -857,3 +1188,38 @@ def test_the_audit_trail_cannot_be_changed(db: psycopg.Connection, change: str) 
         db.execute(change)  # type: ignore[arg-type]
 
     assert db.execute("SELECT count(*) FROM spare_events").fetchone() == before
+
+
+def test_ids_and_arrival_numbers_are_not_limited_to_32_bits(db: psycopg.Connection) -> None:
+    """Arrivals, rounds, ledger instructions and events are numbered for the
+    life of the exchange, and a busy one passes two billion of each."""
+    beyond = 2**31
+    db.execute("SELECT setval('spare_arrival_seq', %s)", [beyond])
+    for table, column in (
+        ("spare_clears", "clear_id"),
+        ("spare_ledger_outbox", "outbox_id"),
+        ("spare_events", "event_id"),
+    ):
+        db.execute("SELECT setval(pg_get_serial_sequence(%s, %s)::regclass, %s)", [table, column, beyond])
+
+    grant_id = _grant(db)
+    order_id = _order_of(db, grant_id)
+    numbered = db.execute(
+        "SELECT g.clear_id, o.sequence, f.sequence FROM spare_grants g "
+        "JOIN spare_orders o USING (order_id) JOIN spare_offers f USING (offer_id) WHERE g.grant_id = %s",
+        [grant_id],
+    ).fetchone()
+    assert numbered is not None
+    outbox = db.execute(
+        "INSERT INTO spare_ledger_outbox (kind, order_id, amount_microdollars, idempotency_key) "
+        "VALUES ('hold', %s, 1000000, %s) RETURNING outbox_id",
+        [order_id, f"hold:{order_id}"],
+    ).fetchone()
+    event = db.execute(
+        "INSERT INTO spare_events (kind, grade, clear_id) VALUES ('round_cleared', 'B', %s) "
+        "RETURNING event_id, clear_id",
+        [numbered[0]],
+    ).fetchone()
+    assert outbox is not None and event is not None
+
+    assert min(*numbered, *outbox, *event) > beyond

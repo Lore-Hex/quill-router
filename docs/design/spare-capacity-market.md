@@ -168,10 +168,13 @@ What the rule does not remove, each pinned by a test:
   their bid.
 - **Rounding.** A charge is rounded to the microdollar once per grant, so
   work served in k grants is charged within k/2 microdollars of its exact
-  cost, and how a round happens to split an order across providers can move
-  what it pays by that much. Two one-token requests that cost exactly 3
-  microdollars are charged 2 + 2 when two providers serve them and 3 when
-  one does.
+  cost. How a round happens to split an order across providers can
+  therefore move what it pays: two ways of splitting the same work, into k
+  grants and into m, can differ by up to (k + m)/2. Two one-token requests
+  that cost exactly 3 microdollars are charged 2 + 2 when two providers
+  serve them and 3 when one does. Six that cost exactly 7.5 are charged 7
+  when three grants carry one, one and four of them, and 9 when each
+  carries two.
 
 A known weakness: a seller with a second account could lift the price a lone
 buyer pays, by bidding just under it or by buying a little ahead of it each
@@ -198,7 +201,7 @@ of work, not a finished trade. So every unit of an order is in exactly one of
 four places:
 
 - **open**: in the book, waiting for capacity at its price;
-- **granted**: matched to a provider, running or awaiting its result;
+- **granted**: matched to a provider and not yet delivered or handed back;
 - **done**: delivered and charged;
 - closed: removed without being delivered.
 
@@ -212,23 +215,28 @@ received ──funded──▶ new ──fill──▶ partially_filled ──fi
 - An order enters the book only when its hold has landed.
 - Work a provider fails to deliver goes back to open at no cost, so `filled`
   can step back to `partially_filled`.
-- Cancel is free and immediate for open work. Requests already running finish
-  and are charged.
+- Cancel is free and immediate for open work. Work already granted is not
+  reopened: what is delivered is charged and what comes back is closed. The
+  cancel is meant to withdraw the grants no gateway has claimed yet, so
+  that only requests already running finish (planned, with the service).
 - At the deadline, open work is dropped, or (the buyer's choice at entry) run
   in the ordinary batch lane at the ordinary price.
 - After cancel or expiry nothing reopens.
 - The hold is released once, in one instruction, when the order is final:
   rejected, or completed, canceled or expired with none of its work still
-  running. An order that still has open work keeps its whole hold however
-  much has been delivered, because the next round can fill the rest. After a
-  cancel or a deadline the release waits for the work still running, and
-  until then the unused part stays held. A rejected order whose hold never
-  landed has nothing to release.
+  granted. Granted work is matched to a provider and not yet delivered or
+  handed back, whether or not a gateway has started it. An order that still
+  has open work keeps its whole hold however much has been delivered,
+  because the next round can fill the rest. After a cancel or a deadline
+  the release waits for the granted work, and until then the unused part
+  stays held. An order rejected, or canceled before its hold landed, has
+  nothing to release.
 
-`lifecycle.OrderState` is this model. The database's CHECK constraints accept
-exactly the states the model can reach: a test tries every combination of
-status and quantities up to three units against PostgreSQL and compares the
-rows it accepts with the model's reachable set.
+`lifecycle.OrderState` is this model. It can be built only in a state its
+steps can reach, and the database's CHECK constraints accept exactly the
+same states: tests try every combination of status and quantities, up to
+eight units against the constructor and up to three against PostgreSQL,
+and compare what each accepts with the reachable set.
 
 ## Money
 
@@ -249,12 +257,23 @@ All arithmetic is in integers.
   million dollars per billion weighted tokens). An order has at most a
   million requests, which together carry at most 10^15 weighted tokens in
   the worst case, so any grant, which is some of one order's requests, can be
-  charged. An order's hold is at most 10^15 microdollars. The index level is
-  at most 10^12 and a peg at most a hundred times the index. The code refuses
-  anything outside these and the schema repeats each bound on the column
-  that stores it, so everything stored fits its column. A peg can still
-  resolve above the largest price: it is refused where it would become a
-  ceiling, and an offer priced above it can meet no bid.
+  charged. An order's hold is at most 10^15 microdollars. An offer runs at
+  most a million requests at once. The index level is at most 10^12 and a
+  peg at most a hundred times the index. `pricing.py` and `lifecycle.py`
+  refuse anything outside these and the schema repeats each bound on the
+  column that stores it. A peg can still resolve above the largest price:
+  it is refused where it would become a ceiling, and an offer priced above
+  it can meet no bid.
+- **What keeps a round inside the tables.** The auction (`clearing.py`)
+  takes any integers and bounds nothing. A round fits because of what its
+  book is built from. A bid's limit is at most its ceiling, and the round's
+  price is never above a bid it fills. A bid's quantity is an order's open
+  work and an offer's is its free capacity, the requests it can still take
+  on, so no fill passes a million. An offer with nothing free stays out of
+  the round, which includes one whose provider lowered its ceiling below
+  what is already running. The round's totals are sums over the book and
+  are stored as 64-bit integers. Building the book this way is the job of
+  the transaction that writes a round, which is not built yet.
 
 The ledger of record is unchanged and is touched a bounded number of times:
 one hold per order, one charge per grant (a grant covers many requests), one
@@ -311,17 +330,22 @@ recorded demand and supply; a grant outside its round's grade and price, or
 between one account's order and offer; a charge that is not the grant's
 weighted tokens at its price; a second charge for a grant; any change to a
 settled or lapsed grant, or to an outbox row beyond marking it applied; and a
-stored price, peg, index level, order size, order hold or grant usage above
-its bound.
+stored price, peg, index level, order size, order hold, offer capacity,
+grant size or grant usage above its bound. None of it can be sidestepped
+with a NULL: PostgreSQL does not judge a foreign key or a CHECK for a row
+with a NULL in it, so a column may be empty only where an empty value means
+something (no peg, nothing traded, not yet claimed, not yet applied), every
+other column is NOT NULL, and a test lists the ones that may be empty.
 
 What they leave to the transaction that writes a round (step 2 below, to be
-tested against the pure model): that a round's totals are the book's, and
-that its grants add up to its volume and its house volume; that a grant's
-price is inside both limits and its quantity inside the order's open work
-and the offer's free capacity; that an order's charged total is the sum of
-its grants' charges; that a hold row carries the order's hold and the
-release what is left of it, neither of which the outbox checks; and that the
-release is written when the order is final.
+tested against the pure model): that an offer enters the round with its
+free capacity, and not at all when it has none; that a round's totals are
+the book's, and that its grants add up to its volume and its house volume;
+that a grant's price is inside both limits and its quantity inside the
+order's open work and the offer's free capacity; that an order's charged
+total is the sum of its grants' charges; that a hold row carries the
+order's hold and the release what is left of it, neither of which the
+outbox checks; and that the release is written when the order is final.
 
 Operating rules, from what goes wrong with queues in PostgreSQL: keep
 transactions short (a long one holds back vacuum for every table), poll
@@ -389,9 +413,9 @@ gateway repository's design.
 
 ## What this change contains
 
-- `clearing.py`: one round. `lifecycle.py`: an order's life and the status
-  enums. `pricing.py`: weighted tokens, pegs, charges, holds, the fee split.
-  `schema.sql`: the exchange database.
+- `clearing.py`: one round. `lifecycle.py`: an order's life, the status
+  enums and an offer's free capacity. `pricing.py`: weighted tokens, pegs,
+  charges, holds, the fee split. `schema.sql`: the exchange database.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI

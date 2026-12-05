@@ -148,6 +148,11 @@ def test_a_displayed_percentage_rounds_to_the_nearest_point(price: int, index_le
     assert percent_of_index_bps(price, index_level) == basis_points
 
 
+def test_a_percentage_can_be_displayed_for_the_smallest_price_and_index() -> None:
+    assert percent_of_index_bps(0, 133_000_000) == 0
+    assert percent_of_index_bps(1, 1) == 37_000
+
+
 @given(st.integers(1_000_000, 5_000_000_000), st.integers(100, 20_000))
 def test_a_price_reads_back_as_the_percentage_it_was_pegged_at(index_level: int, percent: int) -> None:
     """From $1 per billion tokens and 1% of index upward the display round-trips exactly."""
@@ -265,6 +270,8 @@ def test_a_peg_can_resolve_above_the_largest_price_and_is_refused_as_a_ceiling()
 
 def test_the_index_level_and_a_peg_are_bounded() -> None:
     assert price_at(MAX_INDEX_LEVEL, MAX_PERCENT_BPS) == 27_027_027_027_027
+    assert price_at(1, MAX_PERCENT_BPS) == 27
+    assert price_at(1, 1) == 1
     with pytest.raises(ValueError, match="MAX_INDEX_LEVEL"):
         price_at(MAX_INDEX_LEVEL + 1, 4_000)
     with pytest.raises(ValueError, match="MAX_PERCENT_BPS"):

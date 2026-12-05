@@ -15,7 +15,8 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from trusted_router.spare_market.clearing import Ask, Bid, Clearing, Fill, clear
-from trusted_router.spare_market.pricing import usage_cost_microdollars
+from trusted_router.spare_market.lifecycle import MAX_OFFER_CONCURRENCY, MAX_ORDER_REQUESTS
+from trusted_router.spare_market.pricing import MAX_PRICE, usage_cost_microdollars
 
 BUYERS = ("w1", "w2", "w3", "w4")
 SELLERS = ("p1", "p2")
@@ -184,15 +185,29 @@ def test_the_earlier_offer_is_used_first_at_the_same_price() -> None:
 
 def test_a_complete_tie_goes_by_id_whichever_way_the_book_is_read() -> None:
     """Same price, deadline and arrival on the bids; same price and arrival on
-    the offers. One slot is wanted and two are offered."""
-    bids = [bid("a", "w1", 50, sequence=7), bid("z", "w2", 50, sequence=7)]
-    asks = [ask("m", "p1", 30, sequence=3), ask("n", "p2", 30, sequence=3)]
+    the offers. One slot is wanted and two are offered. The ids and the
+    owners sort in opposite orders, so it is the id that decides."""
+    bids = [bid("a", "w2", 50, sequence=7), bid("z", "w1", 50, sequence=7)]
+    asks = [ask("m", "p2", 30, sequence=3), ask("n", "p1", 30, sequence=3)]
 
     one_slot = [clear(book, asks[:1]) for book in (bids, bids[::-1])]
     one_bid = [clear(bids[:1], book) for book in (asks, asks[::-1])]
 
     assert [result.fills for result in one_slot] == [(Fill("a", "m", 1),)] * 2
     assert [result.fills for result in one_bid] == [(Fill("a", "m", 1),)] * 2
+
+
+def test_the_records_of_a_round_are_never_changed_in_place() -> None:
+    """A book is read and a result returned; neither is edited afterwards.
+    The records have no per-instance dictionary, so a book of a hundred
+    thousand bids stays small."""
+    result = clear([bid("o1", "w1", 30)], [ask("a1", "p1", 20)])
+
+    for record in (bid("o1", "w1", 30), ask("a1", "p1", 20), result.fills[0], result):
+        field = dataclasses.fields(record)[0].name
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            setattr(record, field, getattr(record, field))
+        assert not hasattr(record, "__dict__")
 
 
 def test_the_operators_own_capacity_is_used_last_at_its_price() -> None:
@@ -251,6 +266,27 @@ def test_a_blocked_order_is_reported_even_when_nothing_trades() -> None:
 def test_a_malformed_book_is_refused(bids: list[Bid], asks: list[Ask], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         clear(bids, asks)
+
+
+def test_a_book_built_inside_the_bounds_clears_to_a_round_the_tables_can_store() -> None:
+    """clear() bounds nothing itself. A bid's limit is at most MAX_PRICE and
+    the price is never above a bid it fills; quantities are an order's open
+    work and an offer's free capacity, so no fill passes either bound. An
+    offer whose peg resolved above MAX_PRICE meets no bid."""
+    result = clear(
+        [
+            bid("o1", "w1", MAX_PRICE, MAX_ORDER_REQUESTS),
+            bid("o2", "w2", MAX_PRICE - 1, MAX_ORDER_REQUESTS),
+        ],
+        [
+            ask("a1", "p1", MAX_PRICE, MAX_OFFER_CONCURRENCY),
+            ask("a2", "p2", MAX_PRICE + 1, MAX_OFFER_CONCURRENCY),
+        ],
+    )
+
+    assert result.price == MAX_PRICE
+    assert result.fills == (Fill("o1", "a1", min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)),)
+    assert (result.demand_at_price, result.supply_at_price) == (MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)
 
 
 # --- Properties --------------------------------------------------------------

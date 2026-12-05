@@ -22,16 +22,23 @@ splitting the same work can therefore differ by up to half a microdollar for
 every grant in either, and nothing else about a charge depends on how a round
 split it.
 
-Bounds keep everything that is stored inside its column, and the schema
-repeats them. A price that is charged, held against or used as a ceiling is
-at most MAX_PRICE. An order has at most MAX_ORDER_REQUESTS requests, which
-together carry at most MAX_WEIGHTED_TOKENS in the worst case, so any grant,
-which is some of one order's requests, can be charged. An order's hold is at
-most MAX_HOLD_MICRODOLLARS. The index level is at most MAX_INDEX_LEVEL and a
-peg at most MAX_PERCENT_BPS. A peg can still resolve above MAX_PRICE: it is
+This module and lifecycle.py check the bounds below, and the schema repeats
+each on the column that stores it. A price that is charged, held against or
+used as a ceiling is at most MAX_PRICE. An order has at most
+MAX_ORDER_REQUESTS requests, which together carry at most
+MAX_WEIGHTED_TOKENS in the worst case, so any grant, which is some of one
+order's requests, can be charged. An order's hold is at most
+MAX_HOLD_MICRODOLLARS. The index level is at most MAX_INDEX_LEVEL and a peg
+at most MAX_PERCENT_BPS. A peg can still resolve above MAX_PRICE: it is
 refused where it would become a ceiling, and an offer priced above MAX_PRICE
 can meet no bid. ``percent_of_index_bps`` is for display and has no upper
 bound.
+
+clearing.py checks none of this: it takes any integers. A round fits the
+tables because of what its book is built from. A bid's limit is at most its
+ceiling and the round's price is never above a bid it fills; a bid's
+quantity is an order's open work and an offer's is its free capacity
+(lifecycle.free_capacity), so no fill passes either bound.
 """
 
 from __future__ import annotations
