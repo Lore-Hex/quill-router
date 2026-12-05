@@ -6,6 +6,7 @@ import binascii
 import contextlib
 import hashlib
 import json
+import logging
 import random
 import re
 import secrets
@@ -39,6 +40,7 @@ from trusted_router.provider_error_detail import (
 )
 from trusted_router.provider_reliability import (
     PROVIDER_FUNDING_ERROR_TYPE,
+    ModelDeadlines,
     is_provider_funding_failure,
     model_deadlines,
 )
@@ -56,6 +58,8 @@ from trusted_router.synthetic.inference_sdk import (
     close_inference_sdk,
 )
 from trusted_router.types import UsageType
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_SYNTHETIC_BILLING_CONCURRENCY = 2
 IMAGE_GENERATION_MODEL = "google/gemini-3.1-flash-image-preview"
@@ -2539,39 +2543,235 @@ async def provider_rotation_probe(
     provider: str,
     model: str,
     default_timeout_seconds: float = 20.0,
+    clock: Callable[[], float] = time.perf_counter,
 ) -> ProviderBenchmarkSample:
     """Stream a tiny request to one provider+model and measure TTFB (first
     byte) and TTFT (first content token). Pins `provider.only` so the sample is
     attributed to the intended upstream; records the actually-served
     provider/model from the provenance headers when present. Output caps stay
     small, with a higher cap only for reasoning-heavy models that otherwise
-    consume the whole budget before emitting visible content. We never assert
+    consume the whole budget before emitting visible content. A request whose
+    cap still runs out before any visible token is retried once at a 2048 cap,
+    inside the same completion deadline. We never assert
     the content — we measure token *flow*, not text."""
     url = _api_url(target.api_base_url, "/chat/completions")
+    max_tokens = _rotation_max_tokens(provider, model)
     body = {
         "model": model,
         "messages": [{"role": "user", "content": _rotation_prompt(provider, model)}],
-        "max_tokens": _rotation_max_tokens(provider, model),
+        "max_tokens": max_tokens,
         "stream": True,
         "provider": {"only": [provider]},
         "metadata": {"trustedrouter_synthetic": "true"},
     }
     body.update(_rotation_sampling_parameters(provider, model))
-    started = time.perf_counter()
-    served_provider = provider
-    served_model = model
     deadline = model_deadlines(
         model,
         provider=provider,
         default_first_token_seconds=default_timeout_seconds,
     )
+    # One absolute completion deadline bounds the whole probe, a retry included.
     completion_deadline = asyncio.get_running_loop().time() + deadline.completion_seconds
+    attempt = await _rotation_stream_attempt(
+        client,
+        url,
+        body,
+        api_key=api_key,
+        deadline=deadline,
+        completion_deadline=completion_deadline,
+        monitor_region=monitor_region,
+        provider=provider,
+        model=model,
+        clock=clock,
+    )
+    # A first attempt that spent its whole name-rule budget before any visible
+    # token is retried once at the escalated cap, so the next reasoning model
+    # _rotation_max_tokens misses does not raise a configured-route alert
+    # (Sentry QUILL-ROUTER-MV, GY, GX). The retry shares the first attempt's
+    # completion deadline, so a probe still takes at most completion_seconds;
+    # its first-token deadline is first_token_seconds or the time left,
+    # whichever is shorter. With less than half of first_token_seconds left,
+    # the retry would mostly measure its own deadline rather than the route,
+    # so it is skipped and the first attempt's probe_config_error stands.
+    escalated_from: int | None = None
+    if (
+        isinstance(attempt, _RotationStream)
+        and _rotation_budget_exhausted(attempt.observation)
+        and max_tokens < _ROTATION_ESCALATED_MAX_TOKENS
+    ):
+        first_max_tokens = max_tokens
+        remaining_seconds = completion_deadline - asyncio.get_running_loop().time()
+        if remaining_seconds < deadline.first_token_seconds / 2:
+            outcome = "skipped_deadline"
+        else:
+            escalated_from = max_tokens
+            max_tokens = _ROTATION_ESCALATED_MAX_TOKENS
+            body = {**body, "max_tokens": max_tokens}
+            attempt = await _rotation_stream_attempt(
+                client,
+                url,
+                body,
+                api_key=api_key,
+                deadline=deadline,
+                completion_deadline=completion_deadline,
+                monitor_region=monitor_region,
+                provider=provider,
+                model=model,
+                clock=clock,
+            )
+            outcome = _rotation_attempt_outcome(attempt)
+        # WARNING, not INFO: the GCP monitor CLI configures no logging, so only
+        # WARNING and above reach its stderr. Sentry's logging integration has
+        # event_level=None, so this never becomes a Sentry event. An escalation
+        # names a model _rotation_max_tokens should cover.
+        logger.warning(
+            "synthetic rotation probe budget escalation: provider=%s model=%s "
+            "max_tokens=%d->%d outcome=%s",
+            provider,
+            model,
+            first_max_tokens,
+            _ROTATION_ESCALATED_MAX_TOKENS,
+            outcome,
+        )
+    if isinstance(attempt, _RotationTimeout):
+        if escalated_from is None:
+            return attempt.sample
+        # The first attempt already showed the provider generating tokens. A
+        # retry that runs out of the shared deadline is our budget, not an
+        # outage, so it must not count against uptime or feed a route hold.
+        return _rotation_error_sample(
+            attempt.sample.provider,
+            attempt.sample.model,
+            region=monitor_region,
+            elapsed_ms=attempt.elapsed_ms,
+            error_status=None,
+            error_type="probe_config_error",
+            error_message=f"probe_budget_escalation_timeout max_tokens={max_tokens}",
+        )
+    if isinstance(attempt, ProviderBenchmarkSample):
+        return attempt
+    observation = attempt.observation
+    served_provider = attempt.served_provider
+    served_model = attempt.served_model
+    if observation.first_token_milliseconds is None:
+        error_type = "probe_config_error"
+        error_message: str | None
+        if observation.finish_reason == "length":
+            error_message = f"probe_budget_exhausted max_tokens={max_tokens}"
+        elif escalated_from is not None:
+            # Same reasoning as a retry timeout: the first attempt was
+            # generating, so an empty retry is not a provider failure.
+            error_message = f"probe_budget_escalation_empty max_tokens={max_tokens}"
+        else:
+            error_type = "empty_stream"
+            error_message = None
+        return _rotation_error_sample(
+            served_provider,
+            served_model,
+            region=monitor_region,
+            elapsed_ms=observation.elapsed_milliseconds,
+            error_status=None,
+            error_type=error_type,
+            error_message=error_message,
+        )
+    return ProviderBenchmarkSample(
+        id=f"bench-{uuid.uuid4().hex}",
+        model=served_model,
+        provider=served_provider,
+        provider_name=_provider_display_name(served_provider),
+        status="success",
+        usage_type=UsageType.CREDITS,
+        streamed=True,
+        elapsed_milliseconds=observation.elapsed_milliseconds,
+        first_token_milliseconds=observation.first_token_milliseconds,
+        ttfb_milliseconds=observation.ttfb_milliseconds,
+        finish_reason=observation.finish_reason or "stop",
+        # A success that needed the retry says so, so stored samples can count
+        # escalations per route. Every reader classifies a sample by its
+        # status first, so this never reads as a failure.
+        error_message=(
+            None
+            if escalated_from is None
+            else f"probe_budget_escalated max_tokens={escalated_from}->{max_tokens}"
+        ),
+        region=monitor_region,
+        source="synthetic",
+    )
+
+
+# The output cap a configured-route probe escalates to, once, when its first
+# attempt finished with finish_reason=length before any visible token. Matches
+# the largest budget _rotation_max_tokens hands out.
+_ROTATION_ESCALATED_MAX_TOKENS = 2048
+
+
+@dataclass
+class _RotationStream:
+    """A configured-route request whose stream completed without an error."""
+
+    served_provider: str
+    served_model: str
+    observation: _StreamObservation
+
+
+@dataclass
+class _RotationTimeout:
+    """A configured-route request that ran out of time: its asyncio deadline
+    or an httpx timeout. ``sample`` is what a probe without a retry records."""
+
+    sample: ProviderBenchmarkSample
+    elapsed_ms: int
+
+
+def _rotation_budget_exhausted(observation: _StreamObservation) -> bool:
+    """The stream ended on its output cap before any visible token."""
+    return observation.first_token_milliseconds is None and observation.finish_reason == "length"
+
+
+def _rotation_attempt_outcome(
+    attempt: ProviderBenchmarkSample | _RotationStream | _RotationTimeout,
+) -> str:
+    if isinstance(attempt, _RotationTimeout):
+        return "timeout"
+    if isinstance(attempt, ProviderBenchmarkSample):
+        return attempt.error_type or "error"
+    if _rotation_budget_exhausted(attempt.observation):
+        return "probe_budget_exhausted"
+    if attempt.observation.first_token_milliseconds is None:
+        return "empty_stream"
+    return "success"
+
+
+async def _rotation_stream_attempt(
+    client: httpx.AsyncClient,
+    url: str,
+    body: dict[str, Any],
+    *,
+    api_key: str,
+    deadline: ModelDeadlines,
+    completion_deadline: float,
+    monitor_region: str,
+    provider: str,
+    model: str,
+    clock: Callable[[], float],
+) -> ProviderBenchmarkSample | _RotationStream | _RotationTimeout:
+    """Send one configured-route request before the probe's completion deadline.
+
+    Returns a timeout for an asyncio deadline or an httpx timeout, the error
+    sample for an HTTP error, an SSE error frame or a transport failure, and
+    otherwise the stream observation, timed from this attempt's start."""
+    started = clock()
+    served_provider = provider
+    served_model = model
     try:
         # Heartbeats cannot extend the first-token deadline. Actual token flow
         # switches once to the absolute completion deadline, never a rolling
         # budget that a trickling provider could keep alive indefinitely.
         async with asyncio.timeout(
-            min(deadline.first_token_seconds, deadline.completion_seconds)
+            min(
+                deadline.first_token_seconds,
+                completion_deadline - asyncio.get_running_loop().time(),
+            )
         ) as request_deadline:
             async with client.stream(
                 "POST",
@@ -2589,7 +2789,7 @@ async def provider_rotation_probe(
                         served_provider,
                         served_model,
                         region=monitor_region,
-                        elapsed_ms=_elapsed_ms(started),
+                        elapsed_ms=_elapsed_ms_with_clock(started, clock),
                         error_status=error_status,
                         error_type=_provider_funding_error_type(
                             error_type, error_status, message, _response_error_object(response),
@@ -2602,6 +2802,7 @@ async def provider_rotation_probe(
                     # _observe_provider_stream reads only aiter_bytes, which the tap has.
                     cast(httpx.Response, tap),
                     started=started,
+                    clock=clock,
                     on_first_token=lambda: request_deadline.reschedule(completion_deadline),
                 )
                 if observation.stream_error is not None:
@@ -2616,48 +2817,31 @@ async def provider_rotation_probe(
                         error_message=message,
                         error_detail=detail_from_error(None, response.headers),
                     )
-    except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+    except (TimeoutError, httpx.TimeoutException) as exc:
+        elapsed_ms = _elapsed_ms_with_clock(started, clock)
+        return _RotationTimeout(
+            _rotation_error_sample(
+                served_provider,
+                served_model,
+                region=monitor_region,
+                elapsed_ms=elapsed_ms,
+                error_status=None,
+                error_type=exc.__class__.__name__,
+                error_message=str(exc),
+            ),
+            elapsed_ms,
+        )
+    except (httpx.HTTPError, ValueError) as exc:
         return _rotation_error_sample(
             served_provider,
             served_model,
             region=monitor_region,
-            elapsed_ms=_elapsed_ms(started),
+            elapsed_ms=_elapsed_ms_with_clock(started, clock),
             error_status=None,
             error_type=exc.__class__.__name__,
             error_message=str(exc),
         )
-    if observation.first_token_milliseconds is None:
-        error_type = (
-            "probe_config_error" if observation.finish_reason == "length" else "empty_stream"
-        )
-        return _rotation_error_sample(
-            served_provider,
-            served_model,
-            region=monitor_region,
-            elapsed_ms=observation.elapsed_milliseconds,
-            error_status=None,
-            error_type=error_type,
-            error_message=(
-                f"probe_budget_exhausted max_tokens={body['max_tokens']}"
-                if observation.finish_reason == "length"
-                else None
-            ),
-        )
-    return ProviderBenchmarkSample(
-        id=f"bench-{uuid.uuid4().hex}",
-        model=served_model,
-        provider=served_provider,
-        provider_name=_provider_display_name(served_provider),
-        status="success",
-        usage_type=UsageType.CREDITS,
-        streamed=True,
-        elapsed_milliseconds=observation.elapsed_milliseconds,
-        first_token_milliseconds=observation.first_token_milliseconds,
-        ttfb_milliseconds=observation.ttfb_milliseconds,
-        finish_reason=observation.finish_reason or "stop",
-        region=monitor_region,
-        source="synthetic",
-    )
+    return _RotationStream(served_provider, served_model, observation)
 
 
 _THROUGHPUT_PROMPT = (
@@ -2843,15 +3027,22 @@ def _rotation_max_tokens(provider: str, model: str) -> int:
     model_l = model.lower()
     if "/o1" in model_l or "/o3" in model_l or "/o4" in model_l or "/gpt-5" in model_l:
         return 512
-    gemini = re.search(r"(?:^|/)gemini-(\d+)(?:\.(\d+))?(?:-|$)", model_l)
-    if gemini and (int(gemini.group(1)), int(gemini.group(2) or 0)) >= (2, 5):
-        # Every Gemini release since 2.5 thinks before visible content; hidden
-        # thinking consumes the budget but is absent from usage, so 16 yields
-        # empty_stream or finish_reason=length. Live verification on
-        # 2026-07-19 showed 2048 works; keep generous headroom. Match by
-        # version, not by a list of releases: a list silently left Gemini 4
-        # (thinking cannot be disabled on AI Studio) at 16 tokens.
-        return 2048
+    if re.search(r"(?:^|/)gemini(?:-|$)", model_l):
+        gemini = re.search(r"(?:^|/)gemini-(\d+)(?:\.(\d+))?(?:-|$)", model_l)
+        if gemini is None or (int(gemini.group(1)), int(gemini.group(2) or 0)) >= (2, 5):
+            # Every Gemini release since 2.5 thinks before visible content;
+            # hidden thinking consumes the budget but is absent from usage, so
+            # 16 yields empty_stream or finish_reason=length. Live verification
+            # on 2026-07-19 showed 2048 works; keep generous headroom.
+            # Only an explicit release version right after "gemini-" below 2.5
+            # (gemini-2.0-flash, gemini-1.5-pro) keeps the small budget. Names
+            # without one are thinking models too: a release list left Gemini 4
+            # (thinking cannot be disabled on AI Studio) at 16 (Sentry
+            # QUILL-ROUTER-GY/GX), and requiring a version left
+            # gemini-robotics-er-2-preview and the -latest aliases there
+            # (QUILL-ROUTER-MV). The cap is free for a model that does not
+            # think: the probe asks for a one-word answer.
+            return 2048
     # Publisher/model capability is independent of the hosting provider.
     # These families exhausted 16 tokens with finish_reason=length in real
     # probes. One shared bounded budget avoids host-by-host special cases.
