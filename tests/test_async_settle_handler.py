@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 
+from tests.drain_pass_clock import injected_pass_time
 from tests.fakes.spanner import _FakeTransaction, make_fake_store
 from tests.test_async_settle_ticket import runtime, settings
 from tests.test_billing_snapshot import CASES
@@ -39,27 +40,6 @@ from trusted_router.storage_gcp_async_settle import ReservationNotOpen, enqueue
 ROOT = Path(__file__).parent / 'fixtures/async_settlement'
 WIRE = json.loads((ROOT / 'request_v1.json').read_text())
 NOW = 1791244801
-_REAL_MONOTONIC = time.monotonic
-
-
-class _PassClock:
-    """One drain pass's budget, spent only by time a test injects.
-
-    In production a pass whose budget runs out leaves its due rows to the
-    worker's next pass. These tests assert on a single pass, so runner load
-    must not spend its budget: on main's CI run 47524385283 a stalled shard
-    worker spent the 2 s before the pass reached the due row, and the pass
-    returned no outcomes. As with the handler's pin in conftest, a test that
-    patches time.monotonic still drives the pass, because the patched function
-    wins over the fixed instant.
-    """
-
-    def monotonic(self):
-        current = time.monotonic
-        return 0.0 if current is _REAL_MONOTONIC else current()
-
-    def __getattr__(self, name):
-        return getattr(time, name)
 
 
 def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
@@ -69,8 +49,11 @@ def _drain_async(*, limit=10, start_shard=0, concurrency=4, budget=2):
         settle_outbox_poll_interval_seconds=1, settle_outbox_pass_budget_seconds=budget,
         settle_outbox_lease_seconds=30, settle_outbox_worker_concurrency=concurrency,
         settle_outbox_claim_batch=4, settle_outbox_health_publish_interval_seconds=1)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(settle_outbox_worker, 'time', _PassClock())
+    # Callers assert on this one pass, so only injected time may spend its
+    # budget: on main's CI run 47524385283 a stalled shard worker spent the 2 s
+    # before the pass reached the due row. Nothing inside the block patches the
+    # worker clock, so a MonkeyPatch of its own can hold the pin's record.
+    with injected_pass_time(pytest.MonkeyPatch()):
         return drain_pass(limit, start_shard=start_shard, settings=cfg)
 
 
