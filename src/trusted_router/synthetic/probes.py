@@ -2622,9 +2622,10 @@ async def provider_rotation_probe(
             outcome = _rotation_attempt_outcome(attempt)
         # WARNING, not INFO: the GCP monitor CLI configures no logging, so only
         # WARNING and above reach its stderr. Sentry's logging integration has
-        # event_level=None, so this never becomes a Sentry event. It does reach
-        # Sentry Logs on the FastAPI planes that run the rotation pass in
-        # process (AWS EU and Azure), where sentry_logs_level=WARNING. An
+        # event_level=None, so this never becomes a Sentry event. It reaches
+        # Sentry Logs (sentry_logs_level=WARNING) only on a plane that
+        # initializes Sentry (TR_SENTRY_DSN set); the AWS EU and Azure
+        # observers that run this pass in process set none today. An
         # escalation names a model _rotation_max_tokens should cover.
         logger.warning(
             "synthetic rotation probe budget escalation: provider=%s model=%s "
