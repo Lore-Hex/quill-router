@@ -16,7 +16,8 @@ Each region also has a dark test listener (step 4, "Test listeners"), so the
 gates can test a region on the balancer's path before it takes balancer
 traffic.
 Four of the items step 3 left unverified were done in production on
-2026-12-04, and three are open (step 3, "Not verified").
+2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
+2026-12-05; two are open (step 3, "Not verified").
 
 ## Why
 
@@ -399,8 +400,8 @@ keeps the marker and the rule together.
 An apply that races a drain cannot silently undo it: with the rule it plans
 no backend change, and an update of another field carries the fingerprint of
 the state it read, so it fails if the rollout changed capacity in between.
-The second half is inferred from the provider's source and the API's
-documentation, not observed.
+Both halves were seen on 2026-12-05 on a throwaway backend service ("Not
+verified", below).
 
 Two applies get round the rule, and both are made by hand. An apply of
 `infra/` from a checkout older than this change knows neither the rule nor
@@ -468,7 +469,7 @@ are untouched. Step 5 has the analysis.
 
 Nothing in step 3 was run against production when it was built. Step 4
 needs each of these measured or seen. Four were done on 2026-12-04, with the
-setting `off`; three are open (the last three).
+setting `off`, and the stale fingerprint on 2026-12-05; two are open.
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's
@@ -517,8 +518,57 @@ setting `off`; three are open (the last three).
   the balancer, which first happens under `mixed`, and before `only`.
 - Open: that `get-health` and the backend service read the way the
   reconciler's account sees them in production.
-- Open: the update of a backend's capacity failing on a stale fingerprint,
-  and Terraform's doing the same.
+- **Seen: a capacity update with a stale fingerprint fails, and so does
+  Terraform's.** Tested on 2026-12-05 on a throwaway backend service in the
+  same project, shaped like this one (global, EXTERNAL_MANAGED, TCP,
+  UTILIZATION 0.8, draining 0, logging off, the backend set ignored), with
+  two empty instance groups as backends and no proxy or listener in front,
+  created and destroyed with Terraform from local state. An update that
+  leaves no backend above capacity 0 is refused with 400 ("None of the
+  backends have a valid capacity"), so here a drain of the last region still
+  above 0 would fail, and the drain flag with it.
+  - The same fingerprint used twice: the first update (one backend to
+    capacity 0) succeeded; the second, sent with the same fingerprint, was
+    refused with 412 `conditionNotMet` ("Invalid fingerprint."), and the
+    capacity was unchanged. A third update with the fresh fingerprint
+    succeeded, so the refusal was the fingerprint's.
+  - A saved Terraform plan applied after a drain also fails with 412. The
+    plan (provider 7.46.1) changed only the description and carried the
+    fingerprint it had read; a drain went in between; the apply was refused
+    with 412 `conditionNotMet`, and the drained backend stayed at 0.
+  - A PATCH without a fingerprint is accepted, so the protection holds only
+    for callers that send one.
+  - The fingerprint is a hash of the contents: once the contents return to
+    an earlier state, that state's fingerprint is accepted again. A write
+    made against identical contents changes nothing, so this costs nothing.
+
+  **Every capacity write of the gateway tooling sends one.** Read in
+  quill-cloud-proxy at main a577e1c7. There is one write:
+  `gcloud compute backend-services update-backend ... --capacity-scaler` in
+  `set_capacity`, `tools/gcp_gateway_balancer.py:667`. Its callers are
+  `tools/reconcile-enclave-dns.py:1084` (a drain sets 0), `:1165` (a clear
+  restores 1) and `:2316` (a change of the setting, from
+  `set-gateway-balancer-mode.yml`). The drain tooling
+  (`deploy-enclave-gcp.yml`, `relieve-mig-stockout.yml`, `deploy-gcp-mig.sh`,
+  `roll-secondary-region.sh`, `recover-gcp-region.sh`,
+  `cleanup-enclave-rollout-drains.sh`) reaches it only through
+  `--set-drain-region` and `--clear-drain-region`. Nothing else in `tools/`
+  or `.github/` writes a backend service. gcloud's `update-backend` reads the
+  backend service, copies it, changes the one backend and sends the whole
+  resource back with its Update request, the fingerprint of that read
+  included (Google Cloud SDK 591.0.0,
+  `lib/surface/compute/backend_services/update_backend.py`, `Run` and
+  `_Modify`). So a writer that gets in between that read and the write makes
+  the write fail, and `set_capacity` retries from a fresh read, three
+  attempts in all. Two limits. The fingerprint is gcloud's own read, taken
+  just before the write, not the tooling's earlier one: what the tooling
+  decided from its earlier read (whether the region is drained again before
+  a clear) rests on its own second read, as step 3 has it, not on the
+  fingerprint. And a write that sends none is not protected: an operator's
+  own REST call, or any future tool that patches without one. gcloud's
+  Update was read from its source, not replayed with a stale fingerprint;
+  that such a request is refused is what the API documents and what the
+  PATCH and Terraform tests showed.
 
 ## Step 4: cutover
 
@@ -577,9 +627,9 @@ Before `mixed`, also:
 - The list under "Not verified" in step 3 is measured or seen. Four of its
   items were done on 2026-12-04: the settle time (by hand, on one backend,
   sampling handshakes with that region's own server name), the capacity
-  readback, attestation for every derived name, and the page. Open:
-  `get-health` and the backend service as the reconciler's account reads
-  them, and the stale fingerprint. The renewal can only be watched once a
+  readback, attestation for every derived name, and the page; the stale
+  fingerprint on 2026-12-05. Open: `get-health` and the backend service as
+  the reconciler's account reads them. The renewal can only be watched once a
   name resolves to the balancer, so it is owed under `mixed` (below). The standing
   probe has reported no finding since 2026-12-02, in the one to three runs
   a day that GitHub actually makes of the five-minute schedule.
