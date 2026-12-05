@@ -4,14 +4,16 @@ Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
 proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
-#3110. The reconciler's setting is `off`: no name points at the balancer, and
-nothing a client sees has changed. Steps 4 and 5 are planned here and not
-built; each section lists what has to be true first. Of step 4's
-prerequisites, this repository's two are done in the change that carries
-this revision: the receipt-key collector enumerates the VMs without the
-canonical name, and the backend service keeps no connection log. Four of the
-items step 3 left unverified were done in production on 2026-12-04, and three
-are open (step 3, "Not verified").
+#3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
+name and its mirrors list the balancer beside the attested instances, and
+the confidential and trusted names still list only instances, because
+attestation through the balancer does not yet pass for them. `only` stays
+refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+the three conditions its section lists held. Of step 4's prerequisites, this
+repository's two are done: the receipt-key collector enumerates the VMs
+without the canonical name, and the backend service keeps no connection log.
+Four of the items step 3 left unverified were done in production on
+2026-12-04, and three are open (step 3, "Not verified").
 
 ## Why
 
@@ -451,8 +453,8 @@ promoted, recovered or cleaned up; the deploy script never resizes an
 autoscaled group, and sizes the surge so that a grown group still rolls in
 two holds per zone; the stockout workflow detaches the autoscaler first, and
 its tool refuses a group that still has one. On a group with no autoscaler,
-which is all of them, each of these is one read and the same commands as
-before, in the same order.
+which was all of them before step 5, each of these is one read and the same
+commands as before, in the same order.
 
 ### Not built: draining
 
@@ -643,29 +645,136 @@ is a reviewed change:
 
 ## Step 5: autoscaling
 
-One autoscaler per group, in Terraform: 2 to 8 VMs, 60% CPU, a 480 s
-initialization period, at most one VM removed per 10 minutes. Scale-out only
-until `only`; then scale-in too, since the balancer drains a VM before the
-group deletes it (10 minutes, then the workload's own 90 s). TDX VMs cannot be
-reserved, so a scale-out can meet a zone with none to give; the balancer
-overflows to other regions meanwhile.
+Built in `infra/gateway_autoscalers.tf`, pinned by
+`tests/test_gateway_autoscalers_terraform.py`. A merge to main applies this
+root, and an autoscaler acts as soon as it exists, so the change is not
+merged until all three of these hold:
 
-What has to be settled first:
+1. The gateway release with a readiness endpoint has rolled every region.
+2. The balancer's health check (`google_compute_health_check.gateway`) uses
+   that endpoint.
+3. The reconciler leaves out instances a group is deleting.
 
-- **Draining.** Below.
-- **Who owns an autoscaler's mode.** The tooling does, since step 3: it
-  suspends for a roll and resumes to scale-out only, or to on when the
-  setting is `only`. Terraform must then ignore the mode
-  (`autoscaling_policy[0].mode`; a list, so that can be written).
-- **Scale-in and the per-region names.** A VM the group is deleting is still
-  listed by its region's name until a pass drops it. The reconciler has to
-  leave out instances a group is deleting.
-- **Scale-out and the pass.** The second prerequisite of step 4: every
-  scale-out adds a VM that answers liveness before it can attest, and each
-  would withdraw the balancer for minutes. Built: the balancer checks
-  `/ready`, and the pass judges only HEALTHY instances (step 4).
-- **The stockout tool detaches the autoscaler.** Terraform recreates it on
-  its next apply; the run says so.
+The first two are the first way out of step 4's second prerequisite: the
+health check then passes only once a VM can attest, so a VM a scale-out adds
+takes no balancer connection before it can, and the pass judges only
+HEALTHY instances (step 4), so such a VM does not withdraw the balancer
+while it starts either. The third is for scale-in: a VM
+the group is deleting is otherwise still listed by its region's name until a
+pass drops it.
+
+What is built. One `google_compute_region_autoscaler` per entry of
+`local.gateway_groups` (`infra/gateway_lb.tf`), so the four groups
+(us-central1, us-east4, europe-west4, us-west1), each named after its group
+and targeting the group's manager. The policy: 2 to 8 VMs, 60% CPU, a 480 s
+initialization period, created in scale-out only, and at most one VM removed
+in any 10 minutes, which does nothing until the mode is on. The CPU target is
+below the backends' balancing limit (80%), so a region grows before the
+balancer spills its new connections to another region. Two is each group's
+size before the change, so creating the autoscalers resizes nothing. TDX VMs
+cannot be reserved, so a scale-out can meet a zone with none to give; the
+balancer overflows to other regions meanwhile.
+
+**Who owns the mode.** The tooling, since step 3
+(`tools/gcp-mig-autoscaler.sh` in the gateway repository): it suspends an
+autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT`, or to `ON`
+when the setting is `only`. Terraform ignores `autoscaling_policy[0].mode`
+and nothing else. It writes the mode only when it creates an autoscaler, and
+then it writes `ONLY_SCALE_OUT`: no autoscaler Terraform creates starts in
+`ON`.
+
+**What the tooling expects, and what it does not.** The tooling finds an
+autoscaler through the group: the group's own record embeds the autoscaler
+attached to it, and `update-autoscaling` and `stop-autoscaling` take the
+group's name. It reads no autoscaler name or description and needs no
+marker, so nothing here is something Terraform cannot express. The names
+follow gcloud's convention all the same. The project is the one the tooling
+defaults to.
+
+**The stockout tool detaches the autoscaler.** The next apply of this root
+creates it again, in `ONLY_SCALE_OUT`. Applies run when a change to `infra/`
+or to `sites/token-exchange/markets.json` is merged to main, or when someone
+dispatches the workflow, so that may be days later; until then the group has
+a fixed size, as every group did before this step.
+
+**Never during a gateway rollout.** Two kinds of apply must not run while a
+GCP gateway rollout runs:
+
+- An apply that creates an autoscaler: the merge of this change, or the first
+  apply after a stockout run. A rollout reads whether a group is autoscaled
+  when it starts. An autoscaler created after the rollout's suspend step is
+  not suspended for that roll, and can add a VM mid-roll that the region's
+  gates never see.
+- An apply that changes the policy. The update sends the whole policy, the
+  mode as Terraform last read it included, so a mode the tooling changed
+  between the plan and the apply is put back. This is inferred from how the
+  provider updates the resource, not observed.
+
+CI's apply enforces this. `scripts/deploy/check_gateway_autoscaler_plan.py`
+runs in `infra-apply.yml` on the saved plan, after the deletion guard and
+just before `terraform apply`. If the plan creates, updates or deletes any
+`google_compute_region_autoscaler`, it refuses the apply while either of
+these shows a rollout:
+
+- The deploy journal
+  (`gs://tr-deploy-mutex-quill-cloud-proxy/locks/trusted-router-production.json`)
+  holds a lease on the gcp gateway lane, active or blocked. It is read the
+  way a gateway gate reads it (`cloud_rollout.py lanes`), so a lease that
+  names no component counts as the gateway's. A control-plane lease does
+  not count: it touches no gateway group.
+- A run of `deploy-enclave-gcp.yml` or `relieve-mig-stockout.yml` in the
+  gateway repository is queued, waiting or in progress. A rollout takes its
+  lease only after its build, and the stockout workflow takes none, so the
+  lease alone would miss both.
+
+Each read of the journal and of the runs is tried three times, a second
+and then three seconds apart, so one transient error does not refuse the
+apply. It fails closed: if it still cannot read the journal, the repository
+or a workflow's runs, it refuses. A plan that changes no autoscaler passes
+without reading anything, so the guard is no new way for an unrelated apply
+to fail. A refusal stops the whole apply, not just the autoscaler. An apply
+that runs during a rollout therefore applies nothing while its plan still
+changes an autoscaler (after a stockout run, every plan does until one
+applies). Dispatch the workflow (operation `terraform`) again once the
+rollout has finished.
+
+**It is a timing margin, not a lock.** Nothing stops a rollout that starts
+after the runs are listed. The fast case is a re-run
+(`gh run rerun --failed`, which is how most deploy attempts run). It skips
+the build: the lease is taken about 30 s after the run starts, and the
+first suspend comes about 140 s after it starts. The guard reads the journal
+last, after the runs. So a re-run that started before that read either holds
+the lease, which refuses, or started less than about 30 s earlier. The
+autoscalers depend on no other resource, so the apply that follows changes
+them in its first batch, about 10 to 30 s in. That is at most about a minute
+after such a rollout started, against about 140 s before its first suspend,
+which then holds them as usual. Terraform walks ten resources at a time, so
+a plan with many other independent changes can delay them and shrink that
+margin. A stockout run that starts after the listing holds no lease. Its
+tool checks for an autoscaler before it resizes or deletes anything, so one
+created after the workflow's detach step makes it refuse at its next check.
+The robust option is for infra-apply to take the gcp gateway lease itself
+around an apply that changes an autoscaler. This change does not do that.
+
+What it cannot see at all:
+
+- a recovery or roll run by hand from an operator's machine;
+- an apply run locally, which this root's rule already forbids.
+
+Draining has no such guard (below).
+
+Removing a group from `local.gateway_groups` plans its autoscaler's
+deletion, which the apply's plan guard refuses, so that removal becomes an
+operator's plan, like the rest of it (step 1).
+
+**Still open after the merge:**
+
+- **Draining, before `ON`.** The tooling sets `ON` once the setting is
+  `only`, and scale-in is the first deletion with no drain before it. So
+  lifting the refusal of `only` (step 4) also waits for draining, below.
+- **A group stays grown.** In scale-out only, nothing shrinks a group: not
+  the autoscaler, and not the deploy script, which never resizes an
+  autoscaled group. A group that grows keeps its size until scale-in.
 
 ### Draining
 
@@ -734,6 +843,10 @@ computed when its roll begins. Nothing enforces that.
   in-place update, applied in 63 s, and read back disabled, and the next plan
   was empty. Turning connection logs on again, for an incident or a
   measurement, is a reviewed change to that file with the window it is for.
+- The autoscalers can grow each group from 2 VMs to 8, so the fleet from 8
+  to 32, and in scale-out only a grown group keeps its size (step 5). Each
+  region's quota for the machine type has to cover its ceiling, or a
+  scale-out stops at the quota.
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
 - A gateway that has attested once but is otherwise broken stays in the

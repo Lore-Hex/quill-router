@@ -105,6 +105,9 @@ jobs:
         env:
           NYTE_404_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[nyte-404-only]') }}
           WEBFONTS_ONLY: ${{ github.event_name == 'push' && contains(github.event.head_commit.message, '[webfonts-only]') }}
+          # Read only: the gateway repository's public workflow runs, for the
+          # autoscaler guard below.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
@@ -114,6 +117,10 @@ jobs:
           if [[ "$NYTE_404_ONLY" == true ]]; then
             terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
           fi
+          # No autoscaler change while a GCP gateway rollout runs
+          # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
+          # of the deploy journal is as close to the apply as it can be.
+          terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)
           terraform -chdir=src/infra apply tfplan
 
   release-coordinator:
