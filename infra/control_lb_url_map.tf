@@ -89,11 +89,6 @@ resource "google_compute_url_map" "control" {
     default_service = "projects/${local.gcp_project_id}/global/backendServices/trusted-router-public-backend"
 
     path_rule {
-      paths   = local.webfont_paths
-      service = local.webfont_link
-    }
-
-    path_rule {
       paths = [
         "/analytics/events", "/notify/texml", "/v1/health", "/v1/ready", "/v1/coverage/openrouter",
         "/v1/analytics/events", "/v1/embeddings/models", "/v1/rerank/models", "/images/models", "/images/models/*",
@@ -181,6 +176,13 @@ resource "google_compute_url_map" "control" {
         }
       }
     }
+
+    # Keep every existing path_rule at its state index; Terraform models these
+    # as a list even though the LB selects the most specific matching path.
+    path_rule {
+      paths   = local.webfont_paths
+      service = local.webfont_link
+    }
   }
 
   dynamic "path_matcher" {
@@ -188,14 +190,6 @@ resource "google_compute_url_map" "control" {
     content {
       name            = path_matcher.value.name
       default_service = path_matcher.value.redirect == null ? local.exchange_bucket : null
-
-      dynamic "path_rule" {
-        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
-        content {
-          paths   = local.webfont_paths
-          service = local.webfont_link
-        }
-      }
 
       # Use a matcher-level error policy, not the shared bucket's website fallback.
       dynamic "default_custom_error_response_policy" {
@@ -244,6 +238,14 @@ resource "google_compute_url_map" "control" {
               path_prefix_rewrite = "/${path_matcher.value.slug}/${path_rule.value.file}"
             }
           }
+        }
+      }
+
+      dynamic "path_rule" {
+        for_each = path_matcher.value.name == "exchange-new-york" ? [1] : []
+        content {
+          paths   = local.webfont_paths
+          service = local.webfont_link
         }
       }
     }
