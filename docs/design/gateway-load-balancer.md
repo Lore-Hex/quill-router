@@ -30,24 +30,27 @@ limits the fleet has outgrown:
   cannot hand new connections to a region with room.
 - **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
   could only scale out, for the first reason.
-- **No locality.** Each new connection picks one of the eight addresses at
-  random, so one client's requests land in a different region from one
-  connection to the next. Two things key on the region and miss when a
-  session hops. One is upstream implicit prompt caches: Google's implicit
-  cache for Gemini (google-ai-studio, where we cannot set a TTL or a cache
-  key) appears to be local to the region that calls it. The other is the
-  control plane's sticky routing: `routing_state.py` is held in each
-  process, and `routes/internal/gateway.py` keys a session by
-  `authorization.region`. A pilot on 2026-12-05 sent 5-turn Neon sessions
-  with a new connection per request: through the canonical name, 3 of 4
-  warm turns hit and 49% of input tokens were cached; through
-  `api-us-west1.quillrouter.com`, 4 of 4 and 73%, level with OpenRouter's
-  72%. That is one run per cell, so treat it as a lead, not a measurement
-  ("Before `only`", the locality check). A balancer in `UTILIZATION` mode
-  sends a client to its nearest region with room and spills only past
-  `max_utilization`, so under `only` a session stays in one region except
-  during overflow and drains. `mixed` does not give this: about one
-  connection in nine takes the balancer.
+- **No locality.** Each new connection picks one of the canonical addresses
+  at random, so one client's requests land in a different region from one
+  connection to the next. Two things key on where a request lands and can
+  miss when a session hops. One is upstream implicit prompt caches, such as
+  Google's for Gemini (google-ai-studio, where we cannot set a TTL or a
+  cache key), if they are local to the calling region or machine. The other
+  is the control plane's sticky routing: `routes/internal/gateway.py` keys a
+  session by `authorization.region`, so holding the region fixes that part
+  of the key. It does not fix `routing_state.py` being held per process. The
+  evidence for the cache part is mixed. In two small runs on 2026-12-05 (5-turn
+  Neon sessions, a new connection per request, one session per cell), the
+  first favoured one region (canonical name 3 of 4 warm turns hit, 49% of
+  input cached; `api-us-west1.quillrouter.com` 4 of 4, 73%). The second did
+  not (canonical 0 of 4 at a 5 s gap while staying in us-central1, then 4
+  of 4 at 60 s across a region change; us-west1 3 of 4 at both gaps). So
+  locality is a hypothesis to measure ("Before `only`", the locality
+  check), not a known cause. A balancer in `UTILIZATION` mode sends a
+  client to its nearest region with room and spills only past
+  `max_utilization`, so under `only` a session would stay in one region
+  except during overflow and drains. `mixed` does not give this: only a
+  small share of connections takes the balancer.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -660,24 +663,29 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
-- **Locality, measured.** "Why" counts locality as a benefit of `only`,
-  measured so far by one small pilot. Before `only` is set, and again after
-  it is set, check it. From one client, with a new connection per request,
-  send at least 20 sessions of 5 or more turns of `google/gemini-4-neon` on
-  a shared prefix of over 4,096 tokens, with gaps of 10 s and 60 s. Record
-  each response's gateway region and `usage.prompt_tokens_details.cached_tokens`.
-  Run the same sessions three ways: through the canonical name, through
-  one region's own name, and through the balancer's address (`--connect-ip`,
-  as in step 1; never logged or committed). The check passes when, through
-  the balancer, at least 95% of turns land in the session's first region
-  and the cached share is within 5 points of the one-region run. If the
-  region holds but the cached share does not, the cache is per VM, not per
-  region, and locality alone will not fix it. Write the result down here.
-  A run of this size costs under $2. Three limits stay true whatever the
-  result. The policy names (`api.confidential.*`, `api.trusted.*`) keep
-  instance addresses, so they get none of this. A drain or an overflow
-  still moves a session. And nearest-region routing is not data residency:
-  nothing here promises that an EU caller stays in the EU.
+- **Locality, measured.** "Why" lists locality as a possible benefit of
+  `only`. Measure it before relying on it. From one client, with a new
+  connection per request, run `google/gemini-4-neon` sessions of 5 or more
+  turns, at least 20 sessions per gap (10 s and 60 s) per arm. Give every
+  session its own prefix of over 4,096 tokens, so sessions and arms cannot
+  warm the cache for each other. Record each response's gateway region and
+  `usage.prompt_tokens_details.cached_tokens`. Before `only`, compare two
+  arms: the canonical name, and one region's own name. If the one-region
+  arm does not beat the canonical arm by a clear margin (at least 10
+  percentage points of cached share), region is not the cause and
+  locality is not a reason for `only`. If it does, check through the
+  balancer's address too (`--connect-ip`, as in step 1; never logged or
+  committed): at least 95% of turns should land in the session's first
+  region, with a cached share within 5 percentage points of the one-region
+  arm. After `only`, the canonical arm is the balancer arm; rerun it once.
+  A region that holds while caching does not points to something else:
+  the machine within the region, eviction, or the provider's best effort.
+  Write the result down here. A run of this size costs about $5 to $10.
+  Three limits stay true whatever the result. The policy names
+  (`api.confidential.*`, `api.trusted.*`) keep instance addresses, so they
+  get none of this. A drain or an overflow still moves a session. And
+  nearest-region routing is not data residency: nothing here promises that
+  an EU caller stays in the EU.
 
 ## Step 5: autoscaling
 
