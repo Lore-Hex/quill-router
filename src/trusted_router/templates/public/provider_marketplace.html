@@ -5,7 +5,7 @@
 {%- endmacro %}
 
 {% block hero %}
-{# The shared short page header (see _base.html), with this page's own sentence and buttons. #}
+{# The shared short page header (see _base.html), with this page's own sentence, one button and the provider sign-in line. #}
 {% set header_url = canonical_url|default(site_url, true) %}
 {% set provider_title = "List your models on TrustedRouter." %}
 <section class="public-hero marketing-hero page-header" data-title-size="{{ page_header_title_size(provider_title) }}" data-phone-title-size="{{ page_header_title_size(provider_title, true) }}">
@@ -14,11 +14,8 @@
     <p class="lead"><span class="lead-full">Every new provider needs at least one model served with confidential compute that TrustedRouter can independently verify end to end. Not set up yet? <a href="#confidential-onboarding">We can help you get there.</a></span><span class="lead-short">{{ page_header_short_line(header_url) }}</span></p>
     <div class="hero-actions provider-hero-actions">
       {{ provider_contact("Email provider operations", button=true) }}
-      <a class="btn" href="#integration-contract">View requirements</a>
-      <form action="/provider" method="get">
-        <button class="btn" type="submit">Provider sign in</button>
-      </form>
     </div>
+    <p class="hero-free-note">Already a provider? <a href="/provider">Provider sign in</a></p>
   </div>
 </section>
 {% endblock %}
@@ -322,7 +319,7 @@ API key: DO NOT INCLUDE</code></pre>
       <li><strong>Keep the report.</strong> Attach the redacted JSON artifact to your application so failures can be reproduced quickly.</li>
     </ul>
     <div class="hero-actions">
-      <a class="btn primary" href="https://github.com/Lore-Hex/trustedrouter-provider-check" target="_blank" rel="noopener noreferrer">Open the provider checker <span aria-hidden="true">&nearr;</span></a>
+      <a class="btn primary" href="https://github.com/Lore-Hex/trustedrouter-provider-check" target="_blank" rel="noopener noreferrer">Open the provider checker</a>
       <a class="btn" href="/docs/provider-conformance">Read the conformance guide</a>
     </div>
   </div>
