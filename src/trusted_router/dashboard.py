@@ -156,8 +156,8 @@ from trusted_router.public_price_tiers import public_token_price_tiers
 from trusted_router.routing_candidates import cheap_candidate_models
 from trusted_router.seo_catalog import seo_catalog_evidence
 from trusted_router.seo_meta import (
-    SEO_DESCRIPTION_MAX_LENGTH,
     SEO_TITLE_MAX_LENGTH,
+    fit_seo_description,
     provider_link_rel,
     seo_meta_description,
     seo_title,
@@ -3027,24 +3027,43 @@ def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
     return left_name, right_name
 
 
+# Accurate on every comparison page: the side-by-side table and the hero's
+# "Switch by changing the model name." Each stays within the 40-character slack.
+_COMPARISON_DESCRIPTION_TAILS = ("See them side by side below.", "Switch by changing the model name.")
+
+
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     pair = (left.id, right.id)
+    first, second = _comparison_heading_names(left, right)
     if pair not in _FEATURED_COMPARISON_PAIRS:
         compared = "price, speed, context, and privacy" if comparison.get("both_timed") else "price, context, and privacy"
         lead = str(comparison["summary"]).strip()
         # Too long: keep the first sentence, so the snippet is not cut off with "...".
-        if len(f"{lead} Compare {compared}.") > SEO_DESCRIPTION_MAX_LENGTH:
-            lead = lead.split(". ")[0].rstrip(".") + "."
-        description = f"{lead} Compare {compared}.".strip()
+        first_sentence = lead.split(". ")[0].rstrip(".") + "." if lead else ""
         # Too thin: name both models.
-        if len(description) < 120:
-            first, second = _comparison_heading_names(left, right)
-            description = f"{lead} Compare {compared} for {first} and {second} on TrustedRouter.".strip()
-        return description
+        named = f"Compare {compared} for {first} and {second} on TrustedRouter."
+        # One sentence listing several advantages can fill the snippet alone,
+        # without its "(1,048,576 vs 262,144 tokens)" detail, or down to its
+        # first advantage, before any cut.
+        compact = re.sub(r" \([^)]*\)", "", first_sentence)
+        first_claim = re.sub(r"^(.+? has .+?)(?:, | and ).*$", r"\1.", compact)
+        return fit_seo_description(
+            (
+                f"{lead} Compare {compared}.",
+                f"{first_sentence} Compare {compared}.",
+                f"{lead} {named}",
+                f"{first_sentence} {named}",
+                lead,
+                first_sentence,
+                compact,
+                f"{first_claim} Compare {compared}.",
+            ),
+            *_COMPARISON_DESCRIPTION_TAILS,
+            "One TrustedRouter key routes both.",
+        )
 
     # Searchers type the bare "X vs Y": answer with both prices and both
     # context windows, then one reason to try them here.
-    first, second = _comparison_heading_names(left, right)
     facts = []
     left_price, right_price = comparison.get("left_price"), comparison.get("right_price")
     if left_price is not None and right_price is not None:
@@ -3056,16 +3075,19 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
             f"{label}: both fit {left_window} tokens." if left_window == right_window
             else f"{label}: {left_window} vs {right_window} tokens."
         )
+    tails = (*_COMPARISON_DESCRIPTION_TAILS, "Compare price, context, and privacy.")
     if not facts:
-        return f"{first} vs {second} on TrustedRouter. Try both with one API key."
+        return fit_seo_description(f"{first} vs {second} on TrustedRouter. Try both with one API key.", *tails)
     hook = (
         "Test both on your code with one TrustedRouter key."
         if pair == _GEMMA_CODING_PAIR else "Try both with one TrustedRouter key."
     )
-    description = " ".join((*facts, hook))
-    if len(description) <= SEO_DESCRIPTION_MAX_LENGTH:
-        return description
-    return " ".join((*facts, "Try both on TrustedRouter."))
+    short_hook = "Try both on TrustedRouter."
+    # Long names drop the hook's detail, then the second fact, before any cut.
+    return fit_seo_description(
+        (" ".join((*facts, hook)), " ".join((*facts, short_hook)), f"{facts[0]} {short_hook}"),
+        *tails,
+    )
 
 
 def _seo_comparison_title(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
@@ -3679,12 +3701,13 @@ def _free_llm_api_page(page: PublicPage, floor: str) -> PublicPage:
         f"Your first tokens are free: up to 1 million, with no card. After that, the cheapest models "
         f"cost {floor} per million tokens, so small projects cost very little."
     )
+    lead = (
+        "Get a free LLM API key with up to 1 million free tokens. No card required. "
+        f"After that, models start at {floor} per million tokens"
+    )
     return replace(
         page,
-        description=(
-            "Get a free LLM API key with up to 1 million free tokens. No card required. "
-            f"After that, models start at {floor} per million tokens through one OpenAI-compatible API."
-        ),
+        description=fit_seo_description((f"{lead} through one OpenAI-compatible API.", f"{lead}.")),
         faq_items=tuple(faq.items()),
     )
 
@@ -4819,11 +4842,7 @@ def public_benchmark_report_html(settings: Settings, period: str) -> str | None:
             site_url=f"https://{settings.trusted_domain}{site_path}",
             title=f"{view['period_label']} LLM Provider Benchmark Report | TrustedRouter",
             heading=f"{view['period_label']} LLM provider benchmark report",
-            description=(
-                f"Measured availability, TTFT, throughput, and route results across "
-                f"{view['provider_count_label']} providers and {view['model_count_label']} "
-                f"models during {view['period_label']}, with reproducible methodology and JSON."
-            ),
+            description=_benchmark_report_description(view),
             report=view,
             json_ld_blob=json.dumps(
                 {
@@ -4855,6 +4874,15 @@ def public_benchmark_report_html(settings: Settings, period: str) -> str | None:
             static_version=_static_version(settings),
         )
     )
+
+
+def _benchmark_report_description(view: Mapping[str, object]) -> str:
+    lead = (
+        f"Measured availability, TTFT, throughput, and route results across "
+        f"{view['provider_count_label']} providers and {view['model_count_label']} "
+        f"models during {view['period_label']}"
+    )
+    return fit_seo_description((f"{lead}, with reproducible methodology and JSON.", f"{lead}."))
 
 
 def public_leaderboard_html(settings: Settings, snapshot: dict[str, object]) -> str:
@@ -5082,18 +5110,12 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_faq_items = _provider_faq_items(provider, model_count=len(served_models))
     hero_label, hero_pitch = _provider_hero(provider, len(served_models))
     provider_view = _provider_detail_view(provider, served_models=served_models)
-    description = (
-        f"Explore {provider.name} models on TrustedRouter with current routes, token pricing, "
-        "policy sources, privacy posture, regional availability, and API support."
-    )
     pricing_example = None
     if provider_slug == "byteplus":
         pricing_example = next(
             (row for row in served_models if row["min_prompt_microdollars"] is not None), None
         )
-        if pricing_example:
-            rates = f"{pricing_example['prompt_price']} input and {pricing_example['completion_price']} output"
-            description = f"{provider.name} pricing: {pricing_example['name']} costs {rates} tokens. Compare model rates below."
+    description = _provider_description(provider.name, pricing_example)
     return (
         _env()
         .get_template("public/provider_detail.html")
@@ -5145,6 +5167,49 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     )
 
 
+def _provider_description(name: str, pricing_example: Mapping[str, object] | None) -> str:
+    """Search snippet for /providers/{slug}, in range for any provider or catalog row.
+
+    The BytePlus snippet quotes a live row, so an hourly price refresh changes
+    its length; it must never leave the 120 to 160 character range.
+    """
+    if pricing_example:
+        model, prompt, completion = (
+            pricing_example["name"], pricing_example["prompt_price"], pricing_example["completion_price"],
+        )
+        return fit_seo_description(
+            (
+                f"{name} pricing: {model} costs {prompt} input and {completion} output tokens.",
+                f"{name} pricing for {model}: {prompt} input, {completion} output.",
+                f"{name} pricing for {model}.",
+            ),
+            "Compare model rates below.",
+            "Each row links to its model page.",
+            "Privacy posture is shown on every route.",
+            "Regional availability is listed too.",
+        )
+    explore = f"Explore {name} models on TrustedRouter"
+    return fit_seo_description((
+        f"{explore} with current routes, token pricing, policy sources, privacy posture, "
+        "regional availability, and API support.",
+        f"{explore} with current routes, token pricing, privacy posture, and regional availability.",
+        f"{explore} with current routes, token pricing, and privacy posture.",
+        f"{explore} with current routes and token pricing.",
+        f"{explore}.",
+    ))
+
+
+def _provider_performance_description(name: str) -> str:
+    review = "Review measured TTFT, effective throughput"
+    return fit_seo_description((
+        f"{review}, uptime, and sampled model routes for {name} on TrustedRouter "
+        "using metadata-only production probes.",
+        f"{review}, uptime, and sampled model routes for {name} on TrustedRouter.",
+        f"{review}, and uptime for {name} on TrustedRouter.",
+        f"Review measured TTFT and uptime for {name}.",
+    ))
+
+
 def public_provider_performance_html(settings: Settings, provider_slug: str) -> str | None:
     provider = PROVIDERS.get(provider_slug)
     if provider is None or provider.internal_only:
@@ -5167,10 +5232,7 @@ def public_provider_performance_html(settings: Settings, provider_slug: str) -> 
             robots_meta=None if indexable else "noindex,follow",
             title=f"{provider.name} Speed, Uptime and Throughput | TrustedRouter",
             heading=f"{provider.name} performance",
-            description=(
-                f"Review measured TTFT, effective throughput, uptime, and sampled model routes "
-                f"for {provider.name} on TrustedRouter using metadata-only production probes."
-            ),
+            description=_provider_performance_description(provider.name),
             og_image=_absolute_url(settings, provider_og_image_url(provider.slug)),
             og_image_alt=f"{provider.name} route performance on TrustedRouter",
             provider=_provider_detail_view(
@@ -5238,10 +5300,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         site_domain=settings.trusted_domain,
     )
     title = f"{seo_name} API, Pricing and Providers | TrustedRouter"
-    description = (
-        f"Compare every TrustedRouter route for {seo_name}, including token pricing, context "
-        "limits, privacy policy, regional availability, measured uptime, and API support."
-    )
+    description = _model_detail_description(seo_name)
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -5301,6 +5360,28 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
     )
 
 
+def _model_detail_description(name: str) -> str:
+    # Longer names drop list items, at most 40 characters at a time, so the
+    # snippet stays a whole sentence in range instead of ending in "...".
+    compare = f"Compare every TrustedRouter route for {name}"
+    return fit_seo_description((
+        f"{compare}, including token pricing, context limits, privacy policy, regional "
+        "availability, measured uptime, and API support.",
+        f"{compare}, including token pricing, context limits, privacy policy, and regional availability.",
+        f"{compare}, including token pricing, context limits, and privacy policy.",
+        f"{compare}, including token pricing.",
+        f"{compare}.",
+    ))
+
+
+# Accurate for any model page; each fits the 40-character slack.
+_MODEL_PAGE_DESCRIPTION_TAILS = (
+    "See token pricing and context limits.",
+    "Check privacy policy and API support.",
+    "Call it with an OpenAI-compatible API.",
+)
+
+
 def _launch_offer_title_description(offer: LaunchOfferFacts) -> tuple[str, str]:
     """Search title and snippet for the introductory-offer model page.
 
@@ -5308,11 +5389,15 @@ def _launch_offer_title_description(offer: LaunchOfferFacts) -> tuple[str, str]:
     route, and the lowest-price claim only appears when it is computed true.
     """
     name, provider_name = offer.model_name, offer.provider_name
-    lowest = f", the lowest {name} price on TrustedRouter" if offer.lowest else ""
+    # A long name drops the lowest-price claim before anything is cut.
+    claims = (f", the lowest {name} price on TrustedRouter", "") if offer.lowest else ("",)
+    phrasings = [
+        f"{name} on {provider_name}: {offer.price_phrase}{claim}. Zero data retention. Ends {offer.end_label}."
+        for claim in claims
+    ]
     return (
         f"{name} for {offer.price_label} ({provider_name}) | TrustedRouter",
-        f"{name} on {provider_name}: {offer.price_phrase}{lowest}. "
-        f"Zero data retention. Ends {offer.end_label}.",
+        fit_seo_description(phrasings, *_MODEL_PAGE_DESCRIPTION_TAILS),
     )
 
 
@@ -6965,42 +7050,86 @@ def _model_section_links(
 def _model_section_description(model: Model, section: str) -> str:
     name = _seo_model_name(model)
     label = MODEL_SEO_SECTION_LABELS[section].lower()
+    # Each section's phrasings drop detail at most 40 characters at a time as
+    # the model name grows, so every snippet stays a whole sentence in range.
     if section == "benchmarks":
-        return (
-            f"Review independent benchmark scores and TrustedRouter route measurements for {name}, "
-            "with cited sources and links to current evaluation results."
-        )
+        scores = f"Review independent benchmark scores and TrustedRouter route measurements for {name}"
+        return fit_seo_description((
+            f"{scores}, with cited sources and links to current evaluation results.",
+            f"{scores}, with cited sources.",
+            f"Review independent benchmark scores and route measurements for {name}.",
+            f"Review benchmark scores for {name}.",
+        ))
     if section == "providers":
-        return (
-            f"See every provider route serving {name} on TrustedRouter, with current availability, "
-            "regional coverage, privacy posture, token pricing, and provider details."
-        )
+        routes = f"See every provider route serving {name} on TrustedRouter"
+        return fit_seo_description((
+            f"{routes}, with current availability, regional coverage, privacy posture, token pricing, "
+            "and provider details.",
+            f"{routes}, with current availability, regional coverage, and token pricing.",
+            f"{routes}, with current availability and token pricing.",
+            f"{routes}, with token pricing.",
+            f"See every provider route serving {name}.",
+        ))
     if section == "performance":
-        return (
-            f"Compare measured TTFT, throughput, uptime, and route health for {name} across "
-            "TrustedRouter providers using metadata-only production probes."
-        )
+        measured = f"Compare measured TTFT, throughput, uptime, and route health for {name} across TrustedRouter providers"
+        return fit_seo_description((
+            f"{measured} using metadata-only production probes.",
+            f"{measured}.",
+            f"Compare measured TTFT, throughput, and uptime for {name} on TrustedRouter.",
+            f"Compare measured TTFT and uptime for {name}.",
+        ))
     if section == "pricing":
         if model.supports_rerank:
-            return f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts."
+            # The pricing section states both facts the tails repeat.
+            return fit_seo_description(
+                (
+                    f"Compare prepaid prices per million input tokens for {name} on the GCP API hosts.",
+                    f"Compare prepaid input-token prices for {name}.",
+                ),
+                "The query counts once per document.",
+                "Prices are in US dollars.",
+            )
         scope = _headline_prompt_scope(model, _credits_endpoints(endpoints_for_model(model.id)))
-        return (
-            (f"Headline prices apply {scope}. " if scope else "")
-            + f"Compare prompt and completion token prices for every {name} route on TrustedRouter, "
-            "including provider-specific cached-input rates."
+        compare = f"Compare prompt and completion token prices for every {name} route on TrustedRouter"
+        phrasings: tuple[str, ...] = (
+            f"{compare}, including provider-specific cached-input rates.",
+            f"{compare}, including cached-input rates.",
+            f"{compare}.",
+            f"Compare token prices for every {name} route.",
         )
+        if scope:
+            # The headline caveat leads while it fits; a long name drops it last.
+            caveat = f"Headline prices apply {scope}."
+            phrasings = (*(f"{caveat} {phrasing}" for phrasing in phrasings), *phrasings[2:])
+        return fit_seo_description(phrasings)
     if section == "uptime":
-        return (
-            f"Review uptime, current status, provider diversity, and regional route health for {name} "
-            "on TrustedRouter using continuously collected metadata-only measurements."
-        )
+        uptime = f"Review uptime, current status, provider diversity, and regional route health for {name} on TrustedRouter"
+        return fit_seo_description((
+            f"{uptime} using continuously collected metadata-only measurements.",
+            f"{uptime} using metadata-only measurements.",
+            f"{uptime}.",
+            f"Review uptime and regional route health for {name} on TrustedRouter.",
+            f"Review uptime and route health for {name}.",
+        ))
     if section == "api":
         if model.supports_rerank:
-            return f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts."
-        return (
-            f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter, with model IDs, "
-            "streaming examples, authentication, fallback behavior, and SDK configuration."
-        )
+            return fit_seo_description(
+                (
+                    f"Call {name} through POST /v1/rerank on TrustedRouter: prepaid, on the GCP API hosts.",
+                    f"Call {name} through POST /v1/rerank.",
+                ),
+                "Rerank is not yet on AWS or Azure.",
+                "The query counts once per document.",
+            )
+        quickstart = f"Use the OpenAI-compatible API quickstart for {name} on TrustedRouter"
+        return fit_seo_description((
+            f"{quickstart}, with model IDs, streaming examples, authentication, fallback behavior, "
+            "and SDK configuration.",
+            f"{quickstart}, with model IDs, streaming examples, and authentication.",
+            f"{quickstart}, with model IDs and streaming examples.",
+            f"{quickstart}.",
+            f"Call {name} through the OpenAI-compatible API.",
+        ))
     return f"Review {name} {label}, provider routes, pricing, privacy, and API support on TrustedRouter."
 
 
