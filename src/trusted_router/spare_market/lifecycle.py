@@ -1,0 +1,176 @@
+"""What can happen to an order, and what it is called at each point.
+
+Statuses use the names an exchange uses (FIX OrdStatus), so a buyer who has
+traded anywhere reads them correctly. One thing differs from a securities
+exchange: a fill here is a promise of work, not a finished trade. So the
+quantity of an order is split four ways and every unit is in exactly one place:
+
+* ``open``: resting in the book, waiting for capacity at its price;
+* ``granted``: matched to a provider and running, or waiting for its result;
+* ``done``: delivered and charged;
+* closed: whatever is left, removed without being delivered.
+
+A grant the provider fails to deliver goes back to ``open`` while the order is
+still working, which is why FILLED can step back to PARTIALLY_FILLED. Once an
+order is canceled or expired nothing reopens: work already granted may finish
+and is charged; work handed back is closed.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class OrderStatus(StrEnum):
+    PENDING_NEW = "pending_new"
+    NEW = "new"
+    PARTIALLY_FILLED = "partially_filled"
+    FILLED = "filled"
+    CANCELED = "canceled"
+    EXPIRED = "expired"
+    REJECTED = "rejected"
+
+
+class OfferStatus(StrEnum):
+    """LIVE offers are in the book. A provider pauses; the exchange suspends."""
+
+    LIVE = "live"
+    PAUSED = "paused"
+    SUSPENDED = "suspended"
+    WITHDRAWN = "withdrawn"
+
+
+class GrantStatus(StrEnum):
+    """A grant is a fill waiting to be run: offered, claimed by a gateway, then
+    settled with what was delivered, or lapsed if nobody ran it in time."""
+
+    OFFERED = "offered"
+    CLAIMED = "claimed"
+    SETTLED = "settled"
+    LAPSED = "lapsed"
+
+
+class OnDeadline(StrEnum):
+    """What happens to work still open at the deadline: drop it, or run it at
+    the ordinary batch price."""
+
+    CANCEL = "cancel"
+    STANDARD = "standard"
+
+
+# Statuses whose open quantity the auction may fill.
+BOOK_STATUSES = frozenset({OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED})
+_WORKING = BOOK_STATUSES | {OrderStatus.FILLED}
+_ENDED = frozenset({OrderStatus.CANCELED, OrderStatus.EXPIRED})
+
+
+class LifecycleError(ValueError):
+    """The transition is not allowed from the order's current state."""
+
+
+@dataclass(frozen=True, slots=True)
+class OrderState:
+    status: OrderStatus
+    quantity: int
+    open: int
+    granted: int
+    done: int
+
+    def __post_init__(self) -> None:
+        if self.quantity <= 0:
+            raise LifecycleError("an order needs a positive quantity")
+        if min(self.open, self.granted, self.done) < 0:
+            raise LifecycleError("an order cannot give up more work than it has in that place")
+        if self.open + self.granted + self.done > self.quantity:
+            raise LifecycleError("an order cannot hold more than it asked for")
+
+    @property
+    def closed(self) -> int:
+        """Units removed without being delivered."""
+        return self.quantity - self.open - self.granted - self.done
+
+    @property
+    def is_final(self) -> bool:
+        """True once nothing more can happen to the order."""
+        if self.status is OrderStatus.REJECTED:
+            return True
+        return self.status in _ENDED | {OrderStatus.FILLED} and self.granted == 0
+
+    @classmethod
+    def received(cls, quantity: int) -> OrderState:
+        """A new order, not yet in the book: its funds are not held yet."""
+        return cls(status=OrderStatus.PENDING_NEW, quantity=quantity, open=quantity, granted=0, done=0)
+
+    def funded(self) -> OrderState:
+        """The hold succeeded; the order enters the book."""
+        self._require(OrderStatus.PENDING_NEW)
+        return dataclasses.replace(self, status=OrderStatus.NEW)
+
+    def rejected(self) -> OrderState:
+        """The order never entered the book (failed validation or funding)."""
+        self._require(OrderStatus.PENDING_NEW)
+        return dataclasses.replace(self, status=OrderStatus.REJECTED, open=0)
+
+    def filled(self, quantity: int) -> OrderState:
+        """The auction granted ``quantity`` units to a provider."""
+        self._require(*BOOK_STATUSES)
+        self._positive(quantity)
+        return self._working(
+            open=self.open - quantity, granted=self.granted + quantity, done=self.done
+        )
+
+    def delivered(self, quantity: int) -> OrderState:
+        """Granted work finished and was charged. Allowed after cancel or expiry."""
+        self._require(*_WORKING, *_ENDED)
+        self._positive(quantity)
+        if self.status in _ENDED:
+            return dataclasses.replace(
+                self, granted=self.granted - quantity, done=self.done + quantity
+            )
+        return self._working(
+            open=self.open, granted=self.granted - quantity, done=self.done + quantity
+        )
+
+    def handed_back(self, quantity: int) -> OrderState:
+        """Granted work came back undelivered: the provider failed or its lease lapsed."""
+        self._require(*_WORKING, *_ENDED)
+        self._positive(quantity)
+        if self.status in _ENDED:
+            return dataclasses.replace(self, granted=self.granted - quantity)
+        return self._working(
+            open=self.open + quantity, granted=self.granted - quantity, done=self.done
+        )
+
+    def canceled(self) -> OrderState:
+        """The buyer withdrew the order. Open work leaves the book at once."""
+        return self._end(OrderStatus.CANCELED, OrderStatus.PENDING_NEW)
+
+    def expired(self) -> OrderState:
+        """The deadline passed with work still open or running."""
+        return self._end(OrderStatus.EXPIRED)
+
+    def _end(self, status: OrderStatus, *also_from: OrderStatus) -> OrderState:
+        self._require(*_WORKING, *also_from)
+        if self.is_final:
+            raise LifecycleError("the order is already complete")
+        return dataclasses.replace(self, status=status, open=0)
+
+    def _working(self, *, open: int, granted: int, done: int) -> OrderState:
+        if granted + done == 0:
+            status = OrderStatus.NEW
+        elif open > 0:
+            status = OrderStatus.PARTIALLY_FILLED
+        else:
+            status = OrderStatus.FILLED
+        return dataclasses.replace(self, status=status, open=open, granted=granted, done=done)
+
+    def _require(self, *statuses: OrderStatus) -> None:
+        if self.status not in statuses:
+            raise LifecycleError(f"not allowed while the order is {self.status.value}")
+
+    @staticmethod
+    def _positive(quantity: int) -> None:
+        if quantity <= 0:
+            raise LifecycleError("quantity must be positive")

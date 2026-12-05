@@ -1,0 +1,342 @@
+"""Spare market money: every integer result checked against exact fractions."""
+
+from __future__ import annotations
+
+from fractions import Fraction
+from math import ceil, floor
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from trusted_router.spare_market.clearing import Ask, Bid, clear
+from trusted_router.spare_market.pricing import (
+    BASIS_POINTS,
+    MAX_CHARGE_MICRODOLLARS,
+    MAX_HOLD_MICRODOLLARS,
+    MAX_PRICE,
+    MAX_WEIGHTED_TOKENS,
+    TOKENS_PER_BILLION,
+    order_hold_microdollars,
+    pegged_bid_limit,
+    percent_of_index_bps,
+    price_at,
+    request_hold_microdollars,
+    split_fee,
+    usage_cost_microdollars,
+    weighted_tokens,
+)
+
+# The index quotes a token as 80% cached, 17% uncached input, 3% output; a
+# weighted token is 1 / 10 / 40 of those. Written out here, not imported, so a
+# changed constant has to be changed in two places on purpose.
+WEIGHTED_PER_TOKEN = Fraction(80 * 1 + 17 * 10 + 3 * 40, 100)
+
+INDEX_LEVELS = st.integers(1_000, 5_000_000_000)  # $0.001 to $5,000 per billion tokens
+PERCENTS = st.integers(1, 20_000)
+PRICES = st.integers(1, 2_000_000_000)
+TOKENS = st.integers(0, 50_000_000)
+
+
+def test_a_weighted_token_is_one_cached_ten_input_forty_output() -> None:
+    assert weighted_tokens(input_tokens=1, output_tokens=0) == 10
+    assert weighted_tokens(input_tokens=0, output_tokens=1) == 40
+    assert weighted_tokens(input_tokens=0, output_tokens=0, cached_tokens=1) == 1
+    assert WEIGHTED_PER_TOKEN == Fraction(37, 10)
+
+
+def test_the_index_mix_costs_the_index_at_one_hundred_percent() -> None:
+    """A billion tokens in the index's own mix, bought at 100% of a $133 index,
+    cost $133 less the peg's rounding: within four millionths of a dollar, and
+    never more."""
+    price = price_at(133_000_000, BASIS_POINTS)
+
+    cost = usage_cost_microdollars(
+        price, cached_tokens=800_000_000, input_tokens=170_000_000, output_tokens=30_000_000
+    )
+
+    assert price == 35_945_945
+    assert cost == pytest.approx(133_000_000, abs=4)
+    assert cost <= 133_000_000
+
+
+def test_the_rate_card_falls_out_of_the_price() -> None:
+    price = price_at(133_000_000, BASIS_POINTS)
+
+    million = 1_000_000
+    assert usage_cost_microdollars(price, input_tokens=million, output_tokens=0) == 359_459
+    assert usage_cost_microdollars(price, input_tokens=0, output_tokens=million) == 1_437_838
+    assert usage_cost_microdollars(price, input_tokens=0, output_tokens=0, cached_tokens=million) == 35_946
+
+
+@given(INDEX_LEVELS, PERCENTS)
+def test_a_pegged_price_is_the_exact_fraction_rounded_down(index_level: int, percent: int) -> None:
+    exact = Fraction(index_level * percent, BASIS_POINTS) / WEIGHTED_PER_TOKEN
+
+    assert price_at(index_level, percent) == max(1, floor(exact))
+
+
+def test_the_smallest_peg_still_resolves_to_a_price_the_auction_accepts() -> None:
+    """A tenth of a cent per billion tokens at one basis point rounds to nothing;
+    the peg resolves to the smallest price, and equal pegs still meet."""
+    price = price_at(1_000, 1)
+
+    result = clear([Bid("o1", "buyer", price, 1, 0, 0)], [Ask("a1", "seller", price, 1, 0)])
+
+    assert price == 1
+    assert (result.price, result.volume) == (1, 1)
+
+
+@given(INDEX_LEVELS, PERCENTS, PRICES)
+def test_a_pegged_bid_follows_its_peg_but_never_above_its_ceiling(
+    index_level: int, percent: int, ceiling: int
+) -> None:
+    limit = pegged_bid_limit(index_level, percent, ceiling)
+
+    assert limit == min(price_at(index_level, percent), ceiling)
+    assert 1 <= limit <= ceiling
+
+
+@given(
+    st.lists(INDEX_LEVELS, min_size=1, max_size=6),
+    PERCENTS,
+    st.integers(0, 2_000_000),
+    st.integers(0, 200_000),
+)
+def test_a_rising_index_cannot_take_a_pegged_order_past_its_hold(
+    index_path: list[int], percent: int, input_tokens: int, max_output: int
+) -> None:
+    """Fund a request at the index it was placed at, then let the index move.
+    Its limit, and so the most it can be charged, stays inside the hold."""
+    ceiling = price_at(index_path[0], percent)
+    hold = request_hold_microdollars(ceiling, input_tokens=input_tokens, max_output_tokens=max_output)
+
+    for index_level in index_path:
+        limit = pegged_bid_limit(index_level, percent, ceiling)
+        worst = usage_cost_microdollars(limit, input_tokens=input_tokens, output_tokens=max_output)
+        assert worst <= hold
+
+
+@given(INDEX_LEVELS, PERCENTS, PERCENTS)
+def test_a_higher_percentage_is_never_a_lower_price(index_level: int, low: int, high: int) -> None:
+    low, high = sorted((low, high))
+
+    assert price_at(index_level, low) <= price_at(index_level, high)
+
+
+@given(st.integers(0, 2_000_000_000), INDEX_LEVELS)
+def test_a_displayed_percentage_is_the_exact_one_to_the_nearest_basis_point(price: int, index_level: int) -> None:
+    exact = Fraction(price, index_level) * WEIGHTED_PER_TOKEN * BASIS_POINTS
+
+    assert percent_of_index_bps(price, index_level) == floor(exact + Fraction(1, 2))
+
+
+@pytest.mark.parametrize(
+    ("price", "index_level", "basis_points"),
+    [
+        (1, 100_000, 0),  # 0.37 of a point
+        (5, 370_000, 1),  # exactly half a point rounds up
+        (4, 370_000, 0),  # 0.4 of a point
+        (35_945_945, 133_000_000, 10_000),
+    ],
+)
+def test_a_displayed_percentage_rounds_to_the_nearest_point(price: int, index_level: int, basis_points: int) -> None:
+    assert percent_of_index_bps(price, index_level) == basis_points
+
+
+@given(st.integers(1_000_000, 5_000_000_000), st.integers(100, 20_000))
+def test_a_price_reads_back_as_the_percentage_it_was_pegged_at(index_level: int, percent: int) -> None:
+    """From $1 per billion tokens and 1% of index upward the display round-trips exactly."""
+    assert percent_of_index_bps(price_at(index_level, percent), index_level) == percent
+
+
+@given(PRICES, TOKENS, TOKENS, TOKENS)
+def test_a_charge_is_the_exact_cost_to_the_nearest_microdollar(
+    price: int, input_tokens: int, output_tokens: int, cached_tokens: int
+) -> None:
+    exact = Fraction(price * (cached_tokens + 10 * input_tokens + 40 * output_tokens), TOKENS_PER_BILLION)
+
+    cost = usage_cost_microdollars(
+        price, input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens
+    )
+
+    assert abs(cost - exact) <= Fraction(1, 2)
+    assert cost == floor(exact + Fraction(1, 2))
+
+
+@pytest.mark.parametrize(
+    ("price", "expected"),
+    [
+        (49_999_999, 0),  # one input token is 10 weighted tokens: just under half a microdollar
+        (50_000_000, 1),  # exactly half goes up
+        (50_000_001, 1),
+        (150_000_000, 2),  # 1.5
+        (250_000_000, 3),  # 2.5 goes up, not to the even number
+        (249_999_999, 2),
+    ],
+)
+def test_a_charge_of_exactly_half_a_microdollar_rounds_up(price: int, expected: int) -> None:
+    assert usage_cost_microdollars(price, input_tokens=1, output_tokens=0) == expected
+
+
+@pytest.mark.parametrize(
+    ("ceiling", "expected"),
+    [
+        (100_000_000, 1),  # exactly one microdollar: nothing to round
+        (100_000_001, 2),  # any fraction over goes up
+        (99_999_999, 1),
+        (1, 1),
+    ],
+)
+def test_a_hold_rounds_any_fraction_up(ceiling: int, expected: int) -> None:
+    assert request_hold_microdollars(ceiling, input_tokens=1, max_output_tokens=0) == expected
+
+
+def test_how_a_round_splits_an_order_can_move_its_cost_by_less_than_a_microdollar() -> None:
+    """A charge is rounded once per grant. Bob's two one-token requests cost
+    exactly 3 microdollars: 2 + 2 when two providers serve them, 3 when one
+    does. Bidding above Alice puts both on one provider, at the same price."""
+    price = 150_000_000
+    asks = [Ask("two", "p1", price, 2, sequence=1), Ask("one", "p2", price, 1, sequence=2)]
+    alice = Bid("alice", "w1", 300_000_000, 1, deadline=0, sequence=1)
+
+    def bobs_cost(limit: int) -> tuple[int, int]:
+        result = clear([alice, Bid("bob", "w2", limit, 2, deadline=0, sequence=2)], asks)
+        assert result.price == price
+        grants = [fill.quantity for fill in result.fills if fill.order_id == "bob"]
+        return len(grants), sum(usage_cost_microdollars(price, input_tokens=n, output_tokens=0) for n in grants)
+
+    assert bobs_cost(275_000_000) == (2, 4)
+    assert bobs_cost(350_000_000) == (1, 3)
+
+
+def test_the_bounds_keep_a_charge_and_a_hold_inside_sixty_four_bits() -> None:
+    most = usage_cost_microdollars(MAX_PRICE, input_tokens=0, output_tokens=0, cached_tokens=MAX_WEIGHTED_TOKENS)
+
+    assert most == MAX_CHARGE_MICRODOLLARS == 10**18 < 2**63
+    assert split_fee(MAX_CHARGE_MICRODOLLARS, 0) == (MAX_CHARGE_MICRODOLLARS, 0)
+    assert MAX_HOLD_MICRODOLLARS < 2**63
+    assert pegged_bid_limit(10**15, 20_000, MAX_PRICE) == MAX_PRICE
+
+
+def test_a_peg_is_plain_arithmetic_and_can_resolve_above_the_largest_price() -> None:
+    """The bound applies where a price is held against or charged, not here."""
+    above = price_at(3_700_000_000_004, BASIS_POINTS)
+
+    assert above == MAX_PRICE + 1
+    with pytest.raises(ValueError):
+        order_hold_microdollars(above, [(1, 1)])
+
+
+def test_an_orders_hold_is_the_sum_of_its_requests_worst_cases() -> None:
+    requests = [(120_000, 4_000), (1, 0), (0, 1)]
+
+    assert order_hold_microdollars(14_378_378, requests) == sum(
+        request_hold_microdollars(14_378_378, input_tokens=i, max_output_tokens=o) for i, o in requests
+    )
+    assert order_hold_microdollars(14_378_378, iter(requests)) == order_hold_microdollars(14_378_378, requests)
+
+
+def test_an_order_is_refused_if_its_requests_together_could_not_be_charged_as_one_grant() -> None:
+    """Each of two requests fits alone, and at a price of 1 the hold is tiny;
+    served together they would be one grant of twice the most a grant can
+    carry."""
+    half, rest = MAX_WEIGHTED_TOKENS // 20, MAX_WEIGHTED_TOKENS // 10 - MAX_WEIGHTED_TOKENS // 20
+
+    assert order_hold_microdollars(1, [(half, 0), (rest, 0)]) == 1_000_000
+    with pytest.raises(ValueError, match="one grant"):
+        order_hold_microdollars(1, [(half, 0), (rest, 0), (1, 0)])
+    with pytest.raises(ValueError, match="one grant"):
+        order_hold_microdollars(1, [(MAX_WEIGHTED_TOKENS // 10, 0)] * 2)
+
+
+def test_an_order_is_refused_if_its_hold_would_pass_the_largest_hold() -> None:
+    tokens = MAX_HOLD_MICRODOLLARS // 10 // 1_000  # at MAX_PRICE one weighted token costs 1,000 microdollars
+
+    assert order_hold_microdollars(MAX_PRICE, [(tokens, 0)]) == MAX_HOLD_MICRODOLLARS
+    with pytest.raises(ValueError, match="MAX_HOLD_MICRODOLLARS"):
+        order_hold_microdollars(MAX_PRICE, [(tokens, 0), (1, 0)])
+    with pytest.raises(ValueError, match="at least one request"):
+        order_hold_microdollars(MAX_PRICE, [])
+
+
+@given(
+    PRICES,
+    st.lists(st.tuples(st.integers(0, 2_000_000), st.integers(0, 200_000)), min_size=1, max_size=12),
+    st.data(),
+)
+def test_the_holds_cover_any_way_the_order_is_later_charged(
+    limit_price: int, requests: list[tuple[int, int]], data: st.DataObject
+) -> None:
+    """Hold each request at its worst case; then charge the order in arbitrary
+    grants, each at any price up to the limit, with any share of the input
+    cached and any output up to the cap. The charges never pass the hold."""
+    hold = order_hold_microdollars(limit_price, requests)
+
+    charged = 0
+    remaining = list(requests)
+    while remaining:
+        size = data.draw(st.integers(1, len(remaining)))
+        grant, remaining = remaining[:size], remaining[size:]
+        price = data.draw(st.integers(1, limit_price))
+        cached = [data.draw(st.integers(0, i)) for i, _ in grant]
+        charged += usage_cost_microdollars(
+            price,
+            input_tokens=sum(i - c for (i, _), c in zip(grant, cached, strict=True)),
+            output_tokens=sum(data.draw(st.integers(0, o)) for _, o in grant),
+            cached_tokens=sum(cached),
+        )
+
+    assert charged <= hold
+
+
+@given(PRICES, st.integers(0, 2_000_000), st.integers(0, 200_000))
+def test_a_hold_is_the_worst_case_rounded_up(limit_price: int, input_tokens: int, max_output: int) -> None:
+    exact = Fraction(limit_price * (10 * input_tokens + 40 * max_output), TOKENS_PER_BILLION)
+
+    assert request_hold_microdollars(limit_price, input_tokens=input_tokens, max_output_tokens=max_output) == ceil(exact)
+
+
+@given(st.integers(0, 10**13), st.integers(0, BASIS_POINTS))
+def test_a_fee_split_loses_nothing_and_rounds_toward_the_provider(cost: int, fee_bps: int) -> None:
+    provider, fee = split_fee(cost, fee_bps)
+
+    assert provider + fee == cost
+    assert fee == floor(Fraction(cost * fee_bps, BASIS_POINTS))
+    assert provider >= 0 and fee >= 0
+
+
+@pytest.mark.parametrize(
+    "attempt",
+    [
+        lambda: price_at(0, 4_000),
+        lambda: price_at(-1, 4_000),
+        lambda: price_at(133_000_000, 0),
+        lambda: price_at(133_000_000, -1),
+        lambda: pegged_bid_limit(133_000_000, 4_000, 0),
+        lambda: pegged_bid_limit(133_000_000, 4_000, MAX_PRICE + 1),
+        lambda: percent_of_index_bps(1, 0),
+        lambda: percent_of_index_bps(1, -1),
+        lambda: percent_of_index_bps(-1, 1),
+        lambda: weighted_tokens(input_tokens=-1, output_tokens=0),
+        lambda: weighted_tokens(input_tokens=0, output_tokens=-1),
+        lambda: weighted_tokens(input_tokens=0, output_tokens=0, cached_tokens=-1),
+        lambda: usage_cost_microdollars(-1, input_tokens=1, output_tokens=1),
+        lambda: usage_cost_microdollars(0, input_tokens=1, output_tokens=1),
+        lambda: usage_cost_microdollars(MAX_PRICE + 1, input_tokens=1, output_tokens=1),
+        lambda: usage_cost_microdollars(1, input_tokens=1, output_tokens=-1),
+        lambda: usage_cost_microdollars(1, input_tokens=0, output_tokens=0, cached_tokens=MAX_WEIGHTED_TOKENS + 1),
+        lambda: request_hold_microdollars(-1, input_tokens=1, max_output_tokens=1),
+        lambda: request_hold_microdollars(0, input_tokens=1, max_output_tokens=1),
+        lambda: request_hold_microdollars(MAX_PRICE + 1, input_tokens=1, max_output_tokens=1),
+        lambda: request_hold_microdollars(1, input_tokens=1, max_output_tokens=-1),
+        lambda: request_hold_microdollars(1, input_tokens=MAX_WEIGHTED_TOKENS // 10 + 1, max_output_tokens=0),
+        lambda: split_fee(-1, 100),
+        lambda: split_fee(MAX_CHARGE_MICRODOLLARS + 1, 100),
+        lambda: split_fee(1, -1),
+        lambda: split_fee(1, BASIS_POINTS + 1),
+    ],
+)
+def test_nonsense_inputs_are_refused(attempt: object) -> None:
+    with pytest.raises(ValueError):
+        attempt()  # type: ignore[operator]

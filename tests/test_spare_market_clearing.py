@@ -1,0 +1,599 @@
+"""The spare market's call auction: worked rounds, then properties.
+
+The properties are checked against definitions written independently of the
+engine's walk (a demand and supply count at every price, an order statistic
+over every request and slot), so a wrong walk cannot agree with itself.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections import Counter
+
+import pytest
+from hypothesis import given
+from hypothesis import strategies as st
+
+from trusted_router.spare_market.clearing import Ask, Bid, Clearing, Fill, clear
+from trusted_router.spare_market.pricing import usage_cost_microdollars
+
+BUYERS = ("w1", "w2", "w3", "w4")
+SELLERS = ("p1", "p2")
+
+
+def bid(order_id: str, owner: str, limit: int, quantity: int = 1, *, deadline: int = 100, sequence: int = 0) -> Bid:
+    return Bid(order_id, owner, limit, quantity, deadline, sequence)
+
+
+def ask(offer_id: str, owner: str, limit: int, quantity: int = 1, *, sequence: int = 0) -> Ask:
+    return Ask(offer_id, owner, limit, quantity, sequence)
+
+
+# --- Worked rounds -----------------------------------------------------------
+
+
+def test_nothing_trades_when_the_best_bid_is_below_the_cheapest_offer() -> None:
+    result = clear([bid("o1", "w1", 29)], [ask("a1", "p1", 30, 64)])
+
+    assert result == Clearing(
+        price=None, volume=0, fills=(), demand_at_price=0, supply_at_price=0, self_match_blocked=()
+    )
+
+
+def test_an_empty_book_clears_to_nothing() -> None:
+    assert clear([], []).volume == 0
+    assert clear([bid("o1", "w1", 50)], []).price is None
+    assert clear([], [ask("a1", "p1", 30)]).price is None
+
+
+def test_a_buyer_alone_in_the_book_pays_the_offer_price_not_its_limit() -> None:
+    """A batch far larger than one round's capacity still pays the provider's price."""
+    result = clear([bid("o1", "w1", 50, 10_000)], [ask("a1", "p1", 30, 64)])
+
+    assert result.price == 30
+    assert result.volume == 64
+    assert result.fills == (Fill("o1", "a1", 64),)
+
+
+def test_outranking_another_buyer_costs_that_buyers_bid() -> None:
+    result = clear(
+        [bid("o1", "w1", 50, 10_000, sequence=1), bid("o2", "w2", 45, 500, sequence=2), bid("o3", "w3", 35, 9, sequence=3)],
+        [ask("a1", "p1", 30, 64)],
+    )
+
+    assert result.price == 45
+    assert result.fills == (Fill("o1", "a1", 64),)
+
+
+def test_the_only_buyer_served_is_not_bidding_against_its_own_waiting_work() -> None:
+    result = clear(
+        [bid("o1", "w1", 50, 100, sequence=1), bid("o2", "w1", 45, 100, sequence=2), bid("o3", "w3", 35, 9, sequence=3)],
+        [ask("a1", "p1", 30, 64)],
+    )
+
+    assert result.price == 35
+
+
+def test_a_buyer_left_wanting_behind_another_pays_its_own_limit() -> None:
+    """Two buyers are served and the second still has work waiting: the textbook price."""
+    result = clear(
+        [bid("small", "w1", 70, 4, sequence=1), bid("large", "w2", 50, 10_000, sequence=2)],
+        [ask("a1", "p1", 30, 64)],
+    )
+
+    assert result.fills == (Fill("small", "a1", 4), Fill("large", "a1", 60))
+    assert result.price == 50
+
+
+def test_leaving_one_slot_for_the_buyer_behind_does_not_make_priority_free() -> None:
+    result = clear(
+        [bid("ahead", "w1", 70, 63, sequence=1), bid("behind", "w2", 50, 10_000, sequence=2)],
+        [ask("a1", "p1", 30, 64)],
+    )
+
+    assert result.fills == (Fill("ahead", "a1", 63), Fill("behind", "a1", 1))
+    assert result.price == 50
+
+
+def test_orders_pooled_in_one_account_are_one_buyer() -> None:
+    """The same two orders as above, placed by one account: the exception
+    follows the account, so its own waiting work no longer sets the price."""
+    result = clear(
+        [bid("small", "w1", 70, 4, sequence=1), bid("large", "w1", 50, 10_000, sequence=2)],
+        [ask("a1", "p1", 30, 64)],
+    )
+
+    assert result.fills == (Fill("small", "a1", 4), Fill("large", "a1", 60))
+    assert result.price == 30
+
+
+def test_a_buyer_can_put_its_own_larger_request_first_by_bidding_more_for_it() -> None:
+    """A round counts requests and a charge counts tokens. A buyer alone, with
+    a 100-token request worth 50 a token to it and a 10,000-token request
+    worth 40, gains more from the large one, and gets it into the one free
+    slot by bidding 60 for it. Nobody else is outranked and the price is the same."""
+    offers = [ask("a1", "p1", 30_000_000)]
+    truthful = [bid("small", "w1", 50_000_000, sequence=1), bid("large", "w1", 40_000_000, sequence=2)]
+    reordered = [truthful[0], bid("large", "w1", 60_000_000, sequence=2)]
+
+    honest, jumped = clear(truthful, offers), clear(reordered, offers)
+
+    assert (honest.fills, honest.price) == ((Fill("small", "a1", 1),), 30_000_000)
+    assert (jumped.fills, jumped.price) == ((Fill("large", "a1", 1),), 30_000_000)
+
+    def gain(worth: int, tokens: int) -> int:
+        return usage_cost_microdollars(worth, input_tokens=tokens, output_tokens=0) - usage_cost_microdollars(
+            30_000_000, input_tokens=tokens, output_tokens=0
+        )
+
+    assert (gain(50_000_000, 100), gain(40_000_000, 10_000)) == (20, 1_000)
+
+
+def test_asking_for_less_can_still_pay_as_in_any_uniform_price_auction() -> None:
+    """The rule does not remove demand reduction; this pins what it looks like."""
+    offers = [ask("a1", "p1", 30, 100)]
+    other = bid("other", "w2", 45, 1, sequence=2)
+
+    assert clear([bid("big", "w1", 50, 100, sequence=1), other], offers).price == 45
+    assert clear([bid("big", "w1", 44, 100, sequence=1), other], offers).price == 44
+    assert clear([bid("big", "w1", 50, 99, sequence=1), other], offers).price == 30
+
+
+def test_every_fill_trades_at_the_dearest_offer_that_was_needed() -> None:
+    result = clear([bid("o1", "w1", 50, 5)], [ask("a1", "p1", 30, 3, sequence=1), ask("a2", "p2", 40, 10, sequence=2)])
+
+    assert result.price == 40
+    assert result.fills == (Fill("o1", "a1", 3), Fill("o1", "a2", 2))
+    assert (result.demand_at_price, result.supply_at_price) == (5, 13)
+
+
+def test_a_limit_keeps_a_buyer_out_of_dearer_capacity() -> None:
+    result = clear([bid("o1", "w1", 39, 5)], [ask("a1", "p1", 30, 3, sequence=1), ask("a2", "p2", 40, 10, sequence=2)])
+
+    assert result.price == 30
+    assert result.volume == 3
+
+
+def test_the_earlier_deadline_goes_first_at_the_same_price() -> None:
+    result = clear(
+        [bid("late", "w1", 40, 5, deadline=900, sequence=1), bid("soon", "w2", 40, 5, deadline=200, sequence=2)],
+        [ask("a1", "p1", 30, 5)],
+    )
+
+    assert result.fills == (Fill("soon", "a1", 5),)
+    assert result.price == 40
+
+
+def test_the_earlier_arrival_goes_first_at_the_same_price_and_deadline() -> None:
+    result = clear(
+        [bid("second", "w1", 40, 5, sequence=2), bid("first", "w2", 40, 5, sequence=1)],
+        [ask("a1", "p1", 30, 5)],
+    )
+
+    assert result.fills == (Fill("first", "a1", 5),)
+
+
+def test_the_earlier_offer_is_used_first_at_the_same_price() -> None:
+    result = clear(
+        [bid("o1", "w1", 40, 5)],
+        [ask("second", "p2", 30, 5, sequence=2), ask("first", "p1", 30, 5, sequence=1)],
+    )
+
+    assert result.fills == (Fill("o1", "first", 5),)
+
+
+def test_a_complete_tie_goes_by_id_whichever_way_the_book_is_read() -> None:
+    """Same price, deadline and arrival on the bids; same price and arrival on
+    the offers. One slot is wanted and two are offered."""
+    bids = [bid("a", "w1", 50, sequence=7), bid("z", "w2", 50, sequence=7)]
+    asks = [ask("m", "p1", 30, sequence=3), ask("n", "p2", 30, sequence=3)]
+
+    one_slot = [clear(book, asks[:1]) for book in (bids, bids[::-1])]
+    one_bid = [clear(bids[:1], book) for book in (asks, asks[::-1])]
+
+    assert [result.fills for result in one_slot] == [(Fill("a", "m", 1),)] * 2
+    assert [result.fills for result in one_bid] == [(Fill("a", "m", 1),)] * 2
+
+
+def test_the_operators_own_capacity_is_used_last_at_its_price() -> None:
+    result = clear(
+        [bid("o1", "w1", 40, 5)],
+        [
+            Ask("house", "operator", 30, 5, sequence=1, house=True),
+            ask("member", "p1", 30, 3, sequence=2),
+            ask("dearer", "p2", 31, 9, sequence=3),
+        ],
+    )
+
+    assert result.fills == (Fill("o1", "member", 3), Fill("o1", "house", 2))
+    assert result.price == 30
+
+
+def test_a_provider_cannot_buy_its_own_capacity() -> None:
+    result = clear(
+        [bid("own", "p1", 90, 5, sequence=1), bid("o2", "w2", 40, 2, sequence=2)],
+        [ask("a1", "p1", 30, 5)],
+    )
+
+    assert result.self_match_blocked == ("own",)
+    assert result.fills == (Fill("o2", "a1", 2),)
+    assert result.price == 30
+
+
+def test_blocked_orders_are_reported_in_id_order_whichever_way_the_book_is_read() -> None:
+    bids = [bid("z", "p1", 90), bid("a", "p1", 80)]
+
+    assert [clear(book, [ask("a1", "p1", 30)]).self_match_blocked for book in (bids, bids[::-1])] == [("a", "z")] * 2
+
+
+def test_a_blocked_order_is_reported_even_when_nothing_trades() -> None:
+    result = clear([bid("own", "p1", 90)], [ask("a1", "p1", 30)])
+
+    assert result.self_match_blocked == ("own",)
+    assert result.volume == 0
+
+
+@pytest.mark.parametrize(
+    ("bids", "asks", "message"),
+    [
+        ([bid("o1", "w1", 5), bid("o1", "w2", 6)], [], "duplicate order_id"),
+        ([], [ask("a1", "p1", 5), ask("a1", "p2", 6)], "duplicate offer_id"),
+        ([bid("o1", "w1", 5, 0)], [], "order o1"),
+        ([bid("o1", "w1", 5, -1)], [], "order o1"),
+        ([bid("o1", "w1", 0, 1)], [], "order o1"),
+        ([bid("o1", "w1", -1, 1)], [], "order o1"),
+        ([], [ask("a1", "p1", 5, 0)], "offer a1"),
+        ([], [ask("a1", "p1", 5, -1)], "offer a1"),
+        ([], [ask("a1", "p1", 0, 1)], "offer a1"),
+        ([], [ask("a1", "p1", -1, 1)], "offer a1"),
+    ],
+)
+def test_a_malformed_book_is_refused(bids: list[Bid], asks: list[Ask], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        clear(bids, asks)
+
+
+# --- Properties --------------------------------------------------------------
+
+
+@st.composite
+def books(
+    draw: st.DrawFn, sellers: tuple[str, ...] = SELLERS, *, tied_arrivals: bool = False
+) -> tuple[list[Bid], list[Ask]]:
+    """Small books with few prices, owners and deadlines, so ties are common.
+
+    Arrivals are distinct, as the exchange's sequence makes them, unless
+    ``tied_arrivals`` asks for books where only the id is left to tell two
+    orders apart."""
+    arrival = st.integers(0, 1) if tied_arrivals else None
+    bids = [
+        Bid(
+            order_id=f"o{i}",
+            owner=draw(st.sampled_from(BUYERS)),
+            limit_price=draw(st.integers(1, 12)),
+            quantity=draw(st.integers(1, 6)),
+            deadline=draw(st.integers(0, 2)),
+            sequence=i if arrival is None else draw(arrival),
+        )
+        for i in range(draw(st.integers(0, 8)))
+    ]
+    asks = [
+        Ask(
+            offer_id=f"a{i}",
+            owner=draw(st.sampled_from(sellers)),
+            limit_price=draw(st.integers(1, 12)),
+            quantity=draw(st.integers(1, 6)),
+            sequence=i if arrival is None else draw(arrival),
+            house=draw(st.booleans()),
+        )
+        for i in range(draw(st.integers(0, 6)))
+    ]
+    return bids, asks
+
+
+def _filled(result: Clearing) -> tuple[Counter[str], Counter[str]]:
+    by_order: Counter[str] = Counter()
+    by_offer: Counter[str] = Counter()
+    for fill in result.fills:
+        by_order[fill.order_id] += fill.quantity
+        by_offer[fill.offer_id] += fill.quantity
+    return by_order, by_offer
+
+
+def _most_that_can_trade(bids: list[Bid], asks: list[Ask]) -> int:
+    """The textbook definition: the best, over every price, of min(demand, supply)."""
+    prices = {b.limit_price for b in bids} | {a.limit_price for a in asks}
+    return max(
+        (
+            min(
+                sum(b.quantity for b in bids if b.limit_price >= price),
+                sum(a.quantity for a in asks if a.limit_price <= price),
+            )
+            for price in prices
+        ),
+        default=0,
+    )
+
+
+@given(books())
+def test_volume_is_the_most_that_can_trade(book: tuple[list[Bid], list[Ask]]) -> None:
+    bids, asks = book
+
+    assert clear(bids, asks).volume == _most_that_can_trade(bids, asks)
+
+
+@given(books())
+def test_fills_account_for_exactly_the_volume_and_never_exceed_an_order(
+    book: tuple[list[Bid], list[Ask]],
+) -> None:
+    bids, asks = book
+    result = clear(bids, asks)
+    by_order, by_offer = _filled(result)
+
+    assert all(fill.quantity > 0 for fill in result.fills)
+    assert sum(by_order.values()) == sum(by_offer.values()) == result.volume
+    assert all(by_order[b.order_id] <= b.quantity for b in bids)
+    assert all(by_offer[a.offer_id] <= a.quantity for a in asks)
+    assert set(by_order) <= {b.order_id for b in bids}
+    assert set(by_offer) <= {a.offer_id for a in asks}
+    assert (result.price is None) == (result.volume == 0) == (not result.fills)
+
+
+@given(books())
+def test_the_one_price_is_inside_every_filled_limit(book: tuple[list[Bid], list[Ask]]) -> None:
+    bids, asks = book
+    result = clear(bids, asks)
+    by_order, by_offer = _filled(result)
+
+    for b in bids:
+        if by_order[b.order_id]:
+            assert result.price is not None and result.price <= b.limit_price
+    for a in asks:
+        if by_offer[a.offer_id]:
+            assert result.price is not None and result.price >= a.limit_price
+
+
+def _textbook_price(bids: list[Bid], asks: list[Ask]) -> int:
+    """The lowest price that clears a book, defined without the engine: write
+    every request and every slot as a unit of its own; with N requests it is
+    the N-th smallest of all their limits."""
+    units = sorted(
+        [b.limit_price for b in bids for _ in range(b.quantity)]
+        + [a.limit_price for a in asks for _ in range(a.quantity)]
+    )
+    return units[sum(b.quantity for b in bids) - 1]
+
+
+@given(books())
+def test_the_price_is_the_textbook_one_once_a_lone_buyers_waiting_work_is_set_aside(
+    book: tuple[list[Bid], list[Ask]],
+) -> None:
+    """With two or more buyers served the price is the textbook's lowest
+    clearing price. With one, it is the textbook price of the same book in
+    which that buyer asked only for what it received."""
+    bids, asks = book
+    result = clear(bids, asks)
+    if result.price is None:
+        return
+    by_order, _ = _filled(result)
+    served = {b.owner for b in bids if by_order[b.order_id]}
+    if len(served) == 1:
+        bids = [
+            dataclasses.replace(b, quantity=by_order[b.order_id]) if b.owner in served else b
+            for b in bids
+            if b.owner not in served or by_order[b.order_id]
+        ]
+
+    assert result.price == _textbook_price(bids, asks)
+
+
+@given(books())
+def test_the_price_is_the_dearest_offer_used_or_the_best_bid_left_wanting(
+    book: tuple[list[Bid], list[Ask]],
+) -> None:
+    bids, asks = book
+    result = clear(bids, asks)
+    if result.price is None:
+        return
+    by_order, by_offer = _filled(result)
+    served = {b.owner for b in bids if by_order[b.order_id]}
+    dearest_used = max(a.limit_price for a in asks if by_offer[a.offer_id])
+    left_wanting = [
+        b.limit_price for b in bids if by_order[b.order_id] < b.quantity and served != {b.owner}
+    ]
+
+    assert result.price == max([dearest_used, *left_wanting])
+
+
+@given(books())
+def test_no_cheaper_capacity_is_left_idle_and_priority_is_never_free(
+    book: tuple[list[Bid], list[Ask]],
+) -> None:
+    """Every offer below the price is used up, and a bid left wanting above the
+    price can only belong to the round's one buyer: nobody is served ahead of
+    a better bid without paying at least that bid."""
+    bids, asks = book
+    result = clear(bids, asks)
+    if result.price is None:
+        return
+    by_order, by_offer = _filled(result)
+    served = {b.owner for b in bids if by_order[b.order_id]}
+
+    assert all(by_offer[a.offer_id] == a.quantity for a in asks if a.limit_price < result.price)
+    for b in bids:
+        if by_order[b.order_id] < b.quantity and b.limit_price > result.price:
+            assert served == {b.owner}
+
+
+@given(books())
+def test_the_volume_is_all_the_demand_or_all_the_supply_at_the_price(
+    book: tuple[list[Bid], list[Ask]],
+) -> None:
+    """Whichever side is shorter at the price trades in full: if willing
+    demand and willing supply were both left over, they would have traded."""
+    bids, asks = book
+    result = clear(bids, asks)
+    if result.price is None:
+        assert (result.demand_at_price, result.supply_at_price) == (0, 0)
+        return
+
+    assert result.demand_at_price == sum(b.quantity for b in bids if b.limit_price >= result.price)
+    assert result.supply_at_price == sum(a.quantity for a in asks if a.limit_price <= result.price)
+    assert result.volume == min(result.demand_at_price, result.supply_at_price)
+
+
+@given(books())
+def test_priority_is_never_jumped(book: tuple[list[Bid], list[Ask]]) -> None:
+    """Once an order goes short, nothing behind it in the queue is filled."""
+    bids, asks = book
+    result = clear(bids, asks)
+    by_order, by_offer = _filled(result)
+
+    short = False
+    for b in sorted(bids, key=lambda b: (-b.limit_price, b.deadline, b.sequence)):
+        assert not (short and by_order[b.order_id])
+        short = short or by_order[b.order_id] < b.quantity
+    short = False
+    for a in sorted(asks, key=lambda a: (a.limit_price, a.house, a.sequence)):
+        assert not (short and by_offer[a.offer_id])
+        short = short or by_offer[a.offer_id] < a.quantity
+
+
+def _surplus(owner: str, truthful: list[Bid], result: Clearing) -> int:
+    """What a round is worth to a buyer whose true values are its limits in
+    ``truthful``, when its requests are all one size: the requests it got,
+    valued best first (the most they could be worth), less what it paid."""
+    if result.price is None:
+        return 0
+    owner_of = {b.order_id: b.owner for b in truthful}
+    received = sum(f.quantity for f in result.fills if owner_of[f.order_id] == owner)
+    worth, left = 0, received
+    for b in sorted((b for b in truthful if b.owner == owner), key=lambda b: -b.limit_price):
+        take = min(left, b.quantity)
+        worth += take * b.limit_price
+        left -= take
+    return worth - received * result.price
+
+
+def test_jumping_the_queue_with_a_low_value_order_does_not_pay() -> None:
+    """w2 values its second order at 3. Bidding 9 for it wins three slots ahead
+    of w1, but w1 is left wanting, so they cost 8 each: more than they are worth."""
+    offers = [ask("a1", "p1", 1, 5)]
+    truthful = [bid("o1", "w1", 8, 4, sequence=1), bid("o2", "w2", 6, 6, sequence=2), bid("o3", "w2", 3, 3, sequence=3)]
+    inflated = [*truthful[:2], bid("o3", "w2", 9, 3, sequence=3)]
+
+    honest, jumped = clear(truthful, offers), clear(inflated, offers)
+
+    assert (honest.price, _surplus("w2", truthful, honest)) == (6, 0)
+    assert (jumped.price, _surplus("w2", truthful, jumped)) == (8, -6)
+
+
+@given(books())
+def test_bidding_above_your_value_never_pays(book: tuple[list[Bid], list[Ask]]) -> None:
+    """With requests of one size, priority is not worth buying: whatever a
+    higher bid wins from another buyer, it wins at a price of at least the bid
+    it displaced. Every order is tried at every higher limit."""
+    bids, asks = book
+    honest = clear(bids, asks)
+
+    for chosen in bids:
+        for limit in range(chosen.limit_price + 1, 14):
+            inflated = [
+                dataclasses.replace(b, limit_price=limit) if b.order_id == chosen.order_id else b for b in bids
+            ]
+            assert _surplus(chosen.owner, bids, clear(inflated, asks)) <= _surplus(chosen.owner, bids, honest)
+
+
+@given(books(sellers=(*SELLERS, "w1"), tied_arrivals=True), st.randoms(use_true_random=False))
+def test_the_order_of_the_inputs_does_not_matter(
+    book: tuple[list[Bid], list[Ask]], rng: object
+) -> None:
+    """Over books with complete ties and with buyers who also sell, so the
+    tie-break and the list of blocked orders are both exercised."""
+    bids, asks = book
+    shuffled_bids, shuffled_asks = list(bids), list(asks)
+    rng.shuffle(shuffled_bids)  # type: ignore[attr-defined]
+    rng.shuffle(shuffled_asks)  # type: ignore[attr-defined]
+
+    assert clear(shuffled_bids, shuffled_asks) == clear(bids, asks)
+
+
+@given(books(sellers=(*SELLERS, "w1")))
+def test_an_account_never_trades_with_itself(book: tuple[list[Bid], list[Ask]]) -> None:
+    bids, asks = book
+    sellers = {a.owner for a in asks}
+    result = clear(bids, asks)
+    owner_of_order = {b.order_id: b.owner for b in bids}
+    owner_of_offer = {a.offer_id: a.owner for a in asks}
+
+    assert all(owner_of_order[f.order_id] != owner_of_offer[f.offer_id] for f in result.fills)
+    assert result.self_match_blocked == tuple(sorted(b.order_id for b in bids if b.owner in sellers))
+    # Blocked orders are simply absent: the rest of the round is unchanged.
+    without = clear([b for b in bids if b.owner not in sellers], asks)
+    assert dataclasses.replace(result, self_match_blocked=()) == without
+
+
+@given(books(), st.data())
+def test_splitting_an_order_changes_nothing(book: tuple[list[Bid], list[Ask]], data: st.DataObject) -> None:
+    """Two pieces of one order that keep its place in the queue get the price
+    and total fill of the whole. Arrival sequences are distinct, as the
+    exchange's sequence makes them."""
+    bids, asks = book
+    splittable = [b for b in bids if b.quantity > 1]
+    if not splittable:
+        return
+    whole = data.draw(st.sampled_from(splittable))
+    first = data.draw(st.integers(1, whole.quantity - 1))
+    # Doubling every sequence leaves room for the second piece right behind the first.
+    spaced = [dataclasses.replace(b, sequence=2 * b.sequence) for b in bids]
+    pieces = [
+        dataclasses.replace(b, quantity=first) if b.order_id == whole.order_id else b for b in spaced
+    ] + [
+        dataclasses.replace(
+            whole, order_id="piece", quantity=whole.quantity - first, sequence=2 * whole.sequence + 1
+        )
+    ]
+
+    before, after = clear(bids, asks), clear(pieces, asks)
+
+    assert (after.price, after.volume) == (before.price, before.volume)
+    before_fill, _ = _filled(before)
+    after_fill, _ = _filled(after)
+    assert after_fill[whole.order_id] + after_fill["piece"] == before_fill[whole.order_id]
+
+
+def test_raising_a_filled_orders_limit_can_change_which_provider_serves_it() -> None:
+    asks = [ask("cheap", "p1", 20), ask("dear", "p2", 30)]
+
+    before = clear([bid("o1", "w1", 50, sequence=1), bid("o2", "w2", 40, sequence=2)], asks)
+    after = clear([bid("o1", "w1", 50, sequence=1), bid("o2", "w2", 60, sequence=2)], asks)
+
+    assert before.fills == (Fill("o1", "cheap", 1), Fill("o2", "dear", 1))
+    assert after.fills == (Fill("o2", "cheap", 1), Fill("o1", "dear", 1))
+    assert (before.price, after.price) == (30, 30)
+
+
+@given(books(), st.data())
+def test_raising_the_limit_of_a_filled_order_moves_neither_the_price_nor_any_quantity(
+    book: tuple[list[Bid], list[Ask]], data: st.DataObject
+) -> None:
+    """The price, the volume, and how much every order and every offer trades
+    stay as they were. Which offer serves which order can change."""
+    bids, asks = book
+    before = clear(bids, asks)
+    before_fill, _ = _filled(before)
+    full = [b for b in bids if before_fill[b.order_id] == b.quantity]
+    if not full:
+        return
+    winner = data.draw(st.sampled_from(full))
+    raised = [
+        dataclasses.replace(b, limit_price=b.limit_price + data.draw(st.integers(1, 20)))
+        if b.order_id == winner.order_id
+        else b
+        for b in bids
+    ]
+
+    after = clear(raised, asks)
+
+    assert (after.price, after.volume) == (before.price, before.volume)
+    assert _filled(after) == _filled(before)
