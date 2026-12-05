@@ -56,8 +56,9 @@ limits the fleet has outgrown:
   Two later runs the same day did not reproduce it (step 4, "Locality,
   measured"): the pinned arm tied or lost to the canonical arm both times,
   including a repeat of the exact protocol above, where it hit 18 of 48
-  instead of 44. So locality is not, for now, a measured benefit of
-  `only`; the balancer arm showed only that `only` costs no cache hits.
+  instead of 44. In both, the one-region control hit too rarely for the
+  rule in step 4 to judge the balancer, so both are inconclusive. So
+  locality is not, for now, a measured benefit of `only`.
 
   Our working hypothesis is that the gain comes from the provider's
   regional cache, not our sticky routing, which does not hold a session
@@ -700,10 +701,12 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
-- **Locality, measured.** "Why" counts locality as a benefit of `only`,
-  from the 2026-12-05 measurement, which compared the canonical name with
-  one region's own name: the one-region arm won by 27 percentage points of
-  cached share. Before `only`, repeat it with the balancer as a third arm.
+- **Locality, measured.** "Why" names locality as a possible benefit of
+  `only`, from a first 2026-12-05 measurement, which compared the canonical
+  name with one region's own name: the one-region arm won by 27 percentage
+  points of cached share. Two later runs did not confirm it (results
+  below), so the benefit is unconfirmed. Before relying on it, repeat the
+  measurement with the balancer as a third arm.
   After `only`, the canonical arm is the balancer arm; rerun it once. Write
   each result down here.
 
@@ -720,10 +723,13 @@ is a reviewed change:
   number (in the third, turns 2 to 5 hit 28%, 19%, 39% and 61% across all
   arms), including the arms that never left one region. So the implicit
   cache seems to need a few requests to warm, whatever the routing. The
-  balancer arm stayed in its first region on every turn and passed the
-  rule above both times, but region pinning showed no gain in either run,
-  and the first run's gap did not come back. Treat the locality benefit as
-  unconfirmed. Each run cost about $2.40.
+  one-region control hit 29 and 18 of 48 (60% and 38%), below the rule's
+  70%, so under the rule below both runs are inconclusive. The balancer
+  arm did stay in its first region on every turn, and hit about as often
+  as the control, but with the cache this weak that shows little. Region
+  pinning showed no gain in either run, and the first run's gap did not
+  come back. Treat the locality benefit as unconfirmed. Each run cost
+  about $2.40.
 
   Who runs it and who pays: an operator, by hand, with the owner's OK for
   each run, using an API key of an internal test workspace, which is billed
