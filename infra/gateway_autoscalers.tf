@@ -57,7 +57,8 @@
 # CI's apply refuses both: scripts/deploy/check_gateway_autoscaler_plan.py
 # refuses a plan that changes any autoscaler while the deploy journal holds
 # the gcp gateway lease or a gateway workflow run is unfinished, and when it
-# cannot read either. An apply run by hand has no such guard.
+# cannot read either. That is a timing margin, not a lock (the design note
+# has the numbers). An apply run by hand has no such guard.
 #
 # Removing a group from local.gateway_groups (gateway_lb.tf) plans this
 # file's autoscaler for it as a deletion, which the apply's plan guard

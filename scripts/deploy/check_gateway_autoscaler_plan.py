@@ -17,7 +17,9 @@ this moment:
     only from its admission onward, after its build, and the stockout
     workflow holds none.
 
-Anything it cannot read refuses: the plan, the journal, the repository, a
+Each read of the journal and of the runs is tried three times, with a short
+wait between, so one transient error does not refuse the apply. Anything it
+still cannot read refuses: the plan, the journal, the repository, a
 workflow's runs. The whole apply waits then, not only the autoscaler.
 
 Why (docs/design/gateway-load-balancer.md, step 5): the gateway tooling owns
@@ -28,10 +30,25 @@ region's gates never see. And Terraform's update of an autoscaler sends the
 mode it last read, so an update during a roll can put back a mode the tooling
 changed.
 
-What it cannot see: a rollout admitted after this check and before the apply
-ends (the apply follows within seconds, and a rollout's build takes far
-longer than that), and a region recovered or rolled by hand from an
-operator's machine.
+It is a timing margin, not a lock. Nothing stops a rollout that starts after
+the runs are listed. A re-run of a deploy (`gh run rerun --failed`, the way
+most deploy attempts run) skips the build: it takes the lease about 30 s
+after it starts, and its first suspend comes about 140 s after it starts.
+The journal is read last, so such a rollout either holds the lease by then,
+which refuses, or started less than about 30 s before the read. The
+autoscalers depend on no other resource, so the apply that follows this
+check changes them in its first batch, about 10 to 30 s in (Terraform walks
+ten resources at a time, so a plan with many other independent changes can
+delay them). That is at most about a minute after such a rollout started,
+against about 140 s before its first suspend, which then holds them as it
+would anyway. A stockout run that starts after the listing holds no lease;
+its tool checks for an autoscaler before it resizes or deletes, so one
+created after the workflow's detach step makes it refuse at its next check.
+The robust option is for infra-apply to hold the gcp gateway lease itself
+around an apply that changes an autoscaler; this guard does not.
+
+What it cannot see at all: a region recovered or rolled by hand from an
+operator's machine, and an apply run outside CI.
 """
 
 from __future__ import annotations
@@ -40,8 +57,9 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Callable
-from typing import Any, TextIO
+from typing import Any, TextIO, TypeVar
 
 from scripts.deploy.cloud_rollout import GITHUB_REPOSITORY_IDS, URI, Coordinator, GCSStore
 
@@ -54,10 +72,28 @@ GATEWAY_WORKFLOWS = ("deploy-enclave-gcp.yml", "relieve-mig-stockout.yml")
 # Every status GitHub gives a run that has not completed.
 UNFINISHED = ("queued", "in_progress", "waiting", "requested", "pending")
 UNCHANGED = frozenset({"no-op", "read"})
+# Each read is tried this many times, with these waits between the tries.
+ATTEMPTS = 3
+BACKOFF_SECONDS = (1, 3)
+
+Sleep = Callable[[float], None]
+T = TypeVar("T")
 
 
 class Unreadable(Exception):
     """Something the decision needs could not be read. Refuse."""
+
+
+def retried(read: Callable[[], T], sleep: Sleep) -> T:
+    """read(), tried ATTEMPTS times; the last failure is raised."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return read()
+        except Exception:  # any failure to read may be transient; the last one is raised
+            if attempt == ATTEMPTS - 1:
+                raise
+            sleep(BACKOFF_SECONDS[attempt])
+    raise AssertionError("unreachable")
 
 
 def autoscaler_changes(plan: Any) -> list[str]:
@@ -86,16 +122,21 @@ def read_gcp_lanes() -> Any:
     return Coordinator(GCSStore()).lanes("gcp")
 
 
-def gateway_lease(read_lanes: Callable[[], Any]) -> str | None:
+def gateway_lease(read_lanes: Callable[[], Any], sleep: Sleep) -> str | None:
     """Why the deploy journal shows a gcp gateway rollout, or None."""
-    try:
-        lanes = read_lanes()
-    except Exception as exc:  # every failure to read is a refusal, whatever raised it
-        raise Unreadable(f"the deploy journal {URI} is unreadable ({type(exc).__name__}: {exc})") from exc
-    lane = lanes.get("lanes") if isinstance(lanes, dict) else None
-    gateway = lane.get("gateway") if isinstance(lane, dict) else None
-    if not isinstance(gateway, dict) or type(gateway.get("held")) is not bool:
-        raise Unreadable(f"the deploy journal {URI} has no readable gcp gateway lane")
+
+    def once() -> dict[str, Any]:
+        try:
+            lanes = read_lanes()
+        except Exception as exc:  # every failure to read is a refusal, whatever raised it
+            raise Unreadable(f"the deploy journal {URI} is unreadable ({type(exc).__name__}: {exc})") from exc
+        lane = lanes.get("lanes") if isinstance(lanes, dict) else None
+        gateway = lane.get("gateway") if isinstance(lane, dict) else None
+        if not isinstance(gateway, dict) or type(gateway.get("held")) is not bool:
+            raise Unreadable(f"the deploy journal {URI} has no readable gcp gateway lane")
+        return gateway
+
+    gateway = retried(once, sleep)
     if gateway["held"]:
         return f"the gcp gateway lease is held (state {gateway.get('state')!r}) in {URI}"
     return None
@@ -116,24 +157,36 @@ def gh_api(path: str) -> tuple[int, Any]:
         raise Unreadable(f"{path}: {type(exc).__name__}: {exc}") from exc
 
 
-def gateway_runs(api: Callable[[str], tuple[int, Any]]) -> list[str]:
+def read_json(api: Callable[[str], tuple[int, Any]], path: str, valid: Callable[[dict[str, Any]], bool],
+              sleep: Sleep) -> dict[str, Any]:
+    """One GitHub API answer that passes `valid`, tried ATTEMPTS times."""
+
+    def once() -> dict[str, Any]:
+        code, body = api(path)
+        if code != 0 or not isinstance(body, dict) or not valid(body):
+            raise Unreadable(f"{path}: unreadable (exit {code})")
+        return body
+
+    return retried(once, sleep)
+
+
+def gateway_runs(api: Callable[[str], tuple[int, Any]], sleep: Sleep) -> list[str]:
     """The unfinished runs of the gateway workflows, one line each."""
     path = f"repos/{GATEWAY_REPOSITORY}"
-    code, body = api(path)
-    repository_id = body.get("id") if isinstance(body, dict) else None
-    if code != 0 or type(repository_id) is not int:
-        raise Unreadable(f"{path}: unreadable (exit {code})")
+    repository_id = read_json(api, path, lambda answer: type(answer.get("id")) is int, sleep)["id"]
+    # A definite answer, not a failed read: no retry.
     if repository_id != GITHUB_REPOSITORY_IDS[GATEWAY_REPOSITORY]:
         raise Unreadable(f"{path} resolves to another repository (id {repository_id})")
     running = []
     for workflow in GATEWAY_WORKFLOWS:
         for status in UNFINISHED:
             path = f"repos/{GATEWAY_REPOSITORY}/actions/workflows/{workflow}/runs?status={status}&per_page=5"
-            code, body = api(path)
-            total = body.get("total_count") if isinstance(body, dict) else None
-            runs = body.get("workflow_runs") if isinstance(body, dict) else None
-            if code != 0 or type(total) is not int or not isinstance(runs, list):
-                raise Unreadable(f"{path}: unreadable (exit {code})")
+            body = read_json(
+                api, path,
+                lambda answer: type(answer.get("total_count")) is int and isinstance(answer.get("workflow_runs"), list),
+                sleep,
+            )
+            total, runs = body["total_count"], body["workflow_runs"]
             if total:
                 urls = [run.get("html_url") for run in runs if isinstance(run, dict)]
                 shown = ", ".join(url for url in urls if isinstance(url, str)) or "no URL listed"
@@ -145,14 +198,18 @@ def main(
     stdin: TextIO = sys.stdin,
     read_lanes: Callable[[], Any] = read_gcp_lanes,
     api: Callable[[str], tuple[int, Any]] = gh_api,
+    sleep: Sleep = time.sleep,
 ) -> int:
     try:
         changed = autoscaler_changes(json.load(stdin))
         if not changed:
             print("Terraform plan changes no region autoscaler; no rollout check needed.")
             return 0
-        lease = gateway_lease(read_lanes)
-        reasons = ([lease] if lease else []) + gateway_runs(api)
+        reasons = gateway_runs(api, sleep)
+        # The journal last, nearest the apply (see the timing note above).
+        lease = gateway_lease(read_lanes, sleep)
+        if lease:
+            reasons.append(lease)
     except Exception as exc:  # fail closed: an error is never a pass
         print(
             "Refusing automated Terraform apply: it changes an autoscaler, and whether a GCP gateway "

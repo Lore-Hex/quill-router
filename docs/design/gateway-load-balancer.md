@@ -593,9 +593,10 @@ follow gcloud's convention all the same. The project is the one the tooling
 defaults to.
 
 **The stockout tool detaches the autoscaler.** The next apply of this root
-creates it again, in `ONLY_SCALE_OUT`. Applies run only when a change to
-`infra/` is merged, so that may be days later; until then the group has a
-fixed size, as every group did before this step.
+creates it again, in `ONLY_SCALE_OUT`. Applies run when a change to `infra/`
+or to `sites/token-exchange/markets.json` is merged to main, or when someone
+dispatches the workflow, so that may be days later; until then the group has
+a fixed size, as every group did before this step.
 
 **Never during a gateway rollout.** Two kinds of apply must not run while a
 GCP gateway rollout runs:
@@ -627,19 +628,37 @@ these shows a rollout:
   lease only after its build, and the stockout workflow takes none, so the
   lease alone would miss both.
 
-It fails closed. If it cannot read the journal, the repository or a
-workflow's runs, it refuses the apply. A plan that changes no autoscaler
-passes without reading anything, so the guard is no new way for an unrelated
-apply to fail. A refusal stops the whole apply, not just the autoscaler. A
-merge of `infra/` that lands during a rollout therefore applies nothing
-while the plan still changes an autoscaler (after a stockout run, every
-plan does until one applies). Dispatch the workflow (operation `terraform`)
-again once the rollout has finished.
+Each read of the journal and of the runs is tried three times, a second
+and then three seconds apart, so one transient error does not refuse the
+apply. It fails closed: if it still cannot read the journal, the repository
+or a workflow's runs, it refuses. A plan that changes no autoscaler passes
+without reading anything, so the guard is no new way for an unrelated apply
+to fail. A refusal stops the whole apply, not just the autoscaler. An apply
+that runs during a rollout therefore applies nothing while its plan still
+changes an autoscaler (after a stockout run, every plan does until one
+applies). Dispatch the workflow (operation `terraform`) again once the
+rollout has finished.
 
-What it cannot see:
+**It is a timing margin, not a lock.** Nothing stops a rollout that starts
+after the runs are listed. The fast case is a re-run
+(`gh run rerun --failed`, which is how most deploy attempts run). It skips
+the build: the lease is taken about 30 s after the run starts, and the
+first suspend comes about 140 s after it starts. The guard reads the journal
+last, after the runs. So a re-run that started before that read either holds
+the lease, which refuses, or started less than about 30 s earlier. The
+autoscalers depend on no other resource, so the apply that follows changes
+them in its first batch, about 10 to 30 s in. That is at most about a minute
+after such a rollout started, against about 140 s before its first suspend,
+which then holds them as usual. Terraform walks ten resources at a time, so
+a plan with many other independent changes can delay them and shrink that
+margin. A stockout run that starts after the listing holds no lease. Its
+tool checks for an autoscaler before it resizes or deletes anything, so one
+created after the workflow's detach step makes it refuse at its next check.
+The robust option is for infra-apply to take the gcp gateway lease itself
+around an apply that changes an autoscaler. This change does not do that.
 
-- a rollout admitted between the check and the end of the apply. The apply
-  follows within seconds, and a rollout's build takes far longer;
+What it cannot see at all:
+
 - a recovery or roll run by hand from an operator's machine;
 - an apply run locally, which this root's rule already forbids.
 

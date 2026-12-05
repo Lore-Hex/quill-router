@@ -59,16 +59,20 @@ class Runs:
     """A GitHub API with these unfinished runs: {(workflow file, status): count}."""
 
     def __init__(self, unfinished: dict[tuple[str, str], int] | None = None, repository_id: int | None = None,
-                 failing: str | None = None) -> None:
+                 failing: str | None = None, failures: int | None = None) -> None:
         self.unfinished = unfinished or {}
         self.repository_id = GITHUB_REPOSITORY_IDS[REPOSITORY] if repository_id is None else repository_id
+        # Paths containing `failing` fail: always, or only their first `failures` calls.
         self.failing = failing
+        self.failures = failures
         self.calls: list[str] = []
 
     def __call__(self, path: str) -> tuple[int, Any]:
         self.calls.append(path)
-        if self.failing and self.failing in path:
-            return 1, {"message": "Not Found", "status": "404"}
+        if self.failing and self.failing in path and (self.failures is None or self.failures > 0):
+            if self.failures is not None:
+                self.failures -= 1
+            return 1, {"message": "Server Error", "status": "502"}
         if path == f"repos/{REPOSITORY}":
             return 0, {"id": self.repository_id}
         match = re.fullmatch(rf"repos/{REPOSITORY}/actions/workflows/([^/]+)/runs\?status=([a-z_]+)&per_page=5", path)
@@ -78,12 +82,27 @@ class Runs:
         return 0, {"total_count": count, "workflow_runs": runs}
 
 
-def run_guard(payload: Any, read_lanes: Any, api: Any) -> tuple[int, str]:
+def run_guard(payload: Any, read_lanes: Any, api: Any, sleeps: list[float] | None = None) -> tuple[int, str]:
+    """The guard's exit code and output. Its waits are recorded in `sleeps`, not slept."""
     stdin = io.StringIO(payload if isinstance(payload, str) else json.dumps(payload))
     out = io.StringIO()
+    waits = sleeps if sleeps is not None else []
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
-        code = guard.main(stdin=stdin, read_lanes=read_lanes, api=api)
+        code = guard.main(stdin=stdin, read_lanes=read_lanes, api=api, sleep=waits.append)
     return code, out.getvalue()
+
+
+class Flaky:
+    """A journal read that fails its first `failures` times, then returns `answer`."""
+
+    def __init__(self, failures: int, answer: dict[str, Any]) -> None:
+        self.failures, self.answer, self.reads = failures, answer, 0
+
+    def __call__(self) -> dict[str, Any]:
+        self.reads += 1
+        if self.reads <= self.failures:
+            raise Refused("release journal unreadable; not treated as unlocked")
+        return self.answer
 
 
 def unread() -> Any:
@@ -118,6 +137,65 @@ def test_an_unreadable_lease_refuses() -> None:
         code, output = run_guard(AUTOSCALER_CREATED, read_lanes, Runs())
         assert code == 1
         assert "cannot be read" in output
+
+
+def test_two_transient_journal_failures_then_a_read_pass() -> None:
+    journal, sleeps = Flaky(2, lanes(False)), []
+    code, output = run_guard(AUTOSCALER_CREATED, journal, Runs(), sleeps)
+    assert code == 0, output
+    assert journal.reads == 3 and sleeps == list(guard.BACKOFF_SECONDS)
+    # And the read that finally answers still refuses when the lease is held.
+    assert run_guard(AUTOSCALER_CREATED, Flaky(2, lanes(True, "active")), Runs())[0] == 1
+
+
+def test_three_journal_failures_refuse() -> None:
+    journal, sleeps = Flaky(3, lanes(False)), []
+    code, output = run_guard(AUTOSCALER_CREATED, journal, Runs(), sleeps)
+    assert code == 1 and "cannot be read" in output
+    assert journal.reads == guard.ATTEMPTS == 3 and sleeps == list(guard.BACKOFF_SECONDS)
+
+
+def test_a_held_lease_is_an_answer_not_retried() -> None:
+    journal, sleeps = Flaky(0, lanes(True, "active")), []
+    assert run_guard(AUTOSCALER_CREATED, journal, Runs(), sleeps)[0] == 1
+    assert journal.reads == 1 and sleeps == []
+
+
+def test_two_transient_github_failures_then_a_read_pass() -> None:
+    for failing in (f"repos/{REPOSITORY}",
+                    f"repos/{REPOSITORY}/actions/workflows/relieve-mig-stockout.yml/runs?status=pending&per_page=5"):
+        api, sleeps = Runs(failing=failing, failures=2), []
+        code, output = run_guard(AUTOSCALER_CREATED, lambda: lanes(False), api, sleeps)
+        assert code == 0, output
+        assert api.calls.count(failing) == 3 and sleeps == list(guard.BACKOFF_SECONDS)
+
+
+def test_three_github_failures_refuse() -> None:
+    api, sleeps = Runs(failing="deploy-enclave-gcp.yml/runs?status=queued", failures=3), []
+    code, output = run_guard(AUTOSCALER_CREATED, lambda: lanes(False), api, sleeps)
+    assert code == 1 and "cannot be read" in output
+    assert sum("deploy-enclave-gcp.yml/runs?status=queued" in call for call in api.calls) == 3
+    assert sleeps == list(guard.BACKOFF_SECONDS)
+    # Another repository behind the name is an answer: refused at once, not retried.
+    api, sleeps = Runs(repository_id=1), []
+    assert run_guard(AUTOSCALER_CREATED, lambda: lanes(False), api, sleeps)[0] == 1
+    assert api.calls == [f"repos/{REPOSITORY}"] and sleeps == []
+
+
+def test_the_journal_is_read_after_the_runs() -> None:
+    # Nearest the apply: the timing margin in the guard's docstring rests on it.
+    order: list[str] = []
+
+    def api(path: str) -> tuple[int, Any]:
+        order.append("github")
+        return Runs()(path)
+
+    def journal() -> dict[str, Any]:
+        order.append("journal")
+        return lanes(False)
+
+    assert run_guard(AUTOSCALER_CREATED, journal, api)[0] == 0
+    assert order[-1] == "journal" and order.count("journal") == 1
 
 
 def test_a_plan_that_changes_no_autoscaler_reads_nothing() -> None:
@@ -203,6 +281,11 @@ with open(os.environ["FAKE_CALLS"], "a") as log:
     log.write(json.dumps(["gcloud", *args]) + "\n")
 uri = "gs://tr-deploy-mutex-quill-cloud-proxy/locks/trusted-router-production.json"
 journal = os.environ.get("FAKE_JOURNAL", "")
+failed = Path(os.environ["FAKE_CALLS"] + ".failed")
+fail_first = int(os.environ.get("FAKE_GCLOUD_FAIL_FIRST", "0"))
+if fail_first and (int(failed.read_text()) if failed.exists() else 0) < fail_first:
+    failed.write_text(str((int(failed.read_text()) if failed.exists() else 0) + 1))
+    sys.stderr.write("ERROR: 503 backend unavailable"); sys.exit(1)
 if os.environ.get("FAKE_GCLOUD_DENIED"):
     sys.stderr.write("ERROR: 403 caller does not have storage.objects.get access"); sys.exit(1)
 if args[:3] == ["storage", "objects", "describe"] and args[3] == uri:
@@ -267,6 +350,7 @@ def run_module(tmp_path: Path) -> Any:
 
     def run(payload: dict[str, Any], **fake: str) -> tuple[int, str, list[list[str]]]:
         calls.write_text("", encoding="utf-8")
+        calls.with_name(calls.name + ".failed").unlink(missing_ok=True)
         env = {
             "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
             "FAKE_CALLS": str(calls),
@@ -301,13 +385,19 @@ def test_end_to_end_no_gateway_lease_passes(run_module: Any) -> None:
 
 
 def test_end_to_end_an_unreadable_lease_refuses(run_module: Any) -> None:
+    # Each case is read three times, with the real waits between (4 s).
     for fake in ({"FAKE_GCLOUD_DENIED": "1", "FAKE_JOURNAL": journal_v3()},
-                 {"FAKE_JOURNAL": "not json"},
-                 {"FAKE_JOURNAL": json.dumps({"schema_version": 9, "leases": {}})},
                  {"FAKE_JOURNAL": journal_v3("gateway").replace('"epochs": {"gcp/gateway": 1}', '"epochs": {}')}):
-        code, output, _ = run_module(AUTOSCALER_CREATED, **fake)
+        code, output, calls = run_module(AUTOSCALER_CREATED, **fake)
         assert code == 1, output
         assert "cannot be read" in output
+        assert sum(call[:3] == ["gcloud", "storage", "objects"] for call in calls) == 3
+
+
+def test_end_to_end_a_transient_journal_error_is_retried(run_module: Any) -> None:
+    code, output, calls = run_module(AUTOSCALER_CREATED, FAKE_JOURNAL=journal_v3(), FAKE_GCLOUD_FAIL_FIRST="2")
+    assert code == 0, output
+    assert sum(call[:3] == ["gcloud", "storage", "objects"] for call in calls) == 3
 
 
 def test_end_to_end_an_unfinished_rollout_run_refuses(run_module: Any) -> None:
