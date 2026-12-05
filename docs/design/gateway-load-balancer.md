@@ -612,15 +612,23 @@ is a reviewed change:
   canonical name holds VMs: not a drained region's replacements, nor the
   last-good VMs of regions an incident has taken out of the canonical name.
   The one state that would add them is a canonical name of a single VM that
-  its region's record does not list yet, which the floor does not publish.
+  its region's record does not list yet, which the floor does not publish
+  (or, with a resolver that names no canonical host, lists as its only
+  address, below).
 
   A cold region's name is a CNAME to the canonical name, and under `only` it
   resolves to the balancer's address too. The collector tells it from a
   promoted region directly: it asks the resolver for the canonical name of
   each answer (`AI_CANONNAME`), and an answer under another name is an
   alias, not a region's own record. glibc, the control plane's resolver,
-  always reports it; an answer without one is taken as the region's own,
-  which errs toward today's targets.
+  always reports it. An answer without one is taken as the region's own
+  unless it is exactly the canonical name's addresses, which is what a cold
+  region's CNAME resolves to, so it cannot keep the run on the balancer's
+  address alone. While the regional names are in use, every answer without
+  a canonical name is also an error, as a name that does not resolve is:
+  the run cannot tell a cold region from a promoted one without it, so it
+  reports itself incomplete instead of accepting the answer. Under `off` and
+  `mixed` such an answer changes nothing.
 
   Under `only`, every address the regional names list becomes a target, with
   the canonical name as server name and `Host`, as before. The balancer's

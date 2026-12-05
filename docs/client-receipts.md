@@ -40,8 +40,9 @@ gateway names. When the canonical name is one address that no region's own
 record lists (the gateway load balancer's address under its setting `only`,
 docs/design/gateway-load-balancer.md), their addresses are collected too, so
 every gateway VM is still read on each pass; a per-region name that does not
-resolve then makes the pass incomplete. Otherwise the targets are the
-canonical name's, and a failed lookup is a warning. Cloud Scheduler invokes
+resolve, or whose answer carries no canonical name, then makes the pass
+incomplete. Otherwise the targets are the canonical name's, and a failed
+lookup is a warning. Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
 token; only complete passes record the `job:receipt-key-collector`
 heartbeat: a target that fails makes the pass answer 503. A
