@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import threading
 import tracemalloc
 
 import pytest
@@ -10,9 +11,15 @@ import pytest
 from scripts.async_settle import shadow_v2_window as command
 from tests.shadow_v2_gate_cache import payloadgraph_shared_lookup_cache  # noqa: F401
 from tests.shadow_v2_pack_round5_captures import captured_day
+from tests.shadow_v2_pack_round5_peaks import (
+    isolated_peak,
+    materialised_lookup,
+    native_transport,
+    record_spool,
+    whole_file_transport,
+)
 from tests.test_async_settle_shadow_v2_pack_window import make_predecessor
 from trusted_router.async_settle_shadow_v2_pack_plan import PackFiles
-from trusted_router.async_settle_shadow_v2_pack_records import RecordSpool, captured_native
 from trusted_router.detached_jws import canonical
 
 
@@ -69,38 +76,59 @@ def test_real_window_missing_support_is_recorded(tmp_path, eight_day_sources):
     assert '2026-10-16' in result['inputs']['days']
 
 
+# The tracer counts every thread in the process. These run in their own interpreter
+# (tests/shadow_v2_pack_round5_peaks.py) so threads that earlier tests left in this
+# xdist worker cannot add their allocations to the peak.
 def test_record_spool_memory_and_repeatable_lookup(tmp_path):
-    spool = RecordSpool(tmp_path / 'records')
-    tracemalloc.start()
-    try:
-        for index in range(512):
-            spool.append(dict(index=index, body=str(index) + 'x' * 32768), keys=('all',))
-        assert sum(len(record['body']) for record in spool.lookup('all')) > 16_000_000
-        assert [record['index'] for record in spool.lookup('all')] == list(range(512))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    peak = isolated_peak(record_spool, tmp_path)
     assert peak < 2_000_000, peak
 
 
 def test_native_transport_is_repeatable_and_bounded(tmp_path):
-    path = tmp_path / 'native.json'
-    with path.open('w') as stream:
-        stream.write('{"days":["2026-10-12"],"rows":[')
-        for index in range(512):
-            if index:
-                stream.write(',')
-            stream.write(canonical(dict(kind='sample', id=str(index), raw='x' * 32768)).decode())
-        stream.write('],"attachments":[],"ledgers":[],"preimages":[]}')
-    tracemalloc.start()
-    try:
-        native = captured_native(path, tmp_path / 'spool')
-        assert sum(1 for _ in native['rows']) == 512
-        assert sum(1 for _ in native['rows']) == 512
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    peak = isolated_peak(native_transport, tmp_path)
     assert peak < 2_000_000, peak
+
+
+@pytest.mark.parametrize('regression', [materialised_lookup, whole_file_transport])
+def test_isolated_peak_still_fails_a_reader_that_holds_every_row(tmp_path, regression):
+    # Negative control: the child traces the reader's own heap, so keeping all
+    # 512 bodies of 32 KiB resident at once is far over the 2 MB bound.
+    peak = isolated_peak(regression, tmp_path)
+    assert peak > 16_000_000, peak
+
+
+def test_worker_threads_inflate_an_in_process_peak_but_not_the_isolated_one(tmp_path):
+    # Stands in for a thread an earlier test left running in this worker.
+    stop, first, allocations = threading.Event(), threading.Event(), [0]
+
+    def leftover() -> None:
+        while not stop.is_set():
+            block = bytearray(8_000_000)
+            allocations[0] += 1
+            first.set()
+            del block
+            stop.wait(0.01)
+
+    thread = threading.Thread(target=leftover, daemon=True)
+    call = record_spool(tmp_path / 'in-process')
+    try:
+        tracemalloc.start()
+        try:
+            thread.start()
+            assert first.wait(30)
+            call()  # The measurement these guards used to make, in this worker.
+            _, in_process = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        before = allocations[0]
+        isolated = isolated_peak(record_spool, tmp_path / 'isolated')
+        assert allocations[0] > before, 'the thread stopped before the child measured'
+    finally:
+        stop.set()
+        if thread.is_alive():
+            thread.join()
+    assert in_process > 8_000_000, in_process
+    assert isolated < 2_000_000, isolated
 
 
 @pytest.mark.parametrize('day', [f'2026-10-{n:02d}' for n in range(7, 15)])
