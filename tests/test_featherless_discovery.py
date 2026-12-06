@@ -94,6 +94,23 @@ def test_discovers_eligible_models_beyond_first_page(monkeypatch):
     assert pages_seen == [1, 2, 3]
 
 
+def test_huihui_qwen_is_scoped_to_exact_publisher_variant_and_plan(catalog):
+    _, listing, _, manifest = catalog
+    native = "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+    source = {"id": native, "available_on_current_plan": True, "context_length": 32768,
+              "pricing": {"prompt": "0.0000016", "completion": "0.000012"}}
+    listing.extend([source, {**source, "id": native.replace("huihui-ai/", "mirror/")},
+                    {**source, "id": native + "-other"}])
+    assert not featherless._is_discovery_candidate({**source, "available_on_current_plan": False})
+    result = featherless.fetch()
+    assert [key for key in result.prices if "huihui" in key] == [native.lower()]
+    featherless.write_provider_manifest(result)
+    row = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == native.lower())
+    assert (row["upstream_id"], row["input_token_price_per_m"], row["output_token_price_per_m"]) == (
+        native, 1_600_000, 12_000_000,
+    )
+
+
 @pytest.mark.parametrize("broken", ["repeat", "short", "shift", "oversize", "missing", "overlap", "conflict"])
 def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
     def listing(url, *, extra_headers, follow_redirects):
