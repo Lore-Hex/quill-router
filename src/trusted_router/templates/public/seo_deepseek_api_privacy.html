@@ -1,17 +1,17 @@
 {% extends "public/_base.html" %}
 {% block body %}
-<section class="panel"><div class="panel-body"><p><strong>Looking for uncensored or abliterated DeepSeek?</strong> Try <a href="/abliterated-deepseek">uncensored DeepSeek for cyberdefense</a> through Maple's dedicated Confidential route. It is a separate checkpoint from stock DeepSeek, with an explicit provider selection and a ready-to-copy API example.</p></div></section>
+<section class="panel"><div class="panel-body"><p><strong>Looking for uncensored or abliterated DeepSeek?</strong> Try <a href="/abliterated-deepseek">uncensored DeepSeek for cyberdefense</a> through Maple's dedicated Verified route. It is a separate checkpoint from stock DeepSeek, with an explicit provider selection and a ready-to-copy API example.</p></div></section>
 <section class="marketing-split" aria-label="DeepSeek V4 API privacy">
   <div class="marketing-copy">
     <span class="eyebrow">DeepSeek API privacy</span>
-    <h2>DeepSeek V4 on attested infrastructure. With Confidential privacy, your prompts never reach the model vendor.</h2>
+    <h2>DeepSeek V4 on attested infrastructure. With Verified privacy, your prompts never reach the model vendor.</h2>
     <p><strong>Is the DeepSeek API private?</strong> TrustedRouter never logs prompt or output content. Set <code>provider.min_privacy</code> to <code>confidential</code> to run DeepSeek on an eligible third-party confidential-compute host. If no eligible route is available, TrustedRouter returns an error and keeps your privacy requirement in force.</p>
-    <p>Zero data retention (ZDR) limits routing to providers with an explicit zero-retention policy. Confidential adds verified provider compute and end-to-end encryption. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
+    <p>Zero data retention (ZDR) limits routing to providers with an explicit zero-retention policy. Verified adds verified provider compute and end-to-end encryption. You can check each route’s privacy tier in the <a href="/models?query=deepseek">DeepSeek catalog</a>.</p>
     <p>Keep your OpenAI SDK. Set the TrustedRouter base URL and API key, then choose a DeepSeek model and privacy level for your request.</p>
     <p><a class="btn primary" href="/pricing">See DeepSeek pricing</a> <a class="btn" href="/security">Check the attestation</a></p>
   </div>
   <div class="copy-terminal">
-    <div class="code-head"><span>Require Confidential DeepSeek routing</span><span>Python</span></div>
+    <div class="code-head"><span>Require Verified DeepSeek routing</span><span>Python</span></div>
     <pre><code>import os
 from openai import OpenAI
 
@@ -28,9 +28,9 @@ r = client.chat.completions.create(
   </div>
 </section>
 <section class="marketing-grid three">
-  <div class="marketing-card"><span class="card-label">Hosting</span><h3>Confidential skips the vendor</h3><p>Confidential requests run only on third-party confidential-compute hosts, never on DeepSeek's own API. Standard routing can include it. EU-focused routing is available through the <a href="/eu">EU gateway</a>.</p></div>
+  <div class="marketing-card"><span class="card-label">Hosting</span><h3>Verified skips the vendor</h3><p>Verified requests run only on third-party confidential-compute hosts, never on DeepSeek's own API. Standard routing can include it. EU-focused routing is available through the <a href="/eu">EU gateway</a>.</p></div>
   <div class="marketing-card"><span class="card-label">Proof</span><h3>Attestation you can run</h3><p>Inspect the gateway source and published image digest, then follow the verification steps to check the deployed gateway. Details at <a href="/security">/security</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routing requires an explicit provider ZDR posture. Confidential routing adds verified provider compute and end-to-end encryption. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
+  <div class="marketing-card"><span class="card-label">Retention</span><h3>No prompt or output logs</h3><p>{{ content_handling_claim }} Zero-Data-Retention routing requires an explicit provider ZDR posture. Verified routing adds verified provider compute and end-to-end encryption. See <a href="/llm-zero-data-retention">zero data retention</a>.</p></div>
 </section>
 <section class="marketing-split" aria-label="DeepSeek zero data retention setup">
   <div class="marketing-copy">
@@ -54,8 +54,8 @@ r = client.chat.completions.create(
   <div class="matrix-row matrix-head"><span></span><strong>api.deepseek.com</strong><strong>TrustedRouter</strong></div>
   <div class="matrix-row"><span>Model access</span><span>DeepSeek V4, first-party</span><span>deepseek-v4-pro and deepseek-v4-flash; see the live model catalog</span></div>
   <div class="matrix-row"><span>Pricing</span><span>Vendor list prices</span><span>Compare current route prices at <a href="/pricing">/pricing</a></span></div>
-  <div class="matrix-row"><span>Where prompts go</span><span>The vendor's own infrastructure</span><span>An attested gateway; Confidential requests never reach the vendor</span></div>
-  <div class="matrix-row"><span>Privacy evidence</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Confidential adds verified provider compute</span></div>
+  <div class="matrix-row"><span>Where prompts go</span><span>The vendor's own infrastructure</span><span>An attested gateway; Verified requests never reach the vendor</span></div>
+  <div class="matrix-row"><span>Privacy evidence</span><span>Privacy policy and terms</span><span>Gateway attestation plus the selected provider’s retention posture; Verified adds verified provider compute</span></div>
   <div class="matrix-row"><span>Outage handling</span><span>Single provider</span><span>Automatic fallback across eligible providers within your privacy requirements</span></div>
 </section>
 <section class="quote-feature">

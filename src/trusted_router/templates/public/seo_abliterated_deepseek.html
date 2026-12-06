@@ -17,7 +17,7 @@
       <ul>
         <li><strong>Separate model identity:</strong> choose the modified checkpoint explicitly rather than silently swapping stock DeepSeek.</li>
         <li><strong>Familiar integration:</strong> text Chat Completions with streaming or a complete JSON response.</li>
-        <li><strong>Explicit privacy controls:</strong> require Maple's dedicated Confidential route and disable alternate-provider fallback.</li>
+        <li><strong>Explicit privacy controls:</strong> require Maple's dedicated Verified route and disable alternate-provider fallback.</li>
         <li><strong>Observable costs:</strong> inspect current prices on the model page and token usage in API responses.</li>
       </ul>
     </div>
@@ -48,7 +48,7 @@
 <section class="panel" id="sdk-examples" aria-labelledby="sdk-examples-heading">
   <div class="panel-head"><h2 id="sdk-examples-heading">Uncensored DeepSeek API in Python and JavaScript</h2></div>
   <div class="panel-body">
-    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require Confidential and turn off fallback to other providers. Keep the API key on your server.</p>
+    <p>The same request with the OpenAI Python SDK or Node.js <code>fetch</code>. Both pin Maple, require Verified and turn off fallback to other providers. Keep the API key on your server.</p>
     <div class="md-code" data-md-code data-md-first="python">
       <div class="md-code-head tr-code-head">
         <div class="md-tabs" role="tablist" aria-label="Language">
@@ -103,7 +103,7 @@ console.log(result.choices[0].message.content);</code></pre></div>
       </div>
       <span class="md-copy-status tr-code-status" data-md-copy-status role="status" aria-live="polite" aria-atomic="true"></span>
     </div>
-    <p>With these settings your prompt runs only on Maple's Confidential route. Current prices and availability are on the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>.</p>
+    <p>With these settings your prompt runs only on Maple's Verified route. Current prices and availability are on the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">live model page</a>.</p>
   </div>
 </section>
 <section class="panel" aria-label="Abliterated DeepSeek for cyberdefense">
@@ -138,7 +138,7 @@ console.log(result.choices[0].message.content);</code></pre></div>
 </section>
 <section class="marketing-grid three" aria-label="Evaluate and explore">
   <div class="marketing-card"><span class="card-label">Evaluate</span><h3>Test the difference on your work</h3><p>Run the same lawful writing, coding and research tasks against this checkpoint and stock DeepSeek. Score useful answers, factual errors and refusals separately. <a href="/docs/evals">Build an evaluation</a>.</p></div>
-  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Confidential applies to the qualified managed route.</p></div>
+  <div class="marketing-card"><span class="card-label">Verify</span><h3>Keep privacy explicit</h3><p>Read the <a href="/providers/maple">Maple route evidence</a> and <a href="/deepseek-api-privacy">DeepSeek privacy guide</a>. A modified model is not itself a privacy guarantee. Verified applies to the qualified managed route.</p></div>
   <div class="marketing-card"><span class="card-label">Explore</span><h3>More than one flavor of open AI</h3><p>Browse <a href="/providers/abliteration">Abliteration's separate model family</a>, <a href="/providers/abliterate">Abliterate's routes</a>, or <a href="/us-ai-models">open weights from US labs</a>. Similar names do not mean the same publisher, base model or privacy policy.</p></div>
 </section>
 {% endblock %}

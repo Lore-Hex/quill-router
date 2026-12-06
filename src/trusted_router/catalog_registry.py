@@ -293,7 +293,7 @@ MODELS: dict[str, Model] = {
     ),
     E2E_MODEL_ID: Model(
         id=E2E_MODEL_ID,
-        name="TrustedRouter E2E",
+        name="TrustedRouter Verified (E2EE)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -311,7 +311,7 @@ MODELS: dict[str, Model] = {
     ),
     CONFIDENTIAL_MODEL_ID: Model(
         id=CONFIDENTIAL_MODEL_ID,
-        name="TrustedRouter Confidential",
+        name="TrustedRouter Verified (Confidential alias)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,

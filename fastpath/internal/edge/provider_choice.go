@@ -87,7 +87,7 @@ func providerChoice(raw, top json.RawMessage, known func(string) bool) map[strin
 	}
 	if f["min_privacy"] != nil {
 		p["min_privacy"] = choiceEnum(f["min_privacy"], "standard", "any", "no_store", "no-store", "nostore",
-			"zdr", "zero_retention", "zero-retention", "confidential", "trusted", "e2e", "e2ee", "max", "maximum")
+			"zdr", "zero_retention", "zero-retention", "verified", "confidential", "trusted", "e2e", "e2ee", "max", "maximum")
 	}
 	if v, ok := f["sort"].(map[string]any); ok {
 		sort := map[string]string{}

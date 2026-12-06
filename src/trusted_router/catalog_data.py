@@ -84,6 +84,7 @@ PRIVACY_TIER_ALIASES: dict[str, int] = {
     "zdr": PRIVACY_TIER_ZERO_RETENTION,
     "zero_retention": PRIVACY_TIER_ZERO_RETENTION,
     "zero-retention": PRIVACY_TIER_ZERO_RETENTION,
+    "verified": PRIVACY_TIER_CONFIDENTIAL,
     "confidential": PRIVACY_TIER_CONFIDENTIAL,
     "trusted": PRIVACY_TIER_TRUSTED,
     "e2e": PRIVACY_TIER_CONFIDENTIAL,
@@ -96,7 +97,7 @@ PRIVACY_TIER_LABELS: dict[int, str] = {
     PRIVACY_TIER_STANDARD: "Standard",
     PRIVACY_TIER_NO_STORE: "No-store",
     PRIVACY_TIER_ZERO_RETENTION: "Zero retention",
-    PRIVACY_TIER_CONFIDENTIAL: "Confidential + E2EE + ZDR",
+    PRIVACY_TIER_CONFIDENTIAL: "Verified",
     PRIVACY_TIER_TRUSTED: "Trusted",
 }
 
@@ -3884,6 +3885,29 @@ class _EmbeddingSpec(TypedDict):
 
 
 _EMBEDDING_SPECS: tuple[_EmbeddingSpec, ...] = (
+    # DeepInfra /models/list quotes cents per input token; rates here are USD/M.
+    # Keep native case for dispatch and publish a case-stable catalog ID.
+    *(
+        _EmbeddingSpec(
+            id=native.lower(), name=native.split("/", 1)[1], provider="deepinfra",
+            upstream_id=native, context_length=context, cost_dollars_per_million=rate,
+        )
+        for native, context, rate in (
+            ("BAAI/bge-base-en-v1.5", 512, "0.005"),
+            ("BAAI/bge-large-en-v1.5", 512, "0.01"),
+            ("BAAI/bge-m3", 8192, "0.01"),
+            ("intfloat/e5-base-v2", 512, "0.005"),
+            ("intfloat/e5-large-v2", 512, "0.01"),
+            ("intfloat/multilingual-e5-large", 512, "0.01"),
+            ("sentence-transformers/all-MiniLM-L6-v2", 512, "0.005"),
+            ("sentence-transformers/all-MiniLM-L12-v2", 512, "0.005"),
+            ("sentence-transformers/all-mpnet-base-v2", 512, "0.005"),
+            ("sentence-transformers/multi-qa-mpnet-base-dot-v1", 512, "0.005"),
+            ("sentence-transformers/paraphrase-MiniLM-L6-v2", 512, "0.005"),
+            ("thenlper/gte-base", 512, "0.005"),
+            ("thenlper/gte-large", 512, "0.01"),
+        )
+    ),
     # OpenAI — api.openai.com/v1/embeddings (OpenAI-shaped)
     {
         "id": "openai/text-embedding-3-large",
@@ -4318,6 +4342,21 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "baai": ModelOrigin(
+        country="CN", lab_name="Beijing Academy of Artificial Intelligence",
+        source_url="https://huggingface.co/BAAI/bge-m3",
+        note="Model developer, not the location of the serving endpoint.",
+    ),
+    "intfloat": ModelOrigin(
+        country=None, lab_name="E5 authors (intfloat)",
+        source_url="https://huggingface.co/intfloat/e5-large-v2",
+        note="The model card identifies the authors, not a single developer jurisdiction.",
+    ),
+    "sentence-transformers": ModelOrigin(
+        country=None, lab_name="Sentence Transformers contributors",
+        source_url="https://www.sbert.net/docs/publications.html",
+        note="This community namespace covers multiple collaborations, not a single legal entity.",
+    ),
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
     "voyage": ModelOrigin(

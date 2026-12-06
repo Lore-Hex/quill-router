@@ -191,7 +191,7 @@
           "cost": "$0.000188"
         }
       ],
-      "footnote": "Parasail, Together, Wafer and Baseten also serve this model, at ZDR only. They are skipped because the request asked for Confidential.",
+      "footnote": "Parasail, Together, Wafer and Baseten also serve this model, at ZDR only. They are skipped because the request asked for Verified.",
       "real_vs_illustrative": {
         "real": [
           "model id",
@@ -232,9 +232,9 @@
         "means": "models with a ZDR route"
       },
       {
-        "label": "Confidential",
+        "label": "Verified",
         "key": "c",
-        "means": "models with a Confidential (E2EE) route"
+        "means": "models with a Verified (E2EE) route"
       }
     ],
     "columns": [
@@ -479,7 +479,7 @@
         {
           "alias": "trustedrouter/e2e",
           "short": "e2e",
-          "tooltip": "Confidential provider compute. For confidential workloads."
+          "tooltip": "Verified provider compute. For confidential workloads."
         },
         {
           "alias": "trustedrouter/eu",

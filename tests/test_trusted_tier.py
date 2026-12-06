@@ -77,14 +77,25 @@ def test_specific_model_can_require_trusted(pinned_model) -> None:
     assert {e.provider for _, e in candidates} == {"tinfoil", "privatemode"}
 
 
-def test_confidential_with_maple_only_selects_only_the_reviewed_workload() -> None:
+@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
+def test_confidential_with_maple_only_selects_only_the_reviewed_workload(alias) -> None:
     candidates = chat_route_endpoint_candidates({
         "model": MAPLE_MODEL_ID,
-        "provider": {"only": ["maple"], "min_privacy": "confidential", "allow_fallbacks": False},
+        "provider": {"only": ["maple"], "min_privacy": alias, "allow_fallbacks": False},
     }, Settings())
     assert {(e.provider, e.model_id, e.upstream_id, e.usage_type) for _, e in candidates} == {
         ("maple", MAPLE_MODEL_ID, MAPLE_NATIVE_ID, "Credits"),
     }
+
+
+@pytest.mark.parametrize("alias", ["verified", "confidential", "e2e", "e2ee"])
+def test_unverified_endpoint_never_satisfies_alias(alias, pinned_model, monkeypatch) -> None:
+    monkeypatch.setitem(PROVIDERS, "tinfoil", replace(PROVIDERS["tinfoil"], provider_e2ee=False))
+    with pytest.raises(HTTPException):
+        chat_route_endpoint_candidates({
+            "model": pinned_model,
+            "provider": {"only": ["tinfoil"], "min_privacy": alias, "allow_fallbacks": False},
+        }, Settings())
 
 
 @pytest.mark.parametrize("provider", [

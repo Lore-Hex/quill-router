@@ -46,7 +46,7 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Confidential inference from operators selected by TrustedRouter for operator physical security and reliability history.",
+      body: "Verified inference from operators selected by TrustedRouter for operator physical security and reliability history.",
     },
     0: {
       title: "Open upstream routing",
@@ -57,7 +57,7 @@
       body: "Every displayed endpoint has an explicit zero-retention commitment in its provider-specific catalog policy.",
     },
     3: {
-      title: "Confidential provider compute only",
+      title: "Verified provider compute only",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };

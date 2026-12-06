@@ -952,7 +952,7 @@ def test_public_docs_explain_hard_confidential_e2ee_filter(client: TestClient) -
     assert '<span class="title-full">TrustedRouter API Docs: Quickstart and SDKs</span></h1>' in docs.text
     assert '"min_privacy": "confidential"' in docs.text
     assert "<code>e2e</code> and <code>e2ee</code>" in docs.text
-    assert "Confidential requires all three on the same route" in docs.text
+    assert "Verified requires all three on the same route" in docs.text
     assert "end-to-end encryption and explicit zero data retention" in docs.text
     assert "Missing or false ZDR makes a route ineligible" in docs.text
     assert "Unsupported model/provider combinations fail closed" in docs.text

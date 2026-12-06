@@ -26,7 +26,7 @@ def test_confidential_verification_requires_all_three_provider_flags(
     assert view["confidential_inference_label"] == (
         "Verified" if verified else "Not verified"
     )
-    assert (view["privacy_tier"] == "Confidential") is verified
+    assert (view["privacy_tier"] == "Verified") is verified
     assert view["privacy_tier"] != "Confidential compute"
 
 
