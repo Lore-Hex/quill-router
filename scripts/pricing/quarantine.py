@@ -273,7 +273,8 @@ def recheck(
 
     PREPARE(entry), when given, readies the working tree for that entry's
     run: refresh.py puts the other probation providers back at their
-    committed state, so one provider's broken data cannot keep a repaired
+    committed state, exactly as their hold would keep them
+    (restore_providers), so one provider's broken data cannot keep a repaired
     one held (each entry records every test its diagnosis saw fail). A
     PREPARE that raises keeps the entry; putting the tree back afterwards is
     the caller's.
@@ -514,8 +515,13 @@ def changed_providers(baseline: Path) -> list[str]:
     return sorted(changed)
 
 
-def restore_providers(baseline: Path, slugs: Iterable[str]) -> None:
-    """Put the providers back as a failed refresh keeps them (refresh.py)."""
+def restore_providers(baseline: Path, slugs: Iterable[str], *, spike: bool) -> None:
+    """Put the providers back as a refresh holds them (refresh.py): their
+    committed files, and their published routes kept by the hold's own
+    functions (_keep_held_routes, then _hold_exactly), so a probe runs on the
+    tree a hold would leave. SPIKE says whether that hold is in a run that
+    holds a price spike, the one case that drops published routes already
+    disabled at runtime."""
     from scripts.pricing import refresh
 
     held = {slug: ["quarantine probe"] for slug in slugs}
@@ -525,14 +531,10 @@ def restore_providers(baseline: Path, slugs: Iterable[str]) -> None:
         refresh._restore_published_files(baseline, slug)
     merged = json.loads(refresh.SNAPSHOT_PATH.read_text(encoding="utf-8"))
     published = json.loads((baseline / refresh.SNAPSHOT_PATH.name).read_text(encoding="utf-8"))
-    disabled = refresh._published_disabled_held_routes(baseline, published, held)
-    refresh._keep_failed_snapshot_routes(merged, published, held, disabled_routes=disabled)
+    refresh._keep_held_routes(merged, published, baseline, held, spike=spike)
     refresh._write_snapshot(merged)
     if refresh._held_routes_changed(baseline, held):
-        published = json.loads((baseline / refresh.SNAPSHOT_PATH.name).read_text(encoding="utf-8"))
-        refresh._hold_inexact_snapshot_models(
-            merged, published, held, refresh._published_disabled_held_routes(baseline, published, held))
-        refresh._write_snapshot(merged)
+        refresh._hold_exactly(merged, baseline, held)
 
 
 @dataclass(frozen=True)
@@ -1010,7 +1012,12 @@ def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Dia
 
         def fails(held: frozenset[str]) -> bool | None:
             refresh._restore_all_published_files(current)
-            restore_providers(baseline, sorted(held))
+            # As the recompute that holds a quarantined provider keeps it
+            # when it holds no price spike, the usual case: whether it will
+            # cannot be known here. One that holds a spike also drops the
+            # provider's published routes already disabled at runtime; its
+            # snapshot goes through the exact-SHA CI gate again either way.
+            restore_providers(baseline, sorted(held), spike=False)
             outcome = probe_fails(tests, run)
             verdict = {True: "fails", False: "passes", None: "neither fails nor passes"}[outcome]
             print(f"  probe restoring {sorted(held) if len(held) < 6 else f'{len(held)} providers'}: "

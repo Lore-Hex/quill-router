@@ -97,6 +97,18 @@ origin_main() {
   fi
 }
 
+# A read at poll $1 of the current dispatch moves the fake clock
+# (refresh_publish_date.sh) by the scenario's `poll_clock` [poll, seconds],
+# back for a negative number: the runner's wall clock stepping, as a time
+# correction can.
+poll_clock() {
+  local at='' seconds=0 offset=0
+  if [ -f "${TMPDIR}/poll-clock-at" ]; then read -r at seconds < "${TMPDIR}/poll-clock-at" || true; fi
+  if [ -z "${at}" ] || [ "$1" != "${at}" ]; then return 0; fi
+  if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
+  printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+}
+
 poll_move() {
   local at='' path peer dispatch=0
   # Read once per dispatch (below): a poll runs no jq it does not need.
@@ -160,6 +172,7 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
       cat "${scenario}.new" > "${scenario}"
       # What every poll of this dispatch reads, read once.
       jq -r '.poll_move.poll // empty' "${scenario}" > "${TMPDIR}/poll-move-at"
+      jq -r '.poll_clock // empty | "\(.[0]) \(.[1])"' "${scenario}" > "${TMPDIR}/poll-clock-at"
       poll_canon
       jq -r '(.poll_faults // [])[] | tostring' "${scenario}" > "${TMPDIR}/poll-faults"
       # A dispatch that takes time (`dispatch_seconds`) moves the fake clock
@@ -227,6 +240,7 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
+  poll_clock "${poll}"
   if poll_fault "${poll}"; then
     record_event poll-fault "${poll}"
     echo "simulated run listing timeout" >&2
@@ -250,6 +264,7 @@ elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
+  poll_clock "${poll}"
   if poll_fault "${poll}"; then
     record_event poll-fault "${poll}"
     echo "simulated run view timeout" >&2

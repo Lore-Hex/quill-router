@@ -413,6 +413,11 @@ def good_c_is_fresh() -> bool:
     return raw.get("generated_at") == "fresh"
 
 
+def snapshot_now_ids() -> set[str]:
+    """The models in the snapshot as the tree holds it now."""
+    return {row["id"] for row in json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]}
+
+
 def test_diagnosis_names_the_provider_and_leaves_the_tree_as_it_found_it(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path,
@@ -431,6 +436,30 @@ def test_diagnosis_names_the_provider_and_leaves_the_tree_as_it_found_it(
     assert (result.status, result.culprits) == ("culprits", ["good_c"])
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
             if p.is_file() and baseline not in p.parents} == after
+    shutil.rmtree(baseline)
+
+
+def test_a_diagnosis_restores_a_provider_with_the_routes_its_quarantine_keeps(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path,
+) -> None:
+    # good_c's committed manifest marks a published route routable: false.
+    # Its fresh data breaks a test, and drops that route, which a test needs.
+    # The recompute that holds a quarantined good_c keeps the route (with no
+    # price spike, as here), so the diagnosis restores good_c the same way
+    # and names it. Restored by other rules (the route always dropped), no
+    # restoration passed and nothing was quarantined.
+    disable_a_published_route(refresh_run, "good_c")
+    baseline = published_baseline(refresh_run, tmp_path)
+    assert refresh.main([]) == 0
+    assert "acme/good_c-dark" not in snapshot_now_ids()
+
+    def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun:
+        broken = good_c_is_fresh() or "acme/good_c-dark" not in snapshot_now_ids()
+        return completed(1, dict.fromkeys(tests, "failed")) if broken else passed(tests)
+
+    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=run)
+    assert (result.status, result.culprits) == ("culprits", ["good_c"])
     shutil.rmtree(baseline)
 
 
@@ -480,7 +509,7 @@ def test_diagnose_cli_records_the_culprits_for_the_next_refresh(
     assert "::error title=Provider quarantined from price refresh::gmi" in capsys.readouterr().out
 
 
-@pytest.mark.parametrize("status", ["not_reproduced", "not_provider_data", "too_many", "budget", "no_tests"])
+@pytest.mark.parametrize("status", ["not_reproduced", "not_provider_data", "ambiguous", "too_many", "budget", "no_tests"])
 def test_diagnose_cli_writes_no_state_without_a_clean_attribution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,
 ) -> None:
@@ -1914,6 +1943,60 @@ def test_a_repaired_provider_is_not_kept_by_a_broken_one_rechecked_beside_it(
     assert "  good_b: lifted; its fresh data passes tests/b.py::t, tests/c.py::t" in out
     assert "  good_c:\n    refresh failed: quarantined: fixture reason" in out
     assert "  good_b: refreshed\n" in out and "  good_c: refreshed\n" not in out
+
+
+@pytest.mark.parametrize("spike", [None, "good_d"])
+def test_a_provider_put_back_beside_a_rechecked_one_keeps_the_routes_its_hold_keeps(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], spike: str | None,
+) -> None:
+    # As above, good_b's data is repaired and good_c's still breaks a shared
+    # test. good_c's committed manifest also marks a published route
+    # routable: false, and good_b's test needs the snapshot to carry it. The
+    # hold that ends good_c's re-check keeps that route unless a price spike
+    # is held too, so good_b runs with good_c put back exactly that way. Put
+    # back by other rules (the route always dropped), good_b failed on a tree
+    # no hold would leave, and stayed quarantined when there was no spike.
+    root = refresh_run["root"]
+    refresh_run["fetch_failures"] = set()
+    refresh_run["manifest_failures"] = set()
+    disable_a_published_route(refresh_run, "good_c")
+    if spike:
+        monkeypatch.setattr(refresh, "_spiking_results", spike_on(spike))
+    code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_b", "good_c")
+    assert ("acme/good_c-dark" in snapshot_ids(held_tree)) is (spike is None)
+    state = recheckable_state(tmp_path / "quarantine.json", ("good_b", SHARED_TESTS, timedelta(hours=1)),
+                              ("good_c", SHARED_TESTS, timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    record = lift_record(tmp_path, monkeypatch)
+    seen: list[tuple[bool, bool, bool]] = []
+
+    def check(tests: list[str]) -> quarantine.ProbeRun:
+        assert tests == list(SHARED_TESTS)
+        dark = "acme/good_c-dark" in snapshot_now_ids()
+        seen.append((fresh_in_tree(root, "good_b"), fresh_in_tree(root, "good_c"), dark))
+        failed = {**({"tests/b.py::t": "failed"} if not dark else {}),
+                  **({"tests/c.py::t": "failed"} if fresh_in_tree(root, "good_c") else {})}
+        return completed(1, {**dict.fromkeys(tests, "passed"), **failed}) if failed else passed(tests)
+
+    offline_pytest(monkeypatch, check)
+    assert refresh.main([]) == code == 0
+    if spike is None:
+        # good_b passed with good_c put back as held, its route kept: the
+        # snapshot as written, so no third run.
+        assert seen == [(True, False, True), (False, True, False)]
+        assert [entry.slug for entry in quarantine.load_state(record)] == ["good_b"]
+        assert set(quarantine.quarantined_providers()) == {"good_c"}
+        assert fresh_in_tree(root, "good_b") and not fresh_in_tree(root, "good_c")
+        assert "acme/good_c-dark" in snapshot_now_ids()
+        return
+    # A spike hold drops the route, so good_b's test fails as it would on
+    # that snapshot, and both end exactly as held.
+    assert seen == [(True, False, False), (False, True, False)]
+    assert not record.exists()
+    assert tree_bytes(root) == held_tree
+    summary, _, _recheck = capsys.readouterr().out.partition(RECHECK_SECTION)
+    assert summary == held_summary
 
 
 @pytest.mark.parametrize("limit", ["together", "time"])

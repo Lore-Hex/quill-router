@@ -1017,20 +1017,31 @@ jobs:
             ci_wait_limit="120 minutes"
             # Keep exact-SHA completion mandatory, but allow the test matrix
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
-            for poll in $(seq 1 480); do
+            # The round's poll budget, and up to 40 polls more for a rerun
+            # still looked for past it (below).
+            for poll in $(seq 1 $(( ci_poll_limit + 40 ))); do
               # A requested rerun that has not shown up 10 minutes after the
               # request returned never will. Checked first, before any read,
               # so polls that fail cannot keep the search going. The search
               # ends by the time limit and within the poll budget
-              # (rerun_time_left), and the time limit below waits for it.
-              if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then
+              # (rerun_time_left), and both wait for it. Only a wall clock
+              # that steps back can keep it going past them, so 40 polls past
+              # the budget it ends whatever the clock says: at least 80 polls,
+              # each 15 seconds of sleep, after the request.
+              if [ -n "${ci_rerun_unconfirmed_until}" ] && \
+                 { [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ] || \
+                   [ "${poll}" -ge $(( ci_poll_limit + 40 )) ]; }; then
                 echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
                 # Once more, in case it starts now.
                 timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
                   echo "::warning::could not cancel ci run ${ci_run_id}"
                 exit 1
               fi
-              if [ "${poll}" -gt "${ci_poll_limit}" ]; then
+              # The poll budget waits for a rerun being looked for, as the
+              # time limit below does: cut off, the wait would cancel the
+              # failed attempt, which GitHub refuses as completed, and a
+              # rerun that started next would be left going.
+              if [ "${poll}" -gt "${ci_poll_limit}" ] && [ -z "${ci_rerun_unconfirmed_until}" ]; then
                 break
               fi
               # The refresh's own time limit, read about once a minute. A run

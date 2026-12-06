@@ -211,11 +211,15 @@ times out may still have reached GitHub, and one that succeeded can still
 list its attempt late. The rerun is looked for until 10 minutes after the
 request returned, and if none appears the step fails, cancelling the run
 once more in case the rerun starts late. That search is checked before any
-read, so polls that fail cannot keep it going, and the minute-210 limit
-waits for it: a request that returns a little past its bound, or a clock
-that steps, can end it seconds after the limit, and a cut-off there would
-cancel the failed attempt. `accepted_snapshot_ci.py` does the same with its
-own deadline. A main push cut off by its timeout may have landed; the fetch
+read, so polls that fail cannot keep it going, and both the minute-210
+limit and the poll budget wait for it: a request that returns a little past
+its bound, or a wall clock that steps back, can end it after them, and a
+cut-off there would cancel the failed attempt. The search is timed by the
+wall clock, so a clock that stepped back far would keep it going: 40 polls
+past the budget (at least 80 polls, each 15 seconds of sleep, after the
+request) it ends whatever the clock says. `accepted_snapshot_ci.py` waits
+for it at its own deadline too, and times it by the monotonic clock. A main
+push cut off by its timeout may have landed; the fetch
 after it tells (the snapshot is then in main's history, even if another
 merge followed it), and one that did not land stops the step.
 
@@ -301,7 +305,11 @@ instead of failing everything:
      passes: with step 1's result reused, the search would name the first
      provider. Measured here, the flake quarantines nothing.
    * Searches for the fewest changed providers whose committed state, restored
-     the same way a failed fetch restores it, makes those tests pass.
+     the same way a failed fetch restores it, makes those tests pass. A
+     restored provider keeps the published routes its hold in the recompute
+     would keep, through the same code: with no price spike held there, the
+     usual case, that includes routes its committed manifest marks
+     `routable: false`.
 3. **Quarantine only on a clean attribution.** Three conditions must all hold:
    * The tests fail on the snapshot as published.
    * They pass with every changed provider restored.
@@ -350,7 +358,10 @@ instead of failing everything:
    quarantined by the same failure share a list. With more than one provider
    on probation, each one's tests therefore run with the other probation
    providers put back at their committed state: a provider still broken
-   cannot keep a repaired one held. The lifted providers' tests then run once
+   cannot keep a repaired one held. They are put back exactly as the hold
+   that ends their re-check would keep them, through the same code: their
+   published routes already disabled at runtime are kept unless the run
+   holds a price spike. The lifted providers' tests then run once
    more, all together, on the snapshot as it will be written (unless it is
    exactly the snapshot each of them passed on); if they do not all pass, or
    no time is left, none of them is lifted.

@@ -274,7 +274,7 @@ def remove_publication_guard(script: str, guard: str) -> str:
     elif guard == "rerun_search_needs_a_read":
         # End the search for the rerun only on a poll that read the run, as
         # before: polls that fail keep it going.
-        start = script.index('if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge')
+        start = script.index('if [ -n "${ci_rerun_unconfirmed_until}" ] && \\\n')
         end = script.index("exit 1\n    fi\n", start) + len("exit 1\n    fi\n")
         check = script[start:end]
         script = script[:start] + script[end:]
@@ -282,9 +282,23 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = before + check
     elif guard == "rerun_looked_for_forever":
         # Look for a requested rerun until the round's time ends.
-        before = ('if [ -n "${ci_rerun_unconfirmed_until}" ] && '
-                  '[ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then')
+        before = ('if [ -n "${ci_rerun_unconfirmed_until}" ] && \\\n'
+                  '       { [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ] || \\\n'
+                  '         [ "${poll}" -ge $(( ci_poll_limit + 40 )) ]; }; then')
         after = "if false; then"
+    elif guard == "rerun_search_kept_by_the_clock":
+        # End the search only by the wall clock: one that stepped back keeps
+        # it going past the budget for as long as it stepped.
+        before = ' || \\\n         [ "${poll}" -ge $(( ci_poll_limit + 40 )) ]; }; then'
+        after = '; }; then'
+    elif guard == "rerun_search_cut_by_budget":
+        # End the wait at the poll budget while a rerun is still looked for.
+        before = 'if [ "${poll}" -gt "${ci_poll_limit}" ] && [ -z "${ci_rerun_unconfirmed_until}" ]; then'
+        after = 'if [ "${poll}" -gt "${ci_poll_limit}" ]; then'
+    elif guard == "poll_loop_ends_at_the_budget":
+        # Run the loop for the 480-poll budget only, as before.
+        before = 'for poll in $(seq 1 $(( ci_poll_limit + 40 ))); do'
+        after = 'for poll in $(seq 1 480); do'
     elif guard == "no_publish_deadline":
         # Start the exact publication however late the run passed.
         before = 'if ! publish_time_left; then\n    queue_recompute "no time remains to publish'
@@ -419,6 +433,7 @@ class PublicationRepo:
         clean_noop: bool = False,
         snapshot_renames: tuple[str, str] | None = None,
         poll_faults: list[int | str] | None = None,
+        poll_clock: tuple[int, int] | None = None,
         main_push_seconds: int = 0,
         wall_seconds: float = 60,
     ) -> subprocess.CompletedProcess[str]:
@@ -481,6 +496,11 @@ class PublicationRepo:
             # The polls (run list or view calls, per dispatch, 1-based) that
             # fail as a timed-out call does: numbers, or "N+" for N onwards.
             scenario["poll_faults"] = poll_faults
+        if poll_clock is not None:
+            # The read at this poll (per dispatch, 1-based) moves the fake
+            # clock by these seconds, back for a negative number: the wall
+            # clock stepping.
+            scenario["poll_clock"] = list(poll_clock)
         if reproduce_leaves_untracked:
             scenario["reproduce_leaves_untracked"] = True
         if clean_noop:
@@ -959,8 +979,13 @@ def test_a_rerun_that_never_appears_is_looked_for_10_minutes(
         # The failure, then 39 polls 15 seconds apart: the next comes 10
         # minutes on, and the search ends before it reads.
         assert len(ci_polls(publication_repo)) == 40
-    else:
+    elif mutation == "rerun_window_only_on_failure":
+        # Nothing looked for: the whole 480-poll budget.
         assert len(ci_polls(publication_repo)) == 480
+    else:
+        # A search that never ends: the budget waits for it, and the loop
+        # ends 40 polls past it.
+        assert len(ci_polls(publication_repo)) == 520
 
 
 @pytest.mark.parametrize("mutation", [None, "rerun_search_needs_a_read"])
@@ -970,7 +995,7 @@ def test_the_search_for_a_rerun_ends_on_time_while_every_poll_fails(
     # The rerun request failed, and from then on every poll fails too. The
     # search still ends 10 minutes after the request returned: ending it
     # needs no answer from GitHub. Checked only on a poll that read the run,
-    # it went on for the round's whole 120 minutes.
+    # it went on past the round's whole 120 minutes, to the loop's end.
     result = publication_repo.run(run_states=[("completed", "failure", 1)], rerun_fault="error",
                                   poll_faults=["2+"], mutation=mutation, wall_seconds=LONG_WAIT_SECONDS)
     assert_snapshot_withheld(publication_repo, result)
@@ -983,7 +1008,7 @@ def test_the_search_for_a_rerun_ends_on_time_while_every_poll_fails(
         assert len(ci_polls(publication_repo)) == 40
     else:
         assert "CI did not pass within 120 minutes" in result.stdout
-        assert len(ci_polls(publication_repo)) == 480
+        assert len(ci_polls(publication_repo)) == 520
 
 
 def delayed_rerun() -> list[tuple[str, str | None, int]]:
@@ -1002,11 +1027,10 @@ def test_no_rerun_is_requested_unless_its_search_fits_before_the_rounds_limits(
 ) -> None:
     # The failure is read at minute 205, or after a reproduction that left
     # the round 30 polls. A rerun requested now would still be looked for
-    # when the limit comes. The poll budget would end the wait there and
-    # cancel the failed attempt, which GitHub refuses, leaving the rerun to
-    # start once the step had gone. The deadline would wait for the search
-    # and run the round past minute 210. So none is requested, and the
-    # failure goes to the quarantine step as it is.
+    # when the limit comes. Either limit would wait for the search (cut off,
+    # the wait would cancel the failed attempt, which GitHub refuses) and the
+    # round would run past it. So none is requested, and the failure goes to
+    # the quarantine step as it is.
     late = {"deadline": {"started_minutes_ago": 205}, "poll budget": {"reproduce_seconds": 450 * 15}}[limit]
     result = publication_repo.run(run_states=delayed_rerun(), rerun_fault=rerun_fault, mutation=mutation,
                                   **late)  # type: ignore[arg-type]
@@ -1019,10 +1043,13 @@ def test_no_rerun_is_requested_unless_its_search_fits_before_the_rounds_limits(
         return
     assert len(reruns(publication_repo)) == 1
     if limit == "poll budget":
-        # The budget ended the wait while the rerun was still looked for, and
-        # the cancel of the completed attempt was refused.
+        # The budget waited for the search, and the wait ran on past it: the
+        # rerun listed at poll 38, eight past the budget, and was cancelled
+        # at the next poll.
         assert_snapshot_withheld(publication_repo, result)
-        assert cancel_rejections(publication_repo) == [["1234"]]
+        assert_cancelled(publication_repo, result)
+        assert cancel_rejections(publication_repo) == []
+        assert len(ci_polls(publication_repo)) == 38
     else:
         # The deadline check at poll 21 (minute 210) waited for the search,
         # and the wait ran on past it: the rerun listed at minute 214 and
@@ -1059,6 +1086,82 @@ def test_a_rerun_search_that_ends_past_minute_210_is_not_cut_off(
     else:
         assert cancel_rejections(publication_repo) == [["1234"]]
         assert len(ci_polls(publication_repo)) == 40
+
+
+# A reproduction of the failure read at poll 1 that leaves the round 41
+# polls: a rerun's 40-poll search fits the budget exactly (rerun_time_left).
+REPRODUCE_TO_THE_BUDGET = 439 * 15
+
+
+@pytest.mark.parametrize("mutation", [None, "rerun_search_cut_by_budget"])
+def test_a_rerun_search_the_wall_clock_keeps_past_the_poll_budget_is_not_cut_off(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The rerun is requested with exactly its 40 polls of budget left. The
+    # wall clock then steps back 30 seconds, so its search, timed by the
+    # clock, ends two polls past the budget. The rerun lists in that gap.
+    # The budget waits for the search: the rerun is found, then cancelled
+    # cleanly at the next poll. Cut off at the budget, the step cancelled the
+    # failed attempt, which GitHub refused, and the rerun was left going.
+    states = [("completed", "failure", 1)] * 41 + [("in_progress", None, 2)]
+    result = publication_repo.run(run_states=states, poll_clock=(2, -30), mutation=mutation,
+                                  reproduce_seconds=REPRODUCE_TO_THE_BUDGET)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert "CI did not pass within 120 minutes" in result.stdout
+    if mutation is None:
+        assert_cancelled(publication_repo, result)
+        assert cancel_rejections(publication_repo) == []
+        # The rerun listed at poll 42, one past the budget.
+        assert len(ci_polls(publication_repo)) == 42
+    else:
+        assert cancel_rejections(publication_repo) == [["1234"]]
+        assert len(ci_polls(publication_repo)) == 41
+
+
+@pytest.mark.parametrize("mutation", [None, "rerun_search_kept_by_the_clock"])
+def test_a_rerun_search_ends_40_polls_past_the_budget_whatever_the_clock_says(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # As above, but the clock steps back an hour and no rerun ever lists.
+    # Timed by the clock alone, the search went on for that hour past the
+    # budget. It ends 40 polls past it, 80 polls (20 minutes of sleep) after
+    # the request, and GitHub refuses the cancel of the failed attempt, as it
+    # does whenever no rerun appears.
+    result = publication_repo.run(run_states=[("completed", "failure", 1)], poll_clock=(2, -3600),
+                                  mutation=mutation, wall_seconds=LONG_WAIT_SECONDS,
+                                  reproduce_seconds=REPRODUCE_TO_THE_BUDGET)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert "no rerun appeared within 10 minutes of the request" in result.stdout
+    assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+    assert cancel_rejections(publication_repo) == [["1234"]]
+    # The failure and 79 polls; by the clock alone, 279 (the hour's 240 more).
+    assert len(ci_polls(publication_repo)) == (80 if mutation is None else 280)
+
+
+@pytest.mark.parametrize("mutation", [None, "poll_loop_ends_at_the_budget"])
+def test_the_poll_loop_outlasts_the_whole_budget_for_a_rerun_search(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The same with the whole 480-poll budget: the failure is read at poll
+    # 440, the clock steps back an hour, and the rerun lists at poll 490. A
+    # loop of 480 polls ended there, the search still going, and the cancel
+    # of the failed attempt was refused.
+    states = ([("in_progress", None, 1)] * 439 + [("completed", "failure", 1)] * 50
+              + [("in_progress", None, 2)])
+    result = publication_repo.run(run_states=states, poll_clock=(441, -3600), mutation=mutation,
+                                  wall_seconds=LONG_WAIT_SECONDS)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert "CI did not pass within 120 minutes" in result.stdout
+    if mutation is None:
+        assert_cancelled(publication_repo, result)
+        assert cancel_rejections(publication_repo) == []
+        assert len(ci_polls(publication_repo)) == 490
+    else:
+        assert cancel_rejections(publication_repo) == [["1234"]]
+        assert len(ci_polls(publication_repo)) == 480
 
 
 def test_a_rerun_requested_in_time_is_cancelled_cleanly_at_minute_210(publication_repo: PublicationRepo) -> None:
@@ -1707,10 +1810,16 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     assert Fraction(int(reserve[1]), 60) == long
     assert int(reserve[3]) * 15 >= int(reserve[2]) * 60
     assert script.index("if ! rerun_time_left; then") < script.index('gh run rerun "${ci_run_id}" --failed')
-    loop = script.index("for poll in $(seq 1 480); do")
-    checks = [script.index(check, loop) for check in (
-        'if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]',
-        'if [ "${poll}" -gt "${ci_poll_limit}" ]; then',
+    # The loop runs the poll budget, then as many polls more as a search
+    # going on past it is allowed before it ends whatever the wall clock
+    # says. A search fits the budget (rerun_time_left), so only a wall clock
+    # that stepped back keeps one going past it.
+    loop = re.search(r"for poll in \$\(seq 1 \$\(\( ci_poll_limit \+ (\d+) \)\)\); do", script)
+    backstop = re.search(r'\[ "\$\{poll\}" -ge \$\(\( ci_poll_limit \+ (\d+) \)\) \]; \}; then', script)
+    assert loop is not None and backstop is not None and loop[1] == backstop[1]
+    checks = [script.index(check, loop.start()) for check in (
+        'if [ -n "${ci_rerun_unconfirmed_until}" ] && \\\n',
+        'if [ "${poll}" -gt "${ci_poll_limit}" ] && [ -z "${ci_rerun_unconfirmed_until}" ]; then',
         'if [ $(( poll % 4 )) -eq 1 ] && [ -z "${ci_rerun_unconfirmed_until}" ] && '
         '[ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then',
         "if ! run_json=$(timeout -k 5 25 gh run view")]
