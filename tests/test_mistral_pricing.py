@@ -152,6 +152,15 @@ def test_mistral_docs_keeps_large_three_separate() -> None:
     assert prices["mistralai/mistral-large-4"]["completion_micro_per_m"] == 2_090_000
 
 
+def test_react_currency_nodes_and_parenthesized_ministral_size() -> None:
+    html = _table("Ministral 3 (14B)", "$<!-- -->0.2", "$<!-- -->0.2").replace("$0.07", "-")
+    assert parse(html) == {"mistralai/ministral-14b-2512": {
+        "prompt_micro_per_m": 200_000, "completion_micro_per_m": 200_000,
+    }}
+    assert not parse(html.replace("<!-- -->0.2", "<!-- -->0.2 /Min"))
+    assert not parse(html.replace("<!-- -->0.2", "<!-- -->0.2 $<!-- -->0.1"))
+
+
 def test_mistral_sale_markup_preserves_model_id_and_current_rates() -> None:
     html = _table("Mistral Large 4").replace(
         "</a></td>", "</a><span>Sale price</span></td>",
@@ -243,6 +252,31 @@ def test_mistral_discovers_live_priced_large_four_with_capabilities(
     assert all(route.upstream_id == "mistral-large-4" for route in routes)
     assert all(route.prompt_price_microdollars_per_million_tokens == 717400 for route in routes)
     assert all(route.completion_price_microdollars_per_million_tokens == 2204950 for route in routes)
+
+
+def test_mistral_matches_exact_native_ids_not_retargeted_aliases(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MISTRAL_API_KEY", "test-only")
+    monkeypatch.setattr(mistral, "UPSTREAM_ID_MAP", {})
+    monkeypatch.setattr(mistral, "_DISCOVERED_MANIFEST_ROWS", {})
+    names = ["Mistral Large 3", "Magistral Small", "GLM 5.3 Flash", "DeepSeek V4.1 Flash 1017"]
+    prices = {key: ModelPrice(**rates) for key, rates in parse(
+        "".join(_table(name) for name in names)
+    ).items()}
+    monkeypatch.setattr(mistral, "fetch_provider", lambda **_: ProviderPricingResult(
+        slug="mistral", source="deterministic", fetched_url=mistral.URL, prices=prices,
+    ))
+    live = ["mistral-large-latest", "magistral-small-latest", "mistral-large-2512",
+            "zai-glm-5-3-flash", "deepseek-v4-1-flash-1017"]
+    monkeypatch.setattr(mistral, "fetch_json", lambda *_args, **_kwargs: {"data": [
+        {"id": native, "capabilities": {"completion_chat": True}} for native in live
+    ]})
+    result = mistral.fetch()
+    assert mistral.UPSTREAM_ID_MAP == {
+        "mistralai/mistral-large": "mistral-large-2512",
+        "z-ai/glm-5.3-flash": "zai-glm-5-3-flash",
+        "deepseek/deepseek-v4.1-flash-1017": "deepseek-v4-1-flash-1017",
+    }
+    assert set(result.prices) == set(mistral.UPSTREAM_ID_MAP)
 
 
 def test_mistral_discovery_requires_authenticated_availability(monkeypatch: pytest.MonkeyPatch) -> None:
