@@ -88,6 +88,13 @@ def inventory(app, retired_route_delta=None, *, abliterated_page=False, manageme
         assert routes.count(growth) == int(has_receiver)
         if has_receiver:
             routes.remove(growth)
+        for suffix, handler in (("prepare", "prepare"), ("claim", "claim"),
+                                ("{job_id}/lookup", "lookup"), ("{job_id}/receipt", "record"),
+                                ("{job_id}/rejected", "rejected")):
+            design = [f"{prefix}/internal/gateway/designs/{suffix}", ["POST"], f"register.<locals>.{handler}"]
+            assert routes.count(design) == int(has_receiver)
+            if has_receiver:
+                routes.remove(design)
         catalog_route = [f"{prefix}/rerank/models", ["GET"],
                          "register_catalog_routes.<locals>.rerank_models"]
         assert routes.count(catalog_route) == int(rerank_catalog)

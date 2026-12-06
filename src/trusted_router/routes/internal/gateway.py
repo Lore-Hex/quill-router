@@ -36,9 +36,8 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from trusted_router import catalog as model_catalog
-from trusted_router import design_billing, design_jobs
+from trusted_router import design_billing, design_jobs, provider_choice
 from trusted_router import openai_service_tiers as _openai_service_tiers
-from trusted_router import provider_choice
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
 from trusted_router import stage_d as _stage_d
@@ -1402,7 +1401,7 @@ def _authorize_gateway_sync_impl(
             or body.output_estimate != 1 or body.service_tier or body.inference_receipt or body.rampart_applied
             or body.additional_cost_reservation_microdollars):
             raise api_error(400, "Invalid native design purchase", ErrorType.BAD_REQUEST)
-    elif design_billing.MODEL in (route_model_id, *(body.models or [])):
+    elif any(canonical_model_id(name) == design_billing.MODEL for name in (route_model_id, *(body.models or []))):
         raise api_error(400, "Juice requires POST /v1/designs", ErrorType.MODEL_NOT_SUPPORTED)
     if is_fetch_request:
         if (
@@ -6529,6 +6528,10 @@ _PRE_RENAME_ERGO_ENDPOINTS = {
 
 
 def _model_for_authorized_endpoint(endpoint: ModelEndpoint) -> Model | None:
+    if endpoint.id == design_billing.ENDPOINT:
+        from trusted_router.catalog_registry import JUICE_MODEL
+
+        return JUICE_MODEL
     # Keep the original receipt identity on an existing hold, without adding
     # the old model to the catalog or minting new holds under retired IDs.
     if endpoint.id in _PRE_RENAME_ERGO_ENDPOINTS and (model := MODELS.get("amazon/ergo")):
@@ -6546,7 +6549,11 @@ def _endpoint_for_id_compat(endpoint_id: str) -> ModelEndpoint | None:
     from trusted_router.catalog_registry import (
         CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS,
         HELD_PREPAID_SETTLEMENT_ENDPOINTS,
+        JUICE_ENDPOINT,
     )
+
+    if endpoint_id == JUICE_ENDPOINT.id:
+        return JUICE_ENDPOINT
 
     held_endpoint = HELD_PREPAID_SETTLEMENT_ENDPOINTS.get(
         endpoint_id

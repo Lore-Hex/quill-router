@@ -1446,7 +1446,8 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES[(FETCH_MODEL_ID, "deepseek")] = ModelProviderP
 
 MODEL_ENDPOINTS: dict[str, ModelEndpoint] = _build_endpoints(MODELS)
 _juice_visible = design_billing.purchases_enabled()
-_juice_tariff = design_billing.JUICE_V1
+_juice_prompt_per_million = design_billing.JUICE_V1.prompt_microdollars * 1_000_000
+_juice_completion_per_million = design_billing.JUICE_V1.completion_microdollars * 1_000_000
 PROVIDERS[design_billing.PROVIDER] = Provider(
     slug=design_billing.PROVIDER, name="Juice by MagicPath", supports_chat=False,
     supports_prepaid=True, supports_byok=False, internal_only=not _juice_visible,
@@ -1454,12 +1455,14 @@ PROVIDERS[design_billing.PROVIDER] = Provider(
     provider_policy="Juice stores design jobs and hosted assets until deletion.",
     provider_policy_url="https://tryjuice.ai/platform/docs/errors-and-limits",
 )
-MODELS[design_billing.MODEL] = Model(
+JUICE_MODEL = Model(
     id=design_billing.MODEL, name="Juice 1", upstream_id="juice-1", provider=design_billing.PROVIDER,
     context_length=0, supports_chat=False, supports_messages=False, prepaid_available=True,
-    byok_available=False, internal_only=not _juice_visible, input_modalities=("text",), output_modalities=("html",),
-    prompt_price_microdollars_per_million_tokens=_juice_tariff.prompt_microdollars * 1_000_000,
-    completion_price_microdollars_per_million_tokens=_juice_tariff.completion_microdollars * 1_000_000,
+    byok_available=False, input_modalities=("text",), output_modalities=("html",),
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    published_prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
+    published_completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
     documentation=ModelDocumentation(
         description="Asynchronous HTML design generation. Generated images are billed separately; hosted assets and designs are retained by Juice.",
         input_format="POST /v1/designs with an Idempotency-Key header, model and prompt.",
@@ -1468,14 +1471,15 @@ MODELS[design_billing.MODEL] = Model(
         example_output='{"id":"design_...","status":"pending","polling_url":"/v1/designs/design_..."}',
     ),
 )
-# Keep the endpoint available for settling previous purchases even when new
-# sales are off. It has no chat route and only the design authorizer admits it.
-MODEL_ENDPOINTS[design_billing.ENDPOINT] = ModelEndpoint(
+JUICE_ENDPOINT = ModelEndpoint(
     id=design_billing.ENDPOINT, model_id=design_billing.MODEL, provider=design_billing.PROVIDER,
     upstream_id="juice-1", usage_type="Credits", input_modalities=("text",),
-    prompt_price_microdollars_per_million_tokens=_juice_tariff.prompt_microdollars * 1_000_000,
-    completion_price_microdollars_per_million_tokens=_juice_tariff.completion_microdollars * 1_000_000,
+    prompt_price_microdollars_per_million_tokens=_juice_prompt_per_million,
+    completion_price_microdollars_per_million_tokens=_juice_completion_per_million,
 )
+if _juice_visible:
+    MODELS[JUICE_MODEL.id] = JUICE_MODEL
+    MODEL_ENDPOINTS[JUICE_ENDPOINT.id] = JUICE_ENDPOINT
 MODELS[POLYPHEMUS_MODEL_ID] = Model(
     id=POLYPHEMUS_MODEL_ID,
     name="Polyphemus 1.0",

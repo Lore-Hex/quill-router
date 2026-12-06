@@ -106,6 +106,7 @@ and provider analytics are read from ClickHouse alone.
 | `GET /ready` | Storage readiness read | Storage |
 | `POST /internal/gateway/validate` | API-key/workspace reads; process-local rate-limit state | Storage; gateway token |
 | `POST /internal/gateway/growth-attempts` | Validates bounded, content-free first-attempt frames and writes structured control-plane logs; no storage read, billing, or provider call | Gateway token |
+| `POST /internal/gateway/designs/{prepare,claim}` and `/designs/{job_id}/{lookup,receipt,rejected}` | Prepare or claim a reserved design job and record its disposition; no prompts, output artifacts or provider credentials. Prepare and lookup also enforce API key ownership. | Gateway token |
 | `POST /internal/gateway/key` | API-key and limit reads | Storage; gateway token |
 | `POST /internal/gateway/resolve-custom-model` | Model reads; returns already-encrypted user-model envelopes without decrypting them | Storage; gateway token |
 | `POST /internal/gateway/authorize` | Key/model reads and credit/key reservations | Storage; gateway token; conditional federation tokens |

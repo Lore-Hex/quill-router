@@ -32,6 +32,7 @@ from trusted_router.billing_snapshot import (
 )
 from trusted_router.catalog_data import PARASAIL_LIBERTY_2_0_MODEL_ID, ModelEndpoint
 from trusted_router.config import Settings, in_v2_cohort
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.detached_jws import TrustedKey, b64encode
 from trusted_router.model_aliases import (
     ROUTER_MODEL_NAMESPACE,
@@ -576,7 +577,8 @@ def requested_facts(*, body: Any, authorization: GatewayAuthorization, endpoints
         user_model=bool(authorization.user_provided_model_id),
         tool_cost=(
             bool(authorization.additional_cost_reservation_microdollars)
-            or authorization.model_id == FETCH_MODEL_ID
+            or authorization.model_id in {FETCH_MODEL_ID, DESIGN_MODEL}
+            or any(candidate.model_id == DESIGN_MODEL for candidate in candidates)
             or authorization.model_id in TRANSCRIPTION_MODELS
             or authorization.model_id in SPEECH_MODELS
         ),

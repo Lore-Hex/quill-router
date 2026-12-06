@@ -240,6 +240,7 @@ COVERED: list[tuple[Statement, str]] = [
     (Statement(("actual_cost",), ("success and authorization.custom_model_markup_basis_points > 0",),
                "+= custom_model_markup_micro"), "custom_markup"),
     (Statement(("additional_cost",), (), "body.additional_cost_microdollars"), "tool_cost"),
+    (Statement(("actual_cost",), ("authorization.model_id == design_billing.MODEL",), "job.cost"), "tool_cost"),
     (Statement(("actual_cost",), ("authorization.model_id in TRANSCRIPTION_MODELS",
                                   "not transcription_spec.token_billed"), "0"), "tool_cost"),
     (Statement(("actual_cost",), ("authorization.model_id in SPEECH_MODELS", "not speech_spec.token_billed"),
@@ -456,6 +457,7 @@ def _witnesses() -> dict[str, list[Witness]]:
         "tool_cost": [
             Witness(plain_body, replace(plain, additional_cost_reservation_microdollars=1), [ORDINARY], True),
             Witness(plain_body, replace(plain, model_id=FETCH_MODEL_ID), [ORDINARY], True),
+            Witness(plain_body, replace(plain, model_id=gateway.design_billing.MODEL), [ORDINARY], True),
             Witness(plain_body, replace(plain, model_id=speech), [ORDINARY], speech in gateway.SPEECH_MODELS),
             Witness(plain_body, replace(plain, model_id=transcription), [ORDINARY],
                     transcription in gateway.TRANSCRIPTION_MODELS),
@@ -667,6 +669,7 @@ def test_no_endpoint_the_settle_path_prices_specially_is_async_eligible(route_ty
             gateway._provider_price_tier_input_tokens(route, 1) is not None
             or route.model_id == gateway.POLYPHEMUS_MODEL_ID
             or route.model_id == gateway.FETCH_MODEL_ID
+            or route.model_id == gateway.design_billing.MODEL
             or route.model_id in gateway.TRANSCRIPTION_MODELS or route.model_id in gateway.SPEECH_MODELS
             or route.request_price_microdollars != 0
             or route.model_id in programs or names_router_model(route.model_id)
@@ -691,7 +694,7 @@ def test_a_tool_or_media_model_is_not_a_chat_model() -> None:
     """Why the edge composes no such request: the models the settle path
     meters as tool or media requests are served on their own routes, and
     the chat resolver refuses each."""
-    for model_id in (FETCH_MODEL_ID, *TRANSCRIPTION_MODELS, *SPEECH_MODELS):
+    for model_id in (FETCH_MODEL_ID, gateway.design_billing.MODEL, *TRANSCRIPTION_MODELS, *SPEECH_MODELS):
         model = MODELS.get(model_id)
         assert model is None or not model.supports_chat, model_id
 
