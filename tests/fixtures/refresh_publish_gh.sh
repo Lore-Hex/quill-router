@@ -273,6 +273,18 @@ elif [ "${command}" = run ] && [ "${subcommand}" = cancel ]; then
     echo "Unexpected run cancel: ${third}" >&2
     exit 1
   fi
+  # GitHub refuses to cancel a run whose latest attempt has completed, as
+  # one still reports the failed attempt until its rerun starts. The run's
+  # state is the scenario's answer to the last poll.
+  poll=0
+  if [ -f "${TMPDIR}/poll-count" ]; then read -r poll < "${TMPDIR}/poll-count"; fi
+  if [ "${poll}" -gt 0 ] && [ "$(jq -r --argjson index "$((poll - 1))" --arg id "${third}" \
+       '.polls[([$index, (.polls | length) - 1] | min)] | map(select((.databaseId | tostring) == $id))[0].status // empty' \
+       "${scenario}")" = completed ]; then
+    record_event cancel-rejected "${third}"
+    echo "Cannot cancel a workflow run that is completed" >&2
+    exit 1
+  fi
 elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
   # Only the failed jobs of a run the poll found, by its id: never a whole
   # rerun, another run or a fresh dispatch. The scenario's later polls answer

@@ -30,10 +30,15 @@ cut the wait off and leave the run going. Every gh call is bounded to
 GH_TIMEOUT_SECONDS, so the wait ends at most two of them after the deadline:
 one started just before it, then the cancel.
 
-A rerun request that fails or times out may still have reached GitHub and
-started the rerun. It is looked for like a requested one, for FIND_SECONDS:
-waited for (and cancelled at the time limit) if it shows up; if it does not,
-the refresh fails, the run cancelled once more in case the rerun starts late.
+Every rerun is looked for until FIND_SECONDS after its request returned,
+however the request ended: one that fails or times out may still have
+reached GitHub, and one that succeeded can still list its attempt late. It
+is waited for (and cancelled at the time limit) if it shows up; if it does
+not, the refresh fails, the run cancelled once more in case the rerun starts
+late. A rerun is requested only while the request and that search both end
+before the time limit (RERUN_RESERVE_SECONDS): GitHub refuses to cancel a run
+whose latest attempt has completed, so a limit reached while the failed
+attempt was still the latest could not stop a rerun that started after it.
 
 Exit 0 when the run concluded success, 1 otherwise. Stdlib only.
 """
@@ -52,10 +57,13 @@ POLL_SECONDS: float = 15
 # A data-only run takes 13-28 minutes; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.
-# A rerun whose request failed is looked for as long.
+# A requested rerun is looked for as long.
 FIND_SECONDS: float = 10 * 60
 # The bound on each gh call: a stalled one fails instead of holding the wait.
 GH_TIMEOUT_SECONDS: float = 120
+# The time a rerun needs left before the time limit: its request, then the
+# search for its attempt.
+RERUN_RESERVE_SECONDS: float = GH_TIMEOUT_SECONDS + FIND_SECONDS
 RUN_FIELDS = "databaseId,headSha,status,conclusion,attempt"
 
 # The pause, the clock and the wall clock for --deadline (patched in tests).
@@ -129,7 +137,7 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
     start = _now()
     run_id: int | None = None
     rerun_attempt: int | None = None
-    # Until when a rerun whose request failed is looked for; None once it shows up.
+    # Until when the requested rerun is looked for; None once it shows up.
     rerun_unconfirmed_until: float | None = None
     while True:
         elapsed = _now() - start
@@ -141,15 +149,17 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                 return 1
             run = find_run(repo, branch, sha)
         else:
+            # Checked first: the search for a rerun ends before the time
+            # limit (RERUN_RESERVE_SECONDS), never cut off by it.
+            if rerun_unconfirmed_until is not None and _now() >= rerun_unconfirmed_until:
+                print(f"::error title=Accepted snapshot CI::could not rerun the failed jobs of ci run {run_id}: "
+                      f"no rerun appeared within {FIND_SECONDS / 60:g} minutes of the request; " + revert_hint(sha))
+                _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
+                return 1
             if elapsed >= TIMEOUT_SECONDS or out_of_time:
                 limit = "the refresh job's time limit" if out_of_time else f"{TIMEOUT_SECONDS / 60:g} minutes"
                 print(f"::error title=Accepted snapshot CI::ci run {run_id} of {sha} did not finish in "
                       f"{limit}; cancelling it. " + revert_hint(sha))
-                _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
-                return 1
-            if rerun_unconfirmed_until is not None and _now() >= rerun_unconfirmed_until:
-                print(f"::error title=Accepted snapshot CI::could not rerun the failed jobs of ci run {run_id}: "
-                      f"no rerun appeared within {FIND_SECONDS / 60:g} minutes of the request; " + revert_hint(sha))
                 _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
                 return 1
             run = view_run(repo, run_id)
@@ -168,20 +178,22 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                     print(f"accepted snapshot {sha} passed its own CI run {run_id}")
                     return 0
                 if conclusion == "failure" and rerun_attempt is None:
-                    # Read again: the view above took its time. A rerun that
-                    # could not be waited for is not started.
-                    if _now() - start >= TIMEOUT_SECONDS or (deadline is not None and _wall() >= deadline):
+                    # Read again: the view above took its time. A rerun whose
+                    # request and search would not end before the time limit
+                    # is not started.
+                    if (_now() - start + RERUN_RESERVE_SECONDS > TIMEOUT_SECONDS
+                            or (deadline is not None and _wall() + RERUN_RESERVE_SECONDS > deadline)):
                         print(f"::error title=Accepted snapshot CI::ci run {run_id} attempt {attempt} failed, "
-                              "with no time left to rerun it; " + revert_hint(sha))
+                              "with no time left to rerun it and look for the rerun; " + revert_hint(sha))
                         return 1
                     print(f"::warning title=Accepted snapshot CI rerun::ci run {run_id} attempt {attempt} "
                           "failed; rerunning its failed jobs once")
                     if not _gh_ok(["run", "rerun", str(run_id), "--failed", "--repo", repo]):
-                        # The request may have reached GitHub before it failed
-                        # or timed out: its rerun is looked for all the same.
                         print(f"::warning title=Accepted snapshot CI rerun::the rerun request for ci run {run_id} "
                               "failed or timed out; looking for its rerun in case it started")
-                        rerun_unconfirmed_until = _now() + FIND_SECONDS
+                    # However the request ended (one that failed may have
+                    # reached GitHub first), its rerun is looked for.
+                    rerun_unconfirmed_until = _now() + FIND_SECONDS
                     rerun_attempt = attempt + 1
                 else:
                     print(f"::error title=Accepted snapshot CI::ci run {run_id} concluded '{conclusion}'; "

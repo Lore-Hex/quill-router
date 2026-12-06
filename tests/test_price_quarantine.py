@@ -397,26 +397,37 @@ def test_a_quarantined_provider_keeps_its_committed_state_while_the_rest_refresh
 
 # --- diagnosis on a repository tree ------------------------------------------
 
+def published_baseline(run: dict[str, Any], tmp_path: Path) -> Path:
+    """The published files the refresh fixture's run replaced, as the
+    diagnosis's --baseline."""
+    baseline = tmp_path / "baseline"
+    for relative, data in run["before"].items():
+        target = baseline / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    return baseline
+
+
+def good_c_is_fresh() -> bool:
+    raw = json.loads((refresh.PROVIDER_MANIFEST_DIR / "good_c.json").read_text())
+    return raw.get("generated_at") == "fresh"
+
+
 def test_diagnosis_names_the_provider_and_leaves_the_tree_as_it_found_it(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path,
 ) -> None:
     root = refresh_run["root"]
-    baseline = tmp_path / "baseline"
-    for relative, data in refresh_run["before"].items():
-        target = baseline / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+    baseline = published_baseline(refresh_run, tmp_path)
     assert refresh.main([]) == 0  # good_* refreshed; bad_* held
     after = {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
              if p.is_file() and baseline not in p.parents}
 
-    def good_c_fresh_breaks_a_test(_tests: list[str]) -> bool:
-        raw = json.loads((refresh.PROVIDER_MANIFEST_DIR / "good_c.json").read_text())
-        return raw.get("generated_at") == "fresh"
+    def good_c_fresh_breaks_a_test(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun:
+        return completed(1, dict.fromkeys(tests, "failed")) if good_c_is_fresh() else passed(tests)
 
     assert quarantine.changed_providers(baseline) == ["good_a", "good_b", "good_c", "good_d"]
-    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run_tests=good_c_fresh_breaks_a_test)
+    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=good_c_fresh_breaks_a_test)
     assert (result.status, result.culprits) == ("culprits", ["good_c"])
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
             if p.is_file() and baseline not in p.parents} == after
@@ -432,11 +443,7 @@ def test_a_flake_that_failed_ci_and_the_reproduction_then_passes_quarantines_not
     # first probe, finds nothing failing, and quarantines nothing (the
     # reproduction's verdict, reused, made the alphabetically first provider
     # the culprit).
-    baseline = tmp_path / "baseline"
-    for relative, data in refresh_run["before"].items():
-        target = baseline / relative
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+    baseline = published_baseline(refresh_run, tmp_path)
     assert refresh.main([]) == 0
     runs: list[list[str]] = []
 
@@ -446,7 +453,7 @@ def test_a_flake_that_failed_ci_and_the_reproduction_then_passes_quarantines_not
 
     assert quarantine.reproduce("o/r", "77", "abc", fetch_log=lambda *_: FAILED_LOG, tree_is=lambda _sha: True,
                                 run=flaky, published_tree=lambda _sha: contextlib.nullcontext()) == quarantine.REPRODUCED
-    result = quarantine.diagnose(baseline, ["tests/a.py::t"], run_tests=lambda tests: flaky(tests).returncode != 0)
+    result = quarantine.diagnose(baseline, ["tests/a.py::t"], run=flaky)
     assert (result.status, result.culprits, result.probes) == ("not_reproduced", [], 1)
     shutil.rmtree(baseline)
 
@@ -502,7 +509,7 @@ def test_probes_run_without_the_refresh_jobs_credentials(monkeypatch: pytest.Mon
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     monkeypatch.setattr(quarantine, "_run_group", fake_run_group)
     assert quarantine._pytest(["tests/x.py::t"]) == quarantine.ProbeRun(1, {"tests/x.py::t": "failed"})
-    assert quarantine._run_tests(["tests/x.py::t"]) is True
+    assert quarantine.tests_fail(["tests/x.py::t"]) is True
     assert "TOGETHER_API_KEY" not in seen["env"] and "GITHUB_ACTIONS" not in seen["env"]
     assert seen["env"]["TR_STORAGE_BACKEND"] == "memory"
     # Not the job's home: its gcloud login and credential files stay out of reach.
@@ -586,15 +593,64 @@ def test_only_every_test_run_and_passed_is_a_pass(result: quarantine.ProbeRun | 
     assert quarantine.tests_pass([], run=lambda _tests, _timeout: completed(0)) is False
 
 
-@pytest.mark.parametrize("result, fails", [
-    (completed(0), False), (completed(1), True), (completed(2), True), (completed(5), True), (None, True),
-])
-def test_a_diagnosis_probe_fails_on_anything_but_exit_zero(
-    monkeypatch: pytest.MonkeyPatch, result: quarantine.ProbeRun | None, fails: bool,
+TWO = ["tests/a.py::t", "tests/b.py::u"]
+
+
+@pytest.mark.parametrize("restored, status", [
+    (passed(TWO), "culprits"),
+    (completed(0), "not_provider_data"),  # exit 0, the report missing, refused or naming neither
+    (completed(0, {"tests/a.py::t": "passed", "tests/b.py::u": "skipped"}), "not_provider_data"),
+    (completed(0, {"tests/a.py::t": "passed"}), "not_provider_data"),  # one never ran
+    (completed(5), "not_provider_data"),  # nothing collected
+    (None, "not_provider_data"),  # timed out
+], ids=["passed", "exit-0-no-report", "a-skip", "one-never-ran", "none-collected", "timed-out"])
+def test_only_an_unambiguous_pass_makes_a_restoration_name_a_culprit(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, restored: quarantine.ProbeRun | None, status: str,
 ) -> None:
-    # 5: nothing ran, so nothing passed.
-    monkeypatch.setattr(quarantine, "_pytest", lambda _tests, _timeout=0: result)
-    assert quarantine._run_tests(["tests/a.py::t"]) is fails
+    # The tests fail on the snapshot as published. Restoring good_c answers
+    # RESTORED: only a report of every one of the tests run and passed makes
+    # good_c the culprit. A restoration that makes a failing test skip, or
+    # whose report names nothing, attributes nothing (an exit 0 alone did).
+    baseline = published_baseline(refresh_run, tmp_path)
+    assert refresh.main([]) == 0
+
+    def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun | None:
+        return completed(1, dict.fromkeys(tests, "failed")) if good_c_is_fresh() else restored
+
+    result = quarantine.diagnose(baseline, TWO, run=run)
+    assert (result.status, result.culprits) == (status, ["good_c"] if status == "culprits" else [])
+    shutil.rmtree(baseline)
+
+
+@pytest.mark.parametrize("published, status", [
+    (completed(1, {"tests/a.py::t": "failed", "tests/b.py::u": "passed"}), "culprits"),
+    (completed(0, {"tests/a.py::t": "skipped", "tests/b.py::u": "passed"}), "not_reproduced"),
+    (completed(1, {"tests/a.py::t": "error", "tests/b.py::u": "passed"}), "not_reproduced"),  # setup, offline
+    (completed(1), "not_reproduced"),  # no outcome for either
+    (completed(2, {"tests/a.py::t": "failed"}), "not_reproduced"),  # interrupted
+    (None, "not_reproduced"),  # timed out
+], ids=["failed", "a-skip", "an-error", "exit-1-no-report", "interrupted", "timed-out"])
+def test_the_snapshot_as_published_reproduces_only_a_reported_failure(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, published: quarantine.ProbeRun | None, status: str,
+) -> None:
+    # The first probe, as step 1's reproduction reads it (tests_fail). A skip
+    # or an empty report on the snapshot is not the failure; counting it as
+    # one would let a clean pass on restoration name a culprit.
+    baseline = published_baseline(refresh_run, tmp_path)
+    assert refresh.main([]) == 0
+    probes: list[bool] = []
+
+    def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun | None:
+        probes.append(good_c_is_fresh())
+        return published if good_c_is_fresh() else passed(tests)
+
+    result = quarantine.diagnose(baseline, TWO, run=run)
+    assert (result.status, result.culprits) == (status, ["good_c"] if status == "culprits" else [])
+    if status == "not_reproduced":
+        assert (probes, result.probes) == ([True], 1)
+    shutil.rmtree(baseline)
 
 
 # A test module whose outcomes pytest's output could misreport: a passing
@@ -869,7 +925,7 @@ try:
     else:
         (work / "f").mkdir()
         (work / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
-        q.diagnose = lambda _baseline, tests: q.Diagnosis("culprits" if q._run_tests(tests) else "no_tests", [])
+        q.diagnose = lambda _baseline, tests: q.Diagnosis("culprits" if not q.tests_pass(tests) else "no_tests", [])
         sys.exit(q.main(["diagnose", "--baseline", str(work), "--failures", str(work / "f"), "--state",
                          str(work / "in.json"), "--out", str(work / "out.json"), "--ci-run", "1"]))
 finally:
@@ -2230,13 +2286,19 @@ def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None
     assert run.count("failure_reproduces ") == 1
 
 
+# Every bash at hand, the system's own too: macOS's /bin/bash is 3.2, whose
+# set -u calls an empty array's "${a[@]}" unbound (fixed in Bash 4.4).
+BASHES = sorted({path for path in (shutil.which("bash"), "/bin/bash") if path and Path(path).exists()})
+
+
+@pytest.mark.parametrize("bash", BASHES)
 @pytest.mark.parametrize("published, diagnosed, lifted", [
     ("true", False, True),  # published (or nothing to publish): the lift is saved
     ("", False, False),  # the run failed after refresh.py: re-checked next run
     ("", True, False),  # snapshot CI failed: the diagnosis's state, no lift
 ])
 def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_published(
-    tmp_path: Path, published: str, diagnosed: bool, lifted: bool,
+    tmp_path: Path, published: str, diagnosed: bool, lifted: bool, bash: str,
 ) -> None:
     keep = step(workflow_steps(), "Keep the active provider quarantine")
     assert keep["env"]["PUBLISHED"] == "${{ steps.publication.outputs.validated }}"
@@ -2250,8 +2312,6 @@ def test_a_lift_is_saved_for_the_next_run_only_when_this_runs_snapshot_was_publi
     # the publication alone, never on the record existing.
     (tmp_path / "price-quarantine-lifted.json").write_text(
         json.dumps({"quarantined": [{"slug": "gmi", "reason": "r", "until": "2099-01-01T00:00:00+00:00"}]}))
-    bash = shutil.which("bash")
-    assert bash is not None
     script = keep["run"].replace("/tmp/", f"{tmp_path}/")  # noqa: S108 -- the workflow's paths, moved
     subprocess.run([bash, "-c", script], check=True, timeout=60,  # noqa: S603
                    env={"PATH": f"{bin_dir}:/usr/bin:/bin", "PUBLISHED": published, "UV_ARGS": str(tmp_path / "args")})

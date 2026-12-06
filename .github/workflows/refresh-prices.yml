@@ -622,8 +622,13 @@ jobs:
           #     its CI run only until then. A run dispatched just before is
           #     still looked for (until 10 minutes after its dispatch
           #     returned) so that it can be cancelled by id;
-          #   * no reproduction or rerun starts from minute 210, nor once the
-          #     round's poll budget is spent (ci_time_left);
+          #   * no reproduction starts from minute 210, nor once the round's
+          #     poll budget is spent (ci_time_left). A rerun is requested only
+          #     if the request (130 seconds) and the 10-minute search for its
+          #     attempt end by minute 210, within the poll budget
+          #     (rerun_time_left): GitHub refuses to cancel a completed run,
+          #     so a wait cut off while the failed attempt is still the
+          #     latest could not stop a rerun that starts after it;
           #   * no publication attempt (the exact push, or an acceptance try)
           #     starts from minute 295 (publish_time_left).
           # Every GitHub call is bounded: a push, a dispatch or the rerun
@@ -634,10 +639,10 @@ jobs:
           # checks go on. Worst case against the job's 360-minute timeout,
           # each call taking its whole bound:
           #   * the CI wait ends by minute 210 plus the longest thing started
-          #     just before: a reproduction; a rerun request, then the polls
-          #     up to the next deadline check and the cancel; or the 10-minute
-          #     search for a run whose dispatch returned 130 seconds late, then
-          #     the same (by minute 231);
+          #     just before: a reproduction; the polls up to the next deadline
+          #     check and the cancel (a rerun's search has ended by then); or
+          #     the 10-minute search for a run whose dispatch returned 130
+          #     seconds late, then the same (by minute 231);
           #   * a failed run then goes to the 45-minute quarantine step;
           #   * a passed one is published. One publication attempt (a fetch,
           #     the red-main check, the branch push, the status bridge's 30
@@ -751,6 +756,16 @@ jobs:
           # come, and the round has polls left after this one.
           ci_time_left() {
             [ "$(date +%s)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]
+          }
+
+          # Whether a rerun may still be requested: the request (130 seconds)
+          # and the 10-minute search for its attempt after it end before the
+          # refresh's time limit and within the round's poll budget (40 polls,
+          # each at least 15 seconds apart). Neither limit can then end the
+          # wait while the rerun is still being looked for.
+          rerun_time_left() {
+            [ $(( $(date +%s) + 130 + 10 * 60 )) -le "${CI_WAIT_DEADLINE}" ] && \
+              [ $(( poll + 40 )) -le "${ci_poll_limit}" ]
           }
 
           # Whether a publication attempt (the exact push, or an acceptance
@@ -992,7 +1007,7 @@ jobs:
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
             ci_rerun_attempt=""
-            # Until when a rerun whose request failed is looked for; empty once it shows up.
+            # Until when the requested rerun is looked for; empty once it shows up.
             ci_rerun_unconfirmed_until=""
             ci_superseded=""
             # The main head this run was last kept for (accept_check passed).
@@ -1002,6 +1017,18 @@ jobs:
             # Keep exact-SHA completion mandatory, but allow the test matrix
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
             for poll in $(seq 1 480); do
+              # A requested rerun that has not shown up 10 minutes after the
+              # request returned never will. Checked first, before any read:
+              # polls that fail cannot keep the search going, and the search
+              # ends before the time limit or the poll budget below can end
+              # the wait (rerun_time_left).
+              if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then
+                echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
+                # Once more, in case it starts now.
+                timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
+                  echo "::warning::could not cancel ci run ${ci_run_id}"
+                exit 1
+              fi
               if [ "${poll}" -gt "${ci_poll_limit}" ]; then
                 break
               fi
@@ -1085,15 +1112,7 @@ jobs:
                 fi
                 if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -lt "${ci_rerun_attempt}" ]; then
                   # The rerun was requested; this is still the failed attempt.
-                  # A rerun whose request failed and that has not shown up 10
-                  # minutes after the request returned never will.
-                  if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then
-                    echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
-                    # Once more, in case it starts now.
-                    timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
-                      echo "::warning::could not cancel ci run ${ci_run_id}"
-                    exit 1
-                  fi
+                  # The loop's first check ends the search for the rerun.
                   sleep 15
                   continue
                 fi
@@ -1114,20 +1133,21 @@ jobs:
                         echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
                       else
                         ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))
-                        if ! ci_time_left; then
-                          echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed, and its reproduction left no time to rerun it"
+                        if ! rerun_time_left; then
+                          echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed, with too little time left to rerun it and look for the rerun"
                         else
                           echo "::warning title=Snapshot CI rerun::ci run ${ci_run_id} attempt ${attempt} failed; rerunning its failed jobs once"
+                          # However the request ends, its rerun is looked for
+                          # until 10 minutes after it returned, and waited for
+                          # or cancelled like any other once it shows up: a
+                          # request that failed or timed out may have reached
+                          # GitHub first, and one that succeeded can still
+                          # list its attempt late. A cancel now could come
+                          # before the rerun starts and miss it.
                           if ! timeout -k 10 120 gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
-                            # The request may have reached GitHub before it
-                            # failed or timed out: its rerun is looked for all
-                            # the same, until 10 minutes after the request
-                            # returned, and waited for or cancelled like any
-                            # other. A cancel now could come before the rerun
-                            # starts and miss it.
                             echo "::warning title=Snapshot CI rerun::the rerun request for ci run ${ci_run_id} failed or timed out; looking for its rerun in case it started"
-                            ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))
                           fi
+                          ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))
                           ci_rerun_attempt=$((attempt + 1))
                           echo "ci_rerun=${ci_run_id}:${ci_rerun_attempt}" >> "$GITHUB_OUTPUT"
                           sleep 15
@@ -1344,7 +1364,10 @@ jobs:
           lifted=()
           if [ "${PUBLISHED}" = true ]; then lifted=(--lifted /tmp/price-quarantine-lifted.json); fi
           mkdir -p /tmp/price-quarantine-save
-          uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json "${lifted[@]}"
+          # Expanded only when set: Bash before 4.4 calls an empty array's
+          # "${lifted[@]}" unbound under set -u.
+          uv run python -m scripts.pricing.quarantine prune "${state}" /tmp/price-quarantine-save/price-quarantine.json \
+            ${lifted[@]+"${lifted[@]}"}
 
       - name: Save the provider quarantine for the next run
         if: always()

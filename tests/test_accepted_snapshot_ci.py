@@ -29,17 +29,28 @@ class FakeGh:
         # How long each `run view` takes on the fake clock.
         self.view_seconds = view_seconds
         self.clock = 0.0
+        # The run as last answered, and the cancels refused.
+        self.last: dict | None = None
+        self.rejected: list[list[str]] = []
 
     def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         import json
 
         args = list(args)
         self.calls.append(args)
+        if args[:2] == ["run", "cancel"] and self.last is not None and self.last["status"] == "completed":
+            # GitHub refuses to cancel a run whose latest attempt has
+            # completed, as one still reports the failed attempt until its
+            # rerun starts.
+            self.rejected.append(args)
+            return subprocess.CompletedProcess(args, 1, "", "Cannot cancel a workflow run that is completed")
         if args[:2] in (["run", "rerun"], ["run", "cancel"]):
             ok = self.rerun_ok or args[1] == "cancel"
             return subprocess.CompletedProcess(args, 0 if ok else 1, "", "" if ok else "boom")
         assert args[:2] in (["run", "list"], ["run", "view"]), args
         answer = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(answer, dict):
+            self.last = answer
         if args[1] == "list":
             assert args[args.index("--branch") + 1] == BRANCH
             assert args[args.index("--event") + 1] == "workflow_dispatch"
@@ -109,18 +120,64 @@ def test_the_failed_attempt_is_not_read_as_the_rerun(gh) -> None:
     assert verbs(fake).count("run rerun") == 1
 
 
-def test_a_failed_rerun_request_whose_rerun_never_appears_fails(gh, capsys: pytest.CaptureFixture[str]) -> None:
-    # The request failed (or timed out) and no rerun shows up: it is looked
-    # for FIND_SECONDS, then the refresh fails, the run cancelled once more in
-    # case the rerun starts late.
-    fake = gh([run("completed", "failure")], rerun_ok=False)
+@pytest.mark.parametrize("rerun_ok", [False, True])
+def test_a_rerun_that_never_appears_is_looked_for_find_seconds(
+    gh, capsys: pytest.CaptureFixture[str], rerun_ok: bool,
+) -> None:
+    # The request failed or timed out, or even succeeded, and no rerun shows
+    # up: it is looked for FIND_SECONDS, then the refresh fails, the run
+    # cancelled once more in case the rerun starts late. GitHub refuses that
+    # cancel while the failed attempt is the latest.
+    fake = gh([run("completed", "failure")], rerun_ok=rerun_ok)
     assert check.wait(REPO, SHA, BRANCH) == 1
     assert verbs(fake).count("run rerun") == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert fake.rejected == [fake.calls[-1]]
     assert check.FIND_SECONDS <= fake.clock < check.FIND_SECONDS + 2 * check.POLL_SECONDS
     out = capsys.readouterr().out
-    assert "looking for its rerun in case it started" in out
+    assert ("looking for its rerun in case it started" in out) is not rerun_ok
     assert "no rerun appeared within 10 minutes of the request" in out and f"git revert --no-edit {SHA}" in out
+
+
+def delayed_rerun(views: int) -> list[object]:
+    """The failure, then VIEWS more views of it after the rerun request (the
+    rerun's attempt not listed yet), then the rerun running."""
+    return [run("completed", "failure")] * (1 + views) + [run("in_progress", attempt=2)]
+
+
+@pytest.mark.parametrize("rerun_ok", [True, False])
+@pytest.mark.parametrize("limit", ["deadline", "timeout"])
+def test_no_rerun_is_requested_unless_its_search_fits_before_the_time_limit(
+    gh, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], rerun_ok: bool, limit: str,
+) -> None:
+    # The failure is read with a second less than the request's bound and
+    # FIND_SECONDS left. A rerun requested now, its attempt listed late,
+    # would still be looked for at the limit: the cancel of the failed
+    # attempt would be refused and the rerun, once it started, left going.
+    # So none is requested.
+    fake = gh(delayed_rerun(60), rerun_ok=rerun_ok)
+    if limit == "timeout":
+        monkeypatch.setattr(check, "TIMEOUT_SECONDS", check.RERUN_RESERVE_SECONDS - 1)
+    deadline = EPOCH + check.RERUN_RESERVE_SECONDS - 1 if limit == "deadline" else None
+    assert check.wait(REPO, SHA, BRANCH, deadline=deadline) == 1
+    assert "run rerun" not in verbs(fake)
+    assert fake.rejected == []
+    out = capsys.readouterr().out
+    assert "failed, with no time left to rerun it and look for the rerun" in out
+    assert f"git revert --no-edit {SHA}" in out
+
+
+@pytest.mark.parametrize("rerun_ok", [True, False])
+def test_a_rerun_requested_in_time_is_cancelled_cleanly_at_the_deadline(gh, rerun_ok: bool) -> None:
+    # A minute more than the reserve is left: the rerun is requested. Its
+    # attempt lists 5 minutes on, inside the search, and is still running at
+    # the deadline, which cancels it: a running attempt GitHub cancels.
+    fake = gh(delayed_rerun(20), rerun_ok=rerun_ok)
+    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.RERUN_RESERVE_SECONDS + 60) == 1
+    assert verbs(fake).count("run rerun") == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert fake.rejected == []
+    assert fake.clock >= check.RERUN_RESERVE_SECONDS + 60
 
 
 @pytest.mark.parametrize("rerun", ["success", "deadline"])

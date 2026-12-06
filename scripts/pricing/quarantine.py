@@ -13,7 +13,9 @@ fixed it. This module isolates such a provider instead:
    restores it (scripts/pricing/refresh.py), makes those tests pass. It
    quarantines that set only when the attribution is clean: the tests fail on
    the snapshot as published, pass with every changed provider restored, and
-   pass with only the chosen providers restored. Anything else (a flaky or
+   pass with only the chosen providers restored, each outcome read from
+   pytest's junit report (a test passes only if it ran and passed; a skip or a
+   test the report does not name is no pass). Anything else (a flaky or
    environment-dependent test, a failure no provider explains, a collection
    error, too many culprits, an exhausted probe budget) quarantines nothing
    and the failure stays as loud as before.
@@ -787,13 +789,6 @@ def _pytest(tests: list[str], timeout: float = PROBE_TIMEOUT_SECONDS) -> ProbeRu
         shutil.rmtree(home, ignore_errors=True)
 
 
-def _run_tests(tests: list[str]) -> bool:
-    """Whether the tests fail on the working tree (diagnose's probes). Any
-    exit but 0 counts as failing, a timeout and "no tests ran" (5) too."""
-    result = _pytest(tests)
-    return result is None or result.returncode != 0
-
-
 def tests_fail(
     tests: list[str], run: Runner | None = None, timeout: float = PROBE_TIMEOUT_SECONDS,
 ) -> bool | None:
@@ -963,9 +958,17 @@ def _exit_on_sigterm() -> None:
     signal.signal(signal.SIGTERM, stop)
 
 
-def diagnose(baseline: Path, tests: list[str],
-             run_tests: Callable[[list[str]], bool] = _run_tests) -> Diagnosis:
-    """Find the providers to quarantine; leaves the working tree as it found it."""
+def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Diagnosis:
+    """Find the providers to quarantine; leaves the working tree as it found it.
+
+    Each probe is read from pytest's junit report, and an ambiguous one never
+    helps an attribution. The snapshot as published reproduces the failure
+    only as step 1's reproduction does (tests_fail): pytest reports one of
+    the tests failed. A restoration passes only when every one of the tests
+    ran and passed (tests_pass); anything else, a skip, a report that names
+    a test not at all, a timeout or an error included, still fails, so it
+    can never make a provider a culprit.
+    """
     from scripts.pricing import refresh
 
     if not tests:
@@ -980,7 +983,7 @@ def diagnose(baseline: Path, tests: list[str],
         def fails(held: frozenset[str]) -> bool:
             refresh._restore_all_published_files(current)
             restore_providers(baseline, sorted(held))
-            outcome = run_tests(tests)
+            outcome = not tests_pass(tests, run=run) if held else tests_fail(tests, run) is True
             print(f"  probe restoring {sorted(held) if len(held) < 6 else f'{len(held)} providers'}: "
                   f"{'fails' if outcome else 'passes'}", flush=True)
             return outcome

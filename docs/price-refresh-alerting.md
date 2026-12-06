@@ -174,11 +174,12 @@ rules keep the race winnable without ever pushing an untested tree:
   own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
   a green run of that exact SHA. The job's "Wait for the accepted snapshot's
   own CI run" step (`scripts/pricing/accepted_snapshot_ci.py`) waits for it.
-  It reruns failed jobs once, and otherwise fails the refresh with the
-  `git revert` to make. Main's branch protection is not strict, so a pull
-  request gets the weaker form of this guarantee: tested on an earlier main,
-  merged onto a newer one. A snapshot that changes a parser, or whose
-  acceptance is refused, keeps the exact-SHA path above.
+  It reruns failed jobs once (only while the request and the same 10-minute
+  search for the rerun fit before its own deadline), and otherwise fails the
+  refresh with the `git revert` to make. Main's branch protection is not
+  strict, so a pull request gets the weaker form of this guarantee: tested on
+  an earlier main, merged onto a newer one. A snapshot that changes a parser,
+  or whose acceptance is refused, keeps the exact-SHA path above.
 
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_AT` before
@@ -188,9 +189,13 @@ dispatched from minute 210: the check comes just before the dispatch, after
 the branch push. A wait for a snapshot's CI run stops at minute 210 once the
 run is found, and the step then cancels it. A run dispatched just before
 minute 210 is looked for until 10 minutes after its dispatch returned, so it
-can still be found and cancelled. No reproduction or rerun starts from
-minute 210, or once the round's poll budget is spent; the failure then goes
-to the quarantine step as it is.
+can still be found and cancelled. No reproduction starts from minute 210,
+or once the round's poll budget is spent. A rerun is requested only if the
+request and the 10-minute search for its attempt (below) both end by minute
+210 and within the poll budget. GitHub refuses to cancel a run whose latest
+attempt has completed, so a wait cut off while the failed attempt is still
+the latest could not stop a rerun that starts after it. Without that time,
+the failure goes to the quarantine step as it is.
 
 Every GitHub call is bounded. A push (branch, main, the branch's deletion),
 a dispatch (the snapshot's, the accepted snapshot's, a recompute) or the
@@ -201,12 +206,15 @@ next one, so the deadline checks go on and the run is still cancelled at the
 end. A dispatch that fails or times out may still have started its run, so
 its run is looked for all the same: waited for or cancelled like any other
 if it shows up, given up on 10 minutes after the call returned if not. The
-same holds for a rerun request that fails or times out: its rerun is looked
-for until 10 minutes after the request returned, and if none appears the
-step fails, cancelling the run once more in case the rerun starts late. A
-main push cut off by its timeout may have landed; the fetch after it tells
-(the snapshot is then in main's history, even if another merge followed it),
-and one that did not land stops the step.
+same holds for every rerun request, however it ends: one that fails or
+times out may still have reached GitHub, and one that succeeded can still
+list its attempt late. The rerun is looked for until 10 minutes after the
+request returned, and if none appears the step fails, cancelling the run
+once more in case the rerun starts late. That search is checked before any
+read, so polls that fail cannot keep it going. A main push cut off by its
+timeout may have landed; the fetch after it tells (the snapshot is then in
+main's history, even if another merge followed it), and one that did not
+land stops the step.
 
 No publication attempt (the exact push, or an acceptance try) starts from
 minute 295; a fresh recomputation is queued instead. With every call taking
@@ -296,8 +304,17 @@ instead of failing everything:
    * They pass with every changed provider restored.
    * They pass with only the chosen providers (at most three) restored.
 
+   Each probe is read from its junit report, and an ambiguous one never
+   helps an attribution. The snapshot as published fails only as step 1
+   reads a failure: pytest reports one of the tests failed. A restoration
+   passes only if every one of the tests ran and passed. An exit 0 is not
+   enough: a skip, a test the report does not name (or a missing or refused
+   report), a timeout or an error all count as still failing, so a
+   restoration that makes a failing test skip names no culprit.
+
    Each of these cases quarantines nothing, and the failure stands as before:
-   * The failure does not reproduce (a flaky test).
+   * The failure does not reproduce: a flaky test, or a probe of the
+     snapshot that ends without pytest reporting a failure.
    * No provider explains it, as with the 11-20 Hy3 fixture bug.
    * The failure is a collection error.
    * More than three providers would be needed.

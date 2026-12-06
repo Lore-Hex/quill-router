@@ -229,8 +229,14 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = before.replace("if ! ci_time_left;", "if false;")
     elif guard == "rerun_without_time":
         # Rerun after the reproduction however much time it took.
-        before = "if ! ci_time_left; then\n                echo \"::warning title=Snapshot CI not rerun::"
-        after = before.replace("if ! ci_time_left;", "if false;")
+        before = "if ! rerun_time_left; then\n                echo \"::warning title=Snapshot CI not rerun::"
+        after = before.replace("if ! rerun_time_left;", "if false;")
+    elif guard == "rerun_window_unreserved":
+        # Rerun whenever a reproduction may start, as before: the search for
+        # the rerun then outlasts the deadline or the poll budget.
+        before = ('[ $(( $(date +%s) + 130 + 10 * 60 )) -le "${CI_WAIT_DEADLINE}" ] && \\\n'
+                  '    [ $(( poll + 40 )) -le "${ci_poll_limit}" ]')
+        after = '[ "$(date +%s)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]'
     elif guard == "unchecked_dispatch":
         # A plain dispatch, as before: one that fails stops the step, its run
         # (if it started) left going.
@@ -254,11 +260,28 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = 'if [ "$(git rev-parse origin/main)" = "${SNAPSHOT_SHA}" ]; then'
     elif guard == "rerun_never_looked_for":
         # A rerun request that fails cancels the run at once, as before.
-        before = 'ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))'
-        after = ('timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || true\n'
-                 'echo "could not rerun the failed jobs of ci run ${ci_run_id}"\nexit 1')
+        before = 'looking for its rerun in case it started"\n                fi\n'
+        after = ('looking for its rerun in case it started"\n'
+                 'timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || true\n'
+                 'echo "could not rerun the failed jobs of ci run ${ci_run_id}"\nexit 1\nfi\n')
+    elif guard == "rerun_window_only_on_failure":
+        # Look for the rerun only when its request failed, as before: one
+        # that succeeded but never lists its attempt is waited out.
+        before = ('looking for its rerun in case it started"\n                fi\n'
+                  '                ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))\n')
+        after = ('looking for its rerun in case it started"\n'
+                 '                  ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))\n                fi\n')
+    elif guard == "rerun_search_needs_a_read":
+        # End the search for the rerun only on a poll that read the run, as
+        # before: polls that fail keep it going.
+        start = script.index('if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge')
+        end = script.index("exit 1\n    fi\n", start) + len("exit 1\n    fi\n")
+        check = script[start:end]
+        script = script[:start] + script[end:]
+        before = "# The loop's first check ends the search for the rerun.\n"
+        after = before + check
     elif guard == "rerun_looked_for_forever":
-        # Look for the rerun of a failed request until the round's time ends.
+        # Look for a requested rerun until the round's time ends.
         before = ('if [ -n "${ci_rerun_unconfirmed_until}" ] && '
                   '[ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then')
         after = "if false; then"
@@ -833,6 +856,11 @@ def reruns(repo: PublicationRepo) -> list[list[str]]:
     return [call for call in repo.calls if call[:2] == ["run", "rerun"]]
 
 
+def cancel_rejections(repo: PublicationRepo) -> list[list[str]]:
+    """The cancels GitHub refused: the run's latest attempt had completed."""
+    return [event[1:] for event in repo.events if event[0] == "cancel-rejected"]
+
+
 def flaky_then_green() -> list[tuple[str, str | None, int]]:
     # The second answer is the failed attempt, still reported just after the
     # rerun request; the rerun's attempt 2 then runs and passes.
@@ -899,38 +927,103 @@ def test_a_failed_rerun_request_whose_rerun_started_is_waited_for(
         assert_snapshot_withheld(publication_repo, result)
 
 
-@pytest.mark.parametrize("mutation", [None, "rerun_looked_for_forever"])
-def test_a_failed_rerun_request_whose_rerun_never_appears_fails(
-    publication_repo: PublicationRepo, mutation: str | None,
+@pytest.mark.parametrize("rerun_fault, mutation", [
+    ("error", None), ("error", "rerun_looked_for_forever"),
+    (None, None), (None, "rerun_window_only_on_failure"),
+])
+def test_a_rerun_that_never_appears_is_looked_for_10_minutes(
+    publication_repo: PublicationRepo, rerun_fault: str | None, mutation: str | None,
 ) -> None:
-    # No rerun shows up: it is looked for 10 minutes after the request
-    # returned, then the step fails, cancelling the run once more in case
-    # the rerun starts late.
-    result = publication_repo.run(run_states=[("completed", "failure", 1)], rerun_fault="error",
+    # The request failed or timed out, or even succeeded, and no rerun shows
+    # up: it is looked for 10 minutes after the request returned, then the
+    # step fails, cancelling the run once more in case the rerun starts late.
+    # GitHub refuses that cancel while the failed attempt is the latest.
+    result = publication_repo.run(run_states=[("completed", "failure", 1)], rerun_fault=rerun_fault,
                                   mutation=mutation, wall_seconds=LONG_WAIT_SECONDS)
     assert_snapshot_withheld(publication_repo, result)
     assert len(reruns(publication_repo)) == 1
-    assert_cancelled(publication_repo, result)
+    assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+    assert cancel_rejections(publication_repo) == [["1234"]]
     assert ci_failed_output(publication_repo) == []
     if mutation is None:
         assert "no rerun appeared within 10 minutes of the request" in result.stdout
-        # The failure, then 40 polls 15 seconds apart: the 40th comes 10 minutes on.
-        assert len(ci_polls(publication_repo)) == 41
+        # The failure, then 39 polls 15 seconds apart: the next comes 10
+        # minutes on, and the search ends before it reads.
+        assert len(ci_polls(publication_repo)) == 40
     else:
         assert len(ci_polls(publication_repo)) == 480
 
 
-def test_a_failed_rerun_request_is_looked_for_only_until_minute_210(publication_repo: PublicationRepo) -> None:
-    # The request fails at minute 209: its rerun is looked for, but only
-    # until the deadline check at minute 210, which ends the wait and
-    # cancels the run, not 10 minutes on.
+@pytest.mark.parametrize("mutation", [None, "rerun_search_needs_a_read"])
+def test_the_search_for_a_rerun_ends_on_time_while_every_poll_fails(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The rerun request failed, and from then on every poll fails too. The
+    # search still ends 10 minutes after the request returned: ending it
+    # needs no answer from GitHub. Checked only on a poll that read the run,
+    # it went on for the round's whole 120 minutes.
     result = publication_repo.run(run_states=[("completed", "failure", 1)], rerun_fault="error",
-                                  started_minutes_ago=209)
+                                  poll_faults=["2+"], mutation=mutation, wall_seconds=LONG_WAIT_SECONDS)
     assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
+    assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+    assert ci_failed_output(publication_repo) == []
+    if mutation is None:
+        assert "no rerun appeared within 10 minutes of the request" in result.stdout
+        # The failure, then 39 polls that fail.
+        assert len(ci_polls(publication_repo)) == 40
+    else:
+        assert "CI did not pass within 120 minutes" in result.stdout
+        assert len(ci_polls(publication_repo)) == 480
+
+
+def delayed_rerun() -> list[tuple[str, str | None, int]]:
+    # The failure, then 36 more polls of it after the rerun request: the
+    # rerun's attempt lists only on the 37th, over 9 minutes on. Until then
+    # GitHub refuses to cancel the completed attempt every poll reports. Then
+    # the rerun runs and passes.
+    return [("completed", "failure", 1)] * 37 + [("in_progress", None, 2), ("completed", "success", 2)]
+
+
+@pytest.mark.parametrize("rerun_fault", [None, "error"])
+@pytest.mark.parametrize("limit", ["deadline", "poll budget"])
+@pytest.mark.parametrize("mutation", [None, "rerun_window_unreserved"])
+def test_no_rerun_is_requested_unless_its_search_fits_before_the_rounds_limits(
+    publication_repo: PublicationRepo, rerun_fault: str | None, limit: str, mutation: str | None,
+) -> None:
+    # The failure is read at minute 205, or after a reproduction that left
+    # the round 30 polls. A rerun requested now would still be looked for
+    # when the deadline (or the poll budget) ends the wait: the step would
+    # cancel the failed attempt, GitHub would refuse, and the rerun would
+    # start once the step had gone, left running. So none is requested, and
+    # the failure goes to the quarantine step as it is.
+    late = {"deadline": {"started_minutes_ago": 205}, "poll budget": {"reproduce_seconds": 450 * 15}}[limit]
+    result = publication_repo.run(run_states=delayed_rerun(), rerun_fault=rerun_fault, mutation=mutation,
+                                  **late)  # type: ignore[arg-type]
+    assert_snapshot_withheld(publication_repo, result)
+    if mutation is None:
+        assert reruns(publication_repo) == []
+        assert ci_failed_output(publication_repo) == ["snapshot_ci_failed=1234"]
+        assert "too little time left to rerun it and look for the rerun" in result.stdout
+        assert cancel_rejections(publication_repo) == []
+    else:
+        # Requested anyway: the wait ended while the rerun was still looked
+        # for, and the cancel of the completed attempt was refused.
+        assert len(reruns(publication_repo)) == 1
+        assert cancel_rejections(publication_repo) == [["1234"]]
+
+
+def test_a_rerun_requested_in_time_is_cancelled_cleanly_at_minute_210(publication_repo: PublicationRepo) -> None:
+    # Requested at minute 197, the rerun's request and search end by minute
+    # 210. Its attempt lists 9 minutes on, inside the search, and is still
+    # running at the deadline, which cancels it: a running attempt GitHub
+    # cancels.
+    result = publication_repo.run(run_states=delayed_rerun()[:-1], started_minutes_ago=197)
+    assert_snapshot_withheld(publication_repo, result)
+    assert len(reruns(publication_repo)) == 1
     assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
-    # The failure, then three polls of the failed attempt; the fifth poll's check stops it.
-    assert len(ci_polls(publication_repo)) == 4
     assert_cancelled(publication_repo, result)
+    assert cancel_rejections(publication_repo) == []
 
 
 def reproductions(repo: PublicationRepo) -> list[list[str]]:
@@ -1167,7 +1260,7 @@ def test_no_rerun_starts_once_the_reproduction_has_used_up_the_time(
         assert_snapshot_withheld(publication_repo, result)
         assert reruns(publication_repo) == []
         assert ci_failed_output(publication_repo) == ["snapshot_ci_failed=1234"]
-        assert "its reproduction left no time to rerun it" in result.stdout
+        assert "too little time left to rerun it and look for the rerun" in result.stdout
     else:
         assert len(reruns(publication_repo)) == 1
 
@@ -1542,18 +1635,39 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     assert accepted is not None
     accepted_deadline = int(accepted[1])
 
-    # The CI wait. A reproduction, a rerun request or a dispatch starts only
-    # before minute 210 (ci_time_left, or the check before the dispatch); the
-    # deadline is checked at every fourth poll, each a 15-second sleep and a
-    # run listing or view, one of the four also a fetch. It ends by minute
-    # 210 plus the longest thing started just before: the reproduction (whose
-    # tree checks are local git); a rerun request, then the polls up to the
+    # The CI wait. A reproduction or a dispatch starts only before minute 210
+    # (ci_time_left, or the check before the dispatch); the deadline is
+    # checked at every fourth poll, each a 15-second sleep and a run listing
+    # or view, one of the four also a fetch. A rerun is requested only if its
+    # request and the search for its attempt end by minute 210 and within the
+    # poll budget (rerun_time_left), and every poll checks the search first:
+    # it ends before either limit could end the wait (cancelling a failed
+    # attempt that GitHub, as completed, refuses to cancel). The wait ends by
+    # minute 210 plus the longest thing started just before: the
+    # reproduction (whose tree checks are local git); the polls up to the
     # next deadline check and the cancel; or the search for a run whose
     # dispatch returned late, then the same.
     assert set(re.findall(r"\bsleep (\d+)", code)) == {"15", "2"}
+    reserve = re.search(r'rerun_time_left\(\) \{\s+\[ \$\(\( \$\(date \+%s\) \+ (\d+) \+ (\d+) \* 60 \)\) -le '
+                        r'"\$\{CI_WAIT_DEADLINE\}" \] && \\\s+\[ \$\(\( poll \+ (\d+) \)\) -le "\$\{ci_poll_limit\}" \]\s+\}',
+                        script)
+    assert reserve is not None
+    # The reserve is the request's own bound, then the whole search: in time,
+    # and in polls (each at least one 15-second sleep after the last).
+    assert re.findall(r"ci_rerun_unconfirmed_until=\$\(\( \$\(date \+%s\) \+ (\d+) \* 60 \)\)", script) == [reserve[2]]
+    assert Fraction(int(reserve[1]), 60) == long
+    assert int(reserve[3]) * 15 >= int(reserve[2]) * 60
+    assert script.index("if ! rerun_time_left; then") < script.index('gh run rerun "${ci_run_id}" --failed')
+    loop = script.index("for poll in $(seq 1 480); do")
+    checks = [script.index(check, loop) for check in (
+        'if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]',
+        'if [ "${poll}" -gt "${ci_poll_limit}" ]; then',
+        'if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then',
+        "if ! run_json=$(timeout -k 5 25 gh run view")]
+    assert checks == sorted(checks)
     between_checks = 4 * (Fraction(15, 60) + short) + short
     wait_ends = minutes("CI_WAIT_DEADLINE") + max(
-        reproduce, long + between_checks + short, long + discovery + between_checks + short)
+        reproduce, between_checks + short, long + discovery + between_checks + short)
     # A failed run: the branch's deletion, then the quarantine step.
     later = 10
     failed_ends = wait_ends + long + steps["Quarantine providers that failed snapshot CI"]["timeout-minutes"]
