@@ -25,7 +25,8 @@
 #     the region passes the rollout's gates and the group keeps the size the
 #     rollout's waits were budgeted for;
 #   - resume sets ONLY_SCALE_OUT after the region is promoted, recovered or
-#     cleaned up, or ON when the reconciler's balancer setting is `only`;
+#     cleaned up, in every balancer setting, `only` included, and sets an
+#     autoscaler it finds ON back to it (Lore-Hex/quill-cloud-proxy#1016);
 #   - detach deletes the autoscaler before the stockout workflow resizes the
 #     group and deletes VMs by name (tools/relieve-mig-stockout.py refuses a
 #     group that still has one). The next apply of this root creates it again.
@@ -38,10 +39,9 @@
 #
 # Terraform writes the mode only when it creates an autoscaler, and then it
 # writes ONLY_SCALE_OUT: a new or recreated autoscaler never starts in ON.
-# The tooling sets ON once the setting is `only`, so `only` must not be
-# allowed before the balancer's draining is raised from 0 (gateway_lb.tf):
-# with draining 0 the group deletes a VM without letting its connections
-# finish. The design note has the plan.
+# Nothing sets ON. Scale-in waits for the balancer's draining to be raised
+# from 0 (gateway_lb.tf): with draining 0 the group deletes a VM without
+# letting its connections finish. The design note has the plan.
 #
 # NEVER DURING A GATEWAY ROLLOUT
 #

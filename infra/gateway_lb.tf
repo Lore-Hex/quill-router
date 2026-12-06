@@ -1,10 +1,14 @@
-# A load balancer in front of the GCP gateway fleet, built dark: it has its
-# own address, and no DNS name points at it. Clients still reach the gateways
-# through the per-instance A records quill-cloud-proxy's reconciler publishes.
-# This file exists so the path can be proven against the serving fleet before
-# anything is moved onto it (docs/design/gateway-load-balancer.md). Whether a
-# name points here is not decided in this file: it is the reconciler's
-# setting in quill-cloud-proxy (off, mixed, only), and it is off.
+# A load balancer in front of the GCP gateway fleet. It was built dark, with
+# its own address and no DNS name pointing at it, so the path could be proven
+# against the serving fleet before anything moved onto it
+# (docs/design/gateway-load-balancer.md). It is live: since 2026-12-06 the
+# setting of quill-cloud-proxy's DNS reconciler is `only`, so the canonical
+# API name and the names derived from it (its mirror, the plain NYTE name and
+# the backup domains' copies) resolve to this balancer alone. The per-region
+# names and the policy names (the confidential and trusted names) keep the
+# instances' own addresses in every setting. Whether a name points here is
+# not decided in this file: it is the reconciler's setting (off, mixed,
+# only), and `off` is the way back (SWITCHING IT OFF, below).
 #
 # WHY A PROXY AND NOT A PASSTHROUGH BALANCER
 #
@@ -43,20 +47,21 @@
 #
 # THE ADDRESS IS PUBLIC
 #
-# Dark means unpublished, not unreachable. Whoever connects to the address
-# with an API server name reaches a gateway, as they do today on any
-# gateway's own public address. Since the proxy below writes a PROXY line, a
-# gateway from before the release that reads one closes such a connection, so
-# the path serves no one until that release (step 2 of the design note).
+# Unpublished never meant unreachable: whoever connects to the address with
+# an API server name reaches a gateway, as on any gateway's own public
+# address, and did so while no name pointed here. Since the proxy below
+# writes a PROXY line, a gateway from before the release that reads one
+# closes such a connection, which is why the tooling keeps such an image out
+# of the balancer (steps 2 and 3 of the design note, "The image floor").
 # The line is there because, without it, the gateway counts failed sign-ins
 # against Google's proxy addresses and callers here share buckets with each
-# other. One thing still differs from a gateway's own address once the path
-# serves again: during a rollout the balancer can hand a caller a new
-# instance before the rollout's gates have passed it. That is accepted while
-# the reconciler's setting is off, when the only callers are the proof's own
-# and whoever scans the address. With the setting on, the rollout takes a
-# region's backend to capacity 0 before it replaces anything there and puts
-# it back after the region's gates (WHO OWNS THE BACKENDS, below).
+# other. One thing differs from a gateway's own address: during a rollout
+# the balancer can hand a caller a new instance before the rollout's gates
+# have passed it. That was accepted while the setting was off, when the only
+# callers were the proof's own and whoever scanned the address. With the
+# setting on, as it has been since 2026-12-05, the rollout takes a region's
+# backend to capacity 0 before it replaces anything there and puts it back
+# after the region's gates (WHO OWNS THE BACKENDS, below).
 #
 # WHO OWNS THE BACKENDS
 #
@@ -137,8 +142,12 @@ data "google_compute_region_instance_group" "gateway" {
 }
 
 resource "google_compute_global_address" "gateway" {
-  project      = local.gcp_project_id
-  name         = "tr-gateway-lb"
+  project = local.gcp_project_id
+  name    = "tr-gateway-lb"
+  # The description predates the cutover and no longer holds: names point
+  # here under `mixed` and `only`. It stays as it is because an address's
+  # description cannot change in place: rewording it plans a replacement,
+  # which prevent_destroy (below) and the apply's plan guard refuse.
   description  = "The gateway load balancer's address. No DNS name points here until the cutover in docs/design/gateway-load-balancer.md."
   address_type = "EXTERNAL"
   ip_version   = "IPV4"
@@ -345,10 +354,11 @@ check "gateway_backends_are_the_gateway_groups" {
 }
 
 output "gateway_lb_address" {
-  description = "The gateway load balancer's address (dark until the cutover)."
+  description = "The gateway load balancer's address (the canonical API names resolve to it under the reconciler's setting `only`, live since 2026-12-06)."
   value       = google_compute_global_address.gateway.address
   # Kept out of the apply's log, which is public. The address is no secret
-  # (anyone who connects to it reaches a gateway), but nothing should
-  # advertise it before the cutover. Read it with `terraform output -raw`.
+  # (the API names resolve to it, and anyone who connects to it reaches a
+  # gateway), but this repository's logs, docs and tests do not carry it.
+  # Read it with `terraform output -raw`.
   sensitive = true
 }

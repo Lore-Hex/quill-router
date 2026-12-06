@@ -1,7 +1,7 @@
 # A load balancer and autoscaling for the GCP gateways
 
-Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
-proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
+Status: step 1 (the balancer, built dark) is `infra/gateway_lb.tf`, applied
+and proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
 #3110. Step 4's `mixed` setting went live on 2026-12-05, and `only` on
@@ -245,9 +245,9 @@ What the gateway change and its rollout have to hold to:
   first gateway that reads lines serves.
 - **Rollback after the cutover.** A region rolled back to an image from before
   this change closes every connection from the balancer while its liveness
-  check stays healthy, so the balancer keeps sending to it. That is harmless
-  while dark. The cutover (step 4) waits until the image a rollback would
-  restore also reads the line; step 3 ("The image floor") is how the tooling
+  check stays healthy, so the balancer keeps sending to it. That was harmless
+  while dark. The cutover (step 4) waited until the image a rollback would
+  restore also read the line; step 3 ("The image floor") is how the tooling
   tells such an image from an older one, and what keeps an older one out of
   the balancer.
 
@@ -316,11 +316,12 @@ after the write, or a cancelled run, sets `off` again. The way back needs
 none of that: `off` is never refused, takes no lease, and can be written from
 any checkout by anyone who can write the zone.
 
-`only` cannot be set by anything in step 3. The workflow refuses it before it
-authenticates, and the reconciler's flag refuses it unless an override is
-passed that the workflow never passes. The logic for `only` is built and
-tested; lifting the refusal is a reviewed change in step 4, after what is
-listed there.
+`only` could not be set by anything in step 3. The workflow refused it before
+it authenticated, and the reconciler's flag refused it unless an override was
+passed that the workflow never passed. The logic for `only` was built and
+tested in step 3; lifting the refusal was a reviewed change in step 4.
+Lore-Hex/quill-cloud-proxy#1016 lifted it, with no override left, and `only`
+has been the setting since 2026-12-06.
 
 ### What a pass checks before it publishes the balancer's address
 
@@ -404,7 +405,8 @@ line has to complete in the same run, or "refused" could mean "down".
   repository's logs and issues are public.
 
 While the setting is `off` the scheduled job does not probe, so nothing pages:
-the failing workflow step is the only signal in the dark stage. And that
+the failing workflow step is then the only signal, as it was in the dark
+stage. And that
 workflow runs less often than its name says: GitHub drops scheduled runs,
 and its schedule has in fact run one to three times a day. Every run since
 2026-12-02 has reported the probe ok.
@@ -576,8 +578,9 @@ named the group, the last item); two are open.
   depend on where the A records point. TLS-ALPN-01 already lands on
   whichever VM round-robin DNS gives the CA, and the balancer relays TLS
   unchanged, so the analysis says the balancer changes nothing for renewal.
-  It is owed as an observation: a renewal watched while a name resolves to
-  the balancer, which first happens under `mixed`, and before `only`.
+  It is still owed as an observation: a renewal watched while a name
+  resolves to the balancer, as the canonical names have since `mixed`
+  (2026-12-05), and alone under `only` since 2026-12-06.
 - Open: that `get-health` and the backend service read the way the
   reconciler's account sees them in production.
 - **Seen: a capacity update with a stale fingerprint fails, and so does
@@ -651,17 +654,23 @@ named the group, the last item); two are open.
 
 ## Step 4: cutover
 
-`mixed`, watch, then `only`. The way back at every point is the reconciler's
-setting: `off` republishes the VM addresses within one pass and one record
-lifetime. The balancer stays up either way.
+`mixed`, watch, then `only`: `mixed` went live on 2026-12-05 and `only` on
+2026-12-06. The way back at every point is the reconciler's setting: `off`
+republishes the VM addresses within one pass and one record lifetime, about
+three minutes, while two or more VMs attest. Below that floor `off` alone
+publishes nothing, and the VM addresses go back by a hand publish
+(quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "Below the floor, by
+hand"). The balancer stays up either way.
 
 Two things that step 3 did not build are prerequisites of this step. Under
 `mixed` the VM addresses stay beside the balancer's, so each costs less there
-than under `only`. Whether `mixed` may begin before they are done is to be
-decided when this step starts; this note does not decide it. The tooling
-refuses `only` outright, and gives the first of these and the receipt keys
-(below) as its reasons. The receipt keys are now done; the refusal names them
-until the reviewed change that lifts it.
+than under `only`. The second is built (below); the first is still open, and
+`mixed` and `only` both went live without it. The tooling refused `only`
+outright, giving the first of these and the receipt keys (below) as its
+reasons, until Lore-Hex/quill-cloud-proxy#1016 lifted the refusal. Until a
+follow-up change gives the gates a test path, the first region restored after
+a release is the canary on the balancer's path, watched before the next
+region rolls (that runbook, "Interim, until the follow-up change").
 
 - **A way to test a region through the balancer before it takes balancer
   traffic.** One global backend service cannot be steered to one region, and
@@ -669,9 +678,10 @@ until the reviewed change that lifts it.
   Google's ranges. So no rollout gate tests a region on that path: the gates
   verify each VM by its own address, and the first region whose capacity is
   restored is the canary for a release on the balancer's path. Under `mixed`
-  that canary carries a share of traffic; under `only` it would carry all of
-  a region's. A dark listener per region would give the gates a path to
-  test; it touches the "one balancer" tests in this repository.
+  that canary carries a share of traffic; under `only`, the setting now, it
+  carries all of a region's. A dark listener per region would give the
+  gates a path to test; it touches the "one balancer" tests in this
+  repository.
   **Tried and removed.** One dark test listener per region, each with a
   backend service over that region's group alone, was applied on 2026-12-05
   and removed on 2026-12-06: with a group named by two backend services, GCP
@@ -712,7 +722,8 @@ Before `mixed`, also:
   readback, attestation for every derived name, and the page; the stale
   fingerprint on 2026-12-05. Open: `get-health` and the backend service as
   the reconciler's account reads them. The renewal can only be watched once a
-  name resolves to the balancer, so it is owed under `mixed` (below). The standing
+  name resolves to the balancer, so it was owed from `mixed` on, and still
+  is (below). The standing
   probe has reported no finding since 2026-12-02, in the one to three runs
   a day that GitHub actually makes of the five-minute schedule.
 - Done: the decision on connection logs. The backend service keeps none
@@ -723,17 +734,20 @@ Before `mixed`, also:
   loses it. The copy has to follow that withdrawal before the setting is
   turned on.
 
-Before `only`, also. Nothing in step 3 can set it, and lifting that refusal
-is a reviewed change:
+Before `only`, also. Nothing in step 3 could set it; lifting that refusal was
+a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
+2026-12-06 with the first two of these still open:
 
 - **The floor.** Below the floor a record that also holds VM addresses loses
   the balancer's address (step 3). Under `only` the record is the balancer's
   address alone, nothing attested can take its place, and the pass leaves it
-  as it is. Whether that is right, or what should be published instead, has
-  to be decided before `only` can be set.
+  as it is, with `off` too. Until a follow-up change makes the pass publish
+  the VMs instead, the way back below the floor is a hand publish of the
+  per-region records of the regions not drained (quill-cloud-proxy
+  `docs/runbooks/gateway-balancer.md`, "Below the floor, by hand").
 - **A certificate renewal on the balancer's path, observed.** Analysed in
-  step 3 ("Not verified") and not yet seen: under `mixed`, watch a renewal
-  complete while the canonical name resolves to the balancer.
+  step 3 ("Not verified") and not yet seen: watch a renewal complete while
+  the canonical name resolves to the balancer, as it has since `mixed`.
 
 - **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
   in the change that carries this revision, with Lore-Hex/quill-cloud-proxy#1019).
@@ -968,8 +982,9 @@ balancer overflows to other regions meanwhile.
 
 **Who owns the mode.** The tooling, since step 3
 (`tools/gcp-mig-autoscaler.sh` in the gateway repository): it suspends an
-autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT`, or to `ON`
-when the setting is `only`. Terraform ignores `autoscaling_policy[0].mode`
+autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT` in every
+setting, `only` included, and sets an autoscaler it finds `ON` back to that
+(Lore-Hex/quill-cloud-proxy#1016). Terraform ignores `autoscaling_policy[0].mode`
 and nothing else. It writes the mode only when it creates an autoscaler, and
 then it writes `ONLY_SCALE_OUT`: no autoscaler Terraform creates starts in
 `ON`.
@@ -1060,9 +1075,10 @@ operator's plan, like the rest of it (step 1).
 
 **Still open after the merge:**
 
-- **Draining, before `ON`.** The tooling sets `ON` once the setting is
-  `only`, and scale-in is the first deletion with no drain before it. So
-  lifting the refusal of `only` (step 4) also waits for draining, below.
+- **Draining, before `ON`.** Scale-in is the first deletion with no drain
+  before it, so nothing sets `ON` until draining is done, below. `only` was
+  allowed without it (Lore-Hex/quill-cloud-proxy#1016), because the tooling
+  keeps `ONLY_SCALE_OUT` in every setting.
 - **A group stays grown.** In scale-out only, nothing shrinks a group: not
   the autoscaler, and not the deploy script, which never resizes an
   autoscaled group. A group that grows keeps its size until scale-in.
@@ -1149,14 +1165,14 @@ computed when its roll begins. Nothing enforces that.
 
 ## Decisions for the operator
 
-- Step 2 needs a gateway release, with the per-image grants a release needs.
+- Done: step 2 needed a gateway release, with the per-image grants a release
+  needs, and it rolled before `mixed`.
 - Decided: the balancer does not log customers' connections (their
-  addresses), at any sample rate. Connection logging is off before the
-  cutover ("Costs and limits").
-- When the gateway's public trust page says that an API name may resolve to
-  a load balancer that relays TCP and holds no key. Step 3 leaves that text
-  as it is: it is a public statement of how clients are served, and it is
-  true while the setting is `off`.
+  addresses), at any sample rate. Connection logging was off before the
+  cutover and still is ("Costs and limits").
+- Done: the gateway's public trust page says that an API name may resolve
+  to a load balancer that relays TCP and holds no key
+  (Lore-Hex/quill-cloud-proxy#1005). "May" keeps it true in every setting.
 - Whether the backup domains stay on VM addresses under `only`.
 - Whether the per-region names stay on VM addresses for good or get regional
   balancers later.
