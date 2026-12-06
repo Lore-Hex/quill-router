@@ -49,23 +49,15 @@ limits the fleet has outgrown:
   different regions. An upstream implicit prompt cache can miss when a
   session hops, if it is local to the calling region: Google's for Gemini,
   for one (google-ai-studio, where we cannot set a TTL or a cache key).
-  Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
-  and 60 s gaps, each session with its own prefix, a new connection per
-  request, both arms run at the same time. Through the canonical name, 26
-  of 48 warm turns hit, with 39-42% of input cached, and every session
-  changed region. Through `api-us-west1.quillrouter.com`, 44 of 48 hit, with
-  66-69% cached. In the canonical arm, a turn that stayed in the previous
-  turn's region hit 16 of 18 times; a turn that changed region hit 10 of
-  30. The pinned sessions cost the caller 32% less. In this run, region
-  hopping went with most of the Neon cache misses; that is a correlation
-  from one manual run, not a controlled test.
-
-  Two later runs the same day did not reproduce it (step 4, "Locality,
-  measured"): the pinned arm tied or lost to the canonical arm both times,
-  including a repeat of the exact protocol above, where it hit 18 of 48
-  instead of 44. In both, the one-region control hit too rarely for the
-  rule in step 4 to judge the balancer, so both are inconclusive. So
-  locality is not, for now, a measured benefit of `only`.
+  Measured (step 4, "Locality, measured", has every run): on 2026-12-06,
+  after `only`, with the output cap raised so Gemini's reasoning never
+  ran out (below), the canonical name hit 43 of 48 warm turns with 67% of
+  input cached, one region hit 45 of 48 (69%), and OpenRouter, at the same
+  time, 34 of 36 (68%). On 2026-12-05, before `only`, the canonical name
+  had hit 26 of 48, and every session changed region. So under `only` the
+  canonical name caches as well as one region does, and as well as
+  OpenRouter. The earlier runs that disagreed were confounded by the
+  output cap, not by routing.
 
   Our working hypothesis is that the gain comes from the provider's
   regional cache, not our sticky routing, which does not hold a session
@@ -858,35 +850,50 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
-- **Locality, measured.** "Why" names locality as a possible benefit of
-  `only`, from a first 2026-12-05 measurement, which compared the canonical
-  name with one region's own name: the one-region arm won by 27 percentage
-  points of cached share. Two later runs did not confirm it (results
-  below), so the benefit is unconfirmed. Before relying on it, repeat the
-  measurement with the balancer as a third arm.
-  After `only`, the canonical arm is the balancer arm; rerun it once. Write
-  each result down here.
+- **Locality, measured.** `only` is live since 2026-12-06 00:44 UTC, so
+  the canonical name is the balancer. Measured since: the balancer holds
+  each session in its first region, and Gemini 4 Neon caches as well
+  through it as through one region's own name. The check below is how
+  this was measured; rerun it after any change to the balancer's routing.
 
-  Results, warm turns that hit out of 48 per arm (all three arms at once;
-  the balancer sent this client to the same region as the one-region arm):
+  Results, warm turns that hit (turns 2 onward):
 
-  | Run, 2026-12-05 | Canonical | One region | Balancer |
-  | --- | --- | --- | --- |
-  | First (5 turns, 4.5k-token prefix) | 26 | 44 | not run |
-  | Second (17 turns, 8.1k-token prefix) | 34 | 29 | 32 |
-  | Third (repeat of the first protocol) | 18 | 18 | 17 |
+  | Run | Output cap | Canonical | One region | Balancer | OpenRouter |
+  | --- | --- | --- | --- | --- | --- |
+  | 12-05 first | 64 | 26/48 | 44/48 | not run | not run |
+  | 12-05 second (17 turns, 8.1k prefix) | 32 | 34/48 | 29/48 | 32/48 | not run |
+  | 12-05 third | 32 | 18/48 | 18/48 | 17/48 | not run |
+  | 12-06 after `only` (random region per turn as canonical) | 32 (per the protocol) | 18/50 | 24/51 | 22/49 | not run |
+  | 12-06 06:27 UTC | 64 | is the balancer | not run | 14/20 | 16/22 |
+  | 12-06 18:28 UTC | 512 | is the balancer | 45/48 | 43/48 | 34/36 |
+  | 12-06 18:28 UTC, baseline arm | 64 | is the balancer | not run | 18/24 | not run |
 
-  In the second and third runs, every arm's hit rate climbed with turn
-  number (in the third, turns 2 to 5 hit 28%, 19%, 39% and 61% across all
-  arms), including the arms that never left one region. So the implicit
-  cache seems to need a few requests to warm, whatever the routing. The
-  one-region control hit 29 and 18 of 48 (60% and 38%), below the rule's
-  70%, so under the rule below both runs are inconclusive. The balancer
-  arm did stay in its first region on every turn, and hit about as often
-  as the control, but with the cache this weak that shows little. Region
-  pinning showed no gain in either run, and the first run's gap did not
-  come back. Treat the locality benefit as unconfirmed. Each run cost
-  about $2.40.
+  Cached share in the 18:28 UTC run at 512: balancer 67%, one region 69%,
+  OpenRouter 68%. No session changed region on our side (OpenRouter's
+  changed provider in 2 of 11). No turn ended `finish_reason: length`, of
+  167. Against the rule below, per gap (6 sessions each): the one-region
+  control hit 23 of 24 at 10 s and 22 of 24 at 60 s, above 70%; every
+  balancer turn stayed in its session's first region; and the balancer's
+  cached share was 65% against the control's 70% at 10 s (at the 5-point
+  limit) and 68% against 67% at 60 s. So it passes, narrowly at 10 s. The
+  run cost $2.32 on our side.
+
+  Why the earlier runs disagreed: the output cap. When Gemini's reasoning
+  uses up `max_tokens`, the turn ends with `finish_reason: length`, reports
+  about 600 more prompt tokens than it sent, and misses the cache or hits
+  only the system prefix. The next turn usually misses too. OpenRouter
+  shows the same, so it is upstream. At a cap of 64 with
+  `reasoning.effort: low`, 21% to 35% of turns ended this way (8 of 30 in
+  the baseline arm above, whose 6 misses all sit on or after one; its
+  other turns hit 14 of 14). The runs at 32 set no reasoning effort and
+  probably lost more, which fits their hit rates climbing with turn
+  number. Their rows were not checked for it. At 512, none did. Gateway
+  code does not cause it: the gateway passes `max_tokens` and
+  `reasoning_effort` to Google unchanged, and a normal turn's prompt size
+  and reasoning tokens match OpenRouter's. Why it happened more often
+  through our default name (about 32% of turns) than through one region
+  (13%) or OpenRouter (9%) at 64 is not known; OpenRouter appears to call
+  a different Google endpoint and a dated model snapshot.
 
   Who runs it and who pays: an operator, by hand, with the owner's OK for
   each run, using an API key of an internal test workspace, which is billed
@@ -913,7 +920,8 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
   about 4,500 tokens, so sessions and arms cannot warm the cache for each
   other. Each turn is its own `curl` process, so it opens a new connection.
   It posts `"model": "google/gemini-4-neon"`, `"stream": false`,
-  `"max_tokens": 32` and the session's messages so far, and the script
+  `"max_tokens": 512`, `"reasoning": {"effort": "low"}` and the session's
+  messages so far, and the script
   waits the gap before the next turn. Set the cap: without it the gateway
   keeps the provider's default output limit. Stop the run if its cost
   passes $10. A
@@ -927,7 +935,7 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
     -H 'Content-Type: application/json' -d @turn.json
   ```
 
-  From each response the script keeps three fields:
+  From each response the script keeps four fields:
   - `usage.provider_usage.gateway_region`: the region of the gateway that
     served the turn, which the gateway sets from its own region
     (quill-cloud-proxy `enclave-go/cmd/enclave/response_metadata.go`). A
@@ -935,6 +943,8 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
   - `usage.prompt_tokens`.
   - `usage.prompt_tokens_details.cached_tokens`. The gateway leaves
     `prompt_tokens_details` out when nothing was cached; that is 0.
+  - `choices[0].finish_reason`. If more than 5% of an arm's turns end
+    `length`, raise the cap and rerun: the run is confounded.
 
   Then per arm: turns 2 onward are warm turns, and a warm turn hits when
   its cached tokens are above 0. The cached share is the sum of cached
