@@ -8,7 +8,13 @@ from uuid import UUID
 
 import pytest
 
-from tests.shadow_health_cold_start_simulation import Clock, Database, modules, simulate
+from tests.shadow_health_cold_start_simulation import (
+    Clock,
+    Database,
+    modules,
+    on_virtual_clock,
+    simulate,
+)
 from tests.shadow_observation_fixtures import event_for
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import (
@@ -49,6 +55,7 @@ def cap_allocation_fleet(monkeypatch, count, *, demand=False, spacing=.1):
     clock = Clock()
     start = NOW_US/1e6
     clock.now = start
+    on_virtual_clock(clock, storage, shell)
     db = Database(clock, storage)
     services, writes, errors, futures = {}, [], [], []
     demands, grants, attempts, first_attempts, first_ticks = {}, {}, [], {}, {}

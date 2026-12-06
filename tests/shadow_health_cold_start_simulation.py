@@ -22,6 +22,7 @@ fraction of observations; its RPC costs are synthetic, not measured traces.
 """
 from __future__ import annotations
 
+import ast
 import heapq
 import importlib.util
 import json
@@ -54,18 +55,43 @@ MODULE_SOURCES = (("observation", "storage_gcp_shadow_observation.py"),
                   ("lifecycle", "async_settle_shadow_lifecycle.py"))
 
 
+def real_clock_reads(source):
+    """Where a copy could read the real clock past on_virtual_clock, which rebinds only
+    module-level ``time`` and ``sleep``."""
+    found = []
+    tree = ast.parse(source)
+    top = set(map(id, tree.body))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found += [f"line {node.lineno}: import {a.name}" for a in node.names
+                      if a.name == "time" and (a.asname or id(node) not in top)]
+        elif isinstance(node, ast.ImportFrom) and node.module == "time":
+            found += [f"line {node.lineno}: from time import {a.name}" for a in node.names
+                      if a.name != "sleep" or a.asname or id(node) not in top]
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr in ("now", "utcnow", "today")):
+            found.append(f"line {node.lineno}: {node.func.attr}()")
+    return found
+
+
 def modules():
     """Import fresh copies of the worktree sources, so a control's patches stay local."""
     result = []
     with tempfile.TemporaryDirectory() as directory:
         for name, source in MODULE_SOURCES:
             dest = Path(directory)/f"{name}.py"
-            dest.write_bytes((ROOT/"src/trusted_router"/source).read_bytes())
+            text = (ROOT/"src/trusted_router"/source).read_bytes()
+            assert not (reads := real_clock_reads(text)), f"{source} reads the real clock: {reads}"
+            dest.write_bytes(text)
             key = "shadow_sim_" + name
             spec = importlib.util.spec_from_file_location(key, dest)
             module = importlib.util.module_from_spec(spec)
+            # Registered only while it runs: dataclasses look the module up then.
             sys.modules[key] = module
-            spec.loader.exec_module(module)
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                del sys.modules[key]
             result.append(module)
     storage, publisher, lifecycle = result
     publisher.lifecycle = lifecycle
@@ -73,6 +99,15 @@ def modules():
     for name in ("Budget", "ContentionLoss", "UnknownCommit", "ObservationStore"):
         setattr(publisher, name, getattr(storage, name))
     return storage, publisher
+
+
+class OffVirtualClock(BaseException):
+    """A product copy blocked or read a clock outside the virtual clock.
+
+    Not an Exception, so nothing in the product can hide it: the publisher's
+    cycle catches every Exception, and lifecycle.step turns ValueError,
+    TypeError and AttributeError into an invalid_event Fault.
+    """
 
 
 class Clock:
@@ -87,6 +122,11 @@ class Clock:
         self.callbacks = 0
 
     def sleep(self, seconds):
+        # Only a cooperative worker can block.
+        if not hasattr(self.local, "index"):
+            raise OffVirtualClock("a blocking sleep off the cooperative workers, on the owner")
+        if seconds < 0:
+            raise ValueError("sleep length must be non-negative")  # As time.sleep.
         ident = threading.get_ident()
         with self.condition:
             heapq.heappush(self.events, (self.now + seconds, self.local.index, ident))
@@ -147,46 +187,76 @@ class Clock:
 class VirtualTime:
     """The ``time`` module as the loaded product copies see it on the virtual clock.
 
-    ``sleep`` takes virtual time and ``monotonic`` and ``time`` read it, so a
-    blocking delay in the product path, even a real ``time.sleep``, shows on the
-    virtual clock instead of passing unseen in wall time. Anything else is the
-    real module's.
+    ``sleep`` takes virtual time and every clock reads it, so a blocking delay
+    in the product path, even a real ``time.sleep``, shows on the virtual clock
+    instead of passing unseen in wall time. Any other function fails the run,
+    so a new real-time source in a copy cannot pass unseen either.
     """
 
     def __init__(self, clock, *, sleep=None, wall=None):
         self.sleep = sleep or clock.sleep
-        self.monotonic = lambda: clock.now
+        self.monotonic = self.perf_counter = lambda: clock.now
         self.time = wall or (lambda: clock.now)
+        self.monotonic_ns = self.perf_counter_ns = lambda: round(clock.now*1e9)
+        self.time_ns = lambda: round(self.time()*1e9)
+
+    def clock_gettime(self, clock_id):
+        return self.time() if clock_id == time.CLOCK_REALTIME else self.monotonic()
+
+    def clock_gettime_ns(self, clock_id):
+        return round(self.clock_gettime(clock_id)*1e9)
 
     def __getattr__(self, name):
-        return getattr(time, name)
+        if name.startswith("CLOCK_"):
+            return getattr(time, name)
+        if name.startswith("_"):
+            raise AttributeError(name)
+        raise OffVirtualClock(f"time.{name} is not on the virtual clock")
 
 
 def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
-    """Point the copies' ``sleep`` and ``time`` names at the virtual clock."""
+    """Point the copies' ``sleep`` and ``time`` names, and their default clocks, at the virtual clock.
+
+    Outside it: threading waits (lock and event timeouts) and the modules
+    that are not copied. modules() rejects the other ways a copy could reach
+    the real clock: a nested or aliased ``time`` import, a ``from time``
+    import other than ``sleep``, and ``now``, ``utcnow`` or ``today`` calls.
+    """
     virtual = VirtualTime(clock, sleep=sleep, wall=wall)
     for module in (storage, publisher, publisher.lifecycle):
         module.sleep, module.time = virtual.sleep, virtual
+    # Bound when the copy was imported, before this ran. Every virtual run
+    # passes its clocks explicitly, but none can fall back to real time.
+    storage.elapsed_clock = virtual.monotonic
+    storage.Budget.__init__.__defaults__ = (virtual.monotonic,)
+    storage.ObservationStore.__init__.__kwdefaults__ = dict(clock=virtual.monotonic, wall=virtual.time)
 
 
 # The longest a published owner may take, with fixed RPC costs, from its claim
-# read (the trace's claim_at_ns) to its observation on the virtual clock: the
-# interval the product records as publication_elapsed_us. There the claim
-# transaction (a read and a commit) takes exactly 53 ms, so this catches a
-# blocking delay of about 50 ms or more between the claim and the observation,
-# far inside the 250 ms the product allows from the boundary. It starts after
-# any follower stagger and runs on the virtual clock, so neither a late or
-# staggered owner nor a loaded host can fail it. Seeded, production-calibrated
-# costs reach about 200 ms (a slow commit plus lock waits), so those runs only
-# report their longest interval.
+# read (the trace's claim_at_ns) to its observation on the virtual clock (the
+# interval the product records as publication_elapsed_us), and to its ack.
+# There the claim transaction (a read and a commit) takes exactly 53 ms, and
+# the observation and publish exactly 153 ms more, so each bound catches a
+# blocking delay of about 50 ms or more: before the observation, or between it
+# and the ack. Both are far inside the 250 ms the product allows from the
+# boundary and its 500 ms cycle. They start after any follower stagger and run
+# on the virtual clock, so neither a late or staggered owner nor a loaded host
+# can fail them. Seeded, production-calibrated costs reach about 200 ms to the
+# observation and 380 ms to the ack (slow commits plus lock waits), so those
+# runs only report their longest intervals.
 CLAIM_TO_OBSERVATION_MS = 100
+CLAIM_TO_ACK_MS = 260
 
 
-def max_claim_to_observation_ms(traces, *, bounded):
-    """The longest published claim-to-observation interval; within CLAIM_TO_OBSERVATION_MS if ``bounded``."""
-    gaps = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in traces if t["outcome"] == "published")
-    assert not bounded or not gaps or gaps[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {gaps[-5:]}"
-    return gaps[-1] if gaps else None
+def claim_intervals_ms(traces, *, bounded):
+    """The longest published claim-to-observation and claim-to-ack intervals; within the bounds if ``bounded``."""
+    published = [t for t in traces if t["outcome"] == "published"]
+    observed = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in published)
+    acked = sorted((t["ack_at_us"]*1000-t["claim_at_ns"])/1e6 for t in published)
+    assert not bounded or not observed or observed[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {observed[-5:]}"
+    assert not bounded or not acked or acked[-1] <= CLAIM_TO_ACK_MS, f"claim to ack (ms): {acked[-5:]}"
+    return dict(max_published_claim_to_observation_ms=observed[-1] if observed else None,
+                max_published_claim_to_ack_ms=acked[-1] if acked else None)
 
 
 class Lock:
@@ -559,7 +629,7 @@ def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
         first_published_slot_offset=first,
         first_incumbent_ms=None if first is None else first*2000+first_ack/1000,
         max_published_observation_ms=max_observed/1000, aborts=db.aborts,
-        max_published_claim_to_observation_ms=max_claim_to_observation_ms(traces, bounded=not db.distributed))
+        **claim_intervals_ms(traces, bounded=not db.distributed))
 
 
 def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
@@ -865,7 +935,7 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
         max_published_observation_ms=max(((t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6
             for t in published), default=None),
         max_published_cycle_ms=max((t["cycle_us"]/1000 for t in published), default=None),
-        max_published_claim_to_observation_ms=max_claim_to_observation_ms(traces, bounded=not db.distributed),
+        **claim_intervals_ms(traces, bounded=not db.distributed),
         empty_claim_commits=sum(tx.final_rpc == "empty_commit" for tx in claim_txs),
         rollback_claims=sum(tx.final_rpc == "rollback" for tx in claim_txs),
         early_claim_reads=sum(tx.claim_at_ns is not None and tx.claim_at_ns < tx.slot*2_000_000_000

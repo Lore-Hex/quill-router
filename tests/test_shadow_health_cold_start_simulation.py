@@ -13,14 +13,19 @@ stalled them.
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import ctypes
+import inspect
 import json
+import signal
+import subprocess
 import sys
 import threading
 import time
 import warnings
 from contextlib import contextmanager
+from itertools import pairwise
 from types import SimpleNamespace
 
 import pytest
@@ -107,10 +112,11 @@ def test_rollback_holds_shared_until_its_final_rpc_completes():
 
 
 def test_upgrade_deadlock_aborts_younger_and_real_wrapper_reentry_does_not_read():
-    storage, _ = modules()
+    storage, publisher = modules()
     clock = Clock()
     # Use valid contemporary schema timestamps for real claim() callbacks.
     clock.now = 896313600 * 2.
+    on_virtual_clock(clock, storage, publisher)
     db = Database(clock, storage)
     slot = int(clock.now / 2)
     outcomes = []
@@ -220,30 +226,39 @@ def test_injected_observation_ordering_fault(caplog, warm):
     assert result["max_published_cycle_ms"] <= 500
 
 
-def test_claim_to_observation_bound_passes_a_late_owner():
-    """Owners that tick 100 ms late observe 100 ms later, with the same claim to
-    observation interval, so the bound each virtual run asserts passes them."""
-    prompt = simulate_lifecycle(n=2, slots=70, fixed_rpc_costs=True)
-    late = simulate_lifecycle(n=2, slots=70, fixed_rpc_costs=True, tick_offset_seconds=.1)
-    assert late["max_published_claim_to_observation_ms"] == pytest.approx(
-        prompt["max_published_claim_to_observation_ms"], abs=.001)
+def test_claim_bounds_pass_a_late_owner():
+    """A warm incumbent that ticks 100 ms late observes 100 ms later, with the
+    same claim-to-observation and claim-to-ack intervals, so the bounds each
+    virtual run asserts pass it. Warm, so no cold-start stagger is involved."""
+    prompt = simulate_lifecycle(n=2, warm=True, slots=70, fixed_rpc_costs=True)
+    late = simulate_lifecycle(n=2, warm=True, slots=70, fixed_rpc_costs=True, tick_offset_seconds=.1)
+    assert prompt["rate"] == late["rate"] == 1
+    for key in ("max_published_claim_to_observation_ms", "max_published_claim_to_ack_ms"):
+        assert late[key] == pytest.approx(prompt[key], abs=.001)
     assert late["max_published_observation_ms"] == pytest.approx(prompt["max_published_observation_ms"]+100)
 
 
-# A real-thread attempt that the host stalled is discarded, never asserted on.
-# Two harness-only probes, an event-loop task and an OS thread, sleep
-# STALL_PROBE_SECONDS at a time (the owners' own loop cadence) and record how
-# late they wake; neither touches a service or the database. A wake later than
-# STALL_LATE_SECONDS is a stall. Earlier ones are timer slack: thread sleeps on
-# macOS wake about 5 ms late, idle or loaded, and on Linux far less.
+# Every real-thread attempt is asserted on; one that fails while the host
+# stalled it is discarded and rerun. Two harness-only probes, an event-loop
+# task and an OS thread, sleep STALL_PROBE_SECONDS at a time (the owners' own
+# loop cadence) and record how late they wake; neither touches a service or
+# the database. A wake later than STALL_LATE_SECONDS is a stall. Earlier ones
+# are timer slack: thread sleeps on macOS wake about 5 ms late, idle or loaded,
+# and on Linux far less.
 #
 # Only the thread probe decides. It just sleeps, so it loses time only to the
 # host or to a thread holding the GIL in C, as a GC pass does; both stall the
 # workers too, and both show on the loop probe as well. Time lost on the loop
 # probe alone means the loop thread itself was blocked, in owner code or a
-# GIL-releasing call, which points at the product: that attempt is asserted on.
-# A stop after the last slot ended is discarded whatever the probes saw, since
-# owners may have ticked in the next slot.
+# GIL-releasing call, which points at the product: that failure is raised. A
+# failed attempt that stopped after the last slot ended is rerun whatever the
+# probes saw, since owners may have ticked in the next slot.
+#
+# If every attempt failed that way, the thread probe alone cannot clear the
+# product, since threads in this process holding the GIL delay it too. A
+# sleeper in a process of its own (HostProbe) only the host can delay, so the
+# test is skipped as inconclusive only if that sleeper also lost more than the
+# budget in every attempt; otherwise it fails.
 #
 # The budget sits well inside the healthy margin. The winning observation
 # must be stamped within 250 ms of the boundary, after the winner's own claim
@@ -260,32 +275,84 @@ STALL_BUDGET_SECONDS = .03
 
 
 class HostStallWarning(UserWarning):
-    """A real-thread attempt was discarded because the host stalled it."""
+    """A real-thread attempt failed while the host stalled it, so it was discarded."""
+
+
+def host_sampler(ready, monotonic, interval, started=lambda: None):
+    """Sample like the thread probe until ``ready(interval)`` is true: HostProbe's process runs this.
+
+    Each wake's lateness is measured from the previous wake, so a stop at any
+    instant after the first reading is counted. The last wake, the one that
+    sees ``ready``, is recorded too.
+    """
+    wakes, last = [], monotonic()
+    started()
+    while True:
+        stopped = ready(interval)
+        woke = monotonic()
+        wakes.append((woke, woke-last-interval))
+        last = woke
+        if stopped:
+            return wakes
+
+
+HOST_PROBE = inspect.getsource(host_sampler) + f"""
+import select, sys, time
+wakes = host_sampler(lambda timeout: select.select([sys.stdin], [], [], timeout)[0], time.monotonic,
+                     {STALL_PROBE_SECONDS!r}, started=lambda: print("sampling", flush=True))
+print(repr(wakes))
+"""
+
+
+class HostProbe:
+    """A sleeper in a process of its own, which only the host can make wake late.
+
+    Its monotonic clock is the system's, as in this process, so its wakes are
+    counted from the same boundary. Closing its stdin stops it.
+    """
+
+    def __init__(self):
+        self.process = subprocess.Popen(  # noqa: S603 - this interpreter and a fixed script
+            [sys.executable, "-I", "-c", HOST_PROBE], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert self.process.stdout.readline() == "sampling\n"
+
+    def stop(self):
+        out, _ = self.process.communicate(timeout=30)
+        return ast.literal_eval(out)
 
 
 class StallProbe:
-    """When an idle event-loop task and an idle thread woke, and how late."""
+    """When an idle event-loop task and an idle thread woke, and how late.
 
-    def __init__(self):
+    Tests of the probe itself pass ``start=False`` and drive the samplers on
+    scripted clocks, or replace a wake list before calling ``start``.
+    """
+
+    def __init__(self, *, start=True):
         self.wakes = {"loop": [], "thread": []}  # (monotonic wake time, seconds late)
         self.since = float("-inf")
         self.done = threading.Event()
+        self.task = self.thread = None
+        if start:
+            self.start()
+
+    def start(self):
         self.task = asyncio.create_task(self.watch_loop())
         self.thread = threading.Thread(target=self.watch_thread, daemon=True)
         self.thread.start()
 
-    async def watch_loop(self):
+    async def watch_loop(self, monotonic=time.monotonic, sleep=asyncio.sleep):
         while not self.done.is_set():
-            before = time.monotonic()
-            await asyncio.sleep(STALL_PROBE_SECONDS)
-            woke = time.monotonic()
+            before = monotonic()
+            await sleep(STALL_PROBE_SECONDS)
+            woke = monotonic()
             self.wakes["loop"].append((woke, woke-before-STALL_PROBE_SECONDS))
 
-    def watch_thread(self):
+    def watch_thread(self, monotonic=time.monotonic, sleep=time.sleep):
         while not self.done.is_set():
-            before = time.monotonic()
-            time.sleep(STALL_PROBE_SECONDS)
-            woke = time.monotonic()
+            before = monotonic()
+            sleep(STALL_PROBE_SECONDS)
+            woke = monotonic()
             self.wakes["thread"].append((woke, woke-before-STALL_PROBE_SECONDS))
 
     async def sleep_until(self, boundary, *, clock=None):
@@ -308,8 +375,9 @@ class StallProbe:
 
     async def stop(self):
         self.done.set()
-        await self.task  # Its last wake still counts.
-        self.thread.join()
+        if self.task is not None:
+            await self.task  # Its last wake still counts.
+            self.thread.join()
 
     def summary(self, **kwargs):
         return stall_summary(self.wakes, since=self.since, **kwargs)
@@ -322,6 +390,8 @@ def stall_summary(wakes, *, since, overran=False, start_late=0., stop_late=0.):
     spans the boundary wakes after it. ``since`` has no default, so a run
     cannot summarize its probe without saying where to count from; the real
     run uses StallProbe.summary, which counts from the boundary it waited for.
+    ``host_stalled`` says that a ``host`` series, HostProbe's wakes, also lost
+    more than the budget.
     """
     late = {name: [lag for woke, lag in samples if woke >= since] for name, samples in wakes.items()}
     lost = {name: round(sum(lag for lag in lags if lag > STALL_LATE_SECONDS), 3)
@@ -331,6 +401,7 @@ def stall_summary(wakes, *, since, overran=False, start_late=0., stop_late=0.):
         reasons.append("stopped_after_last_slot")
     return dict(reasons=reasons, lost_seconds=lost,
                 loop_only=lost["loop"] > STALL_BUDGET_SECONDS >= lost["thread"],
+                host_stalled=lost.get("host", 0) > STALL_BUDGET_SECONDS,
                 start_late_seconds=round(start_late, 3), stop_late_seconds=round(stop_late, 3),
                 max_wake_late_seconds=round(max([0., *late["loop"], *late["thread"]]), 3))
 
@@ -346,33 +417,42 @@ async def test_real_threads_asyncio_owner_smoke(caplog):
     await real_threads_asyncio_owner(caplog, slots=1)
 
 
-def canned_attempt(attempt, *, loop=0., thread=0., overran=False, fails=False):
+def canned_attempt(attempt, *, loop=0., thread=0., host=0., overran=False, fails=False):
     """An attempt result with these probe losses, classified by stall_summary, in no real time."""
-    wakes = {"loop": [(1., loop)], "thread": [(1., thread)]}
+    wakes = {"loop": [(1., loop)], "thread": [(1., thread)], "host": [(1., host)]}
     return SimpleNamespace(result=dict(attempt=attempt, stall=stall_summary(wakes, since=float("-inf"), overran=overran)),
                            fails=fails)
 
 
-STALLED, LOOP_ONLY = dict(loop=.3, thread=.3), dict(loop=.3)
+STALLED, LOOP_ONLY, FAILS = dict(loop=.3, thread=.3), dict(loop=.3), dict(fails=True)
+CONFIRMED = dict(STALLED, host=.3, fails=True)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("script, raises, runs, checked, warned", [
-    pytest.param([STALLED, {}], None, 2, [2], 1, id="stalled_then_clean"),
-    pytest.param([dict(fails=True), {}], AssertionError, 1, [1], 0, id="clean_failure_is_not_retried"),
-    pytest.param([STALLED]*STALL_ATTEMPTS, pytest.fail.Exception, STALL_ATTEMPTS, [], STALL_ATTEMPTS,
-                 id="every_attempt_stalled"),
-    pytest.param([dict(LOOP_ONLY, fails=True), {}], AssertionError, 1, [1], 0, id="loop_only_loss_is_asserted"),
-    pytest.param([dict(LOOP_ONLY, overran=True), {}], None, 2, [2], 1, id="overrun_is_discarded"),
-    pytest.param([dict(LOOP_ONLY, overran=True)]*STALL_ATTEMPTS, pytest.fail.Exception, STALL_ATTEMPTS, [],
+@pytest.mark.parametrize("script, raises, runs, warned", [
+    pytest.param([dict(STALLED, **FAILS), {}], None, 2, 1, id="stalled_failure_then_clean"),
+    pytest.param([STALLED, FAILS], None, 1, 0, id="stalled_pass_is_accepted"),
+    pytest.param([FAILS, {}], AssertionError, 1, 0, id="clean_failure_is_not_retried"),
+    pytest.param([CONFIRMED]*STALL_ATTEMPTS, pytest.skip.Exception, STALL_ATTEMPTS, STALL_ATTEMPTS,
+                 id="every_attempt_failed_on_a_confirmed_host_stall"),
+    pytest.param([dict(STALLED, **FAILS)]*STALL_ATTEMPTS, pytest.fail.Exception, STALL_ATTEMPTS, STALL_ATTEMPTS,
+                 id="every_attempt_failed_stalled_unconfirmed"),
+    pytest.param([CONFIRMED]*(STALL_ATTEMPTS-1)+[dict(STALLED, **FAILS)], pytest.fail.Exception, STALL_ATTEMPTS,
+                 STALL_ATTEMPTS, id="one_unconfirmed_attempt_fails_the_test"),
+    pytest.param([dict(LOOP_ONLY, **FAILS), {}], AssertionError, 1, 0, id="loop_only_loss_is_asserted"),
+    pytest.param([dict(LOOP_ONLY, overran=True, **FAILS), {}], None, 2, 1, id="overrun_failure_is_rerun"),
+    pytest.param([dict(LOOP_ONLY, overran=True, **FAILS)]*STALL_ATTEMPTS, pytest.fail.Exception, STALL_ATTEMPTS,
                  STALL_ATTEMPTS, id="every_attempt_overran_with_loop_only_loss"),
 ])
-async def test_real_threads_asyncio_owner_retries_only_stalled_attempts(
-        monkeypatch, caplog, script, raises, runs, checked, warned):
-    """The retry policy, on canned attempts: a clean attempt is asserted on, pass or fail.
+async def test_real_threads_asyncio_owner_retries_only_stalled_failures(
+        monkeypatch, caplog, script, raises, runs, warned):
+    """The retry policy, on canned attempts: every attempt is asserted on, and
+    only a failure on a stalled host is rerun. Running out of attempts is
+    inconclusive only when another process confirms each stall.
 
-    Each script carries a clean, passing attempt after the one that must be
-    asserted on, so retrying a clean failure would pass instead of raising.
+    Where a script has an attempt after the one that must decide, that attempt
+    has the opposite outcome, so a policy that went on to it would change the
+    result.
     """
     module = sys.modules[__name__]
     ran, seen = [], []
@@ -387,45 +467,167 @@ async def test_real_threads_asyncio_owner_retries_only_stalled_attempts(
 
     monkeypatch.setattr(module, "real_threads_asyncio_run", run)
     monkeypatch.setattr(module, "check_real_threads_asyncio_owner", check)
+    # Every outcome is caught, skip included: pytest.raises(pytest.fail.Exception)
+    # lets a skip through, which would report a policy that skips instead of
+    # failing as a skipped test rather than a failed one.
+    outcome = None
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        if raises is None:
+        try:
             final, discarded = await real_threads_asyncio_owner(caplog, slots=1)
-            assert final.result["attempt"] == runs and len(discarded) == runs-1
-        else:
-            with pytest.raises(raises) as error:
-                await real_threads_asyncio_owner(caplog, slots=1)
-            if script[0].get("loop") and not script[0].get("thread"):
-                assert LOOP_ONLY_NOTE in "".join(getattr(error.value, "__notes__", [str(error.value)]))
-    assert ran == list(range(1, runs+1)) and seen == checked
+        except (Exception, pytest.skip.Exception, pytest.fail.Exception) as error:
+            outcome = error
+    if raises is None:
+        assert outcome is None, f"expected an accepted attempt, got {outcome!r}"
+        assert final.result["attempt"] == runs and len(discarded) == runs-1
+    else:
+        assert isinstance(outcome, raises), f"expected {raises.__name__}, got {outcome!r}"
+        if script[0].get("loop") and not script[0].get("thread"):
+            assert LOOP_ONLY_NOTE in "".join(getattr(outcome, "__notes__", [str(outcome)]))
+    assert ran == seen == list(range(1, runs+1))
     stalls = [str(w.message) for w in caught if issubclass(w.category, HostStallWarning)]
     assert len(stalls) == warned
     if script[0].get("overran"):
         assert LOOP_ONLY_NOTE in stalls[0]
 
 
+class ScriptedSleeps:
+    """A monotonic clock that moves only when slept on: each sleep wakes later
+    by the next scripted lag, and the last one stops the probe."""
+
+    def __init__(self, probe, *lags):
+        self.now, self.probe, self.lags = 64., probe, list(lags)
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds+self.lags.pop(0)
+        if not self.lags:
+            self.probe.done.set()
+
+    async def async_sleep(self, seconds):
+        self.sleep(seconds)
+
+
+QUIET = [.002]*20
+
+
 @pytest.mark.asyncio
-async def test_stall_probe_tells_a_host_stall_from_a_blocked_loop():
-    """A GIL held in C stalls both probes; a GIL-releasing block stalls only the loop's."""
-    libc = ctypes.PyDLL(None)  # PyDLL calls keep the GIL held, as a GC pass does.
+@pytest.mark.parametrize("loop, thread, lost, reasons, loop_only", [
+    pytest.param([.002, .15, .002], QUIET, {"loop": .15, "thread": 0}, [], True, id="blocked_loop"),
+    pytest.param([.002, .15, .002], [.002, .15, .002], {"loop": .15, "thread": .15}, ["thread_probe_lost_0.15s"],
+                 False, id="gil_held_or_host_stall"),
+    pytest.param([.009]*20, [.009]*20, {"loop": 0, "thread": 0}, [], False, id="timer_slack_is_not_a_stall"),
+    pytest.param(QUIET, [.02, .002, .02], {"loop": 0, "thread": .04}, ["thread_probe_lost_0.04s"], False,
+                 id="late_wakes_add_up_past_the_budget"),
+    pytest.param(QUIET, [.02, .002, .002], {"loop": 0, "thread": .02}, [], False, id="one_late_wake_within_budget"),
+])
+async def test_stall_probe_samplers_on_scripted_sleeps(loop, thread, lost, reasons, loop_only):
+    """Each sampler records how late each scripted sleep woke, and the summary
+    classifies the attempt, with no real time involved."""
+    watch = StallProbe(start=False)
+    clock = ScriptedSleeps(watch, *thread)
+    watch.watch_thread(clock.monotonic, clock.sleep)
+    watch.done.clear()
+    clock = ScriptedSleeps(watch, *loop)
+    await watch.watch_loop(clock.monotonic, clock.async_sleep)
+    assert [lag for _, lag in watch.wakes["thread"]] == pytest.approx(thread)
+    assert [lag for _, lag in watch.wakes["loop"]] == pytest.approx(loop)
+    assert watch.wakes["loop"][-1][0] == pytest.approx(64+len(loop)*STALL_PROBE_SECONDS+sum(loop))
+    summary = watch.summary()
+    assert summary["lost_seconds"] == lost
+    assert summary["reasons"] == reasons and summary["loop_only"] == loop_only
 
-    async def probe(block):
-        watch = StallProbe()
+
+class WakeLog(list):
+    """A probe's wake list that calls ``on_wake`` with itself after each wake."""
+
+    def __init__(self, on_wake):
+        super().__init__()
+        self.on_wake = on_wake
+
+    def append(self, wake):
+        super().append(wake)
+        self.on_wake(self)
+
+
+@pytest.mark.asyncio
+async def test_stall_probe_threads_on_the_real_host():
+    """Real threads, and nothing a slow host can fail: each check is a wait that
+    an event ends, or a lateness that load only adds to.
+
+    While the loop thread blocks in a GIL-releasing wait, the thread probe keeps
+    waking: the wait ends only after it has woken three times, so a thread probe
+    that the loop could stall would hang to the guard. A GIL held in C, as a GC
+    pass holds it, stops the thread probe for the whole call.
+    """
+    libc = ctypes.PyDLL(None)  # PyDLL calls keep the GIL held.
+    sampling, unblock = threading.Event(), threading.Event()
+    blocked_at = [float("inf")]
+
+    def on_thread_wake(wakes):
+        sampling.set()
+        after = [woke for woke, _ in wakes if woke > blocked_at[0]]
+        if len(after) >= 3 and after[-1]-blocked_at[0] >= .08:
+            unblock.set()
+
+    watch = StallProbe(start=False)
+    watch.wakes["thread"] = WakeLog(on_thread_wake)
+    watch.start()
+    try:
+        async with asyncio.timeout(30):  # Hang guard.
+            while not (sampling.is_set() and watch.wakes["loop"]):
+                await asyncio.sleep(.005)
+        blocked_at[0] = time.monotonic()
+        assert unblock.wait(30), "the thread probe stopped while the loop thread was blocked"
+        unblocked_at = time.monotonic()
         await asyncio.sleep(.03)
-        block()
+        held_from = time.monotonic()
+        libc.usleep(150_000)
+        held_to = time.monotonic()
         await asyncio.sleep(.03)
+    finally:
         await watch.stop()
-        return watch.summary()
+    # The loop probe slept from before the block until after it: at least 70 ms late.
+    first = next(lag for woke, lag in watch.wakes["loop"] if woke >= unblocked_at)
+    assert first > STALL_BUDGET_SECONDS
+    # No thread wake inside the GIL-holding call: some gap that overlaps the
+    # call spans all of it. (One wake can fall just before the call or just
+    # after it, between the readings and the call.)
+    times = [woke for woke, _ in watch.wakes["thread"]]
+    gaps = [b-a for a, b in pairwise(times) if b >= held_from and a <= held_to]
+    assert max(gaps) >= .14
 
-    held = await probe(lambda: libc.usleep(150_000))
-    assert held["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
-    assert held["lost_seconds"]["thread"] > STALL_BUDGET_SECONDS
-    assert held["reasons"] and not held["loop_only"]
 
-    blocked = await probe(lambda: time.sleep(.15))
-    assert blocked["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
-    assert blocked["lost_seconds"]["thread"] <= STALL_BUDGET_SECONDS
-    assert not blocked["reasons"] and blocked["loop_only"]
+def test_host_sampler_counts_lateness_between_wakes():
+    """Scripted wakes for the sampler HostProbe's process runs: each wake's
+    lateness is measured from the one before, so a stop anywhere counts."""
+    clock = SimpleNamespace(now=64., lags=[.002, .15, .002, -.01])
+
+    def ready(timeout):
+        clock.now += timeout+clock.lags.pop(0)
+        return not clock.lags
+
+    wakes = host_sampler(ready, lambda: clock.now, STALL_PROBE_SECONDS)
+    assert [lag for _, lag in wakes] == pytest.approx([.002, .15, .002, -.01])
+    summary = stall_summary({"loop": [], "thread": [], "host": wakes}, since=float("-inf"))
+    assert summary["lost_seconds"]["host"] == .15 and summary["host_stalled"]
+    assert not stall_summary({"loop": [], "thread": [], "host": wakes[:1]}, since=float("-inf"))["host_stalled"]
+
+
+def test_host_probe_counts_its_process_stopped():
+    """A real sleeper process, stopped for 150 ms. Only lateness is asserted,
+    which load only adds to."""
+    host = HostProbe()
+    try:
+        host.process.send_signal(signal.SIGSTOP)
+        time.sleep(.15)
+    finally:
+        host.process.send_signal(signal.SIGCONT)
+    wakes = host.stop()
+    assert max(lag for _, lag in wakes) >= .1
+    assert stall_summary({"loop": [], "thread": [], "host": wakes}, since=float("-inf"))["host_stalled"]
 
 
 @pytest.mark.asyncio
@@ -443,18 +645,15 @@ async def test_stall_probe_counts_only_wakes_from_the_boundary_on():
     assert summary["reasons"] == ["thread_probe_lost_0.2s"] and summary["max_wake_late_seconds"] == .2
 
     # The run's boundary wait sets the instant counted from, so a run cannot
-    # count from anywhere else. Canned wakes replace the stopped probe's own.
-    # A loop blocked across the boundary, as a stall would, must not move it:
-    # counting from the late wake instead would drop the stall's long wake.
-    watch = StallProbe()
-    await watch.stop()
-    before = time.monotonic()
-    boundary = time.time()+.02
-    after = time.monotonic()
-    asyncio.get_running_loop().call_later(.01, time.sleep, .1)
-    await watch.sleep_until(boundary)
-    assert time.monotonic() > after+.1
-    assert before+.018 <= watch.since <= after+.022
+    # count from anywhere else. Canned wakes replace the probe's own. A loop
+    # blocked across the boundary, as a stall would, must not move it: counting
+    # from the late wake instead would drop the stall's long wake. A stepped
+    # clock oversleeps the boundary wait by 125 ms; binary fractions keep the
+    # arithmetic exact.
+    watch = StallProbe(start=False)
+    clock = SteppedClock(oversleep=2**-3)
+    await watch.sleep_until(clock.wall+2**-6, clock=clock)
+    assert watch.since == 64+2**-6 and clock.mono == watch.since+2**-3 and clock.sleeps == [2**-6]
     watch.wakes = {"loop": [(watch.since-.05, .3)], "thread": [(watch.since-.05, .3), (watch.since+.12, .2)]}
     assert watch.summary()["lost_seconds"] == {"loop": 0, "thread": .2}
 
@@ -464,10 +663,13 @@ class SteppedClock:
 
     Each ``wall_lag`` entry holds the wall clock back by that much on one
     sleep, as NTP slewing or a step back would; later sleeps move both alike.
+    ``oversleep`` makes the first sleep wake that much late on both clocks, as
+    a blocked loop would.
     """
 
-    def __init__(self, *wall_lag):
+    def __init__(self, *wall_lag, oversleep=0.):
         self.wall, self.mono, self.wall_lag, self.sleeps = 1024., 64., list(wall_lag), []
+        self.oversleep = oversleep
 
     def time(self):
         return self.wall
@@ -477,8 +679,9 @@ class SteppedClock:
 
     async def sleep(self, seconds):
         self.sleeps.append(seconds)
-        self.mono += seconds
-        self.wall += seconds-(self.wall_lag.pop(0) if self.wall_lag else 0)
+        late, self.oversleep = self.oversleep, 0.
+        self.mono += seconds+late
+        self.wall += seconds+late-(self.wall_lag.pop(0) if self.wall_lag else 0)
 
 
 async def test_boundary_wait_ends_at_the_boundary_and_never_past_its_cap():
@@ -487,8 +690,7 @@ async def test_boundary_wait_ends_at_the_boundary_and_never_past_its_cap():
     short, and never runs more than 50 ms past the boundary on the monotonic
     clock. The offsets are binary fractions, so the clock arithmetic is exact.
     """
-    watch = StallProbe()
-    await watch.stop()
+    watch = StallProbe(start=False)
 
     clock = SteppedClock()
     await watch.sleep_until(clock.wall+2**-6, clock=clock)
@@ -507,14 +709,16 @@ async def test_boundary_wait_ends_at_the_boundary_and_never_past_its_cap():
 
 
 async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, stall=None):
-    """Assert fully on the first attempt that the host did not stall.
+    """Assert fully on every attempt; rerun only one that failed on a stalled host.
 
     The slots are real, so a host that stops running this process for a while
     makes owners miss their admission windows or tick past the last slot, and
-    no assertion can tell that from a defect. StallProbe measures it. A stalled
-    attempt is printed and warned about, then rerun, at most ``attempts``
-    times in all; if every attempt stalled, the test fails. Any other attempt
-    is asserted on, pass or fail.
+    no assertion can tell that from a defect. StallProbe measures it. An
+    attempt that passes is accepted, stalled or not. One that fails is raised
+    unless StallProbe saw a stall; then it is printed and warned about, and
+    rerun, at most ``attempts`` times in all. If every attempt failed on a
+    stalled host, the test is skipped as inconclusive only if HostProbe, a
+    sleeper in another process, confirmed the stall in each; otherwise it fails.
     """
     discarded = []
     for attempt in range(1, attempts+1):
@@ -522,21 +726,27 @@ async def real_threads_asyncio_owner(caplog, *, slots, attempts=STALL_ATTEMPTS, 
         print(json.dumps(run.result))  # Captured: shown when the test fails.
         verdict = run.result["stall"]
         note = f" ({LOOP_ONLY_NOTE})" if verdict["loop_only"] else ""
-        if not verdict["reasons"]:
-            try:
-                check_real_threads_asyncio_owner(run)
-            except AssertionError as error:
+        try:
+            check_real_threads_asyncio_owner(run)
+        except AssertionError as error:
+            if not verdict["reasons"]:
                 if note:
                     error.add_note(f"real-thread attempt {attempt}: {LOOP_ONLY_NOTE}")
                 raise
-            return run, discarded
-        warnings.warn(f"real-thread attempt {attempt} discarded, stalled host{note}: "
-                      f"{json.dumps(verdict)}", HostStallWarning, stacklevel=2)
-        discarded.append(run)
+            failure = (str(error).splitlines() or [type(error).__name__])[0][:200]
+            warnings.warn(f"real-thread attempt {attempt} failed on a stalled host{note}, so it is rerun: "
+                          f"{failure}: {json.dumps(verdict)}", HostStallWarning, stacklevel=2)
+            discarded.append(run)
+            continue
+        return run, discarded
+    stalls = json.dumps([run.result["stall"] for run in discarded])
+    if all(run.result["stall"]["host_stalled"] for run in discarded):
+        pytest.skip(f"inconclusive: each of {attempts} real-thread attempts failed while the host stalled, "
+                    f"and a sleeper in another process confirmed each stall: {stalls}")
     loop_only = any(run.result["stall"]["loop_only"] for run in discarded)
-    pytest.fail(f"every one of {attempts} real-thread attempts stalled, so none was asserted on"
-                + (f"; in some {LOOP_ONLY_NOTE}" if loop_only else "") + ": "
-                + json.dumps([run.result["stall"] for run in discarded]))
+    pytest.fail(f"every one of {attempts} real-thread attempts failed on a stalled host, and a sleeper in "
+                "another process did not confirm every stall"
+                + (f"; in some {LOOP_ONLY_NOTE}" if loop_only else "") + ": " + stalls)
 
 
 async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
@@ -615,7 +825,7 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
 
     db = RealDatabase()
     services, tasks, traces = [], [], []
-    probe = None
+    probe = host = None
     def capture(day, trace):
         PUBLISHER_SLOT_TRACE(trace)
         traces.append(dict(trace))
@@ -637,6 +847,9 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
             # session-recovery transport or admission observer traffic.
             svc.next_flush = float("inf")
             services.append(svc)
+        # Probe from before the boundary is chosen, so a stall before it or
+        # across it is seen.
+        probe, host = StallProbe(), HostProbe()
         # The next boundary at least half a second away.
         first_slot = int((time.time()+.5)/2)+1
         for index, svc in enumerate(services):
@@ -649,8 +862,6 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
                 while publisher.follower_stagger(svc.journal.boot, first_slot, False) != index*.09:
                     candidate += 1
                     svc.journal.boot = f"realtime-{index}-{candidate}"
-        # Probe from before the boundary, so a stall spanning it is seen.
-        probe = StallProbe()
         await probe.sleep_until(first_slot*2)
         started = time.monotonic()
         if stall is not None:
@@ -666,6 +877,8 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
             svc.stopped.set()
         if probe is not None:
             await probe.stop()
+        if host is not None:
+            probe.wakes["host"] = host.stop()
         await asyncio.gather(*tasks)
         for svc in services:
             if svc.publisher_job is not None:
