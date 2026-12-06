@@ -33,7 +33,7 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     # The agent's active pipeline reads the journal through the receiver
     # that names the log, and parses each line's MESSAGE as JSON, which
     # makes the line's labels the entry's.
-    match = re.search(r"<<AGENT\n(.*?)\nAGENT\n", startup, re.S)
+    match = re.search(r"<<'AGENT'\n(.*?)\nAGENT\n", startup, re.S)
     assert match
     logging = yaml.safe_load(match.group(1))["logging"]
     assert logging["receivers"] == {"fastpath_journal": {"type": "systemd_journald"}}

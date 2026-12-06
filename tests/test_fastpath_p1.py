@@ -147,12 +147,13 @@ def test_node_ships_its_journal_to_cloud_logging() -> None:
     found the alerts stopping in journald), behind a filter that drops the
     agent's own parse warnings. The agent is set up before the
     release is looked up, so a node with no release still ships its journal,
-    and restarted on its configuration before the unit starts."""
+    and restarted on its configuration, its logging collector seen running,
+    before the unit starts."""
     import yaml
 
     script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
     assert "add-google-cloud-ops-agent-repo.sh" in script and "--also-install" in script
-    config = yaml.safe_load(re.search(r"<<AGENT\n(.*?)\nAGENT\n", script, re.S).group(1))
+    config = yaml.safe_load(_agent_heredoc(script))
     logging = config["logging"]
     receiver = next(iter(logging["receivers"].values()))
     assert receiver == {"type": "systemd_journald"}
@@ -174,25 +175,157 @@ def test_node_ships_its_journal_to_cloud_logging() -> None:
         "receivers": list(logging["receivers"]),
         "processors": ["fastpath_agent_parse_warnings", "fastpath_json", "fastpath_fields"],
     }
-    # Ahead of the parser, the agent drops its own warnings that a line was
-    # not JSON, so it never reads one back and warns about it again; one
-    # rule, scoped to the collector's unit, which no line of the service
-    # carries (tests/test_logging_sampling.py checks it against the lines).
+    # The agent drops each of its own warnings that a line was not JSON
+    # before parse_json, so it never warns about it again; one rule, scoped
+    # to the collector's unit, which no line of the service carries
+    # (tests/test_logging_sampling.py checks it against the lines).
     warnings = logging["processors"]["fastpath_agent_parse_warnings"]
     assert set(warnings) == {"type", "match_any"} and warnings["type"] == "exclude_logs"
     (rule,) = warnings["match_any"]
     assert rule.startswith('jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND ')
-    # Nothing the template, the heredoc or the YAML would read: no
-    # interpolation, backslash, `$`, backquote or single quote.
-    for character in ("${", "%{", "\\", "$", "`", "'"):
-        assert character not in rule, character
+    # The YAML reads the rule as it is written: a single-quoted scalar with
+    # no quote doubled in it (test_the_agent_config_is_written_as_it_stands
+    # checks the template and bash leave the heredoc as it is).
+    assert f"\n      - '{rule}'\n" in _agent_heredoc(script) and "'" not in rule
     # Order: install, then the configuration written, then the agent
-    # restarted on it, then the release looked up (and its early exit), then
-    # the unit started.
+    # restarted on it and its collector seen running, then the release
+    # looked up (and its early exit), then the unit started.
     order = [script.index(step) for step in (
-        "--also-install", "/etc/google-cloud-ops-agent/config.yaml <<AGENT", "systemctl restart google-cloud-ops-agent",
-        'release="$(', 'if [ -z "$release" ]', "systemctl enable --now fastpath")]
+        "--also-install", "/etc/google-cloud-ops-agent/config.yaml <<'AGENT'", "systemctl restart google-cloud-ops-agent",
+        "if ! collector_running; then", 'release="$(', 'if [ -z "$release" ]', "systemctl enable --now fastpath")]
     assert order == sorted(order), order
+
+
+_AGENT_OPEN = "cat > /etc/google-cloud-ops-agent/config.yaml <<'AGENT'\n"
+
+
+def _agent_heredoc(script: str) -> str:
+    """The Ops Agent's configuration as the template holds it: the heredoc's
+    body, the text between its quoted delimiters."""
+    assert script.count(_AGENT_OPEN) == 1
+    start = script.index(_AGENT_OPEN) + len(_AGENT_OPEN)
+    return script[start:script.index("\nAGENT\n", start)]
+
+
+def test_the_agent_config_is_written_as_it_stands() -> None:
+    """The template renders the heredoc unchanged (no interpolation in it),
+    and bash, its delimiter quoted, writes it byte for byte: run as the
+    node runs it, with names in the environment that an unquoted delimiter
+    would expand, the file holds the heredoc's text."""
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    body = _agent_heredoc(script)
+    assert "${" not in body and "%{" not in body
+    start = script.index(_AGENT_OPEN)
+    block = script[start:script.index("\nAGENT\n", start) + len("\nAGENT\n")]
+    with tempfile.TemporaryDirectory() as tmp:
+        out = Path(tmp) / "config.yaml"
+        bash = shutil.which("bash")
+        assert bash
+        ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
+            [bash, "-c", "set -euo pipefail\n" + block.replace("/etc/google-cloud-ops-agent/config.yaml", '"$OUT"', 1)],
+            capture_output=True, text=True, check=False,
+            env={"PATH": "/usr/bin:/bin", "OUT": str(out), "HOME": "/nonexistent", "unit": "x", "jsonPayload": "x"},
+        )
+        assert ran.returncode == 0, ran.stderr
+        assert out.read_text(encoding="utf-8") == body + "\n"
+
+
+def test_a_dollar_in_a_quoted_heredoc_is_written_as_it_stands() -> None:
+    """The check above is not vacuous: bash expands a `$` under an unquoted
+    delimiter and leaves it under a quoted one."""
+    bash = shutil.which("bash")
+    assert bash
+    for delimiter, expected in (("AGENT", "x-y\n"), ("'AGENT'", "x-$HOME\n")):
+        ran = subprocess.run(  # noqa: S603 - bash on a fixed string
+            [bash, "-c", f"cat <<{delimiter}\nx-$HOME\nAGENT\n"],
+            capture_output=True, text=True, check=True, env={"PATH": "/usr/bin:/bin", "HOME": "y"},
+        )
+        assert ran.stdout == expected, delimiter
+
+
+def _run_collector_check(
+    tmp_path: Path, active: list[str], restarts: list[str],
+) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+    """The startup script's wait for the agent's logging collector, run by
+    bash with systemctl answering from the lists in turn (the last answer
+    repeating), sleep recorded rather than slept. Returns the run and the
+    calls made, in order."""
+    script = (ROOT / "infra" / "fastpath_node_startup.sh.tftpl").read_text(encoding="utf-8")
+    start = script.index("collector_running() {")
+    block = script[start:script.index('release="$(', start)]
+    # Rendered as it stands: the block has no template interpolation.
+    assert "${" not in block and "%{" not in block
+    (tmp_path / "active").write_text("\n".join(active) + "\n", encoding="utf-8")
+    (tmp_path / "restarts").write_text("\n".join(restarts) + "\n", encoding="utf-8")
+    stub = (
+        # Counters live in files: each answer is read in a subshell.
+        'answer() { local n; n=$(( $(cat "$STUB/$1.n" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$STUB/$1.n"; '
+        'sed -n "${n}p" "$STUB/$1" | grep . || tail -n 1 "$STUB/$1"; }\n'
+        'systemctl() { echo "systemctl $*" >> "$STUB/calls"; case "$1" in '
+        'is-active) [ "$(answer active)" = active ] ;; '
+        'show) answer restarts ;; '
+        '*) return 1 ;; esac; }\n'
+        'sleep() { echo "sleep $1" >> "$STUB/calls"; }\n'
+        "systemd-cat() { cat >&2; }\n"
+    )
+    bash = shutil.which("bash")
+    assert bash
+    ran = subprocess.run(  # noqa: S603 - bash on the repository's own script
+        [bash, "-c", "set -euo pipefail\n" + stub + block + "echo reached\n"],
+        capture_output=True, text=True, check=False, env={"PATH": "/usr/bin:/bin", "STUB": str(tmp_path)},
+    )
+    calls = (tmp_path / "calls").read_text(encoding="utf-8").splitlines() if (tmp_path / "calls").exists() else []
+    return ran, calls
+
+
+_COLLECTOR = "google-cloud-ops-agent-opentelemetry-collector.service"
+
+
+def _slept(calls: list[str]) -> int:
+    return sum(int(call.split()[1]) for call in calls if call.startswith("sleep "))
+
+
+def test_the_script_goes_on_once_the_agents_collector_is_running(tmp_path: Path) -> None:
+    """A collector running, and still running with no restart after the
+    wait, lets the script go on to the release; so does one that comes up
+    after a few looks."""
+    ran, calls = _run_collector_check(tmp_path, ["active"], ["0"])
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "reached\n", "")
+    assert calls == [
+        f"systemctl is-active --quiet {_COLLECTOR}", f"systemctl show -p NRestarts --value {_COLLECTOR}",
+        "sleep 10",
+        f"systemctl is-active --quiet {_COLLECTOR}", f"systemctl show -p NRestarts --value {_COLLECTOR}",
+    ]
+    late = tmp_path / "late"
+    late.mkdir()
+    ran, calls = _run_collector_check(late, ["activating", "activating", "inactive", "active"], ["2"])
+    assert (ran.returncode, ran.stdout, ran.stderr) == (0, "reached\n", "")
+    assert calls.count(f"systemctl is-active --quiet {_COLLECTOR}") == 5
+
+
+@pytest.mark.parametrize(("case", "active", "restarts"), [
+    # Never comes up (failed to start, or the start limit reached).
+    ("never", ["failed"], ["0"]),
+    # Keeps exiting and being restarted: running at each look, but its
+    # restart count moves between them.
+    ("restarting", ["active"], [str(n) for n in range(100)]),
+    # Comes up, then exits during the wait and stays down.
+    ("exits", ["active", "inactive"], ["0"]),
+])
+def test_the_script_stops_when_the_agents_collector_is_not_running(
+    tmp_path: Path, case: str, active: list[str], restarts: list[str],
+) -> None:
+    """A collector not running, or not staying up, stops the script before
+    the release is read, with the reason in the node's journal, after a
+    bounded wait."""
+    ran, calls = _run_collector_check(tmp_path, active, restarts)
+    assert ran.returncode == 1, case
+    assert "reached" not in ran.stdout, case
+    assert "logging collector (google-cloud-ops-agent-opentelemetry-collector) is not running" in ran.stderr, case
+    assert "the startup script stops here" in ran.stderr, case
+    assert calls.count(f"systemctl is-active --quiet {_COLLECTOR}") >= 20, case
+    assert 60 <= _slept(calls) <= 300, (case, _slept(calls))
+    assert all(call.split()[-1] == _COLLECTOR for call in calls if call.startswith("systemctl ")), case
 
 
 def _unit_flags(script: str) -> set[str]:

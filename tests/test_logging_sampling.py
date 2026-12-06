@@ -352,7 +352,7 @@ def journal(message: str, unit: str = SERVICE_UNIT, severity: str = "INFO") -> d
 
 def collector(level: str, caller: str, message: str, fields: str = "{}", severity: str = "INFO") -> dict[str, Any]:
     """A line of the agent's collector: its console log, tab separated."""
-    return journal(f"2026-12-06T19:09:54.453Z\t{level}\t{caller}\t{message}\t{fields}", COLLECTOR_UNIT, severity)
+    return journal(f"2001-02-03T04:05:06.789Z\t{level}\t{caller}\t{message}\t{fields}", COLLECTOR_UNIT, severity)
 
 
 PARSE_STATEMENT = (
@@ -387,10 +387,11 @@ OTHER_STATEMENT = '{"error": "expected string", "statement": "set(attributes[\\"
 # The fast path journal's lines that the agent warning exclusion keeps, and
 # that the agent's own rule on a node created from today's startup script
 # ships (test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest).
+# The counts and times are made up.
 JOURNAL_KEPT = [
     # The service's lines that are not JSON, each the cause of one warning.
-    journal("2026/12/06 19:09:53 fastpath edge policy: poll status=200 outcome=installed size=1699"),
-    journal("2026/12/06 19:09:20 fastpath owner: acks=426 ack_avg_ms=26 publish_failures=0"),
+    journal("2001/02/03 04:05:06 fastpath edge policy: poll status=200 outcome=installed size=123"),
+    journal("2001/02/03 04:05:06 fastpath owner: acks=12 ack_avg_ms=3 publish_failures=0"),
     # The warning's own text, from any other unit.
     journal(parse_warning()["jsonPayload"]["MESSAGE"]),
     journal(parse_warning()["jsonPayload"]["MESSAGE"], unit="google-guest-agent-manager.service"),
@@ -409,16 +410,27 @@ JOURNAL_KEPT = [
 ]
 
 # The fast path journal's lines that its alert policies, its log metric,
-# fastpathwatch and the runbooks read.
-FLEET_AUDIT_LINE = journal("2026/12/06 19:00:00 fastpath fleet audit: due=12 audited=12 faults=0")
+# fastpathwatch and the runbooks read. The counts and times are made up.
+EDGE_REPORT_LINES = [
+    # fastpathwatch's edge report reads these (edgeFilter).
+    journal("2001/02/03 04:05:06 fastpath edge decide: answered=1 read_back=2 unavailable=3"),
+    journal("2001/02/03 04:05:06 fastpath edge decide shadow: snapshot=s1 policy=p1 agree_full=1 differ=0 "
+            "would_admit_python_refused=0 read_back=0"),
+    journal("2001/02/03 04:05:06 fastpath edge decide shadow: dropped=0 evictions=0 distinct_keys=1 "
+            "distinct_keys_since=981173106"),
+]
+EDGE_PASS_LINE = journal(
+    "2001/02/03 04:05:06 fastpath edge pass: seconds=60 passes=12 aborted=0 connection={} conn_wait={} slow=0")
+FLEET_AUDIT_LINE = journal("2001/02/03 04:05:06 fastpath fleet audit: due=3 audited=3 faults=0")
 JOURNAL_READ = [
     fastpath_alert("gap", "lease l"),
     fastpath_alert("edge_decide_unavailable", "authorization a"),
     FLEET_AUDIT_LINE,
-    journal("2026/12/06 19:09:19 fastpath edge decide: answered=0 read_back=0 unavailable=0"),
-    journal("2026/12/06 19:09:46 fastpath edge pass slow: status=200 aborted=false total_ms=1352"),
-    journal("2026/12/06 19:09:20 fastpath front door: published=16 publish_max_ms=32"),
-    journal("2026/12/06 19:09:20 gateway.provider_choice provider=p"),
+    *EDGE_REPORT_LINES,
+    EDGE_PASS_LINE,
+    journal("2001/02/03 04:05:06 fastpath edge pass slow: status=200 aborted=false total_ms=1234"),
+    journal("2001/02/03 04:05:06 fastpath front door: published=12 publish_max_ms=34"),
+    journal("2001/02/03 04:05:06 gateway.provider_choice provider=p"),
 ]
 
 
@@ -976,6 +988,30 @@ def test_no_exclusion_matches_a_line_a_fast_path_alert_or_log_metric_reads() -> 
     assert not matches(reads[0][0], reads[1][1])
 
 
+def _edge_report_filter(since: str, until: str) -> str:
+    """The filter fastpathwatch's edge report reads the journal with
+    (edgeFilter in fastpath/cmd/fastpathwatch/edge.go), for the span given."""
+    go = (ROOT / "fastpath/cmd/fastpathwatch/edge.go").read_text()
+    start = go.index("func edgeFilter(")
+    call = go[go.index("fmt.Sprintf(", start): go.index(", project,", start)]
+    text = "".join(re.findall(r"`([^`]*)`", call))
+    assert text.count("%s") == 3, text
+    return text.replace("%s", "quill-cloud-proxy", 1).replace("%s", since, 1).replace("%s", until, 1)
+
+
+def test_no_exclusion_matches_a_line_fastpathwatchs_edge_report_reads() -> None:
+    edge = _edge_report_filter("2001-02-03T00:00:00Z", "2001-02-04T00:00:00Z")
+    for entry in EDGE_REPORT_LINES:
+        entry = {**entry, "timestamp": "2001-02-03T04:05:06Z"}
+        assert matches(edge, entry), f"the fixture no longer matches {edge}"
+        for exclusion in EXCLUSIONS:
+            assert not matches_either_way(_filter(exclusion), entry), (entry, exclusion)
+    # The report reads the decide path's and the shadow's lines, not the
+    # pass timer's, nor the agent's warning about one of them.
+    for entry in (EDGE_PASS_LINE, SAMPLED[AGENT_WARNINGS][0]):
+        assert not matches(edge, {**entry, "timestamp": "2001-02-03T04:05:06Z"}), entry
+
+
 # --- Pins on each exclusion --------------------------------------------------
 
 def test_enclave_success_sampling_names_both_field_spellings() -> None:
@@ -1123,7 +1159,7 @@ def _agent_rule() -> str:
     import yaml
 
     script = (ROOT / "infra/fastpath_node_startup.sh.tftpl").read_text()
-    agent = re.search(r"<<AGENT\n(.*?)\nAGENT\n", script, re.S)
+    agent = re.search(r"<<'AGENT'\n(.*?)\nAGENT\n", script, re.S)
     assert agent
     (rule,) = yaml.safe_load(agent.group(1))["logging"]["processors"]["fastpath_agent_parse_warnings"]["match_any"]
     return str(rule)
@@ -1141,11 +1177,12 @@ def _as_the_agent_reads_it(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest() -> None:
-    """A node created from today's startup script drops the same warnings in
-    the agent, so it never reads one back. The rule is the exclusion's
-    pattern and statement guard, word for word, on the unit's journal field;
-    it needs no severity guard, since the collector's lines are its stdout,
-    which journald records at INFO. The agent compares `=` without case,
+    """A node created from today's startup script has the agent drop each
+    of the same warnings before parse_json, so it never warns about it
+    again. The rule is the exclusion's pattern and statement guard, word for
+    word, on the unit's journal field; it has no severity guard, unlike the
+    exclusion, since the collector's lines are its stdout, which journald
+    records at INFO. The agent compares `=` without case,
     which this evaluator does not; the fixtures spell the unit as journald
     does."""
     rule = _agent_rule()

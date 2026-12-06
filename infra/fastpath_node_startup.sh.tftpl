@@ -18,12 +18,13 @@ set -euo pipefail
 # states none keeps the journal's priority as its severity.
 # The agent's collector writes a warning to its stdout, which journald
 # keeps, for each line parse_json cannot parse (any line that is not
-# JSON), and the receiver reads the whole journal, so without a filter it
-# reads each warning back, fails to parse it and warns again
-# (infra/logging_sampling.tf, sample-fastpath-agent-parse-warnings, has the
-# measurements). The exclude_logs processor ahead of parse_json drops those
-# warnings before they are parsed: a line of the collector's unit whose
-# level is warn, whose message is "failed to execute statement" and whose
+# JSON), and the receiver reads the whole journal, so without a filter
+# each warning comes back through the pipeline as a line that is not JSON
+# and is warned about in turn; those warnings were most of the log's
+# volume (infra/logging_sampling.tf, sample-fastpath-agent-parse-warnings).
+# The exclude_logs processor drops each warning before parse_json, so it
+# never warns about it again: a line of the collector's unit whose level
+# is warn, whose message is "failed to execute statement" and whose
 # statement calls ParseJSON. Every other line of the collector's, its
 # errors included, is shipped as before. The rule is in the Ops Agent's
 # filter syntax (https://docs.cloud.google.com/stackdriver/docs/solutions/agents/ops-agent/configuration,
@@ -31,16 +32,17 @@ set -euo pipefail
 # substring, `=~` is an RE2 pattern, and jsonPayload names the journal
 # record's fields as the processors see them, _SYSTEMD_UNIT before
 # fastpath_fields moves it. The pattern is the exclusion's, with no
-# backslash or `$` for this heredoc or the YAML to change; each `.` stands
-# for one of the line's tabs. A node keeps the script it was created with
-# (ignore_changes in infra/fastpath.tf), so a node runs this when it is
-# replaced; until then the exclusion samples its warnings.
+# backslash for the YAML to change; each `.` stands for one of the line's
+# tabs. The heredoc's delimiter is quoted, so bash writes the config as
+# it is here. A node keeps the script it was created with (ignore_changes
+# in infra/fastpath.tf), so a node runs this when it is replaced; until
+# then the exclusion samples its warnings.
 if ! systemctl is-active --quiet google-cloud-ops-agent 2>/dev/null; then
   curl -sSfo /tmp/add-ops-agent-repo.sh https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
   bash /tmp/add-ops-agent-repo.sh --also-install
 fi
 install -d /etc/google-cloud-ops-agent
-cat > /etc/google-cloud-ops-agent/config.yaml <<AGENT
+cat > /etc/google-cloud-ops-agent/config.yaml <<'AGENT'
 logging:
   receivers:
     fastpath_journal:
@@ -65,6 +67,33 @@ logging:
         processors: [fastpath_agent_parse_warnings, fastpath_json, fastpath_fields]
 AGENT
 systemctl restart google-cloud-ops-agent
+# The restart returns once the agent has checked the config; the logging
+# collector is a unit of its own (Restart=always) that the agent only
+# Wants, so a collector that fails to start or keeps exiting leaves the
+# restart's exit status clean. Without it the journal, and the alerts the
+# unit writes there, stop on the node. The script waits a bounded time
+# for the collector to be running and still running ten seconds later
+# with no restart between; if it is not, it stops here, before the
+# release is read or installed: a new node stays stopped, a rebooted one
+# keeps the unit it had.
+collector_running() {
+  local unit=google-cloud-ops-agent-opentelemetry-collector.service try restarts
+  for try in $(seq 1 20); do
+    if systemctl is-active --quiet "$unit"; then
+      restarts="$(systemctl show -p NRestarts --value "$unit")"
+      sleep 10
+      if systemctl is-active --quiet "$unit" && [ "$(systemctl show -p NRestarts --value "$unit")" = "$restarts" ]; then
+        return 0
+      fi
+    fi
+    sleep 3
+  done
+  return 1
+}
+if ! collector_running; then
+  echo "fastpath: the Ops Agent's logging collector (google-cloud-ops-agent-opentelemetry-collector) is not running, so the node's journal and its alerts would not reach Cloud Logging; the startup script stops here" | systemd-cat -t fastpath -p err
+  exit 1
+fi
 release="$(curl -sf -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release' || true)"
 if [ -z "$release" ]; then
   echo "fastpath: no release pinned in the instance's metadata; the node stays stopped" | systemd-cat -t fastpath -p warning
