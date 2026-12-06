@@ -1611,6 +1611,53 @@ def test_the_recheck_runs_after_the_spike_holds_settle(
     assert seen == ["old"]
 
 
+def test_a_lifted_provider_that_spikes_later_is_held_and_the_loop_ends(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # good_b's re-check fails (kept) and good_c's passes (lifted). Only once
+    # good_b is settled back to its committed state does the rewritten
+    # snapshot make good_c's fresh data spike. A lifted provider is no longer
+    # quarantined, so it is held like any spike; nothing else would ever take
+    # it out of the next spike check.
+    root = refresh_run["root"]
+    refresh_run["fetch_failures"] = set()
+    refresh_run["manifest_failures"] = set()
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
+        tmp_path / "quarantine.json",
+        ("good_b", ("tests/b.py::t",), timedelta(hours=1)), ("good_c", ("tests/c.py::t",), timedelta(hours=1)))))
+    record = lift_record(tmp_path, monkeypatch)
+    runs = offline_pytest(monkeypatch, lambda tests: passed(tests) if tests == ["tests/c.py::t"]
+                          else completed(1, {tests[0]: "failed"}))
+    checks: list[str] = []
+
+    def fresh(results: dict[str, Any], slug: str) -> bool:
+        result = results.get(slug)
+        return result is not None and not result.source.startswith("stale_")
+
+    def spiking(_baseline: Path, results: dict[str, Any], held: dict[str, list[str]]) -> dict[str, list[str]]:
+        checks.append("check")
+        assert len(checks) < 10, "the spike-hold loop never ends"
+        if not fresh(results, "good_b") and fresh(results, "good_c") and "good_c" not in held:
+            return {"good_c": ["acme/good_c [good_c::acme/good_c]"]}
+        return {}
+
+    monkeypatch.setattr(refresh, "_spiking_results", spiking)
+    assert refresh.main([]) == 0
+    assert runs == [["tests/b.py::t"], ["tests/c.py::t"]]
+    assert len(checks) == 3  # nothing; good_c spikes once good_b is settled; nothing left
+    # good_c: lifted (its tests passed), its spiking fresh data held at the
+    # published prices; good_b: quarantined as before.
+    assert [entry.slug for entry in quarantine.load_state(record)] == ["good_c"]
+    assert set(quarantine.quarantined_providers()) == {"good_b"}
+    for slug in ("good_b", "good_c"):
+        path = Path(f"provider_models/{slug}.json")
+        assert (root / path).read_bytes() == refresh_run["before"][path]
+    out = capsys.readouterr().out
+    assert "  good_b:\n    refresh failed: quarantined: fixture reason" in out
+    assert "good_c:\n    refresh failed" not in out
+
+
 def test_no_lift_is_recorded_when_the_refresh_fails_after_the_recheck(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

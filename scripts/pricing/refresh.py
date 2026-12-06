@@ -1883,10 +1883,12 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         while hold := _spiking_results(baseline, results, held) or recheck.holds(results):
             # A probation provider kept by its re-check, or spiking, ends as
             # the quarantined provider it is: failed, as _apply_quarantine
-            # leaves one, never spike-held.
+            # leaves one, never spike-held. A lifted one is quarantined no
+            # longer: a spike holds it like any other provider (settle skips
+            # it), or the next check would find the same spike forever.
             recheck.settle(baseline, results, failures, failed, committed_snapshot,
                            hold.keys() & recheck.probation.keys())
-            spikes = {slug: reasons for slug, reasons in hold.items() if slug not in recheck.probation}
+            spikes = {slug: reasons for slug, reasons in hold.items() if slug not in recheck.settled}
             held.update(spikes)
             for slug in spikes:
                 _restore_published_files(baseline, slug)
