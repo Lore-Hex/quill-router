@@ -7,6 +7,7 @@ itself to the same files.
 
 from __future__ import annotations
 
+import ast
 import base64
 import hashlib
 import importlib.util
@@ -1234,6 +1235,30 @@ def test_rollout_renders_soft_caps_as_a_literal_enforce() -> None:
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
         '"TR_FASTPATH_PILOT_SOFT_CAPS=enforce"']
+
+
+def test_enforce_comes_with_member_chat_keys_python_admits() -> None:
+    """Enforce lets the edge answer a capped key far from its cap, which the
+    chat page's member keys must never be: their limit is an allowance a
+    reissue counts from the key's rows (docs/design/fast-admission-e2-soft-caps.md
+    section 10). So this tree issues them with python_admission_only, which
+    the edge reads as key_limit under every setting, and carries the test
+    that holds the pinned edge release to reading the field."""
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    (mode,) = re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"', rollout)
+    if mode != "enforce":
+        return
+    tree = ast.parse((ROOT / "src/trusted_router/routes/internal/chat_browser_key.py").read_text())
+    flags = [
+        keyword.value.value
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "create_api_key"
+        for keyword in call.keywords
+        if keyword.arg == "python_admission_only" and isinstance(keyword.value, ast.Constant)
+    ]
+    assert flags == [True], flags
+    guard = (ROOT / "tests" / "test_fastpath_python_admission_only.py").read_text()
+    assert "def test_soft_caps_enforce_needs_a_pinned_edge_that_reads_the_field" in guard
 
 
 # The edge release pinned before #3109 (infra/fastpath.tf: main after #2904),

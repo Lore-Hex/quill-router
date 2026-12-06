@@ -874,15 +874,21 @@ The gate was taken before its counts, on the operator's decision:
 `soft_cap_admits` well below the bar, with no would-admit refused, race or
 unconfirmed race, but no `soft_cap_near_python_refused` at all, so no check
 was put to a cap refusal of Python's (the design's §6 has the outcome and
-the one `differ`, explained). The chat page's member keys became strict
-with it, so the edge never answers them (the design's §10). Under
+the one `differ`, explained). The chat page's member keys carry
+`python_admission_only` (#3228), so the edge never answers them (the
+design's §10). Under
 `enforce`, the pass mix's `key_cap.*` reasons show how much capped traffic
 is left to Python, and the policy above watches the reads.
 
 The setting moves in `rollout.sh`, a Python deploy, and from `off` only once
 the edge release that reads the member is pinned on every node: a node on an
 earlier release refuses a policy that carries it and passes everything
-(`cache.policy`). The pinned release (98a89d9e) reads `enforce`.
+(`cache.policy`). `enforce` also needs the pinned release to read
+`python_admission_only` (#3228): a release from before it ignores the
+field and would answer the chat page's member keys.
+`tests/test_fastpath_python_admission_only.py` and
+`test_the_pinned_edge_release_reads_the_soft_caps_the_rollout_sets` hold
+CI to both.
 
 ## The way back, fastest first
 

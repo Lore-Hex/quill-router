@@ -588,8 +588,11 @@ By then `fastpathwatch edge` had read:
   the same period were all on keys the soft caps do not cover.
 
 The way back (§9) is unchanged, and the two items §11 item 7 held for
-`enforce` came with it. So did strict keys for the chat page's members
-(§10), whose limit is an allowance the soft caps' overshoot would break.
+`enforce` came with it. The chat page's member keys, whose limit is an
+allowance the soft caps' overshoot would break, carry
+`python_admission_only` (#3228), so the edge answers none of them (§10);
+that change, and an edge release that reads the field pinned on every
+node, came first.
 
 **What the gate cannot see.** Under `shadow` Python holds every request, so
 the rows carry everything in flight and no request goes unseen. The gate
@@ -651,8 +654,9 @@ member is published only once every node reads it:
    new release decides what the old one decides (§5).
 3. Set `TR_FASTPATH_PILOT_SOFT_CAPS=shadow` and deploy the control plane.
 4. Watch the gate (§6).
-5. Then `enforce`, with the two items of §11 item 7. Taken with #3221,
-   before the gate's counts (§6).
+5. Then `enforce`, with the two items of §11 item 7, once the pinned
+   release reads `python_admission_only` (§10). Taken with #3221, before
+   the gate's counts (§6).
 
 ## 9. The way back
 
@@ -672,13 +676,20 @@ e2-decide §9's levers.
 ## 10. What stays on Python
 
 - **Strict keys with a cap**, and a cap or windows the edge does not read
-  exactly: `key.key_cap`, as before. The chat page's keys for workspace
-  members are strict for this reason (#3221). Their limit is the member's
-  allowance of $5 in any 24 hours, and a member who reissues has the old
-  key frozen at what its rows show and gets the rest of the allowance on a
-  new key. The rows show no request the edge answered and has not settled,
-  so on a soft-capped key each reissue would hand out again what those
-  requests will spend (`chat_browser_key._issue_member_key`, fact 0).
+  exactly: `key.key_cap`, as before.
+- **Keys Python admits alone** (`ApiKey.python_admission_only`, #3228):
+  `key.key_cap` under every setting, with a cap or without, whatever else
+  the key carries; a value the edge cannot read is `key.key_shape`. The
+  chat page's keys for workspace members carry it. Their limit is the
+  member's allowance of $5 in any 24 hours, and a member who reissues has
+  the old key frozen at what its rows show and gets the rest of the
+  allowance on a new key. The rows show no request the edge answered and
+  has not settled, so on a soft-capped key each reissue would hand out
+  again what those requests will spend
+  (`chat_browser_key._issue_member_key`, fact 0). An edge release from
+  before the field ignores it, and under `enforce` would answer such a
+  key, so `enforce` needs a pinned release that reads it
+  (`tests/test_fastpath_python_admission_only.py` holds CI to that).
   Owners' and admins' chat keys stay soft-capped: they can create keys
   anyway, and the limit only bounds a leaked one.
 - **Every request near the cap**, every one whose rows are in doubt, and

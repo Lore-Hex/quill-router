@@ -830,7 +830,8 @@ ENV_VARS=(
   # that reads the member (98a89d9e, each node's running binary checked
   # against the pin); enforce from the merge of #3221, on the operator's
   # decision to take section 6's gate before its counts (section 6 records
-  # it). A literal, so no revision inherits it; off is the way back
+  # it), once the pinned release reads python_admission_only (#3228,
+  # section 10). A literal, so no revision inherits it; off is the way back
   # (section 9).
   "TR_FASTPATH_PILOT_SOFT_CAPS=enforce"
   # Streams on the lease (docs/design/fast-admission-streams.md section

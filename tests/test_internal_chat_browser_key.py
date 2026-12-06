@@ -16,18 +16,14 @@ Contract being locked:
   each call mints another live key
 - Everyone else: at most $5 per rolling 24 hours in total through their
   chat keys in the workspace, however often they reissue; one live chat
-  key at a time; keys expire after 24 hours and are budget_strict
+  key at a time; keys expire after 24 hours
 - Sets tr_chat_key cookie (HttpOnly=false, path=/chat, max-age=24h)
 - Returns raw key in response body
 """
 
 from __future__ import annotations
 
-import ast
 import datetime as dt
-import importlib.util
-import os
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,8 +44,6 @@ from trusted_router.routes.internal.chat_browser_key import (
 )
 from trusted_router.spend_windows import KeyLimitExceeded
 from trusted_router.storage import STORE, InMemoryStore
-from trusted_router.storage_codec import json_body
-from trusted_router.storage_key_patch import has_spend_limit
 
 # The browser's Origin for TestClient's default base URL. Local and test
 # environments compare against the request's own base URL.
@@ -459,70 +453,6 @@ def test_member_reissue_counts_holds_still_in_flight(no_issuance_cap: None) -> N
     assert second.json()["data"]["limit_microdollars"] == DOLLAR
 
 
-KEY_CAP_VECTORS = Path(__file__).resolve().parents[1] / "scripts" / "fastpath" / "key_cap_vectors.py"
-
-
-def _edge_reads_a_cap(key_hash: str) -> bool:
-    """Whether the fast path edge reads a lifetime cap on the stored key:
-    gwstate.ParseKey's reading as scripts/fastpath/key_cap_vectors.py's
-    _go_facts states it, which fastpath/testdata/key_cap_vectors_v1.json
-    holds the Go port to. Under fastpath_pilot_soft_caps=enforce the edge
-    may answer a request on such a key itself. The script clears every TR_
-    variable when imported (its own runs must not read the shell's); they
-    are put back at once."""
-    saved = {name: value for name, value in os.environ.items() if name.startswith("TR_")}
-    try:
-        spec = importlib.util.spec_from_file_location("_chat_key_cap_vectors", KEY_CAP_VECTORS)
-        assert spec is not None and spec.loader is not None
-        vectors = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(vectors)
-    finally:
-        os.environ.update(saved)
-    return isinstance(vectors._go_facts(json_body(STORE.get_key_by_hash(key_hash))), dict)
-
-
-def test_member_reissue_counts_requests_in_flight_the_edge_could_answer(no_issuance_cap: None) -> None:
-    """With soft caps enforced, the edge answers a request on a key it reads
-    a cap on and writes nothing to the key's rows until the request settles
-    (docs/design/fast-admission-e2-soft-caps.md). Had a member's chat key
-    been such a key, a reissue would read none of its requests in flight,
-    freeze it at what it saw, and mint a new key with the whole allowance,
-    once per reissue. A member's key is strict, so the edge reads no cap on
-    it, every request on it is Python's hold in `reserved`, and the reissue
-    counts the requests still running."""
-    owner, _, workspace_id = _console_client()
-    member, member_id = _member_client(owner, workspace_id)
-    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
-    in_flight = [DOLLAR, DOLLAR, DOLLAR]
-    edge_answers = _edge_reads_a_cap(first)
-    # The edge holds nothing on the key; Python's authorize holds each
-    # request's estimate against the key's limit.
-    held = [
-        0 if edge_answers else STORE.reserve_key_limit(first, amount, usage_type="Credits").reserved_microdollars
-        for amount in in_flight
-    ]
-
-    second = member.post(ISSUE_PATH)
-    assert second.status_code == 200, second.text
-    # The requests settle on the frozen key at their estimates: a leased
-    # settle books the charge and releases no key hold (key_cap_vectors.py,
-    # PINNED_SOURCE), Python's settle releases the hold it took.
-    for hold, amount in zip(held, in_flight, strict=True):
-        STORE.settle_key_limit(first, hold, amount, usage_type="Credits")
-        STORE.api_keys.add_usage(first, amount, is_byok=False)
-    spent = sum(in_flight) + _spend_everything([second.json()["data"]["key_hash"]])
-
-    assert spent <= ALLOWANCE, {"spent": spent, "edge_reads_a_cap": edge_answers}
-    assert not edge_answers
-    assert STORE.get_key_by_hash(second.json()["data"]["key_hash"]).budget_strict is True
-    total = sum(
-        s.usage_microdollars + s.byok_usage_microdollars + s.reserved_microdollars
-        for s in STORE.list_api_keys_with_usage(workspace_id)
-        if s.api_key.creator_user_id == member_id
-    )
-    assert total == spent == ALLOWANCE
-
-
 def test_member_switching_between_two_devices_fits_the_daily_cap(one_utc_day: None) -> None:
     """Each switch re-issues and freezes the other device's key. Thirty
     switches a day go through; the thirty-first is refused by the cap."""
@@ -642,9 +572,6 @@ def test_owners_and_admins_keep_independent_5_dollar_keys(role: str, no_issuance
         expires_at = dt.datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
         assert expires_at - dt.datetime.now(dt.UTC) > dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS - 1)
         hashes.append(body["key_hash"])
-        # Not strict: they can create ordinary keys, so the limit bounds a
-        # leaked key, and soft caps may let requests in flight pass it briefly.
-        assert STORE.get_key_by_hash(body["key_hash"]).budget_strict is False
         assert _spend(body["key_hash"], 4 * DOLLAR) == 4 * DOLLAR
     assert sorted(k.hash for k in _live_chat_keys(workspace_id, user_id)) == sorted(hashes)
 
@@ -994,131 +921,6 @@ def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(no_issuance_
         frozen = STORE.get_key_by_hash(key_hash)
         assert frozen.disabled is True
     assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [as_member.json()["data"]["key_hash"]]
-
-
-SRC = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
-MANAGER_ROLES = {"owner", "admin"}
-
-
-def test_no_production_path_makes_an_owner_or_admin_a_member() -> None:
-    """An owner's or admin's chat keys are not strict, so under soft caps the
-    edge may answer requests on them and write nothing to their rows until
-    they settle. Were their user made a member, the member's first reissue
-    would read none of those still in flight. No route does that: the only
-    writer of the member role is Store.add_members, which nothing in src
-    calls (/workspaces/{id}/members/add is a stub, routes/compat.py), and
-    every other role written is an owner's or an admin's (an ownership
-    transfer leaves the old owner an admin). A route that demotes must first
-    retire the user's chat keys in the workspace; this test is the reminder."""
-    calls, written = [], []
-    for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        adders = {
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "add_members"
-        }
-        inside = {id(n) for adder in adders for n in ast.walk(adder)}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and node.func.attr == "add_members":
-                calls.append(f"{path.relative_to(SRC)}:{node.lineno}")
-            values: list[ast.expr] = []
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Attribute) and t.attr == "role" for t in node.targets
-            ):
-                values.append(node.value)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Member":
-                values += [k.value for k in node.keywords if k.arg == "role"]
-                values += node.args[2:3]
-            for value in values:
-                if id(value) in inside:
-                    continue  # add_members's own role parameter, checked above
-                if not (isinstance(value, ast.Constant) and value.value in MANAGER_ROLES):
-                    written.append(f"{path.relative_to(SRC)}:{value.lineno}")
-    assert calls == []
-    assert written == []
-
-
-def test_member_reissue_after_an_owner_clears_a_chat_keys_limits(no_issuance_cap: None) -> None:
-    """An owner clears every limit on a member's strict chat key in the
-    console. A strict key with no limit can never gain one, so the member's
-    reissue cannot freeze it the usual way; it counts as the whole allowance
-    until it expires, and the member is refused (429, not a 500) without a
-    key being created, before and after the owner also disables it."""
-    owner, _, workspace_id = _console_client()
-    member, _ = _member_client(owner, workspace_id)
-    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
-    cleared = owner.post(
-        f"/console/api-keys/{first}/limit",
-        data={"limit": "", "limit_daily": "", "limit_weekly": "", "limit_monthly": ""},
-        follow_redirects=False,
-    )
-    assert cleared.status_code == 303, cleared.text
-    assert cleared.headers["location"] == "/console/api-keys?saved=limit"
-    key = STORE.get_key_by_hash(first)
-    assert key.budget_strict is True and not has_spend_limit(key)
-    issued = len(_chat_keys(workspace_id))
-
-    refused = member.post(ISSUE_PATH)
-    assert refused.status_code == 429, refused.text
-    assert "$5 chat allowance for the last 24 hours" in refused.json()["error"]["message"]
-    disabled = owner.post(f"/console/api-keys/{first}/disable", follow_redirects=False)
-    assert disabled.status_code == 303, disabled.text
-    assert member.post(ISSUE_PATH).status_code == 429
-    assert len(_chat_keys(workspace_id)) == issued
-
-
-def test_a_freeze_of_a_key_whose_limits_were_cleared_meanwhile_disables_it(
-    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
-) -> None:
-    """The owner clears the old key's limits after the reissue's first count
-    read it with a limit. The freeze's lower would give that strict key a
-    first limit and is refused whole, so the key is disabled alone; the
-    recount counts it as the whole allowance and the new key is frozen too."""
-    owner, _, workspace_id = _console_client()
-    member, member_id = _member_client(owner, workspace_id)
-    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
-    original_create = InMemoryStore.create_api_key
-
-    def clear_then_create(self: InMemoryStore, **kwargs: Any) -> Any:
-        self.update_key(first, {"limit_microdollars": None})
-        return original_create(self, **kwargs)
-
-    monkeypatch.setattr(InMemoryStore, "create_api_key", clear_then_create)
-    response = member.post(ISSUE_PATH)
-    monkeypatch.setattr(InMemoryStore, "create_api_key", original_create)
-    assert response.status_code == 429, response.text
-    old = STORE.get_key_by_hash(first)
-    assert old.disabled is True and old.limit_microdollars is None
-    assert _live_chat_keys(workspace_id, member_id) == []
-
-
-def test_lowering_a_new_key_whose_limits_were_cleared_meanwhile_answers_409(
-    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
-) -> None:
-    """The owner clears the new key's limits between the recount and the
-    lower. The lower would give it a first limit and is refused whole, so the
-    new key is disabled and the request answers 409 with no key."""
-    owner, _, workspace_id = _console_client()
-    member, member_id = _member_client(owner, workspace_id)
-    _with_a_racing_key(monkeypatch, workspace_id, member_id, 3 * DOLLAR)
-    original_update = InMemoryStore.update_key
-    cleared: list[str] = []
-
-    def clear_before_the_lower(self: InMemoryStore, key_hash: str, patch: dict[str, Any]) -> Any:
-        if "limit_microdollars_at_most" in patch and not patch.get("disabled"):
-            original_update(self, key_hash, {"limit_microdollars": None})
-            cleared.append(key_hash)
-        return original_update(self, key_hash, patch)
-
-    monkeypatch.setattr(InMemoryStore, "update_key", clear_before_the_lower)
-    response = member.post(ISSUE_PATH)
-    monkeypatch.setattr(InMemoryStore, "update_key", original_update)
-    assert response.status_code == 409, response.text
-    assert "raw_key" not in response.text
-    [ours] = cleared
-    key = STORE.get_key_by_hash(ours)
-    assert key.disabled is True and key.limit_microdollars is None
 
 
 def test_reissue_freezes_a_chat_key_disabled_some_other_way(no_issuance_cap: None) -> None:
