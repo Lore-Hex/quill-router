@@ -154,17 +154,19 @@ def test_the_lag_policy_watches_every_subscription_of_the_fast_path() -> None:
     # course: the threshold sits past it, with room for Pub/Sub's writer to
     # fall behind in a burst. On 2026-12-06 it fell about seven
     # minutes (441 s) past a 300 s window and paged; nine minutes of room
-    # (a 60 s window, the least Pub/Sub allows) holds that.
-    (max_duration,) = re.findall(r'max_duration\s+=\s+"(\d+)s"', fastpath)
+    # (a 60 s window, the least Pub/Sub allows) holds that. Read from the
+    # archive subscription's own block, as an assignment: a commented-out
+    # line would leave the provider's default, 300 s.
+    (archive,) = re.findall(
+        r'^resource "google_pubsub_subscription" "fastpath_archive" \{.*?\n\}\n', fastpath, re.S | re.M
+    )
+    (max_duration,) = re.findall(r'^\s+max_duration\s+=\s+"(\d+)s"$', archive, re.M)
     (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", lag, re.M)
     assert int(threshold) == 600 > int(max_duration)
     assert int(max_duration) >= 60
     assert int(threshold) - int(max_duration) >= 540
     # The writer acknowledges a file's messages only once it is written, so
     # the deadline must cover the window.
-    (archive,) = re.findall(
-        r'resource "google_pubsub_subscription" "fastpath_archive" \{.*?\n\}\n', fastpath, re.S
-    )
     (deadline,) = re.findall(r"^\s+ack_deadline_seconds\s+=\s+(\d+)$", archive, re.M)
     assert int(deadline) >= int(max_duration)
     # One series past the threshold is enough: the auditor's alone.

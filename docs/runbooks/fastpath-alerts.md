@@ -281,7 +281,12 @@ The incident's resource names the subscription:
   (`gcloud storage ls -l "gs://tr-fastpath-archive-settle-log-<project>/settle-log/$(date -u +%Y-%m-%d)T*" | tail -4`;
   the bucket keeps every file, so list one day's prefix, not the whole bucket),
   and that the age falls back. A few minutes behind during a burst of
-  settlements is the writer scaling up; it closes on its own.
+  settlements may be transient (2026-12-06: seven minutes, then back to a
+  minute on its own), but it is closed only once the age is back near a
+  minute. If it stays behind with the state `ACTIVE` and files landing,
+  check the Pub/Sub Cloud Storage troubleshooting steps (the bucket's
+  write errors and the project's Pub/Sub and Cloud Storage quotas) before
+  anything else.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
