@@ -956,7 +956,7 @@ def _ingested_models_and_endpoints(
             slug = raw_ep.get("tr_provider_slug")
             if not isinstance(slug, str) or slug not in PROVIDERS:
                 continue
-            if model_id == _TOOLCALL:
+            if model_id in {_TOOLCALL, "google/gemini-decision-1"}:
                 continue
             upstream_id = str(raw_ep.get("model_id") or model_id)
             if _is_provider_deprecated_model(slug, model_id, upstream_id, at=at):
@@ -1321,6 +1321,8 @@ def _supplemental_provider_models_and_endpoints(
                 continue
             embedding = raw_model.get("model_type") == "embedding"
             decision = raw_model.get("model_type") == "decision"
+            if model_id == "google/gemini-decision-1" and not (decision and provider_slug == "google-ai-studio"):
+                continue
             # Clef's hosted decision protocol is not chat. A generic /models
             # listing must not inherit Regolo's adapter or regional admission.
             if model_id == "cloudflare/clef-flash" and not decision:
@@ -1335,6 +1337,7 @@ def _supplemental_provider_models_and_endpoints(
                 not (
                     (provider_slug in {"decisionmodelsio", "decisionmodelsio-eu"} and model_id.startswith(provider_slug + "/s1-"))
                     or (provider_slug == "regolo" and model_id == "cloudflare/clef-flash" and upstream_id == "clef-flash")
+                    or (provider_slug == "google-ai-studio" and model_id == "google/gemini-decision-1" and upstream_id == "gemini-decision-1")
                     or (provider_slug == "baseten" and baseten_systemone_model_reviewed(model_id, upstream_id))
                 )
                 or not decision_manifest_price_is_valid(raw_model)
@@ -1562,7 +1565,7 @@ def _supplemental_provider_models_and_endpoints(
                     catalog_valid_until=catalog_valid_until,
                     output_token_price_per_m_by_resolution=resolution_prices,
                 )
-            if provider.supports_byok:
+            if provider.supports_byok and model_id != "google/gemini-decision-1":
                 byok_id = f"{model_id}@{provider_slug}/byok"
                 endpoints[byok_id] = ModelEndpoint(
                     id=byok_id,

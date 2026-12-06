@@ -85,8 +85,9 @@ def apply_gateway_admission_holds(
     affected_models = {model_id for model_id, _ in unavailable_routes}
     for identity, endpoint in tuple(endpoints.items()):
         bedrock_runtime = endpoint.provider == "amazon-bedrock" and endpoint.model_id in BEDROCK_RUNTIME_PROFILES
+        google_decision = (endpoint.provider, endpoint.model_id) == ("google-ai-studio", "google/gemini-decision-1")
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

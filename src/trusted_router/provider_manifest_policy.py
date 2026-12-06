@@ -113,6 +113,7 @@ def decision_manifest_price_is_valid(row: dict[str, Any]) -> bool:
         and (
             re.fullmatch(r"decisionmodelsio(?:-eu)?/[a-z0-9]+(?:-[a-z0-9]+)*", model_id) is not None
             or (model_id == "cloudflare/clef-flash" and row.get("upstream_id") == "clef-flash")
+            or (model_id == "google/gemini-decision-1" and row.get("upstream_id") == "gemini-decision-1")
             or (row.get("upstream_id") == model_id and baseten_systemone_model_reviewed(model_id, model_id))
         )
         and (
