@@ -128,7 +128,7 @@ def test_rejects_wrong_data_plane(inv, bad):
         probe.check_installed(snap)
 
 
-@pytest.mark.parametrize("bad", [None, "stale", "unknown", "delete_foreign", "wrong_type", "partial", "extra_vm"])
+@pytest.mark.parametrize("bad", [None, "allowed_delete", "stale", "unknown", "wholly_unknown", "delete_foreign", "wrong_type", "partial", "extra_vm"])
 def test_plan_can_only_write_exact_probe_membership(inv, bad):
     snap = probe.inventory("us-central1")
     obj = {"project": probe.PROJECT, "zone": ZONE, "network_endpoint_group": NAME, "instance": MIG+"-1",
@@ -137,13 +137,17 @@ def test_plan_can_only_write_exact_probe_membership(inv, bad):
     rc = {"type": "google_compute_network_endpoint", "name": "probe", "mode": "managed",
           "provider_name": "registry.terraform.io/hashicorp/google", "change": change}
     plan = {"complete": True, "errored": False, "variables": {"snapshot": {"value": copy.deepcopy(snap)}}, "resource_changes": [rc]}
-    if bad is None:
+    if bad == "allowed_delete":
+        change.update(actions=["delete"], before=obj, after=None, after_unknown=False)
+    if bad is None or bad == "allowed_delete":
         probe.check_plan(plan, snap)
         return
     if bad == "stale":
         plan["variables"]["snapshot"]["value"]["members"].pop("1")
     elif bad == "unknown":
         change["after_unknown"] = {"project": True}
+    elif bad == "wholly_unknown":
+        change["after_unknown"] = True
     elif bad == "delete_foreign":
         change.update(actions=["delete"], before=dict(obj, network_endpoint_group="tr-gateway-backend"), after=None)
     elif bad == "wrong_type":

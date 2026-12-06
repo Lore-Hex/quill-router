@@ -1,7 +1,8 @@
 # Independent regional gateway test listener
 
 This is a **review/staging root**, not part of the production Terraform root.
-No workflow invokes it. Do not merge an infrastructure apply, change customer
+The PR workflow uses a mock provider and no backend or cloud credentials.
+No production workflow invokes it. Do not merge an infrastructure apply, change customer
 DNS, or retire an existing check as part of reviewing it.
 
 On December 6, GCP rejected the production region drain with

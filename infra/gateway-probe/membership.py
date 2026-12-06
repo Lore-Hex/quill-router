@@ -92,7 +92,9 @@ def check_plan(plan: dict[str, Any], snap: dict[str, Any]) -> None:
         require((rc["type"], rc["name"], rc["provider_name"]) ==
                 ("google_compute_network_endpoint", "probe", "registry.terraform.io/hashicorp/google"), "not a probe endpoint")
         fields = ("project", "zone", "network_endpoint_group", "instance", "ip_address", "port")
-        require(not any(change.get("after_unknown", {}).get(k) for k in fields), "unknown endpoint destination")
+        unknown = change.get("after_unknown")
+        require(unknown is None or unknown is False or
+                (isinstance(unknown, dict) and not any(unknown.get(k) for k in fields)), "unknown endpoint destination")
         for side in ("before", "after"):
             obj = change[side]
             if obj is None:
