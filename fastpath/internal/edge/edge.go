@@ -348,17 +348,29 @@ func New(cfg Config) (*Edge, error) {
 		// cannot reach: it is given back under the authority the caller used.
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.Request != nil {
-				if p, ok := resp.Request.Context().Value(decidePassedKey{}).(decidePassed); ok {
+				p, passed := resp.Request.Context().Value(decidePassedKey{}).(decidePassed)
+				if passed {
 					e.decider.answeredUpstream(p)
-					e.decider.evict(resp, p)
+				}
+				// What the answer says the cache holds stale is read once,
+				// from the answer as it came and before any copy of it is
+				// taken, for the decide path and the decide shadow alike:
+				// they evict from one cache (evictionOf).
+				job, followed := resp.Request.Context().Value(fullKey{}).(*fullJob)
+				scope := evictNone
+				if passed || followed {
+					scope = evictionOf(resp)
+				}
+				if passed {
+					e.decider.evict(scope, p)
 				}
 				// The comparator reads a copy of the bytes as they pass;
 				// the status, the headers and the bytes are Python's.
 				if call, ok := resp.Request.Context().Value(shadowKey{}).(*shadowCall); ok {
 					e.shadow.tapResponse(resp, call)
 				}
-				if job, ok := resp.Request.Context().Value(fullKey{}).(*fullJob); ok {
-					e.full.tapFull(resp, job)
+				if followed {
+					e.full.tapFull(resp, job, scope)
 				}
 			}
 			location := resp.Header.Get("Location")

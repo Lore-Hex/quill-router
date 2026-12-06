@@ -510,7 +510,8 @@ func (sh *fullShadow) release(n int64) {
 // section 8.2), "" where absent; windowReadAt its WindowReadTimestampHeader,
 // the instant the rows behind that decision are as of; creditRead its
 // CreditRefusalReadHeader, the read of the credit rows a credit refusal
-// stands on.
+// stands on. evict is what the answer says the cache holds stale, read
+// from the answer as it came (evictionOf), whatever the copy held.
 type pyAnswer struct {
 	status       int
 	encoding     string
@@ -520,6 +521,7 @@ type pyAnswer struct {
 	rateLimit    [3]string
 	windowReadAt string
 	creditRead   string
+	evict        evictScope
 }
 
 // fullJob is one followed request: what the pipeline reads, held at its
@@ -609,9 +611,11 @@ func (e *Edge) beginFull(r *http.Request, at time.Time, body []byte, boot BootSe
 }
 
 // tapFull keeps a copy of Python's answer as it passes to the enclave, and
-// hands it to the job once the proxy has closed it; nothing is decoded on
-// the proxy's goroutine. A job follow has already given up is not tapped.
-func (sh *fullShadow) tapFull(resp *http.Response, job *fullJob) {
+// hands it to the job once the proxy has closed it, with what the answer
+// says the cache holds stale (scope, read before the copy began); nothing
+// is decoded on the proxy's goroutine. A job follow has already given up
+// is not tapped.
+func (sh *fullShadow) tapFull(resp *http.Response, job *fullJob, scope evictScope) {
 	status, encoding := resp.StatusCode, resp.Header.Get("Content-Encoding")
 	rateLimit := [3]string{resp.Header.Get("RateLimit-Limit"), resp.Header.Get("RateLimit-Remaining"),
 		resp.Header.Get("RateLimit-Reset")}
@@ -624,7 +628,7 @@ func (sh *fullShadow) tapFull(resp *http.Response, job *fullJob) {
 	job.tap = &tap{rc: resp.Body, sh: sh, limit: maxShadowResponse, length: resp.ContentLength, onClose: func(t *tap) {
 		raw, complete, spent := t.bytes()
 		a := pyAnswer{status: status, encoding: encoding, body: raw, latency: time.Since(job.arrived),
-			rateLimit: rateLimit, windowReadAt: windowReadAt, creditRead: creditRead}
+			rateLimit: rateLimit, windowReadAt: windowReadAt, creditRead: creditRead, evict: scope}
 		switch {
 		case spent:
 			a.why, a.body = "budget", nil
@@ -1426,28 +1430,22 @@ func sortedCopy(s []string) []string {
 	return c
 }
 
-// evict drops what the cache holds for a key Python refused, 401, 402 or
-// 403 (by the status alone, its body read or not), or whose workspace it
-// paused (503, told by its message): the lookup hash the request named,
-// cached or not (read from the body leniently when the request did not
-// parse), and its workspace when the cache said which. A 402 whose body was
-// read and names the key's own lifetime limit (capRefusal) drops the key
-// alone, as the decide path's eviction does (decider.evict says why).
+// evict drops what the cache holds of a request Python refused (401, 402
+// or 403) or whose workspace it paused (its pause 503), as the answer says
+// (a.evict: evictionOf's one reading of the answer as Python sent it, which
+// the decide path evicts by too, whatever the shadow's copy held): the
+// lookup hash the request named, cached or not (read from the body
+// leniently when the request did not parse), alone, or with its workspace
+// when the cache said which.
 func (sh *fullShadow) evict(d Decided, a pyAnswer, body []byte) {
-	keyAlone := false
-	switch {
-	case a.status == http.StatusPaymentRequired:
-		keyAlone = a.why == "" && errorOf(a).kind == capRefusal
-	case a.status == http.StatusUnauthorized, a.status == http.StatusForbidden:
-	case a.status == http.StatusServiceUnavailable && a.why == "" && errorOf(a).message == pauseMessage:
-	default:
+	if a.evict == evictNone {
 		return
 	}
 	lookup := d.LookupHash
 	if lookup == "" {
 		lookup = lenientLookupHash(body)
 	}
-	if keyAlone {
+	if a.evict == evictKey {
 		if lookup != "" {
 			sh.cfg.Cache.EvictKey(lookup)
 			sh.evictions.Add(1)

@@ -2,6 +2,7 @@ package edge
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -1953,20 +1954,48 @@ func TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit(t *testing.T) {
 // TestACapRefusalEvictsTheKeyAlone: a capped key at its cap retries, the
 // decide path passes it (key_cap.near) and Python answers its 402 for the
 // key's own lifetime limit. With the decide path and its shadow both on, as
-// production runs them, each evicts the key alone: the cap is read from the
-// key's rows on every request, so the refusal says nothing stale of the
-// workspace, and a retrying key must not empty its workspace's other keys
-// and credit entry on every retry. Python's credit refusal of the same
-// request still evicts the key with its workspace, from both.
+// production runs them on one cache, each evicts the key alone: the cap is
+// read from the key's rows on every request, so the refusal says nothing
+// stale of the workspace, and a retrying key must not empty its workspace's
+// other keys and credit entry on every retry. Python's credit refusal of the
+// same request still evicts the key with its workspace, from both.
+//
+// The two read Python's answer once, from the answer as it came, so they
+// never evict differently: not when the shadow's copy of it was over its
+// byte budget (the key alone from both), and not for an answer the decide
+// path does not read (encoded, gzip or identity, or longer than
+// maxRefusalHead bytes: the key and its workspace from both, though the
+// shadow could decode or parse all of it). The bound is exact: a cap
+// refusal of maxRefusalHead bytes is read, one a byte longer is not, and
+// neither is a whole one followed by anything.
+//
+// The shadow's lookup is made to come before the decide path's eviction
+// (orderedShadowCache), so it holds the key's workspace and evicts it when
+// the answer says to; in production either may come first.
 func TestACapRefusalEvictsTheKeyAlone(t *testing.T) {
 	const limit = int64(10_000_000)
+	capped := errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")
+	var zipped bytes.Buffer
+	zw := gzip.NewWriter(&zipped)
+	_, _ = zw.Write(capped)
+	_ = zw.Close()
+	atBound := capBodyOf(t, maxRefusalHead)
 	for _, v := range []struct {
 		name     string
 		body     []byte
+		headers  []string
+		budget   bool // the shadow's byte budget holds the request and not a byte of the answer
 		keyAlone bool
 	}{
-		{"the key's cap", errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded"), true},
-		{"the workspace's credit", errorBody(http.StatusPaymentRequired, creditRefusal, "Insufficient credits"), false},
+		{"the key's cap", capped, nil, false, true},
+		{"the key's cap, the shadow's copy over its budget", capped, nil, true, true},
+		{"the key's cap at the bound", atBound, nil, false, true},
+		{"the key's cap a byte past the bound", capBodyOf(t, maxRefusalHead+1), nil, false, false},
+		{"the key's cap at the bound, then more", append(slices.Clone(atBound), 'x'), nil, false, false},
+		{"the key's cap, identity", capped, []string{"Content-Encoding", "identity"}, false, false},
+		{"the key's cap, gzip", zipped.Bytes(), []string{"Content-Encoding", "gzip"}, false, false},
+		{"the workspace's credit", errorBody(http.StatusPaymentRequired, creditRefusal, "Insufficient credits"),
+			nil, false, false},
 	} {
 		f := authorizeGoldens(t)
 		c := authorizeCaseNamed(t, "answer:app_categories_empty")
@@ -1974,23 +2003,41 @@ func TestACapRefusalEvictsTheKeyAlone(t *testing.T) {
 		c.Key.KeyBody = &body
 		h := newDecideEdgeWith(t, f, c, nil, &DecideShadowConfig{Decides: &fakeDecides{},
 			Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}}, SampleEvery: 1, ReadsPerSecond: 1e9})
+		allow, read := make(chan struct{}), make(chan struct{})
+		close(allow)
+		h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
+		if v.budget {
+			h.edge.full.budget = int64(len(c.body()))
+		}
 		mode := routingsnapshot.SoftCapsEnforce
 		h.policy.FastpathPilotSoftCaps = &mode
 		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
 			return []keycap.Row{capRow(0, limit, limit)}, nil
 		}}
 		seasonCaps(h)
-		answer := answerWith(http.StatusPaymentRequired, v.body)
-		h.python.respond.Store(&answer)
+		answer := answerWith(http.StatusPaymentRequired, v.body, v.headers...)
+		respond := func(w http.ResponseWriter) {
+			<-read
+			answer(w)
+		}
+		h.python.respond.Store(&respond)
 		rec := h.send(t, c)
+		encoding := ""
+		if len(v.headers) == 2 {
+			encoding = v.headers[1]
+		}
 		if rec.Code != http.StatusPaymentRequired || !bytes.Equal(rec.Body.Bytes(), v.body) ||
-			h.edge.DecideCounts().Passed[keycap.PassNear] != 1 {
-			t.Fatalf("%s: the enclave got %d %s, passed %v", v.name, rec.Code, rec.Body.Bytes(),
-				h.edge.DecideCounts().Passed)
+			rec.Header().Get("Content-Encoding") != encoding || h.edge.DecideCounts().Passed[keycap.PassNear] != 1 {
+			t.Fatalf("%s: the enclave got %d %q %s, passed %v", v.name, rec.Code, rec.Header().Get("Content-Encoding"),
+				rec.Body.Bytes(), h.edge.DecideCounts().Passed)
 		}
 		// The shadow evicts once Python's answer is compared, off the
 		// request's goroutine.
 		h.edge.WaitDecideShadow()
+		if unread := h.edge.DecideShadowCounts().Classes[ClassWouldAdmit+".402.unread"]; v.budget != (unread == 1) {
+			t.Errorf("%s: the shadow's copy over its budget %v, classes %v", v.name, v.budget,
+				h.edge.DecideShadowCounts().Classes)
+		}
 		h.cache.mu.Lock()
 		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
 			slices.Clone(h.cache.workspaces)

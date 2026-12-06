@@ -995,33 +995,59 @@ func codeName(c codes.Code) string {
 	return b.String()
 }
 
-// evict drops what the cache holds of a key Python refused (401, 402 or
-// 403) or whose workspace it paused (its pause 503) on a request the decide
-// path passed: the lookup hash the request named and its workspace. Python's
-// 402 for the key's own lifetime limit (capRefusal) drops the key alone
-// (EvictKey): the cap check reads the key's rows strongly on every request,
-// so that refusal says nothing stale of the workspace, and a capped key
-// retrying at its cap would otherwise drop its workspace's other keys and
-// credit entry on every retry. Every other 402, a credit refusal or one whose
-// type is not read, drops both. A 402 or a 503 is told apart by its type or
-// message (refusalHead), read from at most its first maxRefusalHead bytes,
-// which are then given back to the body the proxy passes on.
-func (dp *decider) evict(resp *http.Response, p decidePassed) {
-	keyAlone := false
+// evictScope is what Python's answer to a forwarded request says the
+// cache holds stale (evictionOf): nothing, the key alone, or the key and
+// its workspace.
+type evictScope uint8
+
+const (
+	evictNone evictScope = iota
+	evictKey
+	evictAll
+)
+
+// evictionOf is what Python's answer says the cache holds stale: a 401 or a
+// 403 the key and its workspace, by the status alone; a 402 the key alone
+// when it is Python's refusal for the key's own lifetime limit
+// (capRefusal), and the key and its workspace for any other (a credit
+// refusal, or one whose type is not read); a 503 the key and its workspace
+// when it is Python's pause, nothing otherwise; any other status nothing.
+// The cap check reads the key's rows strongly on every request, so the cap
+// refusal says nothing stale of the workspace, and a capped key retrying at
+// its cap would otherwise drop its workspace's other keys and credit entry
+// on every retry.
+//
+// It is read once per answer, from the answer as Python sent it, before
+// either copy of it is taken, and both the decide path (decider.evict) and
+// the decide shadow (fullShadow.evict) evict by it: they share one cache,
+// so neither may read the same answer differently from the other (by what
+// the shadow's copy held, its encoding, or its length).
+func evictionOf(resp *http.Response) evictScope {
 	switch resp.StatusCode {
 	case http.StatusUnauthorized, http.StatusForbidden:
+		return evictAll
 	case http.StatusPaymentRequired:
-		refusal, read := refusalHead(resp)
-		keyAlone = read && refusal.kind == capRefusal
-	case http.StatusServiceUnavailable:
-		if refusal, read := refusalHead(resp); !read || refusal.message != pauseMessage {
-			return
+		if refusal, read := refusalHead(resp); read && refusal.kind == capRefusal {
+			return evictKey
 		}
-	default:
+		return evictAll
+	case http.StatusServiceUnavailable:
+		if refusal, read := refusalHead(resp); read && refusal.message == pauseMessage {
+			return evictAll
+		}
+	}
+	return evictNone
+}
+
+// evict drops what the cache holds of a request the decide path passed, as
+// Python's answer to it says (evictionOf): the lookup hash the request
+// named, alone (EvictKey) or with its workspace.
+func (dp *decider) evict(scope evictScope, p decidePassed) {
+	if scope == evictNone {
 		return
 	}
 	dp.resolveBeforeEvict(p)
-	if keyAlone {
+	if scope == evictKey {
 		if p.lookupHash != "" {
 			dp.cfg.Cache.EvictKey(p.lookupHash)
 		}
@@ -1035,28 +1061,46 @@ func (dp *decider) evict(resp *http.Response, p decidePassed) {
 	}
 }
 
-// maxRefusalHead bounds what refusalHead reads of an answer's body.
+// maxRefusalHead bounds what refusalHead reads of an answer's body: a body
+// longer than this is not read.
 const maxRefusalHead = 4 << 10
 
-// refusalHead is the refusal an error answer names (errorOf), read from at
-// most its first maxRefusalHead bytes, which are given back to the body the
-// proxy passes on. read is false for a body it did not read: none, an
-// encoded one, or a read that failed. A refusal whose members come after the
-// bytes read does not parse, and names no type or message.
+// refusalHead is the refusal an error answer names (errorOf), from a body
+// of at most maxRefusalHead bytes. read is false for a body it did not
+// read: none, an encoded one, a longer one, or a read that failed. What it
+// read is given back to the body the proxy passes on, and so is how the
+// body ended: a body that ended within the bound is passed as the bytes
+// read, and a read that failed fails again after them, whatever the body
+// would answer to a second read, so a body cut short is never passed on as
+// a whole one.
 func refusalHead(resp *http.Response) (refusal refusalOf, read bool) {
 	if resp.Body == nil || resp.Header.Get("Content-Encoding") != "" {
 		return refusalOf{}, false
 	}
-	head, err := io.ReadAll(io.LimitReader(resp.Body, maxRefusalHead))
+	head, err := io.ReadAll(io.LimitReader(resp.Body, maxRefusalHead+1))
+	var rest io.Reader
+	switch {
+	case err != nil:
+		rest = io.MultiReader(bytes.NewReader(head), failedRead{err})
+	case len(head) > maxRefusalHead:
+		rest = io.MultiReader(bytes.NewReader(head), resp.Body)
+	default:
+		rest = bytes.NewReader(head)
+	}
 	resp.Body = struct {
 		io.Reader
 		io.Closer
-	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
-	if err != nil {
+	}{rest, resp.Body}
+	if err != nil || len(head) > maxRefusalHead {
 		return refusalOf{}, false
 	}
 	return errorOf(pyAnswer{status: resp.StatusCode, body: head}), true
 }
+
+// failedRead is a read that failed, given back: every Read is its error.
+type failedRead struct{ err error }
+
+func (f failedRead) Read([]byte) (int, error) { return 0, f.err }
 
 // DecideCounts are the decide path's counts since the edge started: the
 // requests it answered (of which read back, the 200 after a read-back), the

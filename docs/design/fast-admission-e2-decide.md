@@ -69,11 +69,15 @@ The flow, per request, in this order:
    last minute, 15 s maximum age, a cold miss passes, and a Python 401, 402
    or 403 (or a pause 503) for a cached lookup hash evicts the key and its
    workspace. A 402 that names the key's own lifetime limit
-   (`key_limit_exceeded`, read from the body's first 4 KiB) evicts the key
-   alone: the cap check reads the key's rows strongly on every request, so
-   the refusal says nothing stale of the workspace, and a capped key retrying
-   at its cap would otherwise drop its workspace's other keys and credit
-   entry on every retry. No per-key publisher and no new signing key.
+   (`key_limit_exceeded`, read from an unencoded body of at most 4 KiB; a
+   longer or encoded body is not read) evicts the key alone: the cap check
+   reads the key's rows strongly on every request, so the refusal says
+   nothing stale of the workspace, and a capped key retrying at its cap
+   would otherwise drop its workspace's other keys and credit entry on every
+   retry. Which eviction an answer calls for is read once, from the answer
+   as Python sent it, and the decide path and the decide shadow (which
+   share the cache) both evict by that one reading. No per-key publisher
+   and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds
@@ -1935,8 +1939,11 @@ or not its body was read through (a 4xx unread is
 status alone), or a pause 503, evicts the lookup hash the request named,
 whether the cache held it or not (read leniently from a body the strict
 parse passed), and the key's workspace when the cache said which; a 402
-whose body was read and says `key_limit_exceeded` evicts the lookup hash
-alone, as the decide path does (decision 2). Each
+that says `key_limit_exceeded` evicts the lookup hash alone. The shadow
+does not judge the answer from its own copy: it evicts by the one reading
+of the answer as Python sent it that the decide path evicts by (decision
+2), whatever its copy held, so the two never evict differently from the
+cache they share. Each
 `would_admit_python_refused` raises an alert line of kind
 `edge_would_admit_python_refused` (the service's `<3>` JSON line, label
 `fastpath_alert`; its alert policy is I1's or G12's). An INFO line per
