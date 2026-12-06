@@ -322,7 +322,35 @@ locals {
   # Off switch: pin 98a89d9e2 again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 98a89d9e2's notes above.
-  fastpath_release        = "e76361dbddd0c011f0be5950b85c8c35b829c7fe"
+  # 4ba94a935: main after #3228. Its fastpath/ changes since e76361dbd:
+  #   - #3228: a key's python_admission_only field. True reads as key_limit
+  #     at the cap's place in the fact order: no Cap, no Windows, no
+  #     StrictLimitless, so no soft caps mode reads or answers the key and
+  #     Python admits it alone. Any non-bool value is key_shape; absent or
+  #     false reads as today. The control plane sets it on every chat key
+  #     from #3228's deploy on (2026-12-06). Live once a node runs it,
+  #     whatever the switches; under soft caps shadow it changes no answer,
+  #     since shadow answers no capped key.
+  #   - #3232: a 402 or 503 with no declared length is settled as not read
+  #     in the read that takes it past the refusal bound, and an answer's
+  #     scope ends before its body closes. Live once a node runs it.
+  #   - #3239: after a decide answer is written, one
+  #     gateway.provider_choice log line of the request's provider choices
+  #     (catalog names only; anything else is "unrecorded"). Logging only.
+  #   - test vectors (#3237's routes, the price refreshes, #3228's cases).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced: under shadow both pass every capped key
+  # to Python. Have it on both nodes before soft caps enforce (#3221): on
+  # e76361dbd a chat key reads as a Cap, which enforce would answer, and
+  # tests/test_fastpath_python_admission_only.py fails enforce while the
+  # pinned release's ParseKey does not read the field.
+  # Off switch: pin e76361dbd again, one node at a time, while soft caps
+  # are not enforce. It reads every policy member the control plane
+  # publishes today, so no switch moves first; going further back follows
+  # e76361dbd's notes above.
+  fastpath_release        = "4ba94a935235bbeb93d7691a8680c17cde3d1ac2"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -340,6 +368,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "4ba94a935235bbeb93d7691a8680c17cde3d1ac2" = {
+      fastpath   = "c74a8f696bf6fca5678425fbfd1cb0236b466e2d1514b2b7513a9fe9749f2d27"
+      sha256sums = "2c5769fb57d2bf845ca46d2106537cc7ce3bf64c84a5900f9c17adab17404b8a"
+    }
     "e76361dbddd0c011f0be5950b85c8c35b829c7fe" = {
       fastpath   = "44557797bfb7c078597a90149e95e783c351237b7280116d6e8300f727c467ce"
       sha256sums = "e9881ddbece7de59a985461ce151f3a7e2a62064a5a783fcdc5512757896a25c"
