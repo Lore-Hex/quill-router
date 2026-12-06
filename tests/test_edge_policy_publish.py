@@ -27,6 +27,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
+from tests.test_fastpath_p1 import _source_at
 from trusted_router.config import Settings
 from trusted_router.detached_jws import JWSError, TrustedKey, b64encode
 from trusted_router.edge_policy import (
@@ -1224,18 +1225,52 @@ def test_the_golden_files_ignore_the_soft_caps_environment(monkeypatch: pytest.M
 def test_rollout_renders_soft_caps_as_a_literal_enforce() -> None:
     """Enforce, a literal (docs/design/fast-admission-e2-soft-caps.md section
     8 step 5, docs/runbooks/fastpath-edge-decide.md section 8), on the
-    operator's decision to take section 6's gate before its counts. Over
-    2026-12-04T00:00Z to 2026-12-06T03:40Z the shadow showed 1,103
-    soft_cap_admits (the gate asks 20,000), zero
-    soft_cap_would_admit_python_refused, zero soft_cap_race and zero
-    soft_cap_race_unconfirmed, zero soft_cap_near_python_refused across zero
-    keys (the gate asks 100 across 10), soft_cap_unread 0 of 1,103 reads,
-    every read under 50 ms (1,060 under 10 ms), and one differ in 1,110
-    compared, on the candidate list, which the capped key does not cause
-    (section 6 records it). Off is the way back (section 9)."""
+    operator's decision to take section 6's gate before its counts. The
+    shadow's admits were well below the bar, with no would-admit refused,
+    race, unconfirmed race or unread read, every read under 50 ms, and no
+    near-cap refusal of Python's seen at all; its one differ, on the
+    candidate list, the capped key does not cause (section 6 records the
+    outcome). Off is the way back (section 9)."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
         '"TR_FASTPATH_PILOT_SOFT_CAPS=enforce"']
+
+
+# The edge release pinned before #3109 (infra/fastpath.tf: main after #2904),
+# the one a pin-back would return to: it predates the soft caps member.
+RELEASE_BEFORE_SOFT_CAPS = "ddde9504f147db9d83402f9fb1cbb8d3820186a9"
+
+# What an edge release needs for TR_FASTPATH_PILOT_SOFT_CAPS other than off:
+# the policy member parsed (a release without it refuses a policy that
+# carries it and passes every request as cache.policy), the cap reader wired
+# into the decide path (without it every capped key passes key_cap.unread),
+# and the decide line's caps map, which the key_cap.unread alert counts.
+SOFT_CAPS_SOURCE = {
+    "fastpath/internal/routingsnapshot/edgepolicy.go": r'json:"fastpath_pilot_soft_caps,omitempty"',
+    "fastpath/internal/service/service.go": r"(?m)^\s*decide\.Caps = s$",
+    "fastpath/internal/edge/decide_path.go": r'caps=%s"',
+}
+
+
+def _soft_caps_missing(commit: str) -> list[str]:
+    return [path for path, pattern in SOFT_CAPS_SOURCE.items() if not re.search(pattern, _source_at(commit, path))]
+
+
+def test_the_pinned_edge_release_reads_the_soft_caps_the_rollout_sets() -> None:
+    """While rollout.sh sets soft caps to anything but off, the edge release
+    infra/fastpath.tf pins on every node has all of SOFT_CAPS_SOURCE, so a
+    pin-back to a release from before #3109 with the setting left on fails
+    here (docs/design/fast-admission-e2-soft-caps.md section 9: the setting
+    goes to off first). The release pinned before #3109 lacks all of it,
+    which shows the check can fail."""
+    assert _soft_caps_missing(RELEASE_BEFORE_SOFT_CAPS) == list(SOFT_CAPS_SOURCE)
+    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
+    (mode,) = re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"', rollout)
+    if mode == "off":
+        return
+    pinned = re.search(r'fastpath_release\s*=\s*"([0-9a-f]{40})"', (ROOT / "infra" / "fastpath.tf").read_text())
+    assert pinned
+    assert _soft_caps_missing(pinned.group(1)) == [], (mode, pinned.group(1))
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])

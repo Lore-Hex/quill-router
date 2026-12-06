@@ -102,10 +102,25 @@ def test_spend_controls_docs_say_the_lifetime_limit_can_be_passed_by_requests_in
     hold on the key, so the lifetime limit is not exact. The guide says so,
     and says what section 4.5 bounds it by: the unspent limit once for each
     server admitting the key's requests, more for a request past the five
-    minute pending window or booked late, and strict keys untouched."""
+    minute pending window or booked late, actual usage above an estimate as
+    on any key, and strict keys untouched by requests in flight. Strict mode
+    is described as counting against the lifetime limit as well as the
+    windows, on the guide, the landing page, /docs (which links the
+    paragraph) and the llms text."""
     text = " ".join(BeautifulSoup(client.get("/docs/spend-controls").text, "html.parser").get_text(" ").split())
     assert "A key's lifetime limit can be exceeded briefly by requests in flight." in text
     assert "by at most what is unspent under it, once for each server that admits the key's requests" in text
-    assert "A request that runs longer than five minutes, or whose charge is recorded late after an outage" in text
+    assert ("A request that runs longer than five minutes, or whose charge is recorded late (for example after an "
+            "outage or an abandoned stream), can add to that, and so can actual usage above a request's estimate") in text
     assert "refused with 402 until the limit is raised" in text
-    assert "This does not apply to a key created with budget_strict" in text
+    assert "Requests in flight do not take a key created with budget_strict past its limit" in text
+    strict = "outstanding reservations atomically against the key's lifetime, daily, weekly and monthly limits"
+    assert f"Strict mode counts {strict}" in text
+    docs = BeautifulSoup(client.get("/docs").text, "html.parser")
+    assert strict in " ".join(docs.get_text(" ").split())
+    assert docs.find("a", href="/docs/spend-controls#lifetime-limit-in-flight")
+    landing = " ".join(BeautifulSoup(client.get("/spend-controls").text, "html.parser").get_text(" ").split())
+    assert "against the key's lifetime, daily, weekly and monthly limits" in landing
+    llms = client.get("/docs/llms-full.txt").text
+    assert "to count outstanding reservations atomically against its lifetime, daily, weekly and monthly limits" in llms
+    assert "/docs/spend-controls#lifetime-limit-in-flight" in llms

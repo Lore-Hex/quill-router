@@ -567,31 +567,29 @@ of the capped traffic `enforce` will leave to Python.
 
 **Taken before its counts (the operator).** The setting moved to `enforce`
 with #3221, on the operator's decision, before the counts above were met.
-Over 2026-12-04T00:00Z to 2026-12-06T03:40Z, `fastpathwatch edge` read:
+By then `fastpathwatch edge` had read:
 
-- 1,103 `soft_cap_admits`, of the 20,000 asked, with zero
-  `soft_cap_would_admit_python_refused`, zero `soft_cap_race` and zero
+- `soft_cap_admits` well below the 20,000 asked, with no
+  `soft_cap_would_admit_python_refused`, no `soft_cap_race` and no
   `soft_cap_race_unconfirmed`;
-- zero `soft_cap_near_python_refused`, across zero keys, of the 100 across
-  10 asked. No capped key the shadow checked came within ten holds of its
-  cap, so the zero would-admits were never put to a cap refusal: the count
-  gate's second condition, the one that gives the first its meaning, is the
-  one least met;
-- `soft_cap_unread` 0 of 1,103 reads, 1,060 of them under 10 ms and the
-  other 43 under 50 ms;
+- no `soft_cap_near_python_refused`, on any key. No capped key the shadow
+  checked came within ten holds of its cap, so no check was put to a cap
+  refusal of Python's: the count gate's second condition, the one that
+  gives the first its meaning, is the one least met;
+- no `soft_cap_unread`, and every read under 50 ms;
 - every check admitted, so no `key_cap.rows`, `key_cap.config_drift` or
   `key_cap.overflow` was counted;
-- one `differ` among 1,110 `soft_cap_compared`, on `candidates` and
+- one `differ` among the `soft_cap_compared`, on `candidates` and
   `candidate_prices`: the provider list, and its prices, the routing
   snapshot gave the request's model. The capped key does not cause it. The
   I1 shadow, which reads no key facts, counted a `candidates` differ on the
-  same node 24 ms before it; it came while two routing snapshots were live
-  across the fleet (2026-12-05, 09:01Z to 09:32Z); and the decide shadow's
-  other `candidates` differs in the span were all on keys the soft caps do
-  not cover.
+  same node just before it; it came while two routing snapshots were live
+  across the fleet; and the decide shadow's other `candidates` differs over
+  the same period were all on keys the soft caps do not cover.
 
 The way back (§9) is unchanged, and the two items §11 item 7 held for
-`enforce` came with it.
+`enforce` came with it. So did strict keys for the chat page's members
+(§10), whose limit is an allowance the soft caps' overshoot would break.
 
 **What the gate cannot see.** Under `shadow` Python holds every request, so
 the rows carry everything in flight and no request goes unseen. The gate
@@ -674,7 +672,15 @@ e2-decide §9's levers.
 ## 10. What stays on Python
 
 - **Strict keys with a cap**, and a cap or windows the edge does not read
-  exactly: `key.key_cap`, as before.
+  exactly: `key.key_cap`, as before. The chat page's keys for workspace
+  members are strict for this reason (#3221). Their limit is the member's
+  allowance of $5 in any 24 hours, and a member who reissues has the old
+  key frozen at what its rows show and gets the rest of the allowance on a
+  new key. The rows show no request the edge answered and has not settled,
+  so on a soft-capped key each reissue would hand out again what those
+  requests will spend (`chat_browser_key._issue_member_key`, fact 0).
+  Owners' and admins' chat keys stay soft-capped: they can create keys
+  anyway, and the limit only bounds a leaked one.
 - **Every request near the cap**, every one whose rows are in doubt, and
   every one a node cannot fit beside its own recent answers or cannot count:
   the `key_cap.*` passes.
@@ -696,7 +702,9 @@ e2-decide §9's levers.
    (§4.5). One window for every request is the choice here. A longer window
    for streams alone would close most of that gap at the cost of passing
    more of a streaming key's traffic; it is left for the operator to decide
-   before `enforce` on a key population that streams.
+   before `enforce` on a key population that streams. **Kept for
+   `enforce` (#3221):** the operator kept the one five-minute window for
+   every request, streams included.
 3. **After a restart a node passes every capped key for five minutes**
    (`key_cap.untracked`), and so does a deploy of the edge, node by node.
    The pass mix shows it.

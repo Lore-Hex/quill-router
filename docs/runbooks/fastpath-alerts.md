@@ -304,11 +304,21 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   check the edge's service account still reads `tr_key_limit` and that its
   columns are still the ones `store.ReadKeyCap` reads.
 
-If it persists, set `TR_FASTPATH_PILOT_SOFT_CAPS` to `off` (or `shadow`) in
+If it persists, set `TR_FASTPATH_PILOT_SOFT_CAPS` to `off` in
 `scripts/deploy/rollout.sh` and deploy the control plane: within the
 policy's 60 s life the edge passes every capped key as `key.key_cap` before
-any read, which stops the counts and the page (`fastpath-edge-decide.md`,
-the way back).
+any read, on the decide path and its shadow alike, so no node reads a cap.
+That stops the reads, the counts and the page (`fastpath-edge-decide.md`,
+the way back). `off` is also the setting to deploy, and wait out, before
+any node is pinned back to an edge release from before #3109.
+
+`shadow` does not stop the reads. It stops the decide path answering capped
+keys and reading their rows, so the decide line's `caps` map counts nothing
+and the page clears. But the decide shadow (`fastpath-edge-decide-shadow`,
+on in `infra/fastpath.tf`) still reads every capped key's rows
+(`store.ReadKeyCap`) to compare, so a read that is failing or loading
+Spanner goes on; and the control plane still publishes the member, which a
+release from before #3109 refuses.
 
 ## Subscription lag
 

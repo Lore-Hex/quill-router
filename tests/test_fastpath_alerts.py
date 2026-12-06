@@ -118,9 +118,15 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # The policies point at the runbook, and the service's comment names it:
-    # the five policies and key_cap.unread sustained's.
-    assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 7
+    # The file's header comment and every policy's documentation point at
+    # the runbook (the per-kind policy, the four others and key_cap.unread
+    # sustained's: six policies, seven mentions), and the service's comment
+    # names it.
+    policies_tf = POLICIES.read_text(encoding="utf-8")
+    policies = re.findall(r'^resource "google_monitoring_alert_policy" "\w+" \{$', policies_tf, re.M)
+    assert len(policies) == 6
+    assert policies_tf.startswith("#") and "docs/runbooks/fastpath-alerts.md" in policies_tf.split("\nresource ", 1)[0]
+    assert policies_tf.count("docs/runbooks/fastpath-alerts.md") == 1 + len(policies) == 7
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -371,5 +377,12 @@ def test_the_cap_unread_policy_pages_on_minutes_that_persist_not_on_one_read() -
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "**TR Fast path: key_cap.unread sustained**" in runbook and "## Capped keys passed unread" in runbook
     assert "`logging.googleapis.com/user/fastpath_edge_cap_unread`" in runbook
+    # The runbook's command reads the very lines the metric counts: its
+    # filter is the metric's, with the project the local names.
+    section = runbook[runbook.index("## Capped keys passed unread"):]
+    (read,) = re.findall(r"^gcloud logging read '([^']*)' \\$", section[:section.index("\n## ", 3)], re.M)
+    project = re.search(r'^\s+gcp_project_id\s+= "([a-z0-9-]+)"$', _read("infra", "variables.tf"), re.M)
+    assert project
+    assert read == " AND ".join(_cap_unread_filter()).replace("${local.gcp_project_id}", project.group(1))
     design = _read("docs", "design", "fast-admission-e2-soft-caps.md")
     assert "`TR Fast path: key_cap.unread sustained`" in design

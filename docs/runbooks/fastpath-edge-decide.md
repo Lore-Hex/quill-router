@@ -870,11 +870,12 @@ The gate cannot see the overshoot: under `shadow` Python holds every
 request. Its admit count is also more than `enforce` will answer, which
 passes `key_cap.busy` and `key_cap.untracked` besides.
 
-The gate was taken before its counts, on the operator's decision: over
-2026-12-04T00:00Z to 2026-12-06T03:40Z, 1,103 `soft_cap_admits` with no
-would-admit, race or unconfirmed race, but no `soft_cap_near_python_refused`
-at all, so the zero would-admits were never put to a cap refusal (the
-design's §6 has every figure and the one `differ`, explained). Under
+The gate was taken before its counts, on the operator's decision:
+`soft_cap_admits` well below the bar, with no would-admit refused, race or
+unconfirmed race, but no `soft_cap_near_python_refused` at all, so no check
+was put to a cap refusal of Python's (the design's §6 has the outcome and
+the one `differ`, explained). The chat page's member keys became strict
+with it, so the edge never answers them (the design's §10). Under
 `enforce`, the pass mix's `key_cap.*` reasons show how much capped traffic
 is left to Python, and the policy above watches the reads.
 
@@ -908,8 +909,9 @@ untouched, and what the edge admitted settles through Python as before.
    **Capped keys only**, every workspace: `fastpath_pilot_soft_caps` back to
    `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
    every capped key `key.key_cap` within the policy's 60 s life, before any
-   read (§8). `shadow` stops the answers too and keeps the comparison, but
-   it still publishes the member, so it does not do for the pin back below.
+   read (§8). `shadow` stops the answers too and keeps the comparison, whose
+   decide shadow still reads every capped key's rows, and it still publishes
+   the member, so it does not do for the pin back below.
    What it already answered settles through Python as before.
    Do this first, and wait out the 60 s, before pinning any node back to a
    release from before #3109 (`ddde9504f`): such a release refuses a policy
