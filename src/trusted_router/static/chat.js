@@ -2356,11 +2356,7 @@
             // catalog also lists embedding, image, video and decision
             // models; picking one only earned a refusal.
             if (m.supports_chat === false) return false;
-            if (
-                q &&
-                !m.id.toLowerCase().includes(q) &&
-                !(m.name || "").toLowerCase().includes(q)
-            ) {
+            if (q && !window.TRModelSearch.matchesModel(m, q)) {
                 return false;
             }
             const caps = m.capabilities || [];
@@ -2395,9 +2391,7 @@
         const queryMatched = MODELS.filter((m) => {
             if (m.internal_only) return false;
             if (!q) return true;
-            const idMatch = m.id.toLowerCase().includes(q);
-            const nameMatch = (m.name || "").toLowerCase().includes(q);
-            return idMatch || nameMatch;
+            return window.TRModelSearch.matchesModel(m, q);
         });
         const counts = {
             cheap: queryMatched.length,

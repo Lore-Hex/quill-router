@@ -25,6 +25,14 @@ MODEL_LISTING_ALIASES = {
 }
 
 
+def model_search_aliases(model_id: str, name: str) -> str:
+    """Discovery vocabulary for explicitly named variants, independent of serving provider."""
+    identity = f"{model_id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
+    if "abliterate" in identity or "uncensored" in identity:
+        return "abliterated uncensored AI models"
+    return ""
+
+
 def canonical_listing_id(model_id: str, models: Mapping[str, object]) -> str:
     target = MODEL_LISTING_ALIASES.get(model_id, model_id)
     return target if target in models else model_id

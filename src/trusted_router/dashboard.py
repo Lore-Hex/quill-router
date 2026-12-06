@@ -79,7 +79,7 @@ from trusted_router.catalog import (
     published_context_length,
     serves_bare_chat,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_search_aliases
 from trusted_router.catalog_data import AUTHORS_NAMING_NO_MAKER, maker_provider_slug
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.competitor_comparisons import (
@@ -5424,7 +5424,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         site_domain=settings.trusted_domain,
     )
     title = f"{seo_name} API, Pricing and Providers | TrustedRouter"
-    description = _model_detail_description(seo_name)
+    search_aliases = model_search_aliases(model.id, model.name)
+    snippet_name = seo_name
+    if search_aliases and "uncensored" not in seo_name.casefold():
+        snippet_name = f"{seo_name} (uncensored)"
+    description = _model_detail_description(snippet_name)
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -5461,6 +5465,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             hero_pitch=hero_pitch,
             description=description,
             model=model_view,
+            model_search_aliases=search_aliases,
             page=_model_page(settings, model, model_view, route_evidence, offer),
             route_evidence=route_evidence,
             related_comparisons=related_comparisons,
@@ -6626,6 +6631,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
                 publisher.name or "",
                 model.provider,
                 provider.name,
+                model_search_aliases(model.id, model.name),
                 *provider_search_terms,
             )
         ).casefold(),
