@@ -484,6 +484,233 @@ def test_all_gap_registrations_match_collected_items_for_every_backend(tmp_path)
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_xdist_loadgroup_with_conformance_path_xfails_known_gap(tmp_path):
+    import sys
+
+    from tests.conformance.conftest import _BACKEND_KNOWN_GAPS
+
+    # Drop outer xdist state and server-backed backend settings so this runs
+    # deterministically even inside a CI `-n 4 --dist loadgroup` worker.
+    stripped = {
+        "TR_CONFORMANCE_POSTGRES_DSN",
+        "TR_POSTGRES_IAM_AUTH",
+        "TR_POSTGRES_IAM_REGION",
+        "TR_CONFORMANCE_SPANNER_PG_DSN",
+        "TR_CONFORMANCE_EMULATOR_SCHEMA",
+        "SPANNER_EMULATOR_HOST",
+        "PYTEST_ADDOPTS",
+        "PYTEST_CURRENT_TEST",
+        "TR_TESTMAP_OUT",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in stripped and not key.startswith("PYTEST_XDIST_")
+    }
+    # Pick a test registered as a known gap on BOTH spanner-emulator (whose
+    # parameter carries an xdist_group mark, reproducing the loadgroup rewrite
+    # at collection) and spanner-fake (in-process, so its strict xfail is
+    # observable offline).
+    shared_ids = {
+        test_id.removesuffix("[backend=spanner-fake]")
+        for fixture, test_id in _BACKEND_KNOWN_GAPS["spanner-fake"]
+        if test_id.endswith("[backend=spanner-fake]")
+        and (
+            fixture,
+            test_id.removesuffix("[backend=spanner-fake]") + "[backend=spanner-emulator]",
+        ) in _BACKEND_KNOWN_GAPS["spanner-emulator"]
+    }
+    assert shared_ids, (
+        "Expected at least one gap registered for both spanner-fake and spanner-emulator"
+    )
+    base_id = min(shared_ids)
+    gap_id = f"{base_id}[backend=spanner-fake]"
+    target = f"tests/conformance/{base_id}"
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and test nodeid
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            "-rx",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "xdist",
+            # One worker is enough: every worker rewrites its node ids.
+            "-n",
+            "1",
+            "--dist",
+            "loadgroup",
+            f"--basetemp={tmp_path / 'basetemp'}",
+            target,
+        ],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert f"XFAIL tests/conformance/{gap_id}" in output, output
+
+
+def test_gap_test_id_uses_the_id_recorded_at_collection():
+    from types import SimpleNamespace
+
+    from tests.conformance import conftest
+
+    emulator_gaps = conftest._BACKEND_KNOWN_GAPS["spanner-emulator"]
+    assert emulator_gaps, "Expected at least one registered gap for spanner-emulator"
+    fixture, registered_id = min(emulator_gaps, key=lambda key: key[1])
+    reason = emulator_gaps[(fixture, registered_id)]
+    parent_rel_nodeid, item_name = registered_id.rsplit("::", 1)
+    assert item_name.endswith("]"), item_name
+    parent_nodeid = f"tests/conformance/{parent_rel_nodeid}"
+    originalname = item_name.split("[", 1)[0]
+    base_nodeid = f"{parent_nodeid}::{item_name}"
+    emulator_marks = [pytest.mark.xdist_group("conformance-spanner-emulator").mark]
+    extra_marks = [pytest.mark.xdist_group("extra]").mark]
+
+    def make_item(
+        nodeid,
+        recorded,
+        *,
+        name=item_name,
+        parent_id=parent_nodeid,
+        marks_list=emulator_marks,
+        params=None,
+        with_stash=True,
+    ):
+        attrs = {
+            "callspec": SimpleNamespace(
+                params={fixture: "spanner-emulator"} if params is None else params
+            ),
+            "nodeid": nodeid,
+            "originalname": originalname,
+            "add_marker": recorded.append,
+            "iter_markers": lambda marker_name=None: (
+                m for m in marks_list if marker_name is None or m.name == marker_name
+            ),
+        }
+        if parent_id is not None:
+            attrs["parent"] = SimpleNamespace(nodeid=parent_id)
+        if name is not None:
+            attrs["name"] = name
+        if with_stash:
+            attrs["stash"] = pytest.Stash()
+        item = SimpleNamespace(**attrs)
+        if with_stash:
+            # Dispatch the conftest's collection hook when present, matching pytest.
+            hook = getattr(conftest, "pytest_itemcollected", None)
+            if hook is not None:
+                hook(item)
+        return item
+
+    # a. Recorded registered id, then rewritten by xdist under --dist loadgroup.
+    rewritten_marks = []
+    rewritten = make_item(base_nodeid, rewritten_marks)
+    rewritten.nodeid = f"{base_nodeid}@conformance-spanner-emulator"
+    assert conftest.gap_test_id(rewritten) == registered_id
+    conftest.pytest_collection_modifyitems([rewritten])
+    assert len(rewritten_marks) == 1
+    assert rewritten_marks[0].name == "xfail"
+    assert rewritten_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # b. Recorded registered id, not rewritten.
+    plain_marks = []
+    plain = make_item(base_nodeid, plain_marks)
+    assert conftest.gap_test_id(plain) == registered_id
+    conftest.pytest_collection_modifyitems([plain])
+    assert len(plain_marks) == 1
+    assert plain_marks[0].name == "xfail"
+    assert plain_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # c. Collision: real parameter id ends with the xdist_group mark text (not rewritten).
+    collision_name = f"{item_name}@extra]"
+    collision_id = f"{registered_id}@extra]"
+    collision_nodeid = f"{base_nodeid}@extra]"
+    collision_marks = []
+    collision = make_item(
+        collision_nodeid,
+        collision_marks,
+        name=collision_name,
+        marks_list=extra_marks,
+    )
+    assert conftest.gap_test_id(collision) == collision_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([collision])
+    assert not collision_marks
+
+    # d. Same collision item after xdist appends its group suffix to nodeid.
+    rewritten_collision_marks = []
+    rewritten_collision = make_item(
+        collision_nodeid,
+        rewritten_collision_marks,
+        name=collision_name,
+        marks_list=extra_marks,
+    )
+    rewritten_collision.nodeid = f"{collision_nodeid}@extra]"
+    assert conftest.gap_test_id(rewritten_collision) == collision_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant") as refused_collision:
+        conftest.pytest_collection_modifyitems([rewritten_collision])
+    assert not rewritten_collision_marks
+
+    # e. Explicit unregistered nodeid whose parent/name reconstruct to the registered id.
+    extra_param_name = f"{item_name[:-1]}-mode=extra]"
+    extra_param_id = f"{parent_rel_nodeid}::{extra_param_name}"
+    extra_param_nodeid = f"{parent_nodeid}::{extra_param_name}"
+    explicit_unregistered_marks = []
+    explicit_unregistered = make_item(
+        extra_param_nodeid,
+        explicit_unregistered_marks,
+        name=item_name,
+        parent_id=parent_nodeid,
+        params={fixture: "spanner-emulator", "mode": "extra"},
+    )
+    assert f"{explicit_unregistered.parent.nodeid}::{explicit_unregistered.name}" == base_nodeid
+    assert conftest.gap_test_id(explicit_unregistered) == extra_param_id
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([explicit_unregistered])
+    assert not explicit_unregistered_marks
+
+    # f. Converse: explicit registered nodeid while parent/name say something else.
+    explicit_registered_marks = []
+    explicit_registered = make_item(
+        base_nodeid,
+        explicit_registered_marks,
+        name="other_name",
+        parent_id="tests/conformance/other_module.py",
+    )
+    assert f"{explicit_registered.parent.nodeid}::{explicit_registered.name}" != base_nodeid
+    assert conftest.gap_test_id(explicit_registered) == registered_id
+    conftest.pytest_collection_modifyitems([explicit_registered])
+    assert len(explicit_registered_marks) == 1
+    assert explicit_registered_marks[0].name == "xfail"
+    assert explicit_registered_marks[0].kwargs == {"strict": True, "reason": reason}
+
+    # g. Bare double with no stash gets no suffix stripping and is refused.
+    bare_marks = []
+    bare = make_item(
+        f"{base_nodeid}@conformance-spanner-emulator",
+        bare_marks,
+        name=None,
+        parent_id=None,
+        with_stash=False,
+    )
+    assert not hasattr(bare, "stash")
+    assert conftest.gap_test_id(bare) == f"{registered_id}@conformance-spanner-emulator"
+    with pytest.raises(AssertionError, match="Unregistered gap variant"):
+        conftest.pytest_collection_modifyitems([bare])
+    assert not bare_marks
+
+    # A refusal names the id as collected, the one a registration is keyed on,
+    # not the id xdist rewrote (checked last, so every case above is reached).
+    assert f"Unregistered gap variant: {collision_nodeid}" in str(refused_collision.value)
+    assert rewritten_collision.nodeid not in str(refused_collision.value)
+
+
 @pytest.mark.parametrize("escape", ["renamed-helper", "eval", "printf-eval", "sourced-file"])
 def test_sink_discovery_rejects_review_round_three_escapes(tmp_path, monkeypatch, escape):
     scripts = tmp_path / "scripts/deploy"
