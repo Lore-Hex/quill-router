@@ -227,6 +227,26 @@ def test_embedding_providers_run_in_hourly_refresh() -> None:
     assert {"cohere", "voyage"} <= set(refresh.PROVIDER_SLUGS)
 
 
+@pytest.mark.parametrize(("model_id", "provider", "native", "source_cost"), [
+    ("baai/bge-m3", "deepinfra", "BAAI/bge-m3", 10_000),
+    ("voyage/voyage-4-lite", "voyage", "voyage-4-lite", 20_000),
+    ("voyage/voyage-code-4", "voyage", "voyage-code-4", 120_000),
+])
+def test_discovered_embeddings_keep_native_id_and_input_only_price(
+    model_id, provider, native, source_cost,
+) -> None:
+    from trusted_router.pricing import STANDARD_PRICE_MARKUP_BASIS_POINTS
+
+    model = catalog_ingest._embedding_models()[model_id]
+    endpoint = next(iter(catalog_ingest._build_endpoints({model.id: model}).values()))
+    assert endpoint.provider == provider
+    assert endpoint.upstream_id == native
+    assert endpoint.prompt_price_microdollars_per_million_tokens == (
+        source_cost * (10_000 + STANDARD_PRICE_MARKUP_BASIS_POINTS) // 10_000
+    )
+    assert endpoint.completion_price_microdollars_per_million_tokens == 0
+
+
 def test_checked_in_voyage_fallback_matches_first_party_rate(
     tmp_path, monkeypatch
 ) -> None:  # noqa: ANN001
