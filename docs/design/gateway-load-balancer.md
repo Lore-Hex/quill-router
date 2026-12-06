@@ -733,46 +733,98 @@ is a reviewed change:
   complete while the canonical name resolves to the balancer.
 
 - **Receipt keys. Done** (`src/trusted_router/services/receipt_key_collector.py`,
-  in the change that carries this revision). The control plane's collector
-  resolved the canonical name and fetched one receipt key per address, so
-  with the balancer's address alone it would have seen one VM per run. It now
-  also resolves the four per-region names (`api-<region>.quillrouter.com`),
-  which hold their region's attested VMs in every setting, and adds their
-  addresses only when the canonical name is one address that no region's own
-  A record lists: the balancer's, under `only`. Under `off` and `mixed` the
-  targets stay exactly what they were. The canonical name holds two or more
-  addresses there (the reconciler's floor keeps two VMs, and `mixed` adds the
-  balancer beside them), and a single address that is a VM is listed by its
-  region's record. So nothing a regional name alone lists is added while the
-  canonical name holds VMs: not a drained region's replacements, nor the
-  last-good VMs of regions an incident has taken out of the canonical name.
-  The one state that would add them is a canonical name of a single VM that
-  its region's record does not list yet, which the floor does not publish.
+  in the change that carries this revision, with Lore-Hex/quill-cloud-proxy#1019).
+  The control plane's collector resolved the canonical name and fetched one
+  receipt key per address, so with the balancer's address alone it would
+  have seen one VM per run. It now reads the gateways from a record the DNS
+  reconciler publishes for that purpose: `_gateway-vms.api.trustedrouter.com`
+  (and the same beside the mirror), an A record holding the instances the
+  canonical name would get with `off`, attested in the reconciler's last
+  pass and in a region that gets canonical traffic, less any instance its
+  group is deleting or abandoning, in every setting (with `off` the groups
+  of its members' regions are read for this record alone). It is written
+  just before the canonical record and never holds the balancer's address.
+  Below the floor it keeps its last-good value, as the canonical name does.
 
-  A cold region's name is a CNAME to the canonical name, and under `only` it
-  resolves to the balancer's address too. The collector tells it from a
-  promoted region directly: it asks the resolver for the canonical name of
-  each answer (`AI_CANONNAME`), and an answer under another name is an
-  alias, not a region's own record. glibc, the control plane's resolver,
-  always reports it; an answer without one is taken as the region's own,
-  which errs toward today's targets.
+  Beside it is a freshness marker, a TXT value
+  `v2 at=<unix seconds> set=<digest>` at the same name: when a reconciler
+  pass last verified the record, and which addresses it verified. The
+  digest is the first 16 hex digits of the SHA-256 of those addresses, each
+  as its dotted quad, without duplicates, sorted as strings and joined by
+  newlines, with no newline at the end (`membership_set_digest`, in both
+  repositories; quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "The
+  membership record", has a shell check). The reconciler writes the marker
+  only after the A record is verified, for that set, and rewrites it at most
+  every five minutes or when the set changes, so while its passes succeed
+  the marker is at most about seven minutes old (eight with a resolver's
+  60 s cache). The collector refuses the record when the marker is missing,
+  malformed (a `v1` marker, from before the digest, included), more than 15
+  minutes old or more than five minutes ahead of its clock, when it names
+  another set than the A record holds, and when either answer came through
+  an alias (a CNAME) rather than from the name itself: about three failed or
+  skipped passes of slack before a record that stopped being reconciled is
+  refused rather than trusted, and none for a record that anything but a
+  verifying pass changed. Ages are whole seconds, the collector's clock
+  taken down to one.
 
-  Under `only`, every address the regional names list becomes a target, with
-  the canonical name as server name and `Host`, as before. The balancer's
-  address stays a target, as it is today under `mixed`; the key it returns is
-  one VM's, reached twice, and one document in the log. Each target fails
-  closed as before. A regional name that does not resolve is an error while
-  the regional names are in use (under `only`, that region's VMs are missed,
-  so the run reports itself incomplete and records no heartbeat); otherwise
-  it is a warning, as a failed lookup always was.
+  The canonical names never wait on this record: a pass that fails to
+  reconcile it still publishes them, and the marker ages. An A record write
+  is retried on transient failures (server errors, conflicts, rate limits,
+  transport and token failures) within a phase deadline; one that still
+  fails ends the pass with a `[FAIL]` line at once. Only a failed read (of
+  the groups, or of the record before any write) and a marker that alone
+  could not be rewritten wait: a warning while the marker is under eight
+  minutes old, since the next pass tries again, and the `[FAIL]` line from
+  then on, or with no marker the reconciler can trust: at least five minutes
+  before the collector would refuse the record. What pages on that line is
+  the policy "TR Gateway: the DNS reconciler stopped a pass on a [FAIL]
+  guard" in `infra/dns_reconciler_alerts.tf` (#3203), on the log metric
+  `dns_reconciler_fatal`, which matches `[FAIL] ` at the start of the
+  job's log line. Rollouts, recoveries and the reconciler's five-minute
+  workflow go on after it, with a warning; only entering `only` stops on it,
+  on any membership failure whatever the marker's age.
 
-  One consequence under `only` to watch: during a rollout a region's name
-  can still list a VM its group has just deleted, until the reconciler's
-  next pass, and a run in that window reports the collection incomplete
-  (503, no heartbeat). One such run is not a page; two in a row leave the
-  collector's heartbeat stale past its 11 minutes, and the remediator pages.
-  Today the canonical name drops a drained region before its VMs are
-  deleted, so this does not happen under `off`.
+  Every address it lists is a target, with the canonical name as server name
+  and `Host`, as before, and a run is complete when every one was read. The
+  canonical name is no longer read, nor are the per-region names: they can
+  list a VM that is no longer a member (a cold alias cached from `off`, a
+  region's last-good record), miss one that is (a promoted region's cached
+  alias, a VM whose regional certificate is not ready), and keep a region
+  that stopped qualifying on its last-good record indefinitely. Membership
+  comes from the reconciler's current pass instead, and a VM it excludes
+  leaves the record on the next pass, within the record's 60 s lifetime.
+
+  A record that cannot be read (it does not exist, a negative answer is
+  cached, the lookup fails, it is empty) or that the marker does not vouch
+  for makes the run incomplete (503, no heartbeat): the run cannot know
+  which VMs it missed. So does a configured region target that does not
+  resolve or has no IPv4 address, and so do targets past the collector's
+  limit of 128, which the run does not read. A standalone deployment without
+  the reconciler (`TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false`) reads the
+  canonical name's A records, as before, and a lookup of it that fails is
+  incomplete too.
+
+  Order of deploys: #3203 merged and applied first, so that the `[FAIL]`
+  line pages before anything depends on it; then the reconciler change
+  (Lore-Hex/quill-cloud-proxy#1019) live: merged, the reconciler job
+  redeployed, and `_gateway-vms.api.trustedrouter.com` resolving with its A
+  record and a current `v2` marker for that A record's set; only then this
+  collector. Rolling back goes the other way: revert this collector and
+  deploy it before the reconciler change is rolled back, or collection
+  stops succeeding within 15 minutes, when the markers age out.
+
+  One consequence to watch: a rollout drains a region before it replaces
+  its VMs, and a drained region's VMs, and any VM its group is deleting or
+  abandoning, leave the record on the reconciler's next pass. A VM that is
+  stopped or deleted without that (a crash, a preemption, a deletion by hand)
+  stays in the record until the next pass sees it, up to the two minutes
+  between passes, and in a resolver's cache for the record's 60 s lifetime
+  after that; a run in that window fails to reach it and is incomplete. One
+  such run is not a page; two in a row leave the collector's heartbeat stale
+  past its 11 minutes, and the remediator pages. The canonical name has the
+  same window today. A reconciler rolled back to a release from before the
+  record leaves it frozen, and its marker ages: runs are refused within 15
+  minutes.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name

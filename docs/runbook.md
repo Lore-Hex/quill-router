@@ -728,6 +728,53 @@ The collector verifies every key before append (kid derivation, commitment
 set membership, GCP attestation chain); a kid observed with a different key
 logs `ALERT receipt_key_kid_collision` and never replaces the stored key.
 
+On GCP the collector reads the gateways from
+`_gateway-vms.api.trustedrouter.com`, the attested membership quill-cloud-proxy's
+DNS reconciler publishes beside the canonical name in every balancer setting
+([design](design/gateway-load-balancer.md), step 4, "Receipt keys"). A run
+that logs `receipt_key_membership_unreadable` could not read it, or refused
+it, and answers 503. The log line says which: `error=its freshness marker is
+<n> s old, over the 900 s limit` means the reconciler has not verified the
+record for 15 minutes; `error=its A record holds another set of addresses
+than its freshness marker names` means the record changed after the
+reconciler last verified it, or a resolver holds the two from either side
+of a change the pass made (that clears within the records' 60 s lifetime,
+so one such run is no page); `error=the record does not
+exist` and `error=it has no freshness marker` mean the name, or its marker,
+is not there at all; `came through an alias` means the name answered with
+a CNAME, which the reconciler never writes. Check both with
+`dig +short _gateway-vms.api.trustedrouter.com A | wc -l` (the instance count;
+no need to paste the addresses) and
+`dig +short _gateway-vms.api.trustedrouter.com TXT`
+(`"v2 at=<unix seconds> set=<digest>"`; compare the time with `date +%s`,
+and the digest with
+`printf '%s' "$(dig +short _gateway-vms.api.trustedrouter.com A | LC_ALL=C sort -u)" | shasum -a 256 | cut -c1-16`).
+A stale or missing marker means the reconciler is not reconciling the
+record: look at the reconciler job's `reconcile: WARNING: membership`,
+`reconcile: ERROR: membership` and `[FAIL]` lines, or for a pass below its
+floor (quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "The membership
+record"). A `[FAIL]` line pages through "TR Gateway: the DNS reconciler
+stopped a pass on a [FAIL] guard" (`infra/dns_reconciler_alerts.tf`, #3203)
+once the marker is eight minutes old, before the collector refuses the
+record at 15. A resolver that cached its absence keeps failing runs until
+the zone's negative-answer lifetime ends. `receipt_key_collection_failed`
+with a `region target` or `targets discovered` reason is a configured target
+that did not resolve, or more targets than one run reads (128). A run whose
+only errors are members it could not reach is most likely a VM stopped or
+deleted without a drain (a crash, a preemption, a deletion by hand) before
+the reconciler's next pass; it clears within that pass, two minutes at
+most, plus the record's 60 s lifetime in resolvers. A rollout's own VMs are
+drained, and leave the record, before they are replaced.
+
+Deploying the collector: #3203 merged and applied first, then
+Lore-Hex/quill-cloud-proxy#1019 live (merged, the reconciler job
+redeployed, and `_gateway-vms.api.trustedrouter.com` resolving with its A
+record and a current `v2` marker whose digest matches that A record, by the
+checks above), and only then this collector. Rolling back: revert and deploy
+the collector first, then roll back the reconciler change (quill-cloud-proxy
+`docs/runbooks/gateway-balancer.md`, "Rolling back"); the other order fails
+every collection within 15 minutes, when the markers age out.
+
 ## <a id="azure-deploy"></a>Deploying the Azure control plane
 
 The Azure control plane is the Container App `tr-azure-vnet` in resource group
