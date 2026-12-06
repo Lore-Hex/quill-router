@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Literal, Self
 
 from fastapi import APIRouter, Request, Response
-from pydantic import UUID4, BaseModel, ConfigDict, Field, model_validator
+from pydantic import UUID4, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from trusted_router.acquisition import log_browser_funnel_event
 from trusted_router.catalog import MODELS, PROVIDERS
@@ -36,8 +36,13 @@ class CatalogEventDetails(BaseModel):
     model_id: str | None = Field(default=None, max_length=256)
     provider_id: str | None = Field(default=None, max_length=128)
     pick: Literal["glm 5.3", "kimi k3", "deepseek"] | None = None
-    filter: Literal["all", "trusted", "e2e", "zdr", "open", "us", "eu"] | None = None
+    filter: Literal["all", "trusted", "verified", "zdr", "open", "us", "eu"] | None = None
     sort: Literal["featured", "input", "cached", "output", "context", "providers", "name"] | None = None
+
+    @field_validator("filter", mode="before")
+    @classmethod
+    def normalize_legacy_filter(cls, value: object) -> object:
+        return "verified" if value == "e2e" else value
 
     @model_validator(mode="after")
     def public_identifiers_only(self) -> Self:

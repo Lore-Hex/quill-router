@@ -17,7 +17,7 @@
     <div><strong>{{ region.lab_count }}</strong><span>lab{{ "" if region.lab_count == 1 else "s" }} with models here</span></div>
     <div><strong>{{ region.origin_model_count }}</strong><span>models from those labs</span></div>
     <div><strong>100+ providers</strong><span>in the catalog</span></div>
-    <div><strong>600+ models</strong><span>callable catalog</span></div>
+    <div><strong>{{ public_catalog_claim() }}</strong><span>callable catalog</span></div>
     <div><strong>{{ region.unestablished_operator_count }}</strong><span>providers whose operator we could not establish</span></div>
   </div>
 

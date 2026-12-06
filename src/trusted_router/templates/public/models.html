@@ -6,9 +6,9 @@
 {% block hero %}
 <section class="models-page-hero">
   <div>
-    <div class="kicker">Public catalog · 600+ models · 100+ providers</div>
+    <div class="kicker">Public catalog · {{ public_catalog_claim() }} · 100+ providers</div>
     <h1>Find the right model.</h1>
-    <p class="models-hero-lead">600+ models, searchable by name, family, or provider. Compare input and output prices, inspect cached-input rates, and open every provider route without leaving the page.</p>
+    <p class="models-hero-lead">{{ public_catalog_claim() }}, searchable by name, family, or provider. Compare input and output prices, inspect cached-input rates, and open every provider route without leaving the page.</p>
     <div class="models-page-hero-cta">
       <button class="btn primary" type="button" data-action="open-signin" data-signin-mode="signup">Start building</button>
       {% from "_free_tokens.html" import free_tokens_line %}<p class="cta-note hero-free-note">{{ free_tokens_line() }}</p>
@@ -56,7 +56,7 @@
   </div>
 
   <div class="model-explorer-status">
-    <p><strong data-model-result-count role="status">600+ models</strong><span data-model-result-detail> in the public catalog</span></p>
+    <p><strong data-model-result-count role="status">{{ public_catalog_claim() }}</strong><span data-model-result-detail> in the public catalog</span></p>
     <button class="model-clear-button" type="button" data-model-clear hidden>Clear search</button>
   </div>
 

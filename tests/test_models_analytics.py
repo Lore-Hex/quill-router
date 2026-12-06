@@ -108,6 +108,8 @@ def test_catalog_controls_match_accepted_metadata(client):
 
     from trusted_router.routes.acquisition import CatalogEventDetails, MarketingEventRequest
 
+    assert CatalogEventDetails.model_validate({"filter": "e2e"}).filter == "verified"
+
     page = BeautifulSoup(client.get("/models").text, "html.parser")
     controls = {
         "pick": ("[data-model-query]", "data-model-query", "models.popular_pick_clicked"),
