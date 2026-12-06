@@ -46,6 +46,7 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.operational_analytics_freshness import (
@@ -696,6 +697,9 @@ class PostgresStore(OperationalAnalyticsReads):
         if transaction_attempts < 1:
             raise ValueError("transaction_attempts must be positive")
         self._transaction_attempts = transaction_attempts
+        from trusted_router.storage_design_jobs import postgres_design_jobs
+
+        self.design_jobs = postgres_design_jobs(self)
         self._record_read_backend = record_read_backend
         self._operational_analytics = (
             create_operational_analytics_client(
@@ -4848,6 +4852,9 @@ class PostgresStore(OperationalAnalyticsReads):
         self._not_implemented("mark_broadcast_delivery")
 
     # Asynchronous video jobs -----------------------------------------------
+
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
 
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         # Mirrors SpannerVideoJobs.prepare. Idempotent on BOTH keys: an

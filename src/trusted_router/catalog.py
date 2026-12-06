@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from trusted_router import design_billing
 from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -986,6 +987,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         pricing = TRANSCRIPTION_MODELS[model.id].pricing
     if model.id == FETCH_MODEL_ID:
         pricing = fetch_pricing()
+    if model.id == design_billing.MODEL:
+        pricing = design_billing.public_pricing()
     # The endpoint payloads have always published input_cache_read; the model
     # headline never did, so /v1/models hid the cache-read discount on more
     # than a thousand endpoints. OR convention, same field name. The cache rate
@@ -1208,6 +1211,11 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
+    if model.id == design_billing.MODEL:
+        tariff = design_billing.JUICE_V1
+        tr_block["design"] = {"endpoint": "/v1/designs", "reservation_microdollars": tariff.hold,
+                              "combined_billable_token_limit": tariff.token_limit, "billable_image_limit": tariff.image_limit,
+                              "token_allocation": "input_first", "output": "untrusted_html_and_hosted_assets"}
     if model.id in SPEECH_MODELS:
         tr_block["speech"] = speech_metadata(model.id)
         tr_block["supports_speech"] = True

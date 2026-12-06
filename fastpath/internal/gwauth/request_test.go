@@ -104,6 +104,8 @@ func TestTheReasons(t *testing.T) {
 		{"zero cost", "", bodyOf(`"additional_cost_reservation_microdollars":0`), jsonHeaders},
 		{"cost", ReasonPricedExtra, bodyOf(`"additional_cost_reservation_microdollars":5`), jsonHeaders},
 		{"video", ReasonPricedExtra, bodyOf(`"video_resolution":"720p"`), jsonHeaders},
+		{"native design", ReasonPricedExtra, bodyModel("magicpath/juice-1"), jsonHeaders},
+		{"native design fallback", ReasonPricedExtra, bodyOf(`"models":["JUICE-1:nitro"]`), jsonHeaders},
 		{"alias", ReasonCanonicalModel, bodyOf(`"models":["minimax/minimax-m3-1-flash"]`), jsonHeaders},
 		{"nyte", ReasonCanonicalModel, bodyModel("nyte/auto"), jsonHeaders},
 		{"custom", ReasonCustomModel, bodyOf(`"models":["TR-Custom-Model/x"]`), jsonHeaders},
