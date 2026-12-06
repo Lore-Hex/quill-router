@@ -11,18 +11,21 @@ from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
 
-# A hang guard, not a latency bound: each wait below ends on an event (the
-# request or worker reaching the port, the request returning, the test
-# releasing the owner's lock), so a loaded runner only makes it slower. At 2 s a
-# loaded CI runner timed out before the first, cold authorize reached finalize.
+# A hang guard for test_unexposed_authorize_hands_finalization_to_worker, not a
+# latency bound: each of its waits ends on an event (the request reaching
+# finalize, the request returning, the owner and worker finishing after the
+# test releases them), so a loaded runner only makes it slower. At 2 s a loaded
+# CI runner timed out before the first, cold authorize reached finalize.
 HANG_SECONDS = 30.
 
 
 def reached(event, future):
-    """Wait for ``event``, failing at once if ``future`` ends first."""
+    """Wait for ``event``, failing at once if ``future`` ends without setting it."""
     deadline = time.monotonic()+HANG_SECONDS
     while not event.wait(.005):
-        if future.done():
+        # Check the event again: it may have been set after the wait timed out
+        # and before the request finished.
+        if future.done() and not event.is_set():
             future.result()  # Raises the request's own error, if it had one.
             pytest.fail('the request returned without reaching finalize')
         assert time.monotonic() < deadline, 'hang guard'
@@ -184,6 +187,9 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
         route_type='chat.completions', stream=False, requested_parameters=[])
     req = request([('X-TR-Settlement-Shadow-Policy', 'shadow-v2')])
     held, unlock = threading.Event(), threading.Event()
+    # Holds the worker until the owner has released the lock, so the worker's
+    # 250 ms lock wait for the handed-off finalization never races the owner.
+    gate = threading.Event()
     real = service.lock
     probe = PortCollision(real)
     owner = None
@@ -211,6 +217,7 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
         monkeypatch.setattr(service.port, 'finalize', wrapped)
         values = additions()
         before = copy.deepcopy(values)
+        assert shell.dispatch(gate.wait, 2*HANG_SECONDS)
         with ThreadPoolExecutor(max_workers=1) as pool:
             try:
                 future = pool.submit(shell.authorize_http, req, body, ctx.authorization, values, [endpoint()],
@@ -225,8 +232,10 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
                 assert slot.body is None
             finally:
                 unlock.set()  # Before the pool joins a request that may be waiting.
+        owner.join(HANG_SECONDS)
+        assert not owner.is_alive()
+        gate.set()
         shell.join()
-        owner.join(2)
         service.lock = real
         assert slot.body is not None and slot.completion_requested
         event = EVENT.parse(slot.body)
@@ -247,11 +256,12 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
         assert all(kwargs in ({'blocking': False}, {'timeout': .25}) for _, kwargs in probe.calls)
     finally:
         unlock.set()
+        gate.set()
         if owner is not None:
-            owner.join(2)
+            owner.join(HANG_SECONDS)
         service.lock = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG_SECONDS)
 
 
 @pytest.mark.parametrize('failure', ['invalid_event', 'sealing'])

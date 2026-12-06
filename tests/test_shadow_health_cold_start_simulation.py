@@ -408,14 +408,7 @@ async def test_stall_probe_tells_a_host_stall_from_a_blocked_loop():
     assert held["lost_seconds"]["thread"] > STALL_BUDGET_SECONDS
     assert held["reasons"] and not held["loop_only"]
 
-    # The thread probe is a real thread, so another process taking the CPU can
-    # cost it more than the budget while the loop is blocked (40 ms once, under
-    # load). That alone is retried, as the real-thread run retries its stalled
-    # attempts: a thread probe the block did stall loses all 150 ms every time.
-    for _ in range(STALL_ATTEMPTS):
-        blocked = await probe(lambda: time.sleep(.15))
-        if blocked["lost_seconds"]["thread"] <= STALL_BUDGET_SECONDS:
-            break
+    blocked = await probe(lambda: time.sleep(.15))
     assert blocked["lost_seconds"]["loop"] > STALL_BUDGET_SECONDS
     assert blocked["lost_seconds"]["thread"] <= STALL_BUDGET_SECONDS
     assert not blocked["reasons"] and blocked["loop_only"]

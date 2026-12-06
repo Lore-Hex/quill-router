@@ -384,7 +384,7 @@ async def test_owner_backstop_recovers_suspended_owner_once(monkeypatch, caplog,
         # Recovery takes up to 2 s of real time on its own: the supervisor polls
         # the owner every real second and pauses a real second before the
         # restart. A 3 s guard here timed out on a loaded CI runner after the
-        # recovery was logged (run 47572204119).
+        # recovery was logged.
         await until(lambda: len(calls) == 2)
         await until(lambda: (HEALTH_KIND, 'local/fleet') in db.rows)
         await until(lambda: checkpoint(db) > 0)
