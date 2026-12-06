@@ -1,6 +1,8 @@
 # E2 soft caps: the edge answers a capped key that is far from its cap
 
-Status: built, shadow from 2026-12-04 (`TR_FASTPATH_PILOT_SOFT_CAPS=shadow`).
+Status: built, shadow from 2026-12-04, enforce from the merge of #3221
+(`TR_FASTPATH_PILOT_SOFT_CAPS=enforce`), the gate taken before its counts
+(§6).
 Amends
 [`fast-admission-e2-decide.md`](fast-admission-e2-decide.md) §3 and §8.1,
 [`fast-admission-e2-key-windows.md`](fast-admission-e2-key-windows.md) §9
@@ -422,7 +424,8 @@ the outbox drain and the reaper over a capped key.
 
 A Python setting, `fastpath_pilot_soft_caps` (`off`, `shadow`, `enforce`;
 default `off`; `TR_FASTPATH_PILOT_SOFT_CAPS` in `rollout.sh`, a literal,
-`off` until 2026-12-04 and `shadow` since). It is published in the edge policy as the optional member
+`off` until 2026-12-04, `shadow` from then, and `enforce` from the merge
+of #3221). It is published in the edge policy as the optional member
 `fastpath_pilot_soft_caps`, as `fastpath_pilot_strict_keys` is:
 
 - the publisher writes the member only when the setting is not off, so the
@@ -562,6 +565,35 @@ under `enforce`. `fastpathwatch edge` reads them as:
 `soft_cap_near` over `soft_cap_reads` is not a condition. It says how much
 of the capped traffic `enforce` will leave to Python.
 
+**Taken before its counts (the operator).** The setting moved to `enforce`
+with #3221, on the operator's decision, before the counts above were met.
+By then `fastpathwatch edge` had read:
+
+- `soft_cap_admits` well below the 20,000 asked, with no
+  `soft_cap_would_admit_python_refused`, no `soft_cap_race` and no
+  `soft_cap_race_unconfirmed`;
+- no `soft_cap_near_python_refused`, on any key. No capped key the shadow
+  checked came within ten holds of its cap, so no check was put to a cap
+  refusal of Python's: the count gate's second condition, the one that
+  gives the first its meaning, is the one least met;
+- no `soft_cap_unread`, and every read under 50 ms;
+- every check admitted, so no `key_cap.rows`, `key_cap.config_drift` or
+  `key_cap.overflow` was counted;
+- one `differ` among the `soft_cap_compared`, on `candidates` and
+  `candidate_prices`: the provider list, and its prices, the routing
+  snapshot gave the request's model. The capped key does not cause it. The
+  I1 shadow, which reads no key facts, counted a `candidates` differ on the
+  same node just before it; it came while two routing snapshots were live
+  across the fleet; and the decide shadow's other `candidates` differs over
+  the same period were all on keys the soft caps do not cover.
+
+The way back (§9) is unchanged, and the two items §11 item 7 held for
+`enforce` came with it. The chat page's member keys, whose limit is an
+allowance the soft caps' overshoot would break, carry
+`python_admission_only` (#3228), so the edge answers none of them (§10);
+that change, and an edge release that reads the field pinned on every
+node, came first.
+
 **What the gate cannot see.** Under `shadow` Python holds every request, so
 the rows carry everything in flight and no request goes unseen. The gate
 therefore observes nothing of §4.5's overshoot, neither a burst nor what
@@ -622,25 +654,44 @@ member is published only once every node reads it:
    new release decides what the old one decides (§5).
 3. Set `TR_FASTPATH_PILOT_SOFT_CAPS=shadow` and deploy the control plane.
 4. Watch the gate (§6).
-5. Then `enforce`.
+5. Then `enforce`, with the two items of §11 item 7, once the pinned
+   release reads `python_admission_only` (§10). Taken with #3221, before
+   the gate's counts (§6).
 
 ## 9. The way back
 
 The setting to `off`, a control-plane deploy. The edge sees it within the
 policy's 60 s maximum age and passes every capped key as `key.key_cap`
-before any read. The setting goes to `off` before any node is pinned back
+before any read. `shadow` stops the edge answering capped keys as well,
+and keeps the comparison (§5), but it still publishes the member. The
+setting goes to `off` before any node is pinned back
 to a release from before #3109 (`ddde9504f`): such a release refuses a
 policy that carries the member, and passes every request as
 `cache.policy`, every gate off, until it sees a policy without it. A release
 from before #2904 (`e1ed7b362`) also refuses `fastpath_pilot_strict_keys`,
-so it needs that setting off as well. Requests it already answered settle through Python as any
-leased authorization does, and their pending sums age out unread. Then
+so it needs that setting off as well. Requests the edge already answered
+settle through Python as any leased authorization does, and their pending sums age out unread. Then
 e2-decide §9's levers.
 
 ## 10. What stays on Python
 
 - **Strict keys with a cap**, and a cap or windows the edge does not read
   exactly: `key.key_cap`, as before.
+- **Keys Python admits alone** (`ApiKey.python_admission_only`, #3228):
+  `key.key_cap` under every setting, with a cap or without, whatever else
+  the key carries; a value the edge cannot read is `key.key_shape`. The
+  chat page's keys for workspace members carry it. Their limit is the
+  member's allowance of $5 in any 24 hours, and a member who reissues has
+  the old key frozen at what its rows show and gets the rest of the
+  allowance on a new key. The rows show no request the edge answered and
+  has not settled, so on a soft-capped key each reissue would hand out
+  again what those requests will spend
+  (`chat_browser_key._issue_member_key`, fact 0). An edge release from
+  before the field ignores it, and under `enforce` would answer such a
+  key, so `enforce` needs a pinned release that reads it
+  (`tests/test_fastpath_python_admission_only.py` holds CI to that).
+  Owners' and admins' chat keys stay soft-capped: they can create keys
+  anyway, and the limit only bounds a leaked one.
 - **Every request near the cap**, every one whose rows are in doubt, and
   every one a node cannot fit beside its own recent answers or cannot count:
   the `key_cap.*` passes.
@@ -662,7 +713,9 @@ e2-decide §9's levers.
    (§4.5). One window for every request is the choice here. A longer window
    for streams alone would close most of that gap at the cost of passing
    more of a streaming key's traffic; it is left for the operator to decide
-   before `enforce` on a key population that streams.
+   before `enforce` on a key population that streams. **Kept for
+   `enforce` (#3221):** the operator kept the one five-minute window for
+   every request, streams included.
 3. **After a restart a node passes every capped key for five minutes**
    (`key_cap.untracked`), and so does a deploy of the edge, node by node.
    The pass mix shows it.
@@ -678,13 +731,18 @@ e2-decide §9's levers.
    new one meanwhile. A first cap on a key that had none is seen within the
    key cache's 15 s maximum age, the bound decision 17 accepts for every key
    fact.
-7. **Not in this change, and due with the change that sets `enforce`:**
+7. **Due with the change that sets `enforce`, and made with it (#3221):**
    - **an alert for `key_cap.unread`.** A burst of it only passes more to
-     Python. A paging policy for it needs `infra/fastpath_alerts.tf`, which
-     this change does not touch; until then the gate and the pass mix show
-     it;
-   - **the public docs.** They do not say the lifetime limit is exact, and
-     should say what §4.5 says.
+     Python. `TR Fast path: key_cap.unread sustained`
+     (`infra/fastpath_alerts.tf`) pages when the decide line's `caps` map
+     counts a check passed unread in five or more node-minutes of an hour,
+     summed over the nodes: more than a lone slow read or a short Spanner
+     stall makes;
+   - **the public docs.** The spend-controls guide
+     (`spend_controls_docs.html`) says what §4.5 says: a key's lifetime
+     limit can be passed briefly by requests in flight, by at most its
+     unspent limit for each server admitting its requests, and by more for
+     a request that runs past five minutes or is booked late.
 
 ## 12. Spanner cost per answered request
 

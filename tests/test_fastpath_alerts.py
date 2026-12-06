@@ -118,8 +118,15 @@ def test_every_alert_kind_has_a_policy_and_a_runbook_entry() -> None:
         assert re.search(rf"^\| `{kind}` \| ", runbook, re.M), kind
     unavailable = re.search(r"^\| `edge_decide_unavailable` \| .*$", runbook, re.M)
     assert unavailable and "notifies no one (`fastpath_alert_kinds_unnotified`" in unavailable.group(0)
-    # The policies point at the runbook, and the service's comment names it.
-    assert POLICIES.read_text(encoding="utf-8").count("docs/runbooks/fastpath-alerts.md") == 6
+    # The file's header comment and every policy's documentation point at
+    # the runbook (the per-kind policy, the four others and key_cap.unread
+    # sustained's: six policies, seven mentions), and the service's comment
+    # names it.
+    policies_tf = POLICIES.read_text(encoding="utf-8")
+    policies = re.findall(r'^resource "google_monitoring_alert_policy" "\w+" \{$', policies_tf, re.M)
+    assert len(policies) == 6
+    assert policies_tf.startswith("#") and "docs/runbooks/fastpath-alerts.md" in policies_tf.split("\nresource ", 1)[0]
+    assert policies_tf.count("docs/runbooks/fastpath-alerts.md") == 1 + len(policies) == 7
     assert "docs/runbooks/fastpath-alerts.md" in _read("fastpath", "internal", "service", "service.go")
 
 
@@ -168,14 +175,15 @@ def test_the_channels_are_read_not_managed() -> None:
     for script in ("gateway_reliability.sh", "clickhouse_reliability.sh"):
         assert 'ALERT_CHANNEL_DISPLAY_NAME:-TrustedRouter Spanner on-call}' in _read("scripts", "deploy", script)
     assert 'display_name = "TrustedRouter Spanner on-call"' in tf
-    # The on-call channel alone is the list every policy notifies: four
-    # policies always, the per-kind one but for its unnotified kinds.
+    # The on-call channel alone is the list every policy notifies: five
+    # policies always (key_cap.unread sustained the fifth), the per-kind one
+    # but for its unnotified kinds.
     assert (
         "fastpath_alert_channels = [\n"
         "    data.google_monitoring_notification_channel.fastpath_oncall.name,\n"
         "  ]"
     ) in tf
-    assert tf.count("notification_channels = local.fastpath_alert_channels") == 4
+    assert tf.count("notification_channels = local.fastpath_alert_channels") == 5
     assert (
         tf.count(
             "notification_channels = contains(local.fastpath_alert_kinds_unnotified, each.key)"
@@ -230,3 +238,151 @@ def test_the_auditor_has_its_own_tighter_policies() -> None:
     assert "fastpath_auditor" not in _policy("fastpath_subscription_lag")
     runbook = _read("docs", "runbooks", "fastpath-alerts.md")
     assert "TR Fast path: auditor lag" in runbook and "TR Fast path: auditor acknowledges nothing" in runbook
+
+
+# --- key_cap.unread sustained (docs/design/fast-admission-e2-soft-caps.md
+# sections 4.3 and 11 item 7) ---
+
+
+def _hcl_string(literal: str) -> str:
+    """An HCL quoted string's value: its escapes undone (the filter's
+    strings use only \\ and \")."""
+    assert literal.startswith('"') and literal.endswith('"')
+    return re.sub(r'\\(["\\])', r"\1", literal[1:-1])
+
+
+def _cap_unread_filter() -> list[str]:
+    """The metric's filter, its parts as Cloud Logging reads them."""
+    tf = POLICIES.read_text(encoding="utf-8")
+    found = re.search(r"fastpath_edge_cap_unread_filter = join\(\" AND \", \[\n(.*?)\n\s+\]\)", tf, re.S)
+    assert found
+    return [_hcl_string(part.strip().rstrip(",")) for part in found.group(1).splitlines()]
+
+
+def _block(kind: str, name: str) -> str:
+    tf = POLICIES.read_text(encoding="utf-8")
+    start = tf.index(f'resource "{kind}" "{name}" {{')
+    end = tf.find("\n}\n", start)
+    assert end > start
+    return tf[start:end]
+
+
+def _decide_line(caps: str, windows: str = "{}") -> str:
+    """A decide path line as decide_path.go's flush writes it, with the
+    given windows and caps maps."""
+    return (
+        "2026/12/06 03:46:12 fastpath edge decide: answered=3 read_back=0 unavailable=0 refunded=0 "
+        'refund_failed=0 unavailable_by_code={} passed={"key_cap.near":1} slow={} windows=' + windows + " "
+        "decided_via={} tickets={} ticket_call_ms_sum=0 ticket_call_ms_max=0 ticket_wait_ms_sum=0 "
+        "ticket_wait_ms_max=0 insert_call_ms_sum=0 insert_call_ms_max=0 float_at={} passed_enabled={} "
+        "passed_unknown={} enabled_unknown=0 mix_dropped=0 cache_miss={} cache_wait={} cache_wait_ms_sum=0 "
+        "cache_wait_ms_max=0 caps=" + caps
+    )
+
+
+def _matches(parts: list[str], message: str) -> bool:
+    """The filter's parts over a journal entry's jsonPayload.MESSAGE: the
+    log name is the journal's, `:` a substring, `=~` an RE2 search (Python's
+    re reads this pattern the same)."""
+    log, has, regex = parts
+    assert log == 'logName="projects/${local.gcp_project_id}/logs/fastpath_journal"'
+    substring = re.fullmatch(r'jsonPayload\.MESSAGE:"([^"]*)"', has)
+    assert substring
+    pattern = re.fullmatch(r'jsonPayload\.MESSAGE=~"(.*)"', regex)
+    assert pattern
+    # LQL undoes \" inside its string; every other backslash reaches RE2.
+    return substring.group(1) in message and re.search(pattern.group(1).replace('\\"', '"'), message) is not None
+
+
+def test_the_cap_unread_metric_counts_the_decide_lines_with_an_unread_cap_check() -> None:
+    """One count for each decide line (a node's minute) whose caps map
+    counts one or more checks passed key_cap.unread, and none for any other
+    line: a minute with no unread check, the windows' unread, the shadow's
+    own caps map, or the map's other members."""
+    parts = _cap_unread_filter()
+    # One backslash before each brace and dot in LQL (two in the HCL), as
+    # checked against the journal: a doubled backslash matches nothing.
+    assert parts[2] == r'jsonPayload.MESSAGE=~" caps=\{[^}]*\"verdict\.key_cap\.unread\":[1-9]"'
+    unread = '{"latency.gt_300ms":2,"reads":3,"unread":2,"verdict.admit":1,"verdict.key_cap.unread":2}'
+    assert _matches(parts, _decide_line(unread))
+    assert _matches(parts, _decide_line('{"unread":1,"verdict.key_cap.unread":1}'))
+    assert _matches(parts, _decide_line('{"reads":40,"unread":12,"verdict.key_cap.unread":12}'))
+    for caps in (
+        "{}",
+        '{"latency.le_10ms":3,"reads":3,"verdict.admit":3}',
+        '{"latency.le_10ms":2,"reads":2,"verdict.key_cap.near":1,"verdict.key_cap.untracked":1}',
+        '{"reads":1,"unread":1}',
+    ):
+        assert not _matches(parts, _decide_line(caps)), caps
+    windows = '{"reads":2,"unread":2,"verdict.key_window.unread":2}'
+    assert not _matches(parts, _decide_line("{}", windows))
+    shadow = (
+        "2026/12/06 03:46:12 fastpath edge decide shadow: snapshot=abc policy=def agree_full=0 differ=0 "
+        'soft_cap={} caps={"read.made":1,"verdict.key_cap.unread":1}'
+    )
+    assert not _matches(parts, shadow)
+    # The Go side: the decide line begins with the filter's substring and
+    # ends with the caps map, a JSON object of counts whose keys hold no
+    # brace; each check counts its verdict there, and a check passed unread,
+    # or one with no verdict, counts verdict.key_cap.unread.
+    decide = _read("fastpath", "internal", "edge", "decide_path.go")
+    assert 'dp.logf("fastpath edge decide: answered=%d read_back=%d ' in decide
+    assert 'cache_wait_ms_max=%d caps=%s",' in decide.replace('"+\n\t\t"', "")
+    assert decide.count("t.caps[capOutcome(c.verdict)]++") == 1
+    assert "p.cacheWaitTime.max, jsonOf(p.caps))" in decide
+    caps_go = _read("fastpath", "internal", "edge", "caps.go")
+    outcome = re.search(r"func capOutcome\(v keycap.Verdict\) string \{\n(.*?)\n\}", caps_go, re.S)
+    assert outcome
+    assert outcome.group(1).split() == (
+        'switch { case v.Admit(): return "verdict.admit" case v.Pass == "": '
+        'return "verdict." + keycap.PassUnread } return "verdict." + v.Pass'
+    ).split()
+    assert re.search(r'^\tPassUnread = "key_cap.unread"$', _read("fastpath", "internal", "keycap", "keycap.go"), re.M)
+    assert "encoder.Encode(m)" in _read("fastpath", "internal", "edge", "shadow.go")
+    metric = _block("google_logging_metric", "fastpath_edge_cap_unread")
+    assert 'name        = "fastpath_edge_cap_unread"' in metric
+    assert "filter      = local.fastpath_edge_cap_unread_filter" in metric
+    assert 'metric_kind = "DELTA"' in metric and 'value_type  = "INT64"' in metric
+
+
+def test_the_cap_unread_policy_pages_on_minutes_that_persist_not_on_one_read() -> None:
+    """Five or more node-minutes with an unread cap check in an hour, summed
+    over the nodes: a lone slow read is one minute, a short stall on one
+    node at most two and on both nodes at most four."""
+    policy = _block("google_monitoring_alert_policy", "fastpath_edge_cap_unread")
+    assert policy.count("conditions {") == 1 and policy.count("condition_threshold {") == 1
+    assert "condition_matched_log" not in policy and "condition_absent" not in policy
+    assert '"resource.type = \\"gce_instance\\""' in policy
+    assert (
+        '"metric.type = \\"logging.googleapis.com/user/${google_logging_metric.fastpath_edge_cap_unread.name}\\""'
+        in policy
+    )
+    assert re.search(r'^\s+comparison\s+= "COMPARISON_GT"$', policy, re.M)
+    (threshold,) = re.findall(r"^\s+threshold_value\s+=\s+(\d+)$", policy, re.M)
+    (alignment,) = re.findall(r'^\s+alignment_period\s+= "(\d+)s"$', policy, re.M)
+    (duration,) = re.findall(r'^\s+duration\s+= "(\d+)s"$', policy, re.M)
+    lone_read, one_node_stall, both_nodes_stall = 1, 2, 4
+    assert max(lone_read, one_node_stall, both_nodes_stall) <= int(threshold) == 4
+    assert int(alignment) == 3600 and int(duration) == 0
+    assert re.search(r'^\s+per_series_aligner\s+= "ALIGN_SUM"$', policy, re.M)
+    assert re.search(r'^\s+cross_series_reducer\s+= "REDUCE_SUM"$', policy, re.M)
+    assert "group_by_fields" not in policy
+    assert re.search(r"trigger \{\n\s+count = 1\n\s+\}", policy)
+    assert 'display_name = "TR Fast path: key_cap.unread sustained"' in policy
+    assert 'severity     = "ERROR"' in policy
+    assert "notification_channels = local.fastpath_alert_channels" in policy
+    assert "docs/runbooks/fastpath-alerts.md (Capped keys passed unread)" in policy
+    # The runbook says what it means and what to do, and the design's
+    # section 11 item 7, which held it for enforce, names it.
+    runbook = _read("docs", "runbooks", "fastpath-alerts.md")
+    assert "**TR Fast path: key_cap.unread sustained**" in runbook and "## Capped keys passed unread" in runbook
+    assert "`logging.googleapis.com/user/fastpath_edge_cap_unread`" in runbook
+    # The runbook's command reads the very lines the metric counts: its
+    # filter is the metric's, with the project the local names.
+    section = runbook[runbook.index("## Capped keys passed unread"):]
+    (read,) = re.findall(r"^gcloud logging read '([^']*)' \\$", section[:section.index("\n## ", 3)], re.M)
+    project = re.search(r'^\s+gcp_project_id\s+= "([a-z0-9-]+)"$', _read("infra", "variables.tf"), re.M)
+    assert project
+    assert read == " AND ".join(_cap_unread_filter()).replace("${local.gcp_project_id}", project.group(1))
+    design = _read("docs", "design", "fast-admission-e2-soft-caps.md")
+    assert "`TR Fast path: key_cap.unread sustained`" in design
