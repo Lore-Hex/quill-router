@@ -2,7 +2,7 @@
   "_about": "Provider-native supplement for Crusoe Managed Inference routes. Generated from https://api.inference.crusoecloud.com/v1/models; prices are provider cost in integer microdollars per million tokens and catalog applies markup.",
   "provider": "crusoe",
   "source": "https://api.inference.crusoecloud.com/v1/models",
-  "generated_at": "2026-12-06T14:42:36Z",
+  "generated_at": "2026-12-06T16:21:38Z",
   "price_scale": "microdollars_per_million",
   "model_count": 23,
   "models": [
@@ -200,7 +200,7 @@
       "upstream_id": "google/gemma-4-31b-it",
       "display_name": "google/gemma-4-31b-it",
       "title": "google/gemma-4-31b-it",
-      "context_length": 259871,
+      "context_length": 260079,
       "model_type": "chat",
       "endpoints": [
         "chat/completions"
