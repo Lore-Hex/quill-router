@@ -282,13 +282,14 @@ The incident's resource names the subscription:
   the bucket keeps every file, so list one day's prefix, not the whole bucket,
   and just after 00:00 UTC list the previous day's too),
   and that the age falls back. For `records-archive`, put `records` in
-  place of `settle-log` in the subscription, the bucket and the prefix. A few minutes behind during a burst of
-  settlements may be transient (2026-12-06: seven minutes, then back to a
-  minute on its own), but it is closed only once the age is back near a
-  minute. If it stays behind with the state `ACTIVE` and files landing,
-  check the Pub/Sub Cloud Storage troubleshooting steps (the bucket's
-  write errors and the project's Pub/Sub and Cloud Storage quotas) before
-  anything else.
+  place of `settle-log` in the subscription, the bucket and the prefix.
+  A few minutes behind during a burst of settlements may be transient
+  (2026-12-06, with a five-minute window then: about seven minutes past
+  it, then back to its usual age on its own), but it is closed only once
+  the age is back near a minute. If it stays behind with the state
+  `ACTIVE`, whether or not new files are landing, check the Pub/Sub Cloud
+  Storage troubleshooting steps (the bucket's write errors and the
+  project's Pub/Sub and Cloud Storage quotas) before anything else.
 
 ## Auditor lag, and the auditor acknowledging nothing
 
