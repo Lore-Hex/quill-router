@@ -278,3 +278,13 @@ def test_the_stall_policys_arming_check_is_written_down() -> None:
     assert "google_monitoring_alert_policy.dns_reconciler_stalled" in body
     assert "logging.googleapis.com/user/dns_reconciler_pass_completed" in body
     assert "do not count on the stall alert until it does" in body
+
+
+def test_every_quoted_tool_command_runs_through_python3() -> None:
+    # The quill-cloud-proxy tools are not executable (mode 0644) and every
+    # caller there runs them with python3, so a command pasted from the page
+    # must say so or it fails with "Permission denied".
+    commands = re.findall(r"`([^`]*tools/[^`]*\.py[^`]*)`", source())
+    assert commands
+    for command in commands:
+        assert command.startswith("python3 tools/"), command

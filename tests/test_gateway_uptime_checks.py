@@ -185,7 +185,7 @@ def test_the_page_says_when_off_is_not_enough() -> None:
         "With at least two gateways attested",
         "below that floor",
         '\\"Below the floor, by hand\\"',
-        "`tools/sync-route53-api-aliases.py --apply`",
+        "`python3 tools/sync-route53-api-aliases.py --apply`",
     ):
         assert phrase in content[0], phrase
 
@@ -208,3 +208,13 @@ def test_the_file_declares_these_two_and_names_no_address() -> None:
     # Checked by name, never by address: the balancer's is never written down,
     # and this repository is public.
     assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", TERRAFORM.read_text(encoding="utf-8"))
+
+
+def test_every_quoted_tool_command_runs_through_python3() -> None:
+    # The quill-cloud-proxy tools are not executable (mode 0644) and every
+    # caller there runs them with python3, so a command pasted from the page
+    # must say so or it fails with "Permission denied".
+    commands = re.findall(r"`([^`]*tools/[^`]*\.py[^`]*)`", source())
+    assert commands
+    for command in commands:
+        assert command.startswith("python3 tools/"), command
