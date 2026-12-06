@@ -34,7 +34,7 @@ from trusted_router.catalog import (
     provider_to_openrouter_shape,
     providers_for_display,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import is_listing_alias, model_search_aliases
 from trusted_router.catalog_capabilities import (
     provider_extension_parameters,
     union_supported_parameters,
@@ -145,6 +145,7 @@ def _includes_endpoints(request: Request) -> bool:
 
 
 def _picker_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
+    aliases = model_search_aliases(shape.get("id") or "", shape.get("name") or "")
     pricing = shape.get("pricing")
     trustedrouter = shape.get("trustedrouter")
     pricing = pricing if isinstance(pricing, dict) else {}
@@ -153,6 +154,7 @@ def _picker_model_shape(shape: dict[str, Any]) -> dict[str, Any]:
         "id": shape.get("id"),
         "name": shape.get("name"),
         "description": shape.get("description"),
+        **({"search_aliases": aliases} if aliases else {}),
         "context_length": shape.get("context_length"),
         "pricing": {
             "prompt": pricing.get("prompt"),
