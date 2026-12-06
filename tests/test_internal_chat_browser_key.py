@@ -979,19 +979,21 @@ def test_an_admin_removed_and_added_back_gets_nothing_their_edge_requests_may_sp
 
 def _chat_key_at(*, python_admission_only: bool = False, life: dt.timedelta | None = None,
                  created_at: str | None = None, expires_at: str | None = None,
-                 spent: int = DOLLAR, disabled: bool = False) -> ApiKeyUsageSnapshot:
+                 spent: int = DOLLAR, byok: int = 0, reserved: int = 0, limit: int | None = ALLOWANCE,
+                 disabled: bool = False, updated_at: str | None = None) -> ApiKeyUsageSnapshot:
     created = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
     key = ApiKey(
         hash="kh", salt="s", secret_hash="x", lookup_hash="lh", name="n", label="l",  # noqa: S106 - inert digest.
-        workspace_id="ws", creator_user_id="u", limit_microdollars=ALLOWANCE, disabled=disabled,
-        python_admission_only=python_admission_only,
+        workspace_id="ws", creator_user_id="u", limit_microdollars=limit, disabled=disabled,
+        python_admission_only=python_admission_only, updated_at=updated_at,
         created_at=created_at if created_at is not None else created.isoformat(),
         expires_at=expires_at if expires_at is not None else (
             (created + life).isoformat() if life is not None else None
         ),
     )
     return ApiKeyUsageSnapshot(
-        api_key=key, usage_microdollars=spent, byok_usage_microdollars=0, reserved_microdollars=0, windows={},
+        api_key=key, usage_microdollars=spent, byok_usage_microdollars=byok, reserved_microdollars=reserved,
+        windows={},
     )
 
 
@@ -1030,6 +1032,53 @@ def test_both_counts_take_an_owners_or_admins_key_as_the_whole_allowance() -> No
     assert chat_key_module._committed_since([manager], window_start, now) == ALLOWANCE
     assert chat_key_module._committed_since([member], window_start, now) == DOLLAR
     assert chat_key_module._spent_since([manager, member], window_start) == ALLOWANCE + DOLLAR
+
+
+def test_the_counts_add_every_key_that_may_have_spent_in_the_window() -> None:
+    """A key's spend is its use, BYOK use and holds. The recount adds each
+    key that may have spent in the window: an expired one at its spend, a
+    live one at the larger of that and its limit (the whole allowance when
+    it has none). A key disabled before the window began is left out."""
+    now = dt.datetime.now(dt.UTC)
+    window_start = now - CHAT_BROWSER_MEMBER_WINDOW
+    day_ago = (now - dt.timedelta(hours=23)).isoformat()
+    live, expired = (now + dt.timedelta(hours=1)).isoformat(), (now - dt.timedelta(hours=1)).isoformat()
+
+    def member(**fields: Any) -> ApiKeyUsageSnapshot:
+        return _chat_key_at(python_admission_only=True, created_at=day_ago, **fields)
+
+    assert chat_key_module._spent_since([member(expires_at=live, spent=1, byok=20, reserved=300)], window_start) == 321
+    assert chat_key_module._committed_since([member(expires_at=live, spent=1, limit=None)], window_start, now) == ALLOWANCE
+    assert chat_key_module._committed_since([member(expires_at=live, spent=1, limit=40)], window_start, now) == 40
+    both = [member(expires_at=expired, spent=1), member(expires_at=expired, spent=20)]
+    assert chat_key_module._committed_since(both, window_start, now) == 21
+    long_disabled = member(
+        expires_at=live, spent=300, disabled=True, updated_at=(now - dt.timedelta(hours=25)).isoformat(),
+    )
+    assert chat_key_module._committed_since([*both, long_disabled], window_start, now) == 21
+    assert chat_key_module._spent_since([*both, long_disabled], window_start) == 21
+
+
+def test_a_refusal_drops_the_index_rows_of_keys_that_can_no_longer_count(
+    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
+) -> None:
+    """A refused member's index stays as small as their recent keys too: a
+    key disabled before the window began loses its row even when the
+    allowance is used up."""
+    owner, _, workspace_id = _console_client()
+    member, member_id = _member_client(owner, workspace_id)
+    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
+    second = member.post(ISSUE_PATH).json()["data"]["key_hash"]  # freezes the first, unspent
+    assert _spend(second, ALLOWANCE) == ALLOWANCE
+    real_now = dt.datetime.now(dt.UTC)
+    # The first was disabled before this window began; the second expires
+    # within it, so its spend still counts and the allowance is used up.
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=23, minutes=30))
+    assert member.post(ISSUE_PATH).status_code == 429
+    assert first in STORE.chat_browser_key_hashes(workspace_id, member_id)
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=24, minutes=30))
+    assert member.post(ISSUE_PATH).status_code == 429
+    assert sorted(STORE.chat_browser_key_hashes(workspace_id, member_id)) == [second]
 
 
 def test_a_member_key_from_before_the_field_counts_at_its_spend(no_issuance_cap: None) -> None:
