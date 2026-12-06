@@ -298,15 +298,21 @@ it on needs, so an owner does them first.
    requires one for an increase and may write to it before it decides, so it
    must be a mailbox someone reads: a Google account, not a group, with quota
    update permission on the project (an owner has it). Not a service account,
-   which has no mailbox. Store the bare address: no `user:` or `mailto:`
-   prefix, no name or angle brackets. This repository is public, so the
-   address is not in it; Terraform reads the secret and keeps the value
-   hidden in plans.
+   which has no mailbox. Store the bare address, in lower case, with no
+   spaces or newline around it: no `user:` or `mailto:` prefix, no name or
+   angle brackets. IAM keeps members in lower case, and the check below
+   compares exactly. This repository is public, so the address is not in
+   it; Terraform reads the secret and keeps the value hidden in plans.
 
    ```bash
-   printf '%s' 'MAILBOX' | gcloud secrets create tr-quota-contact-email \
+   printf '%s' 'mailbox' | gcloud secrets create tr-quota-contact-email \
      --project=quill-cloud-proxy --replication-policy=automatic --data-file=-
    ```
+
+   That is the secret's version 1, the version
+   `local.gateway_attestation_quota_contact_version` pins. The file reads
+   that version, never `latest`, and so does the apply job's mask
+   (`infra/tools/mask_quota_contact.py`), so both always see the same value.
 
 Before turning it on, check the stored address yourself, in your own
 terminal: what the plan can check is only its shape. The plan stops, without
@@ -317,19 +323,21 @@ plan. Then the apply fails when Google refuses the preferences, after the
 rest of that apply's changes have gone out, and every later apply of this
 root fails the same way until the secret or the switch is fixed; or Google
 accepts them and writes to the wrong mailbox. The apply job masks the
-address in its log while the switch is on, but a refusal still wedges it.
+address in its log, but a refusal still wedges it.
 
 ```bash
-contact="$(gcloud secrets versions access latest --secret=tr-quota-contact-email --project=quill-cloud-proxy)"
-printf '%s\n' "$contact"
+contact="$(gcloud secrets versions access 1 --secret=tr-quota-contact-email --project=quill-cloud-proxy)"
+printf '%q\n' "$contact"
 gcloud projects get-iam-policy quill-cloud-proxy \
   --flatten="bindings[].members" \
   --filter="bindings.members=user:${contact}" \
   --format="value(bindings.role)"
 ```
 
-The first command prints the address: it must be the one you meant, spelled
-right, and a mailbox someone reads. The second lists the roles bound to it as
+Read the version the file pins (1 until it is raised). The first command
+prints the address, quoted so that a stray space or newline shows: it must
+be the one you meant, spelled right, in lower case with nothing around it,
+and a mailbox someone reads. The second lists the roles bound to it as
 a `user:` member, which a group or a service account never is. One of them
 must carry `cloudquotas.quotas.update`: `roles/owner`, `roles/editor`,
 `roles/cloudquotas.admin` or the custom role above. An empty list means the
@@ -354,6 +362,21 @@ plan of this root warns while a decided request was approved below 1,200.
 
 Turned on before the three steps, the apply fails, and so does every later
 apply of this root until the switch is off again or the steps are done.
+
+To change the address later, add a version to the secret, check it as above
+(reading that version), and raise
+`local.gateway_attestation_quota_contact_version` to it in a pull request;
+its apply sends the new address. Disable the old version only after that
+apply, since until then the plan still reads it.
+
+To turn the requests off after they were filed, an operator plans and
+applies the switch set to `false` by hand, before or with the pull request
+that sets it. That plan deletes eight preferences (the provider only
+forgets them; the approved quotas stay), and infra-apply's plan guard
+refuses any deletion, so a pull request merged alone stops every
+post-merge apply until the operator's apply is done. The job's log stays
+masked throughout: the mask reads the address in every preference in
+state, whatever the switch says.
 
 ## Cloud Armor policies
 

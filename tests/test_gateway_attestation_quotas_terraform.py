@@ -11,7 +11,10 @@ properties a later edit must not lose without saying so:
   project the groups run in;
 - the contact address comes from a secret, never from this public repository;
   a value that is not one plain mailbox address stops the plan without being
-  quoted, and the apply job masks the value in its log before Terraform runs;
+  quoted;
+- the apply job masks, before its plan, every address the plan can print: the
+  secret version the file pins (the plan reads the same one, never `latest`)
+  and the address of every preference already in state;
 - a request approved below what it asked for, or denied, warns on every plan,
   never fails it;
 - the file does nothing else, and nothing in it lets the API lower a quota
@@ -20,10 +23,11 @@ properties a later edit must not lose without saying so:
 
 from __future__ import annotations
 
+import json
 import os
 import re
-import shutil
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -281,6 +285,9 @@ ACCEPTED = [
     "ops@example.com",
     "first.last+quota@mail.example.co.uk",
     "a_b%c-d@sub-domain.example.io",
+    "o'brien@example.com",
+    "Mary.O'Neil@example.com",
+    "d'arcy.o'neil-smith@example.com",
     "team5+quota@example.com",
     "first.Last_5%x-y@example.com",
     "a.b.c@example.com",
@@ -300,6 +307,13 @@ REFUSED = [
     '"ops@example.com"',
     '"ops@example.com',
     "'ops@example.com",
+    "'ops@example.com'",
+    "ops@example.com'",
+    "ops'@example.com",
+    "o''brien@example.com",
+    "o'.brien@example.com",
+    "o.'brien@example.com",
+    "o'brien@exa'mple.com",
     "<ops@example.com>",
     "<ops@example.com",
     "Ops Team <ops@example.com>",
@@ -387,6 +401,10 @@ def contact_problems(raw: str) -> list[str]:
     data = re.search(r'^data "google_secret_manager_secret_version" "gateway_attestation_quota_contact" \{\n(.*?)^\}', text, re.MULTILINE | re.DOTALL)
     if data is None or re.findall(r"^  secret\s*=\s*(.+)$", data.group(1), re.MULTILINE) != [f'"{CONTACT_SECRET}"']:
         problems.append("the contact is not read from its secret")
+    if data is None or re.findall(r"^  version\s*=\s*(.+)$", data.group(1), re.MULTILINE) != [
+        "local.gateway_attestation_quota_contact_version"
+    ]:
+        problems.append("the secret is not read at the pinned version")
     if f"gateway_attestation_quota_contact = one({CONTACT_DATA}[*].secret_data)\n" not in text:
         problems.append("the local is not the secret's value")
     if settings(text).get("contact_email") != [SETTINGS["contact_email"]]:
@@ -597,9 +615,16 @@ def test_the_checks_find_what_they_guard_against() -> None:
 
 
 WORKFLOWS = ROOT / ".github" / "workflows"
+MASK_SCRIPT = ROOT / "infra" / "tools" / "mask_quota_contact.py"
 MASK_STEP = "Mask the quota contact address"
+MASK_COMMAND = "python3 src/infra/tools/mask_quota_contact.py src/infra"
+INIT_COMMAND = "terraform -chdir=src/infra init"
 PLAN_OR_APPLY = re.compile(r"\bterraform\b[^\n]*\b(?:plan|apply)\b")
-SECRET_READ = f"secrets versions access latest --secret={CONTACT_SECRET} --project={PROJECT}"
+VERSION_LINE = re.compile(r"^  gateway_attestation_quota_contact_version = ([1-9][0-9]*)$", re.MULTILINE)
+
+
+def secret_read(version: int) -> str:
+    return f"gcloud secrets versions access {version} --secret={CONTACT_SECRET} --project={PROJECT}"
 
 
 def workflows() -> dict[str, dict]:
@@ -607,7 +632,7 @@ def workflows() -> dict[str, dict]:
 
 
 def terraform_jobs(found: dict[str, dict]) -> dict[tuple[str, str], list[dict]]:
-    """Every job, in every workflow, that runs a Terraform plan or apply: the jobs that can read the secret."""
+    """Every job, in every workflow, that runs a Terraform plan or apply: the jobs that can print the contact."""
     jobs = {}
     for file, workflow in found.items():
         for name, job in (workflow.get("jobs") or {}).items():
@@ -618,144 +643,248 @@ def terraform_jobs(found: dict[str, dict]) -> dict[tuple[str, str], list[dict]]:
 
 
 def mask_step_problems(steps: list[dict]) -> list[str]:
-    """Why a job's mask step does not run first, every time, quietly; empty when it does."""
+    """Why a job's mask does not run after init and before everything else, every time; empty when it does."""
     named = [index for index, step in enumerate(steps) if step.get("name") == MASK_STEP]
     if len(named) != 1:
         return ["the job has no single mask step"]
     mask = named[0]
     step = steps[mask]
     problems = []
-    terraform = [
-        index
-        for index, other in enumerate(steps)
-        if index != mask
-        and ("setup-terraform" in str(other.get("uses", "")) or re.search(r"\bterraform\b", str(other.get("run", ""))))
-    ]
-    if not terraform or min(terraform) < mask:
-        problems.append("a Terraform step runs before the mask")
-    signed_in = [index for index, other in enumerate(steps) if "/gcp-auth@" in str(other.get("uses", ""))]
-    if not signed_in or min(signed_in) > mask:
-        problems.append("the mask runs before the job can read the secret")
+    if str(step.get("run", "")).strip() != MASK_COMMAND or set(step) - {"name", "run"}:
+        problems.append("the mask step is not just the mask script, run every time")
+
+    def uses(index: int, action: str) -> bool:
+        return f"/{action}@" in str(steps[index].get("uses", ""))
+
+    before, after = range(mask), range(mask + 1, len(steps))
+    runs_before = [str(steps[index].get("run", "")).strip() for index in before if "run" in steps[index]]
+    if [run for run in runs_before if re.search(r"\bterraform\b", run)] != [INIT_COMMAND]:
+        problems.append("something but terraform init runs before the mask")
+    if not all(any(uses(index, action) for index in before) for action in ("gcp-auth", "setup-gcloud", "setup-terraform")):
+        problems.append("the mask runs before the job can read the secret and the state")
+    if not any(PLAN_OR_APPLY.search(str(steps[index].get("run", ""))) for index in after):
+        problems.append("no plan follows the mask")
     checkout = [other for other in steps if str(other.get("uses", "")).startswith("actions/checkout@")]
     if len(checkout) != 1 or (checkout[0].get("with") or {}).get("path") != "src":
-        problems.append("the repository is not checked out at src/, where the mask step reads the switch")
-    if "if" in step or "continue-on-error" in step or step.get("shell") != "bash":
-        problems.append("the mask step can be skipped, or fail without stopping the job")
-    run = str(step.get("run", ""))
-    if not run.startswith("set -euo pipefail\n") or re.search(r"set -[a-z]*x|xtrace|GITHUB_|\$\{\{", run):
-        problems.append("the mask step can print, pass on or splice in the value")
-    if f"src/{TERRAFORM.relative_to(ROOT).as_posix()}" not in run or SECRET_READ not in run:
-        problems.append("the mask step does not read this file's switch and its secret")
+        problems.append("the repository is not checked out at src/, where the mask reads the switch")
     return problems
 
 
-def mask_behaviour_problems(run: str, root: Path) -> list[str]:
-    """Run the step's script against the file switched on and off, with a stand-in gcloud; empty when it masks right."""
-    bash = shutil.which("bash")
-    assert bash is not None
-    raw = TERRAFORM.read_text(encoding="utf-8")
+def state_of(*contacts: str) -> str:
+    """A state, as `terraform state pull` prints it, with a preference per contact and one unrelated resource."""
+    resources: list[dict] = []
+    if contacts:
+        resources.append({
+            "mode": "managed",
+            "type": "google_cloud_quotas_quota_preference",
+            "name": "gateway_attestation",
+            "instances": [
+                {"index_key": f"key-{index}", "attributes": {"contact_email": contact}}
+                for index, contact in enumerate(contacts)
+            ],
+        })
+    resources.append({
+        "mode": "managed",
+        "type": "google_service_account",
+        "name": "unrelated",
+        "instances": [{"attributes": {"email": "robot@example.com"}}],
+    })
+    return json.dumps({"version": 4, "resources": resources})
+
+
+def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
+    """Run the mask script against the file switched on and off, with stand-in gcloud and terraform."""
     problems = []
 
-    def run_step(on: bool, stored: str, status: int = 0) -> tuple[int, list[str], list[str]]:
+    def run_mask(
+        on: bool,
+        stored: dict[str, str],
+        state: str = "",
+        version: int = 1,
+        gcloud_status: int = 0,
+        state_status: int = 0,
+    ) -> tuple[int, list[str], str, list[str]]:
         case = Path(tempfile.mkdtemp(dir=root))
-        (case / "src" / "infra").mkdir(parents=True)
-        (case / "src" / "infra" / TERRAFORM.name).write_text(with_switch(raw, on), encoding="utf-8")
-        (case / "bin").mkdir()
-        calls = case / "gcloud-calls"
-        fake = case / "bin" / "gcloud"
-        fake.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nprintf "%s" "$STORED"\nexit {status}\n', encoding="utf-8")
-        fake.chmod(0o755)
-        result = subprocess.run(  # noqa: S603 - the workflow's own step, with a stand-in gcloud first on PATH
-            [bash, "-c", run],
-            cwd=case,
-            env={**os.environ, "PATH": f"{case / 'bin'}{os.pathsep}{os.environ['PATH']}", "STORED": stored},
+        infra = case / "infra"
+        infra.mkdir()
+        text = VERSION_LINE.sub(f"  gateway_attestation_quota_contact_version = {version}", with_switch(raw, on))
+        (infra / TERRAFORM.name).write_text(text, encoding="utf-8")
+        bin_dir = case / "bin"
+        bin_dir.mkdir()
+        calls = case / "calls"
+        (bin_dir / "gcloud").write_text(
+            '#!/bin/sh\necho "gcloud $*" >> "$CALLS"\n'
+            'case "$4" in 1) printf "%s" "$VERSION_1" ;; 2) printf "%s" "$VERSION_2" ;;'
+            ' latest) printf "%s" "$VERSION_LATEST" ;; *) exit 3 ;; esac\nexit "$GCLOUD_STATUS"\n',
+            encoding="utf-8",
+        )
+        (bin_dir / "terraform").write_text(
+            '#!/bin/sh\necho "terraform $*" >> "$CALLS"\n'
+            'if [ "$2 $3" = "state pull" ]; then printf "%s" "$STATE"; exit "$STATE_STATUS"; fi\nexit 9\n',
+            encoding="utf-8",
+        )
+        for fake in bin_dir.iterdir():
+            fake.chmod(0o755)
+        env = {
+            **os.environ,
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "CALLS": str(calls),
+            "STATE": state,
+            "GCLOUD_STATUS": str(gcloud_status),
+            "STATE_STATUS": str(state_status),
+            **{f"VERSION_{key.upper()}": value for key, value in stored.items()},
+        }
+        result = subprocess.run(  # noqa: S603 - the repository's mask script, with stand-ins first on PATH
+            [sys.executable, str(script), str(infra)],
+            env=env,
             capture_output=True,
             text=True,
             timeout=30,
             check=False,
         )
-        read = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-        return result.returncode, result.stdout.splitlines(), read
+        made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        return result.returncode, result.stdout.splitlines(), result.stderr, made
 
     def masks(*values: str) -> list[str]:
         return [f"::add-mask::{value}" for value in values]
 
-    # Stored with spaces and a newline around it, as a hand-made version may be.
-    expected = {
-        "  Ops.Team+quota@Example.com\n": masks("Ops.Team+quota@Example.com", "ops.team+quota@example.com"),
-        "first@example.com\n\nsecond@example.com": masks(*["first@example.com"] * 2, *["second@example.com"] * 2),
-        # The runner unescapes %25 and %0D, so the step escapes them first.
-        "a%25b@example.com": masks(*["a%2525b@example.com"] * 2),
-        "a\rb@example.com": masks(*["a%0Db@example.com"] * 2),
-        # Read and printed as stored: no backslash is taken for an escape.
-        "a\\b@example.com": masks(*["a\\b@example.com"] * 2),
+    def pull(infra_calls: list[str]) -> list[str]:
+        return [call for call in infra_calls if call.startswith("terraform ")]
+
+    # Switched on, the pinned version and nothing else, as trimspace() leaves
+    # it (a trailing no-break space included) and in lower case; never
+    # `latest`, which here is another address, as after a rotation.
+    expected_on = {
+        "  Ops.Team+quota@Example.com \n": masks("Ops.Team+quota@Example.com", "ops.team+quota@example.com"),
+        "　ops@example.com ": masks("ops@example.com"),
+        "first@example.com\n\nsecond@example.com": masks("first@example.com", "second@example.com"),
+        # The runner unescapes %25 and %0D, so the script escapes them first.
+        "a%25b@example.com": masks("a%2525b@example.com"),
+        "a\rb@example.com": masks("a%0Db@example.com"),
+        # Printed as stored: no backslash is taken for an escape.
+        "a\\b@example.com": masks("a\\b@example.com"),
     }
-    for stored, lines in expected.items():
-        status, output, read = run_step(True, stored)
-        if status != 0 or output != lines:
-            problems.append(f"switched on, it does not mask {stored!r} as stored and in lower case, and print only that")
-        if read != [SECRET_READ]:
-            problems.append("switched on, it does not read the secret once")
-    status, output, read = run_step(True, "ops@example.com", status=1)
-    if status == 0 or output:
-        problems.append("switched on, an unreadable secret does not stop the job before Terraform runs")
-    status, output, read = run_step(False, "ops@example.com")
-    if status != 0 or output or read:
-        problems.append("switched off, it reads or prints something")
+    for stored, lines in expected_on.items():
+        status, output, errors, made = run_mask(True, {"1": stored, "latest": "rotated@example.com"})
+        if status != 0 or output != lines or errors:
+            problems.append(f"switched on, it does not mask {stored!r} as trimmed and in lower case, and print only that")
+        if [call for call in made if call.startswith("gcloud ")] != [secret_read(1)] or len(pull(made)) != 1:
+            problems.append("switched on, it does not read the pinned version once, and the state once")
+
+    # The pin raised to 2 while state still holds the old address: both.
+    status, output, errors, made = run_mask(
+        True, {"1": "old@example.com", "2": "new@example.com", "latest": "newest@example.com"},
+        state=state_of("old@example.com", "old@example.com"), version=2,
+    )
+    if status != 0 or output != masks("new@example.com", "old@example.com") or errors:
+        problems.append("after a rotation, it does not mask the pinned address and the one in state")
+    if [call for call in made if call.startswith("gcloud ")] != [secret_read(2)]:
+        problems.append("after a rotation, it does not read the version the file pins")
+
+    # Switched off with preferences in state (a turn-off, or a partial
+    # apply): the addresses in state, and no secret read.
+    status, output, errors, made = run_mask(
+        False, {"1": "unused@example.com"}, state=state_of("Kept@Example.com", "second@example.com"),
+    )
+    if status != 0 or output != masks("Kept@Example.com", "kept@example.com", "second@example.com") or errors:
+        problems.append("switched off, it does not mask the addresses still in state")
+    if [call for call in made if call.startswith("gcloud ")]:
+        problems.append("switched off, it reads the secret")
+
+    # Switched off with no preference in state: nothing read, nothing printed.
+    for state in ("", state_of()):
+        status, output, errors, made = run_mask(False, {"1": "unused@example.com"}, state=state)
+        if status != 0 or output or errors or [call for call in made if call.startswith("gcloud ")]:
+            problems.append("switched off with no preference in state, it reads the secret or prints something")
+        if len(pull(made)) != 1:
+            problems.append("it does not read the state")
+
+    # What it cannot read stops the job before the plan, with nothing masked.
+    for on, state, gcloud_status, state_status, what in (
+        (True, "", 1, 0, "an unreadable secret"),
+        (True, "", 0, 1, "an unreadable state"),
+        (False, "", 0, 1, "an unreadable state"),
+        (False, "not a state", 0, 0, "a state it cannot parse"),
+    ):
+        status, output, _, _ = run_mask(
+            on, {"1": "ops@example.com"}, state=state, gcloud_status=gcloud_status, state_status=state_status
+        )
+        if status == 0 or output:
+            problems.append(f"switched {'on' if on else 'off'}, {what} does not stop the job")
     return problems
 
 
-def test_every_job_that_plans_masks_the_contact_before_terraform_runs(tmp_path: Path) -> None:
-    # An API refusal at apply can quote the contact, and the apply log is
-    # public; Terraform's own hiding stops at its plan. infra-apply.yml's apply
-    # job is the one job that plans this root; the mask step comes first in it.
+def test_every_job_that_plans_masks_the_contact_after_init_and_before_the_plan(tmp_path: Path) -> None:
+    # An API refusal at apply can quote the contact, and so can the plan of a
+    # preference in state; the apply log is public. infra-apply.yml's apply
+    # job is the one job that plans this root.
     jobs = terraform_jobs(workflows())
     assert list(jobs) == [("infra-apply.yml", "apply")]
-    steps = jobs[("infra-apply.yml", "apply")]
-    assert mask_step_problems(steps) == []
-    run = next(step["run"] for step in steps if step.get("name") == MASK_STEP)
-    assert mask_behaviour_problems(run, tmp_path) == []
+    assert mask_step_problems(jobs[("infra-apply.yml", "apply")]) == []
+    assert mask_behaviour_problems(MASK_SCRIPT, TERRAFORM.read_text(encoding="utf-8"), tmp_path) == []
+
+
+def test_the_plan_and_the_mask_read_the_same_pinned_version() -> None:
+    # Both read one immutable version, so a version added between the mask
+    # and the plan cannot reach the plan unmasked.
+    text = source()
+    data = block(text, CONTACT_BLOCK)
+    assert re.findall(r"^  version\s*=\s*(.+)$", data, re.MULTILINE) == ["local.gateway_attestation_quota_contact_version"]
+    assert [int(found) for found in VERSION_LINE.findall(text)] == [1]
+    script = MASK_SCRIPT.read_text(encoding="utf-8")
+    assert VERSION_LINE.pattern in script and SWITCH.pattern in script
+    assert '"latest"' not in script and "'latest'" not in script
 
 
 def test_the_mask_checks_find_what_they_guard_against(tmp_path: Path) -> None:
     found = workflows()
     steps = terraform_jobs(found)[("infra-apply.yml", "apply")]
     mask = next(index for index, step in enumerate(steps) if step.get("name") == MASK_STEP)
+    init = next(index for index, step in enumerate(steps) if str(step.get("run", "")).strip() == INIT_COMMAND)
     plan = next(index for index, step in enumerate(steps) if step.get("name") == "Plan static infrastructure")
-    run = steps[mask]["run"]
+    others = [step for index, step in enumerate(steps) if index != mask]
 
-    missing = [step for index, step in enumerate(steps) if index != mask]
-    late = [*missing[:plan], steps[mask], *missing[plan:]]
-    early = [steps[mask], *missing]
-    assert mask_step_problems(missing) != []
-    assert mask_step_problems(late) != []
-    assert mask_step_problems(early) != []
-    for change in ({"if": "${{ always() }}"}, {"continue-on-error": True}, {"shell": "sh"}):
-        assert mask_step_problems([*steps[:mask], {**steps[mask], **change}, *steps[mask + 1 :]]) != []
-    for edited in (
-        run.replace("set -euo pipefail\n", "set -euxo pipefail\n"),
-        run.replace("set -euo pipefail\n", ""),
-        run.replace('done <<<"$contact"\n', 'done <<<"$contact"\n  echo "CONTACT=${contact}" >> "$GITHUB_ENV"\n'),
-        run.replace("src/infra/", "infra/"),
-        run.replace(f"--secret={CONTACT_SECRET}", "--secret=tr-laptop-key-known-addresses"),
+    assert mask_step_problems(others) != []
+    assert mask_step_problems([*others[:init], steps[mask], *others[init:]]) != []
+    assert mask_step_problems([*others[: plan - 1], steps[mask], *others[plan - 1 :]]) == []
+    assert mask_step_problems([*others[:plan], steps[mask], *others[plan:]]) != []
+    for change in (
+        {"if": "${{ always() }}"},
+        {"continue-on-error": True},
+        {"run": MASK_COMMAND + " || true"},
+        {"run": "python3 src/infra/tools/mask_quota_contact.py infra"},
     ):
-        assert edited != run
-        assert mask_step_problems([*steps[:mask], {**steps[mask], "run": edited}, *steps[mask + 1 :]]) != []
+        assert mask_step_problems([*steps[:mask], {**steps[mask], **change}, *steps[mask + 1 :]]) != []
+    assert mask_step_problems(
+        [*steps[:init], {**steps[init], "run": INIT_COMMAND + " && terraform -chdir=src/infra plan"}, *steps[init + 1 :]]
+    ) != []
 
     extra = dict(found)
     extra["other.yml"] = {"jobs": {"plan": {"steps": [{"run": "terraform -chdir=infra plan"}]}}}
     assert list(terraform_jobs(extra)) != [("infra-apply.yml", "apply")]
 
+    raw = TERRAFORM.read_text(encoding="utf-8")
+    pinned = "  version = local.gateway_attestation_quota_contact_version\n"
+    assert raw.count(pinned) == 1
+    unpinned = uncommented(raw.replace(pinned, ""))
+    assert re.findall(r"^  version\s*=\s*(.+)$", block(unpinned, CONTACT_BLOCK), re.MULTILINE) != [
+        "local.gateway_attestation_quota_contact_version"
+    ]
+
+    script = MASK_SCRIPT.read_text(encoding="utf-8")
     for edited in (
-        run.replace("= true$'", "= (true|false)$'"),
-        run.replace("= true$'", "= on$'"),
-        run.replace("printf '::add-mask::%s", "printf '%s"),
-        run.replace('"$(printf ' + "'%s'" + ' "$line" | tr ' + "'[:upper:]' '[:lower:]')" + '"', '"$line"'),
-        run.replace('form="${form//[%]/%25}"', ":"),
-        run.replace('${form//"$cr"/%0D}', "${form}"),
-        run.replace("[[ -n \"$line\" ]] || continue\n", ""),
-        run.replace("sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'", "cat"),
-        run.replace("set -euo pipefail\n", ""),
+        script.replace('["gcloud", "secrets", "versions", "access", version,', '["gcloud", "secrets", "versions", "access", "latest",'),
+        script.replace("    values = addresses_in_state(root)\n", "    values = []\n"),
+        script.replace("    if switched_on:\n", "    if True:\n"),
+        script.replace("[piece, piece.lower()]", "[piece]"),
+        script.replace('.replace("%", "%25")', ""),
+        script.replace('.replace("\\r", "%0D")', ""),
+        script.replace("\\xa0", ""),
+        script.replace('        fail("terraform state pull failed, so what the plan can print is unknown", pulled.stderr)\n', "        pass\n"),
+        script.replace('        fail(f"cannot read version {version} of {SECRET}", read.stderr.decode("utf-8", "replace"))\n', "        pass\n"),
+        script.replace("    for form in masked:\n", "    print(values, file=sys.stderr)\n    for form in masked:\n"),
     ):
-        assert edited != run, edited
-        assert mask_behaviour_problems(edited, tmp_path) != [], edited
+        assert edited != script
+        mutated = Path(tempfile.mkdtemp(dir=tmp_path)) / MASK_SCRIPT.name
+        mutated.write_text(edited, encoding="utf-8")
+        assert mask_behaviour_problems(mutated, raw, tmp_path) != [], edited

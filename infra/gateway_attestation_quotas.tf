@@ -34,7 +34,8 @@
 #      only that permission to what roles/viewer gives. The narrowest is a
 #      custom role holding the two, bound to tr-deploy.
 #   3. Store the contact address (THE CONTACT, below) in a new secret,
-#      tr-quota-contact-email.
+#      tr-quota-contact-email. Its first version is 1, the version this file
+#      pins.
 #
 # The commands are in infra/README.md ("Gateway attestation quotas"): the
 # Spanner schema review (tests/conformance/spanner_schema_source.py) reads
@@ -55,19 +56,29 @@
 #
 # The precondition below stops the plan, with a fixed message that never
 # quotes the value, unless it is one plain address: letters, digits and
-# _%+- in dot-separated parts, at a host name, not a service account's (no
-# mailbox) and not a googlegroups.com group. A prefix (user:, mailto:), a
-# quote or bracket, or a list fails it. It reads only the shape: a
-# well-formed address with a typo, a group on a company domain, or an
-# account without the permission passes the plan, then fails at apply or
-# sends Google's questions to the wrong mailbox. An API refusal can quote the
-# address, so infra-apply.yml masks the value in the job's log before any
-# Terraform command runs while the switch is on. The owner checks the value
-# before turning the switch on (infra/README.md).
+# _%+- in dot-separated parts, an apostrophe only between two of those (as
+# in o'brien), at a host name, not a service account's (no mailbox) and not
+# a googlegroups.com group. A prefix (user:, mailto:), a wrapping quote or
+# bracket, or a list fails it. It reads only the shape: a well-formed
+# address with a typo, a group on a company domain, or an account without
+# the permission passes the plan, then fails at apply or sends Google's
+# questions to the wrong mailbox. The owner checks the value before turning
+# the switch on (infra/README.md).
 #
-# To change it, add a version to the secret; the next apply sends the new
-# address. Every apply with the switch on reads the newest version, so add
-# the replacement before disabling an old one.
+# The plan prints the address only as hidden, but an API refusal at apply
+# can quote it, and so can the plan of a preference already in state (the
+# provider keeps the address there and does not mark it sensitive). So
+# infra-apply.yml runs infra/tools/mask_quota_contact.py after init and
+# before the plan: it masks, for the rest of the job's log, the secret
+# version pinned below (while the switch is on) and the address in every
+# preference in state (whatever the switch says).
+#
+# The version is pinned, not `latest`, so the mask and the plan read the
+# same immutable value: a version added between the two cannot be sent
+# unmasked. To change the address, add a version to the secret, then raise
+# local.gateway_attestation_quota_contact_version to it in a pull request;
+# its apply sends the new address. Disable the old version only after that
+# apply: until then the plan still reads it.
 #
 # THE REGIONS
 #
@@ -107,7 +118,11 @@
 # The provider never deletes a preference: a planned deletion only forgets
 # it, and infra-apply's plan guard refuses deletions anyway. Turning the
 # switch off after the requests were filed plans eight such deletions, and
-# is an operator's plan and apply. The quotas Google approved stay.
+# is an operator's plan and apply, done before (or with) the pull request
+# that turns it off: merged alone, its post-merge apply stops at the plan
+# guard, and so does every later apply until the operator's apply is done.
+# The job's log stays masked either way: the mask reads the addresses in
+# state, whatever the switch says. The quotas Google approved stay.
 #
 # A preference Terraform has forgotten (that, or `terraform state rm`) still
 # exists. Planned again, it is a creation the API refuses, because its id,
@@ -146,6 +161,10 @@ locals {
   # Requests a minute, per region, for each quota.
   gateway_attestation_quota_value = 1200
 
+  # The version of tr-quota-contact-email the requests send, pinned so the
+  # apply job's mask reads the same one (THE CONTACT, above).
+  gateway_attestation_quota_contact_version = 1
+
   gateway_attestation_quotas = local.gateway_attestation_quotas_enabled ? merge([
     for metric, quota_id in local.gateway_attestation_quota_ids : {
       for region in local.gateway_attestation_regions :
@@ -162,6 +181,7 @@ data "google_secret_manager_secret_version" "gateway_attestation_quota_contact" 
 
   project = local.gcp_project_id
   secret  = "tr-quota-contact-email"
+  version = local.gateway_attestation_quota_contact_version
 }
 
 resource "google_cloud_quotas_quota_preference" "gateway_attestation" {
@@ -183,7 +203,7 @@ resource "google_cloud_quotas_quota_preference" "gateway_attestation" {
     # Fixed message, never the value: the apply log is public.
     precondition {
       condition = (
-        can(regex("^[A-Za-z0-9_%+-]+(\\.[A-Za-z0-9_%+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$", trimspace(local.gateway_attestation_quota_contact)))
+        can(regex("^[A-Za-z0-9_%+-]+('[A-Za-z0-9_%+-]+)*(\\.[A-Za-z0-9_%+-]+('[A-Za-z0-9_%+-]+)*)*@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$", trimspace(local.gateway_attestation_quota_contact)))
         && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), "gserviceaccount.com")
         && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), "@googlegroups.com")
       )
