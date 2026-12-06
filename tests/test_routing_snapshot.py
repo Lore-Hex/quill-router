@@ -434,6 +434,13 @@ def test_min_privacy_and_require_parameters_spellings_are_what_routing_parses(li
             assert mine == python, body
 
 
+_MISTRAL_EXPLICIT_ORIGIN = {
+    ("mistral", "mistralai/mistral-embed"), ("mistral", "mistralai/codestral-embed"),
+    ("mistral", "mistralai/voxtral-mini-tts-3"), ("mistral", "mistralai/voxtral-mini-transcribe-3"),
+    ("mistral", "mistralai/voxtral-small-transcribe-3"),
+}
+
+
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
     snapshot, inputs = live
     raw = {e.id: e for e in inputs.endpoints}
@@ -454,6 +461,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
+                *_MISTRAL_EXPLICIT_ORIGIN,
             }
         )
         for region in sorted(regions):
@@ -521,6 +529,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
                 ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
+                *_MISTRAL_EXPLICIT_ORIGIN,
             }
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
