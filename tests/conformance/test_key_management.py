@@ -144,6 +144,43 @@ def test_chat_browser_key_index_and_freeze(store, unique, user_id, workspace_id)
     assert store.chat_browser_key_hashes(workspace_id, other_user) == [key_c.hash]
 
 
+def test_python_admission_only_round_trips(store, unique, user_id, workspace_id):
+    """python_admission_only is written at creation and read back by every
+    backend: absent is False, True and False come back as given, through
+    each read the gateway and the console use. An edit (a rename, a lower
+    limit, the chat key freeze) keeps it: a key that lost it would come into
+    the fast path edge's soft cap cohort."""
+    for flag in (None, True, False):
+        extra = {} if flag is None else {"python_admission_only": flag}
+        raw, key = store.create_api_key(
+            workspace_id=workspace_id, name=f"admission-{flag}", creator_user_id=user_id,
+            limit_microdollars=5_000_000, **extra,
+        )
+        want = flag is True
+        assert key.python_admission_only is want, flag
+        reads = {
+            "hash": store.get_key_by_hash(key.hash),
+            "lookup": store.get_key_by_lookup_hash(key.lookup_hash),
+            "raw": store.get_key_by_raw(raw),
+            "list": next(k for k in store.list_keys(workspace_id) if k.hash == key.hash),
+            "usage": next(
+                row.api_key for row in store.list_api_keys_with_usage(workspace_id)
+                if row.api_key.hash == key.hash
+            ),
+        }
+        for read, again in reads.items():
+            assert again is not None and again.python_admission_only is want, (flag, read)
+        for patch in (
+            {"name": f"renamed-{flag}"},
+            {"limit_microdollars": 4_000_000},
+            {"disabled": True, "limit_microdollars": 0},
+        ):
+            edited = store.update_key(key.hash, patch)
+            assert edited is not None and edited.python_admission_only is want, (flag, patch)
+            again = store.get_key_by_hash(key.hash)
+            assert again is not None and again.python_admission_only is want, (flag, patch)
+
+
 def test_forget_expired_chat_browser_keys_prunes_only_expired_rows(store, unique, user_id, workspace_id):
     """Each backend stores a row's expiry with the index row itself, so the
     owner-side prune removes only rows that expired before the cutoff and keeps

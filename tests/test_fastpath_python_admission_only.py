@@ -98,6 +98,58 @@ def test_python_holds_every_request_on_a_key_python_admits() -> None:
     assert snapshot.reserved_microdollars == sum(held) == reserved()
 
 
+OVERRUN_LIMIT = 200_000
+
+
+@pytest.mark.parametrize(
+    "kind", [{"python_admission_only": True}, {"budget_strict": True}], ids=["python_admits", "strict"],
+)
+def test_a_settle_above_the_estimate_books_the_same_as_on_a_strict_key(kind: dict[str, bool]) -> None:
+    """Authorize holds the estimate in the key's rows only while it fits the
+    limit (storage_gcp_counter_dml.reserve_key_statement, and
+    storage_gcp_strict_budget.reserve_strict_key for a strict key). Settle
+    books the actual cost and releases the hold with no limit check
+    (release_key_statement); for a catalog route an actual above the
+    estimate is logged as billing.settlement_exceeded_reservation and booked
+    (routes/internal/gateway.py). So a key Python admits overruns its limit
+    by a request's overrun exactly as a strict key does, and the next
+    request on either is refused. The prompt delivered here is four times
+    its estimate, as tools or a tokenizer that counts more than four
+    characters a token can make it."""
+    store, db = make_fake_store()
+    workspace = store.create_workspace("owner", "chat", trial_credit_microdollars=5_000_000)
+    _, key = store.create_api_key(
+        workspace_id=workspace.id, creator_user_id="member", name="overrun-synthetic",
+        limit_microdollars=OVERRUN_LIMIT, include_byok_in_limit=True, **kind,
+    )
+    configure_store(store)
+    client = TestClient(create_app(Settings(environment="test"), configure_store_arg=False,
+                                   init_observability=False))
+    request = {"api_key_hash": key.hash, "model": "anthropic/claude-opus-4.7",
+               "estimated_input_tokens": 20_000, "max_tokens": 1_024}
+
+    def rows() -> tuple[int, int]:
+        mine = [row for (key_hash, _shard), row in db.typed["tr_key_limit"].items() if key_hash == key.hash]
+        return sum(row["usage"] for row in mine), sum(row["reserved"] for row in mine)
+
+    authorized = client.post("/v1/internal/gateway/authorize", json={**request, "idempotency_key": "overrun"})
+    assert authorized.status_code == 200, authorized.text
+    estimate = authorized.json()["data"]["estimated_cost_microdollars"]
+    assert 0 < estimate < OVERRUN_LIMIT and rows() == (0, estimate)
+    settled = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": authorized.json()["data"]["authorization_id"],
+        "actual_input_tokens": 4 * 20_000, "actual_output_tokens": 1_024,
+        "request_id": "overrun", "elapsed_seconds": 1.0,
+    })
+    assert settled.status_code == 200, settled.text
+    charged = settled.json()["data"]["cost_microdollars"]
+    assert charged > OVERRUN_LIMIT > estimate
+    assert rows() == (charged, 0)
+    refused = client.post("/v1/internal/gateway/authorize", json={**request, "idempotency_key": "after"})
+    assert refused.status_code == 402, refused.text
+    assert rows() == (charged, 0)
+
+
 @pytest.mark.parametrize(
     ("value", "kept_off"),
     [(True, True), (False, False), (None, True), ("false", True), ("true", True), (0, True), (1, True), ([], True)],
@@ -173,10 +225,30 @@ def test_every_key_creator_stores_the_field() -> None:
         assert default.python_admission_only is False
 
 
-def _rollout_soft_caps() -> str:
-    rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
-    [mode] = re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"', rollout)
+def _soft_caps_in(rollout: str) -> str:
+    # The ENV_VARS array's own entry line; a comment or note that names the setting is not it.
+    [env_vars] = re.findall(r"(?ms)^ENV_VARS=\($(.*?)^\)$", rollout)
+    [mode] = re.findall(r'(?m)^\s*"TR_FASTPATH_PILOT_SOFT_CAPS=([^"]*)"\s*$', env_vars)
     return mode
+
+
+def _rollout_soft_caps() -> str:
+    return _soft_caps_in((ROOT / "scripts" / "deploy" / "rollout.sh").read_text())
+
+
+def test_the_soft_caps_mode_is_read_from_the_env_vars_entry_alone() -> None:
+    rollout = (
+        '# rollback: set "TR_FASTPATH_PILOT_SOFT_CAPS=off" and redeploy\n'
+        "ENV_VARS=(\n"
+        '  "TR_FASTPATH_PILOT_STRICT_KEYS=enforce"\n'
+        '  # was "TR_FASTPATH_PILOT_SOFT_CAPS=enforce" before the edge rolled back\n'
+        '  "TR_FASTPATH_PILOT_SOFT_CAPS=shadow"\n'
+        ")\n"
+        'echo "TR_FASTPATH_PILOT_SOFT_CAPS=enforce"\n'
+    )
+    assert _soft_caps_in(rollout) == "shadow"
+    with pytest.raises(ValueError):
+        _soft_caps_in(rollout.replace('  "TR_FASTPATH_PILOT_SOFT_CAPS=shadow"\n', ""))
 
 
 def _pinned_release() -> str:

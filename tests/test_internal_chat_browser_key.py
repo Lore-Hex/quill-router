@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import functools
 import importlib.util
 import os
 from pathlib import Path
@@ -462,14 +463,11 @@ def test_member_reissue_counts_holds_still_in_flight(no_issuance_cap: None) -> N
 KEY_CAP_VECTORS = Path(__file__).resolve().parents[1] / "scripts" / "fastpath" / "key_cap_vectors.py"
 
 
-def _edge_reads_a_cap(key_hash: str) -> bool:
-    """Whether the fast path edge reads a lifetime cap on the stored key:
-    gwstate.ParseKey's reading as scripts/fastpath/key_cap_vectors.py's
-    _go_facts states it, which fastpath/testdata/key_cap_vectors_v1.json
-    holds the Go port to. Under fastpath_pilot_soft_caps=enforce the edge
-    may answer a request on such a key itself. The script clears every TR_
-    variable when imported (its own runs must not read the shell's); they
-    are put back at once."""
+@functools.lru_cache(maxsize=1)
+def _key_cap_vectors() -> Any:
+    """scripts/fastpath/key_cap_vectors.py, loaded once. The script clears
+    every TR_ variable when imported (its own runs must not read the
+    shell's); they are put back at once."""
     saved = {name: value for name, value in os.environ.items() if name.startswith("TR_")}
     try:
         spec = importlib.util.spec_from_file_location("_chat_key_cap_vectors", KEY_CAP_VECTORS)
@@ -478,7 +476,16 @@ def _edge_reads_a_cap(key_hash: str) -> bool:
         spec.loader.exec_module(vectors)
     finally:
         os.environ.update(saved)
-    return isinstance(vectors._go_facts(json_body(STORE.get_key_by_hash(key_hash))), dict)
+    return vectors
+
+
+def _edge_reads_a_cap(key_hash: str) -> bool:
+    """Whether the fast path edge reads a lifetime cap on the stored key:
+    gwstate.ParseKey's reading as scripts/fastpath/key_cap_vectors.py's
+    _go_facts states it, which fastpath/testdata/key_cap_vectors_v1.json
+    holds the Go port to. Under fastpath_pilot_soft_caps=enforce the edge
+    may answer a request on such a key itself."""
+    return isinstance(_key_cap_vectors()._go_facts(json_body(STORE.get_key_by_hash(key_hash))), dict)
 
 
 def test_member_chat_keys_python_admits_and_are_not_strict(no_issuance_cap: None) -> None:
@@ -534,8 +541,155 @@ def test_member_reissue_counts_requests_in_flight_the_edge_could_answer(no_issua
     assert total == spent == ALLOWANCE
 
 
+# A request on the chat page: the enclave estimates its prompt as chars/4 over
+# the messages; the provider's tokenizer can count several times that (text
+# that splits finer than four characters a token, tool definitions the
+# estimate does not see).
+OVERRUN_MODEL = "anthropic/claude-opus-4.7"
+PROMPT_ESTIMATE = 20_000
+PROMPT_DELIVERED = 4 * PROMPT_ESTIMATE
+OUTPUT_BUDGET = 1_024
+
+
+def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
+    no_issuance_cap: None, client: TestClient,
+) -> None:
+    """The allowance is exact in estimates, not in charges. Python's
+    authorize holds a request's estimate against the key's limit
+    (storage_gcp_counter_dml.reserve_key_statement: limit minus usage minus
+    reserved must cover it), and its settle releases that hold and books the
+    actual charge with no limit in its predicate (release_key_statement;
+    gateway.py logs billing.settlement_exceeded_reservation and books it).
+    A reissue freezes the old key at usage plus reserved and gives the new
+    key the rest. So a request in flight at the reissue that settles above
+    its estimate takes the member past the allowance by exactly that
+    overrun: the bound is the allowance plus, for each key, the overruns of
+    the requests in flight when it stopped admitting. A strict key has the
+    same bound (its reserve also holds the estimate and its settle is the
+    same statement) without the enclave's cap cut on streams, which Stage D
+    gives only keys that are not strict (gateway.py, eligibility_enabled)."""
+    owner, _, workspace_id = _console_client()
+    member, member_id = _member_client(owner, workspace_id)
+    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
+    authorized = client.post("/v1/internal/gateway/authorize", json={
+        "api_key_hash": first, "model": OVERRUN_MODEL, "estimated_input_tokens": PROMPT_ESTIMATE,
+        "max_tokens": OUTPUT_BUDGET, "idempotency_key": "chat-member-overrun",
+    })
+    assert authorized.status_code == 200, authorized.text
+    estimate = authorized.json()["data"]["estimated_cost_microdollars"]
+    [held] = [s for s in STORE.list_api_keys_with_usage(workspace_id) if s.api_key.hash == first]
+    assert held.reserved_microdollars == estimate > 0
+
+    second = member.post(ISSUE_PATH)
+    assert second.status_code == 200, second.text
+    second_key = second.json()["data"]
+    frozen = STORE.get_key_by_hash(first)
+    assert frozen.disabled is True and frozen.limit_microdollars == estimate
+    assert second_key["limit_microdollars"] == ALLOWANCE - estimate
+
+    settled = client.post("/v1/internal/gateway/settle", json={
+        "authorization_id": authorized.json()["data"]["authorization_id"],
+        "actual_input_tokens": PROMPT_DELIVERED, "actual_output_tokens": OUTPUT_BUDGET,
+        "request_id": "chat-member-overrun", "elapsed_seconds": 1.0,
+    })
+    assert settled.status_code == 200, settled.text
+    charged = settled.json()["data"]["cost_microdollars"]
+    overrun = charged - estimate
+    assert overrun > 0
+    [old] = [s for s in STORE.list_api_keys_with_usage(workspace_id) if s.api_key.hash == first]
+    assert old.usage_microdollars == charged > frozen.limit_microdollars and old.reserved_microdollars == 0
+
+    assert _spend(second_key["key_hash"], second_key["limit_microdollars"]) == ALLOWANCE - estimate
+    assert _spend(second_key["key_hash"], 1) == 0
+    total = sum(
+        s.usage_microdollars + s.byok_usage_microdollars + s.reserved_microdollars
+        for s in STORE.list_api_keys_with_usage(workspace_id)
+        if s.api_key.creator_user_id == member_id
+    )
+    assert total == ALLOWANCE + overrun
+
+
 SRC = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
 MANAGER_ROLES = {"owner", "admin"}
+
+
+def _role_writes(source: str, filename: str = "<planted>") -> tuple[list[int], list[int]]:
+    """The lines of a module that call add_members, and those that write a
+    role other than an owner's or an admin's: an assignment to *.role,
+    Member(...) or *.Member(...) with a role, replace(..., role=...) or
+    *.replace(..., role=...) (dataclasses.replace and its aliases), and
+    setattr(x, "role", v) or *.__setattr__(x, "role", v). A role that is not
+    a constant counts as written, since nothing says it is a manager's."""
+    tree = ast.parse(source, filename=filename)
+    adders = {
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "add_members"
+    }
+    inside = {id(n) for adder in adders for n in ast.walk(adder)}
+
+    def named(func: ast.expr, *names: str) -> bool:
+        return (isinstance(func, ast.Name) and func.id in names) or (
+            isinstance(func, ast.Attribute) and func.attr in names
+        )
+
+    calls, written = [], []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
+                and node.func.attr == "add_members":
+            calls.append(node.lineno)
+        values: list[ast.expr] = []
+        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if node.value is not None and any(
+                isinstance(t, ast.Attribute) and t.attr == "role" for t in targets
+            ):
+                values.append(node.value)
+        if isinstance(node, ast.Call) and named(node.func, "Member"):
+            values += [k.value for k in node.keywords if k.arg == "role"]
+            values += node.args[2:3]
+        if isinstance(node, ast.Call) and named(node.func, "replace"):
+            values += [k.value for k in node.keywords if k.arg == "role"]
+        if isinstance(node, ast.Call) and named(node.func, "setattr", "__setattr__"):
+            # setattr(x, name, v), object.__setattr__(x, name, v), super().__setattr__(name, v)
+            *_, name, value = [None, None, *node.args]
+            if isinstance(name, ast.Constant) and name.value == "role" and value is not None:
+                values.append(value)
+        for value in values:
+            if id(value) in inside:
+                continue  # add_members's own role parameter, checked above
+            if not (isinstance(value, ast.Constant) and value.value in MANAGER_ROLES):
+                written.append(value.lineno)
+    return calls, written
+
+
+def test_the_role_tripwire_sees_each_way_of_writing_a_role() -> None:
+    planted = {
+        "member.role = 'member'": 1,
+        "member.role: str = 'member'": 1,
+        "member.role += 'x'": 1,
+        "Member(workspace_id='w', user_id='u', role='member')": 1,
+        "Member('w', 'u', 'member')": 1,
+        "storage_models.Member(workspace_id='w', user_id='u', role='member')": 1,
+        "dataclasses.replace(member, role='member')": 1,
+        "replace(member, role='member')": 1,
+        "setattr(member, 'role', 'member')": 1,
+        "object.__setattr__(member, 'role', 'member')": 1,
+        "super().__setattr__('role', 'member')": 1,
+        "Member(workspace_id='w', user_id='u', role=role)": 1,
+        "dataclasses.replace(member, role=new_role)": 1,
+        # An owner's or an admin's role, or no role at all, is not a demotion.
+        "Member(workspace_id='w', user_id='u', role='owner')": 0,
+        "storage_models.Member(workspace_id='w', user_id='u', role='admin')": 0,
+        "dataclasses.replace(member, role='admin')": 0,
+        "setattr(member, 'role', 'owner')": 0,
+        "dataclasses.replace(member, created_at='t')": 0,
+        "setattr(member, 'user_id', 'u')": 0,
+        "object.__setattr__(row, '_validated', True)": 0,
+        "name.replace('a', 'b')": 0,
+    }
+    for line, count in planted.items():
+        assert _role_writes(line) == ([], [1] * count), line
+    assert _role_writes("store.add_members('w', [])") == ([1], [])
 
 
 def test_no_production_path_makes_an_owner_or_admin_a_member() -> None:
@@ -551,29 +705,9 @@ def test_no_production_path_makes_an_owner_or_admin_a_member() -> None:
     the user's chat keys in the workspace; this test is the reminder."""
     calls, written = [], []
     for path in sorted(SRC.rglob("*.py")):
-        tree = ast.parse(path.read_text(), filename=str(path))
-        adders = {
-            node for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "add_members"
-        }
-        inside = {id(n) for adder in adders for n in ast.walk(adder)}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                    and node.func.attr == "add_members":
-                calls.append(f"{path.relative_to(SRC)}:{node.lineno}")
-            values: list[ast.expr] = []
-            if isinstance(node, ast.Assign) and any(
-                isinstance(t, ast.Attribute) and t.attr == "role" for t in node.targets
-            ):
-                values.append(node.value)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "Member":
-                values += [k.value for k in node.keywords if k.arg == "role"]
-                values += node.args[2:3]
-            for value in values:
-                if id(value) in inside:
-                    continue  # add_members's own role parameter, checked above
-                if not (isinstance(value, ast.Constant) and value.value in MANAGER_ROLES):
-                    written.append(f"{path.relative_to(SRC)}:{value.lineno}")
+        adds, roles = _role_writes(path.read_text(), filename=str(path))
+        calls += [f"{path.relative_to(SRC)}:{line}" for line in adds]
+        written += [f"{path.relative_to(SRC)}:{line}" for line in roles]
     assert calls == []
     assert written == []
 

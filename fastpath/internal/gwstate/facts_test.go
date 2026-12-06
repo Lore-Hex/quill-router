@@ -683,9 +683,13 @@ func TestACappedKeyIsInTheCohortOnlyAsTheSoftCapRuleReadsIt(t *testing.T) {
 // Python checks before the cap keep their own reasons.
 func TestAKeyPythonAdmitsIsNeverInTheCohort(t *testing.T) {
 	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	const fields = `"hash":"kh_synthetic","salt":"s","secret_hash":"x","lookup_hash":"lh_synthetic","name":"n",` +
+		`"label":"l","workspace_id":"ws_synthetic","creator_user_id":"u"`
 	body := func(extra string) string {
-		return `{"hash":"kh_synthetic","salt":"s","secret_hash":"x","lookup_hash":"lh_synthetic","name":"n",` +
-			`"label":"l","workspace_id":"ws_synthetic","creator_user_id":"u"` + extra + `}`
+		if strings.HasPrefix(extra, "{") {
+			return extra // a whole body, written out
+		}
+		return `{` + fields + extra + `}`
 	}
 	const shape = ReasonKeyShape + ":python_admission_only"
 	for _, v := range []struct {
@@ -708,8 +712,14 @@ func TestAKeyPythonAdmitsIsNeverInTheCohort(t *testing.T) {
 			ReasonKeyLimit},
 		{"strict, a cap", `,"limit_microdollars":9,"budget_strict":true,"python_admission_only":true`, nil,
 			ReasonKeyLimit, ReasonKeyLimit},
-		{"first in the body", `,"python_admission_only":true,"limit_microdollars":9`, nil, ReasonKeyLimit,
+		{"before limit_microdollars", `,"python_admission_only":true,"limit_microdollars":9`, nil, ReasonKeyLimit,
 			ReasonKeyLimit},
+		{"first in the body", `{"python_admission_only":true,` + fields + `,"limit_microdollars":9}`, nil,
+			ReasonKeyLimit, ReasonKeyLimit},
+		{"first in the body, false", `{"python_admission_only":false,` + fields + `,"limit_microdollars":9}`,
+			&KeyCap{Limit: 9, Shards: 1}, "", ReasonKeyLimit},
+		{"first in the body, a string", `{"python_admission_only":"true",` + fields + `,"limit_microdollars":9}`,
+			nil, shape, shape},
 		// Facts before the cap's place keep their reasons.
 		{"disabled", `,"limit_microdollars":9,"disabled":true,"python_admission_only":true`, nil,
 			ReasonKeyDisabled, ReasonKeyDisabled},
