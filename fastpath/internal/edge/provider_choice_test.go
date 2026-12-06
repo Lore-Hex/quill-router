@@ -9,7 +9,7 @@ import (
 )
 
 func TestProviderChoiceSharedContract(t *testing.T) {
-	b, err := os.ReadFile("../../../tests/fixtures/provider_choice.json")
+	b, err := os.ReadFile("../../testdata/provider_choice.json")
 	if err != nil {
 		t.Fatal(err)
 	}

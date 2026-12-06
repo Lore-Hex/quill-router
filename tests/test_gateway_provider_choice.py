@@ -9,7 +9,7 @@ from trusted_router.provider_choice import projection
 
 
 @pytest.mark.parametrize("case", json.loads(
-    (Path(__file__).parent / "fixtures" / "provider_choice.json").read_text()
+    (Path(__file__).resolve().parents[1] / "fastpath" / "testdata" / "provider_choice.json").read_text()
 ))
 def test_provider_choice_shared_contract(case):
     assert projection(case["raw"], case.get("top")) == case["expected"]
