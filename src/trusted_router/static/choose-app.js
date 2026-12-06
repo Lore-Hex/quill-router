@@ -317,7 +317,7 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "TEE";
+    if (tier >= 3) return "Verified";
     if (tier >= 2) return "ZDR";
     return "Open";
   }
@@ -574,7 +574,7 @@
       "",
       state.privacy
         ? "These aliases enforce the selected upstream privacy level in the gateway before provider authorization."
-        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or TEE when that guarantee is required.",
+        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or Verified when that guarantee is required.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);
