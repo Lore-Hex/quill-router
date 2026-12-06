@@ -543,6 +543,10 @@ func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 	logs := &logLines{}
 	dp.choices.logf = logs.logf
 	copying, resume := make(chan struct{}), make(chan struct{})
+	// Released at the test's end at the latest, ahead of WaitDecide's
+	// cleanup, which waits for the offer.
+	resumed := sync.OnceFunc(func() { close(resume) })
+	t.Cleanup(resumed)
 	dp.choices.eventOf = func(d *Decision, generationID string) providerChoiceEvent {
 		close(copying)
 		<-resume
@@ -565,7 +569,7 @@ func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 		t.Fatal("the stop returned with an offer still copying into its slot")
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(resume)
+	resumed()
 	select {
 	case got := <-offered:
 		if got != "" {
@@ -585,25 +589,71 @@ func TestAnOfferCopyingAtTheStopIsStillWritten(t *testing.T) {
 }
 
 // TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop: offers racing the
-// stop and a second stop beside it, over many rounds, with the cap in the
-// way or out of it: no panic (no send on the closed queue), no stop left
-// waiting, and every offer ends written or dropped, never both or neither.
+// stop and a second stop beside it, over many rounds: no panic (no send on
+// the closed queue), no stop left waiting, and every offer ends written or
+// dropped, never both or neither. Each round first meets its drop, on the
+// test's goroutine, so neither depends on how the race is scheduled: a
+// capped round (a burst of 2 on a clock held still) drops its third offer
+// over the cap, then refills its burst as the race starts; an uncapped round
+// fills the queue behind a held writer and drops the offer past it with the
+// queue full, then lets the writer go as the race starts. The race's offers
+// then meet the cap or the queue, a slot, or the stop.
 func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 	h, _ := baseDecide(t)
 	snap := goldenSnapshot(t, h)
 	d := choiceDecision(snap, `{"order":["zai"]}`, "", nil, "zai")
 	const rounds, senders, each = 300, 8, 20
-	var overCap, queueFull atomic.Int64
 	for round := range rounds {
-		var logged atomic.Int64
+		capped := round%2 == 1
+		var logged, dropped atomic.Int64
+		var clock atomic.Int64
+		gate, entered := make(chan struct{}), make(chan struct{}, 1)
 		pc := newProviderChoices(func(string, ...any) {
+			select {
+			case entered <- struct{}{}:
+			default:
+			}
+			<-gate
 			logged.Add(1)
 			runtime.Gosched()
 		})
-		if round%2 == 0 {
-			pc.rate, pc.burst = 1e9, 1e9
+		pc.now = func() time.Time { return time.Unix(1_700_000_000, clock.Load()) }
+		offers := 0
+		offer := func() string {
+			offers++
+			got := pc.offer(d, "gen")
+			if got != "" {
+				dropped.Add(1)
+			}
+			return got
 		}
-		var dropped atomic.Int64
+		prelude := map[string]int{}
+		if capped {
+			pc.burst = 2
+			for range 3 {
+				prelude[offer()]++
+			}
+		} else {
+			pc.rate, pc.burst = 1e9, 1e9
+			prelude[offer()]++
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("round %d: the writer never reached the log", round)
+			}
+			for range providerChoiceQueue + 1 {
+				prelude[offer()]++
+			}
+		}
+		want := map[string]int{"": providerChoiceQueue + 1, ProviderChoiceQueueFull: 1}
+		if capped {
+			want = map[string]int{"": 2, ProviderChoiceOverCap: 1}
+		}
+		if !maps.Equal(prelude, want) {
+			close(gate)
+			pc.stop()
+			t.Fatalf("round %d (capped %t): the prelude's offers %v, want %v", round, capped, prelude, want)
+		}
 		start := make(chan struct{})
 		var wg sync.WaitGroup
 		for range senders {
@@ -614,12 +664,8 @@ func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 				for range each {
 					switch got := pc.offer(d, "gen"); got {
 					case "":
-					case ProviderChoiceOverCap:
+					case ProviderChoiceOverCap, ProviderChoiceQueueFull:
 						dropped.Add(1)
-						overCap.Add(1)
-					case ProviderChoiceQueueFull:
-						dropped.Add(1)
-						queueFull.Add(1)
 					default:
 						t.Errorf("offer: %q", got)
 					}
@@ -636,6 +682,10 @@ func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 		}
 		done := make(chan struct{})
 		go func() {
+			// A second later the capped round's bucket holds its burst
+			// again; the held writer goes.
+			clock.Add(int64(time.Second))
+			close(gate)
 			close(start)
 			wg.Wait()
 			pc.stop()
@@ -646,14 +696,9 @@ func TestAProviderChoiceOfferNeverStrandsAnEventAtTheStop(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("round %d: a stop or an offer still waits", round)
 		}
-		if logged.Load()+dropped.Load() != senders*each {
-			t.Fatalf("round %d: %d written and %d dropped of %d", round, logged.Load(), dropped.Load(), senders*each)
+		if total := int64(offers + senders*each); logged.Load()+dropped.Load() != total {
+			t.Fatalf("round %d: %d written and %d dropped of %d", round, logged.Load(), dropped.Load(), total)
 		}
-	}
-	// The rounds met both drops, so both paths raced the stop.
-	t.Logf("over_cap %d, queue_full %d", overCap.Load(), queueFull.Load())
-	if overCap.Load() == 0 || queueFull.Load() == 0 {
-		t.Fatalf("the rounds dropped %d over the cap and %d with the queue full", overCap.Load(), queueFull.Load())
 	}
 }
 

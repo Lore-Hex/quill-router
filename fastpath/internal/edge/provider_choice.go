@@ -263,13 +263,16 @@ type providerChoices struct {
 	eventOf     func(d *Decision, generationID string) providerChoiceEvent
 
 	// mu holds the bucket, the slots and the state. A slot is a place in
-	// the queue an offer has taken and not yet filled (reserved): an offer
-	// takes its token and its slot under mu, copies its event outside it,
-	// then sends into its slot, so the send never waits and a dropped event
-	// is never copied. len(queue)+reserved never passes the queue's
-	// capacity: an offer frees its slot only after its send. filling counts
-	// the offers holding a slot, which stop waits for before it closes the
-	// queue.
+	// the queue an offer has taken (reserved counts them until each offer
+	// frees its own): an offer takes its token and its slot under mu,
+	// copies its event outside it, then sends into its slot, so the send
+	// never waits and a dropped event is never copied. len(queue) plus the
+	// offers not yet sent never passes the queue's capacity. An offer frees
+	// its slot only after its send, counted in both len(queue) and reserved
+	// until then, so len(queue)+reserved, which the slot check reads, can
+	// pass the capacity for a moment but never under-counts: a conservative
+	// bound. filling counts the offers holding a slot, which stop waits for
+	// before it closes the queue.
 	mu     sync.Mutex
 	tokens float64
 	// refill is the bucket's last refill; primed is set by the first offer,
