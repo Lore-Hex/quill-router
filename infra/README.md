@@ -33,6 +33,11 @@ ten minutes (its stall policy needs the check under "After an apply"), and
 `gateway_uptime_checks.tf` checks `/health` on the API names every minute from
 four Cloud Monitoring locations (its first apply needs the uptime-check
 permissions in `scripts/deploy/gateway_reliability_iam.sh`).
+`gateway_attestation_quotas.tf` asks Google for more Confidential Computing
+attestation quota (CreateChallenge and VerifyConfidentialSpace) in each
+gateway region. Its first apply needs the Cloud Quotas API enabled and
+`roles/cloudquotas.admin` for the deploy identity, both granted by an owner
+(the file says how), and Google decides how much of each request to grant.
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
