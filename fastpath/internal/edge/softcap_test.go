@@ -2,16 +2,22 @@ package edge
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1927,6 +1933,376 @@ func TestAKeyPythonAdmitsIsPassedUnderEveryMode(t *testing.T) {
 		rec := h.send(t, c)
 		if admits, _, _ := h.admitter.seen(); rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 {
 			t.Errorf("control %v: %d, %d admits, %d reads", fields, rec.Code, len(admits), len(caps.seen()))
+		}
+	}
+}
+
+// TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit: with edge tickets on, the
+// edge asks the control plane for an async ticket only for a request it may
+// answer. A capped key's request the cap check passes (key_cap.untracked for
+// a window after the process started, key_cap.near, key_cap.busy), and an
+// enforcing windowed key's the window check passes, asks for none: each is
+// Python's, which would discard the ticket. A capped key the check admits
+// asks for its ticket, and its 200 carries it.
+func TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit(t *testing.T) {
+	const limit = int64(10_000_000)
+	f := asyncAuthorizeGoldens(t)
+	base := asyncCaseNamed(t, "answer:async.B:invocation_nonce")
+	good := ticketAnswerOf(t, string(ticketed(t, base.Expect.Response)))
+	enabled := enableTickets(t, f, base)
+	withKey := func(fields map[string]any) authorizeCase {
+		c := enabled
+		body := keyBodyWith(t, c, fields)
+		c.Key.KeyBody = &body
+		return c
+	}
+	capped := withKey(map[string]any{"limit_microdollars": limit})
+	windowed := withKey(map[string]any{"limit_daily_microdollars": 5000})
+	failed := errors.New("synthetic read failure")
+	for _, v := range []struct {
+		name     string
+		c        authorizeCase
+		seasoned bool
+		usage    int64 // the cap row's usage: the room is limit - usage
+		pending  int64 // charged to the key's pending sum before the request
+		windows  bool  // an enforcing windowed key, whose window read fails
+		pass     string
+	}{
+		{"untracked, the process just started", capped, false, 0, 0, false, keycap.PassUntracked},
+		{"near, under ten holds of room", capped, true, limit, 0, false, keycap.PassNear},
+		{"busy, the room taken by answers pending", capped, true, 0, limit, false, keycap.PassBusy},
+		{"a window check that does not admit", windowed, false, 0, 0, true, keywindow.PassUnread},
+		{"admitted", capped, true, 0, 0, false, ""},
+	} {
+		var asked atomic.Int64
+		h := ticketEdge(t, f, v.c, ticketTransport(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path != ticketPath {
+				return ticketResponse(http.StatusTeapot, `{"python":true}`), nil
+			}
+			asked.Add(1)
+			return ticketResponse(http.StatusOK, good), nil
+		}))
+		caps := &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit, v.usage)}, nil
+		}}
+		h.edge.decider.cfg.Caps = caps
+		if v.windows {
+			mode := routingsnapshot.KeyWindowsEnforce
+			h.policy.FastpathPilotKeyWindows = &mode
+			h.edge.decider.cfg.Windows = &fakeWindows{read: func(context.Context) ([]keywindow.Row, error) {
+				return nil, failed
+			}}
+		} else {
+			mode := routingsnapshot.SoftCapsEnforce
+			h.policy.FastpathPilotSoftCaps = &mode
+		}
+		if v.seasoned {
+			seasonCaps(h)
+		}
+		if v.pending > 0 {
+			h.edge.decider.capPending.admit(v.c.Facts.Key.Hash, v.pending, yes)
+		}
+		rec := h.send(t, v.c)
+		admits, _, _ := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if v.pass != "" {
+			if rec.Code != http.StatusTeapot || counts.Passed[v.pass] != 1 || len(admits) != 0 {
+				t.Errorf("%s: %d, %d admits, passed %v; want %q", v.name, rec.Code, len(admits), counts.Passed, v.pass)
+			}
+			if asked.Load() != 0 || len(counts.Tickets) != 0 {
+				t.Errorf("%s: %d ticket calls for a request the edge passed, ticket counts %v", v.name, asked.Load(),
+					counts.Tickets)
+			}
+			continue
+		}
+		if rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 ||
+			!strings.Contains(rec.Body.String(), "settlement_ticket") {
+			t.Errorf("%s: %d, %d admits, %d cap reads, passed %v: %s", v.name, rec.Code, len(admits), len(caps.seen()),
+				counts.Passed, rec.Body.Bytes())
+		}
+		if asked.Load() != 1 || counts.Tickets["asked"] != 1 || counts.Tickets["spliced"] != 1 ||
+			counts.Tickets["discarded"] != 0 {
+			t.Errorf("%s: %d ticket calls, ticket counts %v", v.name, asked.Load(), counts.Tickets)
+		}
+	}
+}
+
+// TestACapRefusalEvictsTheKeyAlone: a capped key at its cap retries, the
+// decide path passes it (key_cap.near) and Python answers its 402 for the
+// key's own lifetime limit. With the decide path and its shadow both on, as
+// production runs them on one cache, each evicts the key alone: the cap is
+// read from the key's rows on every request, so the refusal says nothing
+// stale of the workspace, and a retrying key must not empty its workspace's
+// other keys and credit entry on every retry. Python's credit refusal of the
+// same request still evicts the key with its workspace, from both.
+//
+// The two read Python's answer once, from the answer as it came, so they
+// never evict differently: not when the shadow's copy of it was over its
+// byte budget (the key alone from both), and not for an answer the decide
+// path does not read (encoded, gzip or identity, or longer than
+// maxRefusalHead bytes: the key and its workspace from both, though the
+// shadow could decode or parse all of it). The bound is exact: a cap
+// refusal of maxRefusalHead bytes is read, one a byte longer is not, and
+// neither is a whole one followed by anything.
+//
+// The shadow's lookup is made to come before the decide path's eviction
+// (orderedShadowCache), so it holds the key's workspace and evicts it when
+// the answer says to; in production either may come first.
+func TestACapRefusalEvictsTheKeyAlone(t *testing.T) {
+	const limit = int64(10_000_000)
+	capped := errorBody(http.StatusPaymentRequired, capRefusal, "API key spend limit exceeded")
+	var zipped bytes.Buffer
+	zw := gzip.NewWriter(&zipped)
+	_, _ = zw.Write(capped)
+	_ = zw.Close()
+	atBound := capBodyOf(t, maxRefusalHead)
+	for _, v := range []struct {
+		name     string
+		body     []byte
+		headers  []string
+		budget   bool // the shadow's byte budget holds the request and not a byte of the answer
+		keyAlone bool
+	}{
+		{"the key's cap", capped, nil, false, true},
+		{"the key's cap, the shadow's copy over its budget", capped, nil, true, true},
+		{"the key's cap at the bound", atBound, nil, false, true},
+		{"the key's cap a byte past the bound", capBodyOf(t, maxRefusalHead+1), nil, false, false},
+		{"the key's cap at the bound, then more", append(slices.Clone(atBound), 'x'), nil, false, false},
+		{"the key's cap, identity", capped, []string{"Content-Encoding", "identity"}, false, false},
+		{"the key's cap, gzip", zipped.Bytes(), []string{"Content-Encoding", "gzip"}, false, false},
+		{"the workspace's credit", errorBody(http.StatusPaymentRequired, creditRefusal, "Insufficient credits"),
+			nil, false, false},
+	} {
+		f := authorizeGoldens(t)
+		c := authorizeCaseNamed(t, "answer:app_categories_empty")
+		body := keyBodyWith(t, c, map[string]any{"limit_microdollars": limit})
+		c.Key.KeyBody = &body
+		h := newDecideEdgeWith(t, f, c, nil, &DecideShadowConfig{Decides: &fakeDecides{},
+			Rows: &fakeRows{by: map[string]store.AuthorizationForCompare{}}, SampleEvery: 1, ReadsPerSecond: 1e9})
+		allow, read := make(chan struct{}), make(chan struct{})
+		close(allow)
+		h.edge.full.cfg.Cache = &orderedShadowCache{KeyCache: h.cache, allow: allow, read: read}
+		if v.budget {
+			h.edge.full.budget = int64(len(c.body()))
+		}
+		mode := routingsnapshot.SoftCapsEnforce
+		h.policy.FastpathPilotSoftCaps = &mode
+		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit, limit)}, nil
+		}}
+		seasonCaps(h)
+		answer := answerWith(http.StatusPaymentRequired, v.body, v.headers...)
+		respond := func(w http.ResponseWriter) {
+			<-read
+			answer(w)
+		}
+		h.python.respond.Store(&respond)
+		rec := h.send(t, c)
+		encoding := ""
+		if len(v.headers) == 2 {
+			encoding = v.headers[1]
+		}
+		if rec.Code != http.StatusPaymentRequired || !bytes.Equal(rec.Body.Bytes(), v.body) ||
+			rec.Header().Get("Content-Encoding") != encoding || h.edge.DecideCounts().Passed[keycap.PassNear] != 1 {
+			t.Fatalf("%s: the enclave got %d %q %s, passed %v", v.name, rec.Code, rec.Header().Get("Content-Encoding"),
+				rec.Body.Bytes(), h.edge.DecideCounts().Passed)
+		}
+		// The shadow evicts once Python's answer is compared, off the
+		// request's goroutine.
+		h.edge.WaitDecideShadow()
+		if unread := h.edge.DecideShadowCounts().Classes[ClassWouldAdmit+".402.unread"]; v.budget != (unread == 1) {
+			t.Errorf("%s: the shadow's copy over its budget %v, classes %v", v.name, v.budget,
+				h.edge.DecideShadowCounts().Classes)
+		}
+		h.cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
+		h.cache.mu.Unlock()
+		lookup, ws := c.Facts.Key.LookupHash, c.Facts.Key.WorkspaceID
+		if v.keyAlone && (!slices.Equal(keys, []string{lookup, lookup}) || len(evicted) != 0 || len(workspaces) != 0) {
+			t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key alone, twice", v.name,
+				keys, evicted, workspaces)
+		}
+		if !v.keyAlone && (len(keys) != 0 || !slices.Equal(evicted, []string{lookup, lookup}) ||
+			!slices.Equal(workspaces, []string{ws, ws})) {
+			t.Errorf("%s: evicted alone %v, with the workspace %v, workspaces %v; want the key and its workspace, twice",
+				v.name, keys, evicted, workspaces)
+		}
+		if r := h.cache.KeyCache.Lookup(lookup, c.at()); r.Key != gwstate.Cold {
+			t.Errorf("%s: the key is still held after the eviction: %+v", v.name, r)
+		}
+	}
+}
+
+// TestACappedStreamUnderTheCeilingIsCheckedOnItsEstimate (sections 4.1 and
+// 4.7): a stream past its hold bound, decided under fastpath_stream_ceiling,
+// leases its reservation with its estimate as its Ceiling, and Python holds
+// the estimate on the key. Its cap check needs ten estimates of room, not ten
+// reservations, and what its answer leaves in the key's pending sum is its
+// estimate; the lease still asks for the reservation, as a stream, with the
+// estimate as its Ceiling. A second request then needs ten estimates beside
+// the first one's.
+func TestACappedStreamUnderTheCeilingIsCheckedOnItsEstimate(t *testing.T) {
+	const name = "answer:stream:ceiling:deepseek/deepseek-v4-flash:1000+131072"
+	const limit = int64(1_000_000_000_000)
+	f := authorizeGoldens(t)
+	base := authorizeCaseNamed(t, name)
+	body := keyBodyWith(t, base, map[string]any{"limit_microdollars": limit})
+	base.Key.KeyBody = &body
+	in, _ := caseInputs(t, f, withSoftCapsMode(base, routingsnapshot.SoftCapsEnforce))
+	dec, ok := Decide(in).Admit()
+	if !ok || dec.Cap == nil || !dec.Stream || dec.Reservation >= dec.Estimate || dec.Ceiling != dec.Estimate {
+		t.Fatalf("the case must decide a capped stream whose reservation is below its estimate, its Ceiling: %+v", dec)
+	}
+	edgeWithRoom := func(room int64) *decideEdge {
+		h := newDecideEdge(t, f, base, nil)
+		seasonCaps(h)
+		mode := routingsnapshot.SoftCapsEnforce
+		h.policy.FastpathPilotSoftCaps = &mode
+		h.edge.decider.cfg.Caps = &fakeCaps{read: func(context.Context) ([]keycap.Row, error) {
+			return []keycap.Row{capRow(0, limit, limit-room)}, nil
+		}}
+		return h
+	}
+	for _, v := range []struct {
+		room int64
+		pass string
+	}{
+		{10 * dec.Reservation, keycap.PassNear},
+		{10*dec.Estimate - 1, keycap.PassNear},
+		{10 * dec.Estimate, ""},
+	} {
+		h := edgeWithRoom(v.room)
+		rec := h.send(t, base)
+		admits, _, _ := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		pending, _ := pendingOf(h.edge.decider.capPending, base.Facts.Key.Hash)
+		if v.pass != "" {
+			if rec.Code != http.StatusTeapot || len(admits) != 0 || counts.Passed[v.pass] != 1 || pending != 0 {
+				t.Errorf("room %d: %d, %d admits, passed %v, pending %d; want %q", v.room, rec.Code, len(admits),
+					counts.Passed, pending, v.pass)
+			}
+			continue
+		}
+		if rec.Code != http.StatusOK || len(admits) != 1 {
+			t.Fatalf("room %d: %d, %d admits, passed %v", v.room, rec.Code, len(admits), counts.Passed)
+		}
+		if a := admits[0]; a.Estimate != dec.Reservation || !a.Stream || a.Ceiling != dec.Estimate {
+			t.Errorf("room %d: the lease asked for %d, stream %v, Ceiling %d; want the reservation %d, a stream, the "+
+				"estimate %d", v.room, a.Estimate, a.Stream, a.Ceiling, dec.Reservation, dec.Estimate)
+		}
+		if pending != dec.Estimate {
+			t.Errorf("room %d: the key's pending sum %d, want the estimate %d (the reservation is %d)", v.room, pending,
+				dec.Estimate, dec.Reservation)
+		}
+	}
+	// Room for eleven estimates less one microdollar: the first is answered,
+	// and the second, needing ten estimates beside the first's, is busy. A
+	// charge of the reservation would leave it room.
+	h := edgeWithRoom(11*dec.Estimate - 1)
+	h.edge.decider.cfg.Mint = Mint{}
+	if rec := h.send(t, base); rec.Code != http.StatusOK {
+		t.Fatalf("the first of two: %d, passed %v", rec.Code, h.edge.DecideCounts().Passed)
+	}
+	rec := h.send(t, base)
+	admits, _, _ := h.admitter.seen()
+	if rec.Code != http.StatusTeapot || len(admits) != 1 || h.edge.DecideCounts().Passed[keycap.PassBusy] != 1 {
+		t.Errorf("the second of two: %d, %d admits, passed %v; want busy", rec.Code, len(admits),
+			h.edge.DecideCounts().Passed)
+	}
+}
+
+// softCapsPolicyBody is the goldens' policy with the case's patch, its soft
+// caps mode at mode ("" for the member absent, which is off), issued later
+// seconds after the goldens' policy with its window moved along, in the
+// publisher's canonical encoding.
+func softCapsPolicyBody(t *testing.T, f authorizeFile, c authorizeCase, mode string, later int64) []byte {
+	t.Helper()
+	merged := map[string]json.RawMessage{}
+	maps.Copy(merged, f.Policy)
+	maps.Copy(merged, c.PolicyPatch)
+	delete(merged, "fastpath_pilot_soft_caps")
+	if mode != "" {
+		merged["fastpath_pilot_soft_caps"] = json.RawMessage(strconv.Quote(mode))
+	}
+	for _, field := range []string{"issued_at", "refresh_at", "not_after"} {
+		var at int64
+		if err := json.Unmarshal(merged[field], &at); err != nil {
+			t.Fatalf("the goldens' policy %s: %v", field, err)
+		}
+		merged[field] = json.RawMessage(strconv.FormatInt(at+later, 10))
+	}
+	body, err := json.Marshal(merged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := routingsnapshot.ParseEdgePolicy(body); err != nil {
+		t.Fatalf("not a policy the publisher writes: %v", err)
+	}
+	return body
+}
+
+// TestAPolicyFlipFromEnforceToOffStopsCappedAnswers (section 9, the way
+// back): the soft caps mode reaches the decide path only in the signed edge
+// policy the node polls. A capped key answered under a policy carrying
+// enforce is passed as key.key_cap, its rows not read and the owner not
+// asked, from the first request after the poll installs a newer policy
+// without the member (off); a newer one carrying enforce again answers it.
+func TestAPolicyFlipFromEnforceToOffStopsCappedAnswers(t *testing.T) {
+	const limit = int64(10_000_000)
+	h, c, caps := softCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, "",
+		func(context.Context) ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, 0)}, nil })
+	h.edge.decider.cfg.Mint = Mint{}
+	f := authorizeGoldens(t)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer := &policyEdge{private: private, kid: "routing-snapshot-key-soft-caps-test"}
+	keys, _, err := pinnedKeys("edge policy", []SnapshotKey{{Kid: signer.kid, PublicKey: public}}, "gcp/us-central1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.edge.policy.keys = keys
+	teapot := answerWith(http.StatusTeapot, []byte(`{"python":true}`))
+	enforce := routingsnapshot.SoftCapsEnforce
+	for i, step := range []struct {
+		mode     string
+		answered bool
+	}{{enforce, true}, {"", false}, {enforce, true}} {
+		body := softCapsPolicyBody(t, f, c, step.mode, int64(i+1))
+		published := answerWith(http.StatusOK, policyPublication(signer.manifest(t, routingsnapshot.PolicyTyp, body), body),
+			"Cache-Control", "no-store", "ETag", `"`+sha(body)+`"`)
+		h.python.respond.Store(&published)
+		installed := h.edge.PolicyCounts().Installed
+		h.edge.policy.poll(context.Background())
+		h.python.respond.Store(&teapot)
+		want := step.mode
+		if want == "" {
+			want = routingsnapshot.SoftCapsOff
+		}
+		if p, digest := h.edge.Policy(); h.edge.PolicyCounts().Installed != installed+1 || p == nil ||
+			digest != sha(body) || p.SoftCapsMode() != want {
+			t.Fatalf("step %d: the poll did not install the policy carrying %q: %+v", i, want, h.edge.PolicyCounts())
+		}
+		before, _, _ := h.admitter.seen()
+		reads, admitsBefore := len(caps.seen()), len(before)
+		answered, passed := h.edge.DecideCounts().Answered, h.edge.DecideCounts().Passed[PassKeyCap]
+		rec := h.send(t, c)
+		admits, _, _ := h.admitter.seen()
+		counts := h.edge.DecideCounts()
+		if step.answered {
+			if rec.Code != http.StatusOK || counts.Answered != answered+1 || len(caps.seen()) != reads+1 ||
+				len(admits) != admitsBefore+1 {
+				t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want answered", i, want, rec.Code,
+					len(caps.seen())-reads, len(admits)-admitsBefore, counts.Passed)
+			}
+			continue
+		}
+		if rec.Code != http.StatusTeapot || counts.Answered != answered || counts.Passed[PassKeyCap] != passed+1 ||
+			len(caps.seen()) != reads || len(admits) != admitsBefore {
+			t.Errorf("step %d, %q: %d, %d reads, %d admits, passed %v; want key.key_cap", i, want, rec.Code,
+				len(caps.seen())-reads, len(admits)-admitsBefore, counts.Passed)
 		}
 	}
 }

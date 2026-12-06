@@ -23,6 +23,7 @@ from tests.shadow_health_cold_start_simulation import (
     Clock,
     Database,
     modules,
+    on_virtual_clock,
     run_workers,
     simulate_lifecycle,
 )
@@ -238,7 +239,7 @@ class PublisherControl:
         def sleep(seconds):
             self.waits.append(seconds)
             self.clock.sleep(seconds)
-        self.publisher.sleep = sleep
+        on_virtual_clock(self.clock, self.storage, self.publisher, sleep=sleep)
 
     def new_store(self):
         return self.storage.ObservationStore(self.db, clock=lambda: self.clock.now,

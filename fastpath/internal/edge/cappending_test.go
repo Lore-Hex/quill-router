@@ -1,10 +1,12 @@
 package edge
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -278,6 +280,159 @@ func TestAKeyThePendingSumsCannotAnswerForIsNotTracked(t *testing.T) {
 	if v := keycap.Check(math.MaxInt64, 1, []keycap.Row{row}, 10, math.MaxInt64-5); v.Pass != keycap.PassOverflow {
 		t.Fatalf("the check with that sum: %+v", v)
 	}
+}
+
+// TestAClockThatStepsBackLosesNoCharge: the sums' clock is time.Now, whose
+// monotonic reading never steps back; a clock that did must still never
+// count a charge for less than the window. Charges made before a step back
+// stay in the sum after it. A charge made after it, in the slot of a later
+// bucket, is added to that bucket and ages out with it: it counts for longer,
+// never for less. A release after the step gives back exactly its own
+// charge. And a step back to within a window of the start, or before the
+// start itself, tracks no key and charges nothing, the check not run, until
+// the clock is past it again, the sums kept whole.
+func TestAClockThatStepsBackLosesNoCharge(t *testing.T) {
+	slots := int64(capPendingBuckets + 1)
+	p, clock := seasonedPending(8)
+	clock.add(CapPendingWindow)
+	first, _ := p.admit("k", 100, yes) // bucket 30
+	clock.add(-capBucket)
+	second, _ := p.admit("k", 7, yes) // bucket 29
+	if got, _ := pendingOf(p, "k"); got != 107 {
+		t.Fatalf("after a step back of a bucket %d, want 107", got)
+	}
+	// Back eleven buckets from the first charge: bucket 19, the first's slot.
+	clock.add(-time.Duration(slots-1) * capBucket)
+	third, tracked := p.admit("k", 5, yes)
+	if !tracked || third.amount != 5 || third.at != first.at || (third.at-1)%slots != (first.at-1)%slots {
+		t.Fatalf("the charge after the step %+v beside the first %+v: want it added to the first's later bucket", third,
+			first)
+	}
+	if got, _ := pendingOf(p, "k"); got != 112 {
+		t.Fatalf("after the step back %d, want every charge, 112", got)
+	}
+	p.release(&second)
+	if got, _ := pendingOf(p, "k"); got != 105 {
+		t.Fatalf("after the second was given back %d, want 105", got)
+	}
+	// The clock forward to the first charge's last bucket in the window: the
+	// third, charged at bucket 19, is still counted, past its own window.
+	clock.add(time.Duration(slots+capPendingBuckets) * capBucket) // bucket 40
+	if got, _ := pendingOf(p, "k"); got != 105 {
+		t.Fatalf("at the first charge's last bucket %d, want 105", got)
+	}
+	clock.add(capBucket)
+	if got, _ := pendingOf(p, "k"); got != 0 {
+		t.Fatalf("a bucket later %d, want both aged out", got)
+	}
+
+	// A step back to within a window of the start, and before the start.
+	p, clock = seasonedPending(8)
+	p.admit("k", 100, yes)
+	ran := false
+	run := func(int64) bool {
+		ran = true
+		return true
+	}
+	for _, since := range []time.Duration{CapPendingWindow / 2, -time.Hour} {
+		clock.mu.Lock()
+		clock.at = p.began.Add(since)
+		clock.mu.Unlock()
+		if c, tracked := p.admit("k", 1, run); tracked || ran || c != (capCharge{}) || p.tracks("k") || p.tracks("new") {
+			t.Fatalf("%v after the start: tracked %v, check run %v, charge %+v", since, tracked, ran, c)
+		}
+	}
+	clock.mu.Lock()
+	clock.at = p.began.Add(2 * CapPendingWindow)
+	clock.mu.Unlock()
+	if got, ok := pendingOf(p, "k"); got != 100 || !ok || p.size() != 1 {
+		t.Fatalf("the clock past the window again: %d %v, %d keys; want the sum kept, 100", got, ok, p.size())
+	}
+}
+
+// TestAMixedBurstOnACappedKeyStaysWithinTheBound (section 4.5): requests of
+// one key with estimates of two sizes, interleaved, checked at once through
+// the decide path's cap check, all read the same room, which holds neither
+// size's requests all together. The pending sum takes
+// them one at a time: in the order it took them, each admitted check saw
+// exactly the estimates admitted before it, and found ten of its own holds
+// and those on top in the room. So the estimates admitted, the last one
+// included, never pass the room less nine of the last one's holds, whatever
+// order the sizes came in; every other check is busy.
+func TestAMixedBurstOnACappedKeyStaysWithinTheBound(t *testing.T) {
+	const limit = int64(10_000_000)
+	const small, large = int64(2_640), int64(52_800)
+	const room = 15 * large
+	// Four small requests to each large one: the small ones' estimates alone
+	// pass the room.
+	const smalls, larges = 400, 100
+	h, c, caps := softCapDecideEdge(t, map[string]any{"limit_microdollars": limit}, routingsnapshot.SoftCapsEnforce,
+		func(context.Context) ([]keycap.Row, error) { return []keycap.Row{capRow(0, limit, limit-room)}, nil })
+	in, _ := caseInputs(t, authorizeGoldens(t), withSoftCapsMode(c, routingsnapshot.SoftCapsEnforce))
+	d, ok := Decide(in).Admit()
+	if !ok || d.Cap == nil {
+		t.Fatalf("the case must decide a capped key: %+v", d)
+	}
+	type checked struct {
+		hold   int64
+		read   capRead
+		charge capCharge
+	}
+	results := make([]checked, smalls+larges)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range results {
+		dec := *d
+		dec.Estimate = small
+		if i%5 == 4 {
+			dec.Estimate = large
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			read, charge := h.edge.decider.checkCap(context.Background(), &dec, c.at(), time.Now().Add(DecideBudget))
+			results[i] = checked{hold: dec.Estimate, read: read, charge: charge}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	var admitted []checked
+	sizes := map[int64]int{}
+	for _, r := range results {
+		switch {
+		case r.read.admits():
+			admitted = append(admitted, r)
+			sizes[r.hold]++
+		case r.read.pass() != keycap.PassBusy || r.charge != (capCharge{}):
+			t.Errorf("a check of %d neither admitted nor busy: %q, charge %+v", r.hold, r.read.pass(), r.charge)
+		}
+	}
+	if len(admitted) == 0 || len(admitted) == len(results) || len(caps.seen()) != len(results) {
+		t.Fatalf("%d of %d admitted on %d reads: not a burst past the room", len(admitted), len(results),
+			len(caps.seen()))
+	}
+	slices.SortFunc(admitted, func(a, b checked) int { return cmp.Compare(a.read.verdict.Pending, b.read.verdict.Pending) })
+	var sum int64
+	for i, r := range admitted {
+		if r.read.verdict.Pending != sum {
+			t.Fatalf("admitted check %d (of %d) saw %d pending, want the %d admitted before it", i, r.hold,
+				r.read.verdict.Pending, sum)
+		}
+		if r.charge.amount != r.hold || r.charge.key != c.Facts.Key.Hash {
+			t.Fatalf("admitted check %d (of %d) charged %+v", i, r.hold, r.charge)
+		}
+		sum += r.hold
+		if sum > room-9*r.hold {
+			t.Fatalf("after admitted check %d (of %d) the estimates admitted are %d, past the room %d less nine of "+
+				"its holds", i, r.hold, sum, room)
+		}
+	}
+	if got, _ := pendingOf(h.edge.decider.capPending, c.Facts.Key.Hash); got != sum {
+		t.Fatalf("the key's pending sum %d, want the %d admitted", got, sum)
+	}
+	t.Logf("admitted %d of %d small and %d of %d large: %d of the room %d", sizes[small], smalls, sizes[large], larges,
+		sum, room)
 }
 
 // burstOf sends n of the case's requests through the edge, at once when
