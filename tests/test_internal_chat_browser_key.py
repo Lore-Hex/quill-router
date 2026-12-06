@@ -539,12 +539,14 @@ def test_the_edge_cap_oracle_tells_a_capped_key_from_one_python_admits(
 def test_member_chat_keys_python_admits_and_are_not_strict(no_issuance_cap: None) -> None:
     """Every member key, the first and each reissue, carries
     python_admission_only and is not budget_strict, so the edge reads no cap
-    on it and its authorizes take no per-key strict slot."""
+    on it and its authorizes take no per-key strict slot. Its limit counts
+    BYOK use, as the member's count does, and it is never a management key."""
     owner, _, workspace_id = _console_client()
     member, _ = _member_client(owner, workspace_id)
     for _ in range(3):
         key = STORE.get_key_by_hash(member.post(ISSUE_PATH).json()["data"]["key_hash"])
         assert key.python_admission_only is True and key.budget_strict is False
+        assert key.include_byok_in_limit is True and key.management is False
         assert key.limit_microdollars is not None and not _edge_reads_a_cap(key.hash)
 
 
@@ -1364,9 +1366,11 @@ def test_owners_and_admins_keep_independent_5_dollar_keys(role: str, no_issuance
         assert expires_at - dt.datetime.now(dt.UTC) > dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS - 1)
         hashes.append(body["key_hash"])
         # Not strict: they can create ordinary keys, so the limit bounds a
-        # leaked key. Python admits every request on it, as on a member's.
+        # leaked key. Python admits every request on it, as on a member's,
+        # and its limit counts BYOK use, which a member's count adds.
         key = STORE.get_key_by_hash(body["key_hash"])
         assert key.python_admission_only is True and key.budget_strict is False
+        assert key.include_byok_in_limit is True
         assert not _edge_reads_a_cap(key.hash)
         assert _spend(body["key_hash"], 4 * DOLLAR) == 4 * DOLLAR
     assert sorted(k.hash for k in _live_chat_keys(workspace_id, user_id)) == sorted(hashes)
@@ -1844,6 +1848,19 @@ def test_a_reissue_leaves_a_key_disabled_before_the_window_as_it_is(no_issuance_
     assert issued.json()["data"]["limit_microdollars"] == ALLOWANCE
     kept = STORE.get_key_by_hash(key_hash)
     assert kept.disabled is True and kept.limit_microdollars == ALLOWANCE and kept.updated_at == a_day_ago
+
+
+def test_a_reissue_drops_index_rows_whose_keys_are_gone(no_issuance_cap: None) -> None:
+    """An index row is a hint: one whose key no longer exists is found by the
+    reissue's second read, matches no key, and is dropped."""
+    owner, _, workspace_id = _console_client()
+    member, member_id = _member_client(owner, workspace_id)
+    expires_at = (dt.datetime.now(dt.UTC) + CHAT_BROWSER_MEMBER_KEY_TTL).isoformat().replace("+00:00", "Z")
+    STORE.record_chat_browser_key(workspace_id, member_id, "key_gone", expires_at=expires_at)
+    issued = member.post(ISSUE_PATH)
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["data"]["limit_microdollars"] == ALLOWANCE
+    assert STORE.chat_browser_key_hashes(workspace_id, member_id) == [issued.json()["data"]["key_hash"]]
 
 
 def test_reissue_freezes_a_chat_key_disabled_some_other_way(no_issuance_cap: None) -> None:
