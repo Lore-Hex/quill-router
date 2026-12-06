@@ -273,7 +273,7 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 	// The transaction's context ends when its goroutine is done with it, or
 	// at the deadline once the callback has begun; never while its session
 	// take may wait (leasedInserts).
-	txCtx, cancelTx := context.WithCancel(context.WithoutCancel(ctx))
+	txCtx, cancelTx := context.WithCancelCause(context.WithoutCancel(ctx))
 	var state atomic.Int32
 	// runs counts the callback's runs. Until it has run no commit can have
 	// been sent (no session, or no transaction began). The client re-runs
@@ -287,12 +287,13 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 	type result struct {
 		err  error
 		runs int32
+		code codes.Code
 	}
 	done := make(chan result, 1)
 	s.leased.running.Add(1)
 	go func() {
 		defer s.leased.running.Done()
-		defer cancelTx()
+		defer cancelTx(nil)
 		var err error
 		for attempt := 0; attempt < 2; attempt++ {
 			_, err = s.client.ReadWriteTransactionWithOptions(txCtx,
@@ -311,7 +312,7 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 				break
 			}
 		}
-		done <- result{err, runs.Load()}
+		done <- result{err, runs.Load(), leasedInsertReportCode(err, context.Cause(txCtx))}
 	}()
 	timer := time.NewTimer(time.Until(deadline))
 	defer timer.Stop()
@@ -327,14 +328,14 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 		}
 		// Begun: a commit may be in flight. Its context ends now (no grace
 		// past the deadline, decision 12).
-		cancelTx()
+		cancelTx(context.DeadlineExceeded)
 		select {
 		case res = <-done:
 		default:
-			res = result{context.DeadlineExceeded, runs.Load()}
+			res = result{context.DeadlineExceeded, runs.Load(), codes.DeadlineExceeded}
 		}
 	}
-	code := errorCode(res.err)
+	code := res.code
 	outcome, readBack := ClassifyInsert(res.err, res.runs)
 	if !readBack && outcome != Unknown {
 		return outcome, code
@@ -355,6 +356,16 @@ func (s *Store) InsertLeasedAuthorization(ctx context.Context, a gwauth.Authoriz
 		return ScopeTaken, code
 	}
 	return Unknown, code
+}
+
+// The client can return Canceled synchronously when our insert timer stops it.
+// Report the timer as the cause, but classify and read back the original error.
+func leasedInsertReportCode(err, cause error) codes.Code {
+	code := errorCode(err)
+	if code == codes.Canceled && errors.Is(cause, context.DeadlineExceeded) {
+		return codes.DeadlineExceeded
+	}
+	return code
 }
 
 // errorCode is the gRPC code of a transaction's error, as ClassifyInsert

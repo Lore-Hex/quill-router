@@ -70,10 +70,17 @@ FAN_OUT = 4 + 8
 # keys issued before every chat key carried the field have none (an owner's
 # or admin's lives CHAT_BROWSER_KEY_TTL_DAYS, a member's 24 hours), and under
 # the soft caps' enforce the edge could answer requests on them that reach
-# their counters only when they settle. Once the release that marks every
-# chat key has deployed, set this to the day it deployed plus
-# CHAT_BROWSER_KEY_TTL_DAYS; enforce can go on the day after.
-UNMARKED_CHAT_KEYS_LIVE_UNTIL: dt.date | None = None
+# their counters only when they settle. It is the UTC day the release that
+# marks every chat key finished deploying on every control plane that issues
+# chat keys, plus CHAT_BROWSER_KEY_TTL_DAYS; enforce can go on the day after.
+# Only GCP's trusted-router services issue them: AWS and Azure run the
+# observer surface, which does not mount chat key issuance. #3228's GCP
+# deploy finished on 2026-12-06 (UTC), its verify and finalize steps passing
+# by 19:09Z, and every region has served revisions built from #3228's merge
+# or a later main since. If a release without #3228 ever serves chat key
+# issuance again (a rollback), move this to the UTC day that release stops
+# serving plus CHAT_BROWSER_KEY_TTL_DAYS.
+UNMARKED_CHAT_KEYS_LIVE_UNTIL: dt.date | None = dt.date(2027, 1, 5)
 # The day the change that marks every chat key was written. It deploys no
 # earlier, so the last unmarked chat key lives at least until this day plus
 # CHAT_BROWSER_KEY_TTL_DAYS.
@@ -549,9 +556,11 @@ def test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire() -> None
     assert _last_day_can_be(UNMARKED_CHAT_KEYS_LIVE_UNTIL)
     mode = _rollout_soft_caps()
     assert mode in {"off", "shadow", "enforce"}
-    assert _unmarked_chat_keys_gone(mode, UNMARKED_CHAT_KEYS_LIVE_UNTIL, dt.datetime.now(dt.UTC).date()), (
+    today = dt.datetime.now(dt.UTC).date()
+    assert _unmarked_chat_keys_gone(mode, UNMARKED_CHAT_KEYS_LIVE_UNTIL, today), (
         "TR_FASTPATH_PILOT_SOFT_CAPS=enforce waits for every chat key issued without python_admission_only "
-        "to expire: set UNMARKED_CHAT_KEYS_LIVE_UNTIL in tests/test_fastpath_python_admission_only.py to the "
-        f"day the release that marks every chat key deployed plus {CHAT_BROWSER_KEY_TTL_DAYS} days, and turn "
-        "enforce on after that day"
+        f"to expire: UNMARKED_CHAT_KEYS_LIVE_UNTIL is {UNMARKED_CHAT_KEYS_LIVE_UNTIL} and today is {today} "
+        "(UTC); turn enforce on only after that day. If it is None, set it in "
+        "tests/test_fastpath_python_admission_only.py to the UTC day the release that marks every chat key "
+        f"finished deploying on every control plane that issues chat keys plus {CHAT_BROWSER_KEY_TTL_DAYS} days"
     )

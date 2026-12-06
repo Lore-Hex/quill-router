@@ -3884,6 +3884,34 @@ class _EmbeddingSpec(TypedDict):
 
 
 _EMBEDDING_SPECS: tuple[_EmbeddingSpec, ...] = (
+    # DeepInfra /models/list quotes cents per input token; rates here are USD/M.
+    # Keep native case for dispatch and publish a case-stable catalog ID.
+    *(
+        _EmbeddingSpec(
+            id=native.lower(), name=native.split("/", 1)[1], provider="deepinfra",
+            upstream_id=native, context_length=context, cost_dollars_per_million=rate,
+        )
+        for native, context, rate in (
+            ("BAAI/bge-base-en-v1.5", 512, "0.005"),
+            ("BAAI/bge-en-icl", 8192, "0.01"),
+            ("BAAI/bge-large-en-v1.5", 512, "0.01"),
+            ("BAAI/bge-m3", 8192, "0.01"),
+            ("intfloat/e5-base-v2", 512, "0.005"),
+            ("intfloat/e5-large-v2", 512, "0.01"),
+            ("intfloat/multilingual-e5-large", 512, "0.01"),
+            ("nvidia/Nemotron-3-Embed-1B-BF16", 32768, "0.015"),
+            ("nvidia/Nemotron-3-Embed-8B", 32768, "0.035"),
+            ("Qwen/Qwen3-Embedding-0.6B", 32768, "0.01"),
+            ("sentence-transformers/all-MiniLM-L6-v2", 512, "0.005"),
+            ("sentence-transformers/all-MiniLM-L12-v2", 512, "0.005"),
+            ("sentence-transformers/all-mpnet-base-v2", 512, "0.005"),
+            ("sentence-transformers/multi-qa-mpnet-base-dot-v1", 512, "0.005"),
+            ("sentence-transformers/paraphrase-MiniLM-L6-v2", 512, "0.005"),
+            ("shibing624/text2vec-base-chinese", 512, "0.005"),
+            ("thenlper/gte-base", 512, "0.005"),
+            ("thenlper/gte-large", 512, "0.01"),
+        )
+    ),
     # OpenAI — api.openai.com/v1/embeddings (OpenAI-shaped)
     {
         "id": "openai/text-embedding-3-large",
@@ -4318,6 +4346,21 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "baai": ModelOrigin(
+        country="CN", lab_name="Beijing Academy of Artificial Intelligence",
+        source_url="https://huggingface.co/BAAI/bge-m3",
+        note="Model developer, not the location of the serving endpoint.",
+    ),
+    "intfloat": ModelOrigin(
+        country=None, lab_name="E5 authors (intfloat)",
+        source_url="https://huggingface.co/intfloat/e5-large-v2",
+        note="The model card identifies the authors, not a single developer jurisdiction.",
+    ),
+    "sentence-transformers": ModelOrigin(
+        country=None, lab_name="Sentence Transformers contributors",
+        source_url="https://www.sbert.net/docs/publications.html",
+        note="This community namespace covers multiple collaborations, not a single legal entity.",
+    ),
     # --- United States ---
     "trustedrouter": _MODEL_ORIGIN_US_TRUSTEDROUTER,
     "voyage": ModelOrigin(
