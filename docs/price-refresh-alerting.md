@@ -174,16 +174,76 @@ rules keep the race winnable without ever pushing an untested tree:
   own exact-SHA ci.yml run. deploy.yml's `gate-on-ci` deploys nothing without
   a green run of that exact SHA. The job's "Wait for the accepted snapshot's
   own CI run" step (`scripts/pricing/accepted_snapshot_ci.py`) waits for it.
-  It reruns failed jobs once, and otherwise fails the refresh with the
-  `git revert` to make. Main's branch protection is not strict, so a pull
-  request gets the weaker form of this guarantee: tested on an earlier main,
-  merged onto a newer one. A snapshot that changes a parser, or whose
-  acceptance is refused, keeps the exact-SHA path above.
+  It reruns failed jobs once (only while the request and the same 10-minute
+  search for the rerun fit before its own deadline), and otherwise fails the
+  refresh with the `git revert` to make. Main's branch protection is not
+  strict, so a pull request gets the weaker form of this guarantee: tested on
+  an earlier main, merged onto a newer one. A snapshot that changes a parser,
+  or whose acceptance is refused, keeps the exact-SHA path above.
 
-Rounds are bounded: at most six exact-SHA CI dispatches, and no new round
-after 150 minutes of publication. A run that runs out of rounds queues a fresh
-recomputation and ends green without validating, which the stale alert counts
-as no publication.
+Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
+count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
+the checkout, so setup, the refresh and the quarantine re-check are all
+charged. Every limit, deadline and poll budget in the job is measured on one
+clock: the machine's uptime (`/proc/uptime`, CLOCK_BOOTTIME), as seconds
+elapsed since that start. A wall clock (`date`, bash's `$SECONDS`) can step
+back or forward with a time correction; uptime never does, so no step can
+move a limit. The wall clock is read only for real timestamps (commit
+messages, GitHub API times). A runner whose uptime cannot be read fails the
+first step; one that cannot read it later counts every limit as reached and
+stops waiting, cancelling what it waited for. A computed elapsed time is never
+below zero. No new round starts after minute 156, and no snapshot CI run is
+dispatched from minute 210: the check comes just before the dispatch, after
+the branch push. A wait for a snapshot's CI run stops at minute 210 once the
+run is found, and the step then cancels it. A run dispatched just before
+minute 210 is looked for until 10 minutes after its dispatch returned, so it
+can still be found and cancelled. No reproduction starts from minute 210,
+or once the round's poll budget is spent. A rerun is requested only if the
+request and the 10-minute search for its attempt (below) both end by minute
+210 and within the poll budget. GitHub refuses to cancel a run whose latest
+attempt has completed, so a wait cut off while the failed attempt is still
+the latest could not stop a rerun that starts after it. Without that time,
+the failure goes to the quarantine step as it is.
+
+Every GitHub call is bounded. A push (branch, main, the branch's deletion),
+a dispatch (the snapshot's, the accepted snapshot's, a recompute) or the
+rerun request gets 130 seconds (`timeout -k 10 120`); every other call (the
+status calls, a run listing, view or cancel, a fetch) gets 30 seconds
+(`timeout -k 5 25`). A poll that fails or times out is asked again at the
+next one, so the deadline checks go on and the run is still cancelled at the
+end. A dispatch that fails or times out may still have started its run, so
+its run is looked for all the same: waited for or cancelled like any other
+if it shows up, given up on 10 minutes after the call returned if not. The
+same holds for every rerun request, however it ends: one that fails or
+times out may still have reached GitHub, and one that succeeded can still
+list its attempt late. The rerun is looked for until 10 minutes after the
+request returned, and if none appears the step fails, cancelling the run
+once more in case the rerun starts late. That search is checked before any
+read, so polls that fail cannot keep it going. It is timed on the uptime
+clock, which counts every poll's 15 seconds of sleep in full, so it ends by
+the 40th poll after the request: inside the poll budget the request
+reserved. The minute-210 limit waits for it, since a request that returns a
+little past its bound can end it seconds after the limit, and a cut-off
+there would cancel the failed attempt. `accepted_snapshot_ci.py` waits for
+it at its own deadline too. It gets the job's start as an uptime and its
+deadline as minutes since then, reads the time left once against the same
+clock, and from there measures every limit on the monotonic clock. A main
+push cut off by its timeout may have landed; the fetch
+after it tells (the snapshot is then in main's history, even if another
+merge followed it), and one that did not land stops the step.
+
+No publication attempt (the exact push, or an acceptance try) starts from
+minute 295; a fresh recomputation is queued instead. With every call taking
+its whole bound, the CI wait ends by minute 231, and a passed snapshot's
+publication by minute 333: an attempt takes at most 31 minutes, and at most
+a fetch and three bounded calls follow the last one. That leaves the
+accepted snapshot's own CI wait at least its 10-minute search for the run
+before it stops by minute 345, cancelling its run within two of its
+2-minute calls, so everything fits the job's 360-minute timeout
+(`test_the_publication_time_limits_fit_the_job_timeout` does the
+arithmetic from the enforced bounds). A run that runs out of rounds queues a
+fresh recomputation and ends green without validating, which the stale
+alert counts as no publication.
 
 ## Provider quarantine
 
@@ -199,27 +259,91 @@ cases:
 When the failure is attributable, the workflow now isolates that provider
 instead of failing everything:
 
-1. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
-   the exact-SHA run failed after its one rerun. It works as follows:
+1. **Reproduce before rerunning.** When the exact-SHA run fails for the first
+   time, the publication step reruns the failed tests that the CI log names,
+   offline (`quarantine.py reproduce`). It runs them twice. The first run is
+   on that exact snapshot. The second is on the published data the snapshot
+   replaced, as a control. Two results together make the failure the fresh
+   data's: pytest reports one of the tests failed again on the snapshot, and
+   every one of them passes on the published data. A rerun then cannot pass,
+   so the step skips the rerun of the failed jobs and goes straight to the
+   diagnosis. On 2026-12-05 that rerun cost 15 minutes.
+
+   Any other result reruns the failed jobs once, as before:
+   * The tests pass on the snapshot (a flake).
+   * They also fail on the published data, as a test does when it needs
+     something the offline environment lacks.
+   * The reproduction cannot give a clean answer: the log is unreadable, a run
+     times out, a collection error, or a tree other than the tested SHA.
+
+   Both runs share a 15-minute budget, and the step takes that time out of its
+   120-minute wait for CI.
+
+   Outcomes come from each run's junit report, never from what the tests
+   print: a test passed only if its testcase in the report has no skipped,
+   failure or error element, and a test the report does not name is not a
+   pass. The report is read in its own encoding (UTF-8 or UTF-16, with or
+   without a byte-order mark), and a report with any DTD is refused, so no
+   entity can stand in for an outcome. A run that times out has its whole
+   process group killed. The step bounds the call with `timeout -k 30 1200`;
+   the SIGTERM unwinds the reproduction, so the control's published files go
+   and its probe is killed. The same holds for every quarantine command that
+   runs probes (the diagnosis and the lift re-check too): a SIGTERM kills the
+   running probe's process group before the command exits, whenever it comes
+   (while the probe starts, runs or is being killed: it is held until the
+   kill is done, then delivered). A probe that finishes on its own has
+   anything it left running killed too. Each probe runs under a small leader
+   process that lives until the group is killed, so the kill can never reach
+   a group that reused the id; if the command itself is killed outright, the
+   leader kills the group. A SIGTERM while the published files are put back
+   waits for git, so they are still put back. After any exit, SIGKILL
+   included, the step resets the tree to the tested SHA, removes any file
+   only the published tree has (a control cut off inside `git read-tree` can
+   leave one untracked), and checks HEAD and the tracked files, every git
+   command checked for failure. If the tree cannot be put back, the job stops
+   with a "Snapshot tree not restored" error and publishes nothing.
+2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
+   the exact-SHA run failed: after its one rerun, or at once when step 1
+   reproduced the failure. It works as follows:
    * Resets the tree to the snapshot commit CI ran.
    * Downloads that run's per-shard failure records (`test-failures-*`).
    * Reproduces the failed tests locally (`scripts/pricing/quarantine.py`).
      The probes run offline: the provider credentials are stripped from their
-     environment and storage is in memory.
+     environment and storage is in memory. Every probe runs here, including
+     the one step 1 already ran. Suppose a flake failed CI and step 1 and then
+     passes: with step 1's result reused, the search would name the first
+     provider. Measured here, the flake quarantines nothing.
    * Searches for the fewest changed providers whose committed state, restored
-     the same way a failed fetch restores it, makes those tests pass.
-2. **Quarantine only on a clean attribution.** Three conditions must all hold:
+     the same way a failed fetch restores it, makes those tests pass. A
+     restored provider keeps the published routes the run whose snapshot
+     failed would have kept holding it, through the same code. That run
+     records whether it held a price spike (`TR_PRICE_SPIKE_HOLDS`); only
+     then did its holds drop the published routes a committed manifest marks
+     `routable: false`, and only then do the probes drop them. The run's own
+     holds, its spike holds among them, stay as the snapshot has them. Without
+     that record the diagnosis quarantines nothing.
+3. **Quarantine only on a clean attribution.** Three conditions must all hold:
    * The tests fail on the snapshot as published.
    * They pass with every changed provider restored.
    * They pass with only the chosen providers (at most three) restored.
 
+   Each probe is read from its junit report. The tests fail only as step 1
+   reads a failure: pytest reports one of them failed. They pass only if
+   every one of them ran and passed; an exit 0 is not enough. Any probe that
+   is neither ends the diagnosis, wherever in the search it comes, with
+   nothing quarantined: a skip, a test the report does not name (or a missing
+   or refused report), a timeout or an error. Read as a failure, such a probe
+   would steer the search past the provider it restored; read as a pass, onto
+   it. Either way a healthy provider could be named.
+
    Each of these cases quarantines nothing, and the failure stands as before:
    * The failure does not reproduce (a flaky test).
+   * A probe neither fails nor passes, as above.
    * No provider explains it, as with the 11-20 Hy3 fixture bug.
    * The failure is a collection error.
    * More than three providers would be needed.
    * The 40-probe budget runs out.
-3. **Hold.** The quarantined providers are saved in the run's
+4. **Hold.** The quarantined providers are saved in the run's
    `price-quarantine` artifact. "Load provider quarantine" in every later run
    reads the newest one and sets `TR_PRICE_QUARANTINE`. While the quarantine
    lasts, `refresh.py` treats a quarantined provider exactly like a failed
@@ -232,7 +356,59 @@ instead of failing everything:
    The run that quarantined dispatches a recompute. That new snapshot goes
    through the whole exact-SHA CI gate. Nothing unverified is published, and
    the held provider keeps its last published prices.
-4. **Expire.** A quarantine lasts 12 hours. After that the provider is
+5. **Lift early.** Each entry records the failed tests. Every refresh lets
+   the fresh data of up to three such providers in on probation. Once the
+   snapshot is written and any spike holds have settled, it runs those tests
+   on it offline, within 15 minutes for all of them.
+
+   The entry is lifted only if every one of the tests ran and passed. A skip
+   (a test that needs a database the runner lacks) does not count. A lifted
+   provider's fresh data goes through the snapshot's exact-SHA CI like any
+   other provider's, and a failure there quarantines it again.
+
+   An entry records every test its diagnosis saw fail, so providers
+   quarantined by the same failure share a list. With more than one provider
+   on probation, each one's tests therefore run with the other probation
+   providers put back at their committed state: a provider still broken
+   cannot keep a repaired one held. They are put back exactly as the hold
+   that ends their re-check would keep them, through the same code: their
+   published routes already disabled at runtime are kept unless the run
+   holds a price spike. The lifted providers' tests then run once
+   more, all together, on the snapshot as it will be written (unless it is
+   exactly the snapshot each of them passed on); if they do not all pass, or
+   no time is left, none of them is lifted.
+
+   Each of these trees is written with the hold's own repair already made:
+   a model whose held routes did not come out exactly as published keeps
+   its committed row before any test runs on it, so the lift is recorded for
+   the snapshot as it is published.
+
+   A lifted provider whose fresh data then spikes (the snapshot changes as
+   other probation providers are put back) is lifted no longer: it is held
+   exactly as in step 4, its lift is not recorded and the summary does not
+   list it as refreshed.
+
+   Otherwise the provider is held exactly as in step 4, with the same summary
+   and the same count toward the majority rule, and the entry stays. That
+   covers tests that fail, skip, time out or cannot run, and a provider with
+   no fresh data left: one a spike holds, or one whose manifest is rejected.
+
+   A lift is recorded in `TR_PRICE_QUARANTINE_LIFTED` only once nothing is
+   left to change the snapshot: the spike holds and the other probation
+   providers have settled, and the lifted providers' tests have passed
+   together. Only then are its fresh data and its manifest notes kept. The
+   record is written to a temporary file that then replaces it, so a write
+   that fails at any point leaves the record as it was. A lift that cannot be
+   recorded keeps the provider held exactly as in step 4, since every later
+   step still treats it as quarantined; with no record named at all, nothing
+   goes on probation. If `refresh.py` fails after the record is written, it
+   removes the record. The state saved for the next run drops the entry only when this
+   run's snapshot was published, or there was nothing to publish. If the run
+   fails later, the next refresh checks the entry again.
+
+   So a fix in code, or in the provider's data, ends the quarantine at the
+   next refresh instead of up to 12 hours later.
+6. **Expire.** A quarantine lasts 12 hours. After that the provider is
    refreshed again. If its data still fails, the next failed run quarantines
    it again.
 
@@ -245,7 +421,9 @@ Alerting stays loud:
   person closes the issue.
 * The stale alert still measures publication.
 
-A quarantine lifts by itself within 12 hours of being set. To lift it sooner,
+A quarantine lifts by itself within 12 hours of being set, or at the first
+published refresh whose fresh data passes the recorded tests. An entry saved
+before the tests were recorded (2026-12-05) waits out its 12 hours. To lift one sooner,
 for example after fixing the data or the test, delete the `price-quarantine`
 artifacts of the last day's `refresh-prices.yml` runs. A run loads the newest
 artifact it finds from the last 24 hours, so deleting only the newest one is

@@ -94,6 +94,51 @@ def test_discovers_eligible_models_beyond_first_page(monkeypatch):
     assert pages_seen == [1, 2, 3]
 
 
+def test_huihui_qwen_is_scoped_to_exact_publisher_variant_and_plan(catalog, monkeypatch):
+    details, listing, requests, manifest = catalog
+    native = "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+    detail_url = f"{featherless.URL}/{quote(native, safe='')}"
+    probes = []
+
+    def probe(**request):
+        probes.append(request["model"])
+        return request["model"] == native
+
+    monkeypatch.setattr("scripts.pricing.providers._direct_openai.probe_openai_chat", probe)
+    # Exercise first discovery even after the hourly job has shipped this row.
+    before = json.loads(manifest.read_text())
+    before["models"] = [row for row in before["models"] if row["upstream_id"] != native]
+    manifest.write_text(json.dumps(before))
+    source = {"id": native, "available_on_current_plan": True, "context_length": 32768,
+              "pricing": {"prompt": "0.0000016", "completion": "0.000012"}}
+    listing.extend([source, {**source, "id": native.replace("huihui-ai/", "mirror/")},
+                    {**source, "id": native + "-other"}])
+    assert not featherless._is_discovery_candidate({**source, "available_on_current_plan": False})
+    result = featherless.fetch()
+    assert native.lower() in result.prices
+    assert native.lower().replace("huihui-ai/", "mirror/") not in result.prices
+    assert native.lower() + "-other" not in result.prices
+    assert detail_url not in requests
+    featherless.write_provider_manifest(result)
+    row = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == native.lower())
+    assert probes.count(native) == 1 and row["routable"] is True
+    assert (row["upstream_id"], row["input_token_price_per_m"], row["output_token_price_per_m"]) == (
+        native, 1_600_000, 12_000_000,
+    )
+
+    # A committed model is rechecked by detail even if it leaves the listing.
+    listing.remove(source)
+    details[native] = deepcopy(source)
+    again = featherless.fetch()
+    assert requests.count(detail_url) == 1
+    assert again.prices[native.lower()] == result.prices[native.lower()]
+    featherless.write_provider_manifest(again)
+    after = next(m for m in json.loads(manifest.read_text())["models"] if m["id"] == native.lower())
+    assert (after["upstream_id"], after["input_token_price_per_m"], after["output_token_price_per_m"]) == (
+        native, 1_600_000, 12_000_000,
+    )
+
+
 @pytest.mark.parametrize("broken", ["repeat", "short", "shift", "oversize", "missing", "overlap", "conflict"])
 def test_incomplete_pagination_refuses_partial_listing(monkeypatch, broken):
     def listing(url, *, extra_headers, follow_redirects):

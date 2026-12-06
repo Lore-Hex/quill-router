@@ -24,13 +24,12 @@ MANIFEST_PATH = (
 )
 EXPECTED_MODELS = ["mistralai/mistral-small-2603"]
 _NATIVE_TO_MODEL_ID = {
-    "mistral-medium-3.5": "mistralai/mistral-medium-3-5",
+    "zai-glm-5-4": "z-ai/glm-5.4",
+    "zai-glm-5-3": "z-ai/glm-5.3",
+    "zai-glm-5-3-flash": "z-ai/glm-5.3-flash",
+    "deepseek-v4-1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
     "mistral-medium-3-5": "mistralai/mistral-medium-3-5",
-    "mistral-large-latest": "mistralai/mistral-large",
-    "devstral-medium-latest": "mistralai/devstral-medium",
-    "devstral-latest": "mistralai/devstral-small",
-    "magistral-medium-latest": "mistralai/magistral-medium",
-    "magistral-small-latest": "mistralai/magistral-small",
+    "mistral-large-2512": "mistralai/mistral-large",
 }
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}

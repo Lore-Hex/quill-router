@@ -375,7 +375,7 @@
       // A synthesis panel is made of chat models. The catalog also lists
       // embedding, image, video and decision models.
       if (model.supports_chat === false) return false;
-      if (q && !model.id.toLowerCase().includes(q) && !(model.name || "").toLowerCase().includes(q)) {
+      if (q && !window.TRModelSearch.matchesModel(model, q)) {
         return false;
       }
       const caps = model.capabilities || [];
@@ -397,7 +397,7 @@
     const queryMatched = MODELS.filter((model) => {
       if (model.internal_only) return false;
       if (!q) return true;
-      return model.id.toLowerCase().includes(q) || (model.name || "").toLowerCase().includes(q);
+      return window.TRModelSearch.matchesModel(model, q);
     });
     const counts = { cheap: queryMatched.length, vision: 0, tools: 0, open: 0, us: 0, eu: 0 };
     queryMatched.forEach((model) => {

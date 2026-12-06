@@ -88,6 +88,7 @@
       id: raw.id,
       name: raw.name || raw.id,
       description: raw.description || "",
+      search_aliases: raw.search_aliases || "",
       context_length: raw.context_length || ext.context_length || null,
       input_per_m: inputPerM,
       output_per_m: outputPerM,
@@ -226,25 +227,12 @@
       const q = query.toLowerCase();
       return models.filter((model) => {
         if (model.internal_only || !allowModel(model)) return false;
-        if (!q) return true;
-        return (
-          model.id.toLowerCase().includes(q) ||
-          (model.name || "").toLowerCase().includes(q)
-        );
+        return window.TRModelSearch.matchesModel(model, q);
       });
     }
 
     function filteredModels() {
-      const q = state.query.toLowerCase();
-      let filtered = models.filter((model) => {
-        if (model.internal_only || !allowModel(model)) return false;
-        if (
-          q &&
-          !model.id.toLowerCase().includes(q) &&
-          !(model.name || "").toLowerCase().includes(q)
-        ) {
-          return false;
-        }
+      let filtered = countMatches(state.query).filter((model) => {
         const caps = model.capabilities || [];
         if (state.filters.vision && !caps.includes("vision")) return false;
         if (

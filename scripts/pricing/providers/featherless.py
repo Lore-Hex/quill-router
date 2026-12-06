@@ -78,7 +78,10 @@ def _is_discovery_candidate(row: dict[str, Any]) -> bool:
     native_id = row.get("id")
     return (
         isinstance(native_id, str)
-        and native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+        and (
+            native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
+            or native_id == "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+        )
         and row.get("available_on_current_plan") is True
     )
 

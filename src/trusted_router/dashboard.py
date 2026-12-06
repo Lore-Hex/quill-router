@@ -79,7 +79,11 @@ from trusted_router.catalog import (
     published_context_length,
     serves_bare_chat,
 )
-from trusted_router.catalog_aliases import is_listing_alias
+from trusted_router.catalog_aliases import (
+    is_listing_alias,
+    model_display_name,
+    model_search_aliases,
+)
 from trusted_router.catalog_data import AUTHORS_NAMING_NO_MAKER, maker_provider_slug
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.competitor_comparisons import (
@@ -2637,9 +2641,10 @@ def _format_uptime(value: float | None, decimals: int = 4) -> str:
 
 def _seo_model_name(model: Model) -> str:
     prefix = f"{model.provider}: "
-    if model.name.lower().startswith(prefix.lower()):
-        return model.name[len(prefix) :]
-    return model.name
+    name = model_display_name(model)
+    if name.lower().startswith(prefix.lower()):
+        return name[len(prefix) :]
+    return name
 
 
 def _hero_model_name(model: Model) -> str:
@@ -5424,7 +5429,11 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
         site_domain=settings.trusted_domain,
     )
     title = f"{seo_name} API, Pricing and Providers | TrustedRouter"
-    description = _model_detail_description(seo_name)
+    search_aliases = model_search_aliases(model.id, model.name)
+    snippet_name = seo_name
+    if search_aliases and "uncensored" not in seo_name.casefold():
+        snippet_name = f"{seo_name} (uncensored)"
+    description = _model_detail_description(snippet_name)
     offer = launch_offer_facts() if model.id == LAUNCH_OFFER_MODEL_ID else None
     # Passed only when set: the base template's `default` filter keeps None.
     social_card: dict[str, str] = {}
@@ -5461,6 +5470,7 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
             hero_pitch=hero_pitch,
             description=description,
             model=model_view,
+            model_search_aliases=search_aliases,
             page=_model_page(settings, model, model_view, route_evidence, offer),
             route_evidence=route_evidence,
             related_comparisons=related_comparisons,
@@ -6564,7 +6574,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ]
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -6626,6 +6636,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
                 publisher.name or "",
                 model.provider,
                 provider.name,
+                model_search_aliases(model.id, model.name),
                 *provider_search_terms,
             )
         ).casefold(),
@@ -7066,7 +7077,7 @@ def _model_detail_view(
     )
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -8344,7 +8355,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
         rows.append(
             {
                 "id": model.id,
-                "name": model.name,
+                "name": model_display_name(model),
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
                     f"/models/{model.id}/benchmarks" if scores_for_model(model.id) else None
@@ -8480,7 +8491,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         brand["logo"] = _absolute_url(settings, provider_logo_url(publisher.slug))
     return {
         "@type": "Service",
-        "name": model.name,
+        "name": model_display_name(model),
         "description": (
             f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."
