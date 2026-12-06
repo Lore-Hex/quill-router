@@ -654,7 +654,7 @@ resource "google_pubsub_subscription" "fastpath_archive" {
   project = local.gcp_project_id
   name    = "${each.key}-archive"
   topic   = each.value
-  # A Cloud Storage subscription's max_duration (300 s) must not exceed its
+  # A Cloud Storage subscription's max_duration must not exceed its
   # deadline, and the live subscriptions report 300: so says this, and a
   # plan is clean.
   ack_deadline_seconds       = 300
@@ -664,10 +664,18 @@ resource "google_pubsub_subscription" "fastpath_archive" {
     ttl = ""
   }
 
+  # A file is written every max_duration, so a message waits up to that
+  # long before it is in the archive and acknowledged. 60 s, the least
+  # Pub/Sub allows: a lease stopped at a gap waits a minute for the archive,
+  # not five, and the lag alert (ten minutes) keeps nine minutes for the
+  # writer to fall behind before it pages. At 300 s the archive sat at five
+  # minutes (p50 288 s, p99 301 s over a week) and one seven-minute stall in
+  # Pub/Sub's writer during a burst paged (2026-12-06). It makes about five
+  # times as many, smaller, files; the bytes are the same.
   cloud_storage_config {
     bucket          = google_storage_bucket.fastpath_archive[each.key].name
     filename_prefix = "${each.key}/"
-    max_duration    = "300s"
+    max_duration    = "60s"
     max_bytes       = 100000000
 
     avro_config {

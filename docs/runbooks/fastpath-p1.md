@@ -119,10 +119,10 @@ FRONT=$(gcloud spanner databases execute-sql trusted-router --instance=trusted-r
    The generator's report is its standard output, the watch's answer the
    command's last line. The watch names the stage's own subscriptions,
    `auditor` and `stager`, whose backlog age is the stage's; the two
-   archive subscriptions write to Cloud Storage in batches of up to 300
-   seconds (`max_duration` in `infra/fastpath.tf`), so a message waits
-   that long by design and an age ceiling below it stopped run 1
-   (`docs/design/fast-admission-p1-results.md`); their backlog is bounded
+   archive subscriptions write to Cloud Storage in batches of up to 60
+   seconds (`max_duration` in `infra/fastpath.tf`; 300 seconds at run 1),
+   so a message waits that long by design and an age ceiling below it
+   stopped run 1 (`docs/design/fast-admission-p1-results.md`); their backlog is bounded
    by their batching and is W7's alerting's to watch. A stop is a finding: the run's note says which
    ceiling and why before the next run.
 3. **The audit, after every run:**

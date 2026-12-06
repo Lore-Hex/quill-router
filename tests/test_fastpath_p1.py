@@ -89,8 +89,9 @@ def test_runbook_runs_the_load_under_the_watch_and_names_every_binary_by_its_pat
                  "-max-spend $((FUNDED / 10))", "-subscriptions auditor,stager ",
                  "-workspace $WS", "-run /opt/fastpath/loadgen "):
         assert flag in watch, flag
-    # The archives batch for up to 300 seconds, so their message age is not
-    # the stage's: the watch must not name them.
+    # The archives batch for up to a minute (`max_duration`) and their
+    # writer is Pub/Sub's, so their message age is not the stage's: the
+    # watch must not name them.
     assert "archive" not in watch
     load = watch.split("-run ", 1)[1]
     for flag in ("-workspace $WS", "-database $DB", "-mix /opt/fastpath/load-mix.json", "-rate 1", "-front $FRONT"):
