@@ -322,7 +322,53 @@ locals {
   # Off switch: pin 98a89d9e2 again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows 98a89d9e2's notes above.
-  fastpath_release        = "e76361dbddd0c011f0be5950b85c8c35b829c7fe"
+  # c53e80e2b: main after #3252. Its fastpath/ changes since e76361dbd:
+  #   - #3228: a key's python_admission_only field. True reads as key_limit
+  #     at the cap's place in the fact order: no Cap, no Windows, no
+  #     StrictLimitless, so no soft caps mode reads or answers the key and
+  #     Python admits it alone. Any non-bool value is key_shape; absent or
+  #     false reads as today. The control plane sets it on every chat key
+  #     from #3228's deploy on (2026-12-06). Live once a node runs it,
+  #     whatever the switches; under soft caps shadow it changes no answer,
+  #     since shadow answers no capped key.
+  #   - #3232: a 402 or 503 with no declared length is settled as not read
+  #     in the read that takes it past the refusal bound, and an answer's
+  #     scope ends before its body closes. Live once a node runs it.
+  #   - #3239, as #3252 bounds it: for each decide 200, one
+  #     gateway.provider_choice log line: the generation id, the primary
+  #     provider, the count of eligible providers and a bounded projection
+  #     of the request's provider choices (booleans, allowed enum values,
+  #     catalog provider and model names, which other filters are present;
+  #     any other value is "unrecorded"). One writer off the answer's path
+  #     builds and writes it, at most 20 a second per node (a burst of 20)
+  #     with a queue of 40; a line past either is not written and is counted
+  #     in the node's per-minute decide line (provider_choice_dropped).
+  #     Logging only; docs/runbooks/provider-choice.md reads it.
+  #   - #3238: a request naming magicpath/juice-1 or juice-1, or a juice-1-
+  #     variant, passes to Python (body.priced_extra), which refuses it
+  #     outside POST /v1/designs and bills a design purchase from its job's
+  #     receipt; e76361dbd reads it like any other model. Live once a node
+  #     runs it.
+  #   - #3251: a leased insert that the node's own deadline cancels reports
+  #     its insert code as DeadlineExceeded, not Canceled; its outcome and
+  #     read back are as before. Reporting only.
+  #   - test vectors (#3237's routes, #3239's provider_choice.json, the
+  #     price refreshes, #3228's cases).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced: under shadow both pass every capped key
+  # to Python. Have it on both nodes before soft caps enforce (#3221): on
+  # e76361dbd a chat key reads as a Cap, which enforce would answer, and
+  # tests/test_fastpath_python_admission_only.py fails enforce while the
+  # pinned release's ParseKey does not read the field.
+  # Off switch: pin e76361dbd again, one node at a time, while soft caps
+  # are not enforce. It reads every policy member the control plane
+  # publishes today, so no switch moves first. Chat keys are created with
+  # a cap; one whose cap was later removed would be passed to Python by
+  # c53e80e2b and could be answered by e76361dbd. Going further back
+  # follows e76361dbd's notes above.
+  fastpath_release        = "c53e80e2b5a39bcd0b33d3ef0576e7f7e0ed6f4a"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -340,6 +386,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "c53e80e2b5a39bcd0b33d3ef0576e7f7e0ed6f4a" = {
+      fastpath   = "d6c5cbbcc1003d84064fb9f4ed04bfdf1af8f533670ff92cce54d80c7c90c043"
+      sha256sums = "5c33c4658861066ca4b0704d5c1b95922bde807ea538e922eb7eb3aefd94fac0"
+    }
     "e76361dbddd0c011f0be5950b85c8c35b829c7fe" = {
       fastpath   = "44557797bfb7c078597a90149e95e783c351237b7280116d6e8300f727c467ce"
       sha256sums = "e9881ddbece7de59a985461ce151f3a7e2a62064a5a783fcdc5512757896a25c"
