@@ -2577,9 +2577,13 @@
         "chat/completions"
       ],
       "created": 1796567553,
-      "routable": false,
-      "routable_reason": "awaiting-price",
-      "unresolved_since": "2026-12-04"
+      "context_length": 1000000,
+      "max_output_tokens": 131072,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "input_token_price_per_m": 57000,
+      "output_token_price_per_m": 339000,
+      "cached_input_token_price_per_m": 3000
     },
     {
       "id": "z-ai/glm-5.4",

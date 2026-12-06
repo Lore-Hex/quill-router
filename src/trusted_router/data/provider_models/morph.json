@@ -4,6 +4,22 @@
   "price_scale": "microdollars_per_million",
   "models": [
     {
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "morph-qwen4-35b-a3b",
+      "display_name": "Qwen4 35B A3B",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000,
+      "routable": false,
+      "routable_reason": "provider-canary-failed"
+    },
+    {
       "display_name": "Amazon Ergo",
       "title": "Amazon Ergo",
       "model_type": "chat",
@@ -229,5 +245,5 @@
     }
   ],
   "generated_at": "2026-12-06T14:42:36Z",
-  "model_count": 10
+  "model_count": 11
 }
