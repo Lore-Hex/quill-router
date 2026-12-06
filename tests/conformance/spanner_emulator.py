@@ -233,4 +233,24 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
     try:
         yield store
     finally:
-        store._database.close()
+        try:
+            store._database.close()
+        finally:
+            close_store_channels(store)
+
+
+def close_store_channels(store: Any) -> None:
+    """Close a SpannerStore's gRPC channels in the teardown that owns the store.
+
+    The store watches its channel's connectivity (storage_gcp_transport_watch),
+    and gRPC closes a watched channel only after that watch's current poll,
+    up to 200 ms, returns. The store also sits in a reference cycle (its
+    sub-stores hold its bound methods), so a store left open is freed by the
+    cyclic garbage collector, in whichever later test triggers a collection,
+    and each watched close then blocks that test's thread. A local run of the
+    CI command closed 314 channels that way: one collection blocked a test
+    for 2.4 s. In CI such a pause spent the native shadow observation tests'
+    real-time deadlines (2 s per RPC, a 4 s flush budget) in runs 47602223497
+    and 47596668816. Closing here pays the same wait outside any test body.
+    """
+    store._database.spanner_api.transport.close()
