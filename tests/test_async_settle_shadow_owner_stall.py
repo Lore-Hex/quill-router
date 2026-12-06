@@ -27,9 +27,9 @@ from trusted_router.storage_gcp_shadow_io import Sessions, configure
 async def until(predicate, seconds=10.):
     # A hang guard, not a latency bound: every caller waits for progress while
     # the logical clock is held, and budgets run on that clock. At 2 s a loaded
-    # CI runner timed out waiting for the owner's first checkpoint (runs
-    # 42988523375 and 43234260853). Callers keep this default rather than a
-    # shorter one, even where the product paces itself in real time.
+    # CI runner timed out waiting for the owner's first checkpoint. Callers keep
+    # this default rather than a shorter one, even where the product paces
+    # itself in real time.
     async with asyncio.timeout(seconds):
         while not predicate():
             await asyncio.sleep(.005)
