@@ -53,11 +53,12 @@ limits the fleet has outgrown:
   after `only`, with the output cap raised so Gemini's reasoning never
   ran out (below), the canonical name hit 43 of 48 warm turns with 67% of
   input cached, one region hit 45 of 48 (69%), and OpenRouter, at the same
-  time, 34 of 36 (68%). On 2026-12-05, before `only`, the canonical name
-  had hit 26 of 48, and every session changed region. So under `only` the
-  canonical name caches as well as one region does, and as well as
-  OpenRouter. The earlier runs that disagreed were confounded by the
-  output cap, not by routing.
+  time, 34 of 36 (68%). On 2026-12-05, before `only` and at a cap of 64,
+  the canonical name had hit 26 of 48, and every session changed region;
+  no run before `only` was repeated at 512, so that comparison mixes the
+  two changes. Under `only` the canonical name caches about as well as one
+  region does, and as well as OpenRouter. The earlier runs that disagreed
+  were likely confounded by the output cap rather than by routing.
 
   Our working hypothesis is that the gain comes from the provider's
   regional cache, not our sticky routing, which does not hold a session
@@ -874,9 +875,13 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
   167. Against the rule below, per gap (6 sessions each): the one-region
   control hit 23 of 24 at 10 s and 22 of 24 at 60 s, above 70%; every
   balancer turn stayed in its session's first region; and the balancer's
-  cached share was 65% against the control's 70% at 10 s (at the 5-point
-  limit) and 68% against 67% at 60 s. So it passes, narrowly at 10 s. The
-  run cost $2.32 on our side.
+  cached share was 65.0% against the control's 70.2% at 10 s, missing the
+  5-point bar by 0.2 points (one session's worth of noise), and 68.1%
+  against 66.9% at 60 s, a pass. So strictly the 10 s gap fails and the
+  60 s gap passes; at a margin this small, 6 sessions per gap cannot tell
+  them apart, and the rule's 20 sessions per gap would. OpenRouter's arm
+  has 11 sessions (34 warm turns of 36 recorded, 47 turns in all) because
+  its test key hit its spend limit. The run cost $2.32 on our side.
 
   Why the earlier runs disagreed: the output cap. When Gemini's reasoning
   uses up `max_tokens`, the turn ends with `finish_reason: length`, reports
@@ -891,9 +896,13 @@ a reviewed change, Lore-Hex/quill-cloud-proxy#1016, and `only` went live on
   code does not cause it: the gateway passes `max_tokens` and
   `reasoning_effort` to Google unchanged, and a normal turn's prompt size
   and reasoning tokens match OpenRouter's. Why it happened more often
-  through our default name (about 32% of turns) than through one region
-  (13%) or OpenRouter (9%) at 64 is not known; OpenRouter appears to call
-  a different Google endpoint and a dated model snapshot.
+  through our default name than through one region or OpenRouter at 64 is
+  not known; OpenRouter appears to call a different Google endpoint and a
+  dated model snapshot. Counting a jump of about 600 prompt tokens as a
+  `length` turn, across every run at a cap of 64: default name 34 of 140
+  turns (24%), one region 10 of 83 (12%), OpenRouter 4 of 44 (9%). In the
+  two runs that recorded `finish_reason`: default name 17 of 56 (30%),
+  OpenRouter 3 of 28 (11%).
 
   Who runs it and who pays: an operator, by hand, with the owner's OK for
   each run, using an API key of an internal test workspace, which is billed
