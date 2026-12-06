@@ -12,6 +12,12 @@ from types import SimpleNamespace
 from typing import cast
 
 import cbor2
+import dns.message
+import dns.name
+import dns.rdataclass
+import dns.rdatatype
+import dns.resolver
+import dns.rrset
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
@@ -207,32 +213,85 @@ def _one_target(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
-# The collector's clock in these tests, and a freshness marker a minute old.
+# The collector's clock in these tests.
 NOW = 1_800_000_000.0
-FRESH = [f"v1 at={int(NOW) - 60}"]
 Marker = list[str | tuple[bytes, ...]] | BaseException | None
+# What _dns serves as the freshness marker unless told otherwise: one a
+# minute old, for the set the membership's A record holds.
+CURRENT: Marker = cast(Marker, object())
+
+
+def _digest(addresses: list[str] | tuple[str, ...]) -> str:
+    """The set digest, computed here from the format both repositories
+    document (quill-cloud-proxy docs/runbooks/gateway-balancer.md), not by
+    the collector."""
+    return hashlib.sha256("\n".join(sorted(set(addresses))).encode()).hexdigest()[:16]
+
+
+def _marker(at: int | float, addresses: list[str] | tuple[str, ...]) -> list[str | tuple[bytes, ...]]:
+    return [f"v2 at={int(at)} set={_digest(addresses)}"]
+
+
+def _txt_text(value: str | tuple[bytes, ...]) -> str:
+    """One TXT value in zone-file text: each string quoted, bytes escaped."""
+    strings = (value.encode(),) if isinstance(value, str) else value
+    return " ".join(
+        '"' + "".join(chr(b) if 0x20 <= b < 0x7F and b not in b'"\\' else f"\\{b:03d}" for b in string) + '"'
+        for string in strings
+    )
+
+
+def _answer(qname: str, rdtype: str, values: list[str], via: str | None = None) -> dns.resolver.Answer:
+    """dnspython's own Answer to one query for `qname`: the name's own
+    records, or, `via` another name, a CNAME to it and that name's records,
+    as a resolver returns them after following the alias."""
+    query = dns.message.make_query(qname, rdtype)
+    response = dns.message.make_response(query)
+
+    def add(rrset: dns.rrset.RRset) -> None:
+        # Through find_rrset, so the message's index holds it as a parsed
+        # response's would.
+        response.find_rrset(
+            response.answer, rrset.name, rrset.rdclass, rrset.rdtype, create=True
+        ).update(rrset)
+
+    owner = qname
+    if via is not None:
+        add(dns.rrset.from_text(qname, 60, "IN", "CNAME", via + "."))
+        owner = via + "."
+    add(dns.rrset.from_text_list(owner, 60, "IN", rdtype, values))
+    return dns.resolver.Answer(
+        dns.name.from_text(qname), dns.rdatatype.from_text(rdtype), dns.rdataclass.IN,
+        cast(dns.message.QueryMessage, response),
+    )
 
 
 def _dns(
     monkeypatch: pytest.MonkeyPatch,
     records: dict[str, list[str] | str | BaseException | None],
     *,
-    marker: Marker = FRESH,
+    marker: Marker = CURRENT,
     now: float = NOW,
+    via: dict[str, str] | None = None,
 ) -> list[str]:
     """Answer lookups from ``records``; any other name fails as DNS does.
 
     For getaddrinfo (the canonical name and the region targets), a list is
     the name's own A records and a string is a CNAME to that name. The
-    membership record is looked up through dnspython: a list is its A
-    records, None (or no entry) a name that does not exist (NXDOMAIN), and an
-    exception is raised as the resolver raises it. Its freshness marker, the
-    TXT record at the same name, is ``marker``: a list of TXT values (a
-    string, or the strings of one value as bytes), None for none (NXDOMAIN),
-    or an exception to raise. ``now`` is the collector's clock. Returns the
-    names looked up, in order, a TXT lookup as "TXT <name>".
+    membership record is looked up through dnspython, and answered with
+    dnspython's own Answer: a list is its A records, None (or no entry) a
+    name that does not exist (NXDOMAIN), and an exception is raised as the
+    resolver raises it. Its freshness marker, the TXT record at the same
+    name, is ``marker``: a list of TXT values (a string, or the strings of
+    one value as bytes), None for none (NXDOMAIN), an exception to raise, or
+    by default one a minute old for the set the A record holds. ``via`` maps
+    "A" or "TXT" to a name that query's answer comes through, as a CNAME:
+    that name's A records from ``records``, or the marker. ``now`` is the
+    collector's clock. Returns the names looked up, in order, a TXT lookup
+    as "TXT <name>".
     """
     looked_up: list[str] = []
+    aliases = via or {}
     monkeypatch.setattr(collector, "_now", lambda: now)
 
     def getaddrinfo(host: str, *_args, **_kwargs):
@@ -254,21 +313,22 @@ def _dns(
         if rdtype == "TXT":
             looked_up.append(f"TXT {name}")
             assert name.startswith(collector.MEMBERSHIP_PREFIX)
-            if isinstance(marker, BaseException):
-                raise marker
-            if marker is None:
+            values = marker
+            if values is CURRENT:
+                members = records.get(name)
+                values = _marker(int(now) - 60, members if isinstance(members, list) else [])
+            if isinstance(values, BaseException):
+                raise values
+            if values is None:
                 raise collector.dns.resolver.NXDOMAIN()
-            return [
-                SimpleNamespace(strings=value if isinstance(value, tuple) else (value.encode(),))
-                for value in marker
-            ]
+            return _answer(qname, "TXT", [_txt_text(value) for value in values], aliases.get("TXT"))
         looked_up.append(name)
-        answer = records.get(name)
+        answer = records.get(aliases.get("A", name))
         if isinstance(answer, BaseException):
             raise answer
         if not isinstance(answer, list):
             raise collector.dns.resolver.NXDOMAIN()
-        return [SimpleNamespace(to_text=lambda address=address: address) for address in answer]
+        return _answer(qname, "A", answer, aliases.get("A"))
 
     monkeypatch.setattr(collector.socket, "getaddrinfo", getaddrinfo)
     monkeypatch.setattr(collector.dns.resolver, "resolve", resolve)
@@ -399,28 +459,32 @@ def test_only_members_are_targets_whatever_the_regional_names_say(
 
 
 @pytest.mark.parametrize(
-    "answer",
+    ("answer", "reason"),
     [
-        None,
-        collector.dns.resolver.NoAnswer(),
-        collector.dns.resolver.LifetimeTimeout(timeout=3.0, errors=[]),
-        collector.dns.resolver.NoNameservers(),
-        collector.dns.resolver.NoResolverConfiguration(),
-        OSError("network is unreachable"),
-        [],
-        ["not-an-address"],
+        (None, "the gateway membership record was refused: the record does not exist"),
+        (collector.dns.resolver.NoAnswer(), "the gateway membership record was refused: it has no A record"),
+        (collector.dns.resolver.LifetimeTimeout(timeout=3.0, errors=[]),
+         "the gateway membership record could not be read"),
+        (collector.dns.resolver.NoNameservers(), "the gateway membership record could not be read"),
+        (collector.dns.resolver.NoResolverConfiguration(), "the gateway membership record could not be read"),
+        (OSError("network is unreachable"), "the gateway membership record could not be read"),
+        # DNS never sends an empty RRset (the resolver raises NoAnswer); this
+        # is a resolver that returned one anyway.
+        ([], "the gateway membership record could not be read"),
     ],
     ids=["nxdomain", "no-answer", "timeout", "no-nameservers", "no-resolver", "socket-error",
-         "empty", "not-ipv4"],
+         "empty-rrset"],
 )
 def test_an_unreadable_membership_fails_the_run(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     answer: list[str] | BaseException | None,
+    reason: str,
 ) -> None:
     # The run cannot know which gateways it should have read. It reads the
     # region targets, falls back to nothing, and reports itself incomplete,
-    # so it answers 503 and records no heartbeat.
+    # so it answers 503 and records no heartbeat. (An address that is not
+    # IPv4 cannot reach the collector: dnspython parses A rdata as IPv4.)
     looked_up = _dns(monkeypatch, {
         MEMBERSHIP: answer, "api.example": [BALANCER, *FLEET], **REGIONAL_RECORDS,
         "regional-endpoint.example": ["198.51.100.7"],
@@ -434,7 +498,7 @@ def test_an_unreadable_membership_fails_the_run(
 
     assert discovery == collector.ReceiptKeyDiscovery(
         [collector.ReceiptKeyTarget("api-region-a.example", "198.51.100.7")],
-        ((MEMBERSHIP, "the gateway membership record could not be read"),),
+        ((MEMBERSHIP, reason),),
     )
     assert looked_up == [MARKER_LOOKUP, MEMBERSHIP, "regional-endpoint.example"]
     assert f"receipt_key_membership_unreadable name={MEMBERSHIP}" in caplog.text
@@ -452,22 +516,35 @@ def test_an_unreadable_membership_fails_the_run(
 @pytest.mark.parametrize(
     ("marker", "now", "refusal"),
     [
-        (None, NOW, "it has no freshness marker"),
+        (None, NOW, "the record does not exist"),
         (collector.dns.resolver.NoAnswer(), NOW, "it has no freshness marker"),
-        ([f"v1 at={int(NOW) - 901}"], NOW, "its freshness marker is 901 s old, over the 900 s limit"),
-        ([f"v1 at={int(NOW) - 7200}"], NOW, "its freshness marker is 7200 s old, over the 900 s limit"),
-        ([f"v1 at={int(NOW) + 301}"], NOW, "its freshness marker is 301 s ahead of this clock"),
-        ([f"v1 at={int(NOW)}", f"v1 at={int(NOW)}"], NOW, "its freshness marker has 2 values, not one"),
-        (["v1 at="], NOW, "its freshness marker is malformed"),
+        (_marker(NOW - 901, FLEET), NOW, "its freshness marker is 901 s old, over the 900 s limit"),
+        (_marker(NOW - 7200, FLEET), NOW, "its freshness marker is 7200 s old, over the 900 s limit"),
+        (_marker(NOW + 301, FLEET), NOW, "its freshness marker is 301 s ahead of this clock"),
+        # The clock is taken down to a whole second: at+901 is 901 s old,
+        # and a marker 300 s ahead is 301 s ahead of a clock half a second
+        # behind it.
+        (_marker(NOW, FLEET), NOW + 901.0, "its freshness marker is 901 s old, over the 900 s limit"),
+        (_marker(NOW + 300, FLEET), NOW - 0.5, "its freshness marker is 301 s ahead of this clock"),
+        ([*_marker(NOW, FLEET), *_marker(NOW, FLEET[:-1])], NOW, "its freshness marker has 2 values, not one"),
+        ([f"v2 at= set={_digest(FLEET)}"], NOW, "its freshness marker is malformed"),
+        ([f"v1 at={int(NOW)} set={_digest(FLEET)}"], NOW, "its freshness marker is malformed"),
+        ([f"v1 at={int(NOW)}"], NOW, "its freshness marker is malformed"),
         ([f"v2 at={int(NOW)}"], NOW, "its freshness marker is malformed"),
-        ([f"v1 at={int(NOW)} "], NOW, "its freshness marker is malformed"),
-        ([f"v1  at={int(NOW)}"], NOW, "its freshness marker is malformed"),
-        ([f"v1 at=-{int(NOW)}"], NOW, "its freshness marker is malformed"),
-        ([(b"v1 at=\xff",)], NOW, "its freshness marker is malformed"),
-        ([], NOW, "its freshness marker has 0 values, not one"),
+        ([f"v2 at={int(NOW)} set="], NOW, "its freshness marker is malformed"),
+        ([f"v2 at={int(NOW)} set={_digest(FLEET)[:15]}"], NOW, "its freshness marker is malformed"),
+        ([f"v2 at={int(NOW)} set={_digest(FLEET)}0"], NOW, "its freshness marker is malformed"),
+        ([f"v2 at={int(NOW)} set={_digest(FLEET).upper()}"], NOW, "its freshness marker is malformed"),
+        ([f"v2 at={int(NOW)} set={_digest(FLEET)} "], NOW, "its freshness marker is malformed"),
+        ([f"v2  at={int(NOW)} set={_digest(FLEET)}"], NOW, "its freshness marker is malformed"),
+        ([f"v2 set={_digest(FLEET)} at={int(NOW)}"], NOW, "its freshness marker is malformed"),
+        ([f"v2 at=-{int(NOW)} set={_digest(FLEET)}"], NOW, "its freshness marker is malformed"),
+        ([(b"v2 at=\xff set=" + _digest(FLEET).encode(),)], NOW, "its freshness marker is malformed"),
     ],
-    ids=["missing", "no-txt", "just-stale", "hours-stale", "ahead", "two-values", "empty-time",
-         "other-version", "trailing-space", "padded", "negative", "not-ascii", "no-values"],
+    ids=["nxdomain", "no-txt", "just-stale", "hours-stale", "ahead", "stale-fractional-now",
+         "ahead-fractional-now", "two-values", "empty-time", "other-version", "v1", "no-set",
+         "empty-set", "short-set", "long-set", "upper-case-set", "trailing-space", "padded",
+         "reordered", "negative", "not-ascii"],
 )
 def test_a_membership_without_a_current_marker_is_refused(
     monkeypatch: pytest.MonkeyPatch,
@@ -478,7 +555,9 @@ def test_a_membership_without_a_current_marker_is_refused(
 ) -> None:
     # The record may still be readable, and even right: it is not known to
     # be what the reconciler last verified, so the run does not use it, and
-    # does not read it.
+    # does not read it. A name with no TXT record at all (NXDOMAIN) has no A
+    # record either; one with other records but no marker (NoAnswer) is
+    # refused as such.
     looked_up = _dns(monkeypatch, {MEMBERSHIP: FLEET, "api.example": [BALANCER]}, marker=marker, now=now)
 
     with caplog.at_level(logging.WARNING, logger=collector.__name__):
@@ -492,26 +571,133 @@ def test_a_membership_without_a_current_marker_is_refused(
 
 
 @pytest.mark.parametrize(
-    "marker",
+    ("marker", "now", "age"),
     [
-        [f"v1 at={int(NOW)}"],
-        [f"v1 at={int(NOW) - collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS}"],
-        [f"v1 at={int(NOW) + collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS}"],
-        [(b"v1 at=", str(int(NOW) - 60).encode())],
+        (_marker(NOW, FLEET), NOW, 0),
+        (_marker(NOW - collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS, FLEET), NOW, 900),
+        (_marker(NOW + collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS, FLEET), NOW, -300),
+        # Whole seconds: 900.9 s after the marker is 900 s, and a marker 300 s
+        # ahead of a clock 0.9 s on is 300 s ahead.
+        (_marker(NOW, FLEET), NOW + 900.9, 900),
+        (_marker(NOW + 300, FLEET), NOW + 0.9, -300),
+        ([(b"v2 at=", str(int(NOW) - 60).encode(), b" set=", _digest(FLEET).encode())], NOW, 60),
     ],
-    ids=["now", "at-the-age-limit", "at-the-ahead-limit", "split-strings"],
+    ids=["now", "at-the-age-limit", "at-the-ahead-limit", "age-limit-fractional-now",
+         "ahead-limit-fractional-now", "split-strings"],
 )
 def test_a_current_marker_vouches_for_the_membership(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    marker: Marker,
+    now: float,
+    age: int,
+) -> None:
+    _dns(monkeypatch, {MEMBERSHIP: FLEET}, marker=marker, now=now)
+
+    with caplog.at_level(logging.INFO, logger=collector.__name__):
+        discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    assert discovery == collector.ReceiptKeyDiscovery(_canonical_targets(FLEET), ())
+    assert f"receipt_key_membership name={MEMBERSHIP} members={len(FLEET)} marker_age={age}\n" in (
+        caplog.text
+    )
+    assert collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS == 900
+    assert collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    ("addresses", "digest"),
+    [
+        (["203.0.113.1", "203.0.113.2"], "1cf425381635d6d6"),
+        (["203.0.113.2", "203.0.113.1", "203.0.113.2"], "1cf425381635d6d6"),
+        (["203.0.113.1"], "a1ceb3dc7b127ea2"),
+        # Sorted as strings: .10 before .9.
+        (["203.0.113.9", "203.0.113.10"], "90693cea8a0f4ff3"),
+        (["203.0.113.1", "203.0.113.2", "203.0.113.3"], "3316a1ea984f5649"),
+    ],
+)
+def test_the_set_digest_is_the_reconcilers(addresses: list[str], digest: str) -> None:
+    # The same vectors as quill-cloud-proxy's tools/test_reconcile_enclave_dns.py,
+    # which writes the marker.
+    assert collector.membership_set_digest(addresses) == digest
+    assert _digest(addresses) == digest
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        _marker(NOW - 60, FLEET[:-1]),
+        _marker(NOW - 60, [*FLEET, "192.0.2.99"]),
+        _marker(NOW - 60, [*FLEET[:-1], "192.0.2.99"]),
+        _marker(NOW - 60, []),
+    ],
+    ids=["one-member-fewer", "one-member-more", "one-member-replaced", "no-members"],
+)
+def test_a_marker_for_another_set_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     marker: Marker,
 ) -> None:
-    _dns(monkeypatch, {MEMBERSHIP: FLEET}, marker=marker)
+    # A current marker vouches only for the set the reconciler verified
+    # before writing it; the A record now holds another (a write since
+    # that the reconciler did not verify, or a resolver that cached the two
+    # at different times).
+    looked_up = _dns(monkeypatch, {MEMBERSHIP: FLEET, "api.example": [BALANCER]}, marker=marker)
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    refusal = "its A record holds another set of addresses than its freshness marker names"
+    assert discovery == collector.ReceiptKeyDiscovery(
+        [], ((MEMBERSHIP, f"the gateway membership record was refused: {refusal}"),)
+    )
+    assert looked_up == [MARKER_LOOKUP, MEMBERSHIP]
+    assert f"receipt_key_membership_unreadable name={MEMBERSHIP} error={refusal}" in caplog.text
+
+
+def test_the_set_is_compared_whatever_order_the_record_answers_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _dns(monkeypatch, {MEMBERSHIP: list(reversed(FLEET))}, marker=_marker(NOW - 60, FLEET))
 
     assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
         _canonical_targets(FLEET), ()
     )
-    assert collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS == 900
-    assert collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS == 300
+
+
+@pytest.mark.parametrize(
+    ("via", "looked_up_names", "refusal"),
+    [
+        ({"TXT": "elsewhere.example"}, [MARKER_LOOKUP],
+         "its freshness marker came through an alias, not from the name itself"),
+        ({"A": "elsewhere.example"}, [MARKER_LOOKUP, MEMBERSHIP],
+         "its A record came through an alias, not from the name itself"),
+        ({"TXT": "elsewhere.example", "A": "elsewhere.example"}, [MARKER_LOOKUP],
+         "its freshness marker came through an alias, not from the name itself"),
+    ],
+    ids=["marker-through-cname", "a-record-through-cname", "both-through-cname"],
+)
+def test_a_membership_answered_through_an_alias_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    via: dict[str, str],
+    looked_up_names: list[str],
+    refusal: str,
+) -> None:
+    # The name the reconciler writes is a flat A record and a TXT record,
+    # never an alias. An answer through a CNAME is another name's records:
+    # even one that holds the right set, under a current marker for it, is
+    # not what the reconciler verified at this name.
+    looked_up = _dns(
+        monkeypatch,
+        {MEMBERSHIP: FLEET, "elsewhere.example": FLEET},
+        marker=_marker(NOW - 60, FLEET),
+        via=via,
+    )
+
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        [], ((MEMBERSHIP, f"the gateway membership record was refused: {refusal}"),)
+    )
+    assert looked_up == looked_up_names
 
 
 def test_a_marker_that_cannot_be_read_fails_the_run_like_the_record(
@@ -565,7 +751,7 @@ def test_a_failed_publication_fails_collection_once_the_marker_is_stale(
         _dns(
             monkeypatch,
             {MEMBERSHIP: old_set},
-            marker=[f"v1 at={published_at}"],
+            marker=_marker(published_at, old_set),
             now=NOW + 60 * minutes_since_last_publication,
         )
         response = client.post(

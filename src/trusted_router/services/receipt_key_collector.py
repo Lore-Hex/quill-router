@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -9,6 +10,7 @@ import re
 import socket
 import ssl
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -42,18 +44,22 @@ RECEIPT_KEY_MAX_TARGETS = 128
 # quill-cloud-proxy's DNS reconciler publishes this prefix on the canonical name.
 MEMBERSHIP_PREFIX = "_gateway-vms."
 MEMBERSHIP_LOOKUP_SECONDS = 3.0
-# The membership's freshness marker, a TXT value `v1 at=<unix seconds>` at the
-# same name: when a reconciler pass last verified the record. The reconciler
-# rewrites it at most every five minutes, on passes two minutes apart, so
-# while its passes succeed the marker is at most about eight minutes old, and
-# nine once a resolver has cached it for its 60-second lifetime. Fifteen
-# minutes leaves room for about three passes that fail or are skipped (a
-# deploy's drain changes refuse a pass, say) before a run refuses the record;
-# past that, the record is no longer known to be reconciled.
+# The membership's freshness marker, a TXT value `v2 at=<unix seconds>
+# set=<digest>` at the same name: when a reconciler pass last verified the
+# record, and which addresses it verified (membership_set_digest). The
+# reconciler writes it only after the A record is verified, and rewrites it
+# at most every five minutes, and whenever the set changes, on passes two
+# minutes apart, so while its passes succeed the marker is at most about
+# seven minutes old, and eight once a resolver has cached it for its
+# 60-second lifetime. Fifteen minutes leaves room for about three passes
+# that fail or are skipped (a deploy's drain changes refuse a pass, say)
+# before a run refuses the record; past that, the record is no longer known
+# to be reconciled. (The reconciler's own `[FAIL]` line pages from eight
+# minutes on, quill-cloud-proxy MEMBERSHIP_MARKER_ALERT_SECONDS.)
 MEMBERSHIP_MARKER_MAX_AGE_SECONDS = 15 * 60
 # A marker this far ahead of this clock is not one the reconciler wrote.
 MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS = 5 * 60
-_MEMBERSHIP_MARKER = re.compile(r"v1 at=([0-9]{1,12})")
+_MEMBERSHIP_MARKER = re.compile(r"v2 at=([0-9]{1,12}) set=([0-9a-f]{16})")
 
 
 @dataclass(frozen=True, order=True)
@@ -152,26 +158,58 @@ def _now() -> float:
     return time.time()
 
 
+def membership_set_digest(addresses: Iterable[str]) -> str:
+    """The digest of a set of addresses that a freshness marker names.
+
+    The first 16 hex digits of the SHA-256 of the addresses, each as its
+    dotted quad, without duplicates, sorted as strings and joined by
+    newlines, with no newline at the end: quill-cloud-proxy's
+    membership_set_digest, which writes it.
+    """
+
+    joined = "\n".join(sorted(set(addresses)))
+    return hashlib.sha256(joined.encode("ascii")).hexdigest()[:16]
+
+
 class _MembershipRefused(Exception):
-    """The membership record's freshness marker does not vouch for it."""
+    """The membership record, or its freshness marker, does not vouch for it."""
 
 
-def _membership_marker_age(name: str) -> float:
-    """Seconds since the membership's freshness marker, read once.
+def _direct_answer(name: str, rdtype: str, record: str) -> dns.resolver.Answer:
+    """One lookup of the absolute `name`, refused unless the name itself answered.
 
-    Raises _MembershipRefused if the marker is missing, is not exactly one
-    value `v1 at=<unix seconds>`, is older than
-    MEMBERSHIP_MARKER_MAX_AGE_SECONDS, or is more than
-    MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS ahead of this clock. A lookup that
-    fails otherwise raises as the resolver does.
+    No search list, so one query for this name only. An answer that came
+    through a CNAME (or a DNAME's synthesized one) is another name's records:
+    the marker would vouch for one name and the addresses come from another,
+    or both from a name the reconciler does not write. `record` names what
+    was asked for in the refusal. A name that does not exist, or has no
+    record of this type, is refused as such; any other failure raises as the
+    resolver does.
     """
 
     try:
-        answer = list(
-            dns.resolver.resolve(name, "TXT", lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False)
-        )
-    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
-        raise _MembershipRefused("it has no freshness marker") from None
+        answer = dns.resolver.resolve(name, rdtype, lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False)
+    except dns.resolver.NXDOMAIN:
+        raise _MembershipRefused("the record does not exist") from None
+    except dns.resolver.NoAnswer:
+        raise _MembershipRefused(f"it has no {record}") from None
+    if answer.canonical_name != answer.qname or answer.chaining_result.cnames:
+        raise _MembershipRefused(f"its {record} came through an alias, not from the name itself")
+    return answer
+
+
+def _membership_marker(name: str) -> tuple[int, str]:
+    """(age in whole seconds, set digest) of the membership's freshness marker, read once.
+
+    Raises _MembershipRefused if the marker is missing, is not exactly one
+    value `v2 at=<unix seconds> set=<digest>`, is older than
+    MEMBERSHIP_MARKER_MAX_AGE_SECONDS, or is more than
+    MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS ahead of this clock. The age is in
+    whole seconds, this clock's taken down to one, so the limits and the
+    refusals agree. A lookup that fails otherwise raises as the resolver does.
+    """
+
+    answer = list(_direct_answer(name, "TXT", "freshness marker"))
     if len(answer) != 1:
         raise _MembershipRefused(f"its freshness marker has {len(answer)} values, not one")
     try:
@@ -181,15 +219,15 @@ def _membership_marker_age(name: str) -> float:
     match = _MEMBERSHIP_MARKER.fullmatch(value)
     if match is None:
         raise _MembershipRefused("its freshness marker is malformed")
-    age = _now() - int(match.group(1))
+    age = int(_now()) - int(match.group(1))
     if age > MEMBERSHIP_MARKER_MAX_AGE_SECONDS:
         raise _MembershipRefused(
-            f"its freshness marker is {int(age)} s old, over the "
+            f"its freshness marker is {age} s old, over the "
             f"{MEMBERSHIP_MARKER_MAX_AGE_SECONDS} s limit"
         )
     if -age > MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS:
-        raise _MembershipRefused(f"its freshness marker is {int(-age)} s ahead of this clock")
-    return age
+        raise _MembershipRefused(f"its freshness marker is {-age} s ahead of this clock")
+    return age, match.group(2)
 
 
 def _membership_addresses(canonical_host: str) -> list[str] | str:
@@ -198,19 +236,23 @@ def _membership_addresses(canonical_host: str) -> list[str] | str:
     The freshness marker is read first: missing, malformed, stale or ahead of
     this clock, the record is not used, since it is no longer known to be
     what the reconciler last verified. Then the A record: a name that does
-    not exist, an empty answer, a timeout, a resolver failure or an address
-    that is not IPv4 are all refusals too. Either way the run cannot know
-    which gateways it should have read, and reports itself incomplete.
+    not exist or has no A record is refused, and so is a set of addresses
+    other than the one the marker names, which the reconciler did not
+    verify; a timeout, any other resolver failure or an empty answer means
+    it could not be read. Either answer is refused if it came through an
+    alias (_direct_answer). Either way the run cannot know which gateways it
+    should have read, and reports itself incomplete.
     """
 
     name = gateway_membership_name(canonical_host)
     try:
-        # Absolute name and no search list: one query for this name only.
-        age = _membership_marker_age(name + ".")
-        answer = dns.resolver.resolve(
-            name + ".", "A", lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False
-        )
+        age, digest = _membership_marker(name + ".")
+        answer = _direct_answer(name + ".", "A", "A record")
         addresses = {str(ipaddress.IPv4Address(record.to_text())) for record in answer}
+        if addresses and membership_set_digest(addresses) != digest:
+            raise _MembershipRefused(
+                "its A record holds another set of addresses than its freshness marker names"
+            )
     except _MembershipRefused as exc:
         logger.warning("receipt_key_membership_unreadable name=%s error=%s", name, exc)
         return f"the gateway membership record was refused: {exc}"
