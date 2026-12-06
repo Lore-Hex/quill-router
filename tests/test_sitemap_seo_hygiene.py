@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from trusted_router import dashboard
 from trusted_router.config import Settings
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.main import create_app
 from trusted_router.seo_meta import seo_meta_description, seo_title
 
@@ -126,7 +127,8 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
             # The homepage deliberately shares the approved, shorter hero copy.
             # Require that exact copy rather than padding it to the generated-page minimum.
             expected_description = (
-                "Access 600+ models confidentially through a single OpenAI-compatible API."
+                f"Browse {public_catalog_claim()} with one OpenAI-compatible API. "
+                "Choose an end-to-end encrypted route to run confidentially."
             )
             if parser.description != expected_description:
                 issues.append(f"{path}: description does not match the approved hero copy")

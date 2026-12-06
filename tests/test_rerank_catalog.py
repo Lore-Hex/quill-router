@@ -27,6 +27,7 @@ from trusted_router import catalog_data, catalog_ingest, catalog_registry, routi
 from trusted_router.catalog import model_to_openrouter_shape
 from trusted_router.catalog_data import Model
 from trusted_router.choose_catalog import choose_catalog_payload
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.internal_model_access import internal_model_ids, requests_internal_model
 from trusted_router.model_changes import route_state
 from trusted_router.pricing import (
@@ -381,7 +382,10 @@ def test_rerank_catalog_public_and_routing_differential(
             outputs["internal_models"] = internal_model_ids()
             outputs["internal_key"] = requests_internal_model({"model": RERANK_ID})
             assert not outputs["internal_key"]
-            outputs["choose"] = choose_catalog_payload(test_mode=True)
+            picker = choose_catalog_payload(test_mode=True)
+            # The site-wide milestone can cross a hundred without changing a single chat recommendation.
+            assert picker["catalog_breadth_label"] == public_catalog_claim()
+            outputs["choose"] = {key: value for key, value in picker.items() if key != "catalog_breadth_label"}
             outputs["provider_og"] = all_provider_og_facts()
             outputs["counts"] = seo_catalog_evidence("openrouter", test_mode=True)
             for route in (routing.chat_route_endpoint_candidates, routing.embeddings_route_endpoint_candidates):

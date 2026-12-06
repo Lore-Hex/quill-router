@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from tests.pinned_manifests import serve_committed_route
-from tests.test_catalog_count_claims import invalid_claims
+from tests.test_catalog_count_claims import invalid_rendered_claims
 from trusted_router.catalog import MODELS, endpoints_for_model
 from trusted_router.config import Settings
 from trusted_router.routes.inference import _validate_chat_messages
@@ -38,7 +38,7 @@ def test_objection_page_renders_and_is_discoverable(client: TestClient, path: st
     soup = BeautifulSoup(response.text, "html.parser")
     assert soup.find("link", rel="canonical")["href"] == f"https://trustedrouter.com{path}"
     assert len(soup.find_all("h1")) == 1
-    assert not invalid_claims(response.text)
+    assert not invalid_rendered_claims(response.text)
     assert "\u2014" not in soup.select_one(".content-document").get_text()
     assert f"<loc>https://trustedrouter.com{path}</loc>" in client.get("/sitemap-core.xml").text
     for document in LLMS_DOCUMENTS:
@@ -47,7 +47,7 @@ def test_objection_page_renders_and_is_discoverable(client: TestClient, path: st
         assert "## Common objections, answered" in text
         for letter in "ABCDEFG":
             assert f"- {letter}. " in text
-        assert not invalid_claims(text)
+        assert not invalid_rendered_claims(text)
     assert f'href="{path}"' in client.get("/").text
 
 

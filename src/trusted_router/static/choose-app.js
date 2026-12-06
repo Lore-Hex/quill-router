@@ -826,10 +826,11 @@
       const response = await fetch(CATALOG_URL, { headers: { accept: "application/json" } });
       if (!response.ok) throw new Error(`Catalog request failed with HTTP ${response.status}.`);
       state.catalog = normalizeCatalog(await response.json());
-      dom.liveCount.textContent = "600+";
+      const breadth = state.catalog.catalog_breadth_label || "the model catalog";
+      dom.liveCount.textContent = breadth;
       dom.providerCount.textContent = "100+";
       dom.evaluatedCount.textContent = String(state.catalog.evaluated_model_count);
-      setLoadState(`${state.catalog.evaluated_model_count} independently scored models matched against a catalog of 600+ models across 100+ providers.`);
+      setLoadState(`${state.catalog.evaluated_model_count} independently scored models matched against ${breadth} across 100+ providers.`);
       render();
     } catch (error) {
       state.catalog = null;

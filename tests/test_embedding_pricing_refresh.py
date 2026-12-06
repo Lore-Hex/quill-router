@@ -231,6 +231,9 @@ def test_embedding_providers_run_in_hourly_refresh() -> None:
     ("baai/bge-m3", "deepinfra", "BAAI/bge-m3", 10_000),
     ("voyage/voyage-4-lite", "voyage", "voyage-4-lite", 20_000),
     ("voyage/voyage-code-4", "voyage", "voyage-code-4", 120_000),
+    ("voyage/voyage-law-2", "voyage", "voyage-law-2", 120_000),
+    ("voyage/voyage-code-3", "voyage", "voyage-code-3", 180_000),
+    ("voyage/voyage-3.5-lite", "voyage", "voyage-3.5-lite", 20_000),
 ])
 def test_discovered_embeddings_keep_native_id_and_input_only_price(
     model_id, provider, native, source_cost,

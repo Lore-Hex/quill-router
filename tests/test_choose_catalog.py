@@ -50,6 +50,9 @@ def test_choose_catalog_is_compact_endpoint_scoped_and_cached(client: TestClient
     assert len(response.content) < 150_000
 
     payload = response.json()
+    from trusted_router.homepage import public_catalog_claim
+
+    assert payload["catalog_breadth_label"] == public_catalog_claim()
     assert payload["catalog_model_count"] > payload["evaluated_model_count"] > 0
     assert payload["catalog_provider_count"] > 0
     assert payload["catalog_route_count"] > payload["catalog_model_count"]

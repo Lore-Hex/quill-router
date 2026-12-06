@@ -13,9 +13,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from trusted_router.catalog import MODELS
+
+if TYPE_CHECKING:
+    from trusted_router.routes.catalog import _PublicCatalogPayload
 
 logger = logging.getLogger(__name__)
 _model_count_failure_logged = False
@@ -48,25 +51,36 @@ def publisher_icons() -> dict[str, str]:
     }
 
 
-def live_model_count() -> int:
-    """Public catalog size for the header search label; reads the cached catalog payload.
-
-    Every public page renders this, so a catalog that cannot be built must not
-    take the page down: the label falls back to "Search models" on 0.
-    """
+def _catalog_for_copy() -> _PublicCatalogPayload | None:
     global _model_count_failure_logged
     from trusted_router.routes.catalog import _current_catalog_payload
 
     try:
-        count = len(_current_catalog_payload().shapes)
+        catalog = _current_catalog_payload()
     except Exception:  # noqa: BLE001 - the header label is not worth a 500 on /status
         # Every public page calls this, so log the traceback once per outage, not per request.
         if not _model_count_failure_logged:
             logger.exception("header model count unavailable")
             _model_count_failure_logged = True
-        return 0
+        return None
     _model_count_failure_logged = False
-    return count
+    return catalog
+
+
+def live_model_count() -> int:
+    catalog = _catalog_for_copy()
+    return len(catalog.shapes) if catalog is not None else 0
+
+
+def public_catalog_claim() -> str:
+    """Stable hundred-model milestones; never count routers as inference models."""
+    payload = _catalog_for_copy()
+    if payload is None:
+        return "the model catalog"
+    models, listed = (value // 100 * 100 for value in payload.callable_counts)
+    if models < 700 <= listed:
+        return f"{listed}+ model and routing IDs"
+    return f"{models}+ models" if models else "the model catalog"
 
 
 @lru_cache(maxsize=1)
@@ -138,6 +152,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     )
     return {
         "homepage_version": homepage_assets_version(),
+        "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {
             "total": len(public_ids),

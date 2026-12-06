@@ -3236,9 +3236,10 @@ def _env() -> Environment:
     env.globals["csp_nonce"] = current_csp_nonce
     # Shared header: live catalog size and lab icons for the model search.
     # Lazy import: trusted_router.homepage imports this module at call time.
-    from trusted_router.homepage import live_model_count, publisher_icons
+    from trusted_router.homepage import live_model_count, public_catalog_claim, publisher_icons
 
     env.globals["live_model_count"] = live_model_count
+    env.globals["public_catalog_claim"] = public_catalog_claim
     env.globals["publisher_icons"] = publisher_icons
     from trusted_router.brand_theme import brand_og_alt, brand_og_image, brand_theme
 

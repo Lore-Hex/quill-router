@@ -5,8 +5,151 @@
   "pricing_source": "https://docs.voyageai.com/docs/pricing.md",
   "generated_at": "2026-12-06T22:51:55Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 13,
+  "model_count": 24,
   "models": [
+    {
+      "id": "voyage/voyage-law-2",
+      "upstream_id": "voyage-law-2",
+      "display_name": "voyage-law-2",
+      "context_length": 16000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-finance-2",
+      "upstream_id": "voyage-finance-2",
+      "display_name": "voyage-finance-2",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-code-3",
+      "upstream_id": "voyage-code-3",
+      "display_name": "voyage-code-3",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 180000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-3.5",
+      "upstream_id": "voyage-3.5",
+      "display_name": "voyage-3.5",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-3.5-lite",
+      "upstream_id": "voyage-3.5-lite",
+      "display_name": "voyage-3.5-lite",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-3",
+      "upstream_id": "voyage-3",
+      "display_name": "voyage-3",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-3-lite",
+      "upstream_id": "voyage-3-lite",
+      "display_name": "voyage-3-lite",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 20000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-multilingual-2",
+      "upstream_id": "voyage-multilingual-2",
+      "display_name": "voyage-multilingual-2",
+      "context_length": 32000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-large-2-instruct",
+      "upstream_id": "voyage-large-2-instruct",
+      "display_name": "voyage-large-2-instruct",
+      "context_length": 16000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-large-2",
+      "upstream_id": "voyage-large-2",
+      "display_name": "voyage-large-2",
+      "context_length": 16000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
+    {
+      "id": "voyage/voyage-2",
+      "upstream_id": "voyage-2",
+      "display_name": "voyage-2",
+      "context_length": 4000,
+      "model_type": "embedding",
+      "endpoints": [
+        "embeddings"
+      ],
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 0,
+      "pricing_source": "https://docs.voyageai.com/docs/pricing.md"
+    },
     {
       "id": "voyage/voyage-4",
       "upstream_id": "voyage-4",

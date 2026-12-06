@@ -6,7 +6,7 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Encrypt all your AI chats");
   await expect(page.locator("#top .hero-promises li")).toHaveCount(4);
   await expect(page.locator("#top .hero .sub")).toHaveText(
-    "Access 600+ models confidentially through a single OpenAI-compatible API.",
+    /^Browse \d+00\+ (models|model and routing IDs) with one OpenAI-compatible API\. Choose an end-to-end encrypted route to run confidentially\.$/,
   );
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
   await expect(page.locator("#top .cta-note")).toContainText("No card required");
@@ -641,16 +641,17 @@ test("model picker keeps catalog claims stable and evaluated and matching counts
       catalog_model_count: 466,
       catalog_provider_count: 84,
       catalog_route_count: 1722,
+      catalog_breadth_label: "700+ model and routing IDs",
       evaluated_model_count: 37,
     });
     await route.fulfill({ json: payload });
   });
   await page.goto("/static/choose-app.html");
-  await expect(page.locator("#liveCount")).toHaveText("600+");
+  await expect(page.locator("#liveCount")).toHaveText("700+ model and routing IDs");
   await expect(page.locator("#providerCount")).toHaveText("100+");
   await expect(page.locator("#evaluatedCount")).toHaveText("37");
   await expect(page.locator("#loadText")).toHaveText(
-    "37 independently scored models matched against a catalog of 600+ models across 100+ providers.",
+    "37 independently scored models matched against 700+ model and routing IDs across 100+ providers.",
   );
   await page.getByRole("button", { name: /Simple/ }).click();
   await page.getByRole("button", { name: /Any/ }).click();
