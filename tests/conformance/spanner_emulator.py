@@ -219,24 +219,50 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
         spanner_database_id="conformance",
         operational_analytics_outbox_enabled=True, analytics_outbox_enabled=True,
     )
-
-    def rows(table: str, columns: tuple[str, ...]) -> list[tuple[Any, ...]]:
-        with store._database.snapshot() as snapshot:
-            return [tuple(row) for row in snapshot.read(table=table, columns=columns, keyset=KeySet(all_=True))]
-
-    # The reader stands in for ClickHouse: it replays the rows the real
-    # outboxes committed to the emulator through the reference semantics.
-    store._operational_analytics = OutboxAnalyticsReader(
-        operational_rows=lambda: rows("tr_operational_analytics_outbox", ("event_kind", "event_id", "payload")),
-        benchmark_rows=lambda: rows("tr_analytics_outbox", ("event_id", "payload")),
-    )
+    original_error: BaseException | None = None
     try:
+        def rows(table: str, columns: tuple[str, ...]) -> list[tuple[Any, ...]]:
+            with store._database.snapshot() as snapshot:
+                return [tuple(row) for row in snapshot.read(table=table, columns=columns, keyset=KeySet(all_=True))]
+
+        # The reader stands in for ClickHouse: it replays the rows the real
+        # outboxes committed to the emulator through the reference semantics.
+        store._operational_analytics = OutboxAnalyticsReader(
+            operational_rows=lambda: rows("tr_operational_analytics_outbox", ("event_kind", "event_id", "payload")),
+            benchmark_rows=lambda: rows("tr_analytics_outbox", ("event_id", "payload")),
+        )
         yield store
+    except BaseException as exc:
+        original_error = exc
+        raise
     finally:
-        try:
-            store._database.close()
-        finally:
-            close_store_channels(store)
+        # Sessions are deleted over the open channel, then the channels close.
+        # Both always run; the first failure is raised, and a teardown failure
+        # never replaces the one already propagating from the test.
+        cleanup_errors: list[BaseException] = []
+        for cleanup in (lambda: store._database.close(), lambda: close_store_channels(store)):
+            try:
+                cleanup()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+        raise_teardown_errors(original_error, cleanup_errors)
+
+
+def raise_teardown_errors(original_error: BaseException | None, cleanup_errors: list[BaseException]) -> None:
+    """Raise the first teardown failure only when nothing else is failing.
+
+    Every other failure is attached as a note to the one that propagates, so a
+    channel-close error neither hides the test's own failure or the session
+    cleanup's, nor disappears.
+    """
+    failures = ([original_error] if original_error is not None else []) + cleanup_errors
+    if not failures:
+        return
+    primary, *others = failures
+    for other in others:
+        primary.add_note(f"emulator_store teardown also failed: {other!r}")
+    if original_error is None:
+        raise primary
 
 
 def close_store_channels(store: Any) -> None:
@@ -247,10 +273,9 @@ def close_store_channels(store: Any) -> None:
     up to 200 ms, returns. The store also sits in a reference cycle (its
     sub-stores hold its bound methods), so a store left open is freed by the
     cyclic garbage collector, in whichever later test triggers a collection,
-    and each watched close then blocks that test's thread. A local run of the
-    CI command closed 314 channels that way: one collection blocked a test
-    for 2.4 s. In CI such a pause spent the native shadow observation tests'
-    real-time deadlines (2 s per RPC, a 4 s flush budget) in runs 47602223497
-    and 47596668816. Closing here pays the same wait outside any test body.
+    and that test's thread then waits for every watched close. A batch of
+    leaked stores stalls it for seconds, enough to spend the real-time
+    deadlines of the native shadow observation tests. Closing here pays the
+    wait outside any test body.
     """
     store._database.spanner_api.transport.close()
