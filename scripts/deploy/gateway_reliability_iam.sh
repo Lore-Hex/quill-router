@@ -14,9 +14,10 @@ ROLE_NAME="projects/${PROJECT_ID}/roles/${ROLE_ID}"
 # Monitoring replaces the associated Logging notification rule when a
 # log-matched policy is updated. Google therefore requires rule create/delete
 # in addition to alertPolicies.update; neither permission grants log access.
-# The uptime checks in infra/gateway_uptime_checks.tf need the uptimeCheckConfigs
-# permissions; like the policies, they can be created and changed, never deleted.
-PERMISSIONS="logging.logMetrics.create,logging.logMetrics.get,logging.logMetrics.list,logging.logMetrics.update,logging.notificationRules.create,logging.notificationRules.delete,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.notificationChannelDescriptors.get,monitoring.notificationChannelDescriptors.list,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list,monitoring.uptimeCheckConfigs.create,monitoring.uptimeCheckConfigs.get,monitoring.uptimeCheckConfigs.list,monitoring.uptimeCheckConfigs.update"
+# The uptime checks in infra/gateway_uptime_checks.tf need uptimeCheckConfigs
+# create, get and update: Terraform creates, reads and changes a check by name
+# and never lists them. Like the policies, they are never deleted.
+PERMISSIONS="logging.logMetrics.create,logging.logMetrics.get,logging.logMetrics.list,logging.logMetrics.update,logging.notificationRules.create,logging.notificationRules.delete,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.notificationChannelDescriptors.get,monitoring.notificationChannelDescriptors.list,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list,monitoring.uptimeCheckConfigs.create,monitoring.uptimeCheckConfigs.get,monitoring.uptimeCheckConfigs.update"
 APPLY=0
 
 if [ "${1:-}" = "--apply" ]; then

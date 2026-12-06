@@ -65,11 +65,11 @@
 #
 # The applying identity's role (trustedRouterAlertReconciler,
 # scripts/deploy/gateway_reliability_iam.sh) has to hold the
-# monitoring.uptimeCheckConfigs permissions, all but delete, before the first
-# apply of this file; a project IAM administrator runs that script with
-# --apply. Like the policies, it cannot delete one: taking a name out of the
-# map below plans deletions, which infra-apply's plan guard refuses, and is an
-# operator's plan and apply.
+# monitoring.uptimeCheckConfigs permissions that script lists, all but delete
+# and list, before the first apply of this file; a project IAM administrator
+# runs that script with --apply. Like the policies, it cannot delete one:
+# taking a name out of the map below plans deletions, which infra-apply's
+# plan guard refuses, and is an operator's plan and apply.
 
 locals {
   gateway_uptime_path = "/health"
