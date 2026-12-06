@@ -205,6 +205,7 @@ func (h *decideEdge) send(t *testing.T, c authorizeCase) *httptest.ResponseRecor
 	h.edge.ServeHTTP(rec, request(c, context.Background()))
 	h.edge.decider.refunds.Wait()
 	h.edge.decider.mixPending.Wait()
+	h.edge.decider.choices.pending.Wait()
 	return rec
 }
 

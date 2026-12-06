@@ -33,6 +33,21 @@ sort, usage and parameter requirements are recorded only from known values.
 Price, geography and performance filters are recorded by presence, not value.
 Do not classify an `unrecorded` or `projection_unavailable` field as a default.
 
+The Go edge's line (`"source":"go"`) is capped per node: at most 20 lines a
+second (a burst of 20) are admitted, so at most 620 in any 30 s. With the
+backlog a stalled log can leave (40 queued and the one being written), at
+most 661 reach the node's journal in any 30 s, about 6.6% of journald's
+default limit of 10000, so a burst or a load run cannot flood the journal
+and silence its alert lines. One writer off the request path writes the
+line; an answer past the cap, or one the writer's queue cannot take because
+the log is stalled, writes no line and is counted in that node's
+per-minute decide line, `fastpath edge decide: ... provider_choice_dropped={...}`,
+by `over_cap` and `queue_full` (`{}` when none were dropped). For a minute
+and node whose count is not `{}`, Go counts from this query are lower
+bounds. `fastpathwatch edge` sums the drops under
+`decide.by_name.provider_choice_dropped`. The Python line (`"source":"python"`)
+is not capped.
+
 The source is what the enclave sent to authorization, before control-plane
 defaults or affinity. An SDK or gateway can supply these controls; the event
 does not prove a human chose them. Missing events (including all pre-release
