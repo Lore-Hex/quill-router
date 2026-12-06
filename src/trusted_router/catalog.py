@@ -632,14 +632,23 @@ WEAKEST_MEMBER_PRIVACY_MODEL_IDS = frozenset({LIBERTY_4_0_MODEL_ID, LIBERTY_4_1_
 
 def _weakest_member_privacy_tier(model_id: str) -> int:
     us_only = model_id in US_PROVIDER_ONLY_MODEL_IDS
+
+    def eligible(endpoint: ModelEndpoint) -> bool:
+        if us_only and PROVIDERS[endpoint.provider].provider_headquarters_country != PROVIDER_JURISDICTION_US:
+            return False
+        if model_id == LIBERTY_4_1_MODEL_ID and endpoint.model_id == "thinkingmachines/inkling-2-small":
+            # The gateway's longContextComboProviders pins this member to Cloudflare.
+            # A higher-tier standalone endpoint cannot elevate the panel's rating.
+            return (endpoint.provider == "cloudflare-workers-ai"
+                    and (endpoint.context_length or 0) >= MODELS[model_id].context_length)
+        return True
+
     member_tiers = [
         max(
             (
                 endpoint_privacy_tier(endpoint)
                 for endpoint in endpoints_for_model(member.id)
-                if not us_only
-                or PROVIDERS[endpoint.provider].provider_headquarters_country
-                == PROVIDER_JURISDICTION_US
+                if eligible(endpoint)
             ),
             default=PRIVACY_TIER_STANDARD,
         )
