@@ -146,8 +146,9 @@ def test_a_settle_above_the_estimate_books_the_same_as_on_a_strict_key(kind: dic
         **request, "estimated_input_tokens": 10, "max_tokens": 10, "idempotency_key": "small",
     })
     assert small.status_code == 200, small.text
-    first = settle(small.json()["data"]["authorization_id"], "small", 10, 10)
-    assert 0 < first and rows() == (first, 0)
+    # It settles below its hold, so booking the hold for the charge would show.
+    first = settle(small.json()["data"]["authorization_id"], "small", 5, 5)
+    assert 0 < first < small.json()["data"]["estimated_cost_microdollars"] and rows() == (first, 0)
 
     authorized = client.post("/v1/internal/gateway/authorize", json={**request, "idempotency_key": "overrun"})
     assert authorized.status_code == 200, authorized.text
