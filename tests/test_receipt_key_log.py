@@ -2,22 +2,27 @@ from __future__ import annotations
 
 import base64
 import dataclasses
+import errno
 import hashlib
 import json
 import logging
 import pathlib
+import ssl
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import cbor2
 import pytest
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from trusted_router.config import Settings
+from trusted_router.errors import ExpectedHTTPException
 from trusted_router.main import create_app
 from trusted_router.receipt_keys import (
     GCP_AUDIENCE,
@@ -28,6 +33,7 @@ from trusted_router.receipt_keys import (
     verify_gcp_attestation_chain,
 )
 from trusted_router.routes import public as public_routes
+from trusted_router.sentry_config import before_send, reset_sentry_floodgate_for_tests
 from trusted_router.services import receipt_key_collector as collector
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_gcp import SpannerStore
@@ -729,6 +735,137 @@ def test_failed_gcp_chain_is_not_appended(monkeypatch: pytest.MonkeyPatch) -> No
     )
 
     assert result["errors"] == 1
+    assert store.list_receipt_keys() == []
+
+
+class _PlainSocket:
+    """A connected socket whose TLS handshake the test then fails."""
+
+    def setsockopt(self, *_args: object) -> None:
+        return None
+
+    def settimeout(self, _timeout: object) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+
+def _collect_through_the_real_transport(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    connect_error: Callable[[], BaseException] | None = None,
+    tls_error: Callable[[], BaseException] | None = None,
+) -> dict[str, int]:
+    """Collect from one target through the real httpx and httpcore stack.
+
+    Only the socket layer is replaced: socket.create_connection raises
+    ``connect_error()``, or connects and the TLS handshake raises
+    ``tls_error()``. httpx and httpcore wrap either in their own exceptions
+    exactly as they do on the wire, so the chain under test is theirs.
+    """
+    _one_target(monkeypatch)
+    monkeypatch.setattr(collector.time, "sleep", lambda _seconds: None)
+
+    def create_connection(*_args: object, **_kwargs: object) -> _PlainSocket:
+        if connect_error is not None:
+            raise connect_error()
+        return _PlainSocket()
+
+    def wrap_socket(_context: object, _sock: object, **_kwargs: object) -> object:
+        assert tls_error is not None
+        raise tls_error()
+
+    monkeypatch.setattr(collector.socket, "create_connection", create_connection)
+    monkeypatch.setattr(collector.ssl.SSLContext, "wrap_socket", wrap_socket)
+    store = InMemoryStore()
+    result = collector.collect_receipt_keys(
+        Settings(environment="test", api_base_url="https://api.example/v1"),
+        store=store,
+    )
+    assert result["fetched"] == 0
+    assert store.list_receipt_keys() == []
+    return result
+
+
+@pytest.mark.parametrize(
+    "connect_error",
+    [
+        lambda: ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused"),
+        lambda: OSError(errno.EHOSTUNREACH, "No route to host"),
+        lambda: OSError(errno.ENETUNREACH, "Network is unreachable"),
+        lambda: TimeoutError("timed out"),
+    ],
+    ids=["refused", "host-unreachable", "network-unreachable", "connect-timeout"],
+)
+def test_a_vm_that_takes_no_connection_is_unreachable_not_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    connect_error: Callable[[], BaseException],
+) -> None:
+    """A gateway VM being replaced: DNS still lists it, and it refuses."""
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = _collect_through_the_real_transport(monkeypatch, connect_error=connect_error)
+
+    assert (result["unreachable"], result["errors"]) == (1, 0)
+    assert "receipt_key_target_unreachable host=api.example ip=192.0.2.10 error=" in caplog.text
+    assert "receipt_key_collection_failed" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    "tls_error",
+    [
+        lambda: ssl.SSLCertVerificationError(
+            1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"
+        ),
+        lambda: ssl.SSLError(1, "[SSL: WRONG_VERSION_NUMBER] wrong version number"),
+        lambda: ssl.SSLError(errno.ECONNREFUSED, "a TLS error that carries a connect errno"),
+        lambda: ConnectionResetError(errno.ECONNRESET, "Connection reset by peer"),
+    ],
+    ids=["certificate-verification", "handshake", "tls-error-with-connect-errno", "reset"],
+)
+def test_a_tls_failure_after_connecting_is_still_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    tls_error: Callable[[], BaseException],
+) -> None:
+    """httpx raises ConnectError for these too; a VM that connected and then
+    failed TLS is a fault in what it served, never churn."""
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = _collect_through_the_real_transport(monkeypatch, tls_error=tls_error)
+
+    assert result["errors"] == 1
+    assert result.get("unreachable", 0) == 0
+    assert "receipt_key_collection_failed host=api.example ip=192.0.2.10 error=" in caplog.text
+    assert "receipt_key_target_unreachable" not in caplog.text
+
+
+def test_a_refused_connection_after_the_fetch_is_still_an_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the /receipt-key fetch can be unreachable. The chain check fetches
+    the issuer's keys over httpx too; its failure is an error as before."""
+    _one_target(monkeypatch)
+    monkeypatch.setattr(
+        collector, "_fetch_receipt_key", lambda *_args, **_kwargs: _gcp_payload(_jwk())
+    )
+
+    def issuer_keys_refused(_att: str) -> None:
+        try:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        except ConnectionRefusedError as exc:
+            raise collector.httpx.ConnectError(str(exc)) from exc
+
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", issuer_keys_refused)
+    store = InMemoryStore()
+
+    result = collector.collect_receipt_keys(
+        Settings(environment="test", api_base_url="https://api.example/v1"),
+        store=store,
+    )
+
+    assert (result["fetched"], result["errors"]) == (1, 1)
+    assert result.get("unreachable", 0) == 0
     assert store.list_receipt_keys() == []
 
 
@@ -1971,6 +2108,140 @@ def test_scheduler_route_fails_without_heartbeat_when_collection_has_errors(
     assert response.status_code == 503
     assert response.json()["error"]["type"] == "service_unavailable"
     assert heartbeats == []
+
+
+_GATEWAY_LOGGER = "trusted_router.routes.internal.gateway"
+
+
+def _collect_route(
+    monkeypatch: pytest.MonkeyPatch,
+    **counts: int,
+) -> tuple[Any, list[str], list[StarletteHTTPException]]:
+    """POST the scheduler route over a collection with these counts.
+
+    Returns the response, the heartbeats recorded, and the HTTP exceptions the
+    route raised; the app's own handler still answers each of them.
+    """
+    from trusted_router.routes.internal import gateway
+
+    result = {
+        "discovered": 3,
+        "fetched": 1,
+        "appended": 1,
+        "refreshed": 0,
+        "unchanged": 0,
+        "skipped": 0,
+        "errors": 0,
+        "unreachable": 0,
+        **counts,
+    }
+    heartbeats: list[str] = []
+    monkeypatch.setattr(gateway, "collect_receipt_keys", lambda _settings: dict(result))
+    monkeypatch.setattr(
+        gateway,
+        "record_heartbeat",
+        lambda name, *, settings: heartbeats.append(name),
+    )
+    token = "receipt-collector-test-token"  # noqa: S105
+    app = create_app(
+        Settings(environment="test", internal_gateway_token=token),
+        configure_store_arg=False,
+        init_observability=False,
+    )
+    raised: list[StarletteHTTPException] = []
+    answer = app.exception_handlers[StarletteHTTPException]
+
+    async def recording_handler(request: Any, exc: StarletteHTTPException) -> Any:
+        raised.append(exc)
+        return await answer(request, exc)
+
+    app.exception_handlers[StarletteHTTPException] = recording_handler
+    response = TestClient(app).post(
+        "/v1/internal/gateway/receipt-keys/collect",
+        headers={"x-trustedrouter-internal-token": token},
+    )
+    return response, heartbeats, raised
+
+
+@pytest.fixture
+def _sentry_floodgate_open():
+    reset_sentry_floodgate_for_tests(settings=Settings(environment="test"))
+    yield
+    reset_sentry_floodgate_for_tests()
+
+
+def _sentry_event(exc: StarletteHTTPException) -> dict[str, Any] | None:
+    event: dict[str, Any] = {
+        "exception": {"values": [{"type": type(exc).__name__, "value": str(exc.detail)}]},
+        "transaction": "gateway_receipt_keys_collect",
+        "transaction_info": {"source": "component"},
+    }
+    return before_send(event, {"exc_info": (type(exc), exc, None)})
+
+
+@pytest.mark.usefixtures("_sentry_floodgate_open")
+def test_scheduler_route_answers_an_unreachable_only_pass_with_an_expected_503(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A gateway VM being replaced refused the connection. The pass is
+    incomplete: 503 and no heartbeat, so the stale heartbeat still pages if it
+    persists. The warning is the per-pass signal; Sentry drops the 503."""
+    with caplog.at_level(logging.WARNING, logger=_GATEWAY_LOGGER):
+        response, heartbeats, raised = _collect_route(monkeypatch, unreachable=1)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "service_unavailable"
+    assert response.json()["error"]["message"] == "Receipt-key collection is incomplete"
+    assert heartbeats == []
+    assert len(raised) == 1
+    assert isinstance(raised[0], ExpectedHTTPException)
+    [line] = [
+        record
+        for record in caplog.records
+        if record.getMessage() == "receipt_key.collection_incomplete_unreachable"
+    ]
+    assert line.levelno == logging.WARNING
+    assert (getattr(line, "unreachable", None), getattr(line, "errors", None)) == (1, 0)
+    assert _sentry_event(raised[0]) is None
+
+
+@pytest.mark.usefixtures("_sentry_floodgate_open")
+@pytest.mark.parametrize(
+    "counts",
+    [{"errors": 1}, {"errors": 1, "unreachable": 2}],
+    ids=["errors", "errors-and-unreachable"],
+)
+def test_scheduler_route_answers_any_error_with_a_reported_503(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    counts: dict[str, int],
+) -> None:
+    with caplog.at_level(logging.WARNING, logger=_GATEWAY_LOGGER):
+        response, heartbeats, raised = _collect_route(monkeypatch, **counts)
+
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "service_unavailable"
+    assert heartbeats == []
+    assert len(raised) == 1
+    assert not isinstance(raised[0], ExpectedHTTPException)
+    assert [
+        (record.getMessage(), record.levelno)
+        for record in caplog.records
+        if record.getMessage().startswith("receipt_key.collection_incomplete")
+    ] == [("receipt_key.collection_incomplete", logging.ERROR)]
+    assert _sentry_event(raised[0]) is not None
+
+
+def test_scheduler_route_records_the_heartbeat_after_a_clean_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response, heartbeats, raised = _collect_route(monkeypatch)
+
+    assert response.status_code == 200
+    assert (response.json()["errors"], response.json()["unreachable"]) == (0, 0)
+    assert heartbeats == ["job:receipt-key-collector"]
+    assert raised == []
 
 
 def test_degraded_cache_keeps_phase_tagged_cursors_for_mixed_pages(

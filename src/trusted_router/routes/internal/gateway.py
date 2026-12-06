@@ -2824,6 +2824,22 @@ def register(router: APIRouter) -> None:
                 "Receipt-key collection is incomplete",
                 ErrorType.SERVICE_UNAVAILABLE,
             )
+        if int(result.get("unreachable", 0)):
+            # Only VMs that took no connection (refused, unroutable or timed
+            # out): a rollout or the autoscaler deleting one while DNS still
+            # lists it. The pass is incomplete, so no heartbeat; if it stays
+            # so, the stale job:receipt-key-collector heartbeat pages. This
+            # line is the per-pass signal, so the 503 is not a Sentry error
+            # event.
+            logger.warning(
+                "receipt_key.collection_incomplete_unreachable",
+                extra={key: int(value) for key, value in result.items()},
+            )
+            raise expected_api_error(
+                503,
+                "Receipt-key collection is incomplete",
+                ErrorType.SERVICE_UNAVAILABLE,
+            )
         await run_in_threadpool(
             record_heartbeat,
             "job:receipt-key-collector",

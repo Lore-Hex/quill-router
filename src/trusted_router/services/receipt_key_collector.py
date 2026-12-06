@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import json
 import logging
@@ -288,6 +289,38 @@ def _fetch_receipt_key_with_retry(target: ReceiptKeyTarget, *, verify_tls: bool)
     raise AssertionError("receipt-key retry exhausted without a result")
 
 
+_UNREACHABLE_ERRNOS = frozenset(
+    {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ETIMEDOUT}
+)
+
+
+def _connection_not_made(exc: BaseException) -> bool:
+    """Whether a fetch failed because no TCP connection could be made.
+
+    That is httpx.ConnectTimeout, or httpx.ConnectError over a refused,
+    unroutable or timed-out connect: the address is a VM that is being
+    deleted while DNS still lists it, or one not yet serving. httpx raises
+    ConnectError for TLS handshake and certificate failures too, with an
+    ssl.SSLError underneath; those are not this, and nor is anything else.
+    """
+
+    if not isinstance(exc, (httpx.ConnectTimeout, httpx.ConnectError)):
+        return False
+    unreachable = isinstance(exc, httpx.ConnectTimeout)
+    seen: set[int] = set()
+    cause: BaseException | None = exc
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, ssl.SSLError):
+            return False
+        if isinstance(cause, ConnectionRefusedError) or (
+            isinstance(cause, OSError) and cause.errno in _UNREACHABLE_ERRNOS
+        ):
+            unreachable = True
+        cause = cause.__cause__ if cause.__cause__ is not None else cause.__context__
+    return unreachable
+
+
 def _record_from_payload(
     payload: dict[str, Any],
     *,
@@ -445,6 +478,7 @@ def collect_receipt_keys(
         "unchanged": 0,
         "skipped": 0,
         "errors": 0,
+        "unreachable": 0,
     }
     for regional_host in discovery.unresolved:
         # The canonical name is the balancer's: this region's VMs are not
@@ -457,6 +491,7 @@ def collect_receipt_keys(
         )
     plane = urlsplit(settings.api_base_url).hostname or settings.trusted_domain
     for target in targets:
+        payload: dict[str, Any] | None = None
         try:
             payload = _fetch_receipt_key_with_retry(
                 target,
@@ -477,6 +512,18 @@ def collect_receipt_keys(
         except Exception as exc:
             # One bad or unreachable instance cannot suppress observations
             # from its siblings, but its key must fail closed.
+            if payload is None and _connection_not_made(exc):
+                # The fetch itself never connected. The pass is still
+                # incomplete, but this is the churn of a rollout or the
+                # autoscaler, not a fault in what a VM served.
+                result["unreachable"] += 1
+                logger.warning(
+                    "receipt_key_target_unreachable host=%s ip=%s error=%s",
+                    target.host,
+                    target.connect_ip,
+                    exc,
+                )
+                continue
             result["errors"] += 1
             logger.warning(
                 "receipt_key_collection_failed host=%s ip=%s error=%s",
