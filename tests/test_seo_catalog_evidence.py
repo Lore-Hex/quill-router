@@ -12,6 +12,7 @@ from tests.fixture_routes import serve_on_fixture_route
 from trusted_router.catalog import META_MODEL_IDS, MODELS, endpoints_for_model, is_publicly_listed
 from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
 from trusted_router.dashboard import PUBLIC_PAGES
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.seo_catalog import _PAGE_FOCUS_TERMS, seo_catalog_evidence
 
 
@@ -36,7 +37,7 @@ def test_every_dedicated_seo_page_renders_current_catalog_evidence(
             assert evidence.select_one(".eyebrow") is None
         else:
             assert "Live catalog evidence" in evidence.get_text(), page_key
-        assert "600+ models" in evidence.get_text(), page_key
+        assert public_catalog_claim() in evidence.get_text(), page_key
         assert "100+ providers" in evidence.get_text(), page_key
         assert evidence.select_one(".seo-evidence-table tbody tr") is not None, page_key
         assert "/static/provider-logos/" in str(evidence), page_key
@@ -45,7 +46,7 @@ def test_every_dedicated_seo_page_renders_current_catalog_evidence(
 def test_seo_evidence_uses_consistent_catalog_claims(client: TestClient) -> None:
     response = client.get("/openai-compatible-llm-api")
     assert response.status_code == 200
-    assert "<strong>600+ models</strong><span>public catalog</span>" in response.text
+    assert f"<strong>{public_catalog_claim()}</strong><span>public catalog</span>" in response.text
     assert "<strong>100+ providers</strong><span>catalog coverage</span>" in response.text
     assert "<span>configured routes</span>" not in response.text
 

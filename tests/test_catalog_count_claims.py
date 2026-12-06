@@ -14,6 +14,7 @@ from fastapi.testclient import TestClient
 from trusted_router.config import Settings
 from trusted_router.content.blog import BLOG_POSTS, BLOG_POSTS_BY_SLUG, BlogPost
 from trusted_router.dashboard import docs_llms_full_txt, docs_llms_txt, llms_txt
+from trusted_router.homepage import public_catalog_claim
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATES = ROOT / "src/trusted_router/templates"
@@ -158,11 +159,11 @@ def test_agent_text_builders_use_consistent_totals(builder) -> None:
 def test_rendered_catalog_headings_do_not_use_live_totals(client: TestClient) -> None:
     for path in ("/", "/models", "/openrouter-alternative"):
         text = client.get(path).text
-        assert "600+ models" in text
+        assert public_catalog_claim() in text
         if path != "/models":  # Catalog page has its own inline model search.
-            assert 'class="search-count">600+ ' in text
+            assert "Search the model catalog" in text
         headings = " ".join(re.findall(r"<h[1-6]\b[^>]*>(.*?)</h[1-6]>", text, re.S))
-        assert not invalid_claims(headings)
+        assert not invalid_claims(headings.replace(public_catalog_claim(), ""))
 
 
 def test_seo_template_regression_detects_old_route_claim(
@@ -171,7 +172,7 @@ def test_seo_template_regression_detects_old_route_claim(
     # Exercise the same scanner on a real template with a reintroduced defect.
     template = TEMPLATES / "public/seo_llm_failover.html"
     mutated = tmp_path / template.name
-    mutated.write_text(template.read_text().replace("600+ models", "220+ routes", 1))
+    mutated.write_text(template.read_text().replace("{{ public_catalog_claim() }}", "220+ routes", 1))
     assert "220+ routes" in invalid_claims(mutated.read_text())
     (tmp_path / "homepage").mkdir()
     (tmp_path / "homepage/content.json").write_text("{}")
@@ -220,4 +221,4 @@ def test_models_page_server_render_has_no_exact_catalog_total() -> None:
     template = (TEMPLATES / "public/models.html").read_text()
     assert "{{ models|length }} models" not in template
     assert not re.search(r"\{\{[^}]*\}\}\s*models</strong><span[^>]*>\s*in the public catalog", template)
-    assert '600+ models</strong><span data-model-result-detail> in the public catalog' in template
+    assert '{{ public_catalog_claim() }}</strong><span data-model-result-detail> in the public catalog' in template

@@ -66,6 +66,12 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
 )
 DISCOVERY_PAGE_SIZE = 1000
 DISCOVERY_EXACT_IDS = frozenset({
+    "google/gemma-4-E4B-it",
+    "microsoft/Phi-4-mini-instruct",
+    "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+    "NousResearch/Hermes-4-14B",
+    "nvidia/AceMath-7B-Instruct",
+    "swiss-ai/Apertus-8B-Instruct-2509",
     "google/gemma-2-27b-it",
     "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
     "inclusionAI/Ling-3.2-air",

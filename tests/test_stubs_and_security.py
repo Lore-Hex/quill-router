@@ -13,6 +13,7 @@ from tests.private_repository import mentions as private_repository_mentions
 from tests.route_inventory import route_methods
 from trusted_router.catalog import MODELS
 from trusted_router.config import Settings
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.main import create_app
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
 from trusted_router.og import og_image_svg, pricing_og_image_svg
@@ -505,7 +506,7 @@ def test_dashboard_emits_open_graph_and_twitter_card(
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in dashboard.text
     assert '<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">' in dashboard.text
     title = "TrustedRouter: Encrypt all your AI chats"
-    description = "Access 600+ models confidentially through a single OpenAI-compatible API."
+    description = f"Browse {public_catalog_claim()}. Run inference through one OpenAI-compatible API."
     social_card = "https://trustedrouter.com/static/homepage/social-card-v2.jpg"
     assert 'property="og:type" content="website"' in dashboard.text
     assert f'property="og:title" content="{title}"' in dashboard.text

@@ -18,7 +18,7 @@
     "footer"
   ],
   "nav": {
-    "search_placeholder": "Search 600+ models",
+    "search_placeholder": "Search the model catalog",
     "search_shortcut": "⌘K",
     "links": [
       [
@@ -54,7 +54,7 @@
   "hero": {
     "headline": "Encrypt all your",
     "headline_emphasis": "AI chats",
-    "subtitle": "Access 600+ models confidentially through a single OpenAI-compatible API.",
+    "subtitle": "Browse the model catalog. Run inference through one OpenAI-compatible API.",
     "four_words": [
       {
         "word": "Secure",
@@ -214,12 +214,12 @@
     "E2EE": "Confidential compute with end-to-end encryption. The prompt stays encrypted until it reaches verified provider hardware."
   },
   "catalog": {
-    "headline": "600+ models. Every route labeled.",
+    "headline": "Models and routing IDs. Every route labeled.",
     "browse_link": [
       "Browse all models →",
       "/models"
     ],
-    "count_label_all": "Popular · from 600+ models",
+    "count_label_all": "Popular models",
     "count_label_filtered": "6 shown",
     "filters": [
       {

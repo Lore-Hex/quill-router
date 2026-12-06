@@ -10,7 +10,7 @@
 <ol><li>Create a key in <a href="/console/api-keys">Console → API Keys</a>; TrustedRouter inference keys start with <code>sk-tr-</code>.</li><li>Run <code>/connect</code> in OpenCode, choose <strong>TrustedRouter</strong>, and paste the key.</li><li>Run <code>/models</code> and choose {% if opencode_aliases|selectattr("model.id", "equalto", "trustedrouter/zdr")|list %}<code>trustedrouter/trustedrouter/zdr</code>{% else %}a model from the <a href="/models">catalog</a>{% endif %}.</li></ol>
 <pre><code>/connect
 /models</code></pre>
-<p>TrustedRouter gives OpenCode one key across 600+ models and 100+ providers, provider fallback and <a href="/docs/spend-controls">per-key spend limits</a>.</p>
+<p>TrustedRouter gives OpenCode one key across {{ public_catalog_claim() }} and 100+ providers, provider fallback and <a href="/docs/spend-controls">per-key spend limits</a>.</p>
 <p>OpenCode documentation and catalog checked <time datetime="2026-11-24">November 24, 2026</time>. Inference base URL: <code>{{ api_base_url }}</code>.</p>
 </section>
 <section class="content-section" id="api-key">

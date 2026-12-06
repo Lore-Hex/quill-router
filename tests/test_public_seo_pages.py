@@ -20,6 +20,7 @@ from trusted_router.dashboard import (
     _seo_comparison_title,
     assigned_openrouter_landing_path,
 )
+from trusted_router.homepage import public_catalog_claim
 from trusted_router.marketing_experiments import (
     GOOGLE_SEARCH_CELLS_BY_ID,
     GOOGLE_SEARCH_EXPERIMENT_ID,
@@ -185,7 +186,7 @@ def test_public_pages_are_gzip_compressed(client: TestClient) -> None:
     assert response.status_code == 200
     assert response.headers["content-encoding"] == "gzip"
     assert "Accept-Encoding" in response.headers.get("vary", "")
-    assert "600+ models" in response.text
+    assert public_catalog_claim() in response.text
 
 
 def test_public_host_aliases_redirect_to_the_canonical_marketing_host(

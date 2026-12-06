@@ -4,7 +4,7 @@ import gzip
 import hashlib
 import json
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Any, Literal
 
 from fastapi import APIRouter, Request
@@ -102,6 +102,16 @@ class _PublicCatalogPayload:
     picker_etag: str
     picker_gzip_body: bytes
     picker_gzip_etag: str
+
+    @cached_property
+    def callable_counts(self) -> tuple[int, int]:
+        models = ids = 0
+        for row in self.shapes:
+            tr = row["trustedrouter"]
+            if tr.get("prepaid_available") or tr.get("byok_available"):
+                ids += 1
+                models += tr.get("route_kind") == "model"
+        return models, ids
 
 
 def _json_bytes(data: object) -> bytes:
