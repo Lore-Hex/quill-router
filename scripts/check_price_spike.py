@@ -72,6 +72,10 @@ APPROVED_ENDPOINT_PRICE_TRANSITIONS = frozenset(
         # MiMo V2.6 Flash RL cache-read price crossed the threshold ($0.008/M).
         ("xiaomi/mimo-v2.6-flash-rl [makora:makora:XiaomiMiMo/MiMo-V2.6-Flash-RL] cached-input",
          "prompt", Decimal("4E-9"), Decimal("8E-9")),
+        # 2026-12-06: Makora /v1/models confirms Qwen4-35B-A3B cache reads
+        # at $0.006/M (was $0.003/M); ordinary input and output did not change.
+        ("qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input",
+         "prompt", Decimal("3E-9"), Decimal("6E-9")),
         # Zro's public price table https://zro.moonmath.ai/docs/models and
         # https://zro.moonmath.ai/docs/models/abyss1, verified 2026-11-16:
         # Abyss 1 (the uncensored DeepSeek V4.1 Flash) is now billed at V4.1

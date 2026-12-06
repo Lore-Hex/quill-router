@@ -81,6 +81,22 @@ def test_november_1_inception_tariff_approval_is_exact(suffix, dimension, old, n
         assert check({other_route: before[route]}, {other_route: after[route]})[0]
 
 
+def test_makora_qwen4_cache_approval_is_exact():
+    route = "qwen/qwen4-35b-a3b [makora:makora:Qwen/Qwen4-35B-A3B] cached-input"
+
+    def spikes(key=route, dimension="prompt", old="3e-9", new="6e-9"):
+        before = {"prompt": "1", "completion": "1", dimension: old}
+        return check({key: before}, {key: {**before, dimension: new}})[0]
+
+    assert not spikes()
+    assert spikes(key=route.removesuffix(" cached-input"))
+    assert spikes(key=route.replace("35b-a3b", "other"))
+    assert spikes(key=route.replace("makora:makora:", "other:other:"))
+    assert spikes(dimension="completion")
+    assert spikes(old="2e-9")
+    assert spikes(new="7e-9")
+
+
 def test_november_1_inception_snapshot_and_manifest_spikes_pass(tmp_path, monkeypatch):
     model_id, native = "inception/mercury-2.5", "mercury-2.5"
     paths = []
