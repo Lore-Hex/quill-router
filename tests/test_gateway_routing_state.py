@@ -168,3 +168,67 @@ def test_performance_preferences_fail_explicitly_for_unmeasured_endpoints():
         })
         assert response.status_code == 501, response.text
         assert response.json()["error"]["type"] == "not_supported_in_alpha"
+
+
+def test_implicit_cache_write_seeds_affinity_like_a_read(monkeypatch):
+    from trusted_router.catalog import endpoint_for_id
+
+    state = RoutingState()
+    monkeypatch.setattr(gateway, "ROUTING_STATE", state)
+    client, key = _client_and_key()
+    body = {
+        "api_key_hash": key["hash"],
+        "model": "google/gemma-4-31b-it",
+        "route_type": "chat.completions",
+        "region": "us-central1",
+        "estimated_input_tokens": 10,
+        "max_output_tokens": 10,
+        "cache_affinity_key": "c" * 64,
+        "cache_affinity_explicit": False,
+    }
+
+    def discounted(endpoint_id: str) -> bool:
+        endpoint = endpoint_for_id(endpoint_id)
+        return endpoint is not None and any(
+            tier.prompt_cached_price_microdollars_per_million_tokens is not None
+            and tier.prompt_cached_price_microdollars_per_million_tokens
+            < tier.prompt_price_microdollars_per_million_tokens
+            for tier in endpoint.price_tiers
+        )
+
+    def settle(*, want_discounted: bool = True, **cache_counts: int) -> None:
+        response = client.post("/v1/internal/gateway/authorize", json=body)
+        assert response.status_code == 200, response.text
+        data = response.json()["data"]
+        selected = next(
+            (
+                route["endpoint_id"]
+                for route in data["route_candidates"]
+                if discounted(route["endpoint_id"]) == want_discounted
+            ),
+            None,
+        )
+        assert selected is not None, "fixture model needs both discounted and full-price routes"
+        response = client.post(
+            "/v1/internal/gateway/settle",
+            json={
+                "authorization_id": data["authorization_id"],
+                "selected_endpoint": selected,
+                "actual_input_tokens": 10,
+                "actual_output_tokens": 10,
+                "route_type": "chat.completions",
+                "streamed": False,
+                "cache_affinity_key": "c" * 64,
+                "cache_affinity_explicit": False,
+                **cache_counts,
+            },
+        )
+        assert response.status_code == 200, response.text
+
+    settle()
+    assert state.session_count == 0
+    # A write on a route that bills cache reads at full price is not a reason to pin.
+    settle(want_discounted=False, cache_creation_input_tokens=8)
+    assert state.session_count == 0
+    settle(cache_creation_input_tokens=8)
+    assert state.session_count == 1
