@@ -301,6 +301,7 @@ BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europ
 # attestation and would return 502. Remove when AWS/Azure gateways run
 # quill-cloud-proxy >= 4a17b292 (QCP #755).
 NEAR_AI_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     "lyber": frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -308,6 +309,9 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    # QCP #1025 admits this managed identity. A control-plane rollout
+    # alone does not upgrade the AWS or Azure gateway.
+    ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,
