@@ -44,7 +44,8 @@ def discover(monkeypatch, tmp_path, *, result=RESULT, funded=True):
         calls.append(request)
         assert request.headers["authorization"] == "Bearer test-key"
         if request.method == "GET":
-            return httpx.Response(200, json={"result": [NATIVE_ROW]})
+            return httpx.Response(200, json={"success": True, "result": [NATIVE_ROW],
+                "result_info": {"page": 1, "per_page": 100, "count": 1, "total_count": 1}})
         assert request.url.path == "/client/v4/accounts/test-account/ai/run/" + cf.CLAIRIC_UPSTREAM
         assert json.loads(request.content) == cf.CLAIRIC_PROBE
         assert request.headers["cf-aig-collect-log-payload"] == "false"

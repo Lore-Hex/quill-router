@@ -19,7 +19,6 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
-from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import apply_canary_results, write_discovered_chat_manifest
 from scripts.pricing.model_ids import remember_upstream_id
 from trusted_router.provider_contracts import (
@@ -228,6 +227,54 @@ def _model_price(properties: dict[str, Any], *, input_only: bool = False) -> Mod
     )
 
 
+def _account_catalog(client: httpx.Client, url: str) -> list[dict[str, Any]]:
+    def scan(size: int) -> tuple[dict[str, dict[str, Any]], int]:
+        found: dict[str, dict[str, Any]] = {}
+        names: set[str] = set()
+        total: int | None = None
+        for page in range(1, 33):
+            response = client.get(url, params={"page": page, "per_page": size}, follow_redirects=False)
+            response.raise_for_status()
+            body = response.json()
+            if (not isinstance(body, dict) or body.get("success") is not True or body.get("errors")
+                    or set(body) - {"success", "errors", "messages", "result", "result_info"}
+                    or "next" in response.links):
+                raise ValueError("unexpected Cloudflare model-search response")
+            rows, info = body.get("result"), body.get("result_info")
+            if (not isinstance(rows, list) or not isinstance(info, dict)
+                    or set(info) != {"page", "per_page", "count", "total_count"}
+                    or any(type(value) is not int for value in info.values())
+                    or (info["page"], info["per_page"], info["count"]) != (page, size, len(rows))
+                    or len(rows) > size or not 0 < info["total_count"] <= 32 * size
+                    or total is not None and info["total_count"] != total):
+                raise ValueError("inconsistent Cloudflare model-search pagination")
+            total = info["total_count"]
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError("invalid Cloudflare model-search row")
+                ident, name = row.get("id"), row.get("name")
+                if (not isinstance(ident, str) or not ident or ident in found
+                        or not isinstance(name, str) or not name or name in names):
+                    raise ValueError("missing or repeated Cloudflare model identity")
+                found[ident] = row
+                names.add(name)
+            if len(found) > total:
+                raise ValueError("Cloudflare model-search count exceeded")
+            if page * size >= total:
+                if not found:
+                    raise ValueError("empty Cloudflare account catalog")
+                return found, total
+        raise ValueError("Cloudflare model-search page limit exceeded")
+
+    # This endpoint reports a global total even for account-filtered results.
+    # Visit the entire declared range, including empty intermediate pages. If
+    # the totals differ, require the same rows with different page boundaries.
+    rows, total = scan(100)
+    if len(rows) != total and scan(50) != (rows, total):
+        raise ValueError("Cloudflare account catalog changed between scans")
+    return list(rows.values())
+
+
 def fetch() -> ProviderPricingResult:
     global _DISCOVERED_MANIFEST_ROWS  # noqa: PLW0603
 
@@ -239,7 +286,7 @@ def fetch() -> ProviderPricingResult:
             "CLOUDFLARE_WORKERS_AI_ACCOUNT_ID are required"
         )
     base_url = ACCOUNT_API.format(account_id=account_id)
-    url = f"{base_url}/ai/models/search?per_page=100"
+    url = f"{base_url}/ai/models/search"
     transport = httpx.HTTPTransport(retries=PROVIDER_FETCH_TRANSPORT_RETRIES)
     with httpx.Client(
         timeout=PROVIDER_FETCH_TIMEOUT,
@@ -251,23 +298,15 @@ def fetch() -> ProviderPricingResult:
             "User-Agent": PROVIDER_FETCH_UA,
         },
     ) as client:
-        response = catalog_get(client, url)
-        response.raise_for_status()
-        payload = response.json()
+        source_rows = _account_catalog(client, url)
         # A native extraction canary, never a chat PONG request. Price refresh
         # also catches loss of entitlement or a changed usage contract.
-        rows = payload.get("result", []) if isinstance(payload, dict) else []
-        clairic_present = isinstance(rows, list) and any(
-            isinstance(row, dict) and row.get("name") == CLAIRIC_UPSTREAM for row in rows
-        )
+        clairic_present = any(row["name"] == CLAIRIC_UPSTREAM for row in source_rows)
         clairic_healthy = (
             os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
             and clairic_present and _clairic_canary(client, base_url)
         )
 
-    source_rows = payload.get("result") if isinstance(payload, dict) else None
-    if not isinstance(source_rows, list):
-        source_rows = []
     account_enabled = os.environ.get("TR_CLOUDFLARE_WORKERS_AI_ROUTABLE") == "1"
     discovered = {model_id: dict(row) for model_id, row in _EARLY_ACCESS_MODELS.items()}
     prices = dict(_EARLY_ACCESS_PRICES)
@@ -321,6 +360,8 @@ def fetch() -> ProviderPricingResult:
             healthy_model_ids={CLAIRIC_MODEL} if clairic_healthy else set(),
         )
 
+    if not any(model_id not in _EARLY_ACCESS_PRICES for model_id in prices):
+        raise ValueError("no native Cloudflare account prices found")
     for model_id, row in _EARLY_ACCESS_MODELS.items():
         remember_upstream_id(UPSTREAM_ID_MAP, model_id, str(row["upstream_id"]))
     _DISCOVERED_MANIFEST_ROWS = discovered
