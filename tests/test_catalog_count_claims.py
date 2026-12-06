@@ -23,7 +23,7 @@ STATIC = ROOT / "src/trusted_router/static"
 CLAIM = re.compile(
     r"\b(?:(?:more than |over )?\d[\d,]*\+?|hundreds of)\s+"
     r"(?:(?:additional|other|more|public|AI|LLM)\s+)?"
-    r"(?:model\s+(?:ids|routes)|models|routes|providers)\b", re.IGNORECASE,
+    r"(?:model and routing IDs|model\s+(?:ids|routes)|models|routes|providers)\b", re.IGNORECASE,
 )
 # Exact competitor facts and a synthesis panel limit, not TrustedRouter totals.
 # Keep exemptions phrase-sized: never exempt an entire compare page or row.
@@ -43,6 +43,16 @@ def invalid_claims(text: str) -> list[str]:
         text = text.replace(phrase, "")
     return [match.group() for match in CLAIM.finditer(text)
             if match.group() not in {"600+ models", "100+ providers"}]
+
+
+def invalid_rendered_claims(text: str) -> list[str]:
+    return [claim for claim in invalid_claims(text) if claim != public_catalog_claim()]
+
+
+def test_rendered_copy_accepts_only_the_current_dynamic_milestone(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "public_catalog_claim", lambda: "500+ models")
+    assert invalid_rendered_claims("500+ models; 700+ model and routing IDs") == ["700+ model and routing IDs"]
+    assert invalid_claims("500+ models") == ["500+ models"]
 
 
 def assert_blog_totals(post: BlogPost) -> None:

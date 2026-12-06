@@ -5,7 +5,7 @@ import json
 from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
-from tests.test_catalog_count_claims import invalid_claims
+from tests.test_catalog_count_claims import invalid_rendered_claims
 
 PATH = "/docs/gomodel"
 
@@ -18,7 +18,7 @@ def test_gomodel_guide_renders_and_is_discoverable(client: TestClient) -> None:
     assert soup.find("link", rel="canonical")["href"] == f"https://trustedrouter.com{PATH}"
     assert len(soup.find_all("h1")) == 1
     assert soup.find("time", datetime="2026-12-03")
-    assert not invalid_claims(response.text)
+    assert not invalid_rendered_claims(response.text)
     assert f"<loc>https://trustedrouter.com{PATH}</loc>" in client.get("/sitemap-core.xml").text
     for index in ("/llms.txt", "/llms-full.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
         assert PATH in client.get(index).text

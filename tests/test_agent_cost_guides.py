@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 from jsonschema import Draft202012Validator, ValidationError
 
-from tests.test_catalog_count_claims import invalid_claims
+from tests.test_catalog_count_claims import invalid_rendered_claims
 from trusted_router import agent_cost_guides as guides
 from trusted_router.agent_cost_guides import COST_GUIDE_ROUTES, DEEPSEEK_MODEL
 from trusted_router.catalog import PROVIDERS, Model, ModelEndpoint
@@ -137,7 +137,7 @@ def test_guides_render_and_are_discoverable(client: TestClient, path: str) -> No
     soup = BeautifulSoup(response.text, "html.parser")
     assert soup.find("link", rel="canonical")["href"] == f"https://trustedrouter.com{path}"
     assert len(soup.find_all("h1")) == 1
-    assert not invalid_claims(response.text)
+    assert not invalid_rendered_claims(response.text)
     document = soup.select_one(".content-document").get_text(" ").lower()
     for term in ("rerank", "repository", "render time", "packaged catalog"):
         assert term not in document
