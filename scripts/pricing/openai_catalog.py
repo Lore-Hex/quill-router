@@ -192,6 +192,10 @@ def discover_available_priced_chat_catalog(
     return discovered
 
 
+class ProviderCanaryRateLimited(Exception):
+    """The endpoint returned HTTP 429. Do not keep probing the account this run."""
+
+
 def probe_openai_chat(
     *,
     base_url: str,
@@ -201,6 +205,8 @@ def probe_openai_chat(
     expected_content: str | None = None,
     require_message: bool = False,
     require_model_match: bool = False,
+    stop_on_rate_limit: bool = False,
+    require_visible_content: bool = False,
     require_usage: bool = False,
     max_tokens: int = 4,
     max_tokens_field: str = "max_tokens",
@@ -238,9 +244,12 @@ def probe_openai_chat(
         )
     except httpx.HTTPError:
         return False
+    if stop_on_rate_limit and response.status_code == 429:
+        raise ProviderCanaryRateLimited()
     if response.status_code != 200:
         return False
-    if expected_content is None and not require_message and not require_usage and not require_model_match:
+    if not any((expected_content is not None, require_message, require_usage,
+                require_model_match, require_visible_content)):
         return True
     try:
         payload = response.json()
@@ -259,7 +268,7 @@ def probe_openai_chat(
             return False
         if counts[0] <= 0 or counts[1] <= 0 or counts[2] != counts[0] + counts[1]:
             return False
-        if expected_content is None and not require_message:
+        if expected_content is None and not require_message and not require_visible_content:
             return True
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -270,6 +279,8 @@ def probe_openai_chat(
     content = message.get("content")
     if expected_content is not None:
         return isinstance(content, str) and content.strip() == expected_content
+    if require_visible_content:
+        return isinstance(content, str) and bool(content.strip())
     for field in ("content", "reasoning_content", "reasoning"):
         value = message.get(field)
         if isinstance(value, str) and value.strip():

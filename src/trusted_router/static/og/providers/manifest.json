@@ -298,10 +298,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 120,
+    "model_count": 122,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 120,
+    "route_count": 122,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },

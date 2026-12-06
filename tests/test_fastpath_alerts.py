@@ -33,13 +33,21 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     # The agent's active pipeline reads the journal through the receiver
     # that names the log, and parses each line's MESSAGE as JSON, which
     # makes the line's labels the entry's.
-    match = re.search(r"<<AGENT\n(.*?)\nAGENT\n", startup, re.S)
+    match = re.search(r"<<'AGENT'\n(.*?)\nAGENT\n", startup, re.S)
     assert match
     logging = yaml.safe_load(match.group(1))["logging"]
     assert logging["receivers"] == {"fastpath_journal": {"type": "systemd_journald"}}
     pipeline = logging["service"]["pipelines"]["fastpath"]
     assert pipeline["receivers"] == ["fastpath_journal"] and "fastpath_json" in pipeline["processors"]
     assert logging["processors"]["fastpath_json"] == {"type": "parse_json", "field": "MESSAGE"}
+    # The one processor ahead of the parser drops the agent's own parse
+    # warnings, a conjunction scoped to the collector's unit, so it cannot
+    # drop a line of the service's, an alert among them.
+    processors = pipeline["processors"]
+    assert processors[: processors.index("fastpath_json")] == ["fastpath_agent_parse_warnings"]
+    (rule,) = logging["processors"]["fastpath_agent_parse_warnings"]["match_any"]
+    assert rule.startswith('jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND ')
+    assert " OR " not in rule and "NOT " not in rule and "(" not in rule.replace('"ParseJSON("', "")
     assert '"logName=\\"projects/${local.gcp_project_id}/logs/fastpath_journal\\""' in tf
     # The service labels each alert with its kind and writes it at the
     # journal's err priority, which the agent maps to ERROR.
