@@ -488,6 +488,29 @@ def _edge_reads_a_cap(key_hash: str) -> bool:
     return isinstance(_key_cap_vectors()._go_facts(json_body(STORE.get_key_by_hash(key_hash))), dict)
 
 
+def test_the_edge_cap_oracle_tells_a_capped_key_from_one_python_admits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A positive control for _edge_reads_a_cap, which the member tests read
+    only as false: a capped key without python_admission_only is a cap to
+    the edge, and the same key with it is not. Loading the script puts back
+    the TR_ variables it clears."""
+    workspace = STORE.create_workspace("oracle-owner", "oracle", trial_credit_microdollars=0)
+    _, plain = STORE.create_api_key(
+        workspace_id=workspace.id, name="plain", creator_user_id="oracle-owner", limit_microdollars=ALLOWANCE,
+    )
+    _, marked = STORE.create_api_key(
+        workspace_id=workspace.id, name="marked", creator_user_id="oracle-owner", limit_microdollars=ALLOWANCE,
+        python_admission_only=True,
+    )
+    assert _edge_reads_a_cap(plain.hash) is True
+    assert _edge_reads_a_cap(marked.hash) is False
+    monkeypatch.setenv("TR_SYNTHETIC_SENTINEL", "kept")
+    _key_cap_vectors.cache_clear()
+    assert _edge_reads_a_cap(plain.hash) is True
+    assert os.environ.get("TR_SYNTHETIC_SENTINEL") == "kept"
+
+
 def test_member_chat_keys_python_admits_and_are_not_strict(no_issuance_cap: None) -> None:
     """Every member key, the first and each reissue, carries
     python_admission_only and is not budget_strict, so the edge reads no cap
