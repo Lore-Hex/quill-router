@@ -11,9 +11,10 @@ the store at once and how many are redone, with the gate off and on.
 
 What they pin:
 
-* with the gate on, one workspace's credit-row transactions from this process
-  are inside the store one at a time and none is redone; with it off they
-  pile up and abort each other;
+* with the gate on, the credit-row transactions of one workspace that hold
+  its slot in this process are inside the store one at a time; a caller runs
+  beside them only after waiting out the whole of its bound, and when none
+  had to, nothing is redone. With it off they pile up and abort each other;
 * the money is identical either way: the gate changes when a transaction
   starts, never what it writes;
 * a caller over the waiter cap or past the wait bound runs as it does with
@@ -98,7 +99,12 @@ def _gate_settings(**overrides: Any) -> Settings:
     options: dict[str, Any] = {
         "environment": "test", "service_surface": "internal",
         "workspace_billing_gate_width": 1,
-        # Long enough that nothing in these tests falls through by time.
+        # The longest bound the setting allows. Each wait is also held to a
+        # quarter of the Spanner budget its caller has left (about five
+        # seconds for a reserve, 1.25 for a one-commit settle), so a runner
+        # that stalls longer than that can still send a waiting caller
+        # around: a test that needs nothing to go around holds the slot
+        # itself or accounts for the callers that did.
         "workspace_billing_gate_wait_ms": 5000,
     }
     options.update(overrides)
@@ -120,14 +126,26 @@ class RowTraffic:
     """How many of the credit-row transactions are inside the fake at once.
 
     ``hold_seconds`` is spent between a transaction's statements and its
-    commit, the window in which the real transaction holds its row.
+    commit, the window in which the real transaction holds its row. Once
+    ``watch`` is given the gate, the transactions whose caller holds one of
+    its slots are counted apart from those that run without one.
     """
 
     hold_seconds: float = 0.002
     inside: int = 0
     peak: int = 0
+    # Of those inside, the ones whose caller holds a slot: what the gate
+    # promises is about these.
+    inside_behind_gate: int = 0
+    peak_behind_gate: int = 0
+    # Transactions that ran without a slot.
+    around: int = 0
     attempts: Counter[str] = field(default_factory=Counter)
     finished: Counter[str] = field(default_factory=Counter)
+    # The threads that hold a slot, and for each call to the gate the wait
+    # bound it was given and how it got past.
+    holding: set[int] = field(default_factory=set)
+    passes: list[tuple[float, GatePass]] = field(default_factory=list)
     lock: Any = field(default_factory=threading.Lock)
 
     def install(self, patch: pytest.MonkeyPatch) -> None:
@@ -147,16 +165,49 @@ class RowTraffic:
                 return result
 
             with traffic.lock:
+                behind = threading.get_ident() in traffic.holding
                 traffic.inside += 1
                 traffic.peak = max(traffic.peak, traffic.inside)
+                if behind:
+                    traffic.inside_behind_gate += 1
+                    traffic.peak_behind_gate = max(
+                        traffic.peak_behind_gate, traffic.inside_behind_gate,
+                    )
+                else:
+                    traffic.around += 1
             try:
                 return original(database, held, **kwargs)
             finally:
                 with traffic.lock:
                     traffic.inside -= 1
+                    if behind:
+                        traffic.inside_behind_gate -= 1
                     traffic.finished[tag] += 1
 
         patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
+
+    def watch(self, patch: pytest.MonkeyPatch, gate: FifoKeyedGate) -> None:
+        """Note which threads hold one of ``gate``'s slots, from when it hands
+        the slot over until it is given back, and the bound each caller was
+        given. The gate's own behaviour is unchanged."""
+        acquire, release = gate.acquire, gate.release
+        traffic = self
+
+        def acquired(subject: str, **bounds: Any) -> tuple[int | None, GatePass]:
+            token, passed = acquire(subject, **bounds)
+            with traffic.lock:
+                if token is not None:
+                    traffic.holding.add(threading.get_ident())
+                traffic.passes.append((bounds["wait_seconds"], passed))
+            return token, passed
+
+        def released(subject: str, token: int, **bounds: Any) -> None:
+            with traffic.lock:
+                traffic.holding.discard(threading.get_ident())
+            release(subject, token, **bounds)
+
+        patch.setattr(gate, "acquire", acquired)
+        patch.setattr(gate, "release", released)
 
     @property
     def redone(self) -> int:
@@ -179,8 +230,10 @@ def _burst(
         for round_index in range(rounds):
             # Each request has its own allowance of waits, as each request
             # does in production (its own context); one thread plays several.
+            # The settle is a request of its own, apart from its reserve.
             workspace_billing_gate.forget_request_waits()
             authorized = _authorize_route(key, f"gate-{label}-{index}-{round_index}")
+            workspace_billing_gate.forget_request_waits()
             data, tasks = _settle_route(authorized)
             with lock:
                 settled.append(data)
@@ -231,6 +284,7 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
     traffic = RowTraffic()
     with pytest.MonkeyPatch.context() as patch:
         traffic.install(patch)
+        traffic.watch(patch, fresh_gate)
         settled, background, _seconds = _burst(key, workers=workers, rounds=rounds, label="burst")
     for tasks in background:
         _run_background(tasks)
@@ -240,19 +294,43 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
     assert traffic.finished["tr_authorize"] == traffic.finished["tr_settle_one_commit"] == 24
     lines = _gate_lines(caplog)
     if gate_on:
-        # One at a time, so no transaction ever read a row another one then
-        # wrote: nothing is aborted and redone.
-        assert traffic.peak == 1
-        assert traffic.redone == 0
-        # The others waited their turn here, and none went around.
-        assert {outcome for outcome, _kind in lines} == {WAITED}
+        # Behind the gate, one at a time: no two transactions whose callers
+        # held the workspace's slot were ever inside the store together,
+        # however the runner scheduled the threads.
+        assert traffic.peak_behind_gate == 1
+        # The others waited their turn here. The one way past without a slot
+        # is the wait bound: a caller that waited out all of it starts
+        # ungated (the gate limits harm; it is not a mutex). A one-commit
+        # settle's bound is a quarter of its five-second budget, so a runner
+        # that stalls longer than 1.25 s (a full garbage collection, a
+        # starved CPU) sends a waiting settle around, by design. Every
+        # transaction that ran without a slot is such a caller, logged.
+        went_around = [(bound, passed) for bound, passed in traffic.passes if not passed.held]
+        assert traffic.around == len(went_around)
+        assert all(
+            passed.outcome == TIMEOUT and passed.wait_seconds >= 0.99 * bound
+            for bound, passed in went_around
+        )
+        timeouts = sum(n for (outcome, _kind), n in lines.items() if outcome == TIMEOUT)
+        assert timeouts == len(went_around)
+        outcomes = {outcome for outcome, _kind in lines}
+        assert WAITED in outcomes and outcomes <= {WAITED, TIMEOUT}
         assert {kind for _outcome, kind in lines} == {"authorize", "settle_one_commit"}
+        if not went_around:
+            # Then one at a time throughout, so no transaction ever read a
+            # row another one then wrote: nothing is aborted and redone.
+            assert traffic.peak == 1
+            assert traffic.redone == 0
+        else:
+            # Only those callers ran beside a holder.
+            assert traffic.peak <= 1 + len(went_around)
     else:
         # Eight clients' transactions pile up on the one row and abort each
         # other; the gate wrote nothing because it was never entered.
         assert traffic.peak > 1
         assert traffic.redone > 0
         assert not lines
+        assert not traffic.passes and traffic.peak_behind_gate == 0
     # No slot or waiter is left behind either way.
     assert (fresh_gate.subjects(), fresh_gate.total_waiting()) == (0, 0)
 
