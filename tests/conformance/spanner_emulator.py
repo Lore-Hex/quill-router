@@ -219,24 +219,88 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
         spanner_database_id="conformance",
         operational_analytics_outbox_enabled=True, analytics_outbox_enabled=True,
     )
-
-    def rows(table: str, columns: tuple[str, ...]) -> list[tuple[Any, ...]]:
-        with store._database.snapshot() as snapshot:
-            return [tuple(row) for row in snapshot.read(table=table, columns=columns, keyset=KeySet(all_=True))]
-
-    # The reader stands in for ClickHouse: it replays the rows the real
-    # outboxes committed to the emulator through the reference semantics.
-    store._operational_analytics = OutboxAnalyticsReader(
-        operational_rows=lambda: rows("tr_operational_analytics_outbox", ("event_kind", "event_id", "payload")),
-        benchmark_rows=lambda: rows("tr_analytics_outbox", ("event_id", "payload")),
-    )
+    original_error: BaseException | None = None
     try:
+        def rows(table: str, columns: tuple[str, ...]) -> list[tuple[Any, ...]]:
+            with store._database.snapshot() as snapshot:
+                return [tuple(row) for row in snapshot.read(table=table, columns=columns, keyset=KeySet(all_=True))]
+
+        # The reader stands in for ClickHouse: it replays the rows the real
+        # outboxes committed to the emulator through the reference semantics.
+        store._operational_analytics = OutboxAnalyticsReader(
+            operational_rows=lambda: rows("tr_operational_analytics_outbox", ("event_kind", "event_id", "payload")),
+            benchmark_rows=lambda: rows("tr_analytics_outbox", ("event_id", "payload")),
+        )
         yield store
+    except BaseException as exc:
+        original_error = exc
+        raise
     finally:
-        try:
-            store._database.close()
-        finally:
-            close_store_channels(store)
+        # Sessions are deleted over the open channel, then the channels close.
+        # Both always run, even after an interrupt, so no watched channel is
+        # left for the garbage collector; raise_teardown_errors picks what
+        # propagates.
+        cleanup_errors: list[BaseException] = []
+        for cleanup in (lambda: store._database.close(), lambda: close_store_channels(store)):
+            try:
+                cleanup()
+            except BaseException as exc:
+                cleanup_errors.append(exc)
+        raise_teardown_errors(original_error, cleanup_errors)
+
+
+# Exits that end the run. They propagate ahead of any failure.
+_ABORTS = (KeyboardInterrupt, SystemExit, pytest.exit.Exception)
+# Exits that are not failures. A test's own skip, xfail or generator close
+# passes through a clean teardown untouched and never hides a failing one:
+# pytest reports skips and xfails without their notes, and generator.close()
+# discards GeneratorExit. pytest.xfail.Exception subclasses
+# pytest.fail.Exception, so it is named here explicitly.
+_NOT_FAILURES = (pytest.skip.Exception, pytest.xfail.Exception, GeneratorExit)
+
+
+def raise_teardown_errors(original_error: BaseException | None, cleanup_errors: list[BaseException]) -> None:
+    """Decide what leaves emulator_store once both cleanups have run.
+
+    original_error is what the setup or the test raised, if anything. In order:
+    the first abort (KeyboardInterrupt, SystemExit, pytest.exit) wherever it
+    happened; else the test's own failure; else the first cleanup failure;
+    else a failure for the first cleanup that ended in a skip, an xfail or a
+    GeneratorExit. Such a cleanup stopped before finishing, and a teardown has
+    no outcome of its own to report: letting it through would relabel a test
+    that passed, or skipped for its own reason, so it fails, chained from that
+    outcome. A clean teardown leaves original_error to propagate untouched.
+    Everything else rides on the winner as a note, so nothing disappears.
+    original_error is never raised here: it propagates from the except clause
+    with its own traceback.
+    """
+    raised = ([original_error] if original_error is not None else []) + cleanup_errors
+    aborts = [error for error in raised if isinstance(error, _ABORTS)]
+    cleanup_failures = [error for error in cleanup_errors if not isinstance(error, _NOT_FAILURES)]
+    primary: BaseException
+    cause: BaseException | None = None
+    if aborts:
+        primary = aborts[0]
+    elif original_error is not None and not isinstance(original_error, _NOT_FAILURES):
+        primary = original_error
+    elif cleanup_failures:
+        primary = cleanup_failures[0]
+    elif cleanup_errors:
+        cause = cleanup_errors[0]
+        primary = RuntimeError(f"emulator_store teardown did not finish: a cleanup raised {cause!r}")
+    else:
+        return
+    for other in raised:
+        if other is primary or other is cause:
+            continue
+        if other is original_error:
+            primary.add_note(f"emulator_store teardown began while this propagated: {other!r}")
+        else:
+            primary.add_note(f"emulator_store teardown also failed: {other!r}")
+    if cause is not None:
+        raise primary from cause
+    if primary is not original_error:
+        raise primary
 
 
 def close_store_channels(store: Any) -> None:
@@ -247,10 +311,9 @@ def close_store_channels(store: Any) -> None:
     up to 200 ms, returns. The store also sits in a reference cycle (its
     sub-stores hold its bound methods), so a store left open is freed by the
     cyclic garbage collector, in whichever later test triggers a collection,
-    and each watched close then blocks that test's thread. A local run of the
-    CI command closed 314 channels that way: one collection blocked a test
-    for 2.4 s. In CI such a pause spent the native shadow observation tests'
-    real-time deadlines (2 s per RPC, a 4 s flush budget) in runs 47602223497
-    and 47596668816. Closing here pays the same wait outside any test body.
+    and that test's thread then waits for every watched close. A batch of
+    leaked stores stalls it for seconds, enough to spend the real-time
+    deadlines of the native shadow observation tests. Closing here pays the
+    wait outside any test body.
     """
     store._database.spanner_api.transport.close()
