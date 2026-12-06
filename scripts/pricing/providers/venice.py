@@ -28,6 +28,7 @@ MANIFEST_PATH = (
 EXPECTED_MODELS = ["z-ai/glm-5.2"]
 
 UPSTREAM_ID_MAP = {
+    "qwen/qwen4-35b-a3b": "qwen-4-35b-a3b",
     "minimax/minimax-m3.1-flash": "minimax-m3-1-flash",
     "z-ai/glm-5.2": "zai-org-glm-5-2",
     "z-ai/glm-5.1": "zai-org-glm-5-1",
@@ -153,6 +154,12 @@ def fetch() -> ProviderPricingResult:
         if max_output is not None:
             discovered_row["max_output_tokens"] = max_output
         discovered[model_id] = discovered_row
+        if native_id == "qwen-4-35b-a3b":
+            # Existing Venice clients use the hyphenated public spelling.
+            legacy = "qwen/qwen-4-35b-a3b"
+            discovered[legacy] = {**discovered_row, "id": legacy}
+            prices[legacy] = prices[model_id]
+            UPSTREAM_ID_MAP[legacy] = native_id
 
     errors = validate(prices, EXPECTED_MODELS)
     if errors:

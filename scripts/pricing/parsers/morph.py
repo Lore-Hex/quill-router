@@ -17,6 +17,7 @@ from bs4 import BeautifulSoup
 PriceRow: TypeAlias = dict[str, int]
 
 MODEL_IDS = {
+    "morph-qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
     "morph-ergo": "amazon/ergo",
     "morph-v3-fast": "morph/morph-v3-fast",
     "morph-v3-large": "morph/morph-v3-large",
@@ -32,6 +33,8 @@ MODEL_IDS = {
 # Published pricing (USD per 1M tokens) for Morph's current chat catalog.
 # Source: https://www.morphllm.com/pricing (as of the last successful fetch).
 FALLBACK_PRICES: dict[str, tuple[Decimal, Decimal, Decimal | None]] = {
+    # https://www.morphllm.com/api/models/json
+    "qwen/qwen4-35b-a3b": (Decimal("0.06"), Decimal("0.36"), Decimal("0.003")),
     # https://www.morphllm.com/api/models/json (morph-ergo; prompt, completion, cached prompt)
     "amazon/ergo": (Decimal("1.00"), Decimal("3.00"), Decimal("0.03")),
     "z-ai/glm-5.2": (Decimal("1.10"), Decimal("4.10"), None),
