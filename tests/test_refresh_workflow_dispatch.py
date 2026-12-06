@@ -1969,6 +1969,61 @@ def test_the_publication_steps_clock_reads_elapsed_uptime_never_below_zero(
     assert ("could not read the uptime clock" in result.stderr) is (uptime is None or uptime == "unreadable\n")
 
 
+def limit_checks() -> str:
+    """The publication step's clock functions, its deadlines, its time-left
+    functions, and each inline deadline check as a function of its own."""
+    script = job_scripts()["Commit, verify, and push if changed"]
+    deadlines = re.findall(r"^(?:ROUND_START|CI_WAIT|PUBLISH)_DEADLINE=.*$", script, re.M)
+    assert len(deadlines) == 3
+    start = script.index("ci_time_left() {")
+    functions = script[start:script.index("\n}\n", script.index("publish_time_left() {")) + 3]
+
+    def condition(*markers: str) -> str:
+        lines = [line.strip() for line in script.splitlines()
+                 if line.strip().startswith("if ") and all(marker in line for marker in markers)]
+        assert len(lines) == 1, markers
+        return lines[0].removeprefix("if ").removesuffix("; then")
+
+    checks = {
+        "round_start_stops": condition("${round}", "ROUND_START_DEADLINE"),
+        "dispatch_stops": condition('if [ "$(elapsed)"', "CI_WAIT_DEADLINE"),
+        "poll_wait_stops": condition("poll % 4", "CI_WAIT_DEADLINE"),
+    }
+    return "\n".join([uptime_helpers(), *deadlines, functions,
+                      *(f"{name}() {{\n  {test}\n}}" for name, test in checks.items())])
+
+
+@pytest.mark.parametrize("elapsed, poll", [
+    *((seconds, 1) for limit in (156 * 60, 210 * 60 - 130 - 10 * 60, 210 * 60, 295 * 60)
+      for seconds in (limit - 1, limit, limit + 1)),
+    (0, 439), (0, 440), (0, 441), (0, 479), (0, 480),
+])
+def test_each_time_limit_holds_until_its_second_and_ends_at_it(tmp_path: Path, elapsed: int, poll: int) -> None:
+    # Each limit, read on the uptime clock, still allows its step one second
+    # before it and stops it exactly at it: a round starts until minute 156,
+    # a reproduction or rerun starts and a ci run is dispatched or waited for
+    # until minute 210 (a rerun only if its request and 10-minute search end
+    # by then, with 40 polls left of the 480), and a publication attempt
+    # starts until minute 295.
+    source = tmp_path / "uptime"
+    source.write_text(f"{100_000 + elapsed}.42 1.00\n")
+    names = ("round_start_stops", "ci_time_left", "rerun_time_left", "publish_time_left", "dispatch_stops",
+             "poll_wait_stops")
+    probe = limit_checks() + "\nround=2; poll=" + str(poll) + "; ci_poll_limit=480; ci_rerun_requested_at=\n" + "".join(
+        f"if {name}; then echo {name}=yes; else echo {name}=no; fi\n" for name in names)
+    result = bash(probe, {"REFRESH_UPTIME_FILE": str(source), "REFRESH_STARTED_UPTIME": "100000"})
+    assert result.returncode == 0, result.stderr
+    expected = {
+        "round_start_stops": elapsed >= 156 * 60,
+        "ci_time_left": elapsed < 210 * 60 and poll < 480,
+        "rerun_time_left": elapsed + 130 + 10 * 60 <= 210 * 60 and poll + 40 <= 480,
+        "publish_time_left": elapsed < 295 * 60,
+        "dispatch_stops": elapsed >= 210 * 60,
+        "poll_wait_stops": poll % 4 == 1 and elapsed >= 210 * 60,
+    }
+    assert result.stdout.split() == [f"{name}={'yes' if expected[name] else 'no'}" for name in names]
+
+
 def test_an_unreadable_uptime_clock_ends_the_wait_as_the_time_limit_does(publication_repo: PublicationRepo) -> None:
     # From the third poll the uptime cannot be read: every limit counts as
     # reached, so the next deadline check ends the wait and cancels the run,

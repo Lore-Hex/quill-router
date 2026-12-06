@@ -2202,18 +2202,9 @@ def spike_on(slug: str) -> Any:
     return spiking
 
 
-def test_a_quarantine_recheck_runs_on_the_tree_the_hold_repair_leaves(
-    refresh_run: dict[str, Any],  # noqa: F811
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # bad_a's fetch failed, so its published routes on acme/shared are held,
-    # and here the hold keeps one of them inexactly (its cached price
-    # changed). The endpoint guard repairs that by keeping acme/shared's
-    # committed row. good_a, also on acme/shared, is on probation: its
-    # recorded tests must run on the tree the repair leaves, the one its
-    # lift is recorded for. They ran before the repair, on the damaged row,
-    # and the lift was recorded for a tree the repair then changed.
-    refresh_run["fetch_failures"].discard("bad_b")
+def keep_bad_a_inexactly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make every hold keep bad_a's published region-b route on acme/shared
+    inexactly (its cached price changed), as only a defect would."""
     keep = refresh._keep_failed_snapshot_routes
 
     def keep_inexactly(merged: dict[str, Any], published: dict[str, Any], failed: dict[str, list[str]],
@@ -2227,6 +2218,26 @@ def test_a_quarantine_recheck_runs_on_the_tree_the_hold_repair_leaves(
         return held
 
     monkeypatch.setattr(refresh, "_keep_failed_snapshot_routes", keep_inexactly)
+
+
+@pytest.mark.parametrize("spike", [None, "good_b"])
+def test_a_quarantine_recheck_runs_on_the_tree_the_hold_repair_leaves(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spike: str | None,
+) -> None:
+    # bad_a's fetch failed, so its published routes on acme/shared are held,
+    # and here the hold keeps one of them inexactly (its cached price
+    # changed). The endpoint guard repairs that by keeping acme/shared's
+    # committed row. good_a, also on acme/shared, is on probation: its
+    # recorded tests must run on the tree the repair leaves, the one its
+    # lift is recorded for. They ran before the repair, on the damaged row,
+    # and the lift was recorded for a tree the repair then changed. With a
+    # spike (good_b), the re-check runs on the tree the spike loop rewrote,
+    # so the repair must follow that rewrite too.
+    refresh_run["fetch_failures"].discard("bad_b")
+    keep_bad_a_inexactly(monkeypatch)
+    if spike:
+        monkeypatch.setattr(refresh, "_spiking_results", spike_on(spike))
     monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
         tmp_path / "quarantine.json", ("good_a", ("tests/x.py::t",), timedelta(hours=1)))))
     record = lift_record(tmp_path, monkeypatch)
@@ -2244,6 +2255,28 @@ def test_a_quarantine_recheck_runs_on_the_tree_the_hold_repair_leaves(
     assert [entry.slug for entry in quarantine.load_state(record)] == ["good_a"]
     rows = json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]
     assert next(row for row in rows if row["id"] == "acme/shared") == committed
+
+
+@pytest.mark.parametrize("spike", [False, True])
+def test_a_provider_put_back_for_a_probe_is_repaired_as_its_hold_would_be(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spike: bool,
+) -> None:
+    # A probe (a diagnosis, or a re-check with others on probation) puts
+    # bad_a back as its hold would leave it (quarantine.restore_providers).
+    # Here that hold keeps bad_a's published region-b route inexactly, and
+    # the endpoint guard repairs it by keeping acme/shared's committed row,
+    # exactly as the refresh's own hold does. Without the repair the probe
+    # ran on a tree no hold leaves.
+    baseline = published_baseline(refresh_run, tmp_path)
+    assert refresh.main([]) == 0
+    committed = next(row for row in refresh_run["published"]["models"] if row["id"] == "acme/shared")
+    keep_bad_a_inexactly(monkeypatch)
+    quarantine.restore_providers(baseline, ["bad_a"], spike=spike)
+    rows = json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]
+    assert next(row for row in rows if row["id"] == "acme/shared") == committed
+    assert not refresh._held_routes_changed(baseline, {"bad_a": ["quarantine probe"]})
+    shutil.rmtree(baseline)
 
 
 @pytest.mark.parametrize("case, slug", [
