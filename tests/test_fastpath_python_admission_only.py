@@ -499,6 +499,12 @@ def _unmarked_chat_keys_gone(mode: str, live_until: dt.date | None, today: dt.da
     return mode != "enforce" or (live_until is not None and live_until < today)
 
 
+def _last_day_can_be(live_until: dt.date | None) -> bool:
+    """Unset, or no earlier than this change's day plus a manager key's life."""
+    earliest = EVERY_CHAT_KEY_MARKED_NO_EARLIER_THAN + dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS)
+    return live_until is None or live_until >= earliest
+
+
 TODAY = dt.date(2027, 2, 1)
 
 
@@ -518,6 +524,21 @@ def test_the_expiry_gate_opens_only_the_day_after_the_last_unmarked_chat_key(
     assert _unmarked_chat_keys_gone(mode, live_until, TODAY) is gone
 
 
+@pytest.mark.parametrize(("live_until", "can_be"), [
+    (None, True),
+    (dt.date(2027, 1, 4), False),
+    (dt.date(2027, 1, 5), True),
+    (dt.date(2027, 1, 6), True),
+])
+def test_the_last_day_is_no_earlier_than_a_manager_keys_life_after_this_change(
+    live_until: dt.date | None, can_be: bool,
+) -> None:
+    """This change was written on 2026-12-06 and a manager's chat key lives
+    30 days, so the last unmarked key can be live until 2027-01-05 at the
+    earliest."""
+    assert _last_day_can_be(live_until) is can_be
+
+
 def test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire() -> None:
     """While rollout.sh sets the soft caps to enforce, every chat key issued
     without python_admission_only must have expired, or the edge could
@@ -525,8 +546,7 @@ def test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire() -> None
     Under off and shadow the edge answers no capped key, and every chat key
     is capped, so Python holds every request on those keys too. The last
     day can be no earlier than this change's day plus a manager key's life."""
-    earliest = EVERY_CHAT_KEY_MARKED_NO_EARLIER_THAN + dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS)
-    assert UNMARKED_CHAT_KEYS_LIVE_UNTIL is None or UNMARKED_CHAT_KEYS_LIVE_UNTIL >= earliest
+    assert _last_day_can_be(UNMARKED_CHAT_KEYS_LIVE_UNTIL)
     mode = _rollout_soft_caps()
     assert mode in {"off", "shadow", "enforce"}
     assert _unmarked_chat_keys_gone(mode, UNMARKED_CHAT_KEYS_LIVE_UNTIL, dt.datetime.now(dt.UTC).date()), (
