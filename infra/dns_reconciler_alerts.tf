@@ -17,13 +17,21 @@
 #   [FAIL] no running enclave instances discovered
 #   [FAIL] trust digest set looks wrong: ...
 #
-# The first leaves the last-good instance addresses in place and, with the
-# balancer setting on, takes the balancer's address out of them. The filter
-# is anchored at the start of the line on purpose: every pass also lists each
-# instance it attested, indented, and an instance that does not attest is
-# listed as `  [FAIL] <region> <address> <name>`. That line is routine (an
-# instance booting during a rollout writes it) and must not page. Any fatal
-# line notifies.
+# The first leaves the last-good canonical record and its mirror in place
+# (withdraw_balancer_below_the_floor there). What that record holds depends
+# on the balancer setting. Under `mixed` the pass first takes the balancer's
+# address out, and the last-good instance addresses stay. Under `only` the
+# record is the balancer's address alone, and the pass leaves it there:
+# nothing attested can take its place. Getting off the balancer below the
+# floor then takes the setting `off` and a hand publish of the instances
+# (docs/runbooks/gateway-balancer.md there, "Below the floor, by hand"); `off`
+# alone publishes nothing while the fleet is below the floor.
+#
+# The filter is anchored at the start of the line on purpose: every pass also
+# lists each instance it attested, indented, and an instance that does not
+# attest is listed as `  [FAIL] <region> <address> <name>`. That line is
+# routine (an instance booting during a rollout writes it) and must not page.
+# Any fatal line notifies.
 #
 # STALLED. Every pass that finishes, whatever it published, hands its lease
 # back with the line
@@ -63,7 +71,11 @@ locals {
   ])
   dns_reconciler_filters = {
     # A regular expression, so that `^` keeps the indented per-instance lines
-    # out. In the filter it reads textPayload=~"^\[FAIL\] ".
+    # out. In the filter it reads textPayload=~"^\[FAIL\] ": one backslash
+    # before each bracket. That escaping was checked against the job's logs
+    # in Cloud Logging, with a positive control: the same form anchored on the
+    # indented line matched real per-instance lines, while a doubled
+    # backslash, or none, matched nothing.
     fatal     = "${local.dns_reconciler_job_filter} AND textPayload=~\"^\\[FAIL\\] \""
     completed = "${local.dns_reconciler_job_filter} AND textPayload:\"reconcile: single-flight released into cooldown \""
   }
@@ -73,7 +85,7 @@ locals {
 resource "google_logging_metric" "dns_reconciler_fatal" {
   project     = local.gcp_project_id
   name        = "dns_reconciler_fatal"
-  description = "A pass of the enclave DNS reconciler stopped on one of its [FAIL] guards and left the last-good records in place. One line a pass."
+  description = "A pass of the enclave DNS reconciler stopped on one of its [FAIL] guards before it reconciled the canonical names. One line a pass."
   filter      = local.dns_reconciler_filters["fatal"]
 
   metric_descriptor {
@@ -130,7 +142,7 @@ resource "google_monitoring_alert_policy" "dns_reconciler_fatal" {
   }
 
   documentation {
-    content   = "A pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) stopped on a `[FAIL]` guard before it reconciled the canonical names. `only N healthy (< MIN_HEALTHY=2)`: fewer than two gateways attested, so the API names keep their last-good instance addresses, and with the balancer setting on its address was taken out of them; look for a failed rollout or an image the trust page does not list. `no running enclave instances discovered`: the instance listing came back empty. `trust digest set looks wrong`: the signed digest list on the trust page is unreadable or malformed. The job's lines before the `[FAIL]` show each instance's result. The metric is `logging.googleapis.com/user/dns_reconciler_fatal`. Steps for the balancer: ${local.dns_reconciler_runbook}. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
+    content   = "A pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) stopped on a `[FAIL]` guard before it reconciled the canonical names. `only N healthy (< MIN_HEALTHY=2)`: fewer than two gateways attested, and the pass left the last-good canonical record and its mirror in place. With the balancer setting `mixed` it first took the balancer's address out of them and the instance addresses stay. With `only` the record is the balancer's address alone and stays: clients are on the balancer with fewer than two attested gateways behind it. To get them off it, set the mode `off` and publish the instance addresses by hand, as ${local.dns_reconciler_runbook} says under \"Below the floor, by hand\"; `off` alone publishes nothing below the floor. Then look for a failed rollout or an image the trust page does not list. `no running enclave instances discovered`: the instance listing came back empty. `trust digest set looks wrong`: the signed digest list on the trust page is unreadable or malformed. The job's lines before the `[FAIL]` show each instance's result. The metric is `logging.googleapis.com/user/dns_reconciler_fatal`. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 
@@ -169,7 +181,7 @@ resource "google_monitoring_alert_policy" "dns_reconciler_stalled" {
   }
 
   documentation {
-    content   = "No pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) has finished for ten minutes, five scheduled passes. Every API name keeps the records the last pass left, the gateway load balancer's address included if it is published, and nothing withdraws a failing balancer or instance. Read the job's executions: no executions at all is its Cloud Scheduler trigger; `reconcile: REFUSED` on every pass is a drain record that keeps changing; `single-flight skip` on every pass is a lease held by an execution that never finished (it expires on its own); a traceback is a bug or a permission. Setting the balancer `off` also needs a finished pass. If the balancer is published and must come out before the job runs again, its address has to be taken out of the records by hand; the setting and what it publishes: ${local.dns_reconciler_runbook}. The metric is `logging.googleapis.com/user/dns_reconciler_pass_completed`. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
+    content   = "No pass of the DNS reconciler (Cloud Run job enclave-dns-reconciler) has finished for ten minutes, five scheduled passes. Every API name keeps the records the last pass left, the gateway load balancer's address included if it is published, and nothing withdraws a failing balancer or instance. Read the job's executions: no executions at all is its Cloud Scheduler trigger; `reconcile: REFUSED` on every pass is a drain record that keeps changing; `single-flight skip` on every pass is a lease held by an execution that never finished (it expires on its own); a traceback is a bug or a permission. Setting the balancer `off` also needs a finished pass. If the balancer is published and must come out before the job runs again, its address has to be taken out of the records by hand: ${local.dns_reconciler_runbook}, \"Below the floor, by hand\", has the commands. The metric is `logging.googleapis.com/user/dns_reconciler_pass_completed`. infra/dns_reconciler_alerts.tf in Lore-Hex/quill-router."
     mime_type = "text/markdown"
   }
 

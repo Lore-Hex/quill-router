@@ -180,6 +180,18 @@ def test_a_fatal_line_notifies_at_once() -> None:
     assert attribute(policy, "notification_channels") == [SECURITY_CHANNEL]
 
 
+def test_the_fatal_page_says_how_to_get_off_the_balancer_below_the_floor() -> None:
+    # Below the floor the pass takes the balancer's address out only from a
+    # record that also holds instances (`mixed`). A record that is the
+    # balancer alone (`only`) stays, and `off` publishes nothing there: the
+    # page has to send whoever reads it to the runbook's hand publish.
+    policy = resource(source(), "google_monitoring_alert_policy", "dns_reconciler_fatal")
+    content = attribute(policy, "content")
+    assert len(content) == 1
+    for phrase in ("`mixed`", "`only`", "`off` alone publishes nothing", '\\"Below the floor, by hand\\"', "${local.dns_reconciler_runbook}"):
+        assert phrase in content[0], phrase
+
+
 def test_ten_minutes_without_a_finished_pass_notifies() -> None:
     policy = resource(source(), "google_monitoring_alert_policy", "dns_reconciler_stalled")
     assert metric_filter(policy) == [
