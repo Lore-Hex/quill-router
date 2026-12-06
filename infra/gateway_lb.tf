@@ -97,10 +97,12 @@
 # SWITCHING IT OFF, AND CHANGING THE GROUPS
 #
 # For clients the switch is the reconciler's setting in quill-cloud-proxy:
-# off publishes the instances' own addresses within one pass and one record
-# lifetime, and it needs nothing from this root
-# (docs/runbooks/gateway-balancer.md there). The balancer stays up either
-# way.
+# while two or more instances attest, off publishes the instances' own
+# addresses within one pass and one record lifetime, and it needs nothing
+# from this root (docs/runbooks/gateway-balancer.md there). Below that
+# floor, from `only` (today's setting), off alone publishes nothing, and the
+# instance addresses go back by a hand publish (that runbook, "Below the
+# floor, by hand"). The balancer stays up either way.
 #
 # To take the balancer itself out of service, remove its backends by hand
 # (above); emptying local.gateway_groups no longer does that. Reverting this
@@ -311,11 +313,13 @@ resource "google_compute_target_tcp_proxy" "gateway" {
   # BEFORE the first gateway release that reads a line serves, so a gateway
   # never takes a caller's own first bytes for the balancer's. A gateway from
   # before that release reads the line as a bad TLS record and closes, which
-  # only this unpublished path sees. Never back to NONE while a release that
-  # reads lines serves: a caller could then name any address. That release
-  # brings a deploy check with it (Lore-Hex/quill-cloud-proxy#977): before it
-  # rolls, it reads this project's live target TCP proxies and refuses unless
-  # each one that has backends is set to PROXY_V1.
+  # only this path saw while it was unpublished; the tooling now keeps such
+  # an image out of the balancer (THE ADDRESS IS PUBLIC, at the top of this
+  # file). Never back to NONE while a release that reads lines serves: a
+  # caller could then name any address. That release brings a deploy check
+  # with it (Lore-Hex/quill-cloud-proxy#977): before it rolls, it reads this
+  # project's live target TCP proxies and refuses unless each one that has
+  # backends is set to PROXY_V1.
   proxy_header = "PROXY_V1"
 }
 

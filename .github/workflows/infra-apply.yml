@@ -126,8 +126,18 @@ jobs:
             # of the deploy journal is as close to the apply as it can be.
             terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)
           }
+          # The apply's status and tee's, each on its own: the pipeline's
+          # status alone cannot tell a failed apply from a failed tee, and a
+          # failed tee leaves the log short, perhaps of the very error that
+          # rules a retry out.
+          codes=(0 0)
           guard_plan
-          if ! terraform -chdir=src/infra apply tfplan 2>&1 | tee "$RUNNER_TEMP/terraform-apply.log"; then
+          terraform -chdir=src/infra apply tfplan 2>&1 | tee "$RUNNER_TEMP/terraform-apply.log" || codes=("${PIPESTATUS[@]}")
+          if (( codes[1] != 0 )); then
+            echo "The apply's output was not kept whole (tee exited ${codes[1]}, the apply ${codes[0]}): no retry." >&2
+            exit 1
+          fi
+          if (( codes[0] != 0 )); then
             # An alert policy over a log-based metric created in the same
             # apply is refused with a 404 until the metric reaches Cloud
             # Monitoring, up to ten minutes later (the apply of #3203). On

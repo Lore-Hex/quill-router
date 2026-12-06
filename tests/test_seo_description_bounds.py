@@ -1269,7 +1269,15 @@ def test_comparison_snippets_protect_names_with_irregular_whitespace() -> None:
 
 
 # Two live catalog names end in a space (src/trusted_router/data/openrouter_snapshot.json).
-TRAILING_SPACE_NAMES = ("ByteDance: UI-TARS 7B ", "Google: Gemma 4 26B A4B ", "Qvx 70B\t", "Qvx\u00a070B\u00a0")
+# The two long ones reach the wordings that put a name right before ":" or ".",
+# which shorter names never do: 85 characters, collapsed, is the BytePlus
+# snippet's "pricing for {model}: ...", 99 is its "pricing for {model}.", and
+# both are the performance snippet's "uptime for {name}.".
+COLON_NAME = "Qvx Model " * 8 + "7000B "
+PERIOD_NAME = "Qvx Model " * 9 + "Super 70B "
+TRAILING_SPACE_NAMES = (
+    "ByteDance: UI-TARS 7B ", "Google: Gemma 4 26B A4B ", "Qvx 70B\t", "Qvx\u00a070B\u00a0", COLON_NAME, PERIOD_NAME,
+)
 
 
 def test_irregular_whitespace_leaves_no_space_before_punctuation() -> None:
@@ -1319,6 +1327,17 @@ def test_irregular_whitespace_leaves_no_space_before_punctuation() -> None:
         assert dashboard._model_detail_description(name).startswith(
             f"Compare every TrustedRouter route for {name.strip()}, including"
         )
+    # And the long names reached the wordings that end a name with ":" or ".".
+    colon, period = COLON_NAME.strip(), PERIOD_NAME.strip()
+    assert (len(colon), len(period)) == (85, 99)
+    assert dashboard._provider_description("BytePlus ModelArk", {**row, "name": COLON_NAME}) == (
+        f"BytePlus ModelArk pricing for {colon}: $1.477/1M input, $4.642/1M output."
+    )
+    assert dashboard._provider_description("BytePlus ModelArk", {**row, "name": PERIOD_NAME}) == (
+        f"BytePlus ModelArk pricing for {period}."
+    )
+    for name in (colon, period):
+        assert dashboard._provider_performance_description(f"{name} ") == f"Review measured TTFT and uptime for {name}."
 
 
 def test_comparison_snippet_keeps_a_double_spaced_name_whole_against_a_long_name() -> None:

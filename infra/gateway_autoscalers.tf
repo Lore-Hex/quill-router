@@ -95,8 +95,9 @@ resource "google_compute_region_autoscaler" "gateway" {
       target = 0.6
     }
 
-    # For scale-in, when the tooling sets ON: at most one VM removed in any
-    # ten minutes. Inert while the mode is ONLY_SCALE_OUT or OFF.
+    # For scale-in, once something sets ON (nothing does yet: see above): at
+    # most one VM removed in any ten minutes. Inert while the mode is
+    # ONLY_SCALE_OUT or OFF.
     scale_in_control {
       max_scaled_in_replicas {
         fixed = 1
@@ -107,8 +108,9 @@ resource "google_compute_region_autoscaler" "gateway" {
 
   lifecycle {
     # The mode, and nothing else. Without it an apply during a roll would
-    # undo the tooling's suspend, and an apply under `only` would turn
-    # scale-in off. A list, so its one element's field can be named.
+    # undo the tooling's suspend, and once scale-in is turned on (ON, after
+    # the balancer's draining is raised) an apply would turn it off again. A
+    # list, so its one element's field can be named.
     ignore_changes = [autoscaling_policy[0].mode]
   }
 }

@@ -7,9 +7,10 @@ that failure from every other; the workflow's apply step then waits, plans
 again, runs every guard on the new plan and applies once more.
 
 The classifier is run on outputs shaped like Terraform's, with colour and
-without. The apply step is run verbatim, with a fake terraform, a fake sleep
-and a fake python3 that records each guard and the plan it read (the
-classifier itself runs for real).
+without, whole and cut short. The apply step is run verbatim, with a fake
+terraform, a fake sleep and a fake python3 that records each guard and the
+plan it read (the classifier itself runs for real), and once with a tee that
+fails partway.
 """
 
 from __future__ import annotations
@@ -43,9 +44,15 @@ def created(metric: str, address: str | None = None) -> str:
     )
 
 
-def not_found(metric: str, verb: str = "creating", metric_type: str | None = None) -> str:
+# The provider's wording (terraform-provider-google 7.46.1): "Error creating
+# AlertPolicy: %s", and "Error updating AlertPolicy %q: %s" with the policy's id.
+CREATING = "Error creating AlertPolicy"
+UPDATING = 'Error updating AlertPolicy "projects/example/alertPolicies/1"'
+
+
+def not_found(metric: str, operation: str = CREATING, metric_type: str | None = None) -> str:
     return (
-        f"Error {verb} AlertPolicy: googleapi: Error 404: Cannot find metric(s) that match type = "
+        f"{operation}: googleapi: Error 404: Cannot find metric(s) that match type = "
         f'"{metric_type or "logging.googleapis.com/user/" + metric}". If a metric was created recently, it could'
         " take up to 10 minutes to become available. Please try again soon."
     )
@@ -65,6 +72,20 @@ def diagnostic(summary: str, *, severity: str = "Error", colour: bool = True) ->
         f"{bar}\x1b[0m\x1b[0m  on example.tf line 1, in resource \"google_monitoring_alert_policy\" \"example\":\n"
         f"{end}\x1b[0m\x1b[0m\n"
     )
+
+
+def bare_heading(*, colour: bool = True) -> str:
+    """A diagnostic whose heading is "Error:" and nothing more, not even a space."""
+    if not colour:
+        return "\nError:\n\n"
+    return f"\x1b[31m╷\x1b[0m\x1b[0m\n{RED_BAR}\x1b[0m\x1b[1m\x1b[31mError:\x1b[0m\n\x1b[31m╵\x1b[0m\x1b[0m\n"
+
+
+def without_line(output: str, marker: str) -> str:
+    """The output less the one line holding `marker`: a box missing its top or bottom."""
+    lines = output.splitlines(keepends=True)
+    [index] = [number for number, line in enumerate(lines) if marker in line]
+    return "".join(lines[:index] + lines[index + 1 :])
 
 
 CHECK_WARNING = diagnostic("Check block assertion failed", severity="Warning")
@@ -90,8 +111,11 @@ def classify(output: str) -> subprocess.CompletedProcess[str]:
 @pytest.mark.parametrize("output", [
     pytest.param(APPLY_3203, id="the-apply-of-3203"),
     pytest.param(created("m") + diagnostic(not_found("m"), colour=False), id="no-color"),
-    pytest.param(created("m") + diagnostic(not_found("m", verb="updating")), id="a-policy-updated-onto-a-new-metric"),
+    pytest.param(created("m") + diagnostic(not_found("m", UPDATING)), id="a-policy-updated-onto-a-new-metric"),
     pytest.param(created("m", address='fleet["m"]') + diagnostic(not_found("m")), id="a-metric-of-a-for-each"),
+    # A metric name may hold "/"; the 404 names it whole.
+    pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("nginx/requests")),
+                 id="a-metric-whose-name-holds-a-slash"),
 ])
 def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
     result = classify(output)
@@ -111,6 +135,26 @@ def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
                  id="not-a-log-based-metric"),
     pytest.param(created("m") + diagnostic(not_found("m").replace("Error 404", "Error 400")), id="not-a-404"),
     pytest.param(created("m") + diagnostic("Error creating Metric: " + not_found("m")), id="not-an-alert-policy"),
+    pytest.param(created("m") + diagnostic(not_found("m") + " Quota exceeded."), id="the-404-and-more-after-it"),
+    # Distinct metrics that share a suffix are distinct.
+    pytest.param(created("nginx/requests", address="nginx_requests") + diagnostic(not_found("requests")),
+                 id="a-404-for-requests-after-creating-nginx-requests"),
+    pytest.param(created("requests") + diagnostic(not_found("nginx/requests")),
+                 id="a-404-for-nginx-requests-after-creating-requests"),
+    # A heading with no summary at all is an error too, boxed or not.
+    pytest.param(APPLY_3203 + bare_heading(), id="a-bare-boxed-error-beside-the-404s"),
+    pytest.param(created("m") + diagnostic(not_found("m"), colour=False) + bare_heading(colour=False),
+                 id="a-bare-error-beside-the-404-without-colour"),
+    # Output cut short: what is missing may be the error that rules a retry out.
+    pytest.param(APPLY_3203 + f"\x1b[31m╷\x1b[0m\x1b[0m\n{RED_BAR}\x1b[0m\x1b[1m\x1b[31mError:",
+                 id="cut-off-in-a-second-error-heading"),
+    pytest.param(without_line(created("m") + diagnostic(not_found("m")), "╵"), id="the-404s-box-never-closed"),
+    pytest.param(created("m") + "\nError: " + not_found("m")[:-30], id="cut-off-inside-the-404-without-colour"),
+    pytest.param(without_line(created("m") + diagnostic(not_found("m")), "╷"), id="the-404s-box-never-opened"),
+    pytest.param(created("m") + diagnostic(not_found("m")) + "\x1b[31m╵\x1b[0m\x1b[0m\n", id="a-box-closed-twice"),
+    pytest.param(created("m") + "\x1b[31m╷\x1b[0m\x1b[0m\n" + diagnostic(not_found("m")), id="a-box-opened-twice"),
+    pytest.param(created("m") + diagnostic(not_found("m")) + RED_BAR + "\x1b[0m  on example.tf line 2:\n",
+                 id="a-box-side-outside-any-box"),
 ])
 def test_anything_else_is_not_retried(output: str) -> None:
     result = classify(output)
@@ -177,6 +221,19 @@ if os.environ.get("FAKE_REFUSE") == "%s@%d" % (guard, plan):
     sys.exit(1)
 """
 
+# Passes everything on, as tee does, but keeps only the first FAKE_TEE_KEEPS
+# bytes in the file and then fails, as on a full disk.
+FAKE_TEE = r"""
+import os, sys
+
+data = sys.stdin.buffer.read()
+sys.stdout.buffer.write(data)
+with open(sys.argv[1], "wb") as log:
+    log.write(data[: int(os.environ["FAKE_TEE_KEEPS"])])
+sys.stderr.write("tee: write error: No space left on device\n")
+sys.exit(1)
+"""
+
 FAKE_SLEEP = r"""
 import json, os, sys
 from pathlib import Path
@@ -196,6 +253,7 @@ def apply_step() -> dict[str, object]:
 
 def run_apply_step(
     tmp_path: Path, applies: list[tuple[str, str, int]], *, refuse: str = "", only_flags: bool = False,
+    tee_keeps: int | None = None,
 ) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
     bash = shutil.which("bash")
     assert bash, "the apply step runs in bash"
@@ -206,7 +264,10 @@ def run_apply_step(
         directory.mkdir()
     # The job checks the repository out at src/; the classifier runs from it.
     (tmp_path / "src").symlink_to(ROOT, target_is_directory=True)
-    for name, source in (("terraform", FAKE_TERRAFORM), ("python3", FAKE_PYTHON), ("sleep", FAKE_SLEEP)):
+    fakes = [("terraform", FAKE_TERRAFORM), ("python3", FAKE_PYTHON), ("sleep", FAKE_SLEEP)]
+    if tee_keeps is not None:
+        fakes.append(("tee", FAKE_TEE))
+    for name, source in fakes:
         (tmp_path / f"fake_{name}.py").write_text(source, encoding="utf-8")
         wrapper = bin_dir / name
         wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tmp_path / f"fake_{name}.py"}" "$@"\n')
@@ -224,6 +285,7 @@ def run_apply_step(
             "FAKE_STATE": str(state),
             "FAKE_APPLIES": json.dumps([{"stdout": out, "stderr": err, "code": code} for out, err, code in applies]),
             "FAKE_REFUSE": refuse,
+            "FAKE_TEE_KEEPS": str(tee_keeps),
             "WEBFONTS_ONLY": flag,
             "NYTE_404_ONLY": flag,
             "GH_TOKEN": "unused",
@@ -284,6 +346,22 @@ def test_any_other_failure_fails_at_once(tmp_path: Path, apply: tuple[str, str, 
     assert result.returncode != 0
     assert calls == [*guards(0), ["apply", 0], ["classify"]]
     assert "no retry" in result.stderr
+
+
+@pytest.mark.parametrize("apply", [
+    # The 404s reach the file and the error after them does not: classified,
+    # the short log would pass.
+    pytest.param((METRIC_404[0], METRIC_404[1] + OTHER_ERROR, 1), id="a-mixed-failure-kept-only-up-to-its-404s"),
+    pytest.param(APPLIED, id="an-apply-that-succeeded"),
+])
+def test_a_failed_tee_fails_the_step_without_a_retry(tmp_path: Path, apply: tuple[str, str, int]) -> None:
+    keeps = len((METRIC_404[0] + METRIC_404[1]).encode())
+    result, calls = run_apply_step(tmp_path, [apply, APPLIED], tee_keeps=keeps)
+    assert result.returncode != 0
+    assert calls == [*guards(0), ["apply", 0]]
+    assert "not kept whole" in result.stderr and "no retry" in result.stderr
+    # The whole output still reaches the job's log.
+    assert apply[0] + apply[1] in result.stdout
 
 
 @pytest.mark.parametrize("guard", [DELETION_GUARD, AUTOSCALER_GUARD])

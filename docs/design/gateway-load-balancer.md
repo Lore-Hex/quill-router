@@ -23,8 +23,10 @@ The dark test listeners per region were removed on 2026-12-06: a second
 backend service over a region's group made every drain fail (step 3, "Not
 verified").
 Four of the items step 3 left unverified were done in production on
-2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
-2026-12-05; two are open (step 3, "Not verified").
+2026-12-04, one, the stale fingerprint, on a throwaway backend service on
+2026-12-05, and one, the reconciler account's reads of the backend service
+and `get-health`, has been seen on every pass that published the balancer's
+address since `mixed`; one is open (step 3, "Not verified").
 
 ## Why
 
@@ -165,9 +167,11 @@ before step 2 and, for the second, step 3. Between items 1 and 2 of step 2
 the path serves no one at all, by design: see there.
 
 **Switching it off.** For clients the switch is the reconciler's setting
-(step 3): `off` publishes the VMs' own addresses within one pass and one
-record lifetime, and needs nothing from this repository. The balancer stays up
-either way.
+(step 3): while two or more VMs attest, `off` publishes the VMs' own
+addresses within one pass and one record lifetime, and needs nothing from
+this repository. Below that floor, from `only`, `off` alone publishes
+nothing, and the VM addresses go back by a hand publish (step 4). The
+balancer stays up either way.
 
 Emptying `local.gateway_groups` in `infra/gateway_lb.tf` used to detach every
 backend. From step 3 it does nothing to what is live: Terraform ignores the
@@ -531,9 +535,11 @@ are untouched. Step 5 has the analysis.
 
 Nothing in step 3 was run against production when it was built. Step 4
 needs each of these measured or seen. Four were done on 2026-12-04, with the
-setting `off`, and the stale fingerprint on 2026-12-05; one finding was added
-from production on 2026-12-06 (a drain refused while a second backend service
-named the group, the last item); two are open.
+setting `off`, and the stale fingerprint on 2026-12-05; the reconciler
+account's reads have been seen on every pass that published the balancer's
+address since `mixed` went live on 2026-12-05; one finding was added from
+production on 2026-12-06 (a drain refused while a second backend service
+named the group, the last item); one is open, the certificate renewal.
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's
@@ -581,8 +587,13 @@ named the group, the last item); two are open.
   It is still owed as an observation: a renewal watched while a name
   resolves to the balancer, as the canonical names have since `mixed`
   (2026-12-05), and alone under `only` since 2026-12-06.
-- Open: that `get-health` and the backend service read the way the
-  reconciler's account sees them in production.
+- **Seen: `get-health` and the backend service read the way the
+  reconciler's account sees them in production.** Every pass with the
+  setting on reads both with that account, and publishes the balancer's
+  address only if both check out ("What a pass checks before it publishes
+  the balancer's address", items 2 to 4). Passes have published it since
+  `mixed` went live on 2026-12-05, and alone under `only` since 2026-12-06,
+  so both reads have passed in production since.
 - **Seen: a capacity update with a stale fingerprint fails, and so does
   Terraform's.** Tested on 2026-12-05 on a throwaway backend service in the
   same project, shaped like this one (global, EXTERNAL_MANAGED, TCP,
@@ -720,12 +731,13 @@ Before `mixed`, also:
   items were done on 2026-12-04: the settle time (by hand, on one backend,
   sampling handshakes with that region's own server name), the capacity
   readback, attestation for every derived name, and the page; the stale
-  fingerprint on 2026-12-05. Open: `get-health` and the backend service as
-  the reconciler's account reads them. The renewal can only be watched once a
-  name resolves to the balancer, so it was owed from `mixed` on, and still
-  is (below). The standing
-  probe has reported no finding since 2026-12-02, in the one to three runs
-  a day that GitHub actually makes of the five-minute schedule.
+  fingerprint on 2026-12-05. `get-health` and the backend service as the
+  reconciler's account reads them were seen once the setting was on: every
+  pass that has published the balancer's address since `mixed` read both
+  first. The renewal can only be watched once a name resolves to the
+  balancer, so it was owed from `mixed` on, and still is (below). The
+  standing probe has reported no finding since 2026-12-02, in the one to
+  three runs a day that GitHub actually makes of the five-minute schedule.
 - Done: the decision on connection logs. The backend service keeps none
   ("Costs and limits").
 - **The backup domains below the floor.** The Route 53 copy runs after a pass
