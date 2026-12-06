@@ -106,10 +106,7 @@
 # Before a gateway group is deleted or renamed, remove its backend by hand,
 # take it out of local.gateway_groups and apply: GCP refuses to delete a
 # group a backend service names, and the lookup below fails every plan of
-# this root for a group that is gone. The group's dark test listener
-# (gateway_lb_regional_test.tf) names it too, and the map edit plans that
-# listener's deletion, which the plan guard refuses: that apply is an
-# operator's.
+# this root for a group that is gone.
 
 locals {
   gateway_tls_port      = 443
