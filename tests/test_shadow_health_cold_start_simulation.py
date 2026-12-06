@@ -32,6 +32,7 @@ from tests.shadow_health_cold_start_simulation import (
     Database,
     Reader,
     modules,
+    on_virtual_clock,
     run_workers,
     simulate_lifecycle,
 )
@@ -168,7 +169,7 @@ def test_pre_boundary_server_claim_rolls_back_before_owner_validation():
     storage, publisher = modules()
     clock = Clock()
     clock.now = START*2.-.005
-    publisher.sleep = clock.sleep
+    on_virtual_clock(clock, storage, publisher, wall=lambda: clock.now+.005)
     db = Database(clock, storage)
     store = storage.ObservationStore(db, clock=lambda: clock.now, wall=lambda: clock.now+.005)
     job = publisher.lifecycle.PublisherJob(START, 1, clock.now, clock.now+.25)
@@ -219,6 +220,16 @@ def test_injected_observation_ordering_fault(caplog, warm):
     assert result["max_published_cycle_ms"] <= 500
 
 
+def test_claim_to_observation_bound_passes_a_late_owner():
+    """Owners that tick 100 ms late observe 100 ms later, with the same claim to
+    observation interval, so the bound each virtual run asserts passes them."""
+    prompt = simulate_lifecycle(n=2, slots=70, fixed_rpc_costs=True)
+    late = simulate_lifecycle(n=2, slots=70, fixed_rpc_costs=True, tick_offset_seconds=.1)
+    assert late["max_published_claim_to_observation_ms"] == pytest.approx(
+        prompt["max_published_claim_to_observation_ms"], abs=.001)
+    assert late["max_published_observation_ms"] == pytest.approx(prompt["max_published_observation_ms"]+100)
+
+
 # A real-thread attempt that the host stalled is discarded, never asserted on.
 # Two harness-only probes, an event-loop task and an OS thread, sleep
 # STALL_PROBE_SECONDS at a time (the owners' own loop cadence) and record how
@@ -246,16 +257,6 @@ STALL_ATTEMPTS = 3
 STALL_PROBE_SECONDS = .01
 STALL_LATE_SECONDS = .01
 STALL_BUDGET_SECONDS = .03
-
-# A test-only latency guard on the winner's observe path, from its admitted
-# cycle start (the trace's claim_start_us) to its observation; the product's
-# 250 ms bound from the slot boundary stays as it is. The fake serves that path
-# in about 85 ms (at most 94 ms under heavy load), and this bound leaves room for
-# a host stall within the probe's 30 ms budget on top. The 250 ms bound alone
-# would let some 150 ms of added latency pass; this one catches about 45 ms or
-# more. Measured from the owner's own start, it does not fail a correct owner
-# that a loaded host starts late. It is not a production contract.
-OBSERVE_PATH_WITHIN_SECONDS = .13
 
 
 class HostStallWarning(UserWarning):
@@ -698,9 +699,6 @@ def check_real_threads_asyncio_owner(run):
     assert len(db.worker_threads) >= 2 and threading.get_ident() not in db.worker_threads
     published = [t for t in traces if t["outcome"] == "published"]
     assert len(published) == len({t["slot"] for t in published}) > 0
-    slow = [(t["boot"], (t["observed_at_ns"]-t["claim_start_us"]*1000)/1e6) for t in published
-            if t["observed_at_ns"]-t["claim_start_us"]*1000 > round(OBSERVE_PATH_WITHIN_SECONDS*1e9)]
-    assert not slow, f"observe paths over {OBSERVE_PATH_WITHIN_SECONDS}s from the admitted start (ms): {slow}"
     assert db.claim_commits > 0
     assert any(t["outcome"] == "lost_claim" for t in traces)
     assert len(diagnostics) >= len(releases)

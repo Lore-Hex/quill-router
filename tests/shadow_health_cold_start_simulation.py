@@ -29,6 +29,7 @@ import random
 import sys
 import tempfile
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
@@ -141,6 +142,51 @@ class Clock:
                     self.condition.notify_all()
                     self.condition.wait_for(lambda: self.active is None)
             assert self.finished == self.ready
+
+
+class VirtualTime:
+    """The ``time`` module as the loaded product copies see it on the virtual clock.
+
+    ``sleep`` takes virtual time and ``monotonic`` and ``time`` read it, so a
+    blocking delay in the product path, even a real ``time.sleep``, shows on the
+    virtual clock instead of passing unseen in wall time. Anything else is the
+    real module's.
+    """
+
+    def __init__(self, clock, *, sleep=None, wall=None):
+        self.sleep = sleep or clock.sleep
+        self.monotonic = lambda: clock.now
+        self.time = wall or (lambda: clock.now)
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
+    """Point the copies' ``sleep`` and ``time`` names at the virtual clock."""
+    virtual = VirtualTime(clock, sleep=sleep, wall=wall)
+    for module in (storage, publisher, publisher.lifecycle):
+        module.sleep, module.time = virtual.sleep, virtual
+
+
+# The longest a published owner may take, with fixed RPC costs, from its claim
+# read (the trace's claim_at_ns) to its observation on the virtual clock: the
+# interval the product records as publication_elapsed_us. There the claim
+# transaction (a read and a commit) takes exactly 53 ms, so this catches a
+# blocking delay of about 50 ms or more between the claim and the observation,
+# far inside the 250 ms the product allows from the boundary. It starts after
+# any follower stagger and runs on the virtual clock, so neither a late or
+# staggered owner nor a loaded host can fail it. Seeded, production-calibrated
+# costs reach about 200 ms (a slow commit plus lock waits), so those runs only
+# report their longest interval.
+CLAIM_TO_OBSERVATION_MS = 100
+
+
+def max_claim_to_observation_ms(traces, *, bounded):
+    """The longest published claim-to-observation interval; within CLAIM_TO_OBSERVATION_MS if ``bounded``."""
+    gaps = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in traces if t["outcome"] == "published")
+    assert not bounded or not gaps or gaps[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {gaps[-5:]}"
+    return gaps[-1] if gaps else None
 
 
 class Lock:
@@ -425,7 +471,7 @@ def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
              publish_commit_seconds=.033):
     storage, publisher = modules()
     clock = Clock()
-    publisher.sleep = clock.sleep
+    on_virtual_clock(clock, storage, publisher)
     db = Database(clock, storage, publish_commit_seconds=publish_commit_seconds)
     boots = [f"boot-{i}" for i in range(n)]
     incumbent = boots[0] if warm else None
@@ -512,7 +558,8 @@ def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
         unknowns=unknowns, attempts=attempts, unknown_ratio=unknowns/max(1, attempts),
         first_published_slot_offset=first,
         first_incumbent_ms=None if first is None else first*2000+first_ack/1000,
-        max_published_observation_ms=max_observed/1000, aborts=db.aborts)
+        max_published_observation_ms=max_observed/1000, aborts=db.aborts,
+        max_published_claim_to_observation_ms=max_claim_to_observation_ms(traces, bounded=not db.distributed))
 
 
 def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
@@ -568,7 +615,9 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
     offsets = tuple(value/1000 for value in (clock_offsets_ms or (0,)*n))
     assert len(offsets) == n
     clock.now = START*2. + min(offsets)
-    publisher.sleep = clock.sleep
+    # A worker's wall is its own boot's; owner callbacks see the server clock.
+    on_virtual_clock(clock, storage, publisher, wall=lambda: clock.now-(
+        offsets[clock.local.index] if hasattr(clock.local, "index") else 0))
     db = Database(clock, storage, distributed=not fixed_rpc_costs, injected_ordering_fault=injected_ordering_fault,
                   microsecond_reads=microsecond_reads, bound_wait_probability=bound_wait_probability)
     db.unknown_claim_slot = START + unknown_claim_at if unknown_claim_at is not None else None
@@ -816,6 +865,7 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
         max_published_observation_ms=max(((t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6
             for t in published), default=None),
         max_published_cycle_ms=max((t["cycle_us"]/1000 for t in published), default=None),
+        max_published_claim_to_observation_ms=max_claim_to_observation_ms(traces, bounded=not db.distributed),
         empty_claim_commits=sum(tx.final_rpc == "empty_commit" for tx in claim_txs),
         rollback_claims=sum(tx.final_rpc == "rollback" for tx in claim_txs),
         early_claim_reads=sum(tx.claim_at_ns is not None and tx.claim_at_ns < tx.slot*2_000_000_000
