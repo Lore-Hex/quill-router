@@ -324,8 +324,8 @@ def test_last_confidential_route_after_other_scheduled_cutovers(setup_notice, mo
     assert "near-ai (Credits)" in earlier_impact
     assert "last confidential" not in earlier_impact
     impact = notices.retirement_impact(later, MODEL, now=NOW)
-    assert 'last confidential (provider.min_privacy="confidential") route' in impact
-    assert 'Requests requiring confidential (provider.min_privacy="confidential") will fail' in impact
+    assert 'last Verified (provider.min_privacy="verified") route' in impact
+    assert 'Requests requiring Verified (provider.min_privacy="verified") will fail' in impact
     assert "will not lower their privacy requirement" in impact
     assert "deepseek (Credits)" in impact
     assert "tinfoil (Credits)" not in impact
