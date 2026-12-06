@@ -3017,6 +3017,16 @@ def _comparison_model_name(model: Model) -> str:
     return f"{publisher} {name}"
 
 
+def _comparison_subject_name(model: Model) -> str:
+    """The name a comparison summary sentence opens with.
+
+    Runs of whitespace (double spaces, tabs, non-breaking spaces) and spaces
+    at either end collapse the way the search snippet collapses its text, so
+    the snippet finds the name in the summary exactly.
+    """
+    return " ".join(_comparison_model_name(model).split())
+
+
 def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
     if (left.id, right.id) not in _FEATURED_COMPARISON_PAIRS:
         return _hero_model_name(left), _hero_model_name(right)
@@ -3086,19 +3096,21 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
         # without its "(1,048,576 vs 262,144 tokens)" detail, or down to its
         # first advantage, before any cut. Both edits look only past the model
         # name the sentence opens with, so a name such as "Kimi-K3.1-Pro (US)"
-        # or "Qvx has Eyes and Ears" is never edited.
-        subject = next(
-            (
-                name
-                for name in sorted({_comparison_model_name(left), _comparison_model_name(right)}, key=len, reverse=True)
-                if first_sentence.startswith(f"{name} has ")
-            ),
-            "",
+        # or "Qvx has Eyes and Ears" is never edited. The summary writes each
+        # name as `_comparison_subject_name` gives it, whitespace already
+        # collapsed as above, so the match is exact. A sentence that opens with
+        # neither name (a note such as "Each model is served by one provider.")
+        # is left as it is.
+        subjects = sorted(
+            {_comparison_subject_name(left), _comparison_subject_name(right)} - {""}, key=len, reverse=True,
         )
-        claims = first_sentence.removeprefix(subject)
-        compact_claims = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", claims)
-        compact = f"{subject}{compact_claims}"
-        first_claim = subject + re.sub(r"^(.*? has .+?)(?:, | and ).*$", r"\1.", compact_claims)
+        subject = next((name for name in subjects if first_sentence.startswith(f"{name} has ")), None)
+        if subject is None:
+            compact = first_claim = first_sentence
+        else:
+            claims = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", first_sentence.removeprefix(subject))
+            compact = f"{subject}{claims}"
+            first_claim = subject + re.sub(r"^( has .+?)(?:, | and ).*$", r"\1.", claims)
         naming_both = (
             f"{lead} {named} on TrustedRouter.",
             f"{first_sentence} {named} on TrustedRouter.",
@@ -8249,7 +8261,7 @@ def _comparison_summary_sentences(
         notes.append(f"Each model is served by {_count_word(left_routes)} providers, so requests can fall back.")
     if left.context_length and right.context_length:
         if left.context_length == right.context_length:
-            notes.append(f"Both have a {left.context_length:,}-token context window.")
+            notes.append(f"Both models have a {left.context_length:,}-token context window.")
         else:
             larger, smaller = sorted((left.context_length, right.context_length), reverse=True)
             advantages[0 if left.context_length == larger else 1].append(
@@ -8266,7 +8278,7 @@ def _comparison_summary_sentences(
     for model, metrics in zip((left, right), advantages, strict=True):
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
-            sentences.append(f"{_comparison_model_name(model)} has {joined}.")
+            sentences.append(f"{_comparison_subject_name(model)} has {joined}.")
     return (*sentences, *notes)
 
 

@@ -51,6 +51,8 @@ def test_summary_reports_ties_and_ignores_missing_evidence() -> None:
     assert "Alpha has" not in tie and "Beta has" not in tie
     assert "Both models cost the same" in tie and "same median time to first token" in tie
     assert "Each model is served by two providers, so requests can fall back" in tie
+    # Every tie note names its noun, so it reads alone in a snippet.
+    assert "Both models have a 200,000-token context window." in tie
 
     # No price, no context and no timing for Alpha: none of those can make Beta a winner.
     missing = _summary(_model("test/alpha", "Alpha", 0), BETA, left_total=0, left_routes=0, right_measured=200)
