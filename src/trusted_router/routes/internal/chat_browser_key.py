@@ -41,9 +41,17 @@ The rule, by role in the selected workspace:
     their own limits until they expire, at most 30 days after issue.
     Two kinds of indexed key are not strict: a member's key issued before
     member keys were (it expires 24 hours after issue), and an owner's or
-    admin's key kept after a demotion. The member's next reissue can miss
-    requests the edge answered on one of them that are still in flight; it
-    also freezes the key, so that happens once per key.
+    admin's key if its user is made a member. No route makes an owner or
+    admin a member today (a transfer of ownership leaves the old owner an
+    admin; test_no_production_path_makes_an_owner_or_admin_a_member pins
+    it). Under soft caps the edge may answer requests on such a key, and the
+    member's next reissue reads none of those still in flight; it also
+    freezes the key, so that happens once per key.
+    An owner or admin can clear a member key's limits in the console. A
+    strict key with no limit can never gain one
+    (storage_key_patch.StrictKeyFirstLimit), so a freeze disables such a key
+    alone, and until it expires it counts as the whole allowance: the member
+    is refused a new chat key until then.
 
 Every chat key is indexed under its user and workspace, so issuance reads
 only that user's chat keys, never the rest of the workspace. For everyone,
@@ -81,6 +89,7 @@ from trusted_router.request_limits import fingerprint_subject, rate_limit_header
 from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.routes.console.social_rewards import _same_origin
 from trusted_router.storage import STORE, ApiKey
+from trusted_router.storage_key_patch import StrictKeyFirstLimit
 from trusted_router.storage_models import ApiKeyUsageSnapshot
 
 log = logging.getLogger(__name__)
@@ -239,18 +248,22 @@ def _issue_member_key(
        (gwstate.ParseKey; scripts/fastpath/key_cap_vectors.py,
        strict_with_limit) and passes it to Python, whose strict reserve holds
        the estimate in `reserved` in the transaction that checks the limit
-       (storage_gcp_strict_budget.reserve_strict_key). A strict key's
-       authorize takes a per-key slot in each serving process
-       (strict_budget.py): one at a time, two waiting up to a second, and a
-       503 with Retry-After: 1 for the next. The chat page sends at most four
-       requests at once (static/chat.js's MAX_MODELS_PER_CHAT) and a fusion
-       panel at most eight sub-calls, each authorized on its own. The slot
-       is held only for the authorize transaction, and the enclave retries
-       a 503, three attempts in all, at least the Retry-After apart, so the
-       cost is a wait of a second or two; a refusal needs the slot held past
-       the retries, by a slow store. Strict keys also stay out of Stage D's
-       usage heartbeats (gateway.py), so their streams take the synchronous
-       path, as every strict key's do.
+       (storage_gcp_strict_budget.reserve_strict_key). The price is
+       concurrency. A strict key's authorize takes a per-key slot in each
+       serving process (strict_budget.py): one in flight, two more waiting
+       up to a second, and a 503 with Retry-After: 1 for any request beyond
+       those, which the "TR Gateway: strict budget busy" alert counts. The
+       chat page sends up to four requests at once on one key
+       (static/chat.js's MAX_MODELS_PER_CHAT) and a fusion panel up to eight
+       sub-calls, each authorized on its own. The enclave retries a 503,
+       three attempts in all, its first retry exactly the Retry-After later
+       (quill-cloud-proxy's authorization_retry.go), so requests refused
+       together come back together: more than three at once on one process
+       are refused on the first attempt, and a burst of the panel's size can
+       be refused on every attempt however quickly each authorize finishes.
+       An owner's or admin's key, not strict, takes no such slot. Strict keys
+       also stay out of Stage D's usage heartbeats (gateway.py), so their
+       streams take the synchronous path, as every strict key's do.
     1. The new key's lifetime limit is the allowance left after the lifetime
        spend (used plus reserved, BYOK included) of each of the member's chat
        keys that may have spent in the last 24 hours: one not expired and not
@@ -291,7 +304,10 @@ def _issue_member_key(
     window_start = now - CHAT_BROWSER_MEMBER_WINDOW
     before = STORE.list_chat_browser_keys(workspace_id, user_id)
     allowance = CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS - _spent_since(before, window_start)
-    if allowance <= 0:
+    # A key with no limit (an owner cleared it in the console) counts as the
+    # whole allowance until it expires, as in the recount: refuse now, before
+    # a key is created or an issuance slot taken.
+    if allowance <= 0 or any(_unlimited(snapshot, window_start, now) for snapshot in before):
         _forget_finished(workspace_id, user_id, before, window_start)
         raise _allowance_used_up()
     _enforce_issue_rate_limit(workspace_id, user_id)
@@ -344,7 +360,13 @@ def _issue_member_key(
         _freeze(own)
         raise _allowance_used_up()
     if recount < allowance:
-        lowered = STORE.update_key(api_key.hash, {"limit_microdollars_at_most": recount})
+        try:
+            lowered = STORE.update_key(api_key.hash, {"limit_microdollars_at_most": recount})
+        except StrictKeyFirstLimit:
+            # An owner cleared the new key's limits in the console meanwhile;
+            # it can never gain one, so it is disabled.
+            STORE.update_key(api_key.hash, {"disabled": True})
+            lowered = None
         if lowered is None or lowered.disabled:
             # A concurrent issuance froze this key between the recount and
             # the lower; the lower kept that freeze.
@@ -410,9 +432,30 @@ def _can_take_holds(snapshot: ApiKeyUsageSnapshot, now: dt.datetime) -> bool:
 def _freeze(snapshot: ApiKeyUsageSnapshot) -> None:
     # A conditional lower: two requests freezing the same key from reads
     # taken at different moments leave the lower cut in place.
-    STORE.update_key(
-        snapshot.api_key.hash,
-        {"disabled": True, "limit_microdollars_at_most": _consumed(snapshot)},
+    try:
+        STORE.update_key(
+            snapshot.api_key.hash,
+            {"disabled": True, "limit_microdollars_at_most": _consumed(snapshot)},
+        )
+    except StrictKeyFirstLimit:
+        # A strict key whose limits an owner cleared in the console (after
+        # this request read it, or the first count would have refused) can
+        # never gain one, and the store refused the whole patch: disable it
+        # alone. Until it expires the recount counts it as the whole
+        # allowance (_committed_since).
+        STORE.update_key(snapshot.api_key.hash, {"disabled": True})
+
+
+def _unlimited(
+    snapshot: ApiKeyUsageSnapshot, window_start: dt.datetime, now: dt.datetime,
+) -> bool:
+    """A key with no lifetime limit that may have spent in the window and has
+    not expired: _committed_since counts it as the whole allowance."""
+    key = snapshot.api_key
+    return (
+        key.limit_microdollars is None
+        and _may_have_spent_since(key, window_start)
+        and not _expired(key, now)
     )
 
 

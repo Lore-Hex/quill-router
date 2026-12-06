@@ -765,7 +765,7 @@ A key with a lifetime cap that is not `budget_strict` is gated by the setting
 `fastpath_pilot_soft_caps`, which the edge policy carries
 (`docs/design/fast-admission-e2-soft-caps.md` §5). It is `enforce` from the
 merge of #3221 (`shadow` from 2026-12-04); the gate below was taken before
-its counts, and the design's §6 records the figures.
+its counts, and the design's §6 records the outcome.
 
 **Off** (the member absent). Every capped key passes `key.key_cap` as
 before, and its `tr_key_limit` rows are never read. Its decisions are the

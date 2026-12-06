@@ -1256,6 +1256,7 @@ def _soft_caps_missing(commit: str) -> list[str]:
     return [path for path, pattern in SOFT_CAPS_SOURCE.items() if not re.search(pattern, _source_at(commit, path))]
 
 
+@pytest.mark.xdist_group("fastpath-pinned-source")
 def test_the_pinned_edge_release_reads_the_soft_caps_the_rollout_sets() -> None:
     """While rollout.sh sets soft caps to anything but off, the edge release
     infra/fastpath.tf pins on every node has all of SOFT_CAPS_SOURCE, so a

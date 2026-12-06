@@ -323,8 +323,11 @@ def test_the_chat_browser_key_writers_never_give_a_strict_key_its_first_limit() 
     """chat_browser_key creates every key with a lifetime limit (a member's
     key strict, an owner's or admin's not) and its only writes to a key
     disable it or lower that limit (limit_microdollars_at_most), never
-    remove it, so a strict chat key always has a limit and the rule cannot
-    fire there; pinned so a change to either side is seen."""
+    remove it. An owner or admin can still clear a member key's limits in
+    the console, and a lower of that key would give it a first limit, so the
+    module catches the rule's refusal and disables the key alone
+    (tests/test_internal_chat_browser_key.py drives it through the console);
+    pinned so a change to either side is seen."""
     source = (ROOT / "src/trusted_router/routes/internal/chat_browser_key.py").read_text()
     tree = ast.parse(source)
     calls = [
@@ -349,6 +352,12 @@ def test_the_chat_browser_key_writers_never_give_a_strict_key_its_first_limit() 
         fields = {key.value for key in patch.keys if isinstance(key, ast.Constant)}
         assert len(fields) == len(patch.keys), ast.dump(call)
         assert fields <= {"disabled", "limit_microdollars_at_most"}, fields
+    caught = {
+        handler.type.id
+        for handler in ast.walk(tree)
+        if isinstance(handler, ast.ExceptHandler) and isinstance(handler.type, ast.Name)
+    }
+    assert "StrictKeyFirstLimit" in caught
 
 
 # --- the replay tool ------------------------------------------------------
