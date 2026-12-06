@@ -8,6 +8,12 @@ unchanged.
 
 ## Signals
 
+Featherless discovery checks up to 12 new or previously unavailable routes per
+refresh. A provider 429 ends the batch. Unchecked routes stay disabled as
+`awaiting-canary`; this is not a provider outage. The next hourly refresh
+rotates the batch. Publication requires a priced, entitled route to return
+the requested model ID, visible text, and consistent metered token counts.
+
 * **Refresh failed:** installation, authentication, parser, coverage, publication,
   deploy-check, timeout, and active cancellation failures send an error. The
   deploy check is the job's last step (stage `deploy_dispatch`): it fails when

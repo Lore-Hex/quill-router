@@ -594,7 +594,7 @@
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "supported_features": [],
-      "routable_reason": "provider-canary-failed"
+      "routable_reason": "awaiting-canary"
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -1045,7 +1045,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000
     },
@@ -1550,7 +1550,7 @@
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 107800,
       "output_token_price_per_m": 280000
     },
@@ -1814,7 +1814,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -1887,7 +1887,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 680000,
       "output_token_price_per_m": 800000
     },
@@ -2059,7 +2059,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2084,7 +2084,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2133,7 +2133,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2158,7 +2158,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -2303,7 +2303,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2448,7 +2448,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2473,7 +2473,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2498,7 +2498,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -2523,7 +2523,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
       "output_token_price_per_m": 20000000
     },
@@ -2548,7 +2548,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -2645,7 +2645,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2862,7 +2862,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 1480000,
       "output_token_price_per_m": 1600000
     },
@@ -2983,7 +2983,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3032,7 +3032,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3201,7 +3201,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3274,7 +3274,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3323,7 +3323,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 1480000,
       "output_token_price_per_m": 1600000
     },
@@ -3395,7 +3395,7 @@
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 1060000,
       "output_token_price_per_m": 2600000
     },
@@ -3419,7 +3419,7 @@
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3467,7 +3467,7 @@
       "max_output_tokens": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -3492,7 +3492,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3517,7 +3517,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3542,7 +3542,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3591,7 +3591,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3616,7 +3616,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3665,7 +3665,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 480000,
       "output_token_price_per_m": 960000
     },
@@ -3762,7 +3762,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -3787,7 +3787,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -3836,7 +3836,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 468000,
       "output_token_price_per_m": 1820000
     },
@@ -3861,7 +3861,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 468000,
       "output_token_price_per_m": 1820000
     },
@@ -3886,7 +3886,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 20000
     },
@@ -3960,7 +3960,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -3985,7 +3985,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4083,7 +4083,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4108,7 +4108,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4155,7 +4155,7 @@
       "max_output_tokens": 4096,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4179,7 +4179,7 @@
       "max_output_tokens": 4096,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4300,7 +4300,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -4328,11 +4328,886 @@
       "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
+    },
+    {
+      "display_name": "google/gemma-2-27b-it",
+      "title": "google/gemma-2-27b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-2-27b-it",
+      "upstream_id": "google/gemma-2-27b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 650000,
+      "output_token_price_per_m": 650000
+    },
+    {
+      "display_name": "google/gemma-2-2b-it",
+      "title": "google/gemma-2-2b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-2-2b-it",
+      "upstream_id": "google/gemma-2-2b-it",
+      "context_length": 8192,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "google/gemma-2-9b-it",
+      "title": "google/gemma-2-9b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-2-9b-it",
+      "upstream_id": "google/gemma-2-9b-it",
+      "context_length": 16384,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 431200,
+      "output_token_price_per_m": 1120000
+    },
+    {
+      "display_name": "google/gemma-2b-it",
+      "title": "google/gemma-2b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-2b-it",
+      "upstream_id": "google/gemma-2b-it",
+      "context_length": 8192,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1600000
+    },
+    {
+      "display_name": "google/gemma-3-12b-it",
+      "title": "google/gemma-3-12b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-3-12b-it",
+      "upstream_id": "google/gemma-3-12b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 150000
+    },
+    {
+      "display_name": "google/gemma-3-1b-it",
+      "title": "google/gemma-3-1b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-3-1b-it",
+      "upstream_id": "google/gemma-3-1b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 80000
+    },
+    {
+      "display_name": "google/gemma-3-27b-it",
+      "title": "google/gemma-3-27b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-3-27b-it",
+      "upstream_id": "google/gemma-3-27b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 300000
+    },
+    {
+      "display_name": "google/gemma-3-4b-it",
+      "title": "google/gemma-3-4b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-3-4b-it",
+      "upstream_id": "google/gemma-3-4b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 100000
+    },
+    {
+      "display_name": "google/gemma-4-26B-A4B-it",
+      "title": "google/gemma-4-26B-A4B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-26b-a4b-it",
+      "upstream_id": "google/gemma-4-26B-A4B-it",
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 70000,
+      "output_token_price_per_m": 340000
+    },
+    {
+      "display_name": "google/gemma-4-31B-it",
+      "title": "google/gemma-4-31B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "google/gemma-4-31B-it",
+      "context_length": 262144,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 360000
+    },
+    {
+      "display_name": "google/gemma-4-E2B-it",
+      "title": "google/gemma-4-E2B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-e2b-it",
+      "upstream_id": "google/gemma-4-E2B-it",
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 80000,
+      "output_token_price_per_m": 400000
+    },
+    {
+      "display_name": "google/gemma-4-E4B-it",
+      "title": "google/gemma-4-E4B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-e4b-it",
+      "upstream_id": "google/gemma-4-E4B-it",
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 200000
+    },
+    {
+      "display_name": "google/gemma-7b-it",
+      "title": "google/gemma-7b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-7b-it",
+      "upstream_id": "google/gemma-7b-it",
+      "context_length": 8192,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 431200,
+      "output_token_price_per_m": 1120000
+    },
+    {
+      "display_name": "google/translategemma-12b-it",
+      "title": "google/translategemma-12b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/translategemma-12b-it",
+      "upstream_id": "google/translategemma-12b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 600000
+    },
+    {
+      "display_name": "google/translategemma-27b-it",
+      "title": "google/translategemma-27b-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/translategemma-27b-it",
+      "upstream_id": "google/translategemma-27b-it",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 1200000
+    },
+    {
+      "display_name": "ibm-granite/granite-7b-instruct",
+      "title": "ibm-granite/granite-7b-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "ibm-granite/granite-7b-instruct",
+      "upstream_id": "ibm-granite/granite-7b-instruct",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "inclusionAI/Ling-3.2-air",
+      "title": "inclusionAI/Ling-3.2-air",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "inclusionai/ling-3.2-air",
+      "upstream_id": "inclusionAI/Ling-3.2-air",
+      "context_length": 262144,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 500000,
+      "output_token_price_per_m": 1000000
+    },
+    {
+      "display_name": "meta-llama/Meta-Llama-3.1-70B-Instruct",
+      "title": "meta-llama/Meta-Llama-3.1-70B-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta-llama/llama-3.1-70b-instruct",
+      "upstream_id": "meta-llama/Meta-Llama-3.1-70B-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 720000,
+      "output_token_price_per_m": 720000
+    },
+    {
+      "display_name": "microsoft/Phi-3-mini-4k-instruct",
+      "title": "microsoft/Phi-3-mini-4k-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "microsoft/phi-3-mini-4k-instruct",
+      "upstream_id": "microsoft/Phi-3-mini-4k-instruct",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "microsoft/Phi-3.5-mini-instruct",
+      "title": "microsoft/Phi-3.5-mini-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "microsoft/phi-3.5-mini-instruct",
+      "upstream_id": "microsoft/Phi-3.5-mini-instruct",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "microsoft/Phi-4-mini-instruct",
+      "title": "microsoft/Phi-4-mini-instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "microsoft/phi-4-mini-instruct",
+      "upstream_id": "microsoft/Phi-4-mini-instruct",
+      "context_length": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 320000,
+      "output_token_price_per_m": 1400000
+    },
+    {
+      "display_name": "mistralai/Mistral-7B-Instruct-v0.1",
+      "title": "mistralai/Mistral-7B-Instruct-v0.1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-7b-instruct-v0.1",
+      "upstream_id": "mistralai/Mistral-7B-Instruct-v0.1",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "mistralai/Mistral-7B-Instruct-v0.2",
+      "title": "mistralai/Mistral-7B-Instruct-v0.2",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-7b-instruct-v0.2",
+      "upstream_id": "mistralai/Mistral-7B-Instruct-v0.2",
+      "context_length": 8192,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 200000
+    },
+    {
+      "display_name": "mistralai/Mistral-7B-Instruct-v0.3",
+      "title": "mistralai/Mistral-7B-Instruct-v0.3",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-7b-instruct-v0.3",
+      "upstream_id": "mistralai/Mistral-7B-Instruct-v0.3",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+      "title": "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-small-3.1-24b-instruct-2503",
+      "upstream_id": "mistralai/Mistral-Small-3.1-24B-Instruct-2503",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 216800,
+      "output_token_price_per_m": 402500
+    },
+    {
+      "display_name": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+      "title": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "mistralai/mistral-small-3.2-24b-instruct-2506",
+      "upstream_id": "mistralai/Mistral-Small-3.2-24B-Instruct-2506",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 216800,
+      "output_token_price_per_m": 402500
+    },
+    {
+      "display_name": "nvidia/AceMath-1.5B-Instruct",
+      "title": "nvidia/AceMath-1.5B-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/acemath-1.5b-instruct",
+      "upstream_id": "nvidia/AceMath-1.5B-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 80000
+    },
+    {
+      "display_name": "nvidia/AceMath-72B-Instruct",
+      "title": "nvidia/AceMath-72B-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/acemath-72b-instruct",
+      "upstream_id": "nvidia/AceMath-72B-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 12000000,
+      "output_token_price_per_m": 20000000
+    },
+    {
+      "display_name": "nvidia/AceMath-7B-Instruct",
+      "title": "nvidia/AceMath-7B-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/acemath-7b-instruct",
+      "upstream_id": "nvidia/AceMath-7B-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 400000,
+      "output_token_price_per_m": 800000
+    },
+    {
+      "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-1M-Instruct",
+      "title": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-1M-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/llama-3.1-nemotron-8b-ultralong-1m-instruct",
+      "upstream_id": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-1M-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000
+    },
+    {
+      "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
+      "title": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/llama-3.1-nemotron-8b-ultralong-2m-instruct",
+      "upstream_id": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000
+    },
+    {
+      "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-4M-Instruct",
+      "title": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-4M-Instruct",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nvidia/llama-3.1-nemotron-8b-ultralong-4m-instruct",
+      "upstream_id": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-4M-Instruct",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 200000,
+      "output_token_price_per_m": 320000
+    },
+    {
+      "display_name": "Sao10K/L3-8B-Lunaris-v1",
+      "title": "Sao10K/L3-8B-Lunaris-v1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "sao10k/l3-lunaris-8b",
+      "upstream_id": "Sao10K/L3-8B-Lunaris-v1",
+      "context_length": 8192,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 92500,
+      "output_token_price_per_m": 95000
+    },
+    {
+      "display_name": "TheDrummer/UnslopNemo-12B-v4.1",
+      "title": "TheDrummer/UnslopNemo-12B-v4.1",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thedrummer/unslopnemo-12b",
+      "upstream_id": "TheDrummer/UnslopNemo-12B-v4.1",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 217500,
+      "output_token_price_per_m": 247500
+    },
+    {
+      "display_name": "tngtech/DeepSeek-TNG-R1T2-Chimera",
+      "title": "tngtech/DeepSeek-TNG-R1T2-Chimera",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "tngtech/deepseek-r1t2-chimera",
+      "upstream_id": "tngtech/DeepSeek-TNG-R1T2-Chimera",
+      "context_length": 131072,
+      "max_output_tokens": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 1000000,
+      "output_token_price_per_m": 2625000
+    },
+    {
+      "display_name": "upstage/SOLAR-10.7B-Instruct-v1.0",
+      "title": "upstage/SOLAR-10.7B-Instruct-v1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "upstage/solar-10.7b-instruct-v1.0",
+      "upstream_id": "upstage/SOLAR-10.7B-Instruct-v1.0",
+      "context_length": 4096,
+      "max_output_tokens": 4096,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 431200,
+      "output_token_price_per_m": 1120000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-06T20:28:39Z",
+  "generated_at": "2026-12-06T22:51:55Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 176
+  "model_count": 212
 }
