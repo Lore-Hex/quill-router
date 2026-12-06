@@ -251,9 +251,10 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
 
 # Exits that end the run. They propagate ahead of any failure.
 _ABORTS = (KeyboardInterrupt, SystemExit, pytest.exit.Exception)
-# Exits that are not failures. They pass through a clean teardown untouched,
-# and never hide a failing one: pytest reports them without their notes, and
-# generator.close() discards GeneratorExit. pytest.xfail.Exception subclasses
+# Exits that are not failures. A test's own skip, xfail or generator close
+# passes through a clean teardown untouched and never hides a failing one:
+# pytest reports skips and xfails without their notes, and generator.close()
+# discards GeneratorExit. pytest.xfail.Exception subclasses
 # pytest.fail.Exception, so it is named here explicitly.
 _NOT_FAILURES = (pytest.skip.Exception, pytest.xfail.Exception, GeneratorExit)
 
@@ -263,28 +264,41 @@ def raise_teardown_errors(original_error: BaseException | None, cleanup_errors: 
 
     original_error is what the setup or the test raised, if anything. In order:
     the first abort (KeyboardInterrupt, SystemExit, pytest.exit) wherever it
-    happened; else the test's own failure; else the first cleanup failure. A
-    clean teardown leaves original_error to propagate untouched. Everything
-    else rides on the winner as a note, so nothing disappears. original_error
-    is never raised here: it propagates from the except clause with its own
-    traceback.
+    happened; else the test's own failure; else the first cleanup failure;
+    else a failure for the first cleanup that ended in a skip, an xfail or a
+    GeneratorExit. Such a cleanup stopped before finishing, and a teardown has
+    no outcome of its own to report: letting it through would relabel a test
+    that passed, or skipped for its own reason, so it fails, chained from that
+    outcome. A clean teardown leaves original_error to propagate untouched.
+    Everything else rides on the winner as a note, so nothing disappears.
+    original_error is never raised here: it propagates from the except clause
+    with its own traceback.
     """
     raised = ([original_error] if original_error is not None else []) + cleanup_errors
     aborts = [error for error in raised if isinstance(error, _ABORTS)]
+    cleanup_failures = [error for error in cleanup_errors if not isinstance(error, _NOT_FAILURES)]
     primary: BaseException
+    cause: BaseException | None = None
     if aborts:
         primary = aborts[0]
     elif original_error is not None and not isinstance(original_error, _NOT_FAILURES):
         primary = original_error
+    elif cleanup_failures:
+        primary = cleanup_failures[0]
     elif cleanup_errors:
-        primary = cleanup_errors[0]
+        cause = cleanup_errors[0]
+        primary = RuntimeError(f"emulator_store teardown did not finish: a cleanup raised {cause!r}")
     else:
         return
     for other in raised:
-        if other is original_error and other is not primary:
+        if other is primary or other is cause:
+            continue
+        if other is original_error:
             primary.add_note(f"emulator_store teardown began while this propagated: {other!r}")
-        elif other is not primary:
+        else:
             primary.add_note(f"emulator_store teardown also failed: {other!r}")
+    if cause is not None:
+        raise primary from cause
     if primary is not original_error:
         raise primary
 

@@ -24,6 +24,7 @@ from tests.conformance.spanner_emulator import emulator_store
 
 ORIGINAL_NOTE = "emulator_store teardown began while this propagated: {!r}"
 CLEANUP_NOTE = "emulator_store teardown also failed: {!r}"
+UNFINISHED = "emulator_store teardown did not finish: a cleanup raised {!r}"
 CLEANUPS = ("sessions", "channels")
 
 
@@ -83,8 +84,10 @@ def _run_store(monkeypatch, errors):
 
 
 def _check(raised, errors, calls, entered, winner, noted):
-    """winner: the step whose exception propagates, or None. noted: the other
-    steps whose exceptions ride on it as notes, in the order they happened."""
+    """winner: the step whose exception propagates; "unfinished:<step>" for the
+    failure raised because that cleanup ended in a skip, an xfail or a
+    GeneratorExit; or None. noted: the other steps whose exceptions ride on
+    the winner as notes, in the order they happened."""
     # Both cleanups ran, sessions first, whatever happened; the body ran
     # only when the setup did not fail.
     assert calls == ["sessions", "channels"]
@@ -92,17 +95,34 @@ def _check(raised, errors, calls, entered, winner, noted):
     if winner is None:
         assert raised is None
         return
-    # The very instance propagates, so its type, and with it pytest's
-    # reported outcome, and its traceback are the original's.
-    assert raised is errors[winner]
+    original = errors.get("reader") or errors.get("body")
+    if winner.startswith("unfinished:"):
+        # A cleanup that stopped on an outcome is a failure, chained from it.
+        outcome = errors[winner.removeprefix("unfinished:")]
+        assert type(raised) is RuntimeError
+        assert str(raised) == UNFINISHED.format(outcome)
+        assert raised.__cause__ is outcome
+        assert raised.__context__ is original
+    else:
+        # The very instance propagates, so its type, and with it pytest's
+        # reported outcome, and its traceback are the original's.
+        assert raised is errors[winner]
+        if winner in CLEANUPS:
+            # Raised while the test's exit propagated, and shown with it.
+            assert raised.__context__ is original
+            assert not raised.__suppress_context__
     assert getattr(raised, "__notes__", []) == [
         (CLEANUP_NOTE if step in CLEANUPS else ORIGINAL_NOTE).format(errors[step]) for step in noted
     ]
-    frames = traceback.extract_tb(raised.__traceback__)
-    assert frames[-1].name == {"reader": "reader", "body": "use"}.get(winner, "step")
+    names = [frame.name for frame in traceback.extract_tb(raised.__traceback__)]
+    assert names[-1] == {"reader": "reader", "body": "use"}.get(winner, "step" if winner in CLEANUPS else
+                                                                 "raise_teardown_errors")
     if winner in ("reader", "body"):
-        # Propagated from the except clause, never re-raised by the teardown.
-        assert "raise_teardown_errors" not in [frame.name for frame in frames]
+        # Propagated by the except clause's bare raise, never re-raised: a
+        # setup failure keeps the one emulator_store frame it was raised in,
+        # and contextlib restores a test failure's own traceback.
+        assert "raise_teardown_errors" not in names
+        assert names.count("emulator_store") == (1 if winner == "reader" else 0)
 
 
 # Each case lists the failing steps in the order they happen: the reader is
@@ -180,6 +200,33 @@ for name, abort in ABORTS.items():
 CASES.append(("interrupt+pytest-exit-in-channels",
               {"body": KeyboardInterrupt, "channels": ABORTS["pytest-exit"]}, "body", ["channels"]))
 
+OUTCOMES = {"skip": _skip, "xfail": _xfail, "generator-exit": GeneratorExit}
+FAILURES = {"error": _error("failure"), "fail": _fail}
+for name, outcome in OUTCOMES.items():
+    for failure_name, failure in FAILURES.items():
+        CASES += [
+            # A cleanup's outcome never hides the other cleanup's failure,
+            # in either order.
+            (f"{name}-in-sessions+{failure_name}-in-channels", {"sessions": outcome, "channels": failure},
+             "channels", ["sessions"]),
+            (f"{failure_name}-in-sessions+{name}-in-channels", {"sessions": failure, "channels": outcome},
+             "sessions", ["channels"]),
+        ]
+    CASES += [
+        # Nor the test's own failure.
+        (f"body+{name}-in-sessions", {"body": _error("body"), "sessions": outcome}, "body", ["sessions"]),
+        # Alone, or behind the test's own skip, it is a failure of its own.
+        (f"{name}-in-sessions", {"sessions": outcome}, "unfinished:sessions", []),
+        (f"{name}-in-channels", {"channels": outcome}, "unfinished:channels", []),
+        (f"skip+{name}-in-channels", {"body": _skip, "channels": outcome}, "unfinished:channels", ["body"]),
+        # And an abort still wins over it.
+        (f"{name}-in-sessions+interrupt-in-channels", {"sessions": outcome, "channels": KeyboardInterrupt},
+         "channels", ["sessions"]),
+    ]
+# With an outcome in each cleanup, the first one is the cause.
+CASES.append(("skip-in-sessions+xfail-in-channels", {"sessions": _skip, "channels": _xfail},
+              "unfinished:sessions", ["channels"]))
+
 
 @pytest.mark.parametrize(("raises", "winner", "noted"), [case[1:] for case in CASES], ids=[case[0] for case in CASES])
 def test_aborts_win_and_outcomes_never_hide_a_failing_teardown(monkeypatch, raises, winner, noted):
@@ -207,6 +254,8 @@ def test_a_closed_generator_never_swallows_a_failing_teardown(monkeypatch, teard
         assert raised is failure
         assert raised.__notes__ == [ORIGINAL_NOTE.format(raised.__context__)]
         assert isinstance(raised.__context__, GeneratorExit)
+        assert not raised.__suppress_context__
+        assert traceback.extract_tb(raised.__traceback__)[-1].name == "step"
     else:
         assert raised is None
 
