@@ -12,7 +12,8 @@ from typing import Any
 
 import httpx
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_json
+from scripts.pricing.base import ModelPrice, ProviderPricingResult
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import (
     apply_canary_results,
     set_manifest_canary_state,

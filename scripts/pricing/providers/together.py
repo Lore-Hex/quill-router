@@ -33,6 +33,7 @@ from scripts.pricing.base import (
     ProviderPricingResult,
     validate,
 )
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import write_discovered_chat_manifest
 from scripts.pricing.model_ids import mapped_or_canonical_model_id, remember_upstream_id
 from scripts.pricing.openai_catalog import positive_int
@@ -182,10 +183,10 @@ def fetch() -> ProviderPricingResult:
         follow_redirects=True,
         transport=transport,
     ) as client:
-        models_response = client.get(URL, headers=headers)
+        models_response = catalog_get(client, URL, headers=headers)
         models_response.raise_for_status()
         payload = models_response.json()
-        endpoints_response = client.get(SERVERLESS_ENDPOINTS_URL, headers=headers)
+        endpoints_response = catalog_get(client, SERVERLESS_ENDPOINTS_URL, headers=headers)
         endpoints_response.raise_for_status()
         endpoints_payload = endpoints_response.json()
         endpoint_rows = (

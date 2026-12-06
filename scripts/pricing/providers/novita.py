@@ -18,11 +18,13 @@ from typing import Any
 from scripts.pricing.base import (
     ModelPrice,
     ProviderPricingResult,
-    fetch_json,
     fetch_provider,
     guard_manifest_prune,
     reconcile_manifest_tombstones,
     validate,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.model_ids import (
     canonicalize_native_model_id,

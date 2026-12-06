@@ -12,9 +12,11 @@ import httpx
 from scripts.pricing.base import (
     ProviderPricingResult,
     emit_workflow_warning,
-    fetch_json,
     fetch_provider,
     runtime_required_models,
+)
+from scripts.pricing.base import (
+    fetch_catalog_json as fetch_json,
 )
 from scripts.pricing.manifest import (
     apply_canary_results,

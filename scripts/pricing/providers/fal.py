@@ -16,6 +16,7 @@ import httpx
 from PIL import Image
 
 from scripts.pricing.base import ModelPrice, ProviderPricingResult, validate
+from scripts.pricing.catalog_pages import catalog_get
 from scripts.pricing.manifest import (
     apply_canary_results,
     guard_fixed_output_prices,
@@ -197,7 +198,7 @@ def fetch() -> ProviderPricingResult:
     if not api_key:
         raise RuntimeError("fal: FAL_API_KEY is required")
     with httpx.Client(timeout=30, follow_redirects=False) as client:
-        flux_catalog_response = client.get(FLUX_CATALOG_URL, headers=_headers(api_key))
+        flux_catalog_response = catalog_get(client, FLUX_CATALOG_URL, headers=_headers(api_key))
         flux_catalog_response.raise_for_status()
         if not _catalog_has_route(flux_catalog_response.json()):
             raise RuntimeError("fal: FLUX.1 Schnell is not active in the provider catalog")
@@ -205,7 +206,7 @@ def fetch() -> ProviderPricingResult:
             (H3_MAX_TEXT_CATALOG_URL, H3_MAX_TEXT_UPSTREAM_ID),
             (H3_MAX_IMAGE_CATALOG_URL, H3_MAX_IMAGE_UPSTREAM_ID),
         ):
-            catalog_response = client.get(catalog_url, headers=_headers(api_key))
+            catalog_response = catalog_get(client, catalog_url, headers=_headers(api_key))
             catalog_response.raise_for_status()
             if not _catalog_has_route(catalog_response.json(), endpoint_id):
                 raise RuntimeError(f"fal: {endpoint_id} is not active in the provider catalog")

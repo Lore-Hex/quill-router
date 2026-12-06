@@ -39,6 +39,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 import httpx
 from bs4 import BeautifulSoup
 
+from scripts.pricing.catalog_pages import collect_catalog, collect_text_pages
 from trusted_router.pricing import provider_manifest_price_profile_is_valid
 from trusted_router.provider_contracts import BASETEN_SYSTEMONE_HOLD_REASON
 
@@ -645,9 +646,12 @@ def fetch_html(
             sensitive_request=sensitive_request,
             allow_redirects=True,
         )
-        if response.status_code not in accepted_status_codes:
-            response.raise_for_status()
-        return response.text
+        if response.status_code in accepted_status_codes:
+            return response.text
+        response.raise_for_status()
+        return collect_text_pages(url, response, lambda target: _get_with_safe_redirects(
+            client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+        ))
 
 
 def normalize_parser_input(source: str, *, include_raw_html: bool = True) -> str:
@@ -707,6 +711,7 @@ def fetch_json(
     *,
     extra_headers: dict[str, str] | None = None,
     follow_redirects: bool | None = None,
+    _catalog: bool = False,
 ) -> Any:
     """Fetch a provider JSON API (e.g., Together's /v1/models). The
     only providers that bypass the parser tier are those with a real
@@ -727,7 +732,21 @@ def fetch_json(
             allow_redirects=allow_redirects,
         )
         response.raise_for_status()
+        if _catalog:
+            def next_response(target: str) -> httpx.Response:
+                return _get_with_safe_redirects(
+                    client, target, headers, sensitive_request=sensitive_request, allow_redirects=False,
+                )
+
+            return collect_catalog(url, response, next_response)[0]
         return response.json()
+
+
+def fetch_catalog_json(
+    url: str, *, extra_headers: dict[str, str] | None = None, follow_redirects: bool | None = None,
+) -> Any:
+    """Read the full model inventory; signed documents and other JSON use fetch_json instead."""
+    return fetch_json(url, extra_headers=extra_headers, follow_redirects=follow_redirects, _catalog=True)
 
 
 # ----------------------------------------------------------------------

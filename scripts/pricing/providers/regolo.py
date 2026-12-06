@@ -12,7 +12,8 @@ from typing import Any
 import httpx
 from defusedxml.ElementTree import fromstring
 
-from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html, fetch_json
+from scripts.pricing.base import ModelPrice, ProviderPricingResult, fetch_html
+from scripts.pricing.base import fetch_catalog_json as fetch_json
 from scripts.pricing.manifest import apply_canary_results, models_requiring_canary
 from scripts.pricing.openai_catalog import dollars_per_token_to_micro_per_m, positive_int
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 
 from scripts.pricing import refresh
@@ -43,6 +44,30 @@ def _pricing_html() -> str:
 
 def _supported_models_html() -> str:
     return "\n".join(databricks.UPSTREAM_ID_MAP.values())
+
+
+def test_fetch_admits_supported_models_from_second_document_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def serve(req: httpx.Request) -> httpx.Response:
+        urls.append(str(req.url))
+        assert req.headers["Accept"] == "text/html"
+        if str(req.url) == databricks.PRICING_URL:
+            return httpx.Response(200, text=_pricing_html())
+        if str(req.url) == databricks.SUPPORTED_MODELS_URL:
+            return httpx.Response(200, text='<link rel="next" href="?page=2">')
+        assert req.url.params["page"] == "2"
+        return httpx.Response(200, text=_supported_models_html())
+
+    client = httpx.Client(transport=httpx.MockTransport(serve))
+    monkeypatch.setattr(databricks.httpx, "Client", lambda **_: client)
+    monkeypatch.delenv("DATABRICKS_TOKEN", raising=False)
+    monkeypatch.delenv("DATABRICKS_HOST", raising=False)
+    for name in ("_DISCOVERED_MANIFEST_ROWS", "_LIVE_CANARY_HEALTHY_MODEL_IDS", "_LIVE_CANARY_CHECKED_MODEL_IDS"):
+        monkeypatch.setattr(databricks, name, getattr(databricks, name))
+    result = databricks.fetch()
+    assert len(urls) == 3
+    assert "openai/gpt-oss-20b" in result.prices
 
 
 def test_databricks_parser_converts_official_dbu_rates_exactly(
