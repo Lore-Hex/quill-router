@@ -24,6 +24,7 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
@@ -3484,7 +3485,7 @@ class InMemoryStore:
                         if idempotency_key is not None:
                             self._paused_authorizations.add(terminal_key)
                     raise BillingPausedError()
-            return self.api_keys.create_gateway_authorization(
+            authorization = self.api_keys.create_gateway_authorization(
                 workspace_id=workspace_id,
                 key_hash=key_hash,
                 model_id=model_id,
@@ -3530,6 +3531,9 @@ class InMemoryStore:
                 gateway_request_id=gateway_request_id,
                 created_at=created_at,
             )
+            if model_id == DESIGN_MODEL and not authorization.settled:
+                self.design_jobs.reserve(authorization)
+            return authorization
 
     def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
         return self.api_keys.get_gateway_authorization(authorization_id)

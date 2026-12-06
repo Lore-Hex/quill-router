@@ -1394,6 +1394,8 @@ def _authorize_gateway_sync_impl(
     is_fetch_request = body.route_type == FETCH_ROUTE_TYPE
     is_design = body.route_type == design_billing.ROUTE
     if is_design:
+        if settings.storage_backend not in {"memory", "spanner-clickhouse"}:
+            raise api_error(400, "Design purchases are unavailable on this plane", ErrorType.MODEL_NOT_SUPPORTED)
         if (not design_billing.purchases_enabled() or body.model != design_billing.MODEL or body.models
             or not request_idempotency_key or not body.request_fingerprint or body.estimated_input_tokens
             or body.output_estimate != 1 or body.service_tier or body.inference_receipt or body.rampart_applied

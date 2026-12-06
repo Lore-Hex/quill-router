@@ -12,10 +12,6 @@ if TYPE_CHECKING:
     from trusted_router.storage_postgres import PostgresStore
 
 
-def _pointer(job: DesignJob) -> dict:
-    return {"id": job.id, "next_poll": job.next_poll}
-
-
 def memory_design_jobs() -> DesignJobs:
     rows: dict[str, DesignJob] = {}
     due: dict[str, dict] = {}
@@ -36,7 +32,7 @@ def memory_design_jobs() -> DesignJobs:
             if old and old.due_id:
                 due.pop(old.due_id, None)
             if new.due_id:
-                due[new.due_id] = _pointer(new)
+                due[new.due_id] = new.pointer
             rows[new.id] = new
             return True
 
@@ -54,7 +50,7 @@ def spanner_design_jobs(io: SpannerIO) -> DesignJobs:
             if old and old.due_id and old.due_id != new.due_id:
                 io.delete_entities_tx(tx, DUE_KIND, [old.due_id])
             if new.due_id:
-                io.write_entity_tx(tx, DUE_KIND, new.due_id, _pointer(new))
+                io.write_entity_tx(tx, DUE_KIND, new.due_id, new.pointer)
             return True
 
         return run_in_transaction_with_retry(io.database, txn)
@@ -79,7 +75,7 @@ def postgres_design_jobs(store: PostgresStore) -> DesignJobs:
                 if old.due_id and old.due_id != new.due_id:
                     store._delete_entity_tx(tx, DUE_KIND, old.due_id)
             if new.due_id:
-                store._write_entity_tx(tx, DUE_KIND, new.due_id, _pointer(new))
+                store._write_entity_tx(tx, DUE_KIND, new.due_id, new.pointer)
             return True
 
         return store._run_transaction(txn)

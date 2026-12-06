@@ -44,6 +44,10 @@ class DesignJob:
     def due_id(self) -> str:
         return f"{self.next_poll:016d}#{self.id}" if self.next_poll else ""
 
+    @property
+    def pointer(self) -> dict:
+        return {"id": self.id, "next_poll": self.next_poll}
+
 
 def public_id(authorization_id: str) -> str:
     return "design_" + hashlib.sha256(("juice-v1:" + authorization_id).encode()).hexdigest()
@@ -63,7 +67,8 @@ class DesignJobs:
         self._due = due
         self._clock = clock
 
-    def prepare(self, auth: GatewayAuthorization) -> tuple[DesignJob, bool]:
+    @staticmethod
+    def reservation(auth: GatewayAuthorization, now: int) -> DesignJob:
         job_id = public_id(auth.id)
         if not (
             auth.id
@@ -80,23 +85,37 @@ class DesignJobs:
             == JUICE_V1.hold
         ):
             raise ValueError("Invalid Juice purchase authorization")
-        job = DesignJob(
+        return DesignJob(
             job_id,
             auth.workspace_id,
             auth.key_hash,
             auth.id,
             JUICE_V1.version,
             JUICE_V1.hold,
-            int(self._clock()) + 45,
+            now + 45,
+            status="reserved",
         )
-        # Only the winning insert may ever submit to Juice. Recovery, including
-        # an empty provider listing after a crash, can only read by the opaque tag.
-        if not auth.settled and self._swap(None, job):
-            return job, True
-        prior = self.owned(job_id, auth.workspace_id, auth.key_hash)
+
+    def reserve(self, auth: GatewayAuthorization) -> None:
+        if auth.settled:
+            raise ValueError("Cannot reserve a settled design")
+        self._swap(None, self.reservation(auth, int(self._clock())))
+
+    def prepare(self, auth: GatewayAuthorization) -> tuple[DesignJob, bool]:
+        expected = self.reservation(auth, int(self._clock()))
+        prior = self.owned(expected.id, auth.workspace_id, auth.key_hash)
         if prior is None or prior.authorization_id != auth.id:
             raise ValueError("No matching Juice purchase")
-        return prior, False
+        if prior.status != "reserved" or auth.settled:
+            return prior, False
+        submitting = replace(prior, status="submitting", revision=prior.revision + 1,
+                             next_poll=expected.next_poll)
+        if self._swap(prior, submitting):
+            return submitting, True
+        current = self.get(prior.id)
+        if current is None:
+            raise ValueError("Missing Juice purchase")
+        return current, False
 
     def owned(self, job_id: str, workspace_id: str, key_hash: str) -> DesignJob | None:
         if not re.fullmatch(r"design_[a-f0-9]{64}", job_id) or not workspace_id or not key_hash:
@@ -113,12 +132,16 @@ class DesignJobs:
             old = self.get(pointer["id"])
             if not old or old.next_poll != pointer["next_poll"] or old.next_poll <= 0:
                 continue
-            leased = replace(old, next_poll=now + 90, revision=old.revision + 1)
+            # Only a never-dispatched reservation may be refunded without a receipt.
+            leased = replace(old, next_poll=now + 90, revision=old.revision + 1,
+                             status="refund_due" if old.status == "reserved" else old.status)
             if self._swap(old, leased):
                 result.append(leased)
         return result
 
     def observe(self, old: DesignJob, receipt: Mapping[str, object]) -> DesignJob:
+        if old.status == "reserved":
+            raise ValueError("Design not dispatched")
         provider_id = receipt.get("id")
         status = receipt.get("status")
         if (
