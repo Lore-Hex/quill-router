@@ -828,7 +828,7 @@ ENV_VARS=(
   # (docs/design/fast-admission-e2-soft-caps.md section 5): off, shadow,
   # enforce. Shadow from 2026-12-04, once every node ran an edge release
   # that reads the member (98a89d9e, each node's running binary checked
-  # against the pin); enforce from the merge of this line, on the operator's
+  # against the pin); enforce from the merge of #3221, on the operator's
   # decision to take section 6's gate before its counts (section 6 records
   # it). A literal, so no revision inherits it; off is the way back
   # (section 9).

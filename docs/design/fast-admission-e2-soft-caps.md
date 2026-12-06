@@ -1,6 +1,6 @@
 # E2 soft caps: the edge answers a capped key that is far from its cap
 
-Status: built, shadow from 2026-12-04, enforce from the merge of #PRNUM
+Status: built, shadow from 2026-12-04, enforce from the merge of #3221
 (`TR_FASTPATH_PILOT_SOFT_CAPS=enforce`), the gate taken before its counts
 (§6).
 Amends
@@ -424,8 +424,8 @@ the outbox drain and the reaper over a capped key.
 
 A Python setting, `fastpath_pilot_soft_caps` (`off`, `shadow`, `enforce`;
 default `off`; `TR_FASTPATH_PILOT_SOFT_CAPS` in `rollout.sh`, a literal,
-`off` until 2026-12-04, `shadow` from then, and `enforce` from the merge of
-#PRNUM). It is published in the edge policy as the optional member
+`off` until 2026-12-04, `shadow` from then, and `enforce` from the merge
+of #3221). It is published in the edge policy as the optional member
 `fastpath_pilot_soft_caps`, as `fastpath_pilot_strict_keys` is:
 
 - the publisher writes the member only when the setting is not off, so the
@@ -566,7 +566,7 @@ under `enforce`. `fastpathwatch edge` reads them as:
 of the capped traffic `enforce` will leave to Python.
 
 **Taken before its counts (the operator).** The setting moved to `enforce`
-with #PRNUM, on the operator's decision, before the counts above were met.
+with #3221, on the operator's decision, before the counts above were met.
 Over 2026-12-04T00:00Z to 2026-12-06T03:40Z, `fastpathwatch edge` read:
 
 - 1,103 `soft_cap_admits`, of the 20,000 asked, with zero
@@ -653,7 +653,7 @@ member is published only once every node reads it:
    new release decides what the old one decides (§5).
 3. Set `TR_FASTPATH_PILOT_SOFT_CAPS=shadow` and deploy the control plane.
 4. Watch the gate (§6).
-5. Then `enforce`, with the two items of §11 item 7. Taken with #PRNUM,
+5. Then `enforce`, with the two items of §11 item 7. Taken with #3221,
    before the gate's counts (§6).
 
 ## 9. The way back
@@ -712,7 +712,7 @@ e2-decide §9's levers.
    new one meanwhile. A first cap on a key that had none is seen within the
    key cache's 15 s maximum age, the bound decision 17 accepts for every key
    fact.
-7. **Due with the change that sets `enforce`, and made with it (#PRNUM):**
+7. **Due with the change that sets `enforce`, and made with it (#3221):**
    - **an alert for `key_cap.unread`.** A burst of it only passes more to
      Python. `TR Fast path: key_cap.unread sustained`
      (`infra/fastpath_alerts.tf`) pages when the decide line's `caps` map
