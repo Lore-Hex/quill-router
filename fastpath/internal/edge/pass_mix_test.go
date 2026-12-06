@@ -249,9 +249,11 @@ func TestTheAttributionNeverFillsTheCache(t *testing.T) {
 }
 
 // noCache is the decide line's cache counts, which follow the pass mix, for
-// a period whose lookups found every key fresh, or that looked none up, and
-// its cap checks' counts after them, for a period that made none.
-const noCache = ` cache_miss={} cache_wait={} cache_wait_ms_sum=0 cache_wait_ms_max=0 caps={}`
+// a period whose lookups found every key fresh, or that looked none up, its
+// cap checks' counts after them, for a period that made none, and its
+// provider-choice drops last, for a period that dropped none.
+const noCache = ` cache_miss={} cache_wait={} cache_wait_ms_sum=0 cache_wait_ms_max=0 caps={}` +
+	` provider_choice_dropped={}`
 
 // TestTheDecideLineCarriesThePassMix: the period's line carries the pass
 // mix after every field the line carried before it (a reader of the older
@@ -478,6 +480,10 @@ func TestTheDecideAnswersAreTheSameWithoutThePassMix(t *testing.T) {
 	setUp := func(c authorizeCase, measure bool) recordedEdge {
 		h := newDecideEdge(t, f, c, py)
 		h.edge.decider.measure = measure
+		// The provider-choice cap refills on elapsed time: held still, the
+		// two edges drop the lines of the same answers, so that count is
+		// compared with the rest.
+		h.edge.decider.choices.now = func() time.Time { return time.Unix(0, 0) }
 		reason := c.Expect.Reason
 		switch {
 		case reason == PassOwnerUnreachable:

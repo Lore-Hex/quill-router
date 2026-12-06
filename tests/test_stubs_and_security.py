@@ -506,7 +506,8 @@ def test_dashboard_emits_open_graph_and_twitter_card(
     assert '<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">' in dashboard.text
     assert '<link rel="apple-touch-icon" href="/static/apple-touch-icon.png">' in dashboard.text
     title = "TrustedRouter: Encrypt all your AI chats"
-    description = f"Browse {public_catalog_claim()}. Run inference through one OpenAI-compatible API."
+    description = (f"Browse {public_catalog_claim()} with one OpenAI-compatible API. "
+                   "Choose an end-to-end encrypted route to run confidentially.")
     social_card = "https://trustedrouter.com/static/homepage/social-card-v2.jpg"
     assert 'property="og:type" content="website"' in dashboard.text
     assert f'property="og:title" content="{title}"' in dashboard.text
