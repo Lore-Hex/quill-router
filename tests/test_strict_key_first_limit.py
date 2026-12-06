@@ -319,21 +319,36 @@ def test_an_oauth_grant_budget_on_a_strict_key_is_a_client_error(owner: dict[str
     assert not has_spend_limit(STORE.get_key_by_hash(key.hash))
 
 
-def test_the_chat_browser_key_writers_never_meet_a_strict_key() -> None:
-    """chat_browser_key's limit-at-most lowers run only on keys it created,
-    always with a lifetime limit and never strict, so the rule cannot fire
-    there; pinned so a change to either side is seen."""
+def test_the_chat_browser_key_writers_never_give_a_strict_key_its_first_limit() -> None:
+    """chat_browser_key creates every key with a lifetime limit (a member's
+    key strict, an owner's or admin's not) and its only writes to a key
+    disable it or lower that limit (limit_microdollars_at_most), never
+    remove it, so a strict chat key always has a limit and the rule cannot
+    fire there; pinned so a change to either side is seen."""
     source = (ROOT / "src/trusted_router/routes/internal/chat_browser_key.py").read_text()
     tree = ast.parse(source)
-    creates = [
+    calls = [
         node for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "create_api_key"
     ]
-    assert creates
+    creates = [call for call in calls if call.func.attr == "create_api_key"]
+    assert len(creates) == 2
+    strict = []
     for call in creates:
-        names = {k.arg for k in call.keywords}
-        assert "limit_microdollars" in names and "budget_strict" not in names
+        keywords = {k.arg: k.value for k in call.keywords}
+        assert "limit_microdollars" in keywords
+        value = keywords.get("budget_strict")
+        assert value is None or isinstance(value, ast.Constant), ast.dump(call)
+        strict.append(value is not None and value.value is True)
+    assert sorted(strict) == [False, True]
+    updates = [call for call in calls if call.func.attr == "update_key"]
+    assert updates
+    for call in updates:
+        patch = call.args[1]
+        assert isinstance(patch, ast.Dict), ast.dump(call)
+        fields = {key.value for key in patch.keys if isinstance(key, ast.Constant)}
+        assert len(fields) == len(patch.keys), ast.dump(call)
+        assert fields <= {"disabled", "limit_microdollars_at_most"}, fields
 
 
 # --- the replay tool ------------------------------------------------------

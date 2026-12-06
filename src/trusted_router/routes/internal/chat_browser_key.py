@@ -15,7 +15,11 @@ manually:
     key (way too broad). Every chat-browser key is non-management and
     carries a lifetime spend limit (`limit_microdollars`), never a daily
     one, so a key that leaks via XSS, devtools sharing, or browser-storage
-    exfil can spend at most what is left of that limit.
+    exfil can spend about what is left of that limit: an owner's or admin's
+    key is not strict, so under the fast path's soft caps requests in flight
+    can take it briefly past the limit
+    (docs/design/fast-admission-e2-soft-caps.md); a member's key is strict
+    and cannot pass it except by actual cost above an estimate.
 
 The rule, by role in the selected workspace:
 
@@ -28,11 +32,18 @@ The rule, by role in the selected workspace:
     of the $5 after everything the member's other chat keys may have spent
     in the last 24 hours, every other chat key of theirs is frozen (disabled
     and capped at what it has spent and holds) so at most one can take new
-    holds, and their keys expire after 24 hours.
+    holds, and their keys expire after 24 hours. Their keys are budget_strict
+    so that every hold on one is in its counters when they reissue: see the
+    first fact in `_issue_member_key`.
     The cap covers chat keys issued by this code. A member's chat keys issued
     before it (each a lifetime $5, 30-day key, any number of them) are not
     indexed, so they are neither counted nor frozen; they stay usable up to
     their own limits until they expire, at most 30 days after issue.
+    Two kinds of indexed key are not strict: a member's key issued before
+    member keys were (it expires 24 hours after issue), and an owner's or
+    admin's key kept after a demotion. The member's next reissue can miss
+    requests the edge answered on one of them that are still in flight; it
+    also freezes the key, so that happens once per key.
 
 Every chat key is indexed under its user and workspace, so issuance reads
 only that user's chat keys, never the rest of the workspace. For everyone,
@@ -214,8 +225,32 @@ def _issue_member_key(
     in this workspace, it cannot take their spend past $5 in any rolling 24
     hours.
 
-    Four facts carry the bound:
+    Five facts carry the bound:
 
+    0. Every hold on a member's chat key is in its counters (`reserved`)
+       from the moment it is taken, because the key is budget_strict. A key
+       with a lifetime limit that is not strict is one the fast path edge
+       may answer under TR_FASTPATH_PILOT_SOFT_CAPS=enforce
+       (docs/design/fast-admission-e2-soft-caps.md): the edge writes nothing
+       to the key's rows until the request settles, so a reissue would read
+       none of those requests, freeze the old key at what it could see, and
+       mint a new key with the allowance the requests in flight will spend,
+       once per reissue. The edge reads no cap on a strict key
+       (gwstate.ParseKey; scripts/fastpath/key_cap_vectors.py,
+       strict_with_limit) and passes it to Python, whose strict reserve holds
+       the estimate in `reserved` in the transaction that checks the limit
+       (storage_gcp_strict_budget.reserve_strict_key). A strict key's
+       authorize takes a per-key slot in each serving process
+       (strict_budget.py): one at a time, two waiting up to a second, and a
+       503 with Retry-After: 1 for the next. The chat page sends at most four
+       requests at once (static/chat.js's MAX_MODELS_PER_CHAT) and a fusion
+       panel at most eight sub-calls, each authorized on its own. The slot
+       is held only for the authorize transaction, and the enclave retries
+       a 503, three attempts in all, at least the Retry-After apart, so the
+       cost is a wait of a second or two; a refusal needs the slot held past
+       the retries, by a slow store. Strict keys also stay out of Stage D's
+       usage heartbeats (gateway.py), so their streams take the synchronous
+       path, as every strict key's do.
     1. The new key's lifetime limit is the allowance left after the lifetime
        spend (used plus reserved, BYOK included) of each of the member's chat
        keys that may have spent in the last 24 hours: one not expired and not
@@ -226,7 +261,8 @@ def _issue_member_key(
        disabled, and its lifetime limit cut to what it has used and holds. The
        cut is a key-limit write (update_key with limit_microdollars), which
        every backend serializes with the reserve that checks that limit
-       (Spanner: the typed transaction over tr_key_limit; Postgres: the
+       (Spanner: the strict reserve's conditional update of the key's one
+       tr_key_limit row; Postgres: the
        locked tr_key_limit row; memory: the store lock). A request that read
        the key before it was disabled and reserves afterwards is refused by
        the cut. The cut uses the spend read earlier; a hold placed in between
@@ -267,6 +303,8 @@ def _issue_member_key(
         limit_microdollars=allowance,
         expires_at=_iso(now + CHAT_BROWSER_MEMBER_KEY_TTL),
         include_byok_in_limit=True,
+        # Fact 0: every hold in `reserved`, so the edge never answers it.
+        budget_strict=True,
     )
     STORE.record_chat_browser_key(
         workspace_id, user_id, api_key.hash, expires_at=api_key.expires_at,
