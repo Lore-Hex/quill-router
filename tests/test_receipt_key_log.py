@@ -207,9 +207,18 @@ def _one_target(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+# The collector's clock in these tests, and a freshness marker a minute old.
+NOW = 1_800_000_000.0
+FRESH = [f"v1 at={int(NOW) - 60}"]
+Marker = list[str | tuple[bytes, ...]] | BaseException | None
+
+
 def _dns(
     monkeypatch: pytest.MonkeyPatch,
     records: dict[str, list[str] | str | BaseException | None],
+    *,
+    marker: Marker = FRESH,
+    now: float = NOW,
 ) -> list[str]:
     """Answer lookups from ``records``; any other name fails as DNS does.
 
@@ -217,10 +226,14 @@ def _dns(
     the name's own A records and a string is a CNAME to that name. The
     membership record is looked up through dnspython: a list is its A
     records, None (or no entry) a name that does not exist (NXDOMAIN), and an
-    exception is raised as the resolver raises it. Returns the names looked
-    up, in order.
+    exception is raised as the resolver raises it. Its freshness marker, the
+    TXT record at the same name, is ``marker``: a list of TXT values (a
+    string, or the strings of one value as bytes), None for none (NXDOMAIN),
+    or an exception to raise. ``now`` is the collector's clock. Returns the
+    names looked up, in order, a TXT lookup as "TXT <name>".
     """
     looked_up: list[str] = []
+    monkeypatch.setattr(collector, "_now", lambda: now)
 
     def getaddrinfo(host: str, *_args, **_kwargs):
         looked_up.append(host)
@@ -234,9 +247,21 @@ def _dns(
 
     def resolve(qname: str, rdtype: str, *, lifetime: float, search: bool):
         # One query for the absolute name, never a search domain appended.
-        assert (rdtype, search, lifetime) == ("A", False, collector.MEMBERSHIP_LOOKUP_SECONDS)
+        assert (search, lifetime) == (False, collector.MEMBERSHIP_LOOKUP_SECONDS)
+        assert rdtype in ("A", "TXT")
         assert qname.endswith(".")
         name = qname[:-1]
+        if rdtype == "TXT":
+            looked_up.append(f"TXT {name}")
+            assert name.startswith(collector.MEMBERSHIP_PREFIX)
+            if isinstance(marker, BaseException):
+                raise marker
+            if marker is None:
+                raise collector.dns.resolver.NXDOMAIN()
+            return [
+                SimpleNamespace(strings=value if isinstance(value, tuple) else (value.encode(),))
+                for value in marker
+            ]
         looked_up.append(name)
         answer = records.get(name)
         if isinstance(answer, BaseException):
@@ -266,6 +291,7 @@ BALANCER = "203.0.113.80"
 # The attested membership the reconciler publishes beside the canonical name
 # (collector.gateway_membership_name, quill-cloud-proxy reconcile_membership).
 MEMBERSHIP = "_gateway-vms.api.example"
+MARKER_LOOKUP = f"TXT {MEMBERSHIP}"
 # A rollout of europe-west4: the region is drained, so it is no member, and its
 # own name lists the replacements the rollout's gates test by address.
 EU_REPLACEMENTS = ["192.0.2.33", "192.0.2.34"]
@@ -301,7 +327,7 @@ def test_discovery_reads_the_membership_and_the_region_targets(
         collector.ReceiptKeyTarget("api.example", "192.0.2.1"),
         collector.ReceiptKeyTarget("api.example", "192.0.2.2"),
     ])
-    assert looked_up == [MEMBERSHIP, "regional-endpoint.example"]
+    assert looked_up == [MARKER_LOOKUP, MEMBERSHIP, "regional-endpoint.example"]
 
 
 def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
@@ -333,7 +359,7 @@ def test_the_membership_is_the_gateways_in_every_balancer_setting(
     discovery = collector.discover_receipt_keys(_gcp_settings())
 
     assert discovery == collector.ReceiptKeyDiscovery(_canonical_targets(FLEET), ())
-    assert looked_up == [MEMBERSHIP]
+    assert looked_up == [MARKER_LOOKUP, MEMBERSHIP]
 
 
 @pytest.mark.parametrize(
@@ -399,7 +425,7 @@ def test_an_unreadable_membership_fails_the_run(
         [collector.ReceiptKeyTarget("api-region-a.example", "198.51.100.7")],
         ((MEMBERSHIP, "the gateway membership record could not be read"),),
     )
-    assert looked_up == [MEMBERSHIP, "regional-endpoint.example"]
+    assert looked_up == [MARKER_LOOKUP, MEMBERSHIP, "regional-endpoint.example"]
     assert f"receipt_key_membership_unreadable name={MEMBERSHIP}" in caplog.text
 
     monkeypatch.setattr(
@@ -412,20 +438,231 @@ def test_an_unreadable_membership_fails_the_run(
     assert (result["errors"], result["appended"]) == (1, 1)
 
 
+@pytest.mark.parametrize(
+    ("marker", "now", "refusal"),
+    [
+        (None, NOW, "it has no freshness marker"),
+        (collector.dns.resolver.NoAnswer(), NOW, "it has no freshness marker"),
+        ([f"v1 at={int(NOW) - 901}"], NOW, "its freshness marker is 901 s old, over the 900 s limit"),
+        ([f"v1 at={int(NOW) - 7200}"], NOW, "its freshness marker is 7200 s old, over the 900 s limit"),
+        ([f"v1 at={int(NOW) + 301}"], NOW, "its freshness marker is 301 s ahead of this clock"),
+        ([f"v1 at={int(NOW)}", f"v1 at={int(NOW)}"], NOW, "its freshness marker has 2 values, not one"),
+        (["v1 at="], NOW, "its freshness marker is malformed"),
+        ([f"v2 at={int(NOW)}"], NOW, "its freshness marker is malformed"),
+        ([f"v1 at={int(NOW)} "], NOW, "its freshness marker is malformed"),
+        ([f"v1  at={int(NOW)}"], NOW, "its freshness marker is malformed"),
+        ([f"v1 at=-{int(NOW)}"], NOW, "its freshness marker is malformed"),
+        ([(b"v1 at=\xff",)], NOW, "its freshness marker is malformed"),
+        ([], NOW, "its freshness marker has 0 values, not one"),
+    ],
+    ids=["missing", "no-txt", "just-stale", "hours-stale", "ahead", "two-values", "empty-time",
+         "other-version", "trailing-space", "padded", "negative", "not-ascii", "no-values"],
+)
+def test_a_membership_without_a_current_marker_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    marker: Marker,
+    now: float,
+    refusal: str,
+) -> None:
+    # The record may still be readable, and even right: it is not known to
+    # be what the reconciler last verified, so the run does not use it, and
+    # does not read it.
+    looked_up = _dns(monkeypatch, {MEMBERSHIP: FLEET, "api.example": [BALANCER]}, marker=marker, now=now)
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    assert discovery == collector.ReceiptKeyDiscovery(
+        [], ((MEMBERSHIP, f"the gateway membership record was refused: {refusal}"),)
+    )
+    assert looked_up == [MARKER_LOOKUP]
+    assert f"receipt_key_membership_unreadable name={MEMBERSHIP} error={refusal}" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        [f"v1 at={int(NOW)}"],
+        [f"v1 at={int(NOW) - collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS}"],
+        [f"v1 at={int(NOW) + collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS}"],
+        [(b"v1 at=", str(int(NOW) - 60).encode())],
+    ],
+    ids=["now", "at-the-age-limit", "at-the-ahead-limit", "split-strings"],
+)
+def test_a_current_marker_vouches_for_the_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    marker: Marker,
+) -> None:
+    _dns(monkeypatch, {MEMBERSHIP: FLEET}, marker=marker)
+
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets(FLEET), ()
+    )
+    assert collector.MEMBERSHIP_MARKER_MAX_AGE_SECONDS == 900
+    assert collector.MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS == 300
+
+
+def test_a_marker_that_cannot_be_read_fails_the_run_like_the_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for error in (
+        collector.dns.resolver.LifetimeTimeout(timeout=3.0, errors=[]),
+        collector.dns.resolver.NoNameservers(),
+        OSError("network is unreachable"),
+    ):
+        looked_up = _dns(monkeypatch, {MEMBERSHIP: FLEET}, marker=error)
+        assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+            [], ((MEMBERSHIP, "the gateway membership record could not be read"),)
+        )
+        assert looked_up == [MARKER_LOOKUP]
+
+
+def test_a_failed_publication_fails_collection_once_the_marker_is_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The reconciler's membership write fails from some pass on: canonical
+    # DNS moves on without it, the record keeps the old set (here a gateway
+    # since replaced), and its marker stops being refreshed. While the marker
+    # is current the run reads the old set; once it is stale, the scheduler
+    # route answers 503 and records no heartbeat, so the collector's
+    # staleness alert fires instead of a success that read the wrong set.
+    from trusted_router.routes.internal import gateway
+
+    published_at = int(NOW)
+    old_set = FLEET[:-1] + ["192.0.2.99"]
+    payloads = {address: _gcp_payload(_jwk(address.encode())) for address in [*FLEET, "192.0.2.99"]}
+    monkeypatch.setattr(collector, "_fetch_receipt_key", lambda target, **_: payloads[target.connect_ip])
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+    monkeypatch.setattr(
+        gateway,
+        "collect_receipt_keys",
+        lambda settings: collector.collect_receipt_keys(settings, store=InMemoryStore()),
+    )
+    heartbeats: list[str] = []
+    monkeypatch.setattr(gateway, "record_heartbeat", lambda name, *, settings: heartbeats.append(name))
+    token = "receipt-collector-test-token"  # noqa: S105
+    client = TestClient(
+        create_app(
+            Settings(environment="test", internal_gateway_token=token, api_base_url="https://api.example/v1"),
+            configure_store_arg=False,
+            init_observability=False,
+        )
+    )
+
+    def collect(minutes_since_last_publication: int) -> int:
+        _dns(
+            monkeypatch,
+            {MEMBERSHIP: old_set},
+            marker=[f"v1 at={published_at}"],
+            now=NOW + 60 * minutes_since_last_publication,
+        )
+        response = client.post(
+            "/v1/internal/gateway/receipt-keys/collect",
+            headers={"x-trustedrouter-internal-token": token},
+        )
+        return response.status_code
+
+    assert collect(14) == 200
+    assert heartbeats == ["job:receipt-key-collector"]
+    assert collect(16) == 503
+    assert heartbeats == ["job:receipt-key-collector"]
+
+
+def test_targets_past_the_limit_make_the_run_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limit = collector.RECEIPT_KEY_MAX_TARGETS
+    assert limit == 128
+    members = [f"192.0.2.{host}" for host in range(1, limit + 2)]
+    _dns(monkeypatch, {MEMBERSHIP: members})
+
+    discovery = collector.discover_receipt_keys(_gcp_settings())
+
+    assert len(discovery.targets) == limit
+    assert discovery.targets == _canonical_targets(members)[:limit]
+    assert discovery.incomplete == (
+        ("api.example", "129 targets discovered; the 1 past the limit of 128 were not read"),
+    )
+    monkeypatch.setattr(
+        collector,
+        "_fetch_receipt_key",
+        lambda target, **_kwargs: _gcp_payload(_jwk(target.connect_ip.encode())),
+    )
+    monkeypatch.setattr(collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None)
+    result = collector.collect_receipt_keys(_gcp_settings(), store=InMemoryStore())
+    assert (result["discovered"], result["appended"], result["errors"]) == (limit, limit, 1)
+
+    # At the limit itself every target is read and nothing is missing.
+    _dns(monkeypatch, {MEMBERSHIP: members[:limit]})
+    assert collector.discover_receipt_keys(_gcp_settings()) == collector.ReceiptKeyDiscovery(
+        _canonical_targets(members[:limit]), ()
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        (None, "the name could not be resolved"),
+        ([], "the name has no IPv4 address"),
+    ],
+    ids=["failed", "empty"],
+)
+def test_a_region_target_without_an_address_makes_the_run_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    answer: list[str] | None,
+    reason: str,
+) -> None:
+    _dns(monkeypatch, {
+        MEMBERSHIP: ["192.0.2.1"],
+        "regional-endpoint.example": answer,
+        "other-endpoint.example": ["198.51.100.8"],
+    })
+    settings = _gcp_settings(
+        synthetic_gateway_region_targets=(
+            "region-a=regional-endpoint.example@api-region-a.example,"
+            "region-b=other-endpoint.example@api-region-b.example"
+        ),
+    )
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        discovery = collector.discover_receipt_keys(settings)
+
+    assert discovery == collector.ReceiptKeyDiscovery(
+        [
+            collector.ReceiptKeyTarget("api-region-b.example", "198.51.100.8"),
+            collector.ReceiptKeyTarget("api.example", "192.0.2.1"),
+        ],
+        (("regional-endpoint.example", f"region target region-a: {reason}"),),
+    )
+    assert "receipt_key_dns_failed host=api-region-a.example endpoint=regional-endpoint.example" in caplog.text
+
+
 def test_a_standalone_deployment_reads_the_canonical_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # No reconciler, no membership record: the canonical name's A records, as always.
-    looked_up = _dns(monkeypatch, {"api.example": ["192.0.2.1", "192.0.2.2"], MEMBERSHIP: FLEET})
-
-    discovery = collector.discover_receipt_keys(
-        _gcp_settings(synthetic_regional_probes_enabled=False)
+    # No reconciler, no membership record: the canonical name's A records, as
+    # always. No marker is asked for either.
+    looked_up = _dns(
+        monkeypatch, {"api.example": ["192.0.2.1", "192.0.2.2"], MEMBERSHIP: FLEET}, marker=None
     )
+    settings = _gcp_settings(synthetic_regional_probes_enabled=False)
+
+    discovery = collector.discover_receipt_keys(settings)
 
     assert discovery == collector.ReceiptKeyDiscovery(
         _canonical_targets(["192.0.2.1", "192.0.2.2"]), ()
     )
     assert looked_up == ["api.example"]
+
+    # A canonical name that cannot be resolved, or has no IPv4 address, is
+    # an incomplete run there too.
+    for answer, reason in ((None, "the name could not be resolved"), ([], "the name has no IPv4 address")):
+        _dns(monkeypatch, {"api.example": answer})
+        assert collector.discover_receipt_keys(settings) == collector.ReceiptKeyDiscovery(
+            [], (("api.example", reason),)
+        )
 
 
 def test_the_membership_name_is_derived_from_the_canonical_name() -> None:

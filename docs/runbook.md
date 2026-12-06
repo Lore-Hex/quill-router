@@ -732,14 +732,21 @@ On GCP the collector reads the gateways from
 `_gateway-vms.api.trustedrouter.com`, the attested membership quill-cloud-proxy's
 DNS reconciler publishes beside the canonical name in every balancer setting
 ([design](design/gateway-load-balancer.md), step 4, "Receipt keys"). A run
-that logs `receipt_key_membership_unreadable` could not read it and answers
-503. Check it with `dig +short _gateway-vms.api.trustedrouter.com A | wc -l`
-(the instance count; no need to paste the addresses). If it is missing, the
-reconciler is not writing it: look at the reconciler job's
-`reconcile: membership` lines (quill-cloud-proxy
-`docs/runbooks/gateway-balancer.md`, "The membership record"). A resolver that
-cached its absence keeps failing runs until the zone's negative-answer
-lifetime ends. A run whose only errors are members that refuse connections
+that logs `receipt_key_membership_unreadable` could not read it, or refused
+it, and answers 503. The log line says which: `error=its freshness marker is
+<n> s old, over the 900 s limit` means the reconciler has not verified the
+record for 15 minutes. Check both with
+`dig +short _gateway-vms.api.trustedrouter.com A | wc -l` (the instance count;
+no need to paste the addresses) and
+`dig +short _gateway-vms.api.trustedrouter.com TXT` (`"v1 at=<unix seconds>"`;
+compare with `date +%s`). A stale or missing marker means the reconciler is
+not reconciling the record: look at the reconciler job's
+`reconcile: ERROR: membership` and `[FAIL]` lines, or for a pass below its
+floor (quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "The membership
+record"). A resolver that cached its absence keeps failing runs until the
+zone's negative-answer lifetime ends. `receipt_key_collection_failed` with a
+`region target` or `targets discovered` reason is a configured target that
+did not resolve, or more targets than one run reads (128). A run whose only errors are members that refuse connections
 during a rollout is the window that runbook describes, and clears with the
 reconciler's next pass.
 

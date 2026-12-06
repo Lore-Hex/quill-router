@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import socket
 import ssl
 import time
@@ -41,6 +42,18 @@ RECEIPT_KEY_MAX_TARGETS = 128
 # quill-cloud-proxy's DNS reconciler publishes this prefix on the canonical name.
 MEMBERSHIP_PREFIX = "_gateway-vms."
 MEMBERSHIP_LOOKUP_SECONDS = 3.0
+# The membership's freshness marker, a TXT value `v1 at=<unix seconds>` at the
+# same name: when a reconciler pass last verified the record. The reconciler
+# rewrites it at most every five minutes, on passes two minutes apart, so
+# while its passes succeed the marker is at most about eight minutes old, and
+# nine once a resolver has cached it for its 60-second lifetime. Fifteen
+# minutes leaves room for about three passes that fail or are skipped (a
+# deploy's drain changes refuse a pass, say) before a run refuses the record;
+# past that, the record is no longer known to be reconciled.
+MEMBERSHIP_MARKER_MAX_AGE_SECONDS = 15 * 60
+# A marker this far ahead of this clock is not one the reconciler wrote.
+MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS = 5 * 60
+_MEMBERSHIP_MARKER = re.compile(r"v1 at=([0-9]{1,12})")
 
 
 @dataclass(frozen=True, order=True)
@@ -68,8 +81,8 @@ def _ipv4_addresses(host: str) -> list[str]:
     return sorted(addresses)
 
 
-def _resolve(public_host: str, resolve_host: str) -> list[str]:
-    """A name's IPv4 addresses. A failed lookup is a warning and no address."""
+def _resolve(public_host: str, resolve_host: str) -> list[str] | None:
+    """A name's IPv4 addresses, or None (and a warning) if the lookup failed."""
 
     try:
         return _ipv4_addresses(resolve_host)
@@ -80,7 +93,23 @@ def _resolve(public_host: str, resolve_host: str) -> list[str]:
             resolve_host,
             exc,
         )
-        return []
+        return None
+
+
+def _resolved_or_why(public_host: str, resolve_host: str) -> list[str] | str:
+    """A name's IPv4 addresses, or why it has none for this run."""
+
+    addresses = _resolve(public_host, resolve_host)
+    if addresses is None:
+        return "the name could not be resolved"
+    if not addresses:
+        logger.warning(
+            "receipt_key_dns_failed host=%s endpoint=%s error=no IPv4 address",
+            public_host,
+            resolve_host,
+        )
+        return "the name has no IPv4 address"
+    return addresses
 
 
 def regional_gateway_hosts(settings: Settings) -> list[str]:
@@ -108,39 +137,92 @@ def gateway_membership_name(canonical_host: str) -> str:
 
     An A record beside the canonical name (_gateway-vms.api.trustedrouter.com
     for api.trustedrouter.com), holding exactly the instances the canonical
-    name would get with the gateway load balancer `off`: attested in the
-    reconciler's last pass, in a region that gets canonical traffic, and not
-    leaving their group. It never holds the balancer's address, and it keeps
-    its last-good value below the reconciler's floor, as the canonical name
-    does (docs/design/gateway-load-balancer.md, "Receipt keys").
+    name would get with the gateway load balancer `off`, attested in the
+    reconciler's last pass and in a region that gets canonical traffic, less
+    any instance its group is deleting or abandoning. It never holds the
+    balancer's address, and it keeps its last-good value below the
+    reconciler's floor, as the canonical name does, while its freshness
+    marker ages (docs/design/gateway-load-balancer.md, "Receipt keys").
     """
 
     return MEMBERSHIP_PREFIX + canonical_host.rstrip(".")
 
 
-def _membership_addresses(canonical_host: str) -> list[str] | None:
-    """The membership record's IPv4 addresses, or None when it cannot be read.
+def _now() -> float:
+    return time.time()
 
-    A name that does not exist, an empty answer, a timeout, a resolver failure
-    or an address that is not IPv4 are all None: the run then cannot know
+
+class _MembershipRefused(Exception):
+    """The membership record's freshness marker does not vouch for it."""
+
+
+def _membership_marker_age(name: str) -> float:
+    """Seconds since the membership's freshness marker, read once.
+
+    Raises _MembershipRefused if the marker is missing, is not exactly one
+    value `v1 at=<unix seconds>`, is older than
+    MEMBERSHIP_MARKER_MAX_AGE_SECONDS, or is more than
+    MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS ahead of this clock. A lookup that
+    fails otherwise raises as the resolver does.
+    """
+
+    try:
+        answer = list(
+            dns.resolver.resolve(name, "TXT", lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False)
+        )
+    except (dns.resolver.NXDOMAIN, dns.resolver.NoAnswer):
+        raise _MembershipRefused("it has no freshness marker") from None
+    if len(answer) != 1:
+        raise _MembershipRefused(f"its freshness marker has {len(answer)} values, not one")
+    try:
+        value = b"".join(answer[0].strings).decode("ascii")
+    except UnicodeDecodeError:
+        value = ""
+    match = _MEMBERSHIP_MARKER.fullmatch(value)
+    if match is None:
+        raise _MembershipRefused("its freshness marker is malformed")
+    age = _now() - int(match.group(1))
+    if age > MEMBERSHIP_MARKER_MAX_AGE_SECONDS:
+        raise _MembershipRefused(
+            f"its freshness marker is {int(age)} s old, over the "
+            f"{MEMBERSHIP_MARKER_MAX_AGE_SECONDS} s limit"
+        )
+    if -age > MEMBERSHIP_MARKER_MAX_AHEAD_SECONDS:
+        raise _MembershipRefused(f"its freshness marker is {int(-age)} s ahead of this clock")
+    return age
+
+
+def _membership_addresses(canonical_host: str) -> list[str] | str:
+    """The membership record's IPv4 addresses, or why this run cannot use it.
+
+    The freshness marker is read first: missing, malformed, stale or ahead of
+    this clock, the record is not used, since it is no longer known to be
+    what the reconciler last verified. Then the A record: a name that does
+    not exist, an empty answer, a timeout, a resolver failure or an address
+    that is not IPv4 are all refusals too. Either way the run cannot know
     which gateways it should have read, and reports itself incomplete.
     """
 
     name = gateway_membership_name(canonical_host)
     try:
         # Absolute name and no search list: one query for this name only.
+        age = _membership_marker_age(name + ".")
         answer = dns.resolver.resolve(
             name + ".", "A", lifetime=MEMBERSHIP_LOOKUP_SECONDS, search=False
         )
         addresses = {str(ipaddress.IPv4Address(record.to_text())) for record in answer}
+    except _MembershipRefused as exc:
+        logger.warning("receipt_key_membership_unreadable name=%s error=%s", name, exc)
+        return f"the gateway membership record was refused: {exc}"
     except (dns.exception.DNSException, OSError, ValueError) as exc:
         logger.warning(
             "receipt_key_membership_unreadable name=%s error=%s", name, type(exc).__name__
         )
-        return None
+        return "the gateway membership record could not be read"
     if not addresses:
         logger.warning("receipt_key_membership_unreadable name=%s error=empty", name)
-        return None
+        return "the gateway membership record could not be read"
+    logger.info("receipt_key_membership name=%s members=%d marker_age=%d", name, len(addresses), age)
     return sorted(addresses)
 
 
@@ -167,14 +249,17 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     which a run would reach one gateway, and in every setting the membership
     holds every gateway it holds by its own address. The per-region names are
     not read either: they can list a gateway that is no longer a member, or
-    miss one that is. A membership record that cannot be read makes the run
-    incomplete.
+    miss one that is. A membership record that cannot be read, or whose
+    freshness marker is missing or stale, makes the run incomplete.
 
     A standalone deployment (TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false, as
     for the per-region names) has no reconciler and no membership record:
     its targets are the canonical name's A records, as always.
 
-    Every configured region target is added in both cases, as always.
+    Every configured region target is added in both cases, as always. A name
+    read in either case that cannot be resolved or has no IPv4 address makes
+    the run incomplete, and so do targets past RECEIPT_KEY_MAX_TARGETS, which
+    this run does not read.
     """
 
     canonical_host = urlsplit(settings.api_base_url).hostname
@@ -184,23 +269,27 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
     incomplete: list[tuple[str, str]] = []
     if settings.synthetic_regional_probes_enabled:
         members = _membership_addresses(canonical_host)
-        if members is None:
-            incomplete.append((
-                gateway_membership_name(canonical_host),
-                "the gateway membership record could not be read",
-            ))
+        if isinstance(members, str):
+            incomplete.append((gateway_membership_name(canonical_host), members))
         else:
             targets.update(
                 ReceiptKeyTarget(host=canonical_host, connect_ip=address) for address in members
             )
     else:
-        targets.update(
-            ReceiptKeyTarget(host=canonical_host, connect_ip=address)
-            for address in _resolve(canonical_host, canonical_host)
-        )
+        canonical = _resolved_or_why(canonical_host, canonical_host)
+        if isinstance(canonical, str):
+            incomplete.append((canonical_host, canonical))
+        else:
+            targets.update(
+                ReceiptKeyTarget(host=canonical_host, connect_ip=address) for address in canonical
+            )
     for entry in parse_gateway_region_targets(settings.synthetic_gateway_region_targets):
         public_host = entry.public_host or canonical_host
-        for address in _resolve(public_host, entry.connect_host):
+        resolved = _resolved_or_why(public_host, entry.connect_host)
+        if isinstance(resolved, str):
+            incomplete.append((entry.connect_host, f"region target {entry.name}: {resolved}"))
+            continue
+        for address in resolved:
             targets.add(ReceiptKeyTarget(host=public_host, connect_ip=address))
     ordered = sorted(targets)
     if len(ordered) > RECEIPT_KEY_MAX_TARGETS:
@@ -209,6 +298,11 @@ def discover_receipt_keys(settings: Settings) -> ReceiptKeyDiscovery:
             len(ordered),
             RECEIPT_KEY_MAX_TARGETS,
         )
+        incomplete.append((
+            canonical_host,
+            f"{len(ordered)} targets discovered; the {len(ordered) - RECEIPT_KEY_MAX_TARGETS} "
+            f"past the limit of {RECEIPT_KEY_MAX_TARGETS} were not read",
+        ))
     return ReceiptKeyDiscovery(ordered[:RECEIPT_KEY_MAX_TARGETS], tuple(incomplete))
 
 

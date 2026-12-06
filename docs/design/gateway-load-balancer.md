@@ -659,12 +659,26 @@ is a reviewed change:
   receipt key per address, so with the balancer's address alone it would
   have seen one VM per run. It now reads the gateways from a record the DNS
   reconciler publishes for that purpose: `_gateway-vms.api.trustedrouter.com`
-  (and the same beside the mirror), an A record holding exactly the
-  instances the canonical name would get with `off`, attested in the
-  reconciler's last pass, in a region that gets canonical traffic, and not
-  leaving their group. It is written in every setting, just before the
-  canonical record, and never holds the balancer's address. Below the floor
-  it keeps its last-good value, as the canonical name does.
+  (and the same beside the mirror), an A record holding the instances the
+  canonical name would get with `off`, attested in the reconciler's last
+  pass and in a region that gets canonical traffic, less any instance its
+  group is deleting or abandoning, in every setting (with `off` the groups
+  are read for this record alone). It is written just before the canonical
+  record and never holds the balancer's address. Below the floor it keeps
+  its last-good value, as the canonical name does.
+
+  Beside it is a freshness marker, a TXT value `v1 at=<unix seconds>` at the
+  same name: when a reconciler pass last verified the record. The
+  reconciler rewrites it at most every five minutes, so while its passes
+  succeed the marker is at most about eight minutes old (nine with a
+  resolver's 60 s cache). The collector refuses the record when the marker
+  is missing, malformed, more than 15 minutes old or more than five minutes
+  ahead of its clock: about three failed or skipped passes of slack before a
+  record that stopped being reconciled is refused rather than trusted. The
+  canonical names never wait on this record: a pass whose membership write
+  fails still publishes them, then ends with a `[FAIL]` line that the
+  reconciler's fatal alert reads (`infra/dns_reconciler_alerts.tf`), and the
+  marker ages.
 
   Every address it lists is a target, with the canonical name as server name
   and `Host`, as before, and a run is complete when every one was read. The
@@ -677,20 +691,24 @@ is a reviewed change:
   leaves the record on the next pass, within the record's 60 s lifetime.
 
   A record that cannot be read (it does not exist, a negative answer is
-  cached, the lookup fails, it is empty) makes the run incomplete (503, no
-  heartbeat): the run cannot know which VMs it missed. A standalone
-  deployment without the reconciler (`TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false`)
-  reads the canonical name's A records, as before. The record is written by
-  the reconciler change above, which has to be live before this collector:
-  merged, the reconciler job redeployed, and the record resolving.
+  cached, the lookup fails, it is empty) or that the marker does not vouch
+  for makes the run incomplete (503, no heartbeat): the run cannot know
+  which VMs it missed. So does a configured region target that does not
+  resolve or has no IPv4 address, and so do targets past the collector's
+  limit of 128, which the run does not read. A standalone deployment without
+  the reconciler (`TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false`) reads the
+  canonical name's A records, as before, and a lookup of it that fails is
+  incomplete too. The record and its marker are written by the reconciler
+  change above, which has to be live before this collector: merged, the
+  reconciler job redeployed, and both resolving.
 
   One consequence to watch: a VM the record lists that is deleted before the
   reconciler's next pass (within its two minutes and the record's lifetime)
   makes a run incomplete. One such run is not a page; two in a row leave the
   collector's heartbeat stale past its 11 minutes, and the remediator pages.
   The canonical name has the same window today. A reconciler rolled back to
-  a release from before the record leaves it frozen; the reconciler's
-  runbook says to delete it then, so that runs fail loudly.
+  a release from before the record leaves it frozen, and its marker ages:
+  runs are refused within 15 minutes.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
