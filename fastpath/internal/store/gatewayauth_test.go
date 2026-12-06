@@ -813,6 +813,25 @@ func TestTheRetriedCommitReportsAlreadyExists(t *testing.T) {
 	}
 }
 
+func TestLeasedInsertReportCodeDistinguishesOwnDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		err, cause error
+		want       codes.Code
+	}{
+		{context.Canceled, context.DeadlineExceeded, codes.DeadlineExceeded},
+		{status.Error(codes.Canceled, "client stopped"), context.DeadlineExceeded, codes.DeadlineExceeded},
+		{status.Error(codes.Canceled, "upstream stopped"), nil, codes.Canceled},
+		{context.Canceled, context.Canceled, codes.Canceled},
+		{nil, context.DeadlineExceeded, codes.OK},
+		{status.Error(codes.AlreadyExists, "committed"), context.DeadlineExceeded, codes.AlreadyExists},
+		{status.Error(codes.Aborted, "refused"), context.DeadlineExceeded, codes.Aborted},
+	} {
+		if got := leasedInsertReportCode(tc.err, tc.cause); got != tc.want {
+			t.Errorf("error %v, cause %v: got %v, want %v", tc.err, tc.cause, got, tc.want)
+		}
+	}
+}
+
 // TestEachRefusedCommitsOutcome: the commit is answered with each code and
 // never applied. The codes §8.4 says prove nothing applied are Failed; the
 // rest are Unknown, NotFound, FailedPrecondition and the credential codes
