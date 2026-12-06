@@ -277,13 +277,15 @@ it on needs, so an owner does them first.
    carries. No predefined role carries `cloudquotas.quotas.update` with less
    than `roles/cloudquotas.admin`, which adds only that permission to what
    `roles/viewer` gives. The narrowest grant is a custom role with the two
-   permissions:
+   permissions. `cloudquotas.quotas.update` is not limited to these quotas:
+   it also covers the project's other quota preferences, for any service,
+   and its quota adjuster settings, all within Cloud Quotas.
 
    ```bash
    gcloud iam roles create trustedRouterQuotaRequester \
      --project=quill-cloud-proxy \
      --title="TrustedRouter Quota Requester" \
-     --description="Files and updates quota preferences; nothing else." \
+     --description="Reads and updates Cloud Quotas preferences and adjuster settings; nothing outside Cloud Quotas." \
      --permissions=cloudquotas.quotas.get,cloudquotas.quotas.update \
      --stage=GA
    gcloud projects add-iam-policy-binding quill-cloud-proxy \
@@ -296,26 +298,57 @@ it on needs, so an owner does them first.
    requires one for an increase and may write to it before it decides, so it
    must be a mailbox someone reads: a Google account, not a group, with quota
    update permission on the project (an owner has it). Not a service account,
-   which has no mailbox. This repository is public, so the address is not in
-   it; Terraform reads the secret and keeps the value hidden in plans.
+   which has no mailbox. Store the bare address: no `user:` or `mailto:`
+   prefix, no name or angle brackets. This repository is public, so the
+   address is not in it; Terraform reads the secret and keeps the value
+   hidden in plans.
 
    ```bash
    printf '%s' 'MAILBOX' | gcloud secrets create tr-quota-contact-email \
      --project=quill-cloud-proxy --replication-policy=automatic --data-file=-
    ```
 
-Before turning it on, check that no preference exists yet for these quotas
-(one filed by hand in the console would make the creation fail; adopt it
-with an import block instead, as the file explains):
+Before turning it on, check the stored address yourself, in your own
+terminal: what the plan can check is only its shape. The plan stops, without
+quoting it, on anything but one plain address, and on a googlegroups.com
+group or a service account. A well-formed address with a typo, a group on a
+company domain, or an account without quota update permission passes the
+plan. Then the apply fails when Google refuses the preferences, after the
+rest of that apply's changes have gone out, and every later apply of this
+root fails the same way until the secret or the switch is fixed; or Google
+accepts them and writes to the wrong mailbox. The apply job masks the
+address in its log while the switch is on, but a refusal still wedges it.
+
+```bash
+contact="$(gcloud secrets versions access latest --secret=tr-quota-contact-email --project=quill-cloud-proxy)"
+printf '%s\n' "$contact"
+gcloud projects get-iam-policy quill-cloud-proxy \
+  --flatten="bindings[].members" \
+  --filter="bindings.members=user:${contact}" \
+  --format="value(bindings.role)"
+```
+
+The first command prints the address: it must be the one you meant, spelled
+right, and a mailbox someone reads. The second lists the roles bound to it as
+a `user:` member, which a group or a service account never is. One of them
+must carry `cloudquotas.quotas.update`: `roles/owner`, `roles/editor`,
+`roles/cloudquotas.admin` or the custom role above. An empty list means the
+address is not a Google account with its own binding in this project; fix
+that, or store another address, before turning the switch on.
+
+Check too that no preference exists yet for these quotas (one filed by hand
+in the console would make the creation fail; adopt it with an import block
+instead, as the file explains):
 
 ```bash
 gcloud beta quotas preferences list --project=quill-cloud-proxy
 ```
 
-Then open a pull request that sets the switch to `true` and the pinned value
-in `tests/test_gateway_attestation_quotas_terraform.py` with it. Its plan
-shows the eight preferences and one read of the secret. The post-merge apply
-files the requests. Afterwards, the same `gcloud beta quotas preferences list`
+Then open a pull request that sets the switch to `true` and `ENABLED` in
+`tests/test_gateway_attestation_quotas_terraform.py` to `True` with it. The
+pull request's checks validate the root but do not plan it; the post-merge
+apply job masks the address, then plans (eight preferences and one read of
+the secret) and files the requests. Afterwards, the same `gcloud beta quotas preferences list`
 shows each request's `reconciling`, `grantedValue` and `stateDetail`, and the
 plan of this root warns while a decided request was approved below 1,200.
 

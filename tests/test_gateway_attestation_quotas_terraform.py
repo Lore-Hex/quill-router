@@ -9,19 +9,27 @@ properties a later edit must not lose without saying so:
 - on, both quotas are raised, to at least 1,200 a minute, in every region the
   gateway groups run in (read from infra/gateway_lb.tf) and only there, in the
   project the groups run in;
-- the contact address comes from a secret, never from this public repository,
-  and a value that is not one mailbox stops the plan without being quoted;
-- a request approved below what it asked for warns on every plan, never fails it;
+- the contact address comes from a secret, never from this public repository;
+  a value that is not one plain mailbox address stops the plan without being
+  quoted, and the apply job masks the value in its log before Terraform runs;
+- a request approved below what it asked for, or denied, warns on every plan,
+  never fails it;
 - the file does nothing else, and nothing in it lets the API lower a quota
   below what is in use.
 """
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.test_gateway_lb_terraform import (
     GATEWAY_GROUPS,
@@ -50,8 +58,9 @@ DEFAULT = 300
 CONTACT_SECRET = "tr-quota-contact-email"  # noqa: S105 - a Secret Manager secret's name, not its value
 CONTACT_DATA = "data.google_secret_manager_secret_version.gateway_attestation_quota_contact"
 
-# Off until an owner has done the three steps in infra/README.md ("Gateway
-# attestation quotas"). The pull request that turns it on changes this too.
+# Where the switch is now: off until an owner has done the three steps in
+# infra/README.md ("Gateway attestation quotas"). The pull request that turns
+# it on changes this too; every other test here holds in either state.
 ENABLED = False
 SWITCH = re.compile(r"^  gateway_attestation_quotas_enabled = (true|false)$", re.MULTILINE)
 
@@ -166,19 +175,44 @@ def instances(text: str) -> dict[str, dict[str, str]]:
     return rendered
 
 
+def with_switch(text: str, on: bool) -> str:
+    """The file with its switch set to `on`, whatever it is set to now."""
+    assert len(SWITCH.findall(text)) == 1, "local.gateway_attestation_quotas_enabled is not one true or false literal"
+    return SWITCH.sub(f"  gateway_attestation_quotas_enabled = {'true' if on else 'false'}", text)
+
+
 def turned_on(text: str) -> str:
-    return text.replace("  gateway_attestation_quotas_enabled = false\n", "  gateway_attestation_quotas_enabled = true\n")
+    return with_switch(text, True)
 
 
-def test_the_file_is_off_until_an_owner_turns_it_on() -> None:
-    text = source()
-    assert switch(text) is ENABLED
+def turned_off(text: str) -> str:
+    return with_switch(text, False)
+
+
+def test_off_the_file_declares_nothing_and_reads_no_secret() -> None:
+    text = turned_off(source())
+    assert switch(text) is False
     assert instances(text) == {}
-    # Off, nothing reads the secret either: the read is the switch's too.
+    # The secret is read only with the switch on: the read is the switch's too,
+    # and nothing else here looks at it.
     assert re.findall(r"^  count\s*=\s*(.+)$", block(text, CONTACT_BLOCK), re.MULTILINE) == [
         "local.gateway_attestation_quotas_enabled ? 1 : 0"
     ]
     assert text.count("local.gateway_attestation_quotas_enabled") == 2
+
+
+def test_on_the_file_files_one_request_per_quota_and_region() -> None:
+    text = turned_on(source())
+    assert switch(text) is True
+    assert len(instances(text)) == len(QUOTA_IDS) * len(REGIONS) == 8
+
+
+def test_the_switch_is_where_the_owner_left_it() -> None:
+    # The deployment state, apart from the behaviour above: the pull request
+    # that turns the requests on sets ENABLED with the switch.
+    text = source()
+    assert switch(text) is ENABLED
+    assert len(instances(text)) == (8 if ENABLED else 0)
 
 
 def test_both_quotas_are_raised_in_every_gateway_region() -> None:
@@ -234,6 +268,116 @@ def test_the_preference_ids_are_short_and_plain() -> None:
         assert re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", instance["name"]), instance["name"]
 
 
+CONTACT_VALUE = "trimspace(local.gateway_attestation_quota_contact)"
+SHAPE_CLAUSE = re.compile(r'can\(regex\("((?:[^"\\]|\\.)*)", ' + re.escape(CONTACT_VALUE) + r"\)\)")
+# Syntax Python's re and Terraform's RE2 read differently: RE2 takes {,n} as
+# text and refuses lookarounds and back references, so a test run in Python
+# would pass a rule that refuses everything in Terraform.
+RE2_DIVERGENT = re.compile(r"\{,|\(\?[=!<]|\\[1-9]")
+ENDING_CLAUSE = re.compile(r"!endswith\(lower\(" + re.escape(CONTACT_VALUE) + r'\), "([a-z0-9@.-]+)"\)')
+
+# What the rule must take: one plain address, trimmed as Terraform trims it.
+ACCEPTED = [
+    "ops@example.com",
+    "first.last+quota@mail.example.co.uk",
+    "a_b%c-d@sub-domain.example.io",
+    "team5+quota@example.com",
+    "first.Last_5%x-y@example.com",
+    "a.b.c@example.com",
+    "ops@5mail.s3-eu2.example.com",
+    "ops@x.example.com",
+    "  ops@example.com\n",
+    "OPS@EXAMPLE.COM",
+    "x@" + "a" * 63 + ".com",
+]
+# What it must refuse: what an owner might paste by mistake, what the API
+# refuses (groups, service accounts), and what is not one address.
+REFUSED = [
+    "user:ops@example.com",
+    "group:ops@example.com",
+    "serviceAccount:ops@example.com",
+    "mailto:ops@example.com",
+    '"ops@example.com"',
+    '"ops@example.com',
+    "'ops@example.com",
+    "<ops@example.com>",
+    "<ops@example.com",
+    "Ops Team <ops@example.com>",
+    "ops.user:x@example.com",
+    "first.<last>@example.com",
+    "ops@example..com",
+    "ops@.example.com",
+    "ops@-example.com",
+    "ops@example-.com",
+    "ops@exa_mple.com",
+    "ops@example.com.",
+    ".ops@example.com",
+    "ops.@example.com",
+    "op..s@example.com",
+    "ops@example",
+    "ops@example.c",
+    "ops@example.c0m",
+    "ops@@example.com",
+    "ops\\@example.com",
+    "@example.com",
+    "ops",
+    "",
+    "   ",
+    "ops@example.com, other@example.com",
+    "ops@example.com other@example.com",
+    "ops@example.com\nother@example.com",
+    "ops@example.com;",
+    "x@" + "a" * 64 + ".com",
+    "example@googlegroups.com",
+    "Example@GoogleGroups.COM",
+    "tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com",
+    "1234-compute@developer.gserviceaccount.com",
+]
+
+
+def hcl_string(literal: str) -> str:
+    """The value of an HCL quoted string's contents, for the escapes a regex needs and nothing else."""
+    assert "${" not in literal and "%{" not in literal, f"a template sequence in {literal}"
+    value, rest = "", literal
+    while "\\" in rest:
+        before, rest = rest.split("\\", 1)
+        assert rest[:1] in ("\\", '"'), f"an escape this test does not read in {literal}"
+        value, rest = value + before + rest[0], rest[1:]
+    return value + rest
+
+
+def contact_rule(raw: str) -> Callable[[str], bool]:
+    """The precondition's own rule, read from the Terraform, every clause one this test can run."""
+    preconditions = re.findall(r"^    precondition \{\n(.*?)^    \}$", preference(uncommented(raw)), re.MULTILINE | re.DOTALL)
+    assert len(preconditions) == 1, "not exactly one precondition"
+    condition = re.search(r"^      condition = \(\n(.*?)^      \)$", preconditions[0], re.MULTILINE | re.DOTALL)
+    assert condition is not None, "the condition is not a bracketed list of clauses"
+    shapes, endings = [], []
+    for clause in (part.strip() for part in condition.group(1).split("&&")):
+        if shape := SHAPE_CLAUSE.fullmatch(clause):
+            pattern = hcl_string(shape.group(1))
+            assert not RE2_DIVERGENT.search(pattern), f"Python and Terraform read this pattern differently: {pattern}"
+            shapes.append(re.compile(pattern))
+        elif ending := ENDING_CLAUSE.fullmatch(clause):
+            endings.append(ending.group(1))
+        else:
+            raise AssertionError(f"a clause this test cannot run: {clause}")
+    assert len(shapes) == 1, "not one shape for the address"
+
+    def accepts(contact: str) -> bool:
+        # trimspace, then Terraform's regex() (a search; the pattern anchors
+        # itself), then lower() and endswith().
+        trimmed = contact.strip()
+        return bool(shapes[0].search(trimmed)) and not any(trimmed.lower().endswith(end) for end in endings)
+
+    return accepts
+
+
+def misjudged(raw: str) -> list[str]:
+    accepts = contact_rule(raw)
+    return [contact for contact in ACCEPTED if not accepts(contact)] + [contact for contact in REFUSED if accepts(contact)]
+
+
 def contact_problems(raw: str) -> list[str]:
     """Why the contact is not as the file promises; empty when it is."""
     text = uncommented(raw)
@@ -253,8 +397,13 @@ def contact_problems(raw: str) -> list[str]:
     else:
         check = preconditions[0]
         message = re.findall(r'^\s*error_message\s*=\s*"(.*)"$', check, re.MULTILINE)
-        if "can(regex(" not in check or '"gserviceaccount.com"' not in check or "!endswith(" not in check:
-            problems.append("the precondition does not refuse a non-address or a service account")
+        try:
+            wrong = misjudged(raw)
+        except AssertionError as unreadable:
+            problems.append(f"the precondition is not a rule this test can run: {unreadable}")
+        else:
+            if wrong:
+                problems.append(f"the precondition misjudges {wrong}")
         if len(message) != 1 or "${" in message[0] or "%{" in message[0]:
             problems.append("the precondition's message is not fixed text")
     return problems
@@ -264,9 +413,24 @@ def test_the_contact_comes_from_a_secret_and_is_never_quoted() -> None:
     # Google may write to the contact before it decides, so it is a mailbox
     # someone reads, and this repository is public: it lives in a secret,
     # which Terraform keeps hidden in plans. The check refuses a value that
-    # is not one address, or is a service account's (no mailbox), with a
-    # message that cannot carry the value into the public apply log.
+    # is not one plain address, or is a group's or a service account's, with
+    # a message that cannot carry the value into the public apply log.
     assert contact_problems(TERRAFORM.read_text(encoding="utf-8")) == []
+
+
+def test_the_contact_rule_takes_one_plain_address_and_nothing_else() -> None:
+    # The rule as Terraform runs it, regex and all, read from the file.
+    assert misjudged(TERRAFORM.read_text(encoding="utf-8")) == []
+
+
+# Still deciding passes. Decided, it passes only when what was approved is at
+# least what was asked for; an empty or unreadable granted_value (a denial)
+# falls back to false, a warning. A conditional, because HCL's || evaluates
+# both sides and would read the granted value while Google decides.
+APPROVED_IN_FULL = (
+    "try(preference.reconciling == true, false) ? true : "
+    "try(tonumber(preference.quota_config[0].granted_value) >= tonumber(preference.quota_config[0].preferred_value), false)"
+)
 
 
 def approval_problems(text: str) -> list[str]:
@@ -277,23 +441,21 @@ def approval_problems(text: str) -> list[str]:
         "google_cloud_quotas_quota_preference.gateway_attestation"
     ]:
         problems.append("it does not read every preference")
-    condition = re.findall(r"^\s*try\((.*), true\)$", check, re.MULTILINE)
-    if len(condition) != 1:
-        problems.append("the condition is not inside try(..., true), so it could fail the plan")
-    elif condition[0] != (
-        "preference.reconciling || tonumber(preference.quota_config[0].granted_value)"
-        " >= tonumber(preference.quota_config[0].preferred_value)"
-    ):
-        problems.append("it does not compare what was approved with what was asked for, once decided")
+    body = re.search(r"^\s*for preference in .+ :\n(.*?)^\s*\]\)$", check, re.MULTILINE | re.DOTALL)
+    condition = " ".join(body.group(1).split()) if body else ""
+    if re.search(r",\s*true\s*\)", condition):
+        problems.append("a try() falls back to true, so a request it cannot read, a denial among them, passes")
+    if condition != APPROVED_IN_FULL:
+        problems.append("the condition is not: deciding passes, then approved at least asked for, else a warning")
     message = re.findall(r'^\s*error_message\s*=\s*"(.*)"$', check, re.MULTILINE)
-    if len(message) != 1 or "${" in message[0]:
+    if len(message) != 1 or "${" in message[0] or "%{" in message[0]:
         problems.append("its message is not fixed text")
     return problems
 
 
-def test_a_partial_approval_warns_and_never_fails_the_plan() -> None:
-    # A check block warns; try() keeps a value the provider has not filled in
-    # from turning the warning into an error that blocks every apply.
+def test_a_partial_approval_or_a_denial_warns_and_never_fails_the_plan() -> None:
+    # A check block warns and cannot fail the plan; try() keeps a value the
+    # provider has not filled in from passing silently.
     assert approval_problems(source()) == []
 
 
@@ -320,11 +482,17 @@ def test_the_checks_find_what_they_guard_against() -> None:
     raw = TERRAFORM.read_text(encoding="utf-8")
     text = source()
 
-    off = "  gateway_attestation_quotas_enabled = false\n"
-    assert text.count(off) == 1
-    assert switch(turned_on(text)) is not ENABLED
+    current = f"  gateway_attestation_quotas_enabled = {'true' if ENABLED else 'false'}\n"
+    assert text.count(current) == 1
+    assert switch(with_switch(text, not ENABLED)) is not ENABLED
+    assert len(instances(with_switch(text, not ENABLED))) == (0 if ENABLED else 8)
     with pytest.raises(AssertionError):
-        switch(text.replace(off, "  gateway_attestation_quotas_enabled = var.on\n"))
+        switch(text.replace(current, "  gateway_attestation_quotas_enabled = var.on\n"))
+    with pytest.raises(AssertionError):
+        turned_on(text.replace(current, current + current))
+    unswitched = '  count = local.gateway_attestation_quotas_enabled ? 1 : 0\n'
+    assert text.count(unswitched) == 1
+    assert text.replace(unswitched, "  count = 1\n").count("local.gateway_attestation_quotas_enabled") != 2
 
     line = f"  gateway_attestation_quota_value = {VALUE}\n"
     assert text.count(line) == 1
@@ -366,22 +534,53 @@ def test_the_checks_find_what_they_guard_against() -> None:
     secret = f'  secret  = "{CONTACT_SECRET}"\n'
     assert raw.count(secret) == 1
     assert contact_problems(raw.replace(secret, '  secret  = "tr-laptop-key-known-addresses"\n')) != []
-    refusal = '        && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), "gserviceaccount.com")\n'
-    assert raw.count(refusal) == 1
-    assert contact_problems(raw.replace(refusal, "")) != []
-    fixed = 'error_message = "The secret tr-quota-contact-email must hold one mailbox address'
+    for refusal in ('"gserviceaccount.com")\n', '"@googlegroups.com")\n'):
+        line = f"        && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), {refusal}"
+        assert raw.count(line) == 1
+        assert contact_problems(raw.replace(line, "")) != []
+    shape = re.search(r'can\(regex\("([^"]*)", trimspace', raw)
+    assert shape is not None and raw.count(shape.group(1)) == 1
+    for weaker in (".*", "@", "^[^@\\\\s,]+@[^@\\\\s,]+\\\\.[A-Za-z]{2,}$", shape.group(1).lstrip("^"), shape.group(1).rstrip("$")):
+        assert misjudged(raw.replace(shape.group(1), weaker)) != [], weaker
+    assert contact_problems(raw.replace(shape.group(1), ".*")) != []
+    for unreadable in (
+        raw.replace("\n        && !endswith", "\n        || !endswith", 1),
+        raw.replace("&& !endswith(lower(", "&& endswith(lower(", 1),
+        raw.replace("trimspace(local.gateway_attestation_quota_contact)))", "local.gateway_attestation_quota_contact))", 1),
+        raw.replace(shape.group(1), shape.group(1) + "${local.gcp_project_id}"),
+        raw.replace("{0,61}", "{,61}"),
+        raw.replace("^[A-Za-z0-9_%+-]+", "^(?=[a-z])[A-Za-z0-9_%+-]+"),
+    ):
+        assert unreadable != raw
+        with pytest.raises(AssertionError):
+            misjudged(unreadable)
+        assert contact_problems(unreadable) != []
+    fixed = 'error_message = "The secret tr-quota-contact-email must hold one plain mailbox address'
     assert raw.count(fixed) == 1
-    quoting = 'error_message = "The secret tr-quota-contact-email (${local.gateway_attestation_quota_contact}) must hold one mailbox address'
+    quoting = 'error_message = "The secret tr-quota-contact-email (${local.gateway_attestation_quota_contact}) must hold one plain mailbox address'
     assert contact_problems(raw.replace(fixed, quoting)) != []
 
-    lenient = "      try(preference.reconciling || "
-    assert text.count(lenient) == 1
-    strict = text.replace(lenient, "      (preference.reconciling || ").replace(
-        "quota_config[0].preferred_value), true)\n", "quota_config[0].preferred_value))\n"
-    )
-    assert strict != text and approval_problems(strict) != []
-    assert approval_problems(text.replace("preference.reconciling || ", "")) != []
-    assert approval_problems(text.replace(">= tonumber(preference.quota_config[0].preferred_value)", "> 0")) != []
+    assert text.count(APPROVED_IN_FULL) == 1
+    for weaker in (
+        # Round 1's: a denial with no granted value passed, through try's true.
+        "try(preference.reconciling || tonumber(preference.quota_config[0].granted_value)"
+        " >= tonumber(preference.quota_config[0].preferred_value), true)",
+        APPROVED_IN_FULL.removesuffix(", false)") + ", true)",
+        APPROVED_IN_FULL.replace("try(preference.reconciling == true, false)", "try(preference.reconciling == true, true)"),
+        APPROVED_IN_FULL.replace("try(preference.reconciling == true, false)", "preference.reconciling"),
+        APPROVED_IN_FULL.replace(" >= ", " > "),
+        APPROVED_IN_FULL.replace("? true :", "? false :"),
+        APPROVED_IN_FULL.replace("tonumber(preference.quota_config[0].preferred_value)", "0"),
+    ):
+        assert weaker != APPROVED_IN_FULL
+        assert approval_problems(text.replace(APPROVED_IN_FULL, weaker)) != [], weaker
+    assert any("falls back to true" in problem for problem in approval_problems(
+        text.replace(APPROVED_IN_FULL, APPROVED_IN_FULL.removesuffix(", false)") + ", true)")
+    ))
+    templated = 'shows which."'
+    assert text.count(templated) == 1
+    for sequence in ("${local.gcp_project_id}", "%{if true}x%{endif}"):
+        assert approval_problems(text.replace(templated, f'shows which {sequence}."')) != []
 
     extra = '\nresource "google_project_service" "quotas" {\n  service = "cloudquotas.googleapis.com"\n}\n'
     assert CONFIGURATION_BLOCKS.findall(text + extra) != DECLARED
@@ -395,3 +594,168 @@ def test_the_checks_find_what_they_guard_against() -> None:
     expected = [["preferred_value = local.gateway_attestation_quota_value"]]
     assert quota_configs(text.replace(configs, configs + "\n" + configs)) != expected
     assert quota_configs(text.replace(configs, '  dynamic "quota_config" {\n    for_each = [1]\n  }\n')) != expected
+
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+MASK_STEP = "Mask the quota contact address"
+PLAN_OR_APPLY = re.compile(r"\bterraform\b[^\n]*\b(?:plan|apply)\b")
+SECRET_READ = f"secrets versions access latest --secret={CONTACT_SECRET} --project={PROJECT}"
+
+
+def workflows() -> dict[str, dict]:
+    return {path.name: yaml.safe_load(path.read_text(encoding="utf-8")) for path in sorted(WORKFLOWS.glob("*.y*ml"))}
+
+
+def terraform_jobs(found: dict[str, dict]) -> dict[tuple[str, str], list[dict]]:
+    """Every job, in every workflow, that runs a Terraform plan or apply: the jobs that can read the secret."""
+    jobs = {}
+    for file, workflow in found.items():
+        for name, job in (workflow.get("jobs") or {}).items():
+            steps = job.get("steps") or []
+            if any(PLAN_OR_APPLY.search(str(step.get("run", ""))) for step in steps):
+                jobs[(file, name)] = steps
+    return jobs
+
+
+def mask_step_problems(steps: list[dict]) -> list[str]:
+    """Why a job's mask step does not run first, every time, quietly; empty when it does."""
+    named = [index for index, step in enumerate(steps) if step.get("name") == MASK_STEP]
+    if len(named) != 1:
+        return ["the job has no single mask step"]
+    mask = named[0]
+    step = steps[mask]
+    problems = []
+    terraform = [
+        index
+        for index, other in enumerate(steps)
+        if index != mask
+        and ("setup-terraform" in str(other.get("uses", "")) or re.search(r"\bterraform\b", str(other.get("run", ""))))
+    ]
+    if not terraform or min(terraform) < mask:
+        problems.append("a Terraform step runs before the mask")
+    signed_in = [index for index, other in enumerate(steps) if "/gcp-auth@" in str(other.get("uses", ""))]
+    if not signed_in or min(signed_in) > mask:
+        problems.append("the mask runs before the job can read the secret")
+    checkout = [other for other in steps if str(other.get("uses", "")).startswith("actions/checkout@")]
+    if len(checkout) != 1 or (checkout[0].get("with") or {}).get("path") != "src":
+        problems.append("the repository is not checked out at src/, where the mask step reads the switch")
+    if "if" in step or "continue-on-error" in step or step.get("shell") != "bash":
+        problems.append("the mask step can be skipped, or fail without stopping the job")
+    run = str(step.get("run", ""))
+    if not run.startswith("set -euo pipefail\n") or re.search(r"set -[a-z]*x|xtrace|GITHUB_|\$\{\{", run):
+        problems.append("the mask step can print, pass on or splice in the value")
+    if f"src/{TERRAFORM.relative_to(ROOT).as_posix()}" not in run or SECRET_READ not in run:
+        problems.append("the mask step does not read this file's switch and its secret")
+    return problems
+
+
+def mask_behaviour_problems(run: str, root: Path) -> list[str]:
+    """Run the step's script against the file switched on and off, with a stand-in gcloud; empty when it masks right."""
+    bash = shutil.which("bash")
+    assert bash is not None
+    raw = TERRAFORM.read_text(encoding="utf-8")
+    problems = []
+
+    def run_step(on: bool, stored: str, status: int = 0) -> tuple[int, list[str], list[str]]:
+        case = Path(tempfile.mkdtemp(dir=root))
+        (case / "src" / "infra").mkdir(parents=True)
+        (case / "src" / "infra" / TERRAFORM.name).write_text(with_switch(raw, on), encoding="utf-8")
+        (case / "bin").mkdir()
+        calls = case / "gcloud-calls"
+        fake = case / "bin" / "gcloud"
+        fake.write_text(f'#!/bin/sh\necho "$*" >> "{calls}"\nprintf "%s" "$STORED"\nexit {status}\n', encoding="utf-8")
+        fake.chmod(0o755)
+        result = subprocess.run(  # noqa: S603 - the workflow's own step, with a stand-in gcloud first on PATH
+            [bash, "-c", run],
+            cwd=case,
+            env={**os.environ, "PATH": f"{case / 'bin'}{os.pathsep}{os.environ['PATH']}", "STORED": stored},
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        read = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+        return result.returncode, result.stdout.splitlines(), read
+
+    def masks(*values: str) -> list[str]:
+        return [f"::add-mask::{value}" for value in values]
+
+    # Stored with spaces and a newline around it, as a hand-made version may be.
+    expected = {
+        "  Ops.Team+quota@Example.com\n": masks("Ops.Team+quota@Example.com", "ops.team+quota@example.com"),
+        "first@example.com\n\nsecond@example.com": masks(*["first@example.com"] * 2, *["second@example.com"] * 2),
+        # The runner unescapes %25 and %0D, so the step escapes them first.
+        "a%25b@example.com": masks(*["a%2525b@example.com"] * 2),
+        "a\rb@example.com": masks(*["a%0Db@example.com"] * 2),
+        # Read and printed as stored: no backslash is taken for an escape.
+        "a\\b@example.com": masks(*["a\\b@example.com"] * 2),
+    }
+    for stored, lines in expected.items():
+        status, output, read = run_step(True, stored)
+        if status != 0 or output != lines:
+            problems.append(f"switched on, it does not mask {stored!r} as stored and in lower case, and print only that")
+        if read != [SECRET_READ]:
+            problems.append("switched on, it does not read the secret once")
+    status, output, read = run_step(True, "ops@example.com", status=1)
+    if status == 0 or output:
+        problems.append("switched on, an unreadable secret does not stop the job before Terraform runs")
+    status, output, read = run_step(False, "ops@example.com")
+    if status != 0 or output or read:
+        problems.append("switched off, it reads or prints something")
+    return problems
+
+
+def test_every_job_that_plans_masks_the_contact_before_terraform_runs(tmp_path: Path) -> None:
+    # An API refusal at apply can quote the contact, and the apply log is
+    # public; Terraform's own hiding stops at its plan. infra-apply.yml's apply
+    # job is the one job that plans this root; the mask step comes first in it.
+    jobs = terraform_jobs(workflows())
+    assert list(jobs) == [("infra-apply.yml", "apply")]
+    steps = jobs[("infra-apply.yml", "apply")]
+    assert mask_step_problems(steps) == []
+    run = next(step["run"] for step in steps if step.get("name") == MASK_STEP)
+    assert mask_behaviour_problems(run, tmp_path) == []
+
+
+def test_the_mask_checks_find_what_they_guard_against(tmp_path: Path) -> None:
+    found = workflows()
+    steps = terraform_jobs(found)[("infra-apply.yml", "apply")]
+    mask = next(index for index, step in enumerate(steps) if step.get("name") == MASK_STEP)
+    plan = next(index for index, step in enumerate(steps) if step.get("name") == "Plan static infrastructure")
+    run = steps[mask]["run"]
+
+    missing = [step for index, step in enumerate(steps) if index != mask]
+    late = [*missing[:plan], steps[mask], *missing[plan:]]
+    early = [steps[mask], *missing]
+    assert mask_step_problems(missing) != []
+    assert mask_step_problems(late) != []
+    assert mask_step_problems(early) != []
+    for change in ({"if": "${{ always() }}"}, {"continue-on-error": True}, {"shell": "sh"}):
+        assert mask_step_problems([*steps[:mask], {**steps[mask], **change}, *steps[mask + 1 :]]) != []
+    for edited in (
+        run.replace("set -euo pipefail\n", "set -euxo pipefail\n"),
+        run.replace("set -euo pipefail\n", ""),
+        run.replace('done <<<"$contact"\n', 'done <<<"$contact"\n  echo "CONTACT=${contact}" >> "$GITHUB_ENV"\n'),
+        run.replace("src/infra/", "infra/"),
+        run.replace(f"--secret={CONTACT_SECRET}", "--secret=tr-laptop-key-known-addresses"),
+    ):
+        assert edited != run
+        assert mask_step_problems([*steps[:mask], {**steps[mask], "run": edited}, *steps[mask + 1 :]]) != []
+
+    extra = dict(found)
+    extra["other.yml"] = {"jobs": {"plan": {"steps": [{"run": "terraform -chdir=infra plan"}]}}}
+    assert list(terraform_jobs(extra)) != [("infra-apply.yml", "apply")]
+
+    for edited in (
+        run.replace("= true$'", "= (true|false)$'"),
+        run.replace("= true$'", "= on$'"),
+        run.replace("printf '::add-mask::%s", "printf '%s"),
+        run.replace('"$(printf ' + "'%s'" + ' "$line" | tr ' + "'[:upper:]' '[:lower:]')" + '"', '"$line"'),
+        run.replace('form="${form//[%]/%25}"', ":"),
+        run.replace('${form//"$cr"/%0D}', "${form}"),
+        run.replace("[[ -n \"$line\" ]] || continue\n", ""),
+        run.replace("sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'", "cat"),
+        run.replace("set -euo pipefail\n", ""),
+    ):
+        assert edited != run, edited
+        assert mask_behaviour_problems(edited, tmp_path) != [], edited

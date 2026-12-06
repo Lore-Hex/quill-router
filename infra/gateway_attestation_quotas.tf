@@ -52,11 +52,22 @@
 # project (an owner has it). This repository is public, so the address lives
 # in the secret tr-quota-contact-email and nowhere here. The value is
 # sensitive to Terraform, so a plan in the public CI log shows it as hidden.
-# A value that is not one address, or is a service account's (no mailbox),
-# stops the plan with a fixed message that never quotes it. To change it, add
-# a version to the secret; the next apply sends the new address. Every apply
-# with the switch on reads the newest version, so add the replacement before
-# disabling an old one.
+#
+# The precondition below stops the plan, with a fixed message that never
+# quotes the value, unless it is one plain address: letters, digits and
+# _%+- in dot-separated parts, at a host name, not a service account's (no
+# mailbox) and not a googlegroups.com group. A prefix (user:, mailto:), a
+# quote or bracket, or a list fails it. It reads only the shape: a
+# well-formed address with a typo, a group on a company domain, or an
+# account without the permission passes the plan, then fails at apply or
+# sends Google's questions to the wrong mailbox. An API refusal can quote the
+# address, so infra-apply.yml masks the value in the job's log before any
+# Terraform command runs while the switch is on. The owner checks the value
+# before turning the switch on (infra/README.md).
+#
+# To change it, add a version to the secret; the next apply sends the new
+# address. Every apply with the switch on reads the newest version, so add
+# the replacement before disabling an old one.
 #
 # THE REGIONS
 #
@@ -169,26 +180,32 @@ resource "google_cloud_quotas_quota_preference" "gateway_attestation" {
   }
 
   lifecycle {
-    # Fixed message, never the value: the API's own refusal at apply would
-    # quote it, and the apply log is public.
+    # Fixed message, never the value: the apply log is public.
     precondition {
       condition = (
-        can(regex("^[^@\\s,]+@[^@\\s,]+\\.[A-Za-z]{2,}$", trimspace(local.gateway_attestation_quota_contact)))
+        can(regex("^[A-Za-z0-9_%+-]+(\\.[A-Za-z0-9_%+-]+)*@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+[A-Za-z]{2,}$", trimspace(local.gateway_attestation_quota_contact)))
         && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), "gserviceaccount.com")
+        && !endswith(lower(trimspace(local.gateway_attestation_quota_contact)), "@googlegroups.com")
       )
-      error_message = "The secret tr-quota-contact-email must hold one mailbox address, and not a service account's (infra/gateway_attestation_quotas.tf, THE CONTACT)."
+      error_message = "The secret tr-quota-contact-email must hold one plain mailbox address, not a group's or a service account's (infra/gateway_attestation_quotas.tf, THE CONTACT)."
     }
   }
 }
 
-# A warning, never an error: try() keeps a value the provider has not filled
-# in from failing the plan of this whole root. No preference (the switch
+# A warning, never an error: a check block cannot fail the plan. A request
+# Google is still deciding passes; a decided one passes only when what was
+# approved is at least what was asked for, so a denial that leaves
+# granted_value empty, or anything else unreadable, warns. try() turns an
+# unreadable value into that false instead of an error. HCL's || evaluates
+# both sides, so the reconciling test is a conditional, which reads the
+# granted value only once Google has decided. Before the first apply the
+# result is unknown, which a check reports as such. No preference (the switch
 # off) passes.
 check "gateway_attestation_quotas_approved_in_full" {
   assert {
     condition = alltrue([
       for preference in google_cloud_quotas_quota_preference.gateway_attestation :
-      try(preference.reconciling || tonumber(preference.quota_config[0].granted_value) >= tonumber(preference.quota_config[0].preferred_value), true)
+      try(preference.reconciling == true, false) ? true : try(tonumber(preference.quota_config[0].granted_value) >= tonumber(preference.quota_config[0].preferred_value), false)
     ])
     error_message = "Google approved less attestation quota than infra/gateway_attestation_quotas.tf asks for in at least one region (see GOOGLE DECIDES there): gcloud beta quotas preferences list --project=quill-cloud-proxy shows which."
   }

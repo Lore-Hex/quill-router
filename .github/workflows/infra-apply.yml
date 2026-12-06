@@ -95,6 +95,31 @@ jobs:
       - name: Setup gcloud
         uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
+      # Before any Terraform command. With the attestation quota switch on
+      # (infra/gateway_attestation_quotas.tf), the plan reads the quota
+      # contact address from Secret Manager, and Google's refusal of a
+      # preference at apply can quote it. Registering the address, as stored
+      # and in lower case, as a mask hides it in the rest of this job's log.
+      # With the switch off nothing reads the secret, and this step does not
+      # either. It never prints the value except to register it.
+      - name: Mask the quota contact address
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -Eq '^  gateway_attestation_quotas_enabled = true$' src/infra/gateway_attestation_quotas.tf; then
+            contact="$(gcloud secrets versions access latest --secret=tr-quota-contact-email --project=quill-cloud-proxy)"
+            cr=$'\r'
+            while IFS= read -r line; do
+              line="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+              [[ -n "$line" ]] || continue
+              for form in "$line" "$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')"; do
+                # The runner reads %25 and %0D in a command's value as % and CR.
+                form="${form//[%]/%25}"
+                printf '::add-mask::%s\n' "${form//"$cr"/%0D}"
+              done
+            done <<<"$contact"
+          fi
+
       - uses: Lore-Hex/quill-router/.github/actions/setup-terraform@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
 
       - name: Plan static infrastructure
