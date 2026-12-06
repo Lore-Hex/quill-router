@@ -655,10 +655,9 @@ MEMBERSHIP_ROLE_WRITERS = {
 }
 
 
-def _membership_role_writers(path: Path) -> set[tuple[str, str]]:
+def _membership_role_writers(source: str, module: str) -> set[tuple[str, str]]:
     """Where a module constructs a Member with a role, writes the member
     entity kind, or (in a storage module) assigns a .role."""
-    module = str(path.relative_to(SRC))
     found: set[tuple[str, str]] = set()
 
     def visit(node: ast.AST, scope: list[str]) -> None:
@@ -680,15 +679,44 @@ def _membership_role_writers(path: Path) -> set[tuple[str, str]]:
                 )) or ("write" in name and any(
                     isinstance(a, ast.Constant) and a.value == "member" for a in child.args
                 ))
-            elif path.name.startswith("storage") and isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            elif Path(module).name.startswith("storage") and isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
                 targets = child.targets if isinstance(child, ast.Assign) else [child.target]
                 writes = any(isinstance(t, ast.Attribute) and t.attr == "role" for t in targets)
             if writes:
                 found.add((module, ".".join(scope)))
             visit(child, scope)
 
-    visit(ast.parse(path.read_text(), filename=str(path)), [])
+    visit(ast.parse(source), [])
     return found
+
+
+def _planted(body: str) -> str:
+    return "class S:\n    def m(self, t, w, u, r, row, key, m):\n" + "".join(
+        f"        {line}\n" for line in body.splitlines()
+    )
+
+
+@pytest.mark.parametrize(("module", "source", "writes"), [
+    ("storage_x.py", _planted("Member(workspace_id=w, user_id=u, role=r)"), True),
+    ("routes/x.py", _planted("Member(workspace_id=w, user_id=u, role=r)"), True),
+    ("storage_x.py", _planted("Member(w, u, r)"), True),
+    ("storage_x.py", _planted("Member(w, u)"), False),
+    ("storage_x.py", _planted("Member(**row)"), False),
+    ("storage_x.py", _planted('self._write_entity_tx(t, "member", key, m)'), True),
+    ("storage_x.py", _planted('self._write_entity_batch(t, "member", key, m)'), True),
+    ("storage_x.py", _planted('self._write_entity_tx(t, "user", key, m)'), False),
+    ("storage_x.py", _planted('self._read_entity_tx(t, "member", key, Member)'), False),
+    ("storage_x.py", _planted("m.role = r"), True),
+    ("storage_x.py", _planted("m.role: str = r"), True),
+    ("storage_x.py", _planted("m.role += r"), True),
+    ("storage_x.py", _planted("m.name = r"), False),
+    ("routes/x.py", _planted("m.role = r"), False),
+    ("storage_x.py", _planted("def txn(t):\n    Member(w, u, r)"), True),
+])
+def test_the_inventory_sees_each_way_a_store_writes_a_role(module: str, source: str, writes: bool) -> None:
+    """Each form the inventory below reads, planted alone in a method: a
+    nested function counts as its method."""
+    assert _membership_role_writers(source, module) == ({(module, "S.m")} if writes else set())
 
 
 def test_the_store_methods_that_write_a_membership_role_are_the_known_ones() -> None:
@@ -704,7 +732,7 @@ def test_the_store_methods_that_write_a_membership_role_are_the_known_ones() -> 
     rule (or retire the user's chat keys first) and then join this list."""
     found: set[tuple[str, str]] = set()
     for path in sorted(SRC.rglob("*.py")):
-        found |= _membership_role_writers(path)
+        found |= _membership_role_writers(path.read_text(), str(path.relative_to(SRC)))
     assert found == MEMBERSHIP_ROLE_WRITERS
 
 
