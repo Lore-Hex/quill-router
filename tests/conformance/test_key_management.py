@@ -340,6 +340,28 @@ def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_
     again = store.get_key_by_hash(keys["admin"].hash)
     assert again is not None and again.disabled and again.limit_microdollars == 0
 
+def test_remove_members_removes_and_freezes_each_user_once(store, unique, workspace_id, monkeypatch):
+    """An id and an email naming one user remove that user, and read and
+    freeze their chat keys, once."""
+    email = f"removed-once-{unique}@example.com"
+    [admin] = store.add_members(workspace_id, [email], role="admin")
+    list_keys = store.list_chat_browser_keys
+    reads = []
+
+    def record(workspace, user, *args, **kwargs):
+        reads.append(user)
+        return list_keys(workspace, user, *args, **kwargs)
+
+    monkeypatch.setattr(store, "list_chat_browser_keys", record)
+    try:
+        store.remove_members(workspace_id, [admin.user_id, email, admin.user_id])
+    except NotImplementedError:
+        assert type(store).__name__ == "PostgresStore"
+        return
+    assert reads == [admin.user_id]
+    assert admin.user_id not in {row.user_id for row in store.list_members(workspace_id)}
+
+
 def test_forget_expired_chat_browser_keys_prunes_only_expired_rows(store, unique, user_id, workspace_id):
     """Each backend stores a row's expiry with the index row itself, so the
     owner-side prune removes only rows that expired before the cutoff and keeps

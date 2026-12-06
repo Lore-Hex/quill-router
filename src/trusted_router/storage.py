@@ -1209,7 +1209,8 @@ class InMemoryStore:
                 if user_id is not None:
                     self.members.pop((workspace_id, user_id), None)
                     removed.append(user_id)
-        for user_id in removed:
+        # An id and an email naming one user freeze that user's keys once.
+        for user_id in dict.fromkeys(removed):
             freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:

@@ -48,10 +48,13 @@ from trusted_router.routes.internal.chat_browser_key import (
     CHAT_BROWSER_KEY_ISSUES_PER_DAY,
     CHAT_BROWSER_KEY_LIMIT_MICRODOLLARS,
     CHAT_BROWSER_KEY_TTL_DAYS,
+    CHAT_BROWSER_MEMBER_KEY_TTL,
+    CHAT_BROWSER_MEMBER_WINDOW,
 )
 from trusted_router.spend_windows import KeyLimitExceeded
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_codec import json_body
+from trusted_router.storage_errors import StoreConflict
 from trusted_router.storage_key_usage import chat_browser_key_consumed, chat_browser_key_freeze
 from trusted_router.storage_models import ApiKey, ApiKeyUsageSnapshot, Member
 
@@ -354,6 +357,13 @@ def _member_client(client: TestClient, workspace_id: str, email: str = "chat-mem
     other.cookies.set("tr_session", raw_token)
     other.headers.update(SAME_ORIGIN)
     return other, member.user_id
+
+
+def _a_member_keys_fields() -> dict[str, Any]:
+    """What a member's issuance gives its key besides a limit: the field and a
+    24-hour life."""
+    expires_at = dt.datetime.now(dt.UTC) + CHAT_BROWSER_MEMBER_KEY_TTL
+    return {"python_admission_only": True, "expires_at": expires_at.isoformat().replace("+00:00", "Z")}
 
 
 def _spend(key_hash: str, amount: int) -> int:
@@ -704,7 +714,8 @@ def _sets_a_role(target: ast.AST) -> bool:
 
 
 def _kind_bindings(tree: ast.Module) -> set[str]:
-    """Names bound to the member kind at module or class level."""
+    """Names bound at module or class level to a value that names the member
+    kind anywhere in it (an f-string's SQL, a tuple of kinds)."""
     names: set[str] = set()
     bodies = [tree.body]
     while bodies:
@@ -712,8 +723,11 @@ def _kind_bindings(tree: ast.Module) -> set[str]:
             if isinstance(statement, ast.ClassDef):
                 bodies.append(statement.body)
             elif (
-                isinstance(statement, ast.Assign | ast.AnnAssign)
-                and isinstance(statement.value, ast.Constant) and _names_the_member_kind(statement.value.value)
+                isinstance(statement, ast.Assign | ast.AnnAssign) and statement.value is not None
+                and any(
+                    isinstance(node, ast.Constant) and _names_the_member_kind(node.value)
+                    for node in ast.walk(statement.value)
+                )
             ):
                 targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
                 names |= {target.id for target in targets if isinstance(target, ast.Name)}
@@ -791,6 +805,11 @@ def _planted(body: str, prelude: str = "", class_prelude: str = "") -> str:
     (_planted('t.insert_or_update(table="tr_entities", columns=COLUMNS, values=[("member", key, m)])'), True),
     (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='KIND = "member"\n'), True),
     (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='KIND: str = "member"\n'), True),
+    (_planted(
+        "conn.execute(SQL, (m, key))",
+        prelude='SQL = f"UPDATE {TABLE} SET body = %s WHERE kind = \'member\' AND id = %s"\n',
+    ), True),
+    (_planted("self._write_entity_tx(t, KINDS[0], key, m)", prelude='KINDS = ("member", "user")\n'), True),
     (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='DEFAULTS.kind = KIND = "member"\n'), True),
     (_planted("self._write_entity_tx(t, self.KIND, key, m)", class_prelude='KIND = "member"'), True),
     (_planted("self._write_entity_tx(t, MEMBER_KIND, key, m)", prelude="from x import MEMBER_KIND\n"), True),
@@ -814,6 +833,11 @@ def _planted(body: str, prelude: str = "", class_prelude: str = "") -> str:
     (_planted('self._write_entity_tx(t, "user", key, m)'), False),
     (_planted('self._write_entity_tx(t, KIND, key, m)', prelude='KIND = "user"\n'), False),
     (_planted("self._write_entity_tx(t, K, key, m)", prelude="from x import USER_KIND as K\n"), False),
+    (_planted(
+        "conn.execute(SQL, (m, key))",
+        prelude='SQL = f"UPDATE {TABLE} SET body = %s WHERE kind = \'user\' AND id = %s"\n',
+    ), False),
+    (_planted("conn.execute(SQL, (m, key))", prelude="SQL: str\n"), False),
     (_planted('grant.__dict__["name"] = r'), False),
     (_planted("grant.name = r"), False),
     (_planted('setattr(grant, "name", r)'), False),
@@ -878,9 +902,8 @@ def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client
     """API key auth reads no membership, so before remove_members froze them
     a removed admin's chat key was still admitted, and the user added back as
     a member kept an unmarked key the edge may answer. remove_members freezes
-    the user's indexed chat keys: the gateway refuses the old key, and the
-    member's own key, which carries python_admission_only, is their only
-    live one."""
+    the user's indexed chat keys, and the gateway refuses the old key. What
+    the user gets when added back as a member is the next test's."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-removed@example.com", role="admin")
     key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
@@ -894,10 +917,139 @@ def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client
     assert refused.status_code == 401, refused.text
     frozen = STORE.get_key_by_hash(key_hash)
     assert frozen.disabled is True and frozen.limit_microdollars == 0
-    back, _ = _member_client(owner, workspace_id, "chat-removed@example.com")
-    issued = STORE.get_key_by_hash(back.post(ISSUE_PATH).json()["data"]["key_hash"])
-    assert issued.python_admission_only is True
-    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [issued.hash]
+    assert _live_chat_keys(workspace_id, admin_id) == []
+
+
+def test_an_admin_removed_and_added_back_gets_nothing_their_edge_requests_may_spend(
+    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
+) -> None:
+    """Admit, remove, add back, issue, settle. Under the soft caps the edge
+    may answer requests on an admin's chat key and write nothing to its rows
+    until they settle, so the removal freezes the key at what it shows, here
+    nothing. Were the user, added back as a member, given the whole
+    allowance, those requests would settle on top of it. An owner's or
+    admin's chat key counts as the whole allowance while it may have spent
+    in the last 24 hours, so the member gets no key until then (and the
+    refusal writes nothing to the frozen key), and a day on gets the whole
+    allowance on a key that carries python_admission_only."""
+    owner, _, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-readded@example.com", role="admin")
+    admin_key = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
+    edge_answers = _edge_reads_a_cap(admin_key)
+    in_flight = [DOLLAR, DOLLAR, DOLLAR]
+    # The edge holds nothing on the key; Python's authorize would hold each
+    # request's estimate against its limit.
+    held = [
+        0 if edge_answers else STORE.reserve_key_limit(admin_key, amount, usage_type="Credits").reserved_microdollars
+        for amount in in_flight
+    ]
+    STORE.remove_members(workspace_id, [admin_id])
+    member, _ = _member_client(owner, workspace_id, "chat-readded@example.com")
+    update_key = InMemoryStore.update_key
+    written: list[str] = []
+
+    def record(self: InMemoryStore, key_hash: str, patch: dict[str, Any]) -> Any:
+        written.append(key_hash)
+        return update_key(self, key_hash, patch)
+
+    monkeypatch.setattr(InMemoryStore, "update_key", record)
+    issued = member.post(ISSUE_PATH)
+    # The requests settle on the frozen key at their estimates: a leased
+    # settle books the charge and releases no key hold.
+    for hold, amount in zip(held, in_flight, strict=True):
+        STORE.settle_key_limit(admin_key, hold, amount, usage_type="Credits")
+        STORE.api_keys.add_usage(admin_key, amount, is_byok=False)
+    new_keys = [issued.json()["data"]["key_hash"]] if issued.status_code == 200 else []
+    spent = sum(in_flight) + _spend_everything(new_keys)
+
+    assert spent <= ALLOWANCE, {"spent": spent, "issued": issued.status_code, "edge_reads_a_cap": edge_answers}
+    assert edge_answers and issued.status_code == 429
+    assert admin_key not in written
+    real_now = dt.datetime.now(dt.UTC)
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=23))
+    assert member.post(ISSUE_PATH).status_code == 429
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=25))
+    later = member.post(ISSUE_PATH)
+    assert later.status_code == 200, later.text
+    assert later.json()["data"]["limit_microdollars"] == ALLOWANCE
+    key = STORE.get_key_by_hash(later.json()["data"]["key_hash"])
+    assert key.python_admission_only is True
+    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [key.hash]
+
+
+def _chat_key_at(*, python_admission_only: bool = False, life: dt.timedelta | None = None,
+                 created_at: str | None = None, expires_at: str | None = None,
+                 spent: int = DOLLAR, disabled: bool = False) -> ApiKeyUsageSnapshot:
+    created = dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)
+    key = ApiKey(
+        hash="kh", salt="s", secret_hash="x", lookup_hash="lh", name="n", label="l",  # noqa: S106 - inert digest.
+        workspace_id="ws", creator_user_id="u", limit_microdollars=ALLOWANCE, disabled=disabled,
+        python_admission_only=python_admission_only,
+        created_at=created_at if created_at is not None else created.isoformat(),
+        expires_at=expires_at if expires_at is not None else (
+            (created + life).isoformat() if life is not None else None
+        ),
+    )
+    return ApiKeyUsageSnapshot(
+        api_key=key, usage_microdollars=spent, byok_usage_microdollars=0, reserved_microdollars=0, windows={},
+    )
+
+
+@pytest.mark.parametrize(("snapshot", "edge_may_answer"), [
+    (_chat_key_at(life=dt.timedelta(days=30)), True),
+    (_chat_key_at(life=2 * CHAT_BROWSER_MEMBER_KEY_TTL + dt.timedelta(seconds=1)), True),
+    (_chat_key_at(life=2 * CHAT_BROWSER_MEMBER_KEY_TTL), False),
+    (_chat_key_at(life=CHAT_BROWSER_MEMBER_KEY_TTL + dt.timedelta(seconds=1)), False),
+    (_chat_key_at(python_admission_only=True, life=dt.timedelta(days=30)), False),
+    (_chat_key_at(), True),
+    (_chat_key_at(created_at="not a time", life=dt.timedelta(hours=23)), True),
+])
+def test_an_owners_or_admins_chat_key_is_one_the_edge_may_answer(
+    snapshot: ApiKeyUsageSnapshot, edge_may_answer: bool,
+) -> None:
+    """No python_admission_only and a life over twice a member key's: an
+    owner's or admin's 30-day key. A member's key from before the field
+    lives 24 hours (a second more as stored); a key whose times do not
+    parse counts as a manager's."""
+    assert chat_key_module._edge_may_answer(snapshot.api_key) is edge_may_answer
+
+
+def test_both_counts_take_an_owners_or_admins_key_as_the_whole_allowance() -> None:
+    """The first count and the recount (which counts an expired key at its
+    spend) take a key the edge may answer at the whole allowance while it
+    may have spent in the window, expired or not; a member's key at its
+    spend."""
+    now = dt.datetime.now(dt.UTC)
+    window_start = now - CHAT_BROWSER_MEMBER_WINDOW
+    expired = (now - dt.timedelta(hours=1)).isoformat()
+    created = (now - dt.timedelta(days=29)).isoformat()
+    manager = _chat_key_at(created_at=created, expires_at=expired)
+    member = _chat_key_at(created_at=(now - dt.timedelta(hours=25)).isoformat(), expires_at=expired)
+    assert chat_key_module._spent_since([manager], window_start) == ALLOWANCE
+    assert chat_key_module._spent_since([member], window_start) == DOLLAR
+    assert chat_key_module._committed_since([manager], window_start, now) == ALLOWANCE
+    assert chat_key_module._committed_since([member], window_start, now) == DOLLAR
+    assert chat_key_module._spent_since([manager, member], window_start) == ALLOWANCE + DOLLAR
+
+
+def test_a_member_key_from_before_the_field_counts_at_its_spend(no_issuance_cap: None) -> None:
+    """A member's key issued before member keys carried python_admission_only
+    has no field either, but lives 24 hours: it counts at what it has spent,
+    as before, and the reissue freezes it."""
+    owner, _, workspace_id = _console_client()
+    member, member_id = _member_client(owner, workspace_id)
+    expires_at = (dt.datetime.now(dt.UTC) + CHAT_BROWSER_MEMBER_KEY_TTL).isoformat().replace("+00:00", "Z")
+    _, old = STORE.create_api_key(
+        workspace_id=workspace_id, name="chat-browser-old", creator_user_id=member_id,
+        limit_microdollars=ALLOWANCE, expires_at=expires_at, include_byok_in_limit=True,
+    )
+    STORE.record_chat_browser_key(workspace_id, member_id, old.hash, expires_at=old.expires_at)
+    assert _spend(old.hash, DOLLAR) == DOLLAR
+    response = member.post(ISSUE_PATH)
+    assert response.status_code == 200, response.text
+    body = response.json()["data"]
+    assert body["limit_microdollars"] == ALLOWANCE - DOLLAR
+    assert STORE.get_key_by_hash(old.hash).disabled is True
 
 
 @pytest.mark.parametrize(("byok_counts", "consumed"), [(True, 1_111), (False, 1_011)])
@@ -983,6 +1135,43 @@ def test_postgres_add_members_keeps_a_manager_committed_after_its_read(monkeypat
     assert locked == [True, True]
     assert kept.role == "admin"
     assert {row.user_id: row.role for row in store.list_members(workspace.id)}[user.id] == "admin"
+    conn._raw.close()
+
+
+def test_postgres_add_members_never_writes_a_member_row_it_has_not_locked(monkeypatch: pytest.MonkeyPatch) -> None:
+    """If each insert finds a row that is gone by the locked read after it (a
+    removal committing in between), there is no row to lock. The add tries
+    three times and then gives up with StoreConflict, never upserting the
+    row unlocked, which could overwrite a manager committed meanwhile."""
+    from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    owner = store.ensure_user("pg-vanish-owner@example.com")
+    workspace = store.create_workspace(owner.id, "pg-vanish", trial_credit_microdollars=0)
+    user = store.ensure_user("pg-vanish@example.com")
+    read, insert = store._read_entity_tx, store._insert_entity_once_tx
+    inserts: list[str] = []
+
+    def read_nothing(connection: Any, kind: str, entity_id: str, cls: Any, **options: Any) -> Any:
+        return None if kind == "member" else read(connection, kind, entity_id, cls, **options)
+
+    def insert_finds_a_row(connection: Any, kind: str, entity_id: str, value: Any) -> bool:
+        if kind != "member":
+            return insert(connection, kind, entity_id, value)
+        inserts.append(entity_id)
+        return False
+
+    monkeypatch.setattr(store, "_read_entity_tx", read_nothing)
+    monkeypatch.setattr(store, "_insert_entity_once_tx", insert_finds_a_row)
+    before = len(conn.statements)
+    with pytest.raises(StoreConflict):
+        store.add_members(workspace.id, ["pg-vanish@example.com"])
+    assert inserts == [f"{workspace.id}#{user.id}"] * 3
+    assert not [
+        params for sql, params in conn.statements[before:]
+        if sql.startswith("INSERT INTO tr_entities") and params[0] == "member"
+    ]
     conn._raw.close()
 
 
@@ -1311,7 +1500,7 @@ def test_a_race_refusal_after_creation_uses_an_issuance_slot(
         raced.append(1)
         _raw, racer = self.create_api_key(
             workspace_id=workspace, name="chat-browser-racer", creator_user_id=user,
-            limit_microdollars=ALLOWANCE,
+            limit_microdollars=ALLOWANCE, **_a_member_keys_fields(),
         )
         self.record_chat_browser_key(workspace, user, racer.hash)
         for key_hash in ours:  # the racer's own supersede pass
@@ -1400,7 +1589,7 @@ def test_member_reissue_superseded_by_a_racing_issuance_returns_no_key(
         ours = original_hashes(self, workspace, user)
         _raw, racer = self.create_api_key(
             workspace_id=workspace, name="chat-browser-racer", creator_user_id=user,
-            limit_microdollars=ALLOWANCE,
+            limit_microdollars=ALLOWANCE, **_a_member_keys_fields(),
         )
         self.record_chat_browser_key(workspace, user, racer.hash)
         for key_hash in ours:  # the racer's own supersede pass
@@ -1470,12 +1659,16 @@ def test_reserves_racing_a_supersede_cannot_take_the_member_past_5_dollars(
     assert total == ALLOWANCE
 
 
-def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(no_issuance_cap: None) -> None:
+def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(
+    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
+) -> None:
     """An admin's chat keys are indexed too; demoted to member, their live
-    $5 keys are counted and frozen at the next issuance. No store method
-    demotes a manager (add_members keeps the row, as the first assertion
-    shows), so the demotion here is a direct row write, as a data change
-    would be."""
+    $5 keys each count as the whole allowance (the edge may have answered
+    requests on them that their counters do not show yet), so the next
+    issuance is refused, and the refusal freezes them. A day later they no
+    longer count. No store method demotes a manager (add_members keeps the
+    row, as the first assertion shows), so the demotion here is a direct row
+    write, as a data change would be."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-demoted@example.com", role="admin")
     first = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
@@ -1488,12 +1681,17 @@ def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(no_issuance_
     assert not STORE.user_can_manage(admin_id, workspace_id)
 
     as_member = admin.post(ISSUE_PATH)
-    assert as_member.status_code == 200, as_member.text
-    assert as_member.json()["data"]["limit_microdollars"] == 2 * DOLLAR
-    for key_hash in (first, second):
+    assert as_member.status_code == 429, as_member.text
+    for key_hash, spent in ((first, 2 * DOLLAR), (second, DOLLAR)):
         frozen = STORE.get_key_by_hash(key_hash)
-        assert frozen.disabled is True
-    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [as_member.json()["data"]["key_hash"]]
+        assert frozen.disabled is True and frozen.limit_microdollars == spent
+    assert _live_chat_keys(workspace_id, admin_id) == []
+    real_now = dt.datetime.now(dt.UTC)
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=25))
+    fresh = admin.post(ISSUE_PATH)
+    assert fresh.status_code == 200, fresh.text
+    assert fresh.json()["data"]["limit_microdollars"] == ALLOWANCE
+    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [fresh.json()["data"]["key_hash"]]
 
 
 def test_reissue_freezes_a_chat_key_disabled_some_other_way(no_issuance_cap: None) -> None:

@@ -44,8 +44,13 @@ The rule, by role in the selected workspace:
     ::test_add_members_never_rewrites_an_owner_or_admin), a transfer of
     ownership leaves the old owner an admin, and remove_members freezes the
     removed user's chat keys, so one added back as a member has none live
-    (storage_key_usage.freeze_chat_browser_keys). The store methods that write
-    a membership row are listed in tests/test_internal_chat_browser_key.py
+    (storage_key_usage.freeze_chat_browser_keys). Requests the edge answered
+    on such a key before the freeze reach its counters only when they settle,
+    so a member's issuance counts each owner's or admin's chat key of theirs
+    as the whole allowance while it may have spent in the last 24 hours (fact
+    5 in `_issue_member_key`): a user added back as a member gets no member
+    key until then. The store methods that write a membership row are listed
+    in tests/test_internal_chat_browser_key.py
     ::test_the_store_methods_that_write_membership_rows_are_the_known_ones.
 
 Every chat key is indexed under its user and workspace, so issuance reads
@@ -229,7 +234,7 @@ def _issue_member_key(
     in this workspace, it cannot take their spend past $5 in any rolling 24
     hours.
 
-    Five facts carry the bound:
+    Six facts carry the bound:
 
     0. Every request on a member's chat key is held in its counters
        (`reserved`) from the moment it is admitted: the key carries
@@ -275,6 +280,15 @@ def _issue_member_key(
        down, by a conditional lower that never raises a lower limit set
        meanwhile. Every freeze is the same conditional lower. If a concurrent
        issuance froze this request's key, it answers 409.
+    5. A chat key of theirs the edge may answer, an owner's or admin's
+       (`_edge_may_answer`), counts as at least the whole allowance, in both
+       counts, while it may have spent in the window. Requests the edge
+       answered on it reach its counters only when they settle, so what they
+       show can be short of what it will spend. A user removed as an admin
+       and added back as a member has such keys, which remove_members froze
+       at what they showed. Such a member gets no key until 24 hours after
+       the last of them was frozen or expired, and the refusal freezes any of
+       them that can still take a hold.
 
     For any 24-hour window, the keys that spent in it were each able to take
     holds in it and were frozen one by one, so all of them could take holds
@@ -286,6 +300,9 @@ def _issue_member_key(
     before = STORE.list_chat_browser_keys(workspace_id, user_id)
     allowance = CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS - _spent_since(before, window_start)
     if allowance <= 0:
+        for snapshot in before:
+            if _edge_may_answer(snapshot.api_key) and _can_take_holds(snapshot, now):
+                _freeze(snapshot)  # fact 5: a member keeps no owner's or admin's key live
         _forget_finished(workspace_id, user_id, before, window_start)
         raise _allowance_used_up()
     _enforce_issue_rate_limit(workspace_id, user_id)
@@ -352,11 +369,40 @@ def _consumed(snapshot: ApiKeyUsageSnapshot) -> int:
     return chat_browser_key_consumed(snapshot)
 
 
+def _shown_spend(snapshot: ApiKeyUsageSnapshot) -> int:
+    return snapshot.usage_microdollars + snapshot.byok_usage_microdollars + snapshot.reserved_microdollars
+
+
+def _edge_may_answer(key: ApiKey) -> bool:
+    """An owner's or admin's chat key: it carries no python_admission_only,
+    so under the soft caps the edge may answer requests on it, which reach
+    its counters only when they settle. It is told from a member's key by
+    its life: 30 days, against a member key's 24 hours (a little more as
+    stored, created_at being kept to the second), so anything over twice a
+    member key's life is an owner's or admin's. A member's key issued before
+    member keys carried the field has none either, but lives 24 hours: every
+    such key is gone 24 hours after this deploys, and the soft caps go to
+    enforce, the one mode in which the edge answers a capped key, at least
+    24 hours after the edge that reads the field is pinned, which follows
+    this deploy. Unparseable times count as an owner's or admin's key."""
+    if key.python_admission_only:
+        return False
+    created_at, expires_at = _parse_instant(key.created_at), _parse_instant(key.expires_at)
+    if created_at is None or expires_at is None:
+        return True
+    return expires_at - created_at > 2 * CHAT_BROWSER_MEMBER_KEY_TTL
+
+
+def _counted(key: ApiKey, spent: int) -> int:
+    """What a key that may have spent in the window counts for: what its
+    counters say, and at least the whole allowance for one the edge may
+    answer (fact 5)."""
+    return max(spent, CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS) if _edge_may_answer(key) else spent
+
+
 def _spent_since(snapshots: list[ApiKeyUsageSnapshot], window_start: dt.datetime) -> int:
     return sum(
-        snapshot.usage_microdollars
-        + snapshot.byok_usage_microdollars
-        + snapshot.reserved_microdollars
+        _counted(snapshot.api_key, _shown_spend(snapshot))
         for snapshot in snapshots
         if _may_have_spent_since(snapshot.api_key, window_start)
     )
@@ -370,23 +416,20 @@ def _committed_since(
     lifetime limit (a frozen one through a request that read it before the
     freeze once a hold settles below its estimate, an unfrozen one at its cap
     the same way), so it counts at the larger of its spend and its limit. A
-    key with no limit left after the freezes counts as the whole allowance."""
+    key with no limit left after the freezes counts as the whole allowance,
+    and so does, expired or not, one the edge may answer (fact 5)."""
     total = 0
     for snapshot in snapshots:
         key = snapshot.api_key
         if not _may_have_spent_since(key, window_start):
             continue
-        spent = (
-            snapshot.usage_microdollars
-            + snapshot.byok_usage_microdollars
-            + snapshot.reserved_microdollars
-        )
+        spent = _shown_spend(snapshot)
         if not _expired(key, now):
             if key.limit_microdollars is None:
                 spent = max(spent, CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS)
             else:
                 spent = max(spent, key.limit_microdollars)
-        total += spent
+        total += _counted(key, spent)
     return total
 
 

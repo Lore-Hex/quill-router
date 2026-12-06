@@ -660,6 +660,11 @@ def _video_due_id(job: VideoJob) -> str:
 STARTER_SESSION_STATEMENT_MS = 500
 
 
+# How many times an add inserts a member row that a concurrent removal keeps
+# taking away before it gives up (PostgresStore._add_member_tx).
+_MEMBER_INSERT_ATTEMPTS = 3
+
+
 class PostgresStore(OperationalAnalyticsReads):
     """Psycopg-backed Store implementation for the first portability increment."""
 
@@ -2336,16 +2341,21 @@ class PostgresStore(OperationalAnalyticsReads):
     def _add_member_tx(self, conn: Any, workspace_id: str, user_id: str, role: str) -> Member:
         member_key = member_id(workspace_id, user_id)
         member = Member(workspace_id, user_id, role)
-        existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
-        if existing is None:
-            # FOR UPDATE locks no absent row under READ COMMITTED, so a manager
-            # row another transaction commits after the read would be
-            # overwritten by an upsert. Insert only while the row is absent;
-            # otherwise read the committed row again, now locked.
+        # FOR UPDATE locks no absent row under READ COMMITTED, so a manager row
+        # another transaction commits after the read would be overwritten by an
+        # upsert. Insert only while the row is absent; when the insert finds
+        # one, read it again, now locked. A row removed in between leaves
+        # nothing to lock, so try again, a few times, and never write a row
+        # this transaction has not locked.
+        for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+            existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+            if existing is not None:
+                break
             if self._insert_entity_once_tx(conn, "member", member_key, member):
                 return member
-            existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
-        if existing is not None and existing.role in MANAGER_ROLES:
+        else:
+            raise StoreConflict("member row kept vanishing between its insert and its read")
+        if existing.role in MANAGER_ROLES:
             return existing  # an add never rewrites a manager (MANAGER_ROLES)
         self._write_entity_tx(conn, "member", member_key, member)
         return member

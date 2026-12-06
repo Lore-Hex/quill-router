@@ -2214,6 +2214,9 @@ class SpannerStore(OperationalAnalyticsReads):
             user_id = self._resolve_user_identifier(identifier)
             if user_id is not None:
                 removed.append(user_id)
+        # Each user once: an id and an email naming one user would put one key
+        # in the delete twice and freeze that user's keys twice.
+        removed = list(dict.fromkeys(removed))
         if removed:
             self._delete_entities("member", [_member_id(workspace_id, user_id) for user_id in removed])
         for user_id in removed:
