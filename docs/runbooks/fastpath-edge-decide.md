@@ -672,10 +672,10 @@ wait each is a `cache.key` pass, so the map says why those passed.
 `cache_wait_ms_max` their time; all are empty with the wait off.
 Last, `provider_choice_dropped={...}` counts the 200s whose
 `gateway.provider_choice` line (`provider-choice.md`) was not written:
-`over_cap` past the node's cap of 20 lines a second (a burst of 20), and
-`queue_full` when the line's writer, stalled on the log, had 40 waiting
-already (or the edge was stopping). The answer itself never waits for the
-line. `{}` when none were dropped.
+`over_cap` past the node's cap, which admits 20 lines a second (a burst of
+20), and `queue_full` when the line's writer, stalled on the log, had 40
+waiting already (or the edge was stopping). The answer itself never waits
+for the line. `{}` when none were dropped.
 A row is per cloud and region: another region's row waits on `rollout.sh`
 rendering `settle_outbox_enabled` the same in every region (decision 11)
 and on the policy's `fastpath_pilot_regions` naming it. A workspace leaves

@@ -32,20 +32,25 @@ import (
 const (
 	// ProviderChoiceRate and ProviderChoiceBurst cap the node's
 	// provider-choice lines: a token bucket of ProviderChoiceBurst lines,
-	// refilled at ProviderChoiceRate a second. journald drops every line of
-	// a unit past its rate limit (by default 10000 in 30 s) until the 30 s
-	// are over, the alert lines (service.writeAlertOf) and the period lines
-	// of the same journal included. Capped, these lines take at most
-	// ProviderChoiceBurst + 30*ProviderChoiceRate = 620 of those 30 s, about
-	// a sixteenth, whatever the node answers (the edge's load run is 1,000
-	// a second, docs/runbooks/fastpath-p1.md); the rest is left to every
-	// other line. The cap is far above the decide path's steady rate, so it
-	// drops lines only in a burst or a load run.
+	// refilled at ProviderChoiceRate a second, admits each line before it
+	// is queued. journald drops every line of a unit past its rate limit
+	// (by default 10000 in 30 s) until the 30 s are over, the alert lines
+	// (service.writeAlertOf) and the period lines of the same journal
+	// included. In any 30 s the bucket admits at most ProviderChoiceBurst +
+	// 30*ProviderChoiceRate = 620 lines, whatever the node answers. The
+	// writer can also write, in the same 30 s, the backlog a stalled log
+	// left: at most providerChoiceQueue lines queued and the one it was
+	// writing. So at most 661 of the 30 s's 10000, about 6.6%, are these
+	// lines, and the rest is left to every other line, even at 1,000
+	// answers a second (the rate the front door's P1 load runs reached,
+	// docs/runbooks/fastpath-p1.md). The cap is far above the decide path's
+	// steady rate, so it drops lines only in a burst or a load run.
 	ProviderChoiceRate  = 20
 	ProviderChoiceBurst = 20
-	// providerChoiceQueue is how many events wait for the writer before
-	// more are dropped: two seconds of lines at the cap. With the cap ahead
-	// of it, only a writer held up by its log fills it.
+	// providerChoiceQueue is how many events wait for the writer, slots an
+	// offer holds included, before more are dropped: two seconds of lines
+	// at the cap. With the cap ahead of it, only a writer held up by its
+	// log fills it.
 	providerChoiceQueue = 2 * ProviderChoiceRate
 )
 
@@ -251,19 +256,31 @@ type providerChoices struct {
 	logf func(string, ...any)
 	// rate and burst are ProviderChoiceRate and ProviderChoiceBurst, and
 	// now is time.Now (the bucket refills on elapsed time, the monotonic
-	// clock's); a test changes them before the first event.
+	// clock's); eventOf is providerChoiceEventOf. A test changes them
+	// before the first event.
 	rate, burst float64
 	now         func() time.Time
+	eventOf     func(d *Decision, generationID string) providerChoiceEvent
 
-	// mu holds the bucket and the state, and an offer's check of them with
-	// its send, which never waits, so no event is queued once stop has
-	// closed the queue.
-	mu      sync.Mutex
-	tokens  float64
-	refill  time.Time // the bucket's last refill
-	started bool
-	stopped bool
-	queue   chan providerChoiceEvent
+	// mu holds the bucket, the slots and the state. A slot is a place in
+	// the queue an offer has taken and not yet filled (reserved): an offer
+	// takes its token and its slot under mu, copies its event outside it,
+	// then sends into its slot, so the send never waits and a dropped event
+	// is never copied. len(queue)+reserved never passes the queue's
+	// capacity: an offer frees its slot only after its send. filling counts
+	// the offers holding a slot, which stop waits for before it closes the
+	// queue.
+	mu     sync.Mutex
+	tokens float64
+	// refill is the bucket's last refill; primed is set by the first offer,
+	// which fills it (whatever the clock reads, a zero time included).
+	refill   time.Time
+	primed   bool
+	reserved int
+	filling  sync.WaitGroup
+	started  bool
+	stopped  bool
+	queue    chan providerChoiceEvent
 	// pending counts the events queued and not yet written, which a test
 	// waits for; done is closed once the writer has ended.
 	pending sync.WaitGroup
@@ -272,24 +289,63 @@ type providerChoices struct {
 
 func newProviderChoices(logf func(string, ...any)) *providerChoices {
 	return &providerChoices{logf: logf, rate: ProviderChoiceRate, burst: ProviderChoiceBurst, now: time.Now,
-		queue: make(chan providerChoiceEvent, providerChoiceQueue), done: make(chan struct{})}
+		eventOf: providerChoiceEventOf, queue: make(chan providerChoiceEvent, providerChoiceQueue),
+		done: make(chan struct{})}
 }
 
 // offer hands an answer's event to the writer, starting it with the first,
 // and returns "" or why the event was dropped: ProviderChoiceOverCap with
-// the bucket empty, ProviderChoiceQueueFull with the queue full or once
-// stop has begun. It never waits, and copies the event only once the cap
-// lets it through.
+// the bucket empty, ProviderChoiceQueueFull with every slot of the queue
+// taken (the writer held up by its log) or once stop has begun. It never
+// waits. Only an event the cap and the queue both take is copied, and it
+// is copied outside mu, so a copy holds up no other answer.
 func (pc *providerChoices) offer(d *Decision, generationID string) string {
 	now := pc.now()
 	pc.mu.Lock()
-	defer pc.mu.Unlock()
+	if dropped := pc.admitLocked(now); dropped != "" {
+		pc.mu.Unlock()
+		return dropped
+	}
+	pc.reserved++
+	pc.filling.Add(1)
+	defer pc.filling.Done()
+	pc.pending.Add(1)
+	if !pc.started {
+		pc.started = true
+		go pc.write()
+	}
+	pc.mu.Unlock()
+	ev := pc.eventOf(d, generationID)
+	dropped := ""
+	select {
+	case pc.queue <- ev:
+	default:
+		// Never taken while the offer holds its slot; were it, the line
+		// would be dropped rather than the answer held.
+		pc.pending.Done()
+		dropped = ProviderChoiceQueueFull
+	}
+	pc.mu.Lock()
+	pc.reserved--
+	pc.mu.Unlock()
+	return dropped
+}
+
+// admitLocked takes an offer's token and its slot, or returns why it
+// cannot: ProviderChoiceQueueFull once stop has begun or with every slot
+// taken, ProviderChoiceOverCap with the bucket empty. The token is taken
+// before the slot is looked for, so while a stalled log holds the queue
+// full the answers past the cap are still counted over it, and queue_full
+// counts only the lines the stall itself cost. The first offer finds the
+// bucket full, whatever the clock reads. mu is held.
+func (pc *providerChoices) admitLocked(now time.Time) string {
 	if pc.stopped {
 		return ProviderChoiceQueueFull
 	}
-	if now.After(pc.refill) {
-		// The first offer finds the bucket full: its last refill is the
-		// zero time.
+	switch {
+	case !pc.primed:
+		pc.tokens, pc.refill, pc.primed = pc.burst, now, true
+	case now.After(pc.refill):
 		pc.tokens = min(pc.burst, pc.tokens+now.Sub(pc.refill).Seconds()*pc.rate)
 		pc.refill = now
 	}
@@ -297,18 +353,10 @@ func (pc *providerChoices) offer(d *Decision, generationID string) string {
 		return ProviderChoiceOverCap
 	}
 	pc.tokens--
-	if !pc.started {
-		pc.started = true
-		go pc.write()
-	}
-	pc.pending.Add(1)
-	select {
-	case pc.queue <- providerChoiceEventOf(d, generationID):
-		return ""
-	default:
-		pc.pending.Done()
+	if len(pc.queue)+pc.reserved >= cap(pc.queue) {
 		return ProviderChoiceQueueFull
 	}
+	return ""
 }
 
 // write is the writer: it projects, marshals and logs each event queued,
@@ -324,18 +372,21 @@ func (pc *providerChoices) write() {
 }
 
 // stop ends the lines at shutdown, once the edge's handlers have returned
-// (WaitDecide): the events still queued are written, then the writer ends.
-// An offer after it is dropped (ProviderChoiceQueueFull).
+// (WaitDecide): the offers holding a slot send into it, the events queued
+// are written, and the writer ends; every call, the first or one beside
+// it, returns only then. An offer after it begins is dropped
+// (ProviderChoiceQueueFull).
 func (pc *providerChoices) stop() {
 	pc.mu.Lock()
-	if pc.stopped {
-		pc.mu.Unlock()
-		return
-	}
+	first := !pc.stopped
 	pc.stopped = true
-	close(pc.queue)
+	// No writer starts once stopped is set: started is final here.
 	started := pc.started
 	pc.mu.Unlock()
+	if first {
+		pc.filling.Wait()
+		close(pc.queue)
+	}
 	if started {
 		<-pc.done
 	}
