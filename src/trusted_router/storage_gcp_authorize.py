@@ -43,6 +43,7 @@ from trusted_router.custom_model_billing import user_model_payout_event_id
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.spend_windows import (
     KeyWindowLimitDecision,
     KeyWindowLimitExceeded,
@@ -730,6 +731,16 @@ def authorize_atomic(
     legacy_auth_body = (
         build_auth_body(authorization_id, reservation_id) if build_auth_body is not None else None
     )
+    design_inserts: tuple[DmlStatement, ...] = ()
+    if authorization is not None and authorization.model_id == DESIGN_MODEL:
+        from trusted_router.design_jobs import DUE_KIND, JOB_KIND, DesignJobs
+        from trusted_router.storage_gcp_codec import json_body
+
+        job = DesignJobs.reservation(authorization, int(created_at.timestamp()))
+        design_inserts = (
+            entity_insert_statement(pt, JOB_KIND, job.id, json_body(job)),
+            entity_insert_statement(pt, DUE_KIND, job.due_id, json_body(job.pointer)),
+        )
 
     def _replay(transaction: Any, existing: dict) -> dict:
         if existing["idempotency_fingerprint"] != idempotency_fingerprint:
@@ -918,7 +929,7 @@ def authorize_atomic(
             ))
         # Credit before key; no client RPC between these locks and commit.
         # A zero does not stop Batch DML: check the prefix before INSERT errors.
-        statements.extend([reservation_statement, authorization_statement])
+        statements.extend((reservation_statement, authorization_statement, *design_inserts))
         execute_batch_dml(
             transaction, statements, [(1,)] * len(statements), check_prefix=check_prefix,
         )

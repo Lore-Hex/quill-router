@@ -11,6 +11,7 @@ from . import admin as admin
 from . import adyen as adyen
 from . import broadcast_queue as broadcast_queue
 from . import chat_browser_key as chat_browser_key
+from . import designs as designs
 from . import fastpath_snapshot as fastpath_snapshot
 from . import federation as federation
 from . import fetch_image as fetch_image
@@ -47,6 +48,7 @@ def register_gateway_internal_routes(router: APIRouter) -> None:
     growth_attempts.register(router)
     speculation.register(router)
     video_jobs.register(router)
+    designs.register(router)
     fetch_image.register(router)
     reconcile.register(router)
     federation.register(router)

@@ -26,6 +26,7 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
 from trusted_router.operational_analytics_freshness import (
@@ -108,6 +109,7 @@ from trusted_router.storage import (
     normalize_provider_access_slug,
 )
 from trusted_router.storage_auth_context import build_session_auth_context
+from trusted_router.storage_design_jobs import spanner_design_jobs
 from trusted_router.storage_errors import (
     CreditHeadroomRaced,
     CreditRebalanceBusy,
@@ -637,6 +639,7 @@ class SpannerStore(OperationalAnalyticsReads):
         self.user_model_store = SpannerUserProvidedModels(io)
         self.broadcast_store = SpannerBroadcastDestinations(io)
         self.video_job_store = SpannerVideoJobs(io)
+        self.design_jobs = spanner_design_jobs(io)
         # Durable settle outbox (docs/design/durable-settle-outbox.md). Native
         # table, so it takes the raw database + param_types like the counter DML
         # rather than the entity IO. Dormant until settle_outbox_enabled + the
@@ -3405,6 +3408,9 @@ class SpannerStore(OperationalAnalyticsReads):
             error=error,
             lease_owner=lease_owner,
         )
+
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
 
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         return self.video_job_store.prepare(job)

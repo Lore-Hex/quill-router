@@ -15,7 +15,7 @@ import json
 from dataclasses import replace
 from datetime import datetime
 
-from trusted_router import fortanix_launch, provider_lifecycle
+from trusted_router import design_billing, fortanix_launch, provider_lifecycle
 from trusted_router.catalog_aliases import consolidate_model_routes
 from trusted_router.catalog_data import (  # noqa: F401 - re-exported for back-compat
     _EMBEDDING_SPECS,
@@ -1445,6 +1445,37 @@ _MODEL_PROVIDER_PRIVACY_OVERRIDES[(FETCH_MODEL_ID, "deepseek")] = ModelProviderP
 )
 
 MODEL_ENDPOINTS: dict[str, ModelEndpoint] = _build_endpoints(MODELS)
+_juice_visible = design_billing.purchases_enabled()
+_juice_tariff = design_billing.JUICE_V1
+PROVIDERS[design_billing.PROVIDER] = Provider(
+    slug=design_billing.PROVIDER, name="Juice by MagicPath", supports_chat=False,
+    supports_prepaid=True, supports_byok=False, internal_only=not _juice_visible,
+    provider_zero_data_retention=False, provider_confidential_compute=False, provider_e2ee=False,
+    provider_policy="Juice stores design jobs and hosted assets until deletion.",
+    provider_policy_url="https://tryjuice.ai/platform/docs/errors-and-limits",
+)
+MODELS[design_billing.MODEL] = Model(
+    id=design_billing.MODEL, name="Juice 1", upstream_id="juice-1", provider=design_billing.PROVIDER,
+    context_length=0, supports_chat=False, supports_messages=False, prepaid_available=True,
+    byok_available=False, internal_only=not _juice_visible, input_modalities=("text",), output_modalities=("html",),
+    prompt_price_microdollars_per_million_tokens=_juice_tariff.prompt_microdollars * 1_000_000,
+    completion_price_microdollars_per_million_tokens=_juice_tariff.completion_microdollars * 1_000_000,
+    documentation=ModelDocumentation(
+        description="Asynchronous HTML design generation. Generated images are billed separately; hosted assets and designs are retained by Juice.",
+        input_format="POST /v1/designs with an Idempotency-Key header, model and prompt.",
+        output_format="Poll the returned job URL. Retrieve completed HTML and assets as untrusted JSON from the artifacts URL.",
+        example_input='{"model":"magicpath/juice-1","prompt":"A minimal blue business card"}',
+        example_output='{"id":"design_...","status":"pending","polling_url":"/v1/designs/design_..."}',
+    ),
+)
+# Keep the endpoint available for settling previous purchases even when new
+# sales are off. It has no chat route and only the design authorizer admits it.
+MODEL_ENDPOINTS[design_billing.ENDPOINT] = ModelEndpoint(
+    id=design_billing.ENDPOINT, model_id=design_billing.MODEL, provider=design_billing.PROVIDER,
+    upstream_id="juice-1", usage_type="Credits", input_modalities=("text",),
+    prompt_price_microdollars_per_million_tokens=_juice_tariff.prompt_microdollars * 1_000_000,
+    completion_price_microdollars_per_million_tokens=_juice_tariff.completion_microdollars * 1_000_000,
+)
 MODELS[POLYPHEMUS_MODEL_ID] = Model(
     id=POLYPHEMUS_MODEL_ID,
     name="Polyphemus 1.0",
@@ -1794,7 +1825,7 @@ CLOSED_WEIGHT_SETTLEMENT_ENDPOINTS = {
 }
 MODEL_ENDPOINTS = _filter_unserved_provider_endpoints(
     MODEL_ENDPOINTS,
-    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID},
+    explicit_model_ids=frozenset(_VIDEO_MODELS) | frozenset(SPEECH_MODELS) | frozenset(TRANSCRIPTION_MODELS) | {FETCH_MODEL_ID, design_billing.MODEL},
     at=CATALOG_RESOLVED_AT,
 )
 # A model whose only routes were closed-weight reseller routes stays known (so
