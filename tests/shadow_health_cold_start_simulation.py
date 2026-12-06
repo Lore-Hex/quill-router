@@ -110,6 +110,14 @@ class OffVirtualClock(BaseException):
     """
 
 
+class ClockStopped(BaseException):
+    """Ends a cooperative worker once the scheduler has failed.
+
+    A BaseException, so the product's own handlers pass it through to
+    Clock.worker, which catches it.
+    """
+
+
 class Clock:
     def __init__(self):
         self.now = 0.
@@ -120,6 +128,8 @@ class Clock:
         self.finished = 0
         self.ready = 0
         self.callbacks = 0
+        self.stopped = False
+        self.handoffs = 0  # Turns given to cooperative workers: the run's work, whatever the host.
 
     def sleep(self, seconds):
         # Only a cooperative worker can block.
@@ -130,16 +140,21 @@ class Clock:
         ident = threading.get_ident()
         with self.condition:
             heapq.heappush(self.events, (self.now + seconds, self.local.index, ident))
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(ident)
 
     def park(self):
-        ident = threading.get_ident()
         with self.condition:
-            self.active = None
-            self.condition.notify_all()
-            self.condition.wait_for(lambda: self.active == ident)
+            self.yield_turn(threading.get_ident())
+
+    def yield_turn(self, ident):
+        """Give up the turn and wait for it again, or for the scheduler to fail."""
+        if self.stopped:
+            raise ClockStopped
+        self.active = None
+        self.condition.notify_all()
+        self.condition.wait_for(lambda: self.active == ident or self.stopped)
+        if self.stopped:
+            raise ClockStopped
 
     def wake(self, tx):
         heapq.heappush(self.events, (self.now, tx.index, tx.ident))
@@ -148,20 +163,36 @@ class Clock:
         self.local.index = index
         with self.condition:
             self.ready += 1
-        self.sleep(0)
         try:
+            self.sleep(0)
             return function()
+        except ClockStopped:
+            return None  # The scheduler's own failure is what the test reports.
         finally:
             with self.condition:
                 self.finished += 1
                 self.active = None
                 self.condition.notify_all()
 
-    def run(self, count):
+    @contextmanager
+    def scheduling(self):
+        """Hold the clock while scheduling; if that fails, wake every parked
+        worker to end, so the caller's executor can shut down and report the
+        failure instead of waiting on workers only the scheduler could wake."""
         with self.condition:
+            try:
+                yield
+            except BaseException:
+                self.stopped = True
+                self.condition.notify_all()
+                raise
+
+    def run(self, count):
+        with self.scheduling():
             self.condition.wait_for(lambda: self.ready == count and len(self.events) == count)
             while self.finished < count:
                 self.now, _, self.active = heapq.heappop(self.events)
+                self.handoffs += 1
                 self.condition.notify_all()
                 self.condition.wait_for(lambda: self.active is None)
 
@@ -172,16 +203,24 @@ class Clock:
 
     def run_queue(self):
         """Owner callbacks run on the caller, workers on cooperative threads."""
-        with self.condition:
+        with self.scheduling():
             while self.events:
                 self.now, _, event = heapq.heappop(self.events)
                 if callable(event):
                     event()
                 else:
                     self.active = event
+                    self.handoffs += 1
                     self.condition.notify_all()
                     self.condition.wait_for(lambda: self.active is None)
             assert self.finished == self.ready
+
+
+WALL_CLOCK_IDS = {time.CLOCK_REALTIME}
+# Elapsed-time clocks, as this platform names them.
+ELAPSED_CLOCK_IDS = {getattr(time, name) for name in (
+    "CLOCK_MONOTONIC", "CLOCK_MONOTONIC_RAW", "CLOCK_MONOTONIC_RAW_APPROX", "CLOCK_BOOTTIME",
+    "CLOCK_UPTIME", "CLOCK_UPTIME_RAW", "CLOCK_UPTIME_RAW_APPROX", "CLOCK_HIGHRES") if hasattr(time, name)}
 
 
 class VirtualTime:
@@ -201,7 +240,12 @@ class VirtualTime:
         self.time_ns = lambda: round(self.time()*1e9)
 
     def clock_gettime(self, clock_id):
-        return self.time() if clock_id == time.CLOCK_REALTIME else self.monotonic()
+        if clock_id in WALL_CLOCK_IDS:
+            return self.time()
+        if clock_id in ELAPSED_CLOCK_IDS:
+            return self.monotonic()
+        # CPU-time clocks, TAI, and ids this platform does not name.
+        raise OffVirtualClock(f"clock id {clock_id} is not on the virtual clock")
 
     def clock_gettime_ns(self, clock_id):
         return round(self.clock_gettime(clock_id)*1e9)
@@ -230,6 +274,52 @@ def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
     storage.elapsed_clock = virtual.monotonic
     storage.Budget.__init__.__defaults__ = (virtual.monotonic,)
     storage.ObservationStore.__init__.__kwdefaults__ = dict(clock=virtual.monotonic, wall=virtual.time)
+    # Any other binding made at import time still holds a real time function.
+    for module in (storage, publisher, publisher.lifecycle):
+        assert not (bound := real_clock_bindings(module)), f"{module.__name__} keeps real clocks: {bound}"
+
+
+REAL_CLOCK_FUNCTIONS = {id(value) for value in vars(time).values() if callable(value)}
+
+
+def real_clock_bindings(module):
+    """Where a module's own globals, classes and functions still hold a real ``time`` function.
+
+    Looks at module and class attributes, function defaults and closures (a
+    dataclass's default factory lives in its __init__'s closure), the places a
+    binding made at import time keeps its value.
+    """
+    found = []
+
+    def function(where, value):
+        value = getattr(value, "__func__", value)  # staticmethod and classmethod
+        if getattr(value, "__module__", None) != module.__name__ or not hasattr(value, "__code__"):
+            return
+        for index, default in enumerate(value.__defaults__ or ()):
+            check(f"{where} default {index}", default)
+        for name, default in (value.__kwdefaults__ or {}).items():
+            check(f"{where} default {name}", default)
+        for cell in value.__closure__ or ():
+            try:
+                check(f"{where} closure", cell.cell_contents)
+            except ValueError:
+                pass  # An empty cell.
+
+    def check(where, value):
+        if id(value) in REAL_CLOCK_FUNCTIONS:
+            found.append(where)
+
+    for name, value in vars(module).items():
+        check(name, value)
+        function(name, value)
+        if isinstance(value, type) and value.__module__ == module.__name__:
+            for attribute, member in vars(value).items():
+                check(f"{name}.{attribute}", getattr(member, "__func__", member))  # staticmethod(time.time)
+                function(f"{name}.{attribute}", member)
+                if isinstance(member, property):
+                    for accessor in (member.fget, member.fset, member.fdel):
+                        function(f"{name}.{attribute}", accessor)
+    return found
 
 
 # The longest a published owner may take, with fixed RPC costs, from its claim
@@ -246,15 +336,25 @@ def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
 # runs only report their longest intervals.
 CLAIM_TO_OBSERVATION_MS = 100
 CLAIM_TO_ACK_MS = 260
+PUBLISH_COMMIT_SECONDS = .033  # The fake's publish commit, within CLAIM_TO_ACK_MS.
 
 
-def claim_intervals_ms(traces, *, bounded):
-    """The longest published claim-to-observation and claim-to-ack intervals; within the bounds if ``bounded``."""
+def claim_intervals_ms(traces, *, bounded, offsets=None, publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
+    """The longest published claim-to-observation and claim-to-ack intervals; within the bounds if ``bounded``.
+
+    The claim and observation stamps are server time; the ack is the boot's
+    local wall, so ``offsets`` (server minus local wall, in seconds, by boot)
+    puts it on the server clock too. A slower publish commit than the
+    default moves the ack bound by the difference.
+    """
+    offsets = offsets or {}
     published = [t for t in traces if t["outcome"] == "published"]
     observed = sorted((t["observed_at_ns"]-t["claim_at_ns"])/1e6 for t in published)
-    acked = sorted((t["ack_at_us"]*1000-t["claim_at_ns"])/1e6 for t in published)
+    acked = sorted((t["ack_at_us"]*1000+round(offsets.get(t["boot"], 0)*1e9)-t["claim_at_ns"])/1e6
+                   for t in published)
+    ack_bound = CLAIM_TO_ACK_MS+(publish_commit_seconds-PUBLISH_COMMIT_SECONDS)*1000
     assert not bounded or not observed or observed[-1] <= CLAIM_TO_OBSERVATION_MS, f"claim to observation (ms): {observed[-5:]}"
-    assert not bounded or not acked or acked[-1] <= CLAIM_TO_ACK_MS, f"claim to ack (ms): {acked[-5:]}"
+    assert not bounded or not acked or acked[-1] <= ack_bound, f"claim to ack (ms): {acked[-5:]}"
     return dict(max_published_claim_to_observation_ms=observed[-1] if observed else None,
                 max_published_claim_to_ack_ms=acked[-1] if acked else None)
 
@@ -315,7 +415,7 @@ class Lock:
 
 
 class Database:
-    def __init__(self, clock, storage, *, publish_commit_seconds=.033, distributed=False,
+    def __init__(self, clock, storage, *, publish_commit_seconds=PUBLISH_COMMIT_SECONDS, distributed=False,
                  injected_ordering_fault=False, microsecond_reads=False, bound_wait_probability=0.):
         self.clock, self.storage = clock, storage
         self.rows = {}
@@ -538,7 +638,7 @@ class Reader:
 
 
 def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
-             publish_commit_seconds=.033):
+             publish_commit_seconds=PUBLISH_COMMIT_SECONDS):
     storage, publisher = modules()
     clock = Clock()
     on_virtual_clock(clock, storage, publisher)
@@ -629,7 +729,8 @@ def simulate(n=8, *, warm=False, slots=130, abort=False, kill_at=None,
         first_published_slot_offset=first,
         first_incumbent_ms=None if first is None else first*2000+first_ack/1000,
         max_published_observation_ms=max_observed/1000, aborts=db.aborts,
-        **claim_intervals_ms(traces, bounded=not db.distributed))
+        clock_handoffs=clock.handoffs,
+        **claim_intervals_ms(traces, bounded=not db.distributed, publish_commit_seconds=publish_commit_seconds))
 
 
 def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
@@ -935,7 +1036,8 @@ def simulate_lifecycle(*, warm=False, slots=130, post_ack_probability=0.,
         max_published_observation_ms=max(((t["observed_at_ns"]-t["slot"]*2_000_000_000)/1e6
             for t in published), default=None),
         max_published_cycle_ms=max((t["cycle_us"]/1000 for t in published), default=None),
-        **claim_intervals_ms(traces, bounded=not db.distributed),
+        **claim_intervals_ms(traces, bounded=not db.distributed,
+                             offsets=dict(zip(boots, offsets, strict=True))),
         empty_claim_commits=sum(tx.final_rpc == "empty_commit" for tx in claim_txs),
         rollback_claims=sum(tx.final_rpc == "rollback" for tx in claim_txs),
         early_claim_reads=sum(tx.claim_at_ns is not None and tx.claim_at_ns < tx.slot*2_000_000_000
