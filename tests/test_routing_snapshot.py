@@ -454,6 +454,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
         assert rule.requires_explicit_origin == (
             endpoint.provider in {"amazon-bedrock", "maple", "lyber"}
             or (endpoint.provider, endpoint.model_id) in {
+                ("tinfoil", "thinkingmachines/inkling-2-small"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),
@@ -522,6 +523,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
             explicit_origin = endpoint.provider in {"amazon-bedrock", "maple", "lyber"} or (
                 endpoint.provider, endpoint.model_id
             ) in {
+                ("tinfoil", "thinkingmachines/inkling-2-small"),
                 ("scaledown", "scaledown/toolcall"),
                 ("cloudflare-workers-ai", "cloudflare/clairic"),
                 ("regolo", "cloudflare/clef-flash"),

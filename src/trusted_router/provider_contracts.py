@@ -305,6 +305,7 @@ MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/codestral-embed", "mistralai/mistral-embed", "mistralai/voxtral-mini-tts-3",
     "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
 })
+TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     "lyber": frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
@@ -314,6 +315,9 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
+    # QCP #1025 admits this managed identity. A control-plane rollout
+    # alone does not upgrade the AWS or Azure gateway.
+    ("tinfoil", TINFOIL_INKLING_SMALL): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     # Publish only after the normal QCP #968 rollout completes on these fleets.
     ("scaledown", "scaledown/toolcall"): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     ("cloudflare-workers-ai", "cloudflare/clairic"): CLAIRIC_GATEWAY_REGIONS,

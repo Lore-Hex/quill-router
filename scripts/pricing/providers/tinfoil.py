@@ -58,6 +58,7 @@ EXPECTED_MODELS = [
 # model in their TEE attestation pipeline, but the underlying weights
 # match the upstream model.
 _NATIVE_TO_OR_ID = {
+    "inkling-2-small": "thinkingmachines/inkling-2-small",
     "kimi-k2-6": "moonshotai/kimi-k2.6",
     "kimi-k2-7-code": "moonshotai/kimi-k2.7-code",
     # Kimi K3 launched on Tinfoil's public API on 2026-08-20. Keeping the

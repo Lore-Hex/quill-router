@@ -49,6 +49,7 @@ _GATEWAY_ROUTES: dict[tuple[str, str, str], bool] = {
     ("tinfoil", "openai/gpt-oss-safeguard-120b", "gpt-oss-safeguard-120b"): True,
     ("tinfoil", "openai/whisper-large-v3-turbo", "whisper-large-v3-turbo"): False,
     ("tinfoil", "qwen/qwen3-tts", "qwen3-tts"): False,
+    ("tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"): False,
     ("tinfoil", "z-ai/glm-5.3", "glm-5-3"): True,
 }
 
