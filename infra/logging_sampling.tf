@@ -325,9 +325,9 @@ resource "google_logging_project_exclusion" "sample_static_site_request_noise" {
 #
 # 1% is kept, not the 10% the exclusions above keep for lines with content
 # someone may read. Here the sample is evidence only: that a node still
-# parses the agent's own output. The startup script now has the agent drop
-# each warning before parse_json, so it never warns about it again (an
-# exclude_logs processor with the same pattern), but a node keeps the
+# parses the agent's own output. The startup script's agent config now
+# drops each warning before parse_json, so it never warns about it again
+# (an exclude_logs processor with the same pattern), but a node keeps the
 # script it was created with (ignore_changes in fastpath.tf), so the nodes
 # running today warn until they are replaced, and the 1% shows which still
 # do.

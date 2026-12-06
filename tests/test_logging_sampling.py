@@ -1177,9 +1177,9 @@ def _as_the_agent_reads_it(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_the_agent_drops_what_the_exclusion_samples_and_ships_the_rest() -> None:
-    """A node created from today's startup script has the agent drop each
-    of the same warnings before parse_json, so it never warns about it
-    again. The rule is the exclusion's pattern and statement guard, word for
+    """A node created from today's startup script gives the agent a rule
+    that drops each of the same warnings before parse_json, so it never
+    warns about it again. The rule is the exclusion's pattern and statement guard, word for
     word, on the unit's journal field; it has no severity guard, unlike the
     exclusion, since the collector's lines are its stdout, which journald
     records at INFO. The agent compares `=` without case,
