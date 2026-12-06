@@ -79,8 +79,10 @@ The flow, per request, in this order:
    share the cache) both evict by that one reading. Nothing is read ahead:
    the answer passes to the enclave as it comes, and the eviction comes
    when its body ends (with a declared length, in the read that brings its
-   last bytes, before they are passed on); a body declaring more than 4 KiB
-   is not read at all. No per-key publisher and no new signing key.
+   last bytes, before they are passed on), fails or is closed; a body
+   declaring more than 4 KiB is not read at all, and one with no declared
+   length is settled as not read in the read that takes it past 4 KiB. No
+   per-key publisher and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds
