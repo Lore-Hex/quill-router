@@ -741,7 +741,8 @@ no need to paste the addresses) and
 `dig +short _gateway-vms.api.trustedrouter.com TXT` (`"v1 at=<unix seconds>"`;
 compare with `date +%s`). A stale or missing marker means the reconciler is
 not reconciling the record: look at the reconciler job's
-`reconcile: ERROR: membership` and `[FAIL]` lines, or for a pass below its
+`reconcile: WARNING: membership`, `reconcile: ERROR: membership` and
+`[FAIL]` lines, or for a pass below its
 floor (quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "The membership
 record"). A resolver that cached its absence keeps failing runs until the
 zone's negative-answer lifetime ends. `receipt_key_collection_failed` with a

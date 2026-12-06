@@ -722,9 +722,9 @@ is a reviewed change:
   canonical name would get with `off`, attested in the reconciler's last
   pass and in a region that gets canonical traffic, less any instance its
   group is deleting or abandoning, in every setting (with `off` the groups
-  are read for this record alone). It is written just before the canonical
-  record and never holds the balancer's address. Below the floor it keeps
-  its last-good value, as the canonical name does.
+  of its members' regions are read for this record alone). It is written
+  just before the canonical record and never holds the balancer's address.
+  Below the floor it keeps its last-good value, as the canonical name does.
 
   Beside it is a freshness marker, a TXT value `v1 at=<unix seconds>` at the
   same name: when a reconciler pass last verified the record. The
@@ -734,10 +734,16 @@ is a reviewed change:
   is missing, malformed, more than 15 minutes old or more than five minutes
   ahead of its clock: about three failed or skipped passes of slack before a
   record that stopped being reconciled is refused rather than trusted. The
-  canonical names never wait on this record: a pass whose membership write
-  fails still publishes them, then ends with a `[FAIL]` line that the
-  reconciler's fatal alert reads (`infra/dns_reconciler_alerts.tf`), and the
-  marker ages.
+  canonical names never wait on this record: a pass that fails to reconcile
+  it still publishes them, and the marker ages. Whatever failed (the
+  record's write, the marker's, or the read of the groups), it is a warning
+  while the marker is under ten minutes old, since the next pass tries
+  again. From then on, or with no marker the reconciler can trust, the pass
+  ends with a `[FAIL]` line that the reconciler's fatal alert reads
+  (`infra/dns_reconciler_alerts.tf`): about five minutes before the
+  collector would refuse the record. Rollouts, recoveries and the
+  reconciler's five-minute workflow go on after it, with a warning; only
+  entering `only` stops on it.
 
   Every address it lists is a target, with the canonical name as server name
   and `Host`, as before, and a run is complete when every one was read. The
