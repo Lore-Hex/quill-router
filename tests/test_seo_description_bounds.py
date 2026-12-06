@@ -126,6 +126,18 @@ def test_fit_cuts_on_a_word_boundary_only_when_every_phrasing_is_too_long() -> N
     assert words.startswith(kept) and words[len(kept)] == " "
 
 
+def test_fit_uses_the_fallback_instead_of_a_cut() -> None:
+    words = " ".join(f"word{index}" for index in range(60))
+    tails = ("The first tail is a sentence.", "The second tail is one too.", "The third tail is as well.")
+    # Every phrasing is too long: the fallback is fitted the same way, with the tails.
+    fallback = ("Fallback lead that is itself too long. " * 5, "A short fallback.")
+    assert fit_seo_description((words,), *tails, fallback=fallback) == " ".join(("A short fallback.", *tails))
+    assert fit_seo_description((words,), fallback=IN_RANGE_CORE) == IN_RANGE_CORE
+    # A phrasing that fits, even one needing tails, wins over the fallback.
+    assert fit_seo_description((words, "Fits."), *tails, fallback=IN_RANGE_CORE) == " ".join(("Fits.", *tails))
+    assert fit_seo_description(IN_RANGE_CORE, fallback="Never used.") == IN_RANGE_CORE
+
+
 def test_fit_cuts_inside_one_long_token_rather_than_fall_short() -> None:
     assert_in_range(fit_seo_description("A" * 300))
     assert_in_range(fit_seo_description("Short lead. " + "B" * 300))
@@ -289,21 +301,21 @@ def _offer(name: str, provider_name: str, *, split_price: bool, lowest: bool) ->
 def test_launch_offer_snippet_and_title_are_in_range(name: str) -> None:
     claim = " ".join(f", the lowest {name} price on TrustedRouter".split())
     for provider_name, split_price in product(["Fortanix", "", SPACED_80], [False, True]):
-        # The wording without the claim, up to its end date and before any tail.
+        # The named wording without the claim, up to its end date and before any
+        # tail; None when the names are too long for it and are left out.
         _, plain = dashboard._launch_offer_title_description(
             _offer(name, provider_name, split_price=split_price, lowest=False)
         )
         end = f"Ends {_offer(name, provider_name, split_price=split_price, lowest=False).end_label}."
-        core = plain[: plain.index(end) + len(end)] if end in plain else None
+        named = " ".join(f"{name} on {provider_name}:".split())
+        core = plain[: plain.index(end) + len(end)] if plain.startswith(named) and end in plain else None
         for lowest in (False, True):
             offer = _offer(name, provider_name, split_price=split_price, lowest=lowest)
             assert offer.lowest is lowest
             title, description = dashboard._launch_offer_title_description(offer)
-            assert_in_range(description)
             assert 0 < len(seo_title(title)) <= SEO_TITLE_MAX_LENGTH
-            if core is not None:
-                # A whole wording fits, so the snippet is never cut.
-                assert_whole(description)
+            # Never cut: names too long to quote are left out whole.
+            assert_whole(description)
             # The claim appears exactly when it is true and fits whole.
             claim_fits = core is not None and len(core) + len(claim) <= HIGH
             assert ("lowest" in description) is (lowest and claim_fits), description
@@ -884,3 +896,114 @@ def test_rerank_section_snippet_tails_are_true_on_its_page(
     _assert_tails_are_facts(
         description, soup, tails, {tail: RERANK_TAIL_FACTS[tail] for tail in tails}, emitted=emitted,
     )
+
+
+# --- a name too long to quote is left out whole, never cut ------------------------------
+#
+# The end of a name often tells one model from another ("(US)", "-fast", "v2.7"),
+# so a cut name would point at a different model. Past the longest name a wording
+# can hold, the snippet leaves the name out instead.
+
+SUFFIXES = (" (US)", "-fast", " v2.7")
+
+
+def _suffixed_names(body: str) -> list[str]:
+    """Names of every length up to about 220 characters, each ending in a distinguishing suffix."""
+    return [f"{(body * 60)[:length].strip()}{suffix}" for suffix in SUFFIXES for length in range(3, 216)]
+
+
+# Spaced and unspaced bodies; no other text on these pages contains "Qvx" or "Zqz".
+LONG_NAMES = _suffixed_names("Qvx Model ") + _suffixed_names("Zq")
+
+
+def assert_name_whole_or_absent(text: str, name: str) -> None:
+    name = " ".join(name.split())
+    assert name in text or name[:3] not in text, (name, text)
+
+
+def test_model_detail_snippet_drops_a_name_too_long_to_quote() -> None:
+    text = dashboard._model_detail_description("A" * 119 + " (US)")
+    assert text == (
+        "Compare every TrustedRouter route for this model, including token pricing, context limits, "
+        "privacy policy, and regional availability."
+    )
+    # The longest name the shortest wording holds is still quoted whole.
+    longest = "A" * 116 + " (US)"
+    assert dashboard._model_detail_description(longest) == f"Compare every TrustedRouter route for {longest}."
+
+
+def test_model_snippets_quote_a_long_name_whole_or_leave_it_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dashboard, "_headline_prompt_scope", lambda model, endpoints: SCOPES[1])
+    for name in LONG_NAMES:
+        texts = [dashboard._model_detail_description(name)] + [
+            dashboard._model_section_description(_model(name, rerank=rerank), section)
+            for section in dashboard.MODEL_SEO_SECTIONS
+            for rerank in (False, True)
+        ]
+        for text in texts:
+            assert_whole(text)
+            assert_name_whole_or_absent(text, name)
+
+
+def test_provider_snippets_quote_a_long_name_whole_or_leave_it_out() -> None:
+    row = {"name": "glm-5-4", "prompt_price": "$1.477/1M", "completion_price": "$4.642/1M"}
+    for name in LONG_NAMES:
+        for text in (
+            dashboard._provider_description(name, None),
+            dashboard._provider_description(name, row),
+            dashboard._provider_performance_description(name),
+        ):
+            assert_whole(text)
+            assert_name_whole_or_absent(text, name)
+        # A long model name in the quoted price row: the provider name still fits.
+        text = dashboard._provider_description("BytePlus ModelArk", {**row, "name": name})
+        assert_whole(text)
+        assert_name_whole_or_absent(text, name)
+        assert text.startswith("BytePlus ModelArk pricing"), text
+
+
+def test_launch_offer_snippet_quotes_long_names_whole_or_leaves_them_out() -> None:
+    for name, lowest in product(LONG_NAMES, [False, True]):
+        for model_name, provider_name in ((name, "Fortanix"), ("GLM 5.3 Flash", name)):
+            _, text = dashboard._launch_offer_title_description(
+                _offer(model_name, provider_name, split_price=False, lowest=lowest)
+            )
+            assert_whole(text)
+            assert_name_whole_or_absent(text, model_name)
+            assert_name_whole_or_absent(text, provider_name)
+
+
+def test_comparison_snippets_quote_long_names_whole_or_leave_them_out() -> None:
+    others = _suffixed_names("Wkp ")
+    for name, other in zip(LONG_NAMES, others * 2, strict=True):
+        left = Model(id="test/left", name=name, provider="test", context_length=1_048_576)
+        right = Model(id="test/right", name=other, provider="test", context_length=65_536)
+        summary = dashboard._comparison_summary(
+            left, right, left_total=100, right_total=200, left_routes=3, right_routes=1,
+            left_measured=200, right_measured=100,
+        )
+        for comparison in (
+            {"summary": summary, "shows_price": True, "both_timed": True},
+            {"summary": "Each model is served by one provider.", "shows_price": False},
+        ):
+            text = dashboard._seo_comparison_description(left, right, comparison)
+            assert_whole(text)
+            for model in (left, right):
+                assert_name_whole_or_absent(text, model.name)
+
+
+@pytest.mark.parametrize("pair", sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3])
+def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(pair: tuple[str, str]) -> None:
+    others = _suffixed_names("Wkp ")
+    # With no prices and no context windows the snippet has no facts to give.
+    for name, other, prices, contexts in product(
+        LONG_NAMES[::5], others[::40], [(None, None), ("$0.23", "$2.80")], [(1_048_576, 65_536), (0, 0)],
+    ):
+        left = Model(id=pair[0], name=name, provider="test", context_length=contexts[0])
+        right = Model(id=pair[1], name=other, provider="test", context_length=contexts[1])
+        text = dashboard._seo_comparison_description(
+            left, right, {"summary": "", "left_price": prices[0], "right_price": prices[1]},
+        )
+        assert_whole(text)
+        for model in (left, right):
+            assert_name_whole_or_absent(text, model.name)

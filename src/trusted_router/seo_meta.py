@@ -49,6 +49,7 @@ def truncate_seo_text(value: str, max_length: int, *, min_length: int = 0) -> st
 def fit_seo_description(
     core: str | Sequence[str],
     *tails: str,
+    fallback: str | Sequence[str] = (),
     min_length: int = SEO_DESCRIPTION_MIN_LENGTH,
     max_length: int = SEO_DESCRIPTION_MAX_LENGTH,
 ) -> str:
@@ -58,8 +59,10 @@ def fit_seo_description(
     preference, usually richest first. The first phrasing already in range is used.
     Otherwise the longest phrasing that fits is padded with `tails`: optional,
     accurate sentences appended in order while the text is still too short.
-    If every phrasing is too long, the shortest is cut on a word boundary as a
-    last resort.
+    If every phrasing is too long, `fallback` phrasings are fitted the same way
+    instead; callers give phrasings that leave out the model or provider name, so
+    a name too long for any phrasing is dropped whole rather than cut. Without a
+    fallback, the shortest phrasing is cut on a word boundary as a last resort.
 
     That makes the bound hold for any data when the caller keeps two rules:
     each tail is at most max_length - min_length characters, so it always fits
@@ -76,6 +79,8 @@ def fit_seo_description(
             return phrasing
     fitting = [phrasing for phrasing in phrasings if len(phrasing) <= max_length]
     if not fitting:
+        if fallback:
+            return fit_seo_description(fallback, *tails, min_length=min_length, max_length=max_length)
         return truncate_seo_text(min(phrasings, key=len), max_length, min_length=min_length)
     text = max(fitting, key=len)
     skipped: list[str] = []
