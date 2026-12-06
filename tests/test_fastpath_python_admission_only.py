@@ -124,8 +124,9 @@ def test_a_body_stored_before_the_field_reads_as_false() -> None:
 
 def test_every_key_creator_stores_the_field() -> None:
     """Every create_api_key, and the key stores' create under them, takes
-    python_admission_only beside budget_strict and builds or forwards the key
-    with it; the memory and Spanner stores keep it."""
+    python_admission_only beside budget_strict, False unless the caller says
+    otherwise, and builds or forwards the key with it; the memory and Spanner
+    stores keep it."""
     found = []
     for path in sorted(SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
@@ -137,6 +138,16 @@ def test_every_key_creator_stores_the_field() -> None:
                 continue
             found.append(f"{path.relative_to(SRC)}:{node.name}")
             assert "python_admission_only" in params, found[-1]
+            positional = node.args.posonlyargs + node.args.args
+            with_defaults = positional[len(positional) - len(node.args.defaults):]
+            defaults = {
+                **{a.arg: d for a, d in zip(with_defaults, node.args.defaults, strict=True)},
+                **{a.arg: d for a, d in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True) if d is not None},
+            }
+            default = defaults.get("python_admission_only")
+            # A key is the edge's to answer unless its creator says otherwise.
+            expected = ... if path.name == "store_protocol.py" else False
+            assert isinstance(default, ast.Constant) and default.value is expected, found[-1]
             if path.name == "store_protocol.py":
                 continue
             passed = [
