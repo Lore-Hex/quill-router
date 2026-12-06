@@ -699,11 +699,19 @@ def kill_all(pids: list[int]) -> None:
             os.kill(pid, signal.SIGKILL)
 
 
+def sh_sleeper_with_a_child(pidfile: Path) -> list[str]:
+    """sleeper_with_a_child in sh: a probe that starts in milliseconds, even
+    on a loaded machine, so a short timeout still finds it running."""
+    script = 'sleep 120 & printf "%s %s" "$$" "$!" > "$1.part" && mv "$1.part" "$1"; wait'
+    return ["/bin/sh", "-c", script, "sh", str(pidfile)]
+
+
 def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
     pidfile = tmp_path / "probe.pids"
     survivors: list[int] | None = None
     try:
-        result = quarantine._run_group(sleeper_with_a_child(pidfile), cwd=tmp_path, env=dict(os.environ), timeout=3)
+        result = quarantine._run_group(sh_sleeper_with_a_child(pidfile), cwd=tmp_path, env=dict(os.environ),
+                                       timeout=10)
         assert result is None
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "the probe or its own child outlived its timeout"
@@ -747,20 +755,20 @@ def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) ->
 
 # A probe owner with no SIGTERM handler of its own (refresh.py's recheck, the
 # diagnose command), stopped while its probe runs: ARGV[1] names the owner,
-# the rest is the probe (sleeper_with_a_child) its pytest would have been.
+# ARGV[2] a directory to work in, the rest is the probe (sleeper_with_a_child)
+# its pytest would have been.
 SIGTERM_OWNER = """
-import json, sys, tempfile
+import json, sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from scripts.pricing import quarantine as q
 
-owner, probe = sys.argv[1], sys.argv[2:]
+owner, work, probe = sys.argv[1], Path(sys.argv[2]), sys.argv[3:]
 real = q._run_group
 q._run_group = lambda command, **kwargs: real(probe, **kwargs)
 if owner == "recheck":
     q.recheck([q.Entry("gmi", "r", datetime.now(UTC) + timedelta(hours=1), ("tests/x.py::t",))])
 else:
-    work = Path(tempfile.mkdtemp())
     (work / "f").mkdir()
     (work / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
     q.diagnose = lambda _baseline, tests: q.Diagnosis("culprits" if q._run_tests(tests) else "no_tests", [])
@@ -775,7 +783,7 @@ def test_sigterm_to_any_probe_owner_kills_its_probe(tmp_path: Path, owner: str) 
     # reaches it; Python's default SIGTERM would leave it running.
     pidfile = tmp_path / "probe.pids"
     child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a probe that only sleeps
-        [sys.executable, "-c", SIGTERM_OWNER, owner, *sleeper_with_a_child(pidfile)],
+        [sys.executable, "-c", SIGTERM_OWNER, owner, str(tmp_path), *sleeper_with_a_child(pidfile)],
         cwd=Path(__file__).resolve().parents[1], start_new_session=True,
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     pids: list[int] = []
@@ -794,18 +802,101 @@ def test_sigterm_to_any_probe_owner_kills_its_probe(tmp_path: Path, owner: str) 
         child.communicate()
 
 
-def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(tmp_path: Path) -> None:
+def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def owners(_signum: int, _frame: object) -> None:
         raise AssertionError("not called")
 
+    seen: list[object] = []
+
+    class Watched(subprocess.Popen):  # type: ignore[type-arg]
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            seen.append(signal.getsignal(signal.SIGTERM))
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(quarantine.subprocess, "Popen", Watched)
     previous = signal.getsignal(signal.SIGTERM)
     try:
-        for handler in (signal.SIG_DFL, owners):
+        for handler in (signal.SIG_DFL, owners, signal.SIG_IGN):
+            seen.clear()
             signal.signal(signal.SIGTERM, handler)
             quarantine._run_group([sys.executable, "-c", "pass"], cwd=tmp_path, env=dict(os.environ), timeout=60)
             assert signal.getsignal(signal.SIGTERM) is handler
+            # A SIGTERM already ignored is not taken over, even for the probe.
+            assert len(seen) == 1 and (seen[0] is signal.SIG_IGN) == (handler is signal.SIG_IGN)
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+def test_the_probe_group_is_killed_while_its_leader_still_holds_its_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A process group's id is its leader's pid. Once the leader is reaped the
+    # system may give that pid to a new process, which can start a group of
+    # that id: a kill sent after the reap could reach an unrelated group. So
+    # the group is killed while its leader is unreaped, even when the probe
+    # has already exited (leaving a child behind).
+    held: list[bool] = []
+    real_killpg = os.killpg
+
+    def killpg(pgid: int, sig: int) -> None:
+        try:
+            os.kill(pgid, 0)
+        except ProcessLookupError:
+            held.append(False)
+        else:
+            held.append(True)
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(os, "killpg", killpg)
+    pidfile = tmp_path / "probe.pids"
+    survivors: list[int] | None = None
+    try:
+        result = quarantine._run_group(leaves_a_child_behind(pidfile, 0), cwd=tmp_path,
+                                       env=dict(os.environ), timeout=60)
+        assert result is not None and result.returncode == 0
+        assert held == [True], "the probe's group was killed after its leader was reaped"
+        survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
+        assert not survivors, "a process the probe started outlived it"
+    finally:
+        if survivors is None and pidfile.exists():
+            survivors = started(pidfile)
+        kill_all(survivors or [])
+
+
+# A probe owner killed outright (SIGKILL: no handler, no finally) while its
+# probe runs; the rest of ARGV is the probe (sleeper_with_a_child).
+OWNER_KILLED = """
+import os, sys
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+q._run_group(sys.argv[1:], cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+"""
+
+
+def test_a_probe_does_not_outlive_an_owner_killed_outright(tmp_path: Path) -> None:
+    # Nothing in the owner runs, so its probe's group leader notices instead:
+    # its stdin from the owner closes, and it kills its group.
+    pidfile = tmp_path / "probe.pids"
+    child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a probe that only sleeps
+        [sys.executable, "-c", OWNER_KILLED, *sleeper_with_a_child(pidfile)],
+        cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    pids: list[int] = []
+    survivors: list[int] | None = None
+    try:
+        pids = started(pidfile)
+        child.kill()
+        child.communicate(timeout=60)
+        survivors = [pid for pid in pids if not gone(pid)]
+        assert not survivors, "the probe outlived its owner"
+    finally:
+        kill_all(pids if survivors is None else survivors)
+        if child.poll() is None:
+            child.kill()
+        child.communicate()
 
 
 # A SIGTERM taken while Popen starts the probe: once the probe and its child
@@ -852,6 +943,76 @@ def test_sigterm_while_the_probe_starts_still_kills_it(tmp_path: Path, owner: st
         assert child.returncode == code, output
         survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
         assert not survivors, "the probe outlived a SIGTERM taken while it started"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+        if survivors is None and pidfile.exists():
+            survivors = started(pidfile)
+        kill_all(survivors or [])
+
+
+# A SIGTERM taken at a boundary of the probe's run: ARGV[1] names the owner
+# (as in STARTUP_RACE), ARGV[2] the boundary: "kill", inside the cleanup
+# just before the probe's group is killed (the probe has exited, leaving a
+# child behind); "start", inside a start of the probe that then fails. The
+# rest is the probe (leaves_a_child_behind).
+SIGTERM_AT = """
+import os, signal, sys
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+owner, where, probe = sys.argv[1], sys.argv[2], sys.argv[3:]
+if owner == "reproduce":
+    q._exit_on_sigterm()
+
+
+def sigterm():
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+if where == "kill":
+    real_killpg = os.killpg
+
+    def killpg(pgid, sig):
+        sigterm()
+        real_killpg(pgid, sig)
+
+    os.killpg = killpg
+else:
+    def failing(*args, **kwargs):
+        sigterm()
+        raise OSError("simulated start failure")
+
+    q.subprocess.Popen = failing
+q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=60)
+print("the owner went on past its SIGTERM")
+"""
+
+
+@pytest.mark.parametrize("where", ["kill", "start"])
+@pytest.mark.parametrize("owner, code", [("recheck", quarantine.TERMINATED), ("reproduce", quarantine.NOT_CHECKED)])
+def test_a_sigterm_at_either_end_of_the_probe_still_stops_its_owner(
+    tmp_path: Path, owner: str, code: int, where: str,
+) -> None:
+    # Taken inside the cleanup, a SIGTERM must neither cut it short (the
+    # probe's group would never be killed) nor be lost; taken while a start
+    # fails, it must not be dropped with the error. Either way it waits for
+    # the cleanup, then stops the owner.
+    pidfile = tmp_path / "probe.pids"
+    child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a probe that only sleeps
+        [sys.executable, "-c", SIGTERM_AT, owner, where, *leaves_a_child_behind(pidfile, 0)],
+        cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    survivors: list[int] | None = None
+    try:
+        output, _ = child.communicate(timeout=60)
+        assert child.returncode == code, output
+        if where == "kill":
+            survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
+            assert not survivors, "a SIGTERM inside the cleanup left the probe's child running"
+        else:
+            assert not pidfile.exists()
     finally:
         if child.poll() is None:
             child.kill()
@@ -1057,6 +1218,51 @@ def test_sigterm_during_the_control_run_puts_the_snapshot_back(tmp_path: Path) -
         if child.poll() is None:
             child.kill()
         child.communicate()
+
+
+# The reproduce command on the repository ARGV[1], with the failure of
+# ARGV[2]'s log reproduced and its control run passing; a SIGTERM comes just
+# as the snapshot's files are put back after the control run.
+SIGTERM_PUT_BACK = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+repo, log = Path(sys.argv[1]), sys.argv[2]
+q.ROOT = repo
+sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                     check=True).stdout.strip()
+answers = iter([q.ProbeRun(1, {"tests/a.py::t": "failed"}), q.ProbeRun(0, {"tests/a.py::t": "passed"})])
+real_run = subprocess.run
+
+
+def run(command, *args, **kwargs):
+    if command == ["git", "reset", "-q", "--hard", sha]:
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real_run(command, *args, **kwargs)
+
+
+subprocess.run = run
+real = q.reproduce
+q.reproduce = lambda repo_name, ci_run, sha: real(repo_name, ci_run, sha, fetch_log=lambda *_: log,
+                                                   run=lambda tests, timeout: next(answers))
+sys.exit(q.main(["reproduce", "--repo", "o/r", "--ci-run", "77", "--sha", sha]))
+"""
+
+
+def test_sigterm_while_the_snapshot_is_put_back_still_puts_it_back(tmp_path: Path) -> None:
+    # Unwinding there would stop the put-back before it starts (or kill git
+    # inside it), leaving the published files in the tree. The SIGTERM waits
+    # for git, then exits NOT_CHECKED (not the REPRODUCED the run had found).
+    git, sha = snapshot_repo(tmp_path / "repo")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
+        [sys.executable, "-c", SIGTERM_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
+        cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
+        capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
+    assert_snapshot_tree(tmp_path / "repo", git, sha)
+    assert not (tmp_path / "repo" / ".git" / "index.lock").exists()
 
 
 def test_reproduce_cli_reruns_on_any_error(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:

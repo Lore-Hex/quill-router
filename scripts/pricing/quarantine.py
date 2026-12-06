@@ -48,7 +48,9 @@ left the provider frozen for the rest of its 12 hours):
   snapshot's tree back and kills its pytest. Every probe, whoever runs it
   (``reproduce``, ``diagnose``, refresh.py's ``recheck``), has its process
   group killed once it ends, however it ends: finished, out of time, or its
-  owner stopped by SIGTERM, even one taken while the probe was starting.
+  owner stopped by SIGTERM, whenever the SIGTERM comes (while the probe
+  starts, runs or is being killed). The group's leader lives until it is
+  killed, so the kill can never reach a group that reused its id.
 * ``recheck`` lifts a quarantine early. An entry records the tests that
   quarantined it; refresh.py lets the provider's fresh data in on probation,
   runs those tests on the written snapshot, and keeps the entry (holding the
@@ -76,6 +78,7 @@ import argparse
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -84,7 +87,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -493,91 +496,135 @@ class ProbeRun:
 Runner = Callable[[list[str], float], ProbeRun | None]
 
 
-def _kill_group(process: subprocess.Popen[str]) -> None:
-    """Kill every process left in PROCESS's process group (PROCESS itself,
-    if it still runs) and reap PROCESS. The group outlives PROCESS while any
-    member is left, so this works after PROCESS has exited too."""
-    try:
-        os.killpg(process.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        pass
-    try:
-        process.communicate(timeout=GROUP_REAP_SECONDS)
-    except subprocess.TimeoutExpired:
-        pass
+# The leader of a probe's process group: it starts the probe in its own group
+# (so the probe and everything it starts share it), its output going nowhere,
+# and prints the probe's exit status. It kills the group itself only when its
+# stdin from its owner closes, which happens only once the owner has ended:
+# it does not exit on its own while its owner lives, and its owner kills the
+# group before reaping it, so the group's id is this unreaped leader's pid at
+# every kill and cannot name another group by then. An owner killed outright
+# (SIGKILL, no finally) closes the stdin too, so its probe still goes.
+PROBE_LEADER = """
+import os, signal, subprocess, sys, threading
+
+
+def owner_gone():
+    sys.stdin.buffer.read()
+    os.killpg(0, signal.SIGKILL)
+
+
+watcher = threading.Thread(target=owner_gone, daemon=True)
+watcher.start()
+probe = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+try:
+    print(probe.wait(), flush=True)
+finally:
+    watcher.join()
+"""
+
+
+def _terminate(_signum: int, _frame: FrameType | None) -> None:
+    """Python's default SIGTERM, through unwinding: every finally runs. A
+    later SIGTERM is ignored so the cleanup can finish."""
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise SystemExit(TERMINATED)
 
 
 @contextmanager
-def _sigterm_unwinds() -> Iterator[Callable[[], None]]:
-    """While a probe runs, SIGTERM unwinds its owner (SystemExit) instead of
-    killing Python outright, so _run_group's cleanup kills the probe's group.
-    Yields `started`, for _run_group to call once Popen has returned the
-    probe's handle.
-
-    The probe runs in a session of its own (it must not get the signals
-    meant for its owner), so nothing else would stop it: its owner's default
-    SIGTERM skips every finally and leaves it running. Until `started`, a
-    SIGTERM is only recorded: unwinding inside Popen, after the child exists
-    but before its handle does, would leave the probe running with nothing
-    to kill it by. `started` puts the running handler in place and replays a
-    recorded SIGTERM through it. That handler raises SystemExit(TERMINATED)
-    for an owner with Python's default SIGTERM (diagnose, refresh.py's
-    recheck); an owner with a handler of its own (reproduce's
-    _exit_on_sigterm) keeps it. Off the main thread no handler can be set,
-    and none is; a handler Python did not install is left alone."""
+def _sigterm_held() -> Iterator[int | None]:
+    """SIGTERM waits for the block: it is only recorded meanwhile, then
+    delivered once the block has ended, however it ended (an error
+    included), to the handler in place before. Python's default becomes
+    _terminate, so the owner still exits with TERMINATED; an owner's own
+    handler (reproduce's _exit_on_sigterm) is called. Yields a file
+    descriptor that turns readable once a SIGTERM is recorded, for a wait in
+    the block to end early. Off the main thread no handler can be set, and
+    SIGTERM ignored or handled outside Python is left so: nothing changes
+    there, and the descriptor is None."""
     owner = signal.getsignal(signal.SIGTERM)
-    if threading.current_thread() is not threading.main_thread() or owner is None:
-        yield lambda: None
+    if (threading.current_thread() is not threading.main_thread()
+            or owner is None or owner == signal.SIG_IGN):
+        yield None
         return
     taken: list[FrameType | None] = []
+    readable, writable = os.pipe()
+    os.set_blocking(writable, False)
 
-    def defer(_signum: int, frame: FrameType | None) -> None:
+    def record(_signum: int, frame: FrameType | None) -> None:
         taken.append(frame)
+        with suppress(BlockingIOError):
+            os.write(writable, b"\0")
 
-    def stop(_signum: int, _frame: FrameType | None) -> None:
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        raise SystemExit(TERMINATED)
-
-    running = stop if owner is signal.SIG_DFL else owner
-
-    def started() -> None:
-        signal.signal(signal.SIGTERM, running)
-        if taken and callable(running):
-            running(signal.SIGTERM, taken[0])
-
-    signal.signal(signal.SIGTERM, defer)
+    signal.signal(signal.SIGTERM, record)
     try:
-        yield started
+        yield readable
     finally:
-        # A SIGTERM taken here already exits; keep ignoring any other.
-        if signal.getsignal(signal.SIGTERM) in (defer, stop):
-            signal.signal(signal.SIGTERM, owner)
+        signal.signal(signal.SIGTERM, owner)
+        os.close(readable)
+        os.close(writable)
+        if taken:
+            deliver = _terminate if owner == signal.SIG_DFL else owner
+            if callable(deliver):
+                deliver(signal.SIGTERM, taken[0])
+
+
+def _probe_status(leader: subprocess.Popen[bytes], timeout: float, woken: int | None) -> int | None:
+    """The probe's exit status as LEADER prints it; None when it has not
+    within TIMEOUT seconds, or a SIGTERM came first (WOKEN turned readable)."""
+    assert leader.stdout is not None
+    out = leader.stdout.fileno()
+    watched = [out] if woken is None else [out, woken]
+    end = time.monotonic() + timeout
+    line = b""
+    while not line.endswith(b"\n"):
+        left = end - time.monotonic()
+        if left <= 0 or out not in select.select(watched, [], [], left)[0]:
+            return None
+        chunk = os.read(out, 64)
+        if not chunk:
+            raise OSError(f"the probe's group leader ended without its exit status: {leader.args!r}")
+        line += chunk
+    return int(line)
+
+
+def _kill_group(leader: subprocess.Popen[bytes]) -> None:
+    """Kill LEADER's process group (LEADER, the probe and whatever is left of
+    what it started), then reap LEADER. Until it is reaped here, LEADER's pid
+    is still the group's id, so the kill reaches no other group."""
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(leader.pid, signal.SIGKILL)
+    with suppress(subprocess.TimeoutExpired):
+        leader.communicate(timeout=GROUP_REAP_SECONDS)
 
 
 def _run_group(
     command: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
 ) -> subprocess.CompletedProcess[str] | None:
-    """Run COMMAND in a process group of its own; None when it did not finish
-    within TIMEOUT seconds. Whatever the exit (finished, the timeout, SIGTERM
-    to its owner, any error), the whole group is killed once the run ends,
-    not only the process it started: uv's pytest, anything pytest started,
-    and anything that outlived them with its output sent elsewhere (which
-    communicate() does not wait for) never overlap the next run, the job, or
-    a tree already put back."""
-    process: subprocess.Popen[str] | None = None
-    with _sigterm_unwinds() as started:
+    """Run COMMAND in a process group of its own, under PROBE_LEADER; None
+    when it did not finish within TIMEOUT seconds. Its output is not kept:
+    callers read its exit status and its junit report. Whatever the exit
+    (finished, the timeout, SIGTERM to its owner, any error), the whole
+    group is killed once the run ends, not only the process it started:
+    uv's pytest, anything pytest started, and anything that outlived them
+    never overlap the next run, the job, or a tree already put back.
+
+    The probe runs in a session of its own (it must not get the signals
+    meant for its owner), so nothing else would stop it: its owner's default
+    SIGTERM skips every finally and leaves it running. SIGTERM is held from
+    before the leader starts until its group is killed and reaped
+    (_sigterm_held): one taken while the wait runs ends the wait at once,
+    and every SIGTERM is delivered only after the cleanup, so none can cut
+    the cleanup short or leave a started group without a handle."""
+    with _sigterm_held() as woken:
+        leader = subprocess.Popen(  # noqa: S603 - this interpreter, leading the probe command
+            [sys.executable, "-I", "-c", PROBE_LEADER, *command], cwd=cwd, env=env,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
         try:
-            process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,  # noqa: S603 - the probe command
-                                       stderr=subprocess.PIPE, text=True, start_new_session=True)
-            started()
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return None
+            status = _probe_status(leader, timeout, woken)
         finally:
-            if process is not None:
-                _kill_group(process)
-    assert process is not None
-    return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
+            _kill_group(leader)
+    return None if status is None else subprocess.CompletedProcess(command, status, "", "")
 
 
 def _junit_key(node_id: str) -> tuple[str, str]:
@@ -770,15 +817,24 @@ def _tree_is(sha: str) -> bool:
 
 
 def _git(*args: str) -> None:
-    subprocess.run(["git", *args], cwd=ROOT, capture_output=True,  # noqa: S603, S607 - fixed git invocations
-                   timeout=GIT_TIMEOUT_SECONDS, check=True)
+    """A fixed git command on ROOT, with SIGTERM held until it has ended
+    (_sigterm_held). Unwinding inside subprocess.run would SIGKILL git, and a
+    read-tree or reset killed that way can leave the index locked and the
+    tree half written; the put-back in _published_tree's finally would not
+    even start. The publication step's timeout(1) signals git too, and git
+    stops cleanly on SIGTERM."""
+    with _sigterm_held():
+        subprocess.run(["git", *args], cwd=ROOT, capture_output=True,  # noqa: S603, S607 - fixed git invocations
+                       timeout=GIT_TIMEOUT_SECONDS, check=True)
 
 
 @contextmanager
 def _published_tree(sha: str) -> Iterator[None]:
     """The tracked files as SHA's parent has them: the published catalog the
     snapshot commit SHA replaced, under the same code. HEAD does not move;
-    the files are put back to SHA afterwards, whatever happens."""
+    the files are put back to SHA afterwards, whatever happens. A SIGTERM
+    during either git command waits for it (_git), so a SIGTERM taken while
+    the files are put back still lets them be put back, then exits."""
     try:
         _git("read-tree", "-u", "--reset", f"{sha}^")
         yield
