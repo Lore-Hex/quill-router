@@ -32,15 +32,22 @@ def reached(event, future):
         assert time.monotonic() < deadline or event.is_set(), 'hang guard'
 
 
-def attempted(probe, port):
-    """Wait for the worker's Port attempt, failing at once if the worker fails first."""
+def attempted(probe, shell):
+    """Wait for the worker's Port attempt, failing at once if the worker cannot make it."""
     deadline = time.monotonic()+HANG_SECONDS
     while not probe.attempted.wait(.005):
         # The worker marks the port lost on any error, including an assertion
-        # in the wrapped operation, so a worker that will never attempt fails here.
-        if port.lost.is_set() and not probe.attempted.is_set():
+        # in the wrapped operation. Read every condition before the event: the
+        # worker sets it before it can finish the item.
+        failed = shell.port.lost.is_set()
+        finished = shell.queue.unfinished_tasks == 0 or not shell.worker.is_alive()
+        if probe.attempted.is_set():
+            return
+        if failed:
             pytest.fail('the worker failed before reaching the Port operation')
-        assert time.monotonic() < deadline or probe.attempted.is_set(), 'hang guard'
+        if finished:
+            pytest.fail('the worker finished its item without reaching the Port operation')
+        assert time.monotonic() < deadline, 'hang guard'
 
 
 def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
@@ -77,15 +84,28 @@ def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
 
 
 class PortCollision:
-    """Force contention exactly at one Port operation, not at prediction capture."""
-    def __init__(self, lock):
+    """Force contention exactly at one Port operation, not at prediction capture.
+
+    Every call is recorded exactly as made. By default it also reaches the
+    real lock unchanged, so a timed wait expires on the real clock. With
+    wait_timeout, a positive timeout still waits on the real lock, but for
+    wait_timeout instead: the collision ends when the owner releases, not when
+    a loaded runner next schedules the owner. Nonblocking and zero-timeout
+    calls are never stretched, so they still fail while the owner holds.
+    """
+    def __init__(self, lock, *, wait_timeout=None):
         self.lock = lock
+        self.wait_timeout = wait_timeout
         self.attempted = threading.Event()
         self.calls = []
 
     def acquire(self, *args, **kwargs):
         self.calls.append((args, kwargs))
         self.attempted.set()
+        timeout = kwargs.get('timeout')
+        if (self.wait_timeout is not None and not args and type(timeout) in (int, float)
+                and timeout > 0):
+            kwargs = {**kwargs, 'timeout': self.wait_timeout}
         return self.lock.acquire(*args, **kwargs)
 
     def release(self):
@@ -106,7 +126,10 @@ def test_worker_momentary_port_collision_completes_slot(monkeypatch, operation):
     ctx = context()
     held, unlock = threading.Event(), threading.Event()
     real = service.lock
-    probe = PortCollision(real)
+    # The worker's 250 ms budget is proven on the real clock by
+    # test_port_wait_is_explicit_and_bounded. Here the wait is stretched, so a
+    # runner stall between the attempt and the release cannot expire it.
+    probe = PortCollision(real, wait_timeout=HANG_SECONDS)
     owner = None
     original = getattr(service.port, operation)
     def holder():
@@ -127,12 +150,14 @@ def test_worker_momentary_port_collision_completes_slot(monkeypatch, operation):
         cap, size = shell.capture_terminal(request(), ctx.body, ctx.authorization, 'settle')
         assert cap is not None
         assert shell.dispatch(shell.work, cap, size)
-        attempted(probe, service.port)
-        # A real 20ms owner collision, comfortably inside the worker budget.
+        attempted(probe, shell)
+        # A real owner collision of at least 20 ms: the worker waits on the
+        # real lock until the owner releases it.
         assert not unlock.wait(.02)
         unlock.set()
         shell.join()
-        owner.join(2)
+        owner.join(HANG_SECONDS)
+        assert not owner.is_alive()
         service.lock = real
         slot = service.journal.slot(cap.reservation)
         assert slot.body is not None and slot.completion_requested
@@ -141,14 +166,15 @@ def test_worker_momentary_port_collision_completes_slot(monkeypatch, operation):
         service.flush(service.store.clock()+2)
         assert service.journal.days[cap.reservation.day].hwm == 1
         assert service.journal.days[cap.reservation.day].receipts == 1
-        assert any(kwargs.get('timeout') == .25 for _, kwargs in probe.calls)
+        # The colliding call asked for exactly the worker's bounded wait.
+        assert probe.calls[0] == ((), {'timeout': .25})
     finally:
         unlock.set()
         if owner is not None:
-            owner.join(2)
+            owner.join(HANG_SECONDS)
         service.lock = real
         shell.close()
-        shell.worker.join(2)
+        shell.worker.join(HANG_SECONDS)
 
 
 @pytest.mark.parametrize('worker', [False, True])

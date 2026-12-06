@@ -284,7 +284,7 @@ def test_total_body_read_deadline_rejects_a_drip_before_route_response() -> None
 
 def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() -> None:
     # The whole body is already available. A route that is slow before it
-    # reads (here 50 ms against a 10 ms upload budget) must not turn that
+    # reads (here 200 ms against a 100 ms upload budget) must not turn that
     # into a 408 that blames the upload. A loaded CI runner did exactly that,
     # spending a 30 s budget in FastAPI's first-request route build.
     async def scenario() -> tuple[list[Message], list[bytes]]:
@@ -298,7 +298,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() 
             sent.append(message)
 
         async def app(_scope: Scope, app_receive: Receive, app_send: Send) -> None:
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.2)
             message = await app_receive()
             delivered.append(message.get("body", b""))
             await app_send({"type": "http.response.start", "status": 200, "headers": []})
@@ -309,7 +309,7 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() 
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=0.01,
+            read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"content-length", b"1")]), receive, send)
         return sent, delivered
@@ -320,14 +320,15 @@ def test_server_work_before_the_first_read_does_not_spend_the_upload_deadline() 
 
 
 def test_upload_deadline_is_total_across_reads_from_the_first() -> None:
-    # Each chunk arrives within the budget, but together they do not. The
-    # clock starts at the first read and never restarts for a later one.
+    # Each chunk arrives well within the budget (20 ms of 100 ms), but
+    # together they do not. The clock starts at the first read and never
+    # restarts for a later one.
     async def scenario() -> list[Message]:
         sent: list[Message] = []
-        pending = [b"a", b"b", b"c", b"d"]
+        pending = [b"a", b"b", b"c", b"d", b"e", b"f", b"g", b"h"]
 
         async def receive() -> Message:
-            await asyncio.sleep(0.03)
+            await asyncio.sleep(0.02)
             body = pending.pop(0)
             return {"type": "http.request", "body": body, "more_body": bool(pending)}
 
@@ -347,13 +348,14 @@ def test_upload_deadline_is_total_across_reads_from_the_first() -> None:
             max_bytes=8,
             max_in_flight_bytes=8,
             max_concurrent_bodies=1,
-            read_timeout_seconds=0.05,
+            read_timeout_seconds=0.1,
         )
         await middleware(_scope([(b"transfer-encoding", b"chunked")]), receive, send)
         return sent
 
     messages = asyncio.run(scenario())
     assert _status(messages) == 408
+    assert _response_header(messages, b"connection") == b"close"
     assert _json_body(messages)["error"]["message"] == "Request body timed out"
 
 
