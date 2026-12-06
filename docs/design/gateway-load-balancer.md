@@ -5,16 +5,22 @@ proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
 #3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
-name and its mirrors list the balancer beside the attested instances, and
-the confidential and trusted names still list only instances, because
-attestation through the balancer does not yet pass for them. `only` stays
-refused. Step 5's autoscalers are `infra/gateway_autoscalers.tf`, added once
+name and its mirrors list the balancer beside the attested instances. The
+policy names (the confidential and trusted names, and NYTE's confidential
+name) list only instances, in every setting: since
+Lore-Hex/quill-cloud-proxy#1012 (merged 2026-12-05), a policy name never
+takes the balancer's address, because the balancer can send a connection
+to an instance the policy probe has not covered. Attestation through the
+balancer passes for all fifteen names (step 3, "Not verified"). `only` stays
+refused by default: the workflow refuses it, and the reconciler refuses it
+unless an operator passes `--override-only-blockers`. Step 5's
+autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
 without the canonical name, and the backend service keeps no connection log.
-Each region also has a dark test listener (step 4, "Test listeners"), so the
-gates can test a region on the balancer's path before it takes balancer
-traffic.
+The dark test listeners per region were removed on 2026-12-06: a second
+backend service over a region's group made every drain fail (step 3, "Not
+verified").
 Four of the items step 3 left unverified were done in production on
 2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
 2026-12-05; two are open (step 3, "Not verified").
@@ -23,7 +29,7 @@ Four of the items step 3 left unverified were done in production on
 
 The GCP gateways are four regional groups of two Confidential Space VMs.
 Clients reach them through DNS: quill-cloud-proxy's reconciler attests each
-VM and publishes the VMs' own addresses under the API names. That has three
+VM and publishes the VMs' own addresses under the API names. That has four
 limits the fleet has outgrown:
 
 - **No scale-in, and slow rollouts.** DNS cannot stop sending a VM new
@@ -34,6 +40,58 @@ limits the fleet has outgrown:
   cannot hand new connections to a region with room.
 - **A fixed fleet.** The open autoscaling change (quill-cloud-proxy #432)
   could only scale out, for the first reason.
+- **No locality.** The canonical name lists addresses in several regions,
+  and which one a new connection uses depends on the client's resolver,
+  address ordering and DNS cache. So one client's connections may land in
+  different regions. An upstream implicit prompt cache can miss when a
+  session hops, if it is local to the calling region: Google's for Gemini,
+  for one (google-ai-studio, where we cannot set a TTL or a cache key).
+  Measured on 2026-12-05: 12 Neon sessions per arm, 5 turns each, at 10 s
+  and 60 s gaps, each session with its own prefix, a new connection per
+  request, both arms run at the same time. Through the canonical name, 26
+  of 48 warm turns hit, with 39-42% of input cached, and every session
+  changed region. Through `api-us-west1.quillrouter.com`, 44 of 48 hit, with
+  66-69% cached. In the canonical arm, a turn that stayed in the previous
+  turn's region hit 16 of 18 times; a turn that changed region hit 10 of
+  30. The pinned sessions cost the caller 32% less. In this run, region
+  hopping went with most of the Neon cache misses; that is a correlation
+  from one manual run, not a controlled test.
+
+  Two later runs the same day did not reproduce it (step 4, "Locality,
+  measured"): the pinned arm tied or lost to the canonical arm both times,
+  including a repeat of the exact protocol above, where it hit 18 of 48
+  instead of 44. In both, the one-region control hit too rarely for the
+  rule in step 4 to judge the balancer, so both are inconclusive. So
+  locality is not, for now, a measured benefit of `only`.
+
+  Our working hypothesis is that the gain comes from the provider's
+  regional cache, not our sticky routing, which does not hold a session
+  even inside one region. `routes/internal/gateway.py`
+  keys a session by the API key, the model, `authorization.region` and the
+  request's `cache_affinity_key`. The gateway computes that key as an HMAC
+  under a secret that each enclave process draws at random when it starts
+  (quill-cloud-proxy `enclave-go/internal/trustedrouter/cache_affinity.go`),
+  so a new connection that reaches another VM of the same region carries
+  another key; and `routing_state.py` is held per control-plane process
+  besides. The one-region arm's sessions very likely moved between that
+  region's VMs too, and still hit 44 of 48. So our working hypothesis is
+  that the upstream cache follows the region, not our machine. The run
+  recorded the region, not the VM, so this is not yet shown: a later run
+  should record a per-VM signal to confirm it. The counts above are from
+  one manual run, recorded here; no code reproduces them.
+
+  A balancer in `UTILIZATION` mode prefers the client's nearest healthy
+  region that has capacity. It sends new connections elsewhere when that
+  region is unhealthy, drained, or past `max_utilization`, so under `only`
+  a session usually stays in one region, but nothing guarantees it. Inside
+  that region it can still reach another VM on each new connection: the
+  balancer sets no session affinity, so the affinity key still changes,
+  which the one-region arm suggests does not cost this cache. GEO DNS
+  (quill-cloud-proxy `docs/runbooks/geo-canonical-dns.md`) would give the
+  same locality without the proxy; the reconciler refuses the two together,
+  so this is a choice between them. `mixed` does not give this: the
+  balancer is one address among several, so only some connections take it,
+  and how many depends on clients' resolvers.
 
 ## Why the 2026-06 trials failed, and why this one is different
 
@@ -209,8 +267,9 @@ planned.
 
 Three values. `off` is what the fleet did before: the API names resolve to
 the attested VMs' own addresses. `mixed` publishes the balancer's address
-beside them, so about one client in N+1 takes the balancer: a canary with no
-routing policy. `only` publishes the balancer's address alone. It applies to
+beside them, so some clients take the balancer: a canary with no routing
+policy. How many depends on clients' resolvers and address choice, not a
+fixed fraction. `only` publishes the balancer's address alone. It applies to
 the canonical name and the names derived from it. The per-region names keep
 VM addresses in every setting: the rollout's gates and the regional monitors
 need them.
@@ -570,6 +629,23 @@ setting `off`, and the stale fingerprint on 2026-12-05; two are open.
   that such a request is refused is what the API documents and what the
   PATCH and Terraform tests showed.
 
+- **Seen: a group that two backend services name cannot be drained on
+  one of them.** On 2026-12-06 the first rollout after the dark test
+  listeners were applied failed at its drain. Each test listener's backend
+  service named one region's group at capacity 1, and the update of
+  `tr-gateway-backend` setting that group to 0 was refused every time
+  (400 `INCOMPATIBLE_BACKEND_SERVICES`, in the admin activity audit log), in
+  the rollout and again in its recovery step. The same update had succeeded
+  many times on 2026-12-05, before the listeners existed. The two backend
+  services had the same scheme, protocol, named port, health check, balancing
+  mode and utilization; only the capacity differed. Setting the test backend
+  service to 0 as well is not possible, because it had only that one backend
+  (400, "None of the backends have a valid capacity"). The failure was safe:
+  `set_capacity` raised before any drain was recorded, so nothing was rolled.
+  The listeners were removed, and
+  `test_no_other_file_makes_the_gateway_groups_a_backend` again refuses any
+  second backend service over the groups.
+
 ## Step 4: cutover
 
 `mixed`, watch, then `only`. The way back at every point is the reconciler's
@@ -593,9 +669,12 @@ until the reviewed change that lifts it.
   that canary carries a share of traffic; under `only` it would carry all of
   a region's. A dark listener per region would give the gates a path to
   test; it touches the "one balancer" tests in this repository.
-  **Built in this repository:** one dark test listener per region
-  (`infra/gateway_lb_regional_test.tf`; "Test listeners", below). The gates
-  that use them are the gateway tooling's.
+  **Tried and removed.** One dark test listener per region, each with a
+  backend service over that region's group alone, was applied on 2026-12-05
+  and removed on 2026-12-06: with a group named by two backend services, GCP
+  refuses to set its capacity on one of them to 0 (step 3, "Not verified"),
+  so no region could be drained. A test path has to reach a region without a
+  second backend service over its group; that is open.
 - **Liveness answers before a VM can attest.** A new VM answers its liveness
   port before its attestation endpoint is ready. In a rollout that is
   harmless, because new VMs appear only in a region at capacity 0. A VM that
@@ -698,49 +777,107 @@ is a reviewed change:
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name
   as built; the choice is open.
+- **Locality, measured.** "Why" names locality as a possible benefit of
+  `only`, from a first 2026-12-05 measurement, which compared the canonical
+  name with one region's own name: the one-region arm won by 27 percentage
+  points of cached share. Two later runs did not confirm it (results
+  below), so the benefit is unconfirmed. Before relying on it, repeat the
+  measurement with the balancer as a third arm.
+  After `only`, the canonical arm is the balancer arm; rerun it once. Write
+  each result down here.
 
-### Test listeners
+  Results, warm turns that hit out of 48 per arm (all three arms at once;
+  the balancer sent this client to the same region as the one-region arm):
 
-`infra/gateway_lb_regional_test.tf` gives each region of
-`local.gateway_groups` the balancer's path to that region alone: a global
-address and a TCP listener on 443, both named `tr-gateway-test-<key>`, a TCP
-proxy `tr-gateway-test-tcp-proxy-<key>`, and a backend service
-`tr-gateway-test-backend-<key>` that holds that region's group and nothing
-else. The gateway tooling looks them up by these names, so they are fixed.
+  | Run, 2026-12-05 | Canonical | One region | Balancer |
+  | --- | --- | --- | --- |
+  | First (5 turns, 4.5k-token prefix) | 26 | 44 | not run |
+  | Second (17 turns, 8.1k-token prefix) | 34 | 29 | 32 |
+  | Third (repeat of the first protocol) | 18 | 18 | 17 |
 
-- **Never in DNS.** No record, alias or copy names these addresses, in any
-  setting, and this root outputs none of them. They carry no customer
-  traffic. Like the balancer's own address before `mixed`, they are
-  unpublished, not unreachable.
-- **The balancer's settings.** Each backend service copies
-  `tr-gateway-backend`'s scheme, protocol, named port, health check, idle
-  timeout, draining time (0), balancing mode and utilization, and keeps no
-  connection log; each proxy writes the PROXY line. The tests in
-  `tests/test_gateway_lb_terraform.py` hold the two files together, so a
-  region tested here meets the settings it meets on the balancer. The
-  draining time matters beyond the copy: a group waits out the longest
-  draining time of the backend services that name it, so step 5's hold has
-  to read all of them, these included.
-- **Full capacity, owned by Terraform.** The rollout drains and restores a
-  region on `tr-gateway-backend` only; the tooling names that backend service
-  and no other. These backends stay at capacity 1, with no lifecycle rule and
-  no `[gateway-rollout-owns-capacity]` marker, so a drained region, whose new
-  VMs are the ones a gate tests, is still reachable here once they answer
-  `/ready`.
-- **Nothing else changes.** `quill-allow-public-tls` already admits 443 from
-  everywhere, and `tr-gateway-lb-health` admits the health checkers, whose
-  check is the balancer's. Each backend service probes its own backends, so
-  a gateway's liveness port answers more probes than before.
-- **Removing a region** plans the deletion of its four resources here, which
-  the apply's plan guard refuses: an operator's plan, as for its autoscaler.
+  In the second and third runs, every arm's hit rate climbed with turn
+  number (in the third, turns 2 to 5 hit 28%, 19%, 39% and 61% across all
+  arms), including the arms that never left one region. So the implicit
+  cache seems to need a few requests to warm, whatever the routing. The
+  one-region control hit 29 and 18 of 48 (60% and 38%), below the rule's
+  70%, so under the rule below both runs are inconclusive. The balancer
+  arm did stay in its first region on every turn, and hit about as often
+  as the control, but with the cache this weak that shows little. Region
+  pinning showed no gain in either run, and the first run's gap did not
+  come back. Treat the locality benefit as unconfirmed. Each run cost
+  about $2.40.
 
-**Cost, estimated.** From GCP's public list prices (US) as of 2026-12, not a
-quote. The project already has more than five global forwarding rules, so
-each of the four new rules bills at the additional-rule rate, $0.01 an hour:
-$0.04 an hour, about $29 a month at 730 hours. A static address assigned to
-a forwarding rule is not charged; the higher rate for a reserved, unassigned
-address applies only between an address's creation and its listener's. Bytes
-through the proxies are billed per gigabyte, and test traffic comes to cents.
+  Who runs it and who pays: an operator, by hand, with the owner's OK for
+  each run, using an API key of an internal test workspace, which is billed
+  for it. Never a customer's key, and never in CI or on a schedule. A run of
+  the fixed size below costs about $5 to $10 at Neon's list prices.
+
+  The three arms run at the same time, from one client:
+  1. The canonical name, `https://api.trustedrouter.com`, as DNS resolves
+     it.
+  2. One region: the per-region name of the region nearest the client,
+     `https://api-<region>.quillrouter.com`, which is the region the
+     balancer should send that client to.
+  3. The balancer: the canonical URL, with the connection sent to the
+     balancer's address by curl's `--connect-to` (below). The server name,
+     the certificate checked and `Host` all stay `api.trustedrouter.com`.
+     Read the address with `gcloud compute addresses describe tr-gateway-lb
+     --global --format='value(address)'`. Under `mixed` it is public in
+     DNS, but it still goes in an environment variable only: not into this
+     repository, nor into the written result.
+
+  No tool in this repository runs the sessions. A short script would, for
+  each arm and each gap (10 s and 60 s), run exactly 20 sessions of 5
+  turns: 600 requests in all. Each session starts with its own prefix of
+  about 4,500 tokens, so sessions and arms cannot warm the cache for each
+  other. Each turn is its own `curl` process, so it opens a new connection.
+  It posts `"model": "google/gemini-4-neon"`, `"stream": false`,
+  `"max_tokens": 32` and the session's messages so far, and the script
+  waits the gap before the next turn. Set the cap: without it the gateway
+  keeps the provider's default output limit. Stop the run if its cost
+  passes $10. A
+  balancer-arm turn, for example (the other arms leave out `--connect-to`,
+  and the one-region arm uses its own name in the URL):
+
+  ```sh
+  curl -sS https://api.trustedrouter.com/v1/chat/completions \
+    --connect-to "api.trustedrouter.com:443:$BALANCER_ADDRESS:443" \
+    -H "Authorization: Bearer $TEST_WORKSPACE_KEY" \
+    -H 'Content-Type: application/json' -d @turn.json
+  ```
+
+  From each response the script keeps three fields:
+  - `usage.provider_usage.gateway_region`: the region of the gateway that
+    served the turn, which the gateway sets from its own region
+    (quill-cloud-proxy `enclave-go/cmd/enclave/response_metadata.go`). A
+    turn without it counts as a change of region.
+  - `usage.prompt_tokens`.
+  - `usage.prompt_tokens_details.cached_tokens`. The gateway leaves
+    `prompt_tokens_details` out when nothing was cached; that is 0.
+
+  Then per arm: turns 2 onward are warm turns, and a warm turn hits when
+  its cached tokens are above 0. The cached share is the sum of cached
+  tokens over the sum of prompt tokens, across the warm turns. A session's
+  first region is turn 1's.
+
+  The one-region arm is the positive control. If fewer than 70% of its
+  warm turns hit, at either gap, the run is inconclusive: the cache was not
+  working, so the run says nothing about the balancer. Otherwise the
+  balancer passes only if, at each gap separately, at least 95% of its
+  turns stay in the session's first region, and its cached share is no
+  more than 5 percentage points below the one-region arm's at that gap
+  (doing better than the control also passes). Do not pool the gaps: a
+  good 10 s result can hide a bad 60 s one. If the region holds and the
+  cached share still falls short, region changes do not explain the
+  shortfall: check that the balancer chose the one-region arm's region,
+  then look at eviction or the provider's best effort.
+
+  Three limits stay true whatever the result. The policy names
+  (`api.confidential.*`, `api.trusted.*` and NYTE's confidential name)
+  never take the balancer's address, in any setting
+  (Lore-Hex/quill-cloud-proxy#1012), so they get none of this. A drain or
+  an overflow still moves a session. And nearest-region routing is not
+  data residency: nothing here promises that an EU caller stays in the EU.
 
 ## Step 5: autoscaling
 
@@ -924,8 +1061,6 @@ computed when its roll begins. Nothing enforces that.
 
 - The balancer bills a listener and each gigabyte through the proxy. API
   traffic is small in bytes, so this is minor next to the VMs it fronts.
-  The four test listeners add about $29 a month, an estimate (step 4,
-  "Test listeners").
 - No connection logs. A connection log line of the backend service carries
   the caller's address, and the decision is privacy first: the backend
   service keeps none, sampled or not, from before the first customer

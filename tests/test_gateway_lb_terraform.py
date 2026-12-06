@@ -7,12 +7,6 @@ the liveness port is reachable by Google's health checkers only, the balancer
 writes the PROXY line a gateway release requires from it, the backend set
 is left to the gateway rollout, which drains a region by its backend's
 capacity, and the balancer keeps no log of who connects.
-
-infra/gateway_lb_regional_test.tf adds one dark test listener per region: the
-same path narrowed to one region's group, at full capacity, under fixed names
-the gateway tooling looks up, and never in DNS. Its tests hold it to the
-balancer's settings, so a region tested there meets what the balancer gives
-it.
 """
 
 from __future__ import annotations
@@ -24,8 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 GATEWAY_LB = ROOT / "infra" / "gateway_lb.tf"
 # The groups' autoscalers (tests/test_gateway_autoscalers_terraform.py).
 GATEWAY_AUTOSCALERS = ROOT / "infra" / "gateway_autoscalers.tf"
-# One dark test listener per region, beside the balancer.
-REGION_TEST_LISTENERS = ROOT / "infra" / "gateway_lb_regional_test.tf"
 
 # quill-cloud-proxy tools/gcp-enclave-migs.txt, the gateway fleet's inventory.
 GATEWAY_GROUPS = {
@@ -40,38 +32,6 @@ GATEWAY_GROUPS = {
 # it turns the reconciler's balancer setting on or publishes the balancer's
 # address: it is how that tooling knows Terraform leaves the backends alone.
 CAPACITY_OWNER_MARKER = "[gateway-rollout-owns-capacity]"
-
-# The test listeners' names in GCP, by the key of local.gateway_groups. The
-# gateway tooling in quill-cloud-proxy looks them up by exactly these names,
-# so a rename here breaks it without any error in this repository.
-REGION_TEST_NAMES = {
-    "google_compute_global_address": {
-        "tr-gateway-test-us",
-        "tr-gateway-test-uswest1",
-        "tr-gateway-test-useast4",
-        "tr-gateway-test-eu",
-    },
-    "google_compute_backend_service": {
-        "tr-gateway-test-backend-us",
-        "tr-gateway-test-backend-uswest1",
-        "tr-gateway-test-backend-useast4",
-        "tr-gateway-test-backend-eu",
-    },
-    "google_compute_target_tcp_proxy": {
-        "tr-gateway-test-tcp-proxy-us",
-        "tr-gateway-test-tcp-proxy-uswest1",
-        "tr-gateway-test-tcp-proxy-useast4",
-        "tr-gateway-test-tcp-proxy-eu",
-    },
-    "google_compute_global_forwarding_rule": {
-        "tr-gateway-test-us",
-        "tr-gateway-test-uswest1",
-        "tr-gateway-test-useast4",
-        "tr-gateway-test-eu",
-    },
-}
-# What the test listeners' file declares, each resource once per region.
-REGION_TEST_RESOURCES = sorted(f"{kind}.region_test" for kind in REGION_TEST_NAMES)
 
 
 def uncommented(text: str) -> str:
@@ -146,24 +106,6 @@ def scales_and_nothing_else(text: str) -> bool:
     return bool(blocks) and set(blocks) == {("resource", "google_compute_region_autoscaler")}
 
 
-def listens_per_region_and_nothing_else(text: str) -> bool:
-    """The file declares the four test listener resources, once each, and no other block.
-
-    In a file terraform fmt has written, only a top-level block's first line
-    and its closing brace start at column 0, so this sees every block: an
-    output (which would put an address in the apply's public log), a data
-    source, a module, a check, a second resource of the same kinds.
-    """
-    code = uncommented(text)
-    blocks = CONFIGURATION_BLOCKS.findall(code)
-    top_level = re.findall(r"^([A-Za-z_][\w-]*)\b", code, re.MULTILINE)
-    return (
-        sorted(blocks) == sorted(("resource", kind) for kind in REGION_TEST_NAMES)
-        and declared(text) == REGION_TEST_RESOURCES
-        and top_level == ["resource"] * len(REGION_TEST_NAMES)
-    )
-
-
 def others_naming_the_groups(files: dict[str, str]) -> set[str]:
     """Files other than gateway_lb.tf that name the gateway groups, the map or the lookup.
 
@@ -171,25 +113,19 @@ def others_naming_the_groups(files: dict[str, str]) -> set[str]:
     map. It may, while it declares autoscalers and nothing else, which cannot
     be a path to the gateways, and names neither the backend service nor the
     proxy.
-
-    gateway_lb_regional_test.tf gives each group a dark test listener, so it
-    names the map and the lookup. It may, while it declares the four test
-    listener resources and nothing else, and names neither the balancer's
-    backend service nor its proxy, nor a group by name: what its backend
-    services hold and copy is pinned by the tests on that file.
     """
-
-    def references(name: str, text: str) -> tuple[str, ...]:
-        if name == GATEWAY_AUTOSCALERS.name and scales_and_nothing_else(text):
-            return BALANCER_REFERENCES
-        if name == REGION_TEST_LISTENERS.name and listens_per_region_and_nothing_else(text):
-            return (*BALANCER_REFERENCES, "quill-enclave-mig")
-        return GROUP_REFERENCES
-
     return {
         name
         for name, text in files.items()
-        if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in references(name, text))
+        if name != GATEWAY_LB.name
+        and any(
+            reference in uncommented(text)
+            for reference in (
+                BALANCER_REFERENCES
+                if name == GATEWAY_AUTOSCALERS.name and scales_and_nothing_else(text)
+                else GROUP_REFERENCES
+            )
+        )
     }
 
 
@@ -240,9 +176,9 @@ def backend_check_condition(text: str) -> list[str]:
     return [line.strip() for line in conditions[0].splitlines()]
 
 
-def connection_logging(text: str, name: str = "gateway") -> list[list[str]]:
+def connection_logging(text: str) -> list[list[str]]:
     """The settings of each log_config block of the backend service, a line each."""
-    backend = resource(text, "google_compute_backend_service", name)
+    backend = resource(text, "google_compute_backend_service", "gateway")
     return [
         [line.strip() for line in body.splitlines() if line.strip()]
         for body in re.findall(r"^  log_config \{\n(.*?)^  \}$", backend, re.MULTILINE | re.DOTALL)
@@ -250,29 +186,23 @@ def connection_logging(text: str, name: str = "gateway") -> list[list[str]]:
 
 
 # What would read the balancer's connection logs: its three resources by
-# their names in GCP (a log filter names them as resource labels), the test
-# listeners' by their common prefix, and the log resource types of Google's
-# proxy balancers.
+# their names in GCP (a log filter names them as resource labels) and the
+# log resource types of Google's proxy balancers.
 CONNECTION_LOG_REFERENCES = (
     "tr-gateway-backend",
     "tr-gateway-tcp-proxy",
     "tr-gateway-tls",
-    "tr-gateway-test-",
     "l4_proxy_rule",
     "tcp_ssl_proxy_rule",
 )
 
 
 def others_reading_connection_logs(files: dict[str, str]) -> set[str]:
-    """Files that name what a filter on the balancer's or the test listeners' logs would.
-
-    The two files that declare those resources are left out.
-    """
+    """Files other than gateway_lb.tf that name what a filter on the balancer's logs would."""
     return {
         name
         for name, text in files.items()
-        if name not in {GATEWAY_LB.name, REGION_TEST_LISTENERS.name}
-        and any(reference in uncommented(text) for reference in CONNECTION_LOG_REFERENCES)
+        if name != GATEWAY_LB.name and any(reference in uncommented(text) for reference in CONNECTION_LOG_REFERENCES)
     }
 
 
@@ -285,72 +215,6 @@ def health_sources(text: str) -> str:
 
 def source() -> str:
     return uncommented(GATEWAY_LB.read_text(encoding="utf-8"))
-
-
-def region_test_source() -> str:
-    return uncommented(REGION_TEST_LISTENERS.read_text(encoding="utf-8"))
-
-
-def written(body: str, key: str) -> list[str]:
-    """Every value written for `key` in a block's body, as terraform fmt writes it."""
-    return re.findall(rf"^\s*{key}\s*=\s*(.+?)\s*$", body, re.MULTILINE)
-
-
-def proxy_header(text: str, name: str) -> list[str]:
-    """The proxy_header settings of one target TCP proxy."""
-    proxy = resource(text, "google_compute_target_tcp_proxy", name)
-    return re.findall(r'^\s*proxy_header\s*=\s*"([A-Z0-9_]+)"$', proxy, re.MULTILINE)
-
-
-def region_test_names(text: str, keys: list[str]) -> dict[str, set[str]]:
-    """Each test listener resource's name in GCP, rendered for every key of the map."""
-    names: dict[str, set[str]] = {}
-    for kind in REGION_TEST_NAMES:
-        templates = re.findall(r'^\s*name\s*=\s*"([^"]+)"$', resource(text, kind, "region_test"), re.MULTILINE)
-        assert len(templates) == 1, (kind, templates)
-        names[kind] = {templates[0].replace("${each.key}", key) for key in keys}
-    return names
-
-
-def group_keys(text: str) -> list[str]:
-    """The keys of local.gateway_groups."""
-    keys = [re.match(r"([a-z0-9]+)\s*=", entry) for entry in group_entries(text)]
-    assert all(keys)
-    return [key.group(1) for key in keys if key]
-
-
-# DNS records this root can write, in any provider it uses or might.
-DNS_RESOURCE = re.compile(
-    r'^resource "((?:google_dns|aws_route53|cloudflare|azurerm_dns)_[a-z_]+)" "([^"]+)" \{', re.MULTILINE
-)
-# How a configuration would name a test listener's address: through the
-# address or the listener's resource, or by the names in GCP (a data lookup).
-TEST_ADDRESS_REFERENCES = (
-    "google_compute_global_address.region_test",
-    "google_compute_global_forwarding_rule.region_test",
-    "tr-gateway-test-",
-)
-
-
-def dns_naming_a_test_address(files: dict[str, str]) -> set[str]:
-    """Every DNS resource, in any file, whose body names a test listener's address."""
-    found = set()
-    for name, text in files.items():
-        code = uncommented(text)
-        for kind, label in DNS_RESOURCE.findall(code):
-            if any(reference in resource(code, kind, label) for reference in TEST_ADDRESS_REFERENCES):
-                found.add(f"{name}:{kind}.{label}")
-    return found
-
-
-def others_naming_the_test_listeners(files: dict[str, str]) -> set[str]:
-    """Files other than gateway_lb_regional_test.tf that name a test listener at all."""
-    references = (*TEST_ADDRESS_REFERENCES, *(f"{kind}.region_test" for kind in REGION_TEST_NAMES))
-    return {
-        name
-        for name, text in files.items()
-        if name != REGION_TEST_LISTENERS.name and any(reference in uncommented(text) for reference in references)
-    }
 
 
 def test_the_balancer_carries_tcp_and_holds_no_key() -> None:
@@ -376,8 +240,6 @@ def test_the_file_declares_one_balancer_and_nothing_else() -> None:
     # escape every other test here: a listener on another proxy, a backend
     # service whose draining time the groups would inherit (the longest of a
     # group's backend services wins), a rule opening the liveness port wider.
-    # The per-region test listeners are in their own file, under their own
-    # tests below.
     assert not re.search(r'^module "', source(), re.MULTILINE)
     assert declared(source()) == [
         "google_compute_backend_service.gateway",
@@ -496,16 +358,18 @@ def test_a_plan_says_when_the_live_backends_are_not_the_map() -> None:
 
 
 def test_no_other_file_makes_the_gateway_groups_a_backend() -> None:
-    # A second backend service over the same groups, in any file, would bring
-    # its own draining time, and the longest of a group's backend services is
-    # the one a rollout waits out. The groups are named here and nowhere else:
+    # A second backend service over the same groups, in any file, breaks the
+    # rollout's drain: GCP refuses a capacity for a group that differs from
+    # the capacity another backend service gives the same group (400
+    # INCOMPATIBLE_BACKEND_SERVICES, seen in production on 2026-12-06 with the
+    # dark test listeners), so a region could no longer be taken out of the
+    # balancer. It would also bring its own draining time, and the longest of
+    # a group's backend services is the one a rollout waits out. The groups
+    # are named here and nowhere else:
     # not by name, and not through this file's map or its lookup, which is how
     # a second balancer over the same groups would naturally be written. The
-    # exceptions are the groups' autoscalers and the per-region test
-    # listeners, each in a file that declares nothing else
-    # (others_naming_the_groups). The test listeners' backend services do
-    # make the groups backends a second time, so their draining time is held
-    # to the balancer's (test_each_test_backend_copies_the_balancers_settings).
+    # one exception is the groups' autoscalers, in a file that declares
+    # nothing else (others_naming_the_groups).
     files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
     assert GATEWAY_LB.name in files and len(files) > 1
     assert others_naming_the_groups(files) == set()
@@ -618,198 +482,6 @@ def test_nothing_reads_the_balancers_connection_logs() -> None:
     files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
     assert "gateway_balancer_alerts.tf" in files
     assert others_reading_connection_logs(files) == set()
-
-
-def test_the_test_listeners_file_declares_them_and_nothing_else() -> None:
-    # An address, a listener, a proxy and a backend service per region, and
-    # no other block: not an output, which would print the addresses in the
-    # apply's public log, and not a second backend service over the groups.
-    assert REGION_TEST_LISTENERS.name in {path.name for path in (ROOT / "infra").glob("*.tf")}
-    text = region_test_source()
-    assert listens_per_region_and_nothing_else(text)
-    assert declared(text) == REGION_TEST_RESOURCES
-    for kind in REGION_TEST_NAMES:
-        assert written(resource(text, kind, "region_test"), "for_each") == ["local.gateway_groups"], kind
-    assert key_material(text) == []
-    # Nothing that keeps the written settings from being the applied ones: no
-    # block comment, and no ignore of any change.
-    assert "/*" not in text and "*/" not in text
-    assert "ignore_changes" not in text and "lifecycle" not in text
-
-
-def test_the_test_listeners_have_the_names_the_tooling_looks_up() -> None:
-    # The gateway tooling in quill-cloud-proxy finds each region's listener
-    # by these names in GCP. A rename makes it find nothing, and nothing in
-    # this repository would fail.
-    keys = group_keys(source())
-    assert sorted(keys) == ["eu", "us", "useast4", "uswest1"]
-    assert region_test_names(region_test_source(), keys) == REGION_TEST_NAMES
-
-
-def test_each_test_backend_holds_its_own_region_alone() -> None:
-    # One backend: the group of the backend service's own key, looked up as
-    # the balancer looks it up, at full capacity. A second backend, or a
-    # generated set, would make it a second balancer over several regions.
-    backend = resource(region_test_source(), "google_compute_backend_service", "region_test")
-    assert len(re.findall(r"^\s*backend \{$", backend, re.MULTILINE)) == 1
-    assert "dynamic" not in backend
-    assert written(backend, "group") == ["data.google_compute_region_instance_group.gateway[each.key].self_link"]
-    assert written(backend, "capacity_scaler") == ["1"]
-    # The proxy fronts its own region's test backend, the listener its own
-    # region's address and proxy: no reference crosses regions or reaches the
-    # balancer's own resources.
-    text = region_test_source()
-    proxy = resource(text, "google_compute_target_tcp_proxy", "region_test")
-    assert written(proxy, "backend_service") == ["google_compute_backend_service.region_test[each.key].id"]
-    listener = resource(text, "google_compute_global_forwarding_rule", "region_test")
-    assert written(listener, "ip_address") == ["google_compute_global_address.region_test[each.key].id"]
-    assert written(listener, "target") == ["google_compute_target_tcp_proxy.region_test[each.key].id"]
-    assert not any(reference in text for reference in (*BALANCER_REFERENCES, "quill-enclave-mig"))
-
-
-# What a test backend copies from the balancer's backend service, as written.
-# The draining time matters beyond the copy: a group waits out the longest
-# draining time of the backend services that name it before it deletes an
-# instance, a rollout's included.
-MIRRORED_BACKEND_SETTINGS = (
-    "load_balancing_scheme",
-    "protocol",
-    "port_name",
-    "health_checks",
-    "timeout_sec",
-    "connection_draining_timeout_sec",
-    "balancing_mode",
-    "max_utilization",
-)
-MIRRORED_LISTENER_SETTINGS = ("load_balancing_scheme", "ip_protocol", "port_range")
-
-
-def mirrored(main: str, copy: str, settings: tuple[str, ...]) -> list[str]:
-    """The settings the copy does not write exactly once and exactly as the balancer does."""
-    return [
-        key for key in settings if len(written(main, key)) != 1 or written(copy, key) != written(main, key)
-    ]
-
-
-def test_each_test_backend_copies_the_balancers_settings() -> None:
-    main_text, test_text = source(), region_test_source()
-    main = resource(main_text, "google_compute_backend_service", "gateway")
-    copy = resource(test_text, "google_compute_backend_service", "region_test")
-    assert mirrored(main, copy, MIRRORED_BACKEND_SETTINGS) == []
-    main_listener = resource(main_text, "google_compute_global_forwarding_rule", "gateway_tls")
-    copy_listener = resource(test_text, "google_compute_global_forwarding_rule", "region_test")
-    assert mirrored(main_listener, copy_listener, MIRRORED_LISTENER_SETTINGS) == []
-    # No connection log, as on the balancer: a line carries the caller's
-    # address.
-    assert connection_logging(test_text, "region_test") == connection_logging(main_text) == [["enable = false"]]
-    # And not the marker: it tells the gateway tooling that Terraform leaves a
-    # backend set to the rollout, which is not true here. Terraform owns
-    # these backends, at full capacity.
-    assert CAPACITY_OWNER_MARKER not in test_text
-
-
-def test_each_test_proxy_writes_the_balancers_proxy_line() -> None:
-    # A gateway that reads the PROXY line requires it from Google's proxies,
-    # and the gateway deploy refuses to roll while any target TCP proxy with
-    # backends does not write it. The test path must meet the gateway as the
-    # balancer does, or a region could pass here and fail there.
-    assert proxy_header(region_test_source(), "region_test") == proxy_header(source(), "gateway") == ["PROXY_V1"]
-
-
-def test_no_dns_record_names_a_test_listener() -> None:
-    # The test addresses carry no customer traffic: no DNS record in this
-    # root names them, and no other file names a test listener at all (no
-    # output, no lookup a record could be built from).
-    files = {path.name: path.read_text(encoding="utf-8") for path in sorted((ROOT / "infra").glob("*.tf"))}
-    assert REGION_TEST_LISTENERS.name in files
-    assert any(DNS_RESOURCE.search(uncommented(text)) for text in files.values())
-    assert dns_naming_a_test_address(files) == set()
-    assert others_naming_the_test_listeners(files) == set()
-
-
-def test_the_test_listener_checks_find_what_they_guard_against() -> None:
-    raw = REGION_TEST_LISTENERS.read_text(encoding="utf-8")
-    text = region_test_source()
-    main = source()
-    # Names: one renamed.
-    renamed = text.replace('"tr-gateway-test-backend-${each.key}"', '"tr-gateway-test-be-${each.key}"')
-    assert renamed != text
-    assert region_test_names(renamed, group_keys(main)) != REGION_TEST_NAMES
-    # The file: an output, a data source, a second backend service.
-    for beside in (
-        'output "test_addresses" {\n  value = google_compute_global_address.region_test\n}\n',
-        'data "google_compute_global_address" "x" {\n  name = "tr-gateway-test-us"\n}\n',
-        'resource "google_compute_backend_service" "second" {\n  for_each = local.gateway_groups\n}\n',
-        'locals {\n  x = 1\n}\n',
-    ):
-        assert not listens_per_region_and_nothing_else(text + "\n" + beside)
-        assert others_naming_the_groups({REGION_TEST_LISTENERS.name: raw + "\n" + beside}) == {
-            REGION_TEST_LISTENERS.name
-        }
-    assert others_naming_the_groups({REGION_TEST_LISTENERS.name: raw}) == set()
-    # The balancer's own resources, or a group by name, named from the file.
-    for reference in (
-        "google_compute_backend_service.gateway.id",
-        '"projects/p/global/backendServices/tr-gateway-backend"',
-        '"regions/us-west1/instanceGroups/quill-enclave-mig-uswest1"',
-    ):
-        crossed = raw.replace(
-            "google_compute_backend_service.region_test[each.key].id", reference
-        )
-        assert crossed != raw
-        assert others_naming_the_groups({REGION_TEST_LISTENERS.name: crossed}) == {REGION_TEST_LISTENERS.name}
-    # One group per backend: a second backend, or a generated set.
-    group = "    group           = data.google_compute_region_instance_group.gateway[each.key].self_link\n"
-    assert text.count(group) == 1
-    backend = resource(
-        text.replace("  backend {\n" + group, "  backend {\n" + group + "  }\n\n  backend {\n" + group),
-        "google_compute_backend_service",
-        "region_test",
-    )
-    assert len(re.findall(r"^\s*backend \{$", backend, re.MULTILINE)) == 2
-    # Settings: each copied one changed, and the PROXY line off.
-    for before, after in (
-        ("timeout_sec                     = 3600", "timeout_sec                     = 30"),
-        ("connection_draining_timeout_sec = 0", "connection_draining_timeout_sec = 600"),
-        ('balancing_mode  = "UTILIZATION"', 'balancing_mode  = "CONNECTION"'),
-        ("max_utilization = 0.8", "max_utilization = 1.0"),
-        ("health_checks         = [google_compute_health_check.gateway.id]", "health_checks         = []"),
-    ):
-        assert text.count(before) == 1, before
-        changed = resource(text.replace(before, after), "google_compute_backend_service", "region_test")
-        assert mirrored(resource(main, "google_compute_backend_service", "gateway"), changed, MIRRORED_BACKEND_SETTINGS) != []
-    no_line = text.replace('proxy_header = "PROXY_V1"', 'proxy_header = "NONE"')
-    assert no_line != text
-    assert proxy_header(no_line, "region_test") != proxy_header(main, "gateway")
-    logging_on = text.replace("    enable = false\n", "    enable = true\n")
-    assert logging_on != text
-    assert connection_logging(logging_on, "region_test") != [["enable = false"]]
-    # DNS: a record built from a test address, by resource or by name, and
-    # one that is not.
-    record = 'resource "google_dns_record_set" "r" {\n  rrdatas = [%s]\n}\n'
-    assert dns_naming_a_test_address(
-        {
-            "by_address.tf": record % 'google_compute_global_address.region_test["us"].address',
-            "by_listener.tf": record % 'google_compute_global_forwarding_rule.region_test["eu"].ip_address',
-            "by_name.tf": record % 'data.google_compute_global_address.x["tr-gateway-test-us"].address',
-            "route53.tf": 'resource "aws_route53_record" "r" {\n  records = [google_compute_global_address.region_test["us"].address]\n}\n',
-            "in_a_comment.tf": "# google_compute_global_address.region_test is never in DNS\n" + record % '"192.0.2.1"',
-            "unrelated.tf": record % "google_compute_global_address.gateway.address",
-        }
-    ) == {
-        "by_address.tf:google_dns_record_set.r",
-        "by_listener.tf:google_dns_record_set.r",
-        "by_name.tf:google_dns_record_set.r",
-        "route53.tf:aws_route53_record.r",
-    }
-    assert others_naming_the_test_listeners(
-        {
-            REGION_TEST_LISTENERS.name: raw,
-            "outputs.tf": 'output "x" {\n  value = google_compute_global_address.region_test["us"].address\n}\n',
-            "lookup.tf": 'data "google_compute_global_address" "x" {\n  name = "tr-gateway-test-us"\n}\n',
-            "in_a_comment.tf": "# tr-gateway-test-us is never in DNS\n",
-        }
-    ) == {"outputs.tf", "lookup.tf"}
 
 
 def test_the_address_cannot_be_released_by_a_plan() -> None:
@@ -951,9 +623,7 @@ def test_the_checks_find_what_they_guard_against() -> None:
             "by_backend.tf": '  filter = "resource.labels.backend_service_name=\\"tr-gateway-backend\\""\n',
             "by_rule.tf": '  filter = "resource.labels.forwarding_rule_name=\\"tr-gateway-tls\\""\n',
             "by_type.tf": '  filter = "resource.type=\\"l4_proxy_rule\\""\n',
-            "by_test_backend.tf": '  filter = "resource.labels.backend_service_name=\\"tr-gateway-test-backend-us\\""\n',
             "in_a_comment.tf": "# tr-gateway-tls logs nothing\n",
             "unrelated.tf": '  filter = "resource.type=\\"http_load_balancer\\""\n',
-            REGION_TEST_LISTENERS.name: REGION_TEST_LISTENERS.read_text(encoding="utf-8"),
         }
-    ) == {"by_backend.tf", "by_rule.tf", "by_type.tf", "by_test_backend.tf"}
+    ) == {"by_backend.tf", "by_rule.tf", "by_type.tf"}

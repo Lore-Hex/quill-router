@@ -2,9 +2,9 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-05T18:59:54Z",
+  "generated_at": "2026-12-06T01:12:27Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 27,
+  "model_count": 30,
   "models": [
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -733,7 +733,8 @@
       ],
       "input_token_price_per_m": 250000,
       "output_token_price_per_m": 1070000,
-      "cached_input_token_price_per_m": 25000
+      "cached_input_token_price_per_m": 25000,
+      "missing_since": "2026-12-06"
     },
     {
       "display_name": "Amazon-FMR/Ergo",
@@ -824,6 +825,95 @@
       "input_token_price_per_m": 1050000,
       "output_token_price_per_m": 3350000,
       "cached_input_token_price_per_m": 105000
+    },
+    {
+      "display_name": "google/gemma-4-26B-A4B-it",
+      "title": "google/gemma-4-26B-A4B-it-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-26b-a4b-it",
+      "upstream_id": "google/gemma-4-26B-A4B-it-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 150000,
+      "cached_input_token_price_per_m": 4000
+    },
+    {
+      "display_name": "Qwen/Qwen4-35B-A3B",
+      "title": "Qwen/Qwen4-35B-A3B-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B-TEE",
+      "confidential_compute": true,
+      "context_length": 1048576,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs",
+        "reasoning"
+      ],
+      "input_token_price_per_m": 40000,
+      "output_token_price_per_m": 250000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "thinkingmachines/Inkling-2-Mini",
+      "title": "thinkingmachines/Inkling-2-Mini-TEE",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "thinkingmachines/inkling-2-mini",
+      "upstream_id": "thinkingmachines/Inkling-2-Mini-TEE",
+      "confidential_compute": true,
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "json_mode",
+        "tools",
+        "structured_outputs"
+      ],
+      "input_token_price_per_m": 35000,
+      "output_token_price_per_m": 140000,
+      "cached_input_token_price_per_m": 3500
     }
   ]
 }

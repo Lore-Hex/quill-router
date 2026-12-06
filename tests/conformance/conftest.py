@@ -315,8 +315,27 @@ _BACKEND_KNOWN_GAPS = {
 }
 
 
+_COLLECTED_NODEID = pytest.StashKey[str]()
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_itemcollected(item):
+    # Record each item's node id as collection produced it. A later
+    # pytest_collection_modifyitems hook may rewrite it: under
+    # `--dist loadgroup` an xdist worker appends "@<group>" to every item
+    # that carries an xdist_group mark, and whether that hook runs before
+    # this file's depends on whether a conformance path was on the command
+    # line. Gap registrations are keyed on the id as collected.
+    item.stash[_COLLECTED_NODEID] = item.nodeid
+
+
+def _collected_nodeid(item):
+    stash = getattr(item, "stash", None)
+    return item.nodeid if stash is None else stash.get(_COLLECTED_NODEID, item.nodeid)
+
+
 def gap_test_id(item):
-    return item.nodeid.removeprefix("tests/conformance/")
+    return _collected_nodeid(item).removeprefix("tests/conformance/")
 
 
 def validate_gap_registrations(items, *, require_all=True):
@@ -334,7 +353,9 @@ def validate_gap_registrations(items, *, require_all=True):
                 if params.get(fixture) != backend:
                     continue
                 if test_id.split("[", 1)[0] == registered_id.split("[", 1)[0]:
-                    assert (fixture, test_id) in registrations, f"Unregistered gap variant: {item.nodeid}"
+                    assert (fixture, test_id) in registrations, (
+                        f"Unregistered gap variant: {_collected_nodeid(item)}"
+                    )
                 if test_id == registered_id:
                     matched.add((backend, fixture, registered_id))
     if require_all:

@@ -145,10 +145,10 @@
   },
   "chutes": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 20,
     "name": "Chutes",
     "privacy": "Confidential + ZDR",
-    "route_count": 34,
+    "route_count": 40,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
   },
@@ -361,10 +361,10 @@
   },
   "greenference": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 8,
     "name": "Greenference",
     "privacy": "Zero retention",
-    "route_count": 9,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "greenference"
   },
@@ -514,10 +514,10 @@
   },
   "makora": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 9,
     "name": "Makora",
     "privacy": "Policy documented",
-    "route_count": 14,
+    "route_count": 17,
     "route_mode": "Prepaid + BYOK",
     "slug": "makora"
   },
@@ -649,10 +649,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 47,
+    "model_count": 48,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 94,
+    "route_count": 96,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -667,10 +667,10 @@
   },
   "nvidia-nim": {
     "card_version": 2,
-    "model_count": 9,
+    "model_count": 11,
     "name": "NVIDIA NIM",
     "privacy": "Policy documented",
-    "route_count": 9,
+    "route_count": 11,
     "route_mode": "Prepaid",
     "slug": "nvidia-nim"
   },

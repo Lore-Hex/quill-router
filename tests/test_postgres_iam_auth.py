@@ -72,6 +72,45 @@ def test_empty_iam_auth_does_not_import_boto3(
         store.close()
 
 
+@pytest.mark.parametrize("iam_auth", ["", "aws-dsql"])
+def test_every_pool_kind_loads_timestamptz_in_utc(
+    monkeypatch: pytest.MonkeyPatch,
+    iam_auth: str,
+) -> None:
+    """Both pools pass the callback that makes TIMESTAMPTZ values load in UTC.
+
+    The Aurora DSQL pool cannot be opened without AWS, so the PostgreSQL
+    conformance tests only ever exercise the plain pool.
+    """
+    pools: list[dict[str, Any]] = []
+
+    class FakePool:
+        def __init__(self, **kwargs: Any) -> None:
+            pools.append(kwargs)
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(storage_postgres, "ConnectionPool", FakePool)
+    monkeypatch.setattr(storage_postgres, "_IamTokenConnectionPool", FakePool)
+    monkeypatch.setattr(
+        storage_postgres,
+        "_aws_dsql_token_provider",
+        lambda hostname, region, *, admin=True: lambda: "token",
+    )
+
+    store = PostgresStore(
+        "postgresql://admin@cluster.dsql.us-west-2.on.aws/postgres",
+        postgres_iam_auth=iam_auth,
+    )
+    try:
+        assert [kwargs["configure"] for kwargs in pools] == [
+            storage_postgres._configure_utc_timestamptz
+        ]
+    finally:
+        store.close()
+
+
 def test_dsql_token_provider_uses_expected_client_call(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

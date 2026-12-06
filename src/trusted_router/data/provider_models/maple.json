@@ -300,9 +300,7 @@
       "routable": true,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
-      "cached_input_token_price_per_m": 100000,
-      "unserved_hold_count": 1,
-      "unserved_lifted_at": "2026-12-04T20:21:58Z"
+      "cached_input_token_price_per_m": 100000
     },
     {
       "display_name": "Inkling 2 Small Uncensored",
@@ -331,7 +329,7 @@
   ],
   "source": "https://maple.ai/docs/proxy/models",
   "pricing_source": "https://maple.ai/pricing",
-  "generated_at": "2026-12-05T18:59:54Z",
+  "generated_at": "2026-12-06T01:12:27Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }
