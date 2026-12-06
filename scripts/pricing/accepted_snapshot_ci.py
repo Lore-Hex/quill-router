@@ -26,7 +26,14 @@ exact SHA, then polled by id.
 With --deadline (the refresh job's own time limit, less room for the steps
 after this one), the wait stops by then as it does at TIMEOUT_SECONDS:
 the run is cancelled and the refresh fails, before the job's timeout could
-cut the wait off and leave the run going.
+cut the wait off and leave the run going. Every gh call is bounded to
+GH_TIMEOUT_SECONDS, so the wait ends at most two of them after the deadline:
+one started just before it, then the cancel.
+
+A rerun request that fails or times out may still have reached GitHub and
+started the rerun. It is looked for like a requested one, for FIND_SECONDS:
+waited for (and cancelled at the time limit) if it shows up; if it does not,
+the refresh fails, the run cancelled once more in case the rerun starts late.
 
 Exit 0 when the run concluded success, 1 otherwise. Stdlib only.
 """
@@ -45,7 +52,10 @@ POLL_SECONDS: float = 15
 # A data-only run takes 13-28 minutes; a rerun of one shard about 12 more.
 TIMEOUT_SECONDS: float = 90 * 60
 # The dispatch was made just before this step: a run not listed by then never will be.
+# A rerun whose request failed is looked for as long.
 FIND_SECONDS: float = 10 * 60
+# The bound on each gh call: a stalled one fails instead of holding the wait.
+GH_TIMEOUT_SECONDS: float = 120
 RUN_FIELDS = "databaseId,headSha,status,conclusion,attempt"
 
 # The pause, the clock and the wall clock for --deadline (patched in tests).
@@ -59,7 +69,7 @@ def _gh(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
         ["gh", *args],  # noqa: S607
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=GH_TIMEOUT_SECONDS,
         check=False,
     )
 
@@ -119,6 +129,8 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
     start = _now()
     run_id: int | None = None
     rerun_attempt: int | None = None
+    # Until when a rerun whose request failed is looked for; None once it shows up.
+    rerun_unconfirmed_until: float | None = None
     while True:
         elapsed = _now() - start
         out_of_time = deadline is not None and _wall() >= deadline
@@ -135,6 +147,11 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                       f"{limit}; cancelling it. " + revert_hint(sha))
                 _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
                 return 1
+            if rerun_unconfirmed_until is not None and _now() >= rerun_unconfirmed_until:
+                print(f"::error title=Accepted snapshot CI::could not rerun the failed jobs of ci run {run_id}: "
+                      f"no rerun appeared within {FIND_SECONDS / 60:g} minutes of the request; " + revert_hint(sha))
+                _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
+                return 1
             run = view_run(repo, run_id)
             if run is not None and run.get("headSha") != sha:
                 print(f"::error title=Accepted snapshot CI::ci run {run_id} no longer reports {sha}")
@@ -144,6 +161,8 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
             attempt = int(run.get("attempt") or 1)
             status, conclusion = run.get("status"), run.get("conclusion")
             print(f"  ci run {run_id} attempt {attempt}: status={status} conclusion={conclusion or '<pending>'}")
+            if rerun_attempt is not None and attempt >= rerun_attempt:
+                rerun_unconfirmed_until = None
             if status == "completed" and (rerun_attempt is None or attempt >= rerun_attempt):
                 if conclusion == "success":
                     print(f"accepted snapshot {sha} passed its own CI run {run_id}")
@@ -158,15 +177,19 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                     print(f"::warning title=Accepted snapshot CI rerun::ci run {run_id} attempt {attempt} "
                           "failed; rerunning its failed jobs once")
                     if not _gh_ok(["run", "rerun", str(run_id), "--failed", "--repo", repo]):
-                        print("::error title=Accepted snapshot CI::could not rerun the failed jobs; "
-                              + revert_hint(sha))
-                        return 1
+                        # The request may have reached GitHub before it failed
+                        # or timed out: its rerun is looked for all the same.
+                        print(f"::warning title=Accepted snapshot CI rerun::the rerun request for ci run {run_id} "
+                              "failed or timed out; looking for its rerun in case it started")
+                        rerun_unconfirmed_until = _now() + FIND_SECONDS
                     rerun_attempt = attempt + 1
                 else:
                     print(f"::error title=Accepted snapshot CI::ci run {run_id} concluded '{conclusion}'; "
                           + revert_hint(sha))
                     return 1
-        _sleep(POLL_SECONDS)
+        # Past the time limit the next pass cancels at once.
+        if _now() - start < TIMEOUT_SECONDS and (deadline is None or _wall() < deadline):
+            _sleep(POLL_SECONDS)
 
 
 def main(argv: list[str] | None = None) -> int:

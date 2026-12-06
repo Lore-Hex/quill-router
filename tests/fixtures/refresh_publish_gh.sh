@@ -38,16 +38,20 @@ done
 
 # A later merge lands at a given poll of the first CI run (`poll_move`).
 # The answer to poll $1 of the current dispatch for the jq FILTER $2 over the
-# scenario's `polls`, as `jq -c --argjson index ... "$3"` computes it. From
-# the sequence's last entry on, every poll answers the same, so that answer
-# is computed once per dispatch and filter and then read back: a long wait
-# (480 polls) spends its time in the step, not in this double's jq.
+# scenario's `polls`, as `jq -c --argjson index ... "$3"` computes it. Polls
+# whose entries are identical (from the sequence's last entry on, every poll
+# reads the last) answer the same: each distinct entry's answer is computed
+# once per dispatch and kind of call (list or view), then read back. A long
+# wait (480 polls) spends its time in the step, not in this double's jq.
 poll_answer() {
-  local poll=$1 key=$2 program=$3 total='' dispatch=0 cache='' cached_key='' cached=''
-  if [ -f "${TMPDIR}/poll-total" ]; then IFS= read -r total < "${TMPDIR}/poll-total" || true; fi
+  local poll=$1 key=$2 program=$3 dispatch=0 entry cache='' cached_key='' cached=''
+  local -a canon=()
+  if [ ! -f "${TMPDIR}/poll-canon" ]; then poll_canon; fi
+  mapfile -t canon < "${TMPDIR}/poll-canon"
   if [ -f "${TMPDIR}/dispatch-count" ]; then IFS= read -r dispatch < "${TMPDIR}/dispatch-count" || true; fi
-  if [ -n "${total}" ] && [ "${poll}" -ge "${total}" ]; then
-    cache="${TMPDIR}/poll-answer-${dispatch}"
+  if [ "${#canon[@]}" -gt 0 ]; then
+    entry=$(( poll < ${#canon[@]} ? poll : ${#canon[@]} ))
+    cache="${TMPDIR}/poll-answer-${dispatch}-${key%% *}-${canon[entry - 1]}"
   fi
   if [ -n "${cache}" ] && [ -f "${cache}" ]; then
     { IFS= read -r cached_key || true; IFS= read -r cached || true; } < "${cache}"
@@ -58,6 +62,28 @@ poll_answer() {
   fi
   answer=$(jq -c --argjson index "$((poll - 1))" "${program}" "${scenario}")
   if [ -n "${cache}" ]; then printf '%s\n%s\n' "${key}" "${answer}" > "${cache}"; fi
+}
+
+# For each entry of the scenario's `polls`, the index of the first entry
+# identical to it.
+poll_canon() {
+  jq -r '.polls | map(tojson) as $entries | range(0; length) | . as $i | ($entries | index($entries[$i]))' \
+    "${scenario}" > "${TMPDIR}/poll-canon"
+}
+
+# Whether poll $1 of the current dispatch fails, as timeout(1) reports a call
+# it stopped (scenario `poll_faults`: poll numbers, or "N+" for poll N and
+# every later one). Read with builtins only: the step polls up to 480 times.
+poll_fault() {
+  local fault
+  if [ ! -f "${TMPDIR}/poll-faults" ]; then return 1; fi
+  while IFS= read -r fault; do
+    case "${fault}" in
+      *+) if [ "$1" -ge "${fault%+}" ]; then return 0; fi ;;
+      *) if [ "$1" = "${fault}" ]; then return 0; fi ;;
+    esac
+  done < "${TMPDIR}/poll-faults"
+  return 1
 }
 
 # Main's head on the fixture's origin: its loose ref, as the step's pushes
@@ -134,7 +160,8 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
       cat "${scenario}.new" > "${scenario}"
       # What every poll of this dispatch reads, read once.
       jq -r '.poll_move.poll // empty' "${scenario}" > "${TMPDIR}/poll-move-at"
-      jq -r '.polls | length' "${scenario}" > "${TMPDIR}/poll-total"
+      poll_canon
+      jq -r '(.poll_faults // [])[] | tostring' "${scenario}" > "${TMPDIR}/poll-faults"
       # A dispatch that takes time (`dispatch_seconds`) moves the fake clock
       # (refresh_publish_date.sh) on: the step's next poll comes that much later.
       seconds=$(jq -r '.dispatch_seconds // 0' "${scenario}")
@@ -200,6 +227,11 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
+  if poll_fault "${poll}"; then
+    record_event poll-fault "${poll}"
+    echo "simulated run listing timeout" >&2
+    exit 124
+  fi
   # Apply the caller's actual jq expression, including its headSha selection.
   # Once the sequence ends, repeat its last answer (also covers all 180 polls).
   poll_answer "${poll}" "list ${filter}" \
@@ -218,6 +250,11 @@ elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
+  if poll_fault "${poll}"; then
+    record_event poll-fault "${poll}"
+    echo "simulated run view timeout" >&2
+    exit 124
+  fi
   case "${third}" in
     ''|*[!0-9]*) echo "Unexpected run id: ${third}" >&2; exit 1 ;;
   esac

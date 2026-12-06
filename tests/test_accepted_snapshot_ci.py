@@ -109,10 +109,46 @@ def test_the_failed_attempt_is_not_read_as_the_rerun(gh) -> None:
     assert verbs(fake).count("run rerun") == 1
 
 
-def test_a_failed_rerun_request_fails(gh) -> None:
+def test_a_failed_rerun_request_whose_rerun_never_appears_fails(gh, capsys: pytest.CaptureFixture[str]) -> None:
+    # The request failed (or timed out) and no rerun shows up: it is looked
+    # for FIND_SECONDS, then the refresh fails, the run cancelled once more in
+    # case the rerun starts late.
     fake = gh([run("completed", "failure")], rerun_ok=False)
     assert check.wait(REPO, SHA, BRANCH) == 1
     assert verbs(fake).count("run rerun") == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert check.FIND_SECONDS <= fake.clock < check.FIND_SECONDS + 2 * check.POLL_SECONDS
+    out = capsys.readouterr().out
+    assert "looking for its rerun in case it started" in out
+    assert "no rerun appeared within 10 minutes of the request" in out and f"git revert --no-edit {SHA}" in out
+
+
+@pytest.mark.parametrize("rerun", ["success", "deadline"])
+def test_a_failed_rerun_request_whose_rerun_started_is_waited_for(gh, rerun: str) -> None:
+    # The request timed out after GitHub had started the rerun: attempt 2
+    # shows up. It is waited for like any rerun, and cancelled at the time
+    # limit, never left going.
+    if rerun == "success":
+        fake = gh([run("completed", "failure"), run("completed", "failure"), run("in_progress", attempt=2),
+                   run("completed", "success", attempt=2)], rerun_ok=False)
+        assert check.wait(REPO, SHA, BRANCH) == 0
+        assert "run cancel" not in verbs(fake)
+    else:
+        fake = gh([run("completed", "failure"), run("in_progress", attempt=2)], rerun_ok=False)
+        # Well past FIND_SECONDS: the rerun showed up, so only the deadline ends the wait.
+        assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + 3 * check.FIND_SECONDS) == 1
+        assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+        assert fake.clock >= 3 * check.FIND_SECONDS
+    assert verbs(fake).count("run rerun") == 1
+
+
+def test_the_wait_ends_two_gh_calls_after_the_deadline_at_most(gh) -> None:
+    # A view that takes its whole bound starts just before the deadline. The
+    # run is then cancelled at once, not after another poll's pause.
+    fake = gh([run("in_progress")], view_seconds=check.GH_TIMEOUT_SECONDS - 1)
+    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.POLL_SECONDS + 1) == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert fake.clock == check.POLL_SECONDS + check.GH_TIMEOUT_SECONDS - 1
 
 
 @pytest.mark.parametrize("limit", ["deadline", "timeout"])

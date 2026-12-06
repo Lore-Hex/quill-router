@@ -54,12 +54,16 @@ left the provider frozen for the rest of its 12 hours):
 * ``recheck`` lifts a quarantine early. An entry records the tests that
   quarantined it; refresh.py lets the provider's fresh data in on probation,
   runs those tests on the written snapshot, and keeps the entry (holding the
-  provider as before) unless every one of them ran and passed. A lifted
-  provider's fresh data then goes through the snapshot's exact-SHA CI like
-  any other provider's. The lift is recorded beside the state
-  (TR_PRICE_QUARANTINE_LIFTED) before the snapshot is final, and a lift that
-  cannot be recorded keeps the provider held; a refresh that fails afterwards
-  discards the record. This run's later steps honour it, and the state saved
+  provider as before) unless every one of them ran and passed. With several
+  providers on probation, each one's tests run with the others put back
+  (``prepare``): entries quarantined by one failure share its tests. A
+  lifted provider's fresh data then goes through the snapshot's exact-SHA CI
+  like any other provider's. The lift is recorded beside the state
+  (TR_PRICE_QUARANTINE_LIFTED, replaced whole, never left half-written) only
+  once the snapshot is final and the lifted providers' tests passed on it
+  together; a lift that cannot be recorded keeps the provider held, and a
+  refresh that fails afterwards discards the record. This run's later steps
+  honour it, and the state saved
   for the next run drops the entry only when this run's snapshot was
   published (``prune --lifted``); otherwise the next refresh re-checks it.
 
@@ -191,6 +195,26 @@ def dump_state(path: Path, entries: Iterable[Entry]) -> None:
                     encoding="utf-8")
 
 
+def _replace_state(path: Path, entries: Iterable[Entry]) -> None:
+    """dump_state, all or nothing: the entries go to a new file beside PATH,
+    written, flushed and closed, which then replaces PATH. An error at any
+    point (the write, the flush, the close or the replace) leaves PATH as it
+    was: never half a record, nor a whole one the caller was told failed."""
+    body = json.dumps({"quarantined": [e.as_json() for e in entries]}, indent=2) + "\n"
+    handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below, before the replace
+        "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
+    try:
+        with handle:
+            handle.write(body)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, path)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(handle.name)
+        raise
+
+
 def quarantine_entries(now: datetime | None = None) -> list[Entry]:
     """Active entries of the quarantine named by TR_PRICE_QUARANTINE.
 
@@ -231,6 +255,7 @@ def quarantined_providers(now: datetime | None = None) -> dict[str, str]:
 def recheck(
     entries: Iterable[Entry], passes: Callable[..., bool] | None = None, *,
     budget: float = RECHECK_BUDGET_SECONDS, clock: Callable[[], float] = time.monotonic,
+    prepare: Callable[[Entry], object] | None = None,
 ) -> tuple[list[Entry], list[Entry]]:
     """(lifted, kept): re-run each entry's recorded tests on the working tree.
 
@@ -242,6 +267,13 @@ def recheck(
     cannot run, an entry without recorded tests, an entry the BUDGET (seconds
     for all the runs) no longer covers, and any error keep the entry until it
     expires, as before.
+
+    PREPARE(entry), when given, readies the working tree for that entry's
+    run: refresh.py puts the other probation providers back at their
+    committed state, so one provider's broken data cannot keep a repaired
+    one held (each entry records every test its diagnosis saw fail). A
+    PREPARE that raises keeps the entry; putting the tree back afterwards is
+    the caller's.
     """
     run = passes if passes is not None else tests_pass
     deadline = clock() + budget
@@ -249,9 +281,12 @@ def recheck(
     kept: list[Entry] = []
     for entry in entries:
         left = deadline - clock()
+        ok = False
         try:
-            ok = (bool(entry.tests) and left > 0
-                  and run(list(entry.tests), timeout=min(PROBE_TIMEOUT_SECONDS, left)) is True)
+            if entry.tests and left > 0:
+                if prepare is not None:
+                    prepare(entry)
+                ok = run(list(entry.tests), timeout=min(PROBE_TIMEOUT_SECONDS, left)) is True
         except Exception:  # noqa: BLE001 - a check that cannot run keeps the quarantine
             ok = False
         (lifted if ok else kept).append(entry)
@@ -273,7 +308,8 @@ def lift(lifted: Iterable[Entry]) -> None:
 
     Raises OSError when they cannot be recorded, a missing record included:
     the caller must then keep holding their providers, which every later step
-    still treats as quarantined."""
+    still treats as quarantined. The record is replaced whole
+    (_replace_state), so a failed write never leaves it naming them."""
     path = lift_record()
     new = list(lifted)
     if not new:
@@ -281,7 +317,7 @@ def lift(lifted: Iterable[Entry]) -> None:
     if path is None:
         raise FileNotFoundError("no lift record (TR_PRICE_QUARANTINE_LIFTED) to write to")
     recorded = load_state(path)
-    dump_state(path, [*recorded, *(entry for entry in new if entry not in recorded)])
+    _replace_state(path, [*recorded, *(entry for entry in new if entry not in recorded)])
 
 
 def discard_lifts() -> None:
@@ -560,7 +596,11 @@ def _sigterm_held() -> Iterator[int | None]:
     try:
         yield readable
     finally:
-        signal.signal(signal.SIGTERM, owner)
+        # A SIGTERM taken, with Python's default to deliver it to: _terminate
+        # ignores any later one, so ignore it from now on. Restoring the
+        # default first would let a second SIGTERM, before _terminate runs,
+        # kill the owner without a single finally.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN if taken and owner == signal.SIG_DFL else owner)
         os.close(readable)
         os.close(writable)
         if taken:
@@ -834,12 +874,20 @@ def _published_tree(sha: str) -> Iterator[None]:
     snapshot commit SHA replaced, under the same code. HEAD does not move;
     the files are put back to SHA afterwards, whatever happens. A SIGTERM
     during either git command waits for it (_git), so a SIGTERM taken while
-    the files are put back still lets them be put back, then exits."""
+    the files are put back still lets them be put back, then exits. One that
+    comes just before _git holds it (reproduce's handler still in place)
+    raises SystemExit before the put-back starts; that handler already
+    ignores any later SIGTERM, so the put-back then runs again, whole,
+    before the exit goes on."""
     try:
         _git("read-tree", "-u", "--reset", f"{sha}^")
         yield
     finally:
-        _git("reset", "-q", "--hard", sha)
+        try:
+            _git("reset", "-q", "--hard", sha)
+        except SystemExit:
+            _git("reset", "-q", "--hard", sha)
+            raise
 
 
 def reproduce(

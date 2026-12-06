@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
+import errno
+import io
 import json
 import os
 import shutil
@@ -123,6 +126,69 @@ def test_a_lift_ends_the_entry_for_the_rest_of_the_run_and_only_that_entry(
     assert quarantine.quarantined_providers(NOW) == {"nscale": "r"}
     # The state itself is untouched: what the next run gets is the workflow's call.
     assert state.read_bytes() == before
+
+
+class _CloseFailsAfterWriting:
+    """A file whose first close() writes everything out, then fails, as a full
+    disk or a lost network mount can at the last flush."""
+
+    def __init__(self, handle: Any) -> None:
+        self._handle = handle
+        self._failed = False
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._handle, name)
+
+    def __enter__(self) -> _CloseFailsAfterWriting:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        self._handle.close()
+        if not self._failed:
+            self._failed = True
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+
+@contextlib.contextmanager
+def writes_fail_on_close(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Every file opened for writing meanwhile fails at its close, once the
+    data has reached it, whichever way it was opened."""
+    real_open = io.open
+
+    def opener(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(file, mode, *args, **kwargs)
+        return _CloseFailsAfterWriting(handle) if any(flag in mode for flag in "wax+") else handle
+
+    with monkeypatch.context() as patch:
+        patch.setattr(io, "open", opener)
+        patch.setattr(builtins, "open", opener)
+        yield
+
+
+@pytest.mark.parametrize("earlier", [False, True])
+def test_a_lift_whose_record_fails_late_leaves_the_record_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, earlier: bool,
+) -> None:
+    # The write fails only at its close, after every byte reached the file.
+    # The caller is told the lift failed and keeps the provider held, so the
+    # record must not name it: the later steps would take it as lifted.
+    directory = tmp_path / "record"
+    directory.mkdir()
+    record = directory / "lifted.json"
+    monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(record))
+    first = quarantine.Entry("nscale", "r", NOW + timedelta(hours=2), ("tests/y.py::t",))
+    if earlier:
+        quarantine.lift([first])
+    before = record.read_bytes() if earlier else None
+    entry = quarantine.Entry("gmi", "r", NOW + timedelta(hours=1), ("tests/x.py::t",))
+    with writes_fail_on_close(monkeypatch), pytest.raises(OSError, match="No space left"):
+        quarantine.lift([entry])
+    assert (record.read_bytes() if record.exists() else None) == before
+    assert quarantine.load_state(record) == ([first] if earlier else [])
+    assert sorted(path.name for path in directory.iterdir()) == (["lifted.json"] if earlier else [])
 
 
 def test_prune_drops_lifted_entries_only_when_given_the_lift_record(tmp_path: Path) -> None:
@@ -1312,6 +1378,94 @@ def test_sigterm_while_the_snapshot_is_put_back_still_puts_it_back(tmp_path: Pat
     assert not (tmp_path / "repo" / ".git" / "index.lock").exists()
 
 
+# As SIGTERM_PUT_BACK, but the SIGTERM comes after the control run and before
+# the put-back's git holds SIGTERM (as it makes the pipe it holds it with):
+# reproduce's own handler is still in place there.
+SIGTERM_BEFORE_PUT_BACK = """
+import os, signal, subprocess, sys
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+repo, log = Path(sys.argv[1]), sys.argv[2]
+q.ROOT = repo
+sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True,
+                     check=True).stdout.strip()
+answers = iter([q.ProbeRun(1, {"tests/a.py::t": "failed"}), q.ProbeRun(0, {"tests/a.py::t": "passed"})])
+armed = []
+
+
+def run(tests, timeout):
+    answer = next(answers)
+    if answer.returncode == 0:  # the control run, on the published files
+        armed.append(True)
+    return answer
+
+
+real_pipe = os.pipe
+
+
+def pipe():
+    if armed:
+        armed.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+    return real_pipe()
+
+
+os.pipe = pipe
+real = q.reproduce
+q.reproduce = lambda repo_name, ci_run, sha: real(repo_name, ci_run, sha, fetch_log=lambda *_: log, run=run)
+sys.exit(q.main(["reproduce", "--repo", "o/r", "--ci-run", "77", "--sha", sha]))
+"""
+
+
+def test_sigterm_just_before_the_put_back_still_puts_the_snapshot_back(tmp_path: Path) -> None:
+    git, sha = snapshot_repo(tmp_path / "repo")
+    env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    result = subprocess.run(  # noqa: S603 -- this interpreter, on a repository in tmp_path
+        [sys.executable, "-c", SIGTERM_BEFORE_PUT_BACK, str(tmp_path / "repo"), FAILED_LOG],
+        cwd=Path(__file__).resolve().parents[1], env=env, start_new_session=True,
+        capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == quarantine.NOT_CHECKED, result.stdout + result.stderr
+    assert_snapshot_tree(tmp_path / "repo", git, sha)
+
+
+# A SIGTERM held by _sigterm_held under Python's default handler, then a
+# second one just as the block ends (as its pipe is closed). The owner must
+# still unwind through its finally blocks.
+SECOND_SIGTERM = """
+import os, signal, sys
+from scripts.pricing import quarantine as q
+
+real_close = os.close
+armed = []
+
+
+def close(fd):
+    if armed:
+        armed.clear()
+        os.kill(os.getpid(), signal.SIGTERM)
+    real_close(fd)
+
+
+try:
+    with q._sigterm_held():
+        os.kill(os.getpid(), signal.SIGTERM)
+        armed.append(True)
+        os.close = close
+finally:
+    os.close = real_close
+    print("UNWOUND", flush=True)
+"""
+
+
+def test_a_second_sigterm_as_a_held_one_is_delivered_still_unwinds() -> None:
+    result = subprocess.run(  # noqa: S603 -- this interpreter, no repository
+        [sys.executable, "-c", SECOND_SIGTERM], cwd=Path(__file__).resolve().parents[1],
+        start_new_session=True, capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == quarantine.TERMINATED, result.stdout + result.stderr
+    assert "UNWOUND" in result.stdout
+
+
 def test_reproduce_cli_reruns_on_any_error(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     def broken(*_args: Any, **_kwargs: Any) -> int:
         raise RuntimeError("no uv")
@@ -1600,6 +1754,94 @@ def test_one_lift_leaves_the_entry_kept_beside_it(
     assert "good_b:\n    refresh failed" not in out
 
 
+# One diagnosis quarantined good_b and good_c together: each entry records
+# every test that run saw fail.
+SHARED_TESTS = ("tests/b.py::t", "tests/c.py::t")
+
+
+def fresh_in_tree(root: Path, slug: str) -> bool:
+    return json.loads((root / f"provider_models/{slug}.json").read_text())["generated_at"] == "fresh"
+
+
+def test_a_repaired_provider_is_not_kept_by_a_broken_one_rechecked_beside_it(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # good_b's data is repaired; good_c's still breaks one of the shared
+    # tests. Checked together, good_c's failure kept good_b held on every
+    # refresh until both expired. Each is checked with the other put back at
+    # its committed state, so good_b is lifted and good_c kept.
+    root = refresh_run["root"]
+    refresh_run["fetch_failures"] = set()
+    refresh_run["manifest_failures"] = set()
+    state = recheckable_state(tmp_path / "quarantine.json", ("good_b", SHARED_TESTS, timedelta(hours=1)),
+                              ("good_c", SHARED_TESTS, timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    record = lift_record(tmp_path, monkeypatch)
+    seen: list[tuple[bool, bool]] = []
+
+    def check(tests: list[str]) -> quarantine.ProbeRun:
+        assert tests == list(SHARED_TESTS)
+        seen.append((fresh_in_tree(root, "good_b"), fresh_in_tree(root, "good_c")))
+        return completed(1, {"tests/c.py::t": "failed"}) if fresh_in_tree(root, "good_c") else passed(tests)
+
+    offline_pytest(monkeypatch, check)
+    assert refresh.main([]) == 0
+    # good_b's run had good_c put back, good_c's had good_b put back; the
+    # snapshot as written is the one good_b passed on, so no third run.
+    assert seen == [(True, False), (False, True)]
+    assert [entry.slug for entry in quarantine.load_state(record)] == ["good_b"]
+    assert set(quarantine.quarantined_providers()) == {"good_c"}
+    assert fresh_in_tree(root, "good_b") and not fresh_in_tree(root, "good_c")
+    assert (root / "provider_models/good_c.json").read_bytes() == refresh_run["before"][Path("provider_models/good_c.json")]
+    out = capsys.readouterr().out
+    assert "  good_b: lifted; its fresh data passes tests/b.py::t, tests/c.py::t" in out
+    assert "  good_c:\n    refresh failed: quarantined: fixture reason" in out
+    assert "  good_b: refreshed\n" in out and "  good_c: refreshed\n" not in out
+
+
+@pytest.mark.parametrize("limit", ["together", "time"])
+def test_lifts_are_recorded_only_once_they_pass_together_on_the_snapshot_as_written(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], limit: str,
+) -> None:
+    # Each provider's fresh data passes its tests alone, but not together
+    # (or no time is left to run them together): the snapshot as written was
+    # never checked, so neither lift is recorded and both stay quarantined,
+    # exactly as held.
+    root = refresh_run["root"]
+    refresh_run["fetch_failures"] = set()
+    refresh_run["manifest_failures"] = set()
+    code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_b", "good_c")
+    state = recheckable_state(tmp_path / "quarantine.json", ("good_b", ("tests/b.py::t",), timedelta(hours=1)),
+                              ("good_c", ("tests/c.py::t",), timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    record = lift_record(tmp_path, monkeypatch)
+    now = [0.0]
+    if limit == "time":  # each run takes half of the re-check's time budget
+        monkeypatch.setattr(refresh._QuarantineRecheck, "clock", staticmethod(lambda: now[0]))
+
+    def check(tests: list[str]) -> quarantine.ProbeRun:
+        now[0] += quarantine.RECHECK_BUDGET_SECONDS / 2
+        both = fresh_in_tree(root, "good_b") and fresh_in_tree(root, "good_c")
+        return completed(1, dict.fromkeys(tests, "failed")) if both else passed(tests)
+
+    runs = offline_pytest(monkeypatch, check)
+    assert refresh.main([]) == code == 0
+    together = [["tests/b.py::t", "tests/c.py::t"]] if limit == "together" else []
+    assert runs == [["tests/b.py::t"], ["tests/c.py::t"], *together]
+    assert not record.exists()
+    assert set(quarantine.quarantined_providers()) == {"good_b", "good_c"}
+    assert tree_bytes(root) == held_tree
+    summary, _, recheck = capsys.readouterr().out.partition(RECHECK_SECTION)
+    assert summary == held_summary
+    why = {"together": "the lifted providers' tests did not all run and pass together on the snapshot as written",
+           "time": "no time was left to run the lifted providers' tests together on the snapshot as written"}[limit]
+    until = quarantine.load_state(state)[0].until.isoformat()
+    assert recheck == "".join(f"  {slug}: kept until {until}; its recorded tests passed, but {why}\n"
+                              for slug in ("good_b", "good_c"))
+
+
 def spike_on(slug: str) -> Any:
     """A _spiking_results that holds SLUG's fresh data once, like a 2x price
     (never a stale recovery, which is no fresh price)."""
@@ -1658,24 +1900,18 @@ def test_the_recheck_runs_after_the_spike_holds_settle(
     assert seen == ["old"]
 
 
-def test_a_lifted_provider_that_spikes_later_is_held_and_the_loop_ends(
+def test_a_lifted_provider_that_spikes_later_stays_quarantined_and_the_loop_ends(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # good_b's re-check fails (kept) and good_c's passes (lifted). Only once
-    # good_b is settled back to its committed state does the rewritten
-    # snapshot make good_c's fresh data spike. A lifted provider is no longer
-    # quarantined, so it is held like any spike; nothing else would ever take
-    # it out of the next spike check.
-    root = refresh_run["root"]
+    # good_b's re-check fails (kept) and good_c's passes. Only once good_b is
+    # settled back to its committed state does the rewritten snapshot make
+    # good_c's fresh data spike. Its fresh data then never reaches the
+    # snapshot, so its lift is not recorded (the later steps, the published
+    # state and the summary would otherwise take it as lifted and refreshed):
+    # it ends exactly as a held quarantine, and the loop still ends.
     refresh_run["fetch_failures"] = set()
     refresh_run["manifest_failures"] = set()
-    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
-        tmp_path / "quarantine.json",
-        ("good_b", ("tests/b.py::t",), timedelta(hours=1)), ("good_c", ("tests/c.py::t",), timedelta(hours=1)))))
-    record = lift_record(tmp_path, monkeypatch)
-    runs = offline_pytest(monkeypatch, lambda tests: passed(tests) if tests == ["tests/c.py::t"]
-                          else completed(1, {tests[0]: "failed"}))
     checks: list[str] = []
 
     def fresh(results: dict[str, Any], slug: str) -> bool:
@@ -1690,19 +1926,29 @@ def test_a_lifted_provider_that_spikes_later_is_held_and_the_loop_ends(
         return {}
 
     monkeypatch.setattr(refresh, "_spiking_results", spiking)
-    assert refresh.main([]) == 0
+    code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_b", "good_c")
+    checks.clear()
+    state = recheckable_state(tmp_path / "quarantine.json",
+                              ("good_b", ("tests/b.py::t",), timedelta(hours=1)),
+                              ("good_c", ("tests/c.py::t",), timedelta(hours=1)))
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(state))
+    record = lift_record(tmp_path, monkeypatch)
+    runs = offline_pytest(monkeypatch, lambda tests: passed(tests) if tests == ["tests/c.py::t"]
+                          else completed(1, {tests[0]: "failed"}))
+    assert refresh.main([]) == code == 0
     assert runs == [["tests/b.py::t"], ["tests/c.py::t"]]
     assert len(checks) == 3  # nothing; good_c spikes once good_b is settled; nothing left
-    # good_c: lifted (its tests passed), its spiking fresh data held at the
-    # published prices; good_b: quarantined as before.
-    assert [entry.slug for entry in quarantine.load_state(record)] == ["good_c"]
-    assert set(quarantine.quarantined_providers()) == {"good_b"}
-    for slug in ("good_b", "good_c"):
-        path = Path(f"provider_models/{slug}.json")
-        assert (root / path).read_bytes() == refresh_run["before"][path]
+    assert not record.exists()
+    assert set(quarantine.quarantined_providers()) == {"good_b", "good_c"}
+    assert tree_bytes(refresh_run["root"]) == held_tree
     out = capsys.readouterr().out
-    assert "  good_b:\n    refresh failed: quarantined: fixture reason" in out
-    assert "good_c:\n    refresh failed" not in out
+    summary, _, recheck = out.partition(RECHECK_SECTION)
+    # No "good_c: refreshed" manifest note, no lift notice: the summary is the
+    # held quarantine's, word for word.
+    assert summary == held_summary
+    until = quarantine.load_state(state)[0].until.isoformat()
+    assert recheck == (f"  good_b: kept until {until}; its recorded tests did not all run and pass on its fresh data\n"
+                       f"  good_c: kept until {until}; its recorded tests passed, but its fresh data then spiked\n")
 
 
 def test_no_lift_is_recorded_when_the_refresh_fails_after_the_recheck(
@@ -1757,13 +2003,14 @@ def test_without_a_lift_record_a_quarantine_with_tests_is_held_as_before(
     assert runs == [] and set(quarantine.quarantined_providers()) == {"good_c"}
 
 
-@pytest.mark.parametrize("fault", ["record_unset", "record_unwritable"])
+@pytest.mark.parametrize("fault", ["record_unset", "record_unwritable", "record_fails_at_close"])
 def test_a_lift_that_cannot_be_recorded_keeps_the_provider_exactly_as_held(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fault: str,
 ) -> None:
     # Its tests pass on its fresh data, but every later step still holds a
-    # provider whose lift is not recorded: it ends as a held quarantine.
+    # provider whose lift is not recorded: it ends as a held quarantine. A
+    # record whose write fails only at its close must not name it either.
     refresh_run["fetch_failures"].discard("bad_b")
     code, held_tree, held_summary = held_quarantine_run(refresh_run, tmp_path, monkeypatch, capsys, "good_c")
     state = recheckable_state(tmp_path / "quarantine.json", ("good_c", ("tests/x.py::t",), timedelta(hours=1)))
@@ -1772,6 +2019,14 @@ def test_a_lift_that_cannot_be_recorded_keeps_the_provider_exactly_as_held(
     if fault == "record_unwritable":
         record = tmp_path / "missing" / "lifted.json"
         monkeypatch.setenv("TR_PRICE_QUARANTINE_LIFTED", str(record))
+    if fault == "record_fails_at_close":
+        record_lift = refresh.lift_quarantine
+
+        def lift_failing_at_close(entries: list[quarantine.Entry]) -> None:
+            with writes_fail_on_close(monkeypatch):
+                record_lift(entries)
+
+        monkeypatch.setattr(refresh, "lift_quarantine", lift_failing_at_close)
 
     def check(tests: list[str]) -> quarantine.ProbeRun:
         if fault == "record_unset":  # gone by the time the lift is recorded

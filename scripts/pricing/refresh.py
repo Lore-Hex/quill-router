@@ -35,14 +35,17 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import hashlib
 import importlib
 import json
 import logging
 import shutil
 import sys
 import tempfile
-from collections.abc import Iterable
+import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -63,10 +66,14 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.quarantine import (
     MAX_RECHECKS,
+    PROBE_TIMEOUT_SECONDS,
+    RECHECK_BUDGET_SECONDS,
     discard_lifts,
     lift_record,
     quarantine_entries,
     quarantined_providers,
+    restore_providers,
+    tests_pass,
 )
 from scripts.pricing.quarantine import Entry as QuarantineEntry
 from scripts.pricing.quarantine import lift as lift_quarantine
@@ -1684,8 +1691,9 @@ def main(argv: list[str] | None = None) -> int:
         if status != 0 or args.summary_only:
             _restore_all_published_files(baseline)
         if status != 0:
-            # A lift is recorded before the snapshot is final (_QuarantineRecheck);
-            # a run that then fails publishes nothing, so nothing it lifted is.
+            # A lift is recorded once the snapshot is written (_QuarantineRecheck),
+            # but the run can still fail after; one that fails publishes nothing,
+            # so nothing it lifted is.
             try:
                 discard_lifts()
             except OSError as exc:
@@ -1729,27 +1737,75 @@ def _apply_quarantine(
     return probation
 
 
+@contextmanager
+def _tree_put_back() -> Iterator[Path]:
+    """A copy of the tree as this run has written it (the snapshot, the
+    manifests and the parsers), put back over the tree once the block ends,
+    however it ends. A put-back that fails raises: nothing may be published
+    from a tree left changed."""
+    saved = Path(tempfile.mkdtemp(prefix="pricing-recheck-"))
+    try:
+        shutil.copyfile(SNAPSHOT_PATH, saved / SNAPSHOT_PATH.name)
+        shutil.copytree(PROVIDER_MANIFEST_DIR, saved / PROVIDER_MANIFEST_DIR.name)
+        shutil.copytree(PARSERS_DIR, saved / PARSERS_DIR.name)
+        try:
+            yield saved
+        finally:
+            _restore_all_published_files(saved)
+    finally:
+        shutil.rmtree(saved, ignore_errors=True)
+
+
+def _tree_fingerprint() -> str:
+    """One digest of everything this run writes that a test can read: the
+    snapshot, the manifests and the parsers (names and bytes)."""
+    digest = hashlib.sha256()
+    for path in [SNAPSHOT_PATH, *sorted(PROVIDER_MANIFEST_DIR.iterdir()), *sorted(PARSERS_DIR.iterdir())]:
+        if path.is_file():
+            digest.update(f"{path.parent.name}/{path.name}\0".encode())
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
 class _QuarantineRecheck:
-    """Re-check the probation entries once (quarantine.recheck).
+    """Re-check the probation entries once (quarantine.recheck), then record
+    the lifts once the snapshot is final (``record``).
 
     The spike-hold loop asks for these holds only after the spike holds have
     settled, so the recorded tests run on the snapshot this run would
-    publish. A lifted provider keeps its fresh data, which the snapshot's
-    exact-SHA CI then checks; its lift is recorded at once, while the tree can
-    still change, and a lift that cannot be recorded keeps the provider held.
-    Every probation provider not lifted (kept, spiking, or failed) is
-    ``settle``d into exactly the quarantined provider _apply_quarantine would
-    have made it.
+    publish. Each entry records every test its diagnosis saw fail, so with
+    more than one provider on probation each one's tests run with the others
+    put back at their committed state (quarantine.restore_providers): a
+    provider still broken cannot keep a repaired one held. A provider whose
+    tests pass is lifted, for now, its fresh data kept.
+
+    The lifts are recorded only when nothing is left to change the snapshot:
+    the loop has settled the other probation providers and every spike, and
+    the lifted providers' tests have all passed on that final snapshot
+    together (run again unless it is exactly the snapshot each one passed
+    on). A lifted provider whose fresh data then spikes, whose tests fail on
+    the final snapshot, or whose lift cannot be recorded is lifted no longer.
+    Every probation provider not lifted in the end (kept, spiking, or failed)
+    is ``settle``d into exactly the quarantined provider _apply_quarantine
+    would have made it, so only a recorded lift's fresh data is published.
     """
 
-    def __init__(self, probation: dict[str, QuarantineEntry]) -> None:
+    # The re-check's clock for its time budget (patched in tests).
+    clock = staticmethod(time.monotonic)
+
+    def __init__(self, probation: dict[str, QuarantineEntry], baseline: Path) -> None:
         self.probation = dict(probation)
+        self.baseline = baseline
         self._pending = dict(probation)
         self.lifted: list[QuarantineEntry] = []
         self.kept: list[QuarantineEntry] = []
-        # Lifted by their tests, but the lift could not be recorded: kept.
-        self.unrecorded: list[QuarantineEntry] = []
+        # Why each entry kept after its tests passed was kept.
+        self.why: dict[str, str] = {}
         self.settled: set[str] = set()
+        # Each lifted entry's tree when its tests passed (_tree_fingerprint).
+        self._passed_on: dict[str, str] = {}
+        self._deadline = 0.0
+        self._recorded = False
 
     def holds(self, results: dict[str, ProviderPricingResult]) -> dict[str, list[str]]:
         if not self._pending:
@@ -1760,18 +1816,64 @@ class _QuarantineRecheck:
         entries = [entry for slug, entry in sorted(self._pending.items())
                    if slug in results and not results[slug].source.startswith("stale_")]
         self._pending = {}
-        self.lifted, self.kept = recheck_quarantine(entries)
-        if self.lifted:
-            # The later steps hold a provider until its lift is recorded, so a
-            # lift that cannot be recorded must not leave its fresh data in.
-            try:
-                lift_quarantine(self.lifted)
-            except OSError as exc:
-                log.warning("pricing.quarantine_lift_not_recorded error=%s", safe_exception_summary(exc))
-                self.unrecorded = self.lifted
-                self.kept = sorted([*self.kept, *self.lifted], key=lambda entry: entry.slug)
-                self.lifted = []
+        self._deadline = self.clock() + RECHECK_BUDGET_SECONDS
+        passed_on: dict[str, str] = {}
+        if len(entries) < 2:
+            # No other probation provider to put back: the tree is the one its tests run on.
+            passed_on = {entry.slug: _tree_fingerprint() for entry in entries}
+            self.lifted, self.kept = recheck_quarantine(entries, budget=RECHECK_BUDGET_SECONDS, clock=self.clock)
+        else:
+            with _tree_put_back() as written:
+                def alone(entry: QuarantineEntry) -> None:
+                    _restore_all_published_files(written)
+                    restore_providers(self.baseline, [other.slug for other in entries if other is not entry])
+                    passed_on[entry.slug] = _tree_fingerprint()
+
+                self.lifted, self.kept = recheck_quarantine(
+                    entries, budget=RECHECK_BUDGET_SECONDS, clock=self.clock, prepare=alone)
+        self._passed_on = {entry.slug: passed_on[entry.slug] for entry in self.lifted}
         return {entry.slug: [f"refresh failed: quarantined: {entry.reason}"] for entry in self.kept}
+
+    def record(self) -> dict[str, list[str]]:
+        """Record the lifts in the lift record; the spike-hold loop asks for
+        this last, once no spike and no re-check holds anything more. The
+        lifted providers' tests run once more, all together, unless the
+        snapshot is exactly the one each of them passed on. Returns the
+        providers that are lifted no longer, as holds: the tests failed (or
+        no time was left for them), or the lift could not be recorded, which
+        every later step would see as a quarantine still in force."""
+        if self._recorded or not self.lifted:
+            return {}
+        self._recorded = True
+        tree = _tree_fingerprint()
+        if any(self._passed_on.get(entry.slug) != tree for entry in self.lifted):
+            tests = sorted({test for entry in self.lifted for test in entry.tests})
+            left = self._deadline - self.clock()
+            try:
+                together = left > 0 and tests_pass(tests, timeout=min(PROBE_TIMEOUT_SECONDS, left))
+            except Exception:  # noqa: BLE001 - a check that cannot run keeps the quarantine
+                together = False
+            if not together:
+                return self._unlift(self.lifted, (
+                    "its recorded tests passed, but the lifted providers' tests did not all run and pass "
+                    "together on the snapshot as written" if left > 0 else
+                    "its recorded tests passed, but no time was left to run the lifted providers' tests "
+                    "together on the snapshot as written"))
+        try:
+            lift_quarantine(self.lifted)
+        except OSError as exc:
+            log.warning("pricing.quarantine_lift_not_recorded error=%s", safe_exception_summary(exc))
+            return self._unlift(self.lifted, "its recorded tests passed, but the lift could not be recorded")
+        return {}
+
+    def _unlift(self, entries: list[QuarantineEntry], why: str) -> dict[str, list[str]]:
+        """ENTRIES are lifted no longer, for WHY: kept, to be settled."""
+        gone = list(entries)
+        for entry in gone:
+            self.why[entry.slug] = why
+        self.lifted = [entry for entry in self.lifted if entry not in gone]
+        self.kept = sorted([*self.kept, *gone], key=lambda entry: entry.slug)
+        return {entry.slug: [f"refresh failed: quarantined: {entry.reason}"] for entry in gone}
 
     def settle(
         self, baseline: Path, results: dict[str, ProviderPricingResult], failures: list[tuple[str, str]],
@@ -1781,11 +1883,16 @@ class _QuarantineRecheck:
         or settled yet) back into quarantined providers, as _apply_quarantine
         would have left them: committed files, no fresh result (only a stale
         recovery, which never renews it), and the quarantine as their one
-        failure. Returns the providers settled now."""
+        failure. A lifted provider named in SLUGS (its fresh data spiked once
+        its tests had passed) is lifted no longer: its lift is not recorded
+        yet, so its quarantine is still in force. Returns the providers
+        settled now."""
         lifted = {entry.slug for entry in self.lifted}
-        wanted = set(self.probation) if slugs is None else set(slugs)
+        wanted = set(self.probation) - lifted if slugs is None else set(slugs)
         settled = {slug: entry for slug, entry in self.probation.items()
-                   if slug in wanted and slug not in lifted and slug not in self.settled}
+                   if slug in wanted and slug not in self.settled}
+        self._unlift([entry for entry in self.lifted if entry.slug in settled],
+                     "its recorded tests passed, but its fresh data then spiked")
         quarantined: list[tuple[str, str]] = []
         for slug, entry in sorted(settled.items()):
             _restore_published_files(baseline, slug)
@@ -1815,7 +1922,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
     log.info("pricing.refresh.start providers=%d", len(PROVIDER_SLUGS))
     results, failures = _fetch_all_providers()
-    recheck = _QuarantineRecheck(_apply_quarantine(results, failures, recheck=not summary_only))
+    recheck = _QuarantineRecheck(_apply_quarantine(results, failures, recheck=not summary_only), baseline)
 
     unrecovered_failures = _apply_stale_fallbacks(
         results,
@@ -1879,13 +1986,14 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
         # prices, so the rest of the catalog still refreshes. The workflow's
         # spike gate still fails the run on any spike not held here.
         # A quarantined provider on probation comes out once the spikes have
-        # settled, unless its recorded tests pass (_QuarantineRecheck).
-        while hold := _spiking_results(baseline, results, held) or recheck.holds(results):
-            # A probation provider kept by its re-check, or spiking, ends as
-            # the quarantined provider it is: failed, as _apply_quarantine
-            # leaves one, never spike-held. A lifted one is quarantined no
-            # longer: a spike holds it like any other provider (settle skips
-            # it), or the next check would find the same spike forever.
+        # settled, unless its recorded tests pass (_QuarantineRecheck). Its
+        # lift is recorded last, when nothing else holds anything.
+        while hold := (_spiking_results(baseline, results, held) or recheck.holds(results)
+                       or recheck.record()):
+            # A probation provider kept by its re-check, spiking (lifted or
+            # not: no lift is recorded before the loop ends), or lifted no
+            # longer ends as the quarantined provider it is: failed, as
+            # _apply_quarantine leaves one, never spike-held.
             recheck.settle(baseline, results, failures, failed, committed_snapshot,
                            hold.keys() & recheck.probation.keys())
             spikes = {slug: reasons for slug, reasons in hold.items() if slug not in recheck.settled}
@@ -1984,8 +2092,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
             print(f"  {entry.slug}: lifted; its fresh data passes {', '.join(entry.tests[:3])}"
                   f"{', ...' if len(entry.tests) > 3 else ''}")
         for entry in recheck.kept:
-            why = ("its recorded tests passed, but the lift could not be recorded" if entry in recheck.unrecorded
-                   else "its recorded tests did not all run and pass on its fresh data")
+            why = recheck.why.get(entry.slug, "its recorded tests did not all run and pass on its fresh data")
             print(f"  {entry.slug}: kept until {entry.until.isoformat()}; {why}")
     if recheck.lifted:
         # Recorded by _QuarantineRecheck; main() discards the record if this

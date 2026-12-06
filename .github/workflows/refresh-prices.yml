@@ -623,34 +623,41 @@ jobs:
           #     still looked for (until 10 minutes after its dispatch
           #     returned) so that it can be cancelled by id;
           #   * no reproduction or rerun starts from minute 210, nor once the
-          #     round's poll budget is spent (ci_time_left).
-          # Every push, dispatch and rerun request is bounded to 130 seconds
-          # (timeout -k 10 120), the reproduction to 20.5 minutes. Worst case
-          # against the job's 360-minute timeout, with each of those taking
-          # its whole bound and each other GitHub call (gh api, run list,
-          # view and cancel, git fetch; about a second each) counted at 10
-          # seconds:
-          #   * the CI wait ends by minute 210 plus the polls between two
-          #     deadline checks and the longest thing started just before:
-          #     a reproduction, a rerun request, or the 10-minute search for
-          #     a run whose dispatch returned 130 seconds late (about minute
-          #     234);
+          #     round's poll budget is spent (ci_time_left);
+          #   * no publication attempt (the exact push, or an acceptance try)
+          #     starts from minute 295 (publish_time_left).
+          # Every GitHub call is bounded: a push, a dispatch or the rerun
+          # request to 130 seconds (timeout -k 10 120), every other one (gh
+          # api, run list, view and cancel, git fetch) to 30 seconds (timeout
+          # -k 5 25), and the reproduction to 20.5 minutes. A poll that fails
+          # or times out is asked again at the next one, so the deadline
+          # checks go on. Worst case against the job's 360-minute timeout,
+          # each call taking its whole bound:
+          #   * the CI wait ends by minute 210 plus the longest thing started
+          #     just before: a reproduction; a rerun request, then the polls
+          #     up to the next deadline check and the cancel; or the 10-minute
+          #     search for a run whose dispatch returned 130 seconds late, then
+          #     the same (by minute 231);
           #   * a failed run then goes to the 45-minute quarantine step;
-          #   * a passed one is published: the exact push (the status bridge
-          #     and up to 4 main pushes), then up to MAX_ACCEPT_TRIES
-          #     acceptance tries (a branch push and the same publication
-          #     each), a dispatch and the branch's deletion: 31 bounded
-          #     calls, about 113 minutes in all (about minute 326). Then the
-          #     accepted snapshot's CI wait stops, cancelling its run, by
-          #     minute 345.
-          # Later steps have the job's last 15 minutes. The arithmetic is
-          # test_the_publication_time_limits_fit_the_job_timeout's; a GitHub
-          # call that hangs past its allowance is left to the job's timeout.
+          #   * a passed one is published. One publication attempt (a fetch,
+          #     the red-main check, the branch push, the status bridge's 30
+          #     calls and up to 4 main pushes, each failed one followed by a
+          #     fetch) takes at most 31 minutes, and the last one starts
+          #     before minute 295. At most a fetch and three bounded calls
+          #     follow (the next round's branch push, a dispatch: the accepted
+          #     snapshot's or a recompute, and the branch's deletion), so
+          #     publication ends by minute 333, at least 10 minutes (the
+          #     accepted snapshot's search for its run) before that CI wait
+          #     stops by minute 345, cancelling its run within two of its
+          #     2-minute calls.
+          # Later steps keep the job's last 10 minutes. The arithmetic is
+          # test_the_publication_time_limits_fit_the_job_timeout's.
           case "${REFRESH_STARTED_AT:-}" in
             ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
           esac
           ROUND_START_DEADLINE=$(( REFRESH_STARTED_AT + 156 * 60 ))
           CI_WAIT_DEADLINE=$(( REFRESH_STARTED_AT + 210 * 60 ))
+          PUBLISH_DEADLINE=$(( REFRESH_STARTED_AT + 295 * 60 ))
           refresh_inputs=()
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
@@ -726,7 +733,7 @@ jobs:
           # moment after the merge, is not red; a listing that fails is refused.
           main_not_red() {
             local runs
-            if ! runs=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --commit "$1" \
+            if ! runs=$(timeout -k 5 25 gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --commit "$1" \
               --json status,conclusion,event \
               --jq '[.[] | select(.event == "push" or .event == "workflow_dispatch")]'); then
               echo "could not read the ci.yml runs of main ${1}"
@@ -744,6 +751,12 @@ jobs:
           # come, and the round has polls left after this one.
           ci_time_left() {
             [ "$(date +%s)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]
+          }
+
+          # Whether a publication attempt (the exact push, or an acceptance
+          # try) may still start: one takes at most 31 minutes.
+          publish_time_left() {
+            [ "$(date +%s)" -lt "${PUBLISH_DEADLINE}" ]
           }
 
           # Whether the failed tests of ci run $1 fail again offline on
@@ -819,7 +832,7 @@ jobs:
             ci_url="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${ci_run_id}"
             expected_status_url="${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/statuses/${SNAPSHOT_SHA}"
             for context in "lint" "test (1)" "test (2)" "test (3)" "CI"; do
-              status_json=$(gh api \
+              status_json=$(timeout -k 5 25 gh api \
                 --method POST \
                 "repos/${GITHUB_REPOSITORY}/statuses/${SNAPSHOT_SHA}" \
                 -f state=success \
@@ -843,7 +856,7 @@ jobs:
               # API error, or a present status with mismatched evidence.
               verified_status=""
               for status_read in $(seq 1 5); do
-                verified_status=$(gh api \
+                verified_status=$(timeout -k 5 25 gh api \
                   "repos/${GITHUB_REPOSITORY}/statuses/${SNAPSHOT_SHA}" \
                   --jq "map(select(.id == ${status_id}))[0] // empty")
                 if [ -n "${verified_status}" ]; then break; fi
@@ -884,8 +897,9 @@ jobs:
             # GitHub still enforces protection on every attempt; any other
             # rejection, or the last attempt's, withholds the snapshot.
             # Each push is bounded. One cut off by its timeout may still have
-            # landed, which the fetch after it shows; one that did not land
-            # stops the step.
+            # landed, which the fetch after it shows (the snapshot is then in
+            # main's history, even if another merge followed it); one that did
+            # not land stops the step.
             push_log=$(mktemp)
             for push_try in 1 2 3 4; do
               push_rc=0
@@ -895,8 +909,8 @@ jobs:
                 break
               fi
               cat "${push_log}" >&2
-              git fetch -q origin main
-              if [ "$(git rev-parse origin/main)" = "${SNAPSHOT_SHA}" ]; then
+              timeout -k 5 25 git fetch -q origin main
+              if git merge-base --is-ancestor "${SNAPSHOT_SHA}" origin/main; then
                 push_outcome=pushed
                 break
               fi
@@ -921,7 +935,7 @@ jobs:
           }
 
           for round in $(seq 1 "${MAX_ROUNDS}"); do
-            git fetch -q origin main
+            timeout -k 5 25 git fetch -q origin main
             main_sha=$(git rev-parse origin/main)
             if [ "${main_sha}" != "${PUBLISH_BASE}" ]; then
               if [ "${round}" -gt 1 ] && [ "$(date +%s)" -ge "${ROUND_START_DEADLINE}" ]; then
@@ -978,6 +992,8 @@ jobs:
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
             ci_rerun_attempt=""
+            # Until when a rerun whose request failed is looked for; empty once it shows up.
+            ci_rerun_unconfirmed_until=""
             ci_superseded=""
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
@@ -1008,25 +1024,32 @@ jobs:
                 ci_wait_limit="10 minutes of a failed dispatch, its run never listed"
                 break
               fi
+              # A read that fails or times out answers nothing: it is asked
+              # again at the next poll, and the deadline checks above go on.
               if [ -n "${ci_run_id}" ]; then
                 # Once the listing has found the run, poll that run by id. A
                 # second dispatch on the same branch and SHA could otherwise be
                 # read, and on timeout cancelled, in its place.
-                run_json=$(gh run view "${ci_run_id}" \
+                if ! run_json=$(timeout -k 5 25 gh run view "${ci_run_id}" \
                   --repo "${GITHUB_REPOSITORY}" \
-                  --json databaseId,headSha,status,conclusion,attempt)
-                if [ "$(jq -r .headSha <<<"${run_json}")" != "${SNAPSHOT_SHA}" ]; then
+                  --json databaseId,headSha,status,conclusion,attempt); then
+                  echo "::warning::could not read ci run ${ci_run_id}; asking again"
+                  run_json=""
+                elif [ "$(jq -r .headSha <<<"${run_json}")" != "${SNAPSHOT_SHA}" ]; then
                   echo "ci run ${ci_run_id} no longer reports ${SNAPSHOT_SHA}"
                   exit 1
                 fi
               else
-                run_json=$(gh run list \
+                if ! run_json=$(timeout -k 5 25 gh run list \
                   --repo "${GITHUB_REPOSITORY}" \
                   --workflow ci.yml \
                   --branch "${BRANCH}" \
                   --event workflow_dispatch \
                   --json databaseId,headSha,status,conclusion,attempt \
-                  --jq "map(select(.headSha == \"${SNAPSHOT_SHA}\"))[0] // empty")
+                  --jq "map(select(.headSha == \"${SNAPSHOT_SHA}\"))[0] // empty"); then
+                  echo "::warning::could not list the ci.yml runs of ${BRANCH}; asking again"
+                  run_json=""
+                fi
               fi
               if [ -n "${run_json}" ]; then
                 status=$(jq -r .status <<<"${run_json}")
@@ -1034,6 +1057,9 @@ jobs:
                 ci_run_id=$(jq -r .databaseId <<<"${run_json}")
                 attempt=$(jq -r '.attempt // 1' <<<"${run_json}")
                 echo "  ci run ${ci_run_id} attempt ${attempt}: status=${status} conclusion=${conclusion:-<pending>}"
+                if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -ge "${ci_rerun_attempt}" ]; then
+                  ci_rerun_unconfirmed_until=""
+                fi
                 # Every fourth poll (about a minute) of an unfinished run, ask
                 # whether main moved. If it did and the run's success would not
                 # cover the snapshot on the new main (accept_check), this run's
@@ -1042,7 +1068,7 @@ jobs:
                 # A failed fetch only skips this check: publication re-reads
                 # main after the run ends.
                 if [ "${status}" != "completed" ] && [ $(( poll % 4 )) -eq 0 ] && \
-                   git fetch -q origin main; then
+                   timeout -k 5 25 git fetch -q origin main; then
                   main_now=$(git rev-parse origin/main)
                   if [ "${main_now}" != "${PUBLISH_BASE}" ] && [ "${main_now}" != "${ci_kept_for}" ]; then
                     if accept_check "${main_now}"; then
@@ -1050,7 +1076,7 @@ jobs:
                       ci_kept_for="${main_now}"
                     else
                       echo "  main advanced to ${main_now} during snapshot CI; cancelling superseded ci run ${ci_run_id}"
-                      gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
+                      timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
                         echo "::warning::could not cancel superseded ci run ${ci_run_id}"
                       ci_superseded=1
                       break
@@ -1059,6 +1085,15 @@ jobs:
                 fi
                 if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -lt "${ci_rerun_attempt}" ]; then
                   # The rerun was requested; this is still the failed attempt.
+                  # A rerun whose request failed and that has not shown up 10
+                  # minutes after the request returned never will.
+                  if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then
+                    echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
+                    # Once more, in case it starts now.
+                    timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
+                      echo "::warning::could not cancel ci run ${ci_run_id}"
+                    exit 1
+                  fi
                   sleep 15
                   continue
                 fi
@@ -1084,11 +1119,14 @@ jobs:
                         else
                           echo "::warning title=Snapshot CI rerun::ci run ${ci_run_id} attempt ${attempt} failed; rerunning its failed jobs once"
                           if ! timeout -k 10 120 gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
-                            # A request that timed out may have started the rerun.
-                            echo "could not rerun the failed jobs of ci run ${ci_run_id}"
-                            gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
-                              echo "::warning::could not cancel ci run ${ci_run_id}"
-                            exit 1
+                            # The request may have reached GitHub before it
+                            # failed or timed out: its rerun is looked for all
+                            # the same, until 10 minutes after the request
+                            # returned, and waited for or cancelled like any
+                            # other. A cancel now could come before the rerun
+                            # starts and miss it.
+                            echo "::warning title=Snapshot CI rerun::the rerun request for ci run ${ci_run_id} failed or timed out; looking for its rerun in case it started"
+                            ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))
                           fi
                           ci_rerun_attempt=$((attempt + 1))
                           echo "ci_rerun=${ci_run_id}:${ci_rerun_attempt}" >> "$GITHUB_OUTPUT"
@@ -1118,7 +1156,7 @@ jobs:
               # organization's Actions queue after nothing can use its result.
               # Cancel the run polled above by id, never a fresh listing.
               if [ -n "${ci_run_id}" ]; then
-                gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
+                timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
                   echo "::warning::could not cancel ci run ${ci_run_id}"
               fi
               exit 1
@@ -1129,7 +1167,11 @@ jobs:
             # during CI, the snapshot is accepted onto the new main below
             # (rules 1-5) or the next round carries it (checking the carried
             # SHA from scratch) or recomputes from the new head.
-            git fetch -q origin main
+            if ! publish_time_left; then
+              queue_recompute "no time remains to publish the checked snapshot"
+              exit 0
+            fi
+            timeout -k 5 25 git fetch -q origin main
             main_sha=$(git rev-parse origin/main)
             if [ "${main_sha}" = "${PUBLISH_BASE}" ]; then
               publish_snapshot "Exact snapshot CI passed"
@@ -1148,7 +1190,11 @@ jobs:
             fi
 
             for accept_try in $(seq 1 "${MAX_ACCEPT_TRIES}"); do
-              git fetch -q origin main
+              if ! publish_time_left; then
+                queue_recompute "no time remains to accept the checked snapshot onto main"
+                exit 0
+              fi
+              timeout -k 5 25 git fetch -q origin main
               main_sha=$(git rev-parse origin/main)
               if ! accept_check "${main_sha}" || ! main_not_red "${main_sha}"; then
                 echo "  not accepting ci run ${ci_run_id} of ${TESTED_SHA} for main ${main_sha}"

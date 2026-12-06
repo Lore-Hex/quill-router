@@ -192,24 +192,34 @@ can still be found and cancelled. No reproduction or rerun starts from
 minute 210, or once the round's poll budget is spent; the failure then goes
 to the quarantine step as it is.
 
-Every push (branch, main, the branch's deletion), every dispatch (the
-snapshot's, the accepted snapshot's, a recompute) and the rerun request is
-bounded to 130 seconds (`timeout -k 10 120`). A dispatch that fails or times
-out may still have started its run, so its run is looked for all the same:
-waited for or cancelled like any other if it shows up, given up on 10
-minutes after the call returned if not. A main push cut off by its timeout
-may have landed; the fetch after it tells, and one that did not land stops
-the step. A rerun request that fails cancels its run, in case it started.
+Every GitHub call is bounded. A push (branch, main, the branch's deletion),
+a dispatch (the snapshot's, the accepted snapshot's, a recompute) or the
+rerun request gets 130 seconds (`timeout -k 10 120`); every other call (the
+status calls, a run listing, view or cancel, a fetch) gets 30 seconds
+(`timeout -k 5 25`). A poll that fails or times out is asked again at the
+next one, so the deadline checks go on and the run is still cancelled at the
+end. A dispatch that fails or times out may still have started its run, so
+its run is looked for all the same: waited for or cancelled like any other
+if it shows up, given up on 10 minutes after the call returned if not. The
+same holds for a rerun request that fails or times out: its rerun is looked
+for until 10 minutes after the request returned, and if none appears the
+step fails, cancelling the run once more in case the rerun starts late. A
+main push cut off by its timeout may have landed; the fetch after it tells
+(the snapshot is then in main's history, even if another merge followed it),
+and one that did not land stops the step.
 
-With each bounded call taking its whole bound and each other GitHub call
-counted at 10 seconds, the CI wait ends by about minute 234, and a passed
-snapshot's publication (up to 31 bounded calls over the exact push and five
-acceptance tries) by about minute 326. The accepted snapshot's own CI wait
-stops by minute 345, cancelling its run, so everything fits the job's
-360-minute timeout (`test_the_publication_time_limits_fit_the_job_timeout`
-does the arithmetic). A run that runs out of rounds queues a fresh
-recomputation and ends green without validating, which the stale alert
-counts as no publication.
+No publication attempt (the exact push, or an acceptance try) starts from
+minute 295; a fresh recomputation is queued instead. With every call taking
+its whole bound, the CI wait ends by minute 231, and a passed snapshot's
+publication by minute 333: an attempt takes at most 31 minutes, and at most
+a fetch and three bounded calls follow the last one. That leaves the
+accepted snapshot's own CI wait at least its 10-minute search for the run
+before it stops by minute 345, cancelling its run within two of its
+2-minute calls, so everything fits the job's 360-minute timeout
+(`test_the_publication_time_limits_fit_the_job_timeout` does the
+arithmetic from the enforced bounds). A run that runs out of rounds queues a
+fresh recomputation and ends green without validating, which the stale
+alert counts as no publication.
 
 ## Provider quarantine
 
@@ -313,29 +323,37 @@ instead of failing everything:
    The entry is lifted only if every one of the tests ran and passed. A skip
    (a test that needs a database the runner lacks) does not count. A lifted
    provider's fresh data goes through the snapshot's exact-SHA CI like any
-   other provider's, and a failure there quarantines it again. A lifted
-   provider whose fresh data then spikes (the snapshot changes as other
-   probation providers are put back) is spike-held like any other provider.
+   other provider's, and a failure there quarantines it again.
 
-   Providers on probation are re-checked together, on the snapshot with all
-   of their fresh data in. One provider's data could in principle make
-   another's tests pass or fail; that is not isolated here, because every
-   outcome is still safe. A wrongly kept provider is held as before and
-   re-checked next run. A wrongly lifted one has its fresh data go through
-   the snapshot's exact-SHA CI with everything else, and a failure there
-   quarantines it again.
+   An entry records every test its diagnosis saw fail, so providers
+   quarantined by the same failure share a list. With more than one provider
+   on probation, each one's tests therefore run with the other probation
+   providers put back at their committed state: a provider still broken
+   cannot keep a repaired one held. The lifted providers' tests then run once
+   more, all together, on the snapshot as it will be written (unless it is
+   exactly the snapshot each of them passed on); if they do not all pass, or
+   no time is left, none of them is lifted.
+
+   A lifted provider whose fresh data then spikes (the snapshot changes as
+   other probation providers are put back) is lifted no longer: it is held
+   exactly as in step 4, its lift is not recorded and the summary does not
+   list it as refreshed.
 
    Otherwise the provider is held exactly as in step 4, with the same summary
    and the same count toward the majority rule, and the entry stays. That
    covers tests that fail, skip, time out or cannot run, and a provider with
    no fresh data left: one a spike holds, or one whose manifest is rejected.
 
-   The lift takes effect for the rest of the run at once. It is recorded in
-   `TR_PRICE_QUARANTINE_LIFTED` as soon as the tests pass. A lift that cannot
-   be recorded keeps the provider held exactly as in step 4, since every later
+   A lift is recorded in `TR_PRICE_QUARANTINE_LIFTED` only once nothing is
+   left to change the snapshot: the spike holds and the other probation
+   providers have settled, and the lifted providers' tests have passed
+   together. Only then are its fresh data and its manifest notes kept. The
+   record is written to a temporary file that then replaces it, so a write
+   that fails at any point leaves the record as it was. A lift that cannot be
+   recorded keeps the provider held exactly as in step 4, since every later
    step still treats it as quarantined; with no record named at all, nothing
-   goes on probation. If `refresh.py` fails after the re-check, it removes the
-   record. The state saved for the next run drops the entry only when this
+   goes on probation. If `refresh.py` fails after the record is written, it
+   removes the record. The state saved for the next run drops the entry only when this
    run's snapshot was published, or there was nothing to publish. If the run
    fails later, the next refresh checks the entry again.
 

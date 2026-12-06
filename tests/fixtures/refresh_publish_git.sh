@@ -32,15 +32,41 @@ fi
 if [ "$1" = clean ] && [ -f "${scenario}" ] && [ "$(jq -r '.clean_noop // false' "${scenario}")" = true ]; then
   exit 0
 fi
+# A merge lands on main's head on the fixture's origin, as another pull
+# request's would, recorded in main-moved.
+merge_onto_main() {
+  local origin tree moved
+  origin=$("${REAL_GIT}" remote get-url origin)
+  tree=$("${REAL_GIT}" -C "${origin}" rev-parse 'main^{tree}')
+  moved=$(echo "Concurrent main update" | "${REAL_GIT}" -C "${origin}" commit-tree "${tree}" -p main)
+  "${REAL_GIT}" -C "${origin}" update-ref refs/heads/main "${moved}"
+  printf '%s' "${moved}" > "${TMPDIR}/main-moved"
+}
+# A main push that takes time (scenario `main_push_seconds`) moves the fake
+# clock (refresh_publish_date.sh) on, as a slow push would.
+for arg in "$@"; do
+  if [ "${arg}" = "HEAD:refs/heads/main" ] && [ -f "${scenario}" ]; then
+    seconds=$(jq -r '.main_push_seconds // 0' "${scenario}")
+    if [ "${seconds}" != 0 ]; then
+      offset=0
+      if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
+      printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+    fi
+  fi
+done
 # The first main push cut off by its timeout (scenario `main_push_cut_off`):
-# "landed" after it reached the remote, "lost" before. Either way it exits
-# 124, as timeout(1) reports a command it stopped.
+# "landed" after it reached the remote, "landed_then_merged" after it reached
+# the remote and another merge landed on top before the step's fetch, "lost"
+# before. Either way it exits 124, as timeout(1) reports a command it stopped.
 for arg in "$@"; do
   if [ "${arg}" = "HEAD:refs/heads/main" ] && [ -f "${scenario}" ] && [ ! -f "${TMPDIR}/main-push-cut-off" ]; then
     cut_off=$(jq -r '.main_push_cut_off // empty' "${scenario}")
     if [ -n "${cut_off}" ]; then
       : > "${TMPDIR}/main-push-cut-off"
-      if [ "${cut_off}" = landed ]; then "${REAL_GIT}" "$@"; fi
+      case "${cut_off}" in
+        landed) "${REAL_GIT}" "$@" ;;
+        landed_then_merged) "${REAL_GIT}" "$@"; merge_onto_main ;;
+      esac
       echo "simulated push timeout" >&2
       exit 124
     fi
@@ -74,11 +100,7 @@ for arg in "$@"; do
       echo $((seen + 1)) > "${seen_file}"
       if [ "$(jq -r '.protection_moves_main // false' "${scenario}")" = true ]; then
         # A merge lands on main just before the hook answers.
-        origin=$("${REAL_GIT}" remote get-url origin)
-        tree=$("${REAL_GIT}" -C "${origin}" rev-parse 'main^{tree}')
-        moved=$(echo "Concurrent main update" | "${REAL_GIT}" -C "${origin}" commit-tree "${tree}" -p main)
-        "${REAL_GIT}" -C "${origin}" update-ref refs/heads/main "${moved}"
-        printf '%s' "${moved}" > "${TMPDIR}/main-moved"
+        merge_onto_main
       fi
       message=$(jq -r '.protection_message // "Required status check \"CI\" is expected."' "${scenario}")
       {
