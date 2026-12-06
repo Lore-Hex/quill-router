@@ -68,7 +68,12 @@ The flow, per request, in this order:
    reads boots from): a strong refresh every 5 s of each entry used in the
    last minute, 15 s maximum age, a cold miss passes, and a Python 401, 402
    or 403 (or a pause 503) for a cached lookup hash evicts the key and its
-   workspace. No per-key publisher and no new signing key.
+   workspace. A 402 that names the key's own lifetime limit
+   (`key_limit_exceeded`, read from the body's first 4 KiB) evicts the key
+   alone: the cap check reads the key's rows strongly on every request, so
+   the refusal says nothing stale of the workspace, and a capped key retrying
+   at its cap would otherwise drop its workspace's other keys and credit
+   entry on every retry. No per-key publisher and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds
@@ -1929,7 +1934,9 @@ or not its body was read through (a 4xx unread is
 `would_admit_python_refused.<status>.unread`). A Python 401, 402 or 403 (by
 status alone), or a pause 503, evicts the lookup hash the request named,
 whether the cache held it or not (read leniently from a body the strict
-parse passed), and the key's workspace when the cache said which. Each
+parse passed), and the key's workspace when the cache said which; a 402
+whose body was read and says `key_limit_exceeded` evicts the lookup hash
+alone, as the decide path does (decision 2). Each
 `would_admit_python_refused` raises an alert line of kind
 `edge_would_admit_python_refused` (the service's `<3>` JSON line, label
 `fastpath_alert`; its alert policy is I1's or G12's). An INFO line per

@@ -325,6 +325,7 @@ func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.T
 	if every <= 0 {
 		every = time.Minute
 	}
+	// capPending takes time.Now, not clock, on purpose: its window is elapsed time on the monotonic clock.
 	dp := &decider{cfg: cfg, logf: logf, every: every, decides: newDecideCopy(cfg.Decides, 0, clock, logf),
 		slowAtEdge: SlowAtEdge, slowInAll: SlowInAll, total: newDecideTally(), period: newDecideTally(),
 		measure: true, lenient: lenientLookupHash, mixes: make(chan *pendingMix, mixQueue),
@@ -490,16 +491,6 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		return pass(PassBudgetSpent)
 	}
 	detached := context.WithoutCancel(r.Context())
-	call := e.startTicket(detached, d)
-	durable := false
-	if call != nil {
-		defer func() {
-			call.cancel()
-			if !durable {
-				dp.count(func(t *decideTally) { t.tickets["discarded"]++ })
-			}
-		}()
-	}
 	// The Spanner calls the 200 counts: the insert, its read-back, and a
 	// capped key's cap read or an enforcing windowed key's window read.
 	var rpcs int64
@@ -546,6 +537,19 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		if !v.Admit() {
 			return pass(v.Pass)
 		}
+	}
+	// The async ticket is asked for only now, once the key's checks have
+	// admitted: a request they pass is Python's, and its ticket would be
+	// discarded. It still runs beside the owner's admit and the insert.
+	call := e.startTicket(detached, d)
+	durable := false
+	if call != nil {
+		defer func() {
+			call.cancel()
+			if !durable {
+				dp.count(func(t *decideTally) { t.tickets["discarded"]++ })
+			}
+		}()
 	}
 	admitCtx, cancel := context.WithDeadline(detached, budget)
 	// The lease holds the reservation, as Python's _fastpath_admission asks
@@ -993,20 +997,36 @@ func codeName(c codes.Code) string {
 
 // evict drops what the cache holds of a key Python refused (401, 402 or
 // 403) or whose workspace it paused (its pause 503) on a request the decide
-// path passed: the lookup hash the request named and its workspace. A 503
-// is told a pause by its message, read from at most its first 4 KiB, which
-// are then given back to the body the proxy passes on.
+// path passed: the lookup hash the request named and its workspace. Python's
+// 402 for the key's own lifetime limit (capRefusal) drops the key alone
+// (EvictKey): the cap check reads the key's rows strongly on every request,
+// so that refusal says nothing stale of the workspace, and a capped key
+// retrying at its cap would otherwise drop its workspace's other keys and
+// credit entry on every retry. Every other 402, a credit refusal or one whose
+// type is not read, drops both. A 402 or a 503 is told apart by its type or
+// message (refusalHead), read from at most its first maxRefusalHead bytes,
+// which are then given back to the body the proxy passes on.
 func (dp *decider) evict(resp *http.Response, p decidePassed) {
+	keyAlone := false
 	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+	case http.StatusUnauthorized, http.StatusForbidden:
+	case http.StatusPaymentRequired:
+		refusal, read := refusalHead(resp)
+		keyAlone = read && refusal.kind == capRefusal
 	case http.StatusServiceUnavailable:
-		if !pauseAnswer(resp) {
+		if refusal, read := refusalHead(resp); !read || refusal.message != pauseMessage {
 			return
 		}
 	default:
 		return
 	}
 	dp.resolveBeforeEvict(p)
+	if keyAlone {
+		if p.lookupHash != "" {
+			dp.cfg.Cache.EvictKey(p.lookupHash)
+		}
+		return
+	}
 	if p.lookupHash != "" {
 		dp.cfg.Cache.Evict(p.lookupHash)
 	}
@@ -1015,21 +1035,27 @@ func (dp *decider) evict(resp *http.Response, p decidePassed) {
 	}
 }
 
-// pauseAnswer reads whether a 503 is Python's pause, giving back what it
-// read.
-func pauseAnswer(resp *http.Response) bool {
+// maxRefusalHead bounds what refusalHead reads of an answer's body.
+const maxRefusalHead = 4 << 10
+
+// refusalHead is the refusal an error answer names (errorOf), read from at
+// most its first maxRefusalHead bytes, which are given back to the body the
+// proxy passes on. read is false for a body it did not read: none, an
+// encoded one, or a read that failed. A refusal whose members come after the
+// bytes read does not parse, and names no type or message.
+func refusalHead(resp *http.Response) (refusal refusalOf, read bool) {
 	if resp.Body == nil || resp.Header.Get("Content-Encoding") != "" {
-		return false
+		return refusalOf{}, false
 	}
-	head, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+	head, err := io.ReadAll(io.LimitReader(resp.Body, maxRefusalHead))
 	resp.Body = struct {
 		io.Reader
 		io.Closer
 	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
 	if err != nil {
-		return false
+		return refusalOf{}, false
 	}
-	return errorOf(pyAnswer{status: resp.StatusCode, body: head}).message == pauseMessage
+	return errorOf(pyAnswer{status: resp.StatusCode, body: head}), true
 }
 
 // DecideCounts are the decide path's counts since the edge started: the

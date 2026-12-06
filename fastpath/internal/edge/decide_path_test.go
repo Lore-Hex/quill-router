@@ -789,39 +789,63 @@ func TestAnEnclaveThatHangsUpDoesNotCancelTheAdmitOrTheInsert(t *testing.T) {
 // TestAPassThatPythonRefusesEvictsTheKey (decision 2): a request the decide
 // path passed after it read the key (the owner busy) that Python answers
 // 401, 402, 403 or its pause 503 evicts the lookup hash and its workspace;
-// Python's other 503s and its 409 evict nothing; and the enclave gets
-// Python's bytes whole, the ones read to tell a pause apart included.
+// Python's 402 for the key's own lifetime limit (key_limit_exceeded) evicts
+// the key alone, its workspace's other keys and credit entry kept; a 402
+// whose type is not read (an encoded body, or one past the bytes read) is
+// taken for a credit refusal and evicts both; Python's other 503s and its
+// 409 evict nothing; and the enclave gets Python's bytes whole, the ones read
+// to tell a pause or a cap apart included.
 func TestAPassThatPythonRefusesEvictsTheKey(t *testing.T) {
 	pause := errorBody(503, "workspace_paused", pauseMessage)
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	// The same refusal with its type after more than the bytes read.
+	padded := append([]byte(`{"pad":"`+strings.Repeat("x", 5<<10)+`",`), errorBody(402, capRefusal, "x")[1:]...)
+	const none, all, key = "", "all", "key"
 	for _, tc := range []struct {
-		status int
-		body   []byte
-		evicts bool
+		name    string
+		status  int
+		body    []byte
+		headers []string
+		evicts  string
 	}{
-		{401, errorBody(401, "invalid_api_key", "Invalid API key"), true},
-		{402, errorBody(402, "payment_required", "x"), true},
-		{403, errorBody(403, "forbidden", "x"), true},
-		{503, pause, true},
-		{503, errorBody(503, "service_unavailable", unavailableMessage), false},
-		{409, errorBody(409, "conflict", "x"), false},
+		{"401", 401, errorBody(401, "invalid_api_key", "Invalid API key"), nil, all},
+		{"402", 402, errorBody(402, "payment_required", "x"), nil, all},
+		{"402 credit", 402, errorBody(402, creditRefusal, "Insufficient credits"), nil, all},
+		{"402 the key's cap", 402, capped, nil, key},
+		{"402 the key's cap, encoded", 402, capped, []string{"Content-Encoding", "identity"}, all},
+		{"402 the key's cap past the bytes read", 402, padded, nil, all},
+		{"403", 403, errorBody(403, "forbidden", "x"), nil, all},
+		{"503 pause", 503, pause, nil, all},
+		{"503", 503, errorBody(503, "service_unavailable", unavailableMessage), nil, none},
+		{"409", 409, errorBody(409, "conflict", "x"), nil, none},
 	} {
 		h, c := baseDecide(t)
 		h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
 			return frontdoor.Authorized{Status: frontdoor.Busy}
 		}
-		answer := answerWith(tc.status, tc.body)
+		answer := answerWith(tc.status, tc.body, tc.headers...)
 		h.python.respond.Store(&answer)
 		rec := h.send(t, c)
 		h.cache.mu.Lock()
-		evicted, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.workspaces)
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
 		h.cache.mu.Unlock()
 		if rec.Code != tc.status || !bytes.Equal(rec.Body.Bytes(), tc.body) {
-			t.Errorf("%d: the enclave got %d %s", tc.status, rec.Code, rec.Body.Bytes())
+			t.Errorf("%s: the enclave got %d %s", tc.name, rec.Code, rec.Body.Bytes())
 		}
-		want := tc.evicts && slices.Equal(evicted, []string{c.Facts.Key.LookupHash}) &&
-			slices.Equal(workspaces, []string{c.Facts.Key.WorkspaceID})
-		if tc.evicts != want || (!tc.evicts && len(evicted)+len(workspaces) != 0) {
-			t.Errorf("%d %s: evicted %v %v", tc.status, tc.body, evicted, workspaces)
+		var want bool
+		switch tc.evicts {
+		case all:
+			want = slices.Equal(evicted, []string{c.Facts.Key.LookupHash}) &&
+				slices.Equal(workspaces, []string{c.Facts.Key.WorkspaceID}) && len(keys) == 0
+		case key:
+			want = slices.Equal(keys, []string{c.Facts.Key.LookupHash}) && len(evicted)+len(workspaces) == 0
+		default:
+			want = len(evicted)+len(keys)+len(workspaces) == 0
+		}
+		if !want {
+			t.Errorf("%s: evicted %v with the workspace, %v alone, workspaces %v; want %q", tc.name, evicted, keys,
+				workspaces, tc.evicts)
 		}
 	}
 }

@@ -204,10 +204,12 @@ const (
 )
 
 // KeyCache is the key and workspace cache the shadow reads and evicts
-// (gwstate.Cache).
+// (gwstate.Cache): a key with its workspace (Evict), a key alone (EvictKey,
+// for Python's 402 of the key's own lifetime limit), or a workspace.
 type KeyCache interface {
 	Lookup(lookupHash string, now time.Time) gwstate.Read
 	Evict(lookupHash string)
+	EvictKey(lookupHash string)
 	EvictWorkspace(workspace string)
 }
 
@@ -1428,10 +1430,15 @@ func sortedCopy(s []string) []string {
 // 403 (by the status alone, its body read or not), or whose workspace it
 // paused (503, told by its message): the lookup hash the request named,
 // cached or not (read from the body leniently when the request did not
-// parse), and its workspace when the cache said which.
+// parse), and its workspace when the cache said which. A 402 whose body was
+// read and names the key's own lifetime limit (capRefusal) drops the key
+// alone, as the decide path's eviction does (decider.evict says why).
 func (sh *fullShadow) evict(d Decided, a pyAnswer, body []byte) {
+	keyAlone := false
 	switch {
-	case a.status == http.StatusUnauthorized, a.status == http.StatusPaymentRequired, a.status == http.StatusForbidden:
+	case a.status == http.StatusPaymentRequired:
+		keyAlone = a.why == "" && errorOf(a).kind == capRefusal
+	case a.status == http.StatusUnauthorized, a.status == http.StatusForbidden:
 	case a.status == http.StatusServiceUnavailable && a.why == "" && errorOf(a).message == pauseMessage:
 	default:
 		return
@@ -1439,6 +1446,14 @@ func (sh *fullShadow) evict(d Decided, a pyAnswer, body []byte) {
 	lookup := d.LookupHash
 	if lookup == "" {
 		lookup = lenientLookupHash(body)
+	}
+	if keyAlone {
+		if lookup != "" {
+			sh.cfg.Cache.EvictKey(lookup)
+			sh.evictions.Add(1)
+			sh.periodEvictions.Add(1)
+		}
+		return
 	}
 	if lookup != "" {
 		sh.cfg.Cache.Evict(lookup)
