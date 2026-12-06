@@ -147,23 +147,25 @@ func TestAHeldCallIsHedged(t *testing.T) {
 // the hedge carries the batch alone.
 func TestNothingBehindABatchIsSentBeforeItIsAcknowledged(t *testing.T) {
 	release := make(chan struct{})
+	releaseNow := sync.OnceFunc(func() { close(release) })
 	c := &calls{answer: func(n int, ctx context.Context) error {
 		switch n {
 		case 0:
 			return held(ctx)
 		case 1:
-			select {
-			case <-release:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
+			<-release
+			return nil
 		}
 		return nil
 	}}
 	// Hedged once at most (oneHedge), so a third call while the hedge is
 	// held is the record behind the batch, never the batch's second hedge.
+	// The hedge waits for the test alone, not its context, so even a runner
+	// slow past the deadline sees the batch end with the hedge's answer.
 	l := openFake(t, c, oneHedge)
+	// A test that stops part way ends the hedge, so l.Stop, a cleanup that
+	// runs after this one, does not wait on it for ever.
+	t.Cleanup(releaseNow)
 	first := l.Publish("la", []byte("la#1"), nil)
 	waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
 	second := l.Publish("la", []byte("la#2"), nil)
@@ -171,7 +173,7 @@ func TestNothingBehindABatchIsSentBeforeItIsAcknowledged(t *testing.T) {
 	if got := c.seen(); len(got) != 2 {
 		t.Fatalf("a record behind an unacknowledged batch was sent: %v", got)
 	}
-	close(release)
+	releaseNow()
 	for _, p := range []*Pending{first, second} {
 		if err := wait(t, p); err != nil {
 			t.Fatal(err)
