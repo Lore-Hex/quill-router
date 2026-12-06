@@ -25,7 +25,8 @@
 #     the region passes the rollout's gates and the group keeps the size the
 #     rollout's waits were budgeted for;
 #   - resume sets ONLY_SCALE_OUT after the region is promoted, recovered or
-#     cleaned up, or ON when the reconciler's balancer setting is `only`;
+#     cleaned up, in every balancer setting, `only` included, and sets an
+#     autoscaler it finds ON back to it (Lore-Hex/quill-cloud-proxy#1016);
 #   - detach deletes the autoscaler before the stockout workflow resizes the
 #     group and deletes VMs by name (tools/relieve-mig-stockout.py refuses a
 #     group that still has one). The next apply of this root creates it again.
@@ -38,10 +39,15 @@
 #
 # Terraform writes the mode only when it creates an autoscaler, and then it
 # writes ONLY_SCALE_OUT: a new or recreated autoscaler never starts in ON.
-# The tooling sets ON once the setting is `only`, so `only` must not be
-# allowed before the balancer's draining is raised from 0 (gateway_lb.tf):
-# with draining 0 the group deletes a VM without letting its connections
-# finish. The design note has the plan.
+# Nothing sets ON. Scale-in waits for the balancer's draining to be raised
+# from 0 (gateway_lb.tf): with draining 0 the group deletes a VM without
+# letting its connections finish. The design note has the plan.
+#
+# THE CEILING
+#
+# max_replicas is the most VMs any one group may have. Several things count
+# the VMs of a group or of the fleet; the design note (step 5, "The ceiling")
+# lists them with the limit each one sets. Before raising it, check that list.
 #
 # NEVER DURING A GATEWAY ROLLOUT
 #
@@ -76,10 +82,11 @@ resource "google_compute_region_autoscaler" "gateway" {
 
   autoscaling_policy {
     # Two is each group's fixed size before this file, so creating the
-    # autoscaler resizes nothing. Eight is the ceiling the design note sets
-    # for a c3-standard-4 group.
+    # autoscaler resizes nothing. Sixteen is the ceiling for a c3-standard-4
+    # group, so 64 VMs in the fleet. The design note (step 5, "The ceiling")
+    # has the reasons and what had to be true before it was raised from 8.
     min_replicas = 2
-    max_replicas = 8
+    max_replicas = 16
 
     # How long the autoscaler disregards a new VM's CPU: its boot and the
     # workload's start are not load.

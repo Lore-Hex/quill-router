@@ -902,7 +902,8 @@ pass drops it.
 What is built. One `google_compute_region_autoscaler` per entry of
 `local.gateway_groups` (`infra/gateway_lb.tf`), so the four groups
 (us-central1, us-east4, europe-west4, us-west1), each named after its group
-and targeting the group's manager. The policy: 2 to 8 VMs, 60% CPU, a 480 s
+and targeting the group's manager. The policy: 2 to 16 VMs (8 until the
+change that raised it; "The ceiling", below), 60% CPU, a 480 s
 initialization period, created in scale-out only, and at most one VM removed
 in any 10 minutes, which does nothing until the mode is on. The CPU target is
 below the backends' balancing limit (80%), so a region grows before the
@@ -913,8 +914,9 @@ balancer overflows to other regions meanwhile.
 
 **Who owns the mode.** The tooling, since step 3
 (`tools/gcp-mig-autoscaler.sh` in the gateway repository): it suspends an
-autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT`, or to `ON`
-when the setting is `only`. Terraform ignores `autoscaling_policy[0].mode`
+autoscaler (`OFF`) for a roll and resumes it to `ONLY_SCALE_OUT` in every
+setting, `only` included, and sets an autoscaler it finds `ON` back to that
+(Lore-Hex/quill-cloud-proxy#1016). Terraform ignores `autoscaling_policy[0].mode`
 and nothing else. It writes the mode only when it creates an autoscaler, and
 then it writes `ONLY_SCALE_OUT`: no autoscaler Terraform creates starts in
 `ON`.
@@ -1005,12 +1007,62 @@ operator's plan, like the rest of it (step 1).
 
 **Still open after the merge:**
 
-- **Draining, before `ON`.** The tooling sets `ON` once the setting is
-  `only`, and scale-in is the first deletion with no drain before it. So
-  lifting the refusal of `only` (step 4) also waits for draining, below.
+- **Draining, before `ON`.** Scale-in is the first deletion with no drain
+  before it, so nothing sets `ON` until draining is done, below. `only` was
+  allowed without it (Lore-Hex/quill-cloud-proxy#1016), because the tooling
+  keeps `ONLY_SCALE_OUT` in every setting.
 - **A group stays grown.** In scale-out only, nothing shrinks a group: not
   the autoscaler, and not the deploy script, which never resizes an
   autoscaled group. A group that grows keeps its size until scale-in.
+
+### The ceiling
+
+`max_replicas` was 8 when the autoscalers were built; this note gave no
+reason for the number. It is 16 now, so 64 VMs in the fleet. The change that
+raised it read everything in both repositories that counts a group's or the
+fleet's VMs; this is the list, with the limit each sets on the ceiling.
+Measured on 2026-12-06, with two VMs a group, unless it says otherwise.
+
+| What counts the VMs | Where | The ceiling it allows |
+| --- | --- | --- |
+| The DNS reconciler's pass | quill-cloud-proxy `tools/reconcile-enclave-dns.py`; Cloud Run job `enclave-dns-reconciler`: 1 vCPU, 512 MiB, killed at 180 s | Each attested VM gets 13 attestation probes a pass, one after another (canonical, regional, two NYTE, four confidential, five trusted names), 12 VMs at a time (`max_workers=12`). A pass takes 77 s (median) to 130 s for eight VMs; estimated from its phases, about 55 s fixed and 32 s for each further 12 VMs. So about 24 VMs in the fleet before a pass with a slow DNS read passes 180 s, and about 12 if a pass must reach the canonical names by 120 s, the membership deadline of Lore-Hex/quill-cloud-proxy#1019. **So the old ceiling of 8 a group was already past it.** |
+| Confidential Space attestations | Google's Confidential Computing API: `CreateChallenge` and `VerifyConfidentialSpace`, 300 a minute per region each | A probe, a client's attestation, a receipt key's re-mint and a workload token each cost one of both, in the VM's region. Median 15 a minute a region; during a rollout the serving regions reach 40 to 56 (ten-minute average) and up to 79 in a minute: about 20 to 40 a VM. A serving group of 16 would need 320 to 640. **Must be raised first.** |
+| Cloud DNS record set | `resourceRecordsPerRrset`, 100 | The policy names, the canonical names with the setting `off`, and #1019's membership record list every attested VM of the serving regions: 25 a group. |
+| Receipt-key collector | `RECEIPT_KEY_MAX_TARGETS = 128`, `src/trusted_router/services/receipt_key_collector.py` | Under `only` it reads the per-region names, which list every group plus the replacements of the two regions the secondary wave rolls together, plus the balancer: 6 x ceiling + 1, so 21 a group. Past 128 it reads none of the rest and still reports the run complete; quill-router#3214 makes that fail the run, and reads #1019's membership record instead (4 x ceiling). |
+| C3 vCPU quota | `C3_CPUS`, 300 a region | A rolling group has at most one replacement for each VM, whatever its surge: 2 x ceiling x 4 vCPU, so 37 a group. |
+| Rollout per-VM gate | quill-cloud-proxy `tools/verify-region-before-dns.sh`, 720 s an attempt | VMs one at a time, about 12 s each (27 to 30 s for two): about 55 a group. |
+| Secondary forward deadline | quill-cloud-proxy `tools/roll-secondary-region.sh`, 55 minutes | The wave took 42 to 51 minutes; the gate adds about 3 minutes at 16. Tight, not a hard limit. |
+| Stable wait | 40 minutes; surge zones x ceil(size / 2) in `tools/deploy-gcp-mig.sh` | Two readiness holds a zone at any size, if the zone has TDX capacity for half the group at once. us-central1 has had one such zone; a stockout stalls the roll into recovery. |
+| DNS answer size | 512 bytes without EDNS | 28 addresses. The policy names pass it at the old ceiling (32); 64 is about 1,070 bytes, inside the usual EDNS size of 1,232. A client with neither EDNS nor DNS over TCP fails on those names. Not the canonical names under `only`. |
+| Per-VM limits | the gateway's failed sign-in buckets (10 a minute per source, per VM), its 45 s negative key cache; Cloud Armor's 12,000 a minute per VM address on `/internal/*` | Not a ceiling. The fleet's allowance grows with it: 64 VMs take up to 640 failed sign-ins a minute from one caller through the balancer. |
+| Control-plane load | about 3 timer calls a minute per VM (the video claim poll, growth reports) and a boot registration | Not a ceiling at 64. |
+| TLS certificates | one certificate per name, shared through the sealed cache; each VM renews on its own timer, with no lock between VMs | Not a ceiling. Duplicate issuances grow with the fleet, against the CA's 5 a week per set of names. A follow-up. |
+| Route 53 copy | 400 values a record set; 1,000 elements and 32,000 characters a change | Not a ceiling below Cloud DNS's 100. |
+| Cost | c3-standard-4 Confidential VMs, about $0.20 an hour each at list price before the Confidential VM charge | Scale-out only keeps a grown group grown until scale-in or an operator. 64 VMs are eight times today's fleet. |
+
+Why 16. It doubles the fleet's ceiling and stays well inside every hard
+limit: 64 of Cloud DNS's 100, 97 of the collector's 128 (64 under #3214),
+128 of 300 C3 vCPUs. At 20 the collector has 7 to spare and Cloud DNS 20;
+at 22 the collector overflows. `tests/test_gateway_autoscalers_terraform.py`
+fails a ceiling past either of those two. The same 16 for every region:
+each limit above is the same in all four, and the balancer spills a full
+region's new connections to the next.
+
+**Before the change that raised it is merged** (a merge applies it):
+
+1. The two attestation quotas raised in all four regions, to at least 1,200
+   a minute each, about twice what 16 serving VMs need at a rollout's peak.
+2. The reconciler's pass fits a 64-VM fleet in its budget, the 120 s of
+   #1019 included: probe pools sized with the fleet, and the job given the
+   CPU and memory for them (about 0.08 vCPU and 30 MiB per concurrent probe,
+   from the job's own utilization), or fewer probes a VM. After the quota,
+   not before: a faster pass sends attestations faster, and today the
+   12-worker pool is what keeps a large fleet under 300 a minute.
+3. No gateway rollout running (the apply's guard refuses one).
+
+After it: watch the first group that grows past 8, the reconciler's pass
+time, the attestations a minute in that region, and the collector's target
+count.
 
 ### Draining
 
@@ -1079,10 +1131,11 @@ computed when its roll begins. Nothing enforces that.
   in-place update, applied in 63 s, and read back disabled, and the next plan
   was empty. Turning connection logs on again, for an incident or a
   measurement, is a reviewed change to that file with the window it is for.
-- The autoscalers can grow each group from 2 VMs to 8, so the fleet from 8
-  to 32, and in scale-out only a grown group keeps its size (step 5). Each
-  region's quota for the machine type has to cover its ceiling, or a
-  scale-out stops at the quota.
+- The autoscalers can grow each group from 2 VMs to 16, so the fleet from 8
+  to 64, and in scale-out only a grown group keeps its size (step 5). Each
+  region's quota for the machine type has to cover its ceiling and a
+  rollout's replacements (twice the ceiling), or a scale-out or a roll stops
+  at the quota; so do its attestation quotas ("The ceiling").
 - The idle timeout is one hour. The gateway closes idle connections first
   (60 s), and sends a keep-alive every 15 s on a stream.
 - A gateway that has attested once but is otherwise broken stays in the
