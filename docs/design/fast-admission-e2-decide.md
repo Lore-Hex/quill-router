@@ -17,10 +17,14 @@ authorization row payload that Python settles from.
 
 Line citations are against `origin/main` at `bc5a19c16`.
 
-Status (G11): the decide pipeline, its full-response shadow
-(`-edge-decide-shadow`) and the decide path that admits, inserts and
-answers (`-edge-decide`) are built and dark: both flags default off, and
-the decide table is empty, so nothing answers.
+Status (G11): live. The decide path (`-edge-decide`) and its
+full-response shadow (`-edge-decide-shadow`) are on on both fast-path
+nodes, the control load balancer sends the enclaves' authorizes through the
+edge, Python's pilot set is in all mode since 2026-11-09, and the wildcard
+decide row is on for every GCP region since 2026-11-15
+(`fast-admission-widening.md` §8.2), so the edge answers the cohort for every
+workspace the switch enables. Settle, heartbeat, disposition, the reaper and
+every refusal are still Python's.
 
 ## 1. What Go answers
 
@@ -79,8 +83,10 @@ The flow, per request, in this order:
    share the cache) both evict by that one reading. Nothing is read ahead:
    the answer passes to the enclave as it comes, and the eviction comes
    when its body ends (with a declared length, in the read that brings its
-   last bytes, before they are passed on); a body declaring more than 4 KiB
-   is not read at all. No per-key publisher and no new signing key.
+   last bytes, before they are passed on), fails or is closed; a body
+   declaring more than 4 KiB is not read at all, and one with no declared
+   length is settled as not read in the read that takes it past 4 KiB. No
+   per-key publisher and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds

@@ -22,7 +22,16 @@ the global HTTPS load balancer and the Lightning funding site
 (`cloud_armor.tf`), and the GCP gateway fleet's load balancer
 (`gateway_lb.tf`: an address, a TCP listener and proxy, a backend service over
 the four gateway groups, its health check and the firewall rule for the
-gateways' liveness port). That balancer is dark: no DNS name points at it; see
+gateways' liveness port). That balancer is live: since 2026-12-06 the setting
+of quill-cloud-proxy's DNS reconciler is `only`, so the canonical API name and
+the names derived from it (its mirror, the plain NYTE name and the backup
+domains' copies) resolve to the balancer alone. The per-region names and the
+policy names (the confidential and trusted names) keep the attested
+instances' own addresses in every setting. The setting is the reconciler's,
+not this root's: `off` puts the instance addresses back within about three
+minutes while two or more instances attest, and below that floor needs a
+hand publish (`docs/runbooks/gateway-balancer.md` in
+Lore-Hex/quill-cloud-proxy, "The way back"); see
 `docs/design/gateway-load-balancer.md`. Terraform creates the backend service
 with the four groups and then ignores its backend set: which groups are
 backends, and each one's capacity, are the gateway rollout's and the

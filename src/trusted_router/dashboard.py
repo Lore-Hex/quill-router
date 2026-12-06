@@ -3017,14 +3017,23 @@ def _comparison_model_name(model: Model) -> str:
     return f"{publisher} {name}"
 
 
-def _comparison_subject_name(model: Model) -> str:
-    """The name a comparison summary sentence opens with.
+def _snippet_name(name: str) -> str:
+    """A catalog name as a search snippet quotes it.
 
     Runs of whitespace (double spaces, tabs, non-breaking spaces) and spaces
-    at either end collapse the way the search snippet collapses its text, so
-    the snippet finds the name in the summary exactly.
+    at either end collapse the way the snippet collapses its text. The snippet
+    keeps one space where a run was, so a name published with a trailing
+    space ("UI-TARS 7B ") and formatted before ".", "," or ":" would read
+    "UI-TARS 7B ." unless the name is collapsed before formatting.
     """
-    return " ".join(_comparison_model_name(model).split())
+    return " ".join(name.split())
+
+
+def _comparison_subject_name(model: Model) -> str:
+    """The name a comparison summary sentence opens with, collapsed as
+    `_snippet_name` does, so the snippet finds the name in the summary exactly.
+    """
+    return _snippet_name(_comparison_model_name(model))
 
 
 def _comparison_heading_names(left: Model, right: Model) -> tuple[str, str]:
@@ -3068,7 +3077,7 @@ def _comparison_description_tails(comparison: Mapping[str, object], *, featured:
 
 def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[str, object]) -> str:
     pair = (left.id, right.id)
-    first, second = _comparison_heading_names(left, right)
+    first, second = (_snippet_name(name) for name in _comparison_heading_names(left, right))
     # Name only what the table compares: a price row needs a price for both
     # models, and speed needs both timed.
     shown = (
@@ -5275,9 +5284,12 @@ def _provider_description(name: str, pricing_example: Mapping[str, object] | Non
     The BytePlus snippet quotes a live row, so an hourly price refresh changes
     its length; it must never leave the 120 to 160 character range.
     """
+    name = _snippet_name(name)
     if pricing_example:
         model, prompt, completion = (
-            pricing_example["name"], pricing_example["prompt_price"], pricing_example["completion_price"],
+            _snippet_name(str(pricing_example["name"])),
+            pricing_example["prompt_price"],
+            pricing_example["completion_price"],
         )
         return fit_seo_description(
             (
@@ -5307,6 +5319,8 @@ def _provider_description(name: str, pricing_example: Mapping[str, object] | Non
 
 
 def _provider_performance_description(name: str) -> str:
+    name = _snippet_name(name)
+
     def ladder(subject: str) -> tuple[str, ...]:
         review = "Review measured TTFT, effective throughput"
         return (
@@ -5471,6 +5485,8 @@ def public_model_detail_html(settings: Settings, model_id: str) -> str | None:
 
 
 def _model_detail_description(name: str) -> str:
+    name = _snippet_name(name)
+
     # Longer names drop list items, at most 40 characters at a time, so the
     # snippet stays a whole sentence in range instead of ending in "...". A name
     # too long for any of them is left out whole, never cut.
@@ -5504,7 +5520,7 @@ def _launch_offer_title_description(offer: LaunchOfferFacts) -> tuple[str, str]:
     Only called while the offer gate is on; every number comes from the live
     route, and the lowest-price claim only appears when it is computed true.
     """
-    name, provider_name = offer.model_name, offer.provider_name
+    name, provider_name = _snippet_name(offer.model_name), _snippet_name(offer.provider_name)
     # A long name drops the lowest-price claim before anything is cut.
     claims = (f", the lowest {name} price on TrustedRouter", "") if offer.lowest else ("",)
     phrasings = [
@@ -7174,7 +7190,7 @@ _RERANK_API_DESCRIPTION_TAILS = ("Rerank is not yet on AWS or Azure.", "See the 
 
 
 def _model_section_description(model: Model, section: str) -> str:
-    name = _seo_model_name(model)
+    name = _snippet_name(_seo_model_name(model))
     label = MODEL_SEO_SECTION_LABELS[section].lower()
     ladder = _model_section_phrasings(model, section, name, f"every {name} route")
     if ladder is None:

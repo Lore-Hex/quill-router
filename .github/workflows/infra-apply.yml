@@ -125,18 +125,47 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
-          if [[ "$WEBFONTS_ONLY" == true ]]; then
-            terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
+          # The guards every plan passes before it is applied. Call it only as
+          # a plain command: bash ignores set -e inside a function called as a
+          # condition, so a guard's refusal would no longer stop the apply.
+          guard_plan() {
+            terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py
+            if [[ "$WEBFONTS_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_webfont_plan.py
+            fi
+            if [[ "$NYTE_404_ONLY" == true ]]; then
+              terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
+            fi
+            # No autoscaler change while a GCP gateway rollout runs
+            # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
+            # of the deploy journal is as close to the apply as it can be.
+            terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)
+          }
+          # The apply's status and tee's, each on its own: the pipeline's
+          # status alone cannot tell a failed apply from a failed tee, and a
+          # failed tee leaves the log short, perhaps of the very error that
+          # rules a retry out.
+          codes=(0 0)
+          guard_plan
+          terraform -chdir=src/infra apply tfplan 2>&1 | tee "$RUNNER_TEMP/terraform-apply.log" || codes=("${PIPESTATUS[@]}")
+          if (( codes[1] != 0 )); then
+            echo "The apply's output was not kept whole (tee exited ${codes[1]}, the apply ${codes[0]}): no retry." >&2
+            exit 1
           fi
-          if [[ "$NYTE_404_ONLY" == true ]]; then
-            terraform -chdir=src/infra show -json tfplan | python3 src/infra/tools/check_nyte_404_plan.py
+          if (( codes[0] != 0 )); then
+            # An alert policy over a log-based metric created in the same
+            # apply is refused with a 404 until the metric reaches Cloud
+            # Monitoring, up to ten minutes later (the apply of #3203). On
+            # that failure alone: wait, plan again (a saved plan is stale once
+            # part of it is applied), guard the new plan and apply it, once.
+            # Any other failure fails the job here, as it always did
+            # (infra/tools/check_metric_propagation_failure.py).
+            python3 src/infra/tools/check_metric_propagation_failure.py < "$RUNNER_TEMP/terraform-apply.log"
+            sleep 600
+            terraform -chdir=src/infra plan -out=tfplan
+            guard_plan
+            terraform -chdir=src/infra apply tfplan
           fi
-          # No autoscaler change while a GCP gateway rollout runs
-          # (docs/design/gateway-load-balancer.md, step 5). Last, so the read
-          # of the deploy journal is as close to the apply as it can be.
-          terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)
-          terraform -chdir=src/infra apply tfplan
 
   release-coordinator:
     if: ${{ github.repository == 'Lore-Hex/quill-router' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation != 'terraform' }}

@@ -260,11 +260,18 @@ def test_the_workflow_runs_the_guard_on_the_saved_plan_before_apply() -> None:
     check = "terraform -chdir=src/infra show -json tfplan | (cd src && python3 -m scripts.deploy.check_gateway_autoscaler_plan)"
     assert command.count(check) == 1
     lines = [line.strip() for line in command.splitlines()]
-    # Unconditional, after the deletion guard, and the last thing before the apply.
-    assert lines.index(check) == lines.index("terraform -chdir=src/infra apply tfplan") - 1
-    assert lines.index(check) > lines.index(
+    # Unconditional, after the deletion guard, and the last thing before every
+    # apply: the last line of the guards' function, which runs right before
+    # each apply (the first, and the one retry after a new metric's 404; run
+    # as tests/test_infra_apply_metric_retry.py does).
+    guards = lines[lines.index("guard_plan() {") + 1 : lines.index("}")]
+    assert guards[-1] == check
+    assert guards.index(check) > guards.index(
         "terraform -chdir=src/infra show -json tfplan | python3 src/scripts/deploy/check_terraform_plan.py"
     )
+    applies = [number for number, line in enumerate(lines) if "src/infra apply tfplan" in line]
+    assert len(applies) == 2
+    assert all(lines[number - 1] == "guard_plan" for number in applies)
     before = lines[: lines.index(check)]
     assert sum(line.startswith("if ") for line in before) == before.count("fi")
     # The job's own token, read only; not a secret written into the workflow.

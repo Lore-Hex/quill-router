@@ -1195,10 +1195,202 @@ func TestAnAnswersTrailersPassAsPythonSentThem(t *testing.T) {
 	}
 }
 
+// TestAChunkedRefusalPastTheBoundIsSettledAtOnce: a chunked 402 is known
+// not to be read as soon as maxRefusalHead+1 of its bytes have passed, as
+// one declaring more is at once: the decide path evicts the key with its
+// workspace before the enclave has those bytes, while Python has yet to send
+// the rest, and nothing more is evicted when the body ends.
+func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
+	body := capBodyOf(t, 2*maxRefusalHead)
+	var told []evictScope
+	resp := &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{},
+		Body: io.NopCloser(bytes.NewReader(body))}
+	s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+	if _, err := io.ReadFull(resp.Body, make([]byte, maxRefusalHead)); err != nil || len(told) != 0 ||
+		s.result() != evictNone {
+		t.Errorf("at the bound: %v, scope %d, told %v; want nothing known yet", err, s.result(), told)
+	}
+	if _, err := io.ReadFull(resp.Body, make([]byte, 1)); err != nil || !slices.Equal(told, []evictScope{evictAll}) ||
+		s.result() != evictAll {
+		t.Errorf("a byte past the bound: %v, scope %d, told %v; want the key and its workspace, at once",
+			err, s.result(), told)
+	}
+	if _, err := io.ReadAll(resp.Body); err != nil || len(told) != 1 {
+		t.Errorf("to its end: %v, told %v", err, told)
+	}
+
+	h, c := baseDecide(t)
+	h.admitter.authorize = func(context.Context, frontdoor.AuthorizeOf) frontdoor.Authorized {
+		return frontdoor.Authorized{Status: frontdoor.Busy}
+	}
+	release := make(chan struct{})
+	var once sync.Once
+	let := func() { once.Do(func() { close(release) }) }
+	past := maxRefusalHead + 1
+	respond := func(w http.ResponseWriter) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(402)
+		w.(http.Flusher).Flush()
+		_, _ = w.Write(body[:past])
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = w.Write(body[past:])
+	}
+	h.python.respond.Store(&respond)
+	server := httptest.NewServer(h.edge)
+	// Deferred after the close, so on any early return Python is let go
+	// first and the close does not wait on a handler held at release.
+	defer server.Close()
+	defer let()
+	req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header = c.header()
+	type part struct {
+		b   []byte
+		err error
+	}
+	first, rest := make(chan part, 1), make(chan part, 1)
+	go func() {
+		r, err := server.Client().Do(req)
+		if err != nil {
+			first <- part{err: err}
+			rest <- part{err: err}
+			return
+		}
+		defer func() { _ = r.Body.Close() }()
+		b := make([]byte, past)
+		_, err = io.ReadFull(r.Body, b)
+		first <- part{b: b, err: err}
+		b, err = io.ReadAll(r.Body)
+		rest <- part{b: b, err: err}
+	}()
+	select {
+	case p := <-first:
+		h.cache.mu.Lock()
+		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+			slices.Clone(h.cache.workspaces)
+		h.cache.mu.Unlock()
+		if p.err != nil || !bytes.Equal(p.b, body[:past]) {
+			t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
+		}
+		evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
+	case <-time.After(10 * time.Second):
+		t.Error("the enclave did not have the first bytes before Python finished")
+	}
+	let()
+	if p := <-rest; p.err != nil || !bytes.Equal(p.b, body[past:]) {
+		t.Errorf("the rest of the answer came as %d bytes, %v; want %d bytes", len(p.b), p.err, len(body)-past)
+	}
+	// The server's close waits for the handler, so the decide path's
+	// hand-off (it adds to mixPending) happens before the waits below.
+	server.Close()
+	h.edge.decider.refunds.Wait()
+	h.edge.decider.mixPending.Wait()
+	h.cache.mu.Lock()
+	evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
+		slices.Clone(h.cache.workspaces)
+	h.cache.mu.Unlock()
+	evictedAs(t, "a chunked 402 past the bound, after its end", "all", c, evicted, keys, workspaces)
+}
+
+// closingBody gives its bytes, then holds a read until it is closed: that
+// read then answers io.EOF, as a body whose close cuts a read short might,
+// and Close returns only once the read it cut short has returned to its
+// caller (returned).
+type closingBody struct {
+	r        io.Reader
+	closed   chan struct{}
+	returned chan struct{}
+}
+
+func (b *closingBody) Read(p []byte) (int, error) {
+	if n, _ := b.r.Read(p); n > 0 {
+		return n, nil
+	}
+	<-b.closed
+	return 0, io.EOF
+}
+
+func (b *closingBody) Close() error {
+	close(b.closed)
+	<-b.returned
+	return nil
+}
+
+// TestAScopeClosedDuringAReadIsNotReadWhole: a chunked 402 whose bytes so
+// far are a whole cap refusal, closed while a read of what follows is held:
+// the close ends the scope first, as not read (the key and its workspace),
+// so the io.EOF the cut-short read then answers cannot make the body whole
+// and the key alone. The read and the close run on two goroutines.
+func TestAScopeClosedDuringAReadIsNotReadWhole(t *testing.T) {
+	capped := errorBody(402, capRefusal, "API key spend limit exceeded")
+	body := &closingBody{r: bytes.NewReader(capped), closed: make(chan struct{}), returned: make(chan struct{})}
+	resp := &http.Response{StatusCode: 402, ContentLength: -1, Header: http.Header{}, Body: body}
+	var mu sync.Mutex
+	var told []evictScope
+	s := readAnswerScope(resp, func(scope evictScope) {
+		mu.Lock()
+		defer mu.Unlock()
+		told = append(told, scope)
+	})
+	if n, err := resp.Body.Read(make([]byte, 2*len(capped))); n != len(capped) || err != nil {
+		t.Fatalf("the refusal's bytes: %d, %v", n, err)
+	}
+	read := make(chan error, 1)
+	go func() {
+		defer close(body.returned)
+		_, err := resp.Body.Read(make([]byte, 16))
+		read <- err
+	}()
+	if err := resp.Body.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-read; err != io.EOF {
+		t.Errorf("the cut-short read answered %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if s.result() != evictAll || !slices.Equal(told, []evictScope{evictAll}) {
+		t.Errorf("scope %d, told %v; want the key and its workspace, once", s.result(), told)
+	}
+}
+
+// TestARefusalThatFailsAfterItsBytesIsNotReadWhole: a chunked 402 whose
+// bytes are a whole cap refusal, and a chunked 503 whose bytes are Python's
+// pause, each failing where it should end: a body that failed is not read,
+// however whole its bytes look, so the 402 evicts the key with its
+// workspace and the 503 nothing.
+func TestARefusalThatFailsAfterItsBytesIsNotReadWhole(t *testing.T) {
+	cut := errors.New("the answer was cut short")
+	for _, tc := range []struct {
+		status int
+		body   []byte
+		want   evictScope
+	}{
+		{402, errorBody(402, capRefusal, "API key spend limit exceeded"), evictAll},
+		{503, errorBody(503, "workspace_paused", pauseMessage), evictNone},
+	} {
+		resp := &http.Response{StatusCode: tc.status, ContentLength: -1, Header: http.Header{},
+			Body: &cutBody{ReadCloser: io.NopCloser(bytes.NewReader(tc.body)), left: len(tc.body), err: cut}}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if got, err := io.ReadAll(resp.Body); !errors.Is(err, cut) || !bytes.Equal(got, tc.body) {
+			t.Errorf("%d failing after its bytes: the body passed on gave %q, %v; want its bytes, then the failure",
+				tc.status, got, err)
+		}
+		if s.result() != tc.want || !slices.Equal(told, []evictScope{tc.want}) {
+			t.Errorf("%d failing after its bytes: scope %d, told %v; want %d, once", tc.status, s.result(), told, tc.want)
+		}
+	}
+}
+
 // TestAnAnswerScopeReadsOnlyWhatItMust: a status that says what is stale
 // alone (401, 403, 409, 200), and a 402 or a 503 whose body is not to be read
-// (encoded, or declaring more than maxRefusalHead bytes), is known at once,
-// its body left as it is; any other 402 or 503 is watched as it passes, and
+// (encoded, declaring more than maxRefusalHead bytes, or absent: nil or
+// http.NoBody), is known at once, its body left as it is; any other 402 or
+// 503 is watched as it passes, and
 // known when its body ends: with a declared length, in the read that brings
 // its last bytes, before they are passed on; closed before its end, as not
 // read. The edge reads an answer for the decide shadow alone only while the
@@ -1234,6 +1426,24 @@ func TestAnAnswerScopeReadsOnlyWhatItMust(t *testing.T) {
 			(len(told) == 1) == tc.watched {
 			t.Errorf("%d of %d bytes, encoding %q: watched %v, scope %d, told %v; want watched %v, scope %d",
 				tc.status, tc.length, tc.encoding, watched, s.result(), told, tc.watched, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		status int
+		body   io.ReadCloser
+		want   evictScope
+	}{
+		{402, nil, evictAll},
+		{503, nil, evictNone},
+		{402, http.NoBody, evictAll},
+		{503, http.NoBody, evictNone},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: tc.body}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if resp.Body != tc.body || s.result() != tc.want || !slices.Equal(told, []evictScope{tc.want}) {
+			t.Errorf("%d with body %v: left as it was %v, scope %d, told %v; want left, scope %d, told once",
+				tc.status, tc.body, resp.Body == tc.body, s.result(), told, tc.want)
 		}
 	}
 
