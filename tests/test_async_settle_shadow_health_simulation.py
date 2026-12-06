@@ -2,13 +2,18 @@
 import hashlib
 import json
 import math
-import time
 from concurrent.futures import ThreadPoolExecutor
 from uuid import UUID
 
 import pytest
 
-from tests.shadow_health_cold_start_simulation import Clock, Database, modules, simulate
+from tests.shadow_health_cold_start_simulation import (
+    Clock,
+    Database,
+    modules,
+    on_virtual_clock,
+    simulate,
+)
 from tests.shadow_observation_fixtures import event_for
 from tests.shadow_observation_hygiene import package_hygiene  # noqa: F401
 from tests.test_async_settle_shadow_observation import (
@@ -25,7 +30,6 @@ from trusted_router.storage_gcp_shadow_observation import ContentionLoss, Unknow
 
 @pytest.mark.parametrize("warm", [False, True])
 def test_serialized_fleet_after_warmup(warm):
-    started = time.monotonic()
     result = simulate(warm=warm)
     assert result["measured_slots"] >= 120
     assert result["commits_per_slot"] <= 1.1
@@ -33,7 +37,13 @@ def test_serialized_fleet_after_warmup(warm):
     assert result["rate"] >= .95
     assert result["unknown_ratio"] <= .01
     assert result["max_published_observation_ms"] <= 250
-    assert time.monotonic()-started < 20
+    # The run's cost, counted on the virtual clock: turns handed to the
+    # cooperative workers. About 3,650 today for 130 slots of 8 contenders
+    # (3.5 per cycle, each at least the one that starts it); at most 8 per
+    # cycle catches a retry loop spinning on the virtual clock. This replaces
+    # a 20 s wall-clock bound, which a loaded runner could stretch past with no
+    # change in the run; a real sleep now fails at the virtual clock instead.
+    assert result["slots"]*8 <= result["clock_handoffs"] <= 8*result["slots"]*8
 
 
 def test_serialized_fleet_survives_aborted_writer():
@@ -49,6 +59,7 @@ def cap_allocation_fleet(monkeypatch, count, *, demand=False, spacing=.1):
     clock = Clock()
     start = NOW_US/1e6
     clock.now = start
+    on_virtual_clock(clock, storage, shell)
     db = Database(clock, storage)
     services, writes, errors, futures = {}, [], [], []
     demands, grants, attempts, first_attempts, first_ticks = {}, {}, [], {}, {}

@@ -154,16 +154,14 @@
       "supported_sampling_parameters": [
         "max_tokens"
       ],
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 990000,
-      "cached_input_token_price_per_m": 50000,
-      "missing_since": "2026-12-05",
-      "routable_reason": "delisted-upstream"
+      "cached_input_token_price_per_m": 50000
     }
   ],
   "source": "https://api.lyber.ai/v1/models",
-  "generated_at": "2026-12-06T03:36:13Z",
+  "generated_at": "2026-12-06T08:21:14Z",
   "price_scale": "microdollars_per_million",
   "model_count": 6
 }

@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -325,6 +324,7 @@ func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.T
 	if every <= 0 {
 		every = time.Minute
 	}
+	// capPending takes time.Now, not clock, on purpose: its window is elapsed time on the monotonic clock.
 	dp := &decider{cfg: cfg, logf: logf, every: every, decides: newDecideCopy(cfg.Decides, 0, clock, logf),
 		slowAtEdge: SlowAtEdge, slowInAll: SlowInAll, total: newDecideTally(), period: newDecideTally(),
 		measure: true, lenient: lenientLookupHash, mixes: make(chan *pendingMix, mixQueue),
@@ -490,16 +490,6 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		return pass(PassBudgetSpent)
 	}
 	detached := context.WithoutCancel(r.Context())
-	call := e.startTicket(detached, d)
-	durable := false
-	if call != nil {
-		defer func() {
-			call.cancel()
-			if !durable {
-				dp.count(func(t *decideTally) { t.tickets["discarded"]++ })
-			}
-		}()
-	}
 	// The Spanner calls the 200 counts: the insert, its read-back, and a
 	// capped key's cap read or an enforcing windowed key's window read.
 	var rpcs int64
@@ -546,6 +536,19 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 		if !v.Admit() {
 			return pass(v.Pass)
 		}
+	}
+	// The async ticket is asked for only now, once the key's checks have
+	// admitted: a request they pass is Python's, and its ticket would be
+	// discarded. It still runs beside the owner's admit and the insert.
+	call := e.startTicket(detached, d)
+	durable := false
+	if call != nil {
+		defer func() {
+			call.cancel()
+			if !durable {
+				dp.count(func(t *decideTally) { t.tickets["discarded"]++ })
+			}
+		}()
 	}
 	admitCtx, cancel := context.WithDeadline(detached, budget)
 	// The lease holds the reservation, as Python's _fastpath_admission asks
@@ -991,45 +994,181 @@ func codeName(c codes.Code) string {
 	return b.String()
 }
 
-// evict drops what the cache holds of a key Python refused (401, 402 or
-// 403) or whose workspace it paused (its pause 503) on a request the decide
-// path passed: the lookup hash the request named and its workspace. A 503
-// is told a pause by its message, read from at most its first 4 KiB, which
-// are then given back to the body the proxy passes on.
-func (dp *decider) evict(resp *http.Response, p decidePassed) {
+// evictScope is what Python's answer to a forwarded request says the
+// cache holds stale (answerScope): nothing, the key alone, or the key and
+// its workspace.
+type evictScope uint8
+
+const (
+	evictNone evictScope = iota
+	evictKey
+	evictAll
+)
+
+// maxRefusalHead bounds what an answerScope keeps of an answer's body: a
+// body longer than this is not read.
+const maxRefusalHead = 4 << 10
+
+// answerScope is what Python's answer says the cache holds stale: a 401 or
+// a 403 the key and its workspace, by the status alone; a 402 the key alone
+// when it is Python's refusal for the key's own lifetime limit
+// (capRefusal), and the key and its workspace for any other (a credit
+// refusal, or one whose body is not read); a 503 the key and its workspace
+// when it is Python's pause, nothing otherwise; any other status nothing.
+// The cap check reads the key's rows strongly on every request, so the cap
+// refusal says nothing stale of the workspace, and a capped key retrying at
+// its cap would otherwise drop its workspace's other keys and credit entry
+// on every retry. A body is read only unencoded and of at most
+// maxRefusalHead bytes, whole: one longer, one declaring more, an encoded
+// one, or one that failed or was closed before its end is not read.
+//
+// It is read once per answer, from the answer as Python sent it, and both
+// the decide path (decider.evict) and the decide shadow (fullShadow.evict)
+// evict by it: they share one cache, so neither may read the same answer
+// differently from the other (by what the shadow's copy held, its encoding,
+// or its length). Nothing is read ahead: the body passes to the enclave
+// unchanged as it comes (scopeReader), its bytes, its end and its failures
+// alike, and the scope is known when it ends (with a declared length, in
+// the read that brings its last bytes, before they are passed on), fails,
+// or is closed.
+type answerScope struct {
+	mu     sync.Mutex
+	status int
+	length int64 // the declared length, -1 when none
+	seen   int64
+	head   []byte
+	over   bool
+	done   bool
+	scope  evictScope
+	onDone func(evictScope)
+}
+
+// readAnswerScope starts reading what resp says the cache holds stale
+// (answerScope). A status that says it alone, and a 402 or 503 whose body
+// is not to be read (encoded, or declaring more than maxRefusalHead bytes),
+// is known at once and resp.Body is left as it is; otherwise resp.Body is
+// watched as it passes. onDone, when not nil, is called once with the
+// scope once it is known, on the goroutine that reads or closes the body.
+func readAnswerScope(resp *http.Response, onDone func(evictScope)) *answerScope {
+	s := &answerScope{status: resp.StatusCode, length: resp.ContentLength, onDone: onDone}
 	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
-	case http.StatusServiceUnavailable:
-		if !pauseAnswer(resp) {
-			return
+	case http.StatusPaymentRequired, http.StatusServiceUnavailable:
+		if resp.Body == nil || resp.Body == http.NoBody || resp.Header.Get("Content-Encoding") != "" ||
+			resp.ContentLength > maxRefusalHead {
+			s.end(false)
+			return s
 		}
+		resp.Body = &scopeReader{rc: resp.Body, s: s}
 	default:
+		s.end(false)
+	}
+	return s
+}
+
+// result is the scope; evictNone until it is known, which it is once the
+// body the proxy passed on has ended or been closed.
+func (s *answerScope) result() evictScope {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.scope
+}
+
+// saw takes what one read of the body gave: n of its bytes, and err.
+func (s *answerScope) saw(b []byte, err error) {
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.seen += int64(len(b))
+	switch {
+	case s.over:
+	case len(s.head)+len(b) > maxRefusalHead:
+		s.over, s.head = true, nil
+	default:
+		s.head = append(s.head, b...)
+	}
+	whole := err == io.EOF || (err == nil && s.length >= 0 && s.seen == s.length)
+	s.mu.Unlock()
+	switch {
+	case whole:
+		s.end(true)
+	case err != nil:
+		s.end(false)
+	}
+}
+
+// end makes the scope known, from the body read whole or not, and calls
+// onDone; only its first call counts.
+func (s *answerScope) end(whole bool) {
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.done = true
+	read := whole && !s.over && (s.length < 0 || s.seen == s.length)
+	switch s.status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		s.scope = evictAll
+	case http.StatusPaymentRequired:
+		s.scope = evictAll
+		if read && errorOf(pyAnswer{status: s.status, body: s.head}).kind == capRefusal {
+			s.scope = evictKey
+		}
+	case http.StatusServiceUnavailable:
+		if read && errorOf(pyAnswer{status: s.status, body: s.head}).message == pauseMessage {
+			s.scope = evictAll
+		}
+	}
+	s.head = nil
+	scope, onDone := s.scope, s.onDone
+	s.mu.Unlock()
+	if onDone != nil {
+		onDone(scope)
+	}
+}
+
+// scopeReader passes an answer's body on unchanged, each read as it comes,
+// showing it to its answerScope; closed before its end, the body is not
+// read.
+type scopeReader struct {
+	rc io.ReadCloser
+	s  *answerScope
+}
+
+func (r *scopeReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	r.s.saw(p[:n], err)
+	return n, err
+}
+
+func (r *scopeReader) Close() error {
+	err := r.rc.Close()
+	r.s.end(false)
+	return err
+}
+
+// evict drops what the cache holds of a request the decide path passed, as
+// Python's answer to it says (answerScope): the lookup hash the request
+// named, alone (EvictKey) or with its workspace.
+func (dp *decider) evict(scope evictScope, p decidePassed) {
+	if scope == evictNone {
 		return
 	}
 	dp.resolveBeforeEvict(p)
+	if scope == evictKey {
+		if p.lookupHash != "" {
+			dp.cfg.Cache.EvictKey(p.lookupHash)
+		}
+		return
+	}
 	if p.lookupHash != "" {
 		dp.cfg.Cache.Evict(p.lookupHash)
 	}
 	if p.workspace != "" {
 		dp.cfg.Cache.EvictWorkspace(p.workspace)
 	}
-}
-
-// pauseAnswer reads whether a 503 is Python's pause, giving back what it
-// read.
-func pauseAnswer(resp *http.Response) bool {
-	if resp.Body == nil || resp.Header.Get("Content-Encoding") != "" {
-		return false
-	}
-	head, err := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{io.MultiReader(bytes.NewReader(head), resp.Body), resp.Body}
-	if err != nil {
-		return false
-	}
-	return errorOf(pyAnswer{status: resp.StatusCode, body: head}).message == pauseMessage
 }
 
 // DecideCounts are the decide path's counts since the edge started: the

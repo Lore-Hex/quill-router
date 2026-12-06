@@ -41,11 +41,13 @@ import (
 // compares under Python's.
 
 // recordingCache is a KeyCache that counts the evictions Python's refusals
-// make.
+// make: evicted the lookup hashes evicted with their workspace (Evict),
+// keys those evicted alone (EvictKey), workspaces the workspaces.
 type recordingCache struct {
 	KeyCache
 	mu         sync.Mutex
 	evicted    []string
+	keys       []string
 	workspaces []string
 	slow       time.Duration
 	// more is added to the cache's own counts, as a test makes them grow.
@@ -96,6 +98,13 @@ func (c *recordingCache) Evict(lookupHash string) {
 	c.evicted = append(c.evicted, lookupHash)
 	c.mu.Unlock()
 	c.KeyCache.Evict(lookupHash)
+}
+
+func (c *recordingCache) EvictKey(lookupHash string) {
+	c.mu.Lock()
+	c.keys = append(c.keys, lookupHash)
+	c.mu.Unlock()
+	c.KeyCache.EvictKey(lookupHash)
 }
 
 func (c *recordingCache) EvictWorkspace(workspace string) {
@@ -1563,7 +1572,11 @@ func TestAnUnreadRefusalIsStillARefusal(t *testing.T) {
 		}
 	}
 	h := newFullEdge(t, f, c, nil, nil)
-	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound"}, c.body())
+	// What the answer says is stale is read from the answer as it came: a
+	// 403 by its status alone, a body past every bound or not.
+	past := &http.Response{StatusCode: 403, Header: http.Header{},
+		Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxShadowResponse+1)))}
+	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: readAnswerScope(past, nil).result()}, c.body())
 	h.cache.mu.Lock()
 	defer h.cache.mu.Unlock()
 	if len(h.cache.evicted) != 1 || len(h.cache.workspaces) != 1 {

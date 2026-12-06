@@ -296,7 +296,33 @@ locals {
   # TR_FASTPATH_PILOT_SOFT_CAPS=off in rollout.sh, deploy the control plane,
   # and wait out the policy's 60 s life. e1ed7b362 would also need
   # TR_FASTPATH_PILOT_STRICT_KEYS=off (it predates #2904).
-  fastpath_release        = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
+  # e76361dbd: main after #3224. Its fastpath/ changes since 98a89d9e2:
+  #   - #3224: Python's 402 for a key's own lifetime limit
+  #     (key_limit_exceeded, its body read whole) evicts that key alone from
+  #     the node's cache, keeping its workspace's other keys and credit
+  #     entry; a 401, a 403, any other 402 and Python's pause 503 evict as
+  #     before. The decide path and its shadow evict by one reading of the
+  #     answer, and a 402 or 503 body passes to the enclave as it comes,
+  #     nothing read ahead. Live once a node runs it, whatever the switches.
+  #   - #3224: with edge tickets on, the async ticket is asked for only once
+  #     a key's cap or window check admits, so a pass those checks make
+  #     costs no control-plane call. Live for windowed keys (key windows
+  #     enforce); for capped keys only once soft caps enforce.
+  #   - #3142: a request naming amazon-fmr/ergo passes to Python
+  #     (body.canonical_model), which serves it as amazon/ergo, as for the
+  #     other router aliases.
+  #   - test vectors (the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced: each evicts from its own cache only.
+  # Have it on both nodes before soft caps enforce: on 98a89d9e2 each
+  # refused retry of a capped key at its limit evicts its workspace and
+  # discards a ticket.
+  # Off switch: pin 98a89d9e2 again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 98a89d9e2's notes above.
+  fastpath_release        = "e76361dbddd0c011f0be5950b85c8c35b829c7fe"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -314,6 +340,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "e76361dbddd0c011f0be5950b85c8c35b829c7fe" = {
+      fastpath   = "44557797bfb7c078597a90149e95e783c351237b7280116d6e8300f727c467ce"
+      sha256sums = "e9881ddbece7de59a985461ce151f3a7e2a62064a5a783fcdc5512757896a25c"
+    }
     "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa" = {
       fastpath   = "30d2c1a4172051e72963f2df64a4e0a31611d79adc9078622f12ac4964c3a31c"
       sha256sums = "0706df69b1b320259cf8f23465d5469e65055bd695bff82bcbe28de9793d8e19"
