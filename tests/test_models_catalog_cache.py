@@ -5,7 +5,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from trusted_router.catalog import MODELS
-from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES
+from trusted_router.catalog_aliases import MODEL_LISTING_ALIASES, model_search_aliases
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.routes import catalog as catalog_routes
@@ -111,6 +111,7 @@ def test_picker_projection_preserves_picker_contract_at_a_fraction_of_the_wire_s
         int(full.headers["content-length"]) // 4
     )
     for row in picker_rows:
+        aliases = model_search_aliases(row["id"], row["name"])
         assert set(row) == {
             "id",
             "name",
@@ -118,7 +119,7 @@ def test_picker_projection_preserves_picker_contract_at_a_fraction_of_the_wire_s
             "context_length",
             "pricing",
             "trustedrouter",
-        }
+        } | ({"search_aliases"} if aliases else set())
         assert set(row["pricing"]) == {"prompt", "completion"}
         assert set(row["trustedrouter"]) == {
             "capabilities",
@@ -144,7 +145,9 @@ def test_picker_projection_preserves_normalized_capability_metadata(
     picker_rows = client.get("/v1/models/picker").json()["data"]
 
     for full, picker in zip(full_rows, picker_rows, strict=True):
+        aliases = model_search_aliases(full["id"], full["name"])
         assert picker == {
+            **({"search_aliases": aliases} if aliases else {}),
             "id": full.get("id"),
             "name": full.get("name"),
             "description": full.get("description"),

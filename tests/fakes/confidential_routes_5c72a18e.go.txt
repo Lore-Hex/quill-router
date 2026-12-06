@@ -35,5 +35,6 @@ var confidentialRoutes = map[[3]string]bool{
 	{"tinfoil", "openai/gpt-oss-safeguard-120b", "gpt-oss-safeguard-120b"}:                            true,
 	{"tinfoil", "openai/whisper-large-v3-turbo", "whisper-large-v3-turbo"}:                            false,
 	{"tinfoil", "qwen/qwen3-tts", "qwen3-tts"}:                                                        false,
+	{"tinfoil", "thinkingmachines/inkling-2-small", "inkling-2-small"}:                                false,
 	{"tinfoil", "z-ai/glm-5.3", "glm-5-3"}:                                                            true,
 }

@@ -38,6 +38,7 @@ from starlette.concurrency import run_in_threadpool
 from trusted_router import catalog as model_catalog
 from trusted_router import design_billing, design_jobs
 from trusted_router import openai_service_tiers as _openai_service_tiers
+from trusted_router import provider_choice
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
 from trusted_router import stage_d as _stage_d
@@ -3404,10 +3405,16 @@ def _gateway_authorize_response(
                     streamed=bool(async_body and async_body.stream), endpoints=[e for _, e in endpoint_candidates])
         except Exception:  # noqa: S110 - diagnostic failure cannot affect billing
             pass
+    generation_id = generation_id_for_authorization(authorization.id)
+    if not idempotent_replay and async_body is not None:
+        provider_choice.record(
+            generation_id, async_body.provider, (async_body.model_extra or {}).get("allow_fallbacks"),
+            async_body.models, endpoint.provider, len({e.provider for _, e in endpoint_candidates}),
+        )
     return {
         "data": {
             "authorization_id": authorization.id,
-            "generation_id": generation_id_for_authorization(authorization.id),
+            "generation_id": generation_id,
             "workspace_id": workspace_id,
             "api_key_hash": key_hash,
             **({"openai_safety_identifier": openai_safety_identifier} if openai_safety_identifier else {}),

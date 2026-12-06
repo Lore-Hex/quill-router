@@ -319,6 +319,9 @@ func TestEveryGoldenCaseThroughTheDecidePath(t *testing.T) {
 		reached := py.hits.Load() - hits
 		asked, refunds, live := h.admitter.seen()
 		counts := h.edge.DecideCounts()
+		if got := strings.Count(h.logs.all(), "gateway.provider_choice "); got != int(counts.Answered) {
+			t.Errorf("%s: %d provider-choice observations for %d edge answers", c.Name, got, counts.Answered)
+		}
 		_, evaluatorPassed := evaluatorPasses[c.Name]
 		switch {
 		case c.Expect.Outcome == "answer" && !evaluatorPassed:

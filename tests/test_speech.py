@@ -61,6 +61,7 @@ def test_speech_catalog_voice_lists(client: TestClient, path: str) -> None:
         **{model: list(ELEVENLABS_VOICES) for model in ELEVENLABS_MODELS},
         "x-ai/grok-voice-tts-1.0": ["eve", "ara", "rex", "sal", "leo"],
         "mistralai/voxtral-mini-tts-2603": ["en_paul_neutral"],
+        "mistralai/voxtral-mini-tts-3": ["en_paul_neutral"],
         "google/gemini-3.8-flash-tts": EXPECTED_GEMINI_VOICES,
         "google/gemini-3.8-flash-lite-tts": EXPECTED_GEMINI_VOICES,
         "microsoft/mai-voice-2.1": ["en-US-Harper", "en-US-Grant"],
@@ -119,6 +120,7 @@ def authorize(client: TestClient, key: str, **changes: Any) -> Any:
             "api_key_hash": key,
             "model": "x-ai/grok-voice-tts-1.0",
             "route_type": "audio.speech",
+            "region": "us-central1",
             "estimated_input_tokens": 0,
             "max_output_tokens": 1,
             "speech_input_characters": 100,
@@ -213,6 +215,11 @@ def test_speech_bills_exact_frozen_quote_once(
         assert data["input_tokens"] == data["output_tokens"] == 0
     generation = STORE.get_generation(data["generation_id"])
     assert generation is not None and generation.route_type == "audio.speech"
+
+
+@pytest.mark.parametrize("origin", [None, "aws-eu-west-1", "azure-uaenorth"])
+def test_voxtral_three_speech_rejects_unqualified_gateway(client: TestClient, speech_key: str, origin) -> None:
+    assert authorize(client, speech_key, model="mistralai/voxtral-mini-tts-3", region=origin).status_code == 400
 
 
 @pytest.mark.parametrize(

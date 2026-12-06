@@ -297,6 +297,26 @@ def test_tinfoil_manifest_writer_publishes_discovered_chat_metadata(
     ]
 
 
+def test_tinfoil_maps_only_stock_inkling_small(monkeypatch) -> None:  # noqa: ANN001
+    row = {
+        "id": "inkling-2-small", "type": "chat", "context_window": 524288,
+        "endpoints": ["/v1/chat/completions"], "multimodal": True,
+        "tool_calling": True, "reasoning": True,
+        "pricing": {"inputTokenPricePer1M": "0.30", "cachedInputTokenPricePer1M": "0.03",
+                    "outputTokenPricePer1M": "1.00", "requestPrice": 0},
+    }
+    monkeypatch.setattr(tinfoil, "fetch_json", lambda _: {"data": [
+        row, {**row, "id": "inkling-2-mini"}, {**row, "id": "inkling-2-small-uncensored"},
+    ]})
+    key = "thinkingmachines/inkling-2-small"
+    result = tinfoil.fetch()
+    price = result.prices[key].tiers[0]
+    assert (price.prompt_micro_per_m, price.prompt_cached_micro_per_m,
+            price.completion_micro_per_m) == (300_000, 30_000, 1_000_000)
+    assert [k for k in result.prices if "inkling" in k] == [key]
+    assert tinfoil._DISCOVERED_MANIFEST_ROWS[key]["upstream_id"] == "inkling-2-small"
+
+
 def test_tinfoil_maps_kimi_k31_pro_replacement(monkeypatch) -> None:  # noqa: ANN001
     # Refresh run 42864346256 logged "unmapped native id: kimi-k3-1-pro", so the
     # announced replacement for Tinfoil's retiring kimi-k3 was never published.

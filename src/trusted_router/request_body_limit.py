@@ -109,7 +109,13 @@ class RequestBodyLimitMiddleware:
         failure: str | None = None
         response_started = False
         body_complete = False
-        deadline = asyncio.get_running_loop().time() + self.read_timeout_seconds
+        # The upload clock starts when the application first asks for body
+        # bytes, not when this middleware admits the request. Route matching,
+        # dependencies and auth before that read are server time: charging
+        # them to the client answered a body that had already fully arrived
+        # with a 408 that blames the upload. A slow upload is still bounded,
+        # in total across every later read, from the first one.
+        deadline: float | None = None
 
         def release_body_slot() -> None:
             nonlocal body_slot_acquired
@@ -152,7 +158,7 @@ class RequestBodyLimitMiddleware:
                 return
 
         async def limited_receive() -> Message:
-            nonlocal seen, failure, body_complete
+            nonlocal seen, failure, body_complete, deadline
             if failure is not None:
                 return {"type": "http.disconnect"}
             if body_complete:
@@ -172,7 +178,10 @@ class RequestBodyLimitMiddleware:
                 ):
                     failure = "capacity"
                     return {"type": "http.request", "body": b"", "more_body": False}
-            remaining = deadline - asyncio.get_running_loop().time()
+            now = asyncio.get_running_loop().time()
+            if deadline is None:
+                deadline = now + self.read_timeout_seconds
+            remaining = deadline - now
             if remaining <= 0:
                 failure = "timeout"
                 return {"type": "http.request", "body": b"", "more_body": False}

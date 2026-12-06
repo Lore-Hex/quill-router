@@ -24,16 +24,16 @@ MANIFEST_PATH = (
 )
 EXPECTED_MODELS = ["mistralai/mistral-small-2603"]
 _NATIVE_TO_MODEL_ID = {
-    "mistral-medium-3.5": "mistralai/mistral-medium-3-5",
+    "zai-glm-5-4": "z-ai/glm-5.4",
+    "zai-glm-5-3": "z-ai/glm-5.3",
+    "zai-glm-5-3-flash": "z-ai/glm-5.3-flash",
+    "deepseek-v4-1-flash-1017": "deepseek/deepseek-v4.1-flash-1017",
     "mistral-medium-3-5": "mistralai/mistral-medium-3-5",
-    "mistral-large-latest": "mistralai/mistral-large",
-    "devstral-medium-latest": "mistralai/devstral-medium",
-    "devstral-latest": "mistralai/devstral-small",
-    "magistral-medium-latest": "mistralai/magistral-medium",
-    "magistral-small-latest": "mistralai/magistral-small",
+    "mistral-large-2512": "mistralai/mistral-large",
 }
 UPSTREAM_ID_MAP: dict[str, str] = {}
 _DISCOVERED_MANIFEST_ROWS: dict[str, dict[str, Any]] = {}
+_EMBEDDING_IDS = {"codestral-embed-2505": "mistralai/codestral-embed", "mistral-embed-2312": "mistralai/mistral-embed"}
 
 
 def _supports_chat(row: dict[str, Any]) -> bool:
@@ -69,13 +69,12 @@ def fetch() -> ProviderPricingResult:
         prices=result.prices,
         explicit_map=explicit_map,
         upstream_id_map=UPSTREAM_ID_MAP,
-        include=_supports_chat,
+        include=lambda row: _supports_chat(row) and explicit_map.get(row["id"]) not in _EMBEDDING_IDS.values(),
     )
     if not discovered:
         raise RuntimeError("mistral: no priced chat models found in authenticated catalog")
     # The snapshot merger also consumes result.prices; do not let a docs-only
     # launch bypass the manifest's authenticated availability intersection.
-    result.prices = {model_id: result.prices[model_id] for model_id in discovered}
     by_upstream = {row["id"]: row for row in rows if isinstance(row.get("id"), str)}
     for row in discovered.values():
         capabilities = by_upstream[row["upstream_id"]].get("capabilities", {})
@@ -85,11 +84,25 @@ def fetch() -> ProviderPricingResult:
         row["supported_features"] = (
             ["function-calling"] if capabilities.get("function_calling") is True else []
         )
+    for native, model_id in _EMBEDDING_IDS.items():
+        source = by_upstream.get(native, {})
+        caps = source.get("capabilities")
+        price = result.prices.get(model_id)
+        if (not isinstance(caps, dict) or caps.get("embedding") is not True or price is None
+                or price.prompt_micro_per_m <= 0 or price.completion_micro_per_m != 0):
+            continue
+        discovered[model_id] = {
+            "id": model_id, "upstream_id": native, "display_name": source.get("name") or native,
+            "context_length": source.get("max_context_length"), "model_type": "embedding",
+            "endpoints": ["embeddings"], "input_modalities": ["text"], "output_modalities": ["embeddings"],
+        }
+        UPSTREAM_ID_MAP[model_id] = native
+    result.prices = {model_id: result.prices[model_id] for model_id in discovered}
     _DISCOVERED_MANIFEST_ROWS = discovered
     result.source = "api"
     result.fetched_url = MODELS_URL
     result.notes.append(
-        f"intersected official pricing with {len(discovered)} authenticated chat models"
+        f"intersected official pricing with {len(discovered)} authenticated chat and embedding models"
     )
     return result
 
