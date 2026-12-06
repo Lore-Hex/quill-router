@@ -22,12 +22,14 @@ def run(status: str, conclusion: str | None = None, attempt: int = 1, sha: str =
 class FakeGh:
     """Answers each list/view with the next scripted run (repeating the last); records every call."""
 
-    def __init__(self, answers: list[object], *, rerun_ok: bool = True, view_seconds: float = 0) -> None:
+    def __init__(self, answers: list[object], *, rerun_ok: bool = True, view_seconds: float = 0,
+                 rerun_seconds: float = 0) -> None:
         self.answers = answers
         self.calls: list[list[str]] = []
         self.rerun_ok = rerun_ok
-        # How long each `run view` takes on the fake clock.
+        # How long each `run view`, and the `run rerun`, take on the fake clock.
         self.view_seconds = view_seconds
+        self.rerun_seconds = rerun_seconds
         self.clock = 0.0
         # The run as last answered, and the cancels refused.
         self.last: dict | None = None
@@ -45,6 +47,8 @@ class FakeGh:
             self.rejected.append(args)
             return subprocess.CompletedProcess(args, 1, "", "Cannot cancel a workflow run that is completed")
         if args[:2] in (["run", "rerun"], ["run", "cancel"]):
+            if args[1] == "rerun":
+                self.clock += self.rerun_seconds
             ok = self.rerun_ok or args[1] == "cancel"
             return subprocess.CompletedProcess(args, 0 if ok else 1, "", "" if ok else "boom")
         assert args[:2] in (["run", "list"], ["run", "view"]), args
@@ -165,6 +169,25 @@ def test_no_rerun_is_requested_unless_its_search_fits_before_the_time_limit(
     out = capsys.readouterr().out
     assert "failed, with no time left to rerun it and look for the rerun" in out
     assert f"git revert --no-edit {SHA}" in out
+
+
+def test_a_rerun_search_that_ends_past_the_deadline_is_not_cut_off(gh, capsys: pytest.CaptureFixture[str]) -> None:
+    # The rerun is requested with exactly its reserve left, and the request
+    # returns 5 seconds past its bound (a slow kill, or the wall clock
+    # stepping), so the search ends 5 seconds after the deadline. The rerun
+    # lists in those seconds. The deadline waits for the search: the rerun is
+    # found, then cancelled, which GitHub accepts. Cut off at the deadline,
+    # the wait cancelled the failed attempt, refused as completed, and the
+    # rerun was left going.
+    fake = gh([run("completed", "failure")] * 30 + [run("in_progress", attempt=2)],
+              rerun_seconds=check.GH_TIMEOUT_SECONDS + 5, view_seconds=5)
+    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.RERUN_RESERVE_SECONDS) == 1
+    assert verbs(fake).count("run rerun") == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert fake.rejected == []
+    # The rerun was read after the deadline, inside its search.
+    assert check.RERUN_RESERVE_SECONDS <= fake.clock < check.RERUN_RESERVE_SECONDS + 5 + check.POLL_SECONDS
+    assert "did not finish in the refresh job's time limit" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("rerun_ok", [True, False])

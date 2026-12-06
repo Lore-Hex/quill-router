@@ -211,10 +211,13 @@ times out may still have reached GitHub, and one that succeeded can still
 list its attempt late. The rerun is looked for until 10 minutes after the
 request returned, and if none appears the step fails, cancelling the run
 once more in case the rerun starts late. That search is checked before any
-read, so polls that fail cannot keep it going. A main push cut off by its
-timeout may have landed; the fetch after it tells (the snapshot is then in
-main's history, even if another merge followed it), and one that did not
-land stops the step.
+read, so polls that fail cannot keep it going, and the minute-210 limit
+waits for it: a request that returns a little past its bound, or a clock
+that steps, can end it seconds after the limit, and a cut-off there would
+cancel the failed attempt. `accepted_snapshot_ci.py` does the same with its
+own deadline. A main push cut off by its timeout may have landed; the fetch
+after it tells (the snapshot is then in main's history, even if another
+merge followed it), and one that did not land stops the step.
 
 No publication attempt (the exact push, or an acceptance try) starts from
 minute 295; a fresh recomputation is queued instead. With every call taking
@@ -304,17 +307,18 @@ instead of failing everything:
    * They pass with every changed provider restored.
    * They pass with only the chosen providers (at most three) restored.
 
-   Each probe is read from its junit report, and an ambiguous one never
-   helps an attribution. The snapshot as published fails only as step 1
-   reads a failure: pytest reports one of the tests failed. A restoration
-   passes only if every one of the tests ran and passed. An exit 0 is not
-   enough: a skip, a test the report does not name (or a missing or refused
-   report), a timeout or an error all count as still failing, so a
-   restoration that makes a failing test skip names no culprit.
+   Each probe is read from its junit report. The tests fail only as step 1
+   reads a failure: pytest reports one of them failed. They pass only if
+   every one of them ran and passed; an exit 0 is not enough. Any probe that
+   is neither ends the diagnosis, wherever in the search it comes, with
+   nothing quarantined: a skip, a test the report does not name (or a missing
+   or refused report), a timeout or an error. Read as a failure, such a probe
+   would steer the search past the provider it restored; read as a pass, onto
+   it. Either way a healthy provider could be named.
 
    Each of these cases quarantines nothing, and the failure stands as before:
-   * The failure does not reproduce: a flaky test, or a probe of the
-     snapshot that ends without pytest reporting a failure.
+   * The failure does not reproduce (a flaky test).
+   * A probe neither fails nor passes, as above.
    * No provider explains it, as with the 11-20 Hy3 fixture bug.
    * The failure is a collection error.
    * More than three providers would be needed.

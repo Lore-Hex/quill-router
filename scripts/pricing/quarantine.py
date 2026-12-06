@@ -17,8 +17,9 @@ fixed it. This module isolates such a provider instead:
    pytest's junit report (a test passes only if it ran and passed; a skip or a
    test the report does not name is no pass). Anything else (a flaky or
    environment-dependent test, a failure no provider explains, a collection
-   error, too many culprits, an exhausted probe budget) quarantines nothing
-   and the failure stays as loud as before.
+   error, a probe that neither fails nor passes, too many culprits, an
+   exhausted probe budget) quarantines nothing and the failure stays as loud
+   as before.
 2. The next refresh (``TR_PRICE_QUARANTINE``, read by refresh.py) treats each
    active quarantined provider exactly like a provider whose fetch failed: it
    keeps the provider's committed manifest, parser and snapshot endpoints and
@@ -334,7 +335,7 @@ def discard_lifts() -> None:
 
 @dataclass
 class Diagnosis:
-    status: str  # culprits | not_reproduced | not_provider_data | too_many | budget | no_tests
+    status: str  # culprits | not_reproduced | not_provider_data | ambiguous | too_many | budget | no_tests
     culprits: list[str] = field(default_factory=list)
     probes: int = 0
 
@@ -343,14 +344,22 @@ class _Budget(Exception):
     pass
 
 
+class _Ambiguous(Exception):
+    pass
+
+
 def find_culprits(
-    units: list[str], fails: Callable[[frozenset[str]], bool], *,
+    units: list[str], fails: Callable[[frozenset[str]], bool | None], *,
     max_probes: int = MAX_PROBES, max_culprits: int = MAX_CULPRITS,
 ) -> Diagnosis:
     """Smallest-found set of units whose restoration makes the tests pass.
 
     ``fails(held)`` runs the failing tests with ``held`` restored and returns
-    whether they still fail. The search assumes that restoring more units
+    whether they still fail, or None when the run answers neither (a skip, a
+    timeout, an error, no report). Any such probe ends the search with no
+    culprit: read as a failure it would steer the search past the unit it
+    restored, read as a pass onto it, and either can name a healthy unit.
+    The search assumes that restoring more units
     never breaks a passing run (each restored unit is back at a state that
     passed CI); the caller's exact-SHA CI of the next snapshot is the proof.
     Each culprit is found by binary search over a prefix of the remaining
@@ -366,7 +375,10 @@ def find_culprits(
         if key not in cache:
             if len(cache) >= max_probes:
                 raise _Budget
-            cache[key] = fails(key)
+            outcome = fails(key)
+            if outcome is None:
+                raise _Ambiguous
+            cache[key] = outcome
         return cache[key]
 
     try:
@@ -392,6 +404,8 @@ def find_culprits(
         return Diagnosis("culprits", sorted(chosen), len(cache))
     except _Budget:
         return Diagnosis("budget", probes=len(cache))
+    except _Ambiguous:
+        return Diagnosis("ambiguous", probes=len(cache) + 1)
 
 
 # --- the repository side ----------------------------------------------------
@@ -823,6 +837,21 @@ def tests_pass(tests: list[str], *, timeout: float = PROBE_TIMEOUT_SECONDS, run:
             and bool(tests) and all(result.outcomes.get(test) == "passed" for test in tests))
 
 
+def probe_fails(tests: list[str], run: Runner | None = None,
+                timeout: float = PROBE_TIMEOUT_SECONDS) -> bool | None:
+    """One run of the tests, read both ways: True when pytest reports one of
+    them failed (tests_fail), False when every one of them ran and passed
+    (tests_pass), None for anything else."""
+    result = (run if run is not None else _pytest)(tests, timeout)
+
+    def same(_tests: list[str], _timeout: float) -> ProbeRun | None:
+        return result
+
+    if tests_fail(tests, same) is True:
+        return True
+    return False if tests_pass(tests, run=same) else None
+
+
 def _failed_log(repo: str, ci_run: str) -> str | None:
     """`gh run view --log-failed` of the CI run; None (reason printed) on any failure."""
     try:
@@ -961,13 +990,12 @@ def _exit_on_sigterm() -> None:
 def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Diagnosis:
     """Find the providers to quarantine; leaves the working tree as it found it.
 
-    Each probe is read from pytest's junit report, and an ambiguous one never
-    helps an attribution. The snapshot as published reproduces the failure
-    only as step 1's reproduction does (tests_fail): pytest reports one of
-    the tests failed. A restoration passes only when every one of the tests
-    ran and passed (tests_pass); anything else, a skip, a report that names
-    a test not at all, a timeout or an error included, still fails, so it
-    can never make a provider a culprit.
+    Each probe is read from pytest's junit report. The tests fail only as
+    step 1's reproduction reads a failure (tests_fail: pytest reports one of
+    them failed), and pass only when every one of them ran and passed
+    (tests_pass). A probe that is neither (a skip, a report that names a test
+    not at all, a timeout, an error) ends the diagnosis as "ambiguous", with
+    nothing quarantined, wherever in the search it comes.
     """
     from scripts.pricing import refresh
 
@@ -980,12 +1008,13 @@ def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Dia
         shutil.copytree(refresh.PARSERS_DIR, current / refresh.PARSERS_DIR.name)
         units = changed_providers(baseline)
 
-        def fails(held: frozenset[str]) -> bool:
+        def fails(held: frozenset[str]) -> bool | None:
             refresh._restore_all_published_files(current)
             restore_providers(baseline, sorted(held))
-            outcome = not tests_pass(tests, run=run) if held else tests_fail(tests, run) is True
+            outcome = probe_fails(tests, run)
+            verdict = {True: "fails", False: "passes", None: "neither fails nor passes"}[outcome]
             print(f"  probe restoring {sorted(held) if len(held) < 6 else f'{len(held)} providers'}: "
-                  f"{'fails' if outcome else 'passes'}", flush=True)
+                  f"{verdict}", flush=True)
             return outcome
 
         return find_culprits(units, fails)

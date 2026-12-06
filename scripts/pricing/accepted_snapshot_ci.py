@@ -28,7 +28,8 @@ after this one), the wait stops by then as it does at TIMEOUT_SECONDS:
 the run is cancelled and the refresh fails, before the job's timeout could
 cut the wait off and leave the run going. Every gh call is bounded to
 GH_TIMEOUT_SECONDS, so the wait ends at most two of them after the deadline:
-one started just before it, then the cancel.
+one started just before it, then the cancel. (A rerun still being looked for
+then is waited for first; its search ends by the deadline, see below.)
 
 Every rerun is looked for until FIND_SECONDS after its request returned,
 however the request ended: one that fails or times out may still have
@@ -39,6 +40,9 @@ late. A rerun is requested only while the request and that search both end
 before the time limit (RERUN_RESERVE_SECONDS): GitHub refuses to cancel a run
 whose latest attempt has completed, so a limit reached while the failed
 attempt was still the latest could not stop a rerun that started after it.
+For the same reason the time limit waits while the search goes on: a
+request that returns a little past its bound, or a wall clock that steps,
+can end the search seconds after the limit.
 
 Exit 0 when the run concluded success, 1 otherwise. Stdlib only.
 """
@@ -149,14 +153,17 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                 return 1
             run = find_run(repo, branch, sha)
         else:
-            # Checked first: the search for a rerun ends before the time
-            # limit (RERUN_RESERVE_SECONDS), never cut off by it.
-            if rerun_unconfirmed_until is not None and _now() >= rerun_unconfirmed_until:
-                print(f"::error title=Accepted snapshot CI::could not rerun the failed jobs of ci run {run_id}: "
-                      f"no rerun appeared within {FIND_SECONDS / 60:g} minutes of the request; " + revert_hint(sha))
-                _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
-                return 1
-            if elapsed >= TIMEOUT_SECONDS or out_of_time:
+            # While a rerun is looked for, only its search ends the wait. It
+            # ends by the time limit (RERUN_RESERVE_SECONDS), or seconds
+            # after; the limit is never what cuts it off.
+            if rerun_unconfirmed_until is not None:
+                if _now() >= rerun_unconfirmed_until:
+                    print(f"::error title=Accepted snapshot CI::could not rerun the failed jobs of ci run {run_id}: "
+                          f"no rerun appeared within {FIND_SECONDS / 60:g} minutes of the request; "
+                          + revert_hint(sha))
+                    _gh_ok(["run", "cancel", str(run_id), "--repo", repo])
+                    return 1
+            elif elapsed >= TIMEOUT_SECONDS or out_of_time:
                 limit = "the refresh job's time limit" if out_of_time else f"{TIMEOUT_SECONDS / 60:g} minutes"
                 print(f"::error title=Accepted snapshot CI::ci run {run_id} of {sha} did not finish in "
                       f"{limit}; cancelling it. " + revert_hint(sha))
@@ -199,8 +206,13 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                     print(f"::error title=Accepted snapshot CI::ci run {run_id} concluded '{conclusion}'; "
                           + revert_hint(sha))
                     return 1
-        # Past the time limit the next pass cancels at once.
-        if _now() - start < TIMEOUT_SECONDS and (deadline is None or _wall() < deadline):
+        # No sleep when the next pass ends the wait at once: the search for
+        # a rerun is over, or (with none going on) the time is up.
+        if rerun_unconfirmed_until is not None:
+            ends = _now() >= rerun_unconfirmed_until
+        else:
+            ends = _now() - start >= TIMEOUT_SECONDS or (deadline is not None and _wall() >= deadline)
+        if not ends:
             _sleep(POLL_SECONDS)
 
 

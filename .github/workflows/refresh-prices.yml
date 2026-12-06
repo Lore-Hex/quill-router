@@ -640,8 +640,9 @@ jobs:
           # each call taking its whole bound:
           #   * the CI wait ends by minute 210 plus the longest thing started
           #     just before: a reproduction; the polls up to the next deadline
-          #     check and the cancel (a rerun's search has ended by then); or
-          #     the 10-minute search for a run whose dispatch returned 130
+          #     check and the cancel (a rerun's search has ended by then, to
+          #     the second, and the deadline check waits for it); or the
+          #     10-minute search for a run whose dispatch returned 130
           #     seconds late, then the same (by minute 231);
           #   * a failed run then goes to the 45-minute quarantine step;
           #   * a passed one is published. One publication attempt (a fetch,
@@ -1018,10 +1019,10 @@ jobs:
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
             for poll in $(seq 1 480); do
               # A requested rerun that has not shown up 10 minutes after the
-              # request returned never will. Checked first, before any read:
-              # polls that fail cannot keep the search going, and the search
-              # ends before the time limit or the poll budget below can end
-              # the wait (rerun_time_left).
+              # request returned never will. Checked first, before any read,
+              # so polls that fail cannot keep the search going. The search
+              # ends by the time limit and within the poll budget
+              # (rerun_time_left), and the time limit below waits for it.
               if [ -n "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ]; then
                 echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
                 # Once more, in case it starts now.
@@ -1035,8 +1036,12 @@ jobs:
               # The refresh's own time limit, read about once a minute. A run
               # dispatched before it but not listed yet is still looked for,
               # until 10 minutes after its dispatch returned, so that it can be
-              # cancelled by id below.
-              if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+              # cancelled by id below. A rerun being looked for is waited for
+              # too: its search ends by the limit, or seconds after it if the
+              # request returned late or the clock stepped. Cut off there, the
+              # wait would cancel the failed attempt, which GitHub refuses as
+              # completed, and a rerun that started next would be left going.
+              if [ $(( poll % 4 )) -eq 1 ] && [ -z "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
                 if [ -n "${ci_run_id}" ]; then
                   ci_wait_limit="the refresh's time limit (minute 210)"
                   break

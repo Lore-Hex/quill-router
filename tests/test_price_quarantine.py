@@ -596,14 +596,22 @@ def test_only_every_test_run_and_passed_is_a_pass(result: quarantine.ProbeRun | 
 TWO = ["tests/a.py::t", "tests/b.py::u"]
 
 
+# What a probe can answer that is neither a reported failure nor a pass.
+NEITHER = {
+    "exit-0-no-report": completed(0),  # the report missing, refused or naming neither test
+    "a-skip": completed(0, {"tests/a.py::t": "passed", "tests/b.py::u": "skipped"}),
+    "one-never-ran": completed(0, {"tests/a.py::t": "passed"}),
+    "an-error": completed(1, {"tests/a.py::t": "error", "tests/b.py::u": "passed"}),  # setup, offline
+    "none-collected": completed(5),
+    "timed-out": None,
+}
+
+
 @pytest.mark.parametrize("restored, status", [
     (passed(TWO), "culprits"),
-    (completed(0), "not_provider_data"),  # exit 0, the report missing, refused or naming neither
-    (completed(0, {"tests/a.py::t": "passed", "tests/b.py::u": "skipped"}), "not_provider_data"),
-    (completed(0, {"tests/a.py::t": "passed"}), "not_provider_data"),  # one never ran
-    (completed(5), "not_provider_data"),  # nothing collected
-    (None, "not_provider_data"),  # timed out
-], ids=["passed", "exit-0-no-report", "a-skip", "one-never-ran", "none-collected", "timed-out"])
+    (completed(1, dict.fromkeys(TWO, "failed")), "not_provider_data"),
+    *((answer, "ambiguous") for answer in NEITHER.values()),
+], ids=["passed", "still-failed", *NEITHER])
 def test_only_an_unambiguous_pass_makes_a_restoration_name_a_culprit(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, restored: quarantine.ProbeRun | None, status: str,
@@ -611,7 +619,8 @@ def test_only_an_unambiguous_pass_makes_a_restoration_name_a_culprit(
     # The tests fail on the snapshot as published. Restoring good_c answers
     # RESTORED: only a report of every one of the tests run and passed makes
     # good_c the culprit. A restoration that makes a failing test skip, or
-    # whose report names nothing, attributes nothing (an exit 0 alone did).
+    # whose report names nothing, attributes nothing (an exit 0 alone did):
+    # the diagnosis ends as ambiguous.
     baseline = published_baseline(refresh_run, tmp_path)
     assert refresh.main([]) == 0
 
@@ -625,19 +634,22 @@ def test_only_an_unambiguous_pass_makes_a_restoration_name_a_culprit(
 
 @pytest.mark.parametrize("published, status", [
     (completed(1, {"tests/a.py::t": "failed", "tests/b.py::u": "passed"}), "culprits"),
-    (completed(0, {"tests/a.py::t": "skipped", "tests/b.py::u": "passed"}), "not_reproduced"),
-    (completed(1, {"tests/a.py::t": "error", "tests/b.py::u": "passed"}), "not_reproduced"),  # setup, offline
-    (completed(1), "not_reproduced"),  # no outcome for either
-    (completed(2, {"tests/a.py::t": "failed"}), "not_reproduced"),  # interrupted
-    (None, "not_reproduced"),  # timed out
-], ids=["failed", "a-skip", "an-error", "exit-1-no-report", "interrupted", "timed-out"])
+    (passed(TWO), "not_reproduced"),
+    (completed(0, {"tests/a.py::t": "skipped", "tests/b.py::u": "passed"}), "ambiguous"),
+    (completed(1, {"tests/a.py::t": "error", "tests/b.py::u": "passed"}), "ambiguous"),  # setup, offline
+    (completed(1), "ambiguous"),  # no outcome for either
+    (completed(2, {"tests/a.py::t": "failed"}), "ambiguous"),  # interrupted
+    (None, "ambiguous"),  # timed out
+], ids=["failed", "passed", "a-skip", "an-error", "exit-1-no-report", "interrupted", "timed-out"])
 def test_the_snapshot_as_published_reproduces_only_a_reported_failure(
     refresh_run: dict[str, Any],  # noqa: F811
     tmp_path: Path, published: quarantine.ProbeRun | None, status: str,
 ) -> None:
     # The first probe, as step 1's reproduction reads it (tests_fail). A skip
     # or an empty report on the snapshot is not the failure; counting it as
-    # one would let a clean pass on restoration name a culprit.
+    # one would let a clean pass on restoration name a culprit. Only a clean
+    # pass makes the failure a flake (not reproduced); anything else stops
+    # the diagnosis there.
     baseline = published_baseline(refresh_run, tmp_path)
     assert refresh.main([]) == 0
     probes: list[bool] = []
@@ -648,9 +660,57 @@ def test_the_snapshot_as_published_reproduces_only_a_reported_failure(
 
     result = quarantine.diagnose(baseline, TWO, run=run)
     assert (result.status, result.culprits) == (status, ["good_c"] if status == "culprits" else [])
-    if status == "not_reproduced":
+    if status != "culprits":
         assert (probes, result.probes) == ([True], 1)
     shutil.rmtree(baseline)
+
+
+@pytest.mark.parametrize("answer", NEITHER.values(), ids=list(NEITHER))
+def test_an_ambiguous_probe_mid_search_names_no_healthy_provider(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, answer: quarantine.ProbeRun | None,
+) -> None:
+    # Only good_c's fresh data breaks the tests, and restoring every changed
+    # provider passes. The search then restores good_a, good_b and good_c, and
+    # that probe answers neither. Read as a failure, it steered the search
+    # past good_c to good_d, and the diagnosis named good_c and the healthy
+    # good_d. It now ends there, ambiguous, naming no one.
+    baseline = published_baseline(refresh_run, tmp_path)
+    assert refresh.main([]) == 0
+    changed = ["good_a", "good_b", "good_c", "good_d"]
+    assert quarantine.changed_providers(baseline) == changed
+    probes: list[set[str]] = []
+
+    def fresh(slug: str) -> bool:
+        # Restored is the committed manifest, or none for a provider new in this refresh.
+        path = refresh.PROVIDER_MANIFEST_DIR / f"{slug}.json"
+        return path.exists() and json.loads(path.read_text()).get("generated_at") == "fresh"
+
+    def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun | None:
+        restored = {slug for slug in changed if not fresh(slug)}
+        probes.append(restored)
+        if good_c_is_fresh():
+            return completed(1, dict.fromkeys(tests, "failed"))
+        return answer if restored == {"good_a", "good_b", "good_c"} else passed(tests)
+
+    result = quarantine.diagnose(baseline, TWO, run=run)
+    assert (result.status, result.culprits, result.probes) == ("ambiguous", [], 4)
+    assert probes == [set(), set(changed), {"good_a", "good_b"}, {"good_a", "good_b", "good_c"}]
+    shutil.rmtree(baseline)
+
+
+def test_a_search_probe_that_answers_neither_ends_the_search() -> None:
+    # The same at the level of the search: None (neither) from any probe ends
+    # it with no culprit, never read as a failure or a pass.
+    calls: list[frozenset[str]] = []
+
+    def fails(held: frozenset[str]) -> bool | None:
+        calls.append(held)
+        return None if held == frozenset(UNITS[:20]) else "p31" not in held
+
+    result = quarantine.find_culprits(UNITS, fails)
+    assert (result.status, result.culprits, result.probes) == ("ambiguous", [], len(calls))
+    assert calls[-1] == frozenset(UNITS[:20])
 
 
 # A test module whose outcomes pytest's output could misreport: a passing

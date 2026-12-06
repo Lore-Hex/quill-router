@@ -293,6 +293,13 @@ elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
     echo "Unexpected run rerun: ${third} failed=${failed_arg}" >&2
     exit 1
   fi
+  # A request that takes time (`rerun_seconds`) moves the fake clock on.
+  seconds=$(jq -r '.rerun_seconds // 0' "${scenario}")
+  if [ "${seconds}" != 0 ]; then
+    offset=0
+    if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
+    printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+  fi
   if [ "$(jq -r '.rerun_fault // empty' "${scenario}")" = error ]; then
     echo 'simulated rerun API failure' >&2
     exit 1
