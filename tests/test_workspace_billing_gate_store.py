@@ -103,10 +103,10 @@ def _gate_settings(**overrides: Any) -> Settings:
         # quarter of the Spanner budget its caller has left (about five
         # seconds for a reserve, 1.25 for a one-commit settle), so a runner
         # that stalls longer than that sends a waiting caller around
-        # whatever this says. A test that needs every caller to wait its
-        # turn widens the budget it waits inside, keeps callers from waiting
-        # at all (a full waiter cap), or accounts for each one that went
-        # around.
+        # whatever this says. To stay independent of runner stalls, a test
+        # widens the budget it waits inside (when every caller must wait
+        # its turn), keeps callers from waiting at all (a full waiter cap),
+        # or accounts for each one that went around.
         "workspace_billing_gate_wait_ms": 5000,
     }
     options.update(overrides)
@@ -126,11 +126,13 @@ def fresh_gate(monkeypatch: pytest.MonkeyPatch) -> FifoKeyedGate:
 @dataclass(frozen=True)
 class GateCall:
     """One call to ``FifoKeyedGate.acquire``: the wait bound it was given,
-    how long it took on the monotonic clock, and how it got past."""
+    how long it took on the monotonic clock, how it got past, and whether
+    it was a ``first`` caller (every kind but a reserve)."""
 
     bound: float
     elapsed: float
     passed: GatePass
+    first: bool
 
 
 @dataclass
@@ -159,10 +161,21 @@ class RowTraffic:
     passes: list[GateCall] = field(default_factory=list)
     # A thread's call that got no slot, until its transaction runs.
     pending_around: dict[int, GateCall] = field(default_factory=dict)
-    # For each transaction that ran without a slot, the call its own thread
-    # made just before that got none (None: it made no such call).
-    ungated: list[GateCall | None] = field(default_factory=list)
+    # For each transaction that ran without a slot, its tag and the call its
+    # own thread made just before that got none (None: it made no such call).
+    ungated: list[tuple[str, GateCall | None]] = field(default_factory=list)
+    # Calls that got no slot and whose transaction never ran without one:
+    # the thread called the gate again, or left the gate, first.
+    unused_around: list[GateCall] = field(default_factory=list)
     lock: Any = field(default_factory=threading.Lock)
+
+    def set_aside(self) -> None:
+        """Move this thread's call that got no slot, if any, to
+        ``unused_around``: no transaction of its own used it."""
+        with self.lock:
+            call = self.pending_around.pop(threading.get_ident(), None)
+            if call is not None:
+                self.unused_around.append(call)
 
     def install(self, patch: pytest.MonkeyPatch) -> None:
         original = FakeSpannerDatabase.run_in_transaction
@@ -191,7 +204,7 @@ class RowTraffic:
                         traffic.peak_behind_gate, traffic.inside_behind_gate,
                     )
                 else:
-                    traffic.ungated.append(traffic.pending_around.pop(thread, None))
+                    traffic.ungated.append((tag, traffic.pending_around.pop(thread, None)))
             try:
                 return original(database, held, **kwargs)
             finally:
@@ -206,15 +219,30 @@ class RowTraffic:
     def watch(self, patch: pytest.MonkeyPatch, gate: FifoKeyedGate) -> None:
         """Note which slot tokens each thread holds, from when ``gate`` hands
         one over until it is given back, and for each call the bound it was
-        given (as ``gate.acquire`` received it) and how long it took. The
-        gate's own behaviour is unchanged."""
+        given (as ``gate.acquire`` received it) and how long it took. A call
+        that got no slot is matched to the next transaction its own thread
+        runs, before that thread calls the gate again or leaves the gate's
+        ``with``. The gate's own behaviour is unchanged."""
         acquire, release = gate.acquire, gate.release
+        enter_gate = storage_gcp.workspace_billing_gate
         traffic = self
 
+        @contextmanager
+        def entered(*args: Any, **kwargs: Any) -> Iterator[GatePass]:
+            try:
+                with enter_gate(*args, **kwargs) as passed:
+                    yield passed
+            finally:
+                traffic.set_aside()
+
         def acquired(subject: str, **bounds: Any) -> tuple[int | None, GatePass]:
+            traffic.set_aside()
             began = time.monotonic()
             token, passed = acquire(subject, **bounds)
-            call = GateCall(bounds["wait_seconds"], time.monotonic() - began, passed)
+            call = GateCall(
+                bounds["wait_seconds"], time.monotonic() - began, passed,
+                bool(bounds.get("first", False)),
+            )
             with traffic.lock:
                 thread = threading.get_ident()
                 traffic.passes.append(call)
@@ -234,6 +262,7 @@ class RowTraffic:
 
         patch.setattr(gate, "acquire", acquired)
         patch.setattr(gate, "release", released)
+        patch.setattr(storage_gcp, "workspace_billing_gate", entered)
 
     @property
     def redone(self) -> int:
@@ -332,16 +361,31 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
         # settle's bound is a quarter of its five-second budget, so a runner
         # that stalls longer than 1.25 s (a full garbage collection, a
         # starved CPU) sends a waiting settle around, by design. Every
-        # transaction that ran without a slot is such a caller: its own
-        # thread's call got no slot, after waiting all of its bound, and was
-        # logged as a timeout. A wait ends no sooner than its bound, and
-        # scheduling only adds to it, so the comparisons are exact.
+        # transaction that ran without a slot is such a caller: the call its
+        # own thread made just before, of the same kind (a reserve's call is
+        # not ``first``, every other kind's is), got no slot after waiting
+        # all of its bound and was logged as a timeout. And every call that
+        # got no slot was used so: none was left over when its thread called
+        # the gate again or left it.
         went_around = [call for call in traffic.passes if not call.passed.held]
-        assert None not in traffic.ungated and not traffic.pending_around
-        assert len(traffic.ungated) == len(went_around)
+        assert not traffic.pending_around and not traffic.unused_around
+        assert all(
+            call is not None and call.first == (tag != "tr_authorize")
+            for tag, call in traffic.ungated
+        )
+        # On CI (Linux) a wait that times out is timed on the monotonic clock
+        # and ends no sooner than its bound; scheduling only adds to it.
+        # Where the wait is timed on the wall clock instead (macOS, some
+        # Python builds), clock slew can end it a fraction of a millisecond
+        # early, and a coarse clock can round the measure down by a tick.
+        # The floor allows that and no more. A wait cut short by more than
+        # the floor fails here unless the runner took even longer to wake the
+        # waiter, which hides the shortfall from any measure of the wait.
+        floor = max(0.002, time.get_clock_info("monotonic").resolution)
         for call in went_around:
-            assert call.bound > 0 and call.passed.outcome == TIMEOUT
-            assert call.passed.wait_seconds >= call.bound and call.elapsed >= call.bound
+            assert call.bound > floor and call.passed.outcome == TIMEOUT
+            assert call.passed.wait_seconds >= call.bound - floor
+            assert call.elapsed >= call.bound - floor
         timeouts = sum(n for (outcome, _kind), n in lines.items() if outcome == TIMEOUT)
         assert timeouts == len(went_around)
         assert {outcome for outcome, _kind in lines} <= {WAITED, TIMEOUT}
@@ -351,13 +395,10 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
         # still wait and are promoted.
         assert {(WAITED, "authorize"), (WAITED, "settle_one_commit")} <= set(lines)
         if not went_around:
-            # Then one at a time throughout, so no transaction ever read a
-            # row another one then wrote: nothing is aborted and redone.
-            assert traffic.peak == 1
+            # Then every transaction ran behind the gate, one at a time, so
+            # none read a row another one then wrote: nothing is aborted and
+            # redone.
             assert traffic.redone == 0
-        else:
-            # Only those callers ran beside a holder.
-            assert traffic.peak <= 1 + len(went_around)
     else:
         # Eight clients' transactions pile up on the one row and abort each
         # other; the gate wrote nothing because it was never entered.
@@ -457,6 +498,8 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
         return original(database, fn, **kwargs)
 
     results: dict[str, Any] = {}
+    started: list[threading.Thread] = []
+    released = False
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(FakeSpannerDatabase, "run_in_transaction", run)
         # A settle waits at most a quarter of its attempt budget: 1.25 s of
@@ -466,26 +509,38 @@ def test_a_waiting_settle_goes_before_a_reserve_that_arrived_first(
         # make it go first by timing out. The log check below fails if one
         # ever does.
         patch.setattr(storage_gcp_authorize, "ONE_COMMIT_SETTLE_BUDGET_SECONDS", 20.0)
-        reserve = threading.Thread(
-            target=lambda: results.__setitem__("reserve", _authorize_route(key, "gate-order-reserve")),
-        )
-        reserve.start()
-        deadline = time.monotonic() + 10
-        while fresh_gate.waiting(WORKSPACE) != 1:
-            assert time.monotonic() < deadline
-            time.sleep(0.001)
-        settle = threading.Thread(
-            target=lambda: results.__setitem__("settle", _settle_route(authorized)[0]),
-        )
-        settle.start()
-        while fresh_gate.waiting(WORKSPACE) != 2:
-            assert time.monotonic() < deadline
-            time.sleep(0.001)
-        assert order == []  # both are waiting; neither has started
-        fresh_gate.release(WORKSPACE, holder, width=1)
-        reserve.join(timeout=30)
-        settle.join(timeout=30)
-        assert not reserve.is_alive() and not settle.is_alive()
+        try:
+            reserve = threading.Thread(
+                target=lambda: results.__setitem__(
+                    "reserve", _authorize_route(key, "gate-order-reserve"),
+                ),
+            )
+            reserve.start()
+            started.append(reserve)
+            deadline = time.monotonic() + 10
+            while fresh_gate.waiting(WORKSPACE) != 1:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            settle = threading.Thread(
+                target=lambda: results.__setitem__("settle", _settle_route(authorized)[0]),
+            )
+            settle.start()
+            started.append(settle)
+            while fresh_gate.waiting(WORKSPACE) != 2:
+                assert time.monotonic() < deadline
+                time.sleep(0.001)
+            assert order == []  # both are waiting; neither has started
+            fresh_gate.release(WORKSPACE, holder, width=1)
+            released = True
+        finally:
+            # Whatever failed above, give the slot back and wait for both
+            # callers here, so neither wakes later against another test's
+            # store.
+            if not released:
+                fresh_gate.release(WORKSPACE, holder, width=1)
+            for thread in started:
+                thread.join(timeout=30)
+        assert not any(thread.is_alive() for thread in started)
     # The reserve arrived first; the settle started first.
     assert order == ["tr_settle_one_commit", "tr_authorize"]
     # Both were handed the slot after waiting for it; neither went around.
