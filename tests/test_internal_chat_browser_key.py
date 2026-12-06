@@ -52,7 +52,8 @@ from trusted_router.routes.internal.chat_browser_key import (
 from trusted_router.spend_windows import KeyLimitExceeded
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_codec import json_body
-from trusted_router.storage_models import Member
+from trusted_router.storage_key_usage import chat_browser_key_consumed, chat_browser_key_freeze
+from trusted_router.storage_models import ApiKey, ApiKeyUsageSnapshot, Member
 
 # The browser's Origin for TestClient's default base URL. Local and test
 # environments compare against the request's own base URL.
@@ -697,15 +698,35 @@ def _sets_a_role(target: ast.AST) -> bool:
         return any(_sets_a_role(element) for element in target.elts)
     if isinstance(target, ast.Starred):
         return _sets_a_role(target.value)
+    if isinstance(target, ast.Subscript):
+        return isinstance(target.slice, ast.Constant) and target.slice.value == "role"
     return False
+
+
+def _kind_bindings(tree: ast.Module) -> set[str]:
+    """Names bound to the member kind at module or class level."""
+    names: set[str] = set()
+    bodies = [tree.body]
+    while bodies:
+        for statement in bodies.pop():
+            if isinstance(statement, ast.ClassDef):
+                bodies.append(statement.body)
+            elif (
+                isinstance(statement, ast.Assign | ast.AnnAssign)
+                and isinstance(statement.value, ast.Constant) and _names_the_member_kind(statement.value.value)
+            ):
+                targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+                names |= {target.id for target in targets if isinstance(target, ast.Name)}
+    return names
 
 
 def _touches_a_membership_row(node: ast.AST, kind_names: set[str]) -> bool:
     """The members collection (any use, aliases included), the member kind
-    (a literal anywhere, quoted SQL, or a module name bound to either), or a
-    role set on any object (an assignment in any target form, setattr, or a
-    dataclasses.replace with role)."""
-    if isinstance(node, ast.Attribute) and node.attr == "members":
+    (a literal anywhere, quoted SQL, or a name bound to either at module or
+    class level in any source module, used directly, as an attribute, or
+    through an import alias), or a role set on any object (an assignment in
+    any target form, setattr, or a dataclasses.replace with role)."""
+    if isinstance(node, ast.Attribute) and node.attr in {"members", *kind_names}:
         return True
     if isinstance(node, ast.Constant) and _names_the_member_kind(node.value):
         return True
@@ -725,15 +746,13 @@ def _touches_a_membership_row(node: ast.AST, kind_names: set[str]) -> bool:
     return False
 
 
-def _membership_row_access(source: str, module: str) -> set[tuple[str, str]]:
+def _membership_row_access(source: str, module: str, bound_elsewhere: set[str]) -> set[tuple[str, str]]:
     tree = ast.parse(source)
-    kind_names = {
-        target.id
-        for statement in tree.body
-        if isinstance(statement, ast.Assign | ast.AnnAssign)
-        and isinstance(statement.value, ast.Constant) and _names_the_member_kind(statement.value.value)
-        for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
-        if isinstance(target, ast.Name)
+    bound = _kind_bindings(tree) | bound_elsewhere
+    kind_names = bound | {
+        alias.asname
+        for statement in ast.walk(tree) if isinstance(statement, ast.ImportFrom)
+        for alias in statement.names if alias.name in bound and alias.asname
     }
     found: set[tuple[str, str]] = set()
 
@@ -752,10 +771,10 @@ def _membership_row_access(source: str, module: str) -> set[tuple[str, str]]:
     return found
 
 
-def _planted(body: str, prelude: str = "") -> str:
-    return prelude + "class S:\n    def m(self, t, w, u, r, key, m, existing, conn, grant):\n" + "".join(
-        f"        {line}\n" for line in body.splitlines()
-    )
+def _planted(body: str, prelude: str = "", class_prelude: str = "") -> str:
+    return prelude + f"class S:\n    {class_prelude}\n" + (
+        "    def m(self, t, w, u, r, key, m, existing, conn, grant):\n"
+    ) + "".join(f"        {line}\n" for line in body.splitlines())
 
 
 @pytest.mark.parametrize(("source", "touches"), [
@@ -771,17 +790,31 @@ def _planted(body: str, prelude: str = "") -> str:
     (_planted('self._insert_entity_once_tx(conn, "member", key, m)'), True),
     (_planted('t.insert_or_update(table="tr_entities", columns=COLUMNS, values=[("member", key, m)])'), True),
     (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='KIND = "member"\n'), True),
+    (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='KIND: str = "member"\n'), True),
+    (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='DEFAULTS.kind = KIND = "member"\n'), True),
+    (_planted("self._write_entity_tx(t, self.KIND, key, m)", class_prelude='KIND = "member"'), True),
+    (_planted("self._write_entity_tx(t, MEMBER_KIND, key, m)", prelude="from x import MEMBER_KIND\n"), True),
+    (_planted("self._write_entity_tx(t, K, key, m)", prelude="from x import MEMBER_KIND as K\n"), True),
+    (_planted("self._write_entity_tx(t, models.MEMBER_KIND, key, m)", prelude="import x as models\n"), True),
+    (_planted("self.members[key] = Row(w, u, r)", prelude="from x import Member as Row\n"), True),
     (_planted("conn.execute(\"UPDATE tr_entities SET body = %s WHERE kind = 'member' AND id = %s\", (m, key))"), True),
     (_planted("def txn(t):\n    self._write_entity_tx(t, 'member', key, m)"), True),
     (_planted("existing.role = r"), True),
     (_planted("existing.role: str = r"), True),
     (_planted("existing.role += r"), True),
+    (_planted("existing.role, existing.user_id = r, u"), True),
+    (_planted("[existing.user_id, existing.role] = [u, r]"), True),
     (_planted("*rest, existing.role = [u, r]"), True),
+    (_planted("first, *existing.role = [u, r]"), True),
+    (_planted('existing.__dict__["role"] = r'), True),
+    (_planted('setattr(existing, "role", r)'), True),
     (_planted('existing.__setattr__("role", r)'), True),
     (_planted("updated = replace(existing, role=r)"), True),
     (_planted("self.users[key] = m"), False),
     (_planted('self._write_entity_tx(t, "user", key, m)'), False),
     (_planted('self._write_entity_tx(t, KIND, key, m)', prelude='KIND = "user"\n'), False),
+    (_planted("self._write_entity_tx(t, K, key, m)", prelude="from x import USER_KIND as K\n"), False),
+    (_planted('grant.__dict__["name"] = r'), False),
     (_planted("grant.name = r"), False),
     (_planted('setattr(grant, "name", r)'), False),
     (_planted("updated = replace(existing, name=r)"), False),
@@ -790,8 +823,10 @@ def _planted(body: str, prelude: str = "") -> str:
 def test_the_inventory_sees_each_way_a_store_reaches_a_membership_row(source: str, touches: bool) -> None:
     """Each form the inventory below reads, planted alone in a method of a
     store module (a nested function counts as its method), with forms that
-    must not count."""
-    assert _membership_row_access(source, "storage_x.py") == ({("storage_x.py", "S.m")} if touches else set())
+    must not count. MEMBER_KIND stands for a name another module binds to
+    the kind."""
+    found = _membership_row_access(source, "storage_x.py", {"MEMBER_KIND"})
+    assert found == ({("storage_x.py", "S.m")} if touches else set())
 
 
 def test_the_store_methods_that_write_membership_rows_are_the_known_ones() -> None:
@@ -806,9 +841,14 @@ def test_the_store_methods_that_write_membership_rows_are_the_known_ones() -> No
     back as a member has none live. Every store function that touches a
     membership row is listed in MEMBERSHIP_ROW_ACCESS; a new one must keep
     those rules (or freeze the user's chat keys first) and then join it."""
+    # A binding of the kind spells it, so only modules that do are parsed.
+    bound = set().union(*(
+        _kind_bindings(ast.parse(source))
+        for path in sorted(SRC.rglob("*.py")) if "member" in (source := path.read_text())
+    ))
     found: set[tuple[str, str]] = set()
     for path in sorted(SRC.glob("storage*.py")):
-        found |= _membership_row_access(path.read_text(), path.name)
+        found |= _membership_row_access(path.read_text(), path.name, bound)
     assert found == set(MEMBERSHIP_ROW_ACCESS)
 
 
@@ -860,6 +900,21 @@ def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client
     assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [issued.hash]
 
 
+@pytest.mark.parametrize(("byok_counts", "consumed"), [(True, 1_111), (False, 1_011)])
+def test_a_frozen_chat_keys_limit_is_what_it_has_used_and_holds(byok_counts: bool, consumed: int) -> None:
+    """The freeze lowers the limit to the key's use, its BYOK use when its
+    limit counts BYOK, and its holds, so the next hold is refused."""
+    key = ApiKey(
+        hash="kh", salt="s", secret_hash="x", lookup_hash="lh", name="n", label="l",  # noqa: S106 - inert digest.
+        workspace_id="ws", creator_user_id="u", limit_microdollars=5_000, include_byok_in_limit=byok_counts,
+    )
+    snapshot = ApiKeyUsageSnapshot(
+        api_key=key, usage_microdollars=1_000, byok_usage_microdollars=100, reserved_microdollars=11, windows={},
+    )
+    assert chat_browser_key_consumed(snapshot) == consumed
+    assert chat_browser_key_freeze(snapshot) == {"disabled": True, "limit_microdollars_at_most": consumed}
+
+
 @pytest.mark.parametrize("role", ["member", "admin"])
 def test_spanner_add_members_writes_each_row_once(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
     """Spanner reads none of a transaction's own mutations, so an add naming
@@ -906,9 +961,12 @@ def test_postgres_add_members_keeps_a_manager_committed_after_its_read(monkeypat
     user = store.ensure_user("pg-raced@example.com")
     read = store._read_entity_tx
     raced: list[str] = []
+    locked: list[bool] = []
 
     def read_then_race(connection: Any, kind: str, entity_id: str, cls: Any, **options: Any) -> Any:
         found = read(connection, kind, entity_id, cls, **options)
+        if kind == "member":
+            locked.append(options.get("for_update", False))
         if kind == "member" and found is None and not raced:
             raced.append(entity_id)
             connection.execute(
@@ -920,6 +978,9 @@ def test_postgres_add_members_keeps_a_manager_committed_after_its_read(monkeypat
     monkeypatch.setattr(store, "_read_entity_tx", read_then_race)
     [kept] = store.add_members(workspace.id, ["pg-raced@example.com"])
     assert raced == [f"{workspace.id}#{user.id}"]
+    # Both reads, before the insert and after it conflicts, lock the row.
+    # SQLite has no row locks to observe, so this pins the calls.
+    assert locked == [True, True]
     assert kept.role == "admin"
     assert {row.user_id: row.role for row in store.list_members(workspace.id)}[user.id] == "admin"
     conn._raw.close()

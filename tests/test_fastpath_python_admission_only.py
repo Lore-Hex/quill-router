@@ -432,12 +432,30 @@ def _parse_key(*lines: str) -> str:
     (_parse_key('pythonOnly, ok := f.boolean("python_admission_only_v2")'), False),
     (_parse_key("return KeyFacts{}") + 'func other(f fields) {\n\tf.boolean("python_admission_only")\n}\n', False),
     ('func other(f fields) {\n\tf.boolean("python_admission_only")\n}\n', False),
+    (
+        'func ParseKey(body string, read func(string) bool) KeyFacts {\n'
+        '\tf.boolean("python_admission_only")\n}\n',
+        True,
+    ),
+    ('func ParseKey(opts struct{ strict bool }) KeyFacts {\n\tf.boolean("python_admission_only")\n}\n', True),
+    ('func ParseKey(f fields) KeyFacts {return f.boolean("python_admission_only")}', True),
+    ('func ParseKey(f fields) KeyFacts {\n\tf.boolean("python_admission_only")\n', False),
+    ("func ParseKey(f fields", False),
 ])
 def test_the_guard_reads_the_field_in_parse_key_code_alone(source: str, reads: bool) -> None:
     """A .boolean read of the field's own literal, on any receiver, inside
-    ParseKey; never one in a comment, inside a raw or interpreted string, or
-    in another function."""
+    ParseKey (whose parameters may hold parentheses and braces); never one
+    in a comment, inside a raw or interpreted string, in another function,
+    or in a ParseKey whose body never closes."""
     assert _enforce_is_safe("enforce", source) is reads
+
+
+def test_the_guards_code_view_sets_each_literal_and_comment_aside() -> None:
+    """Comments become a space, so no two tokens join; raw strings and runes
+    are emptied; each interpreted string becomes its number."""
+    code, texts = _go_code('a := "x"+`y`+\'z\' // c\nb := "w"/* d */+c')
+    assert code == 'a := "0"+``+\' \'  \nb := "1" +c'
+    assert texts == ["x", "w"]
 
 
 @pytest.mark.xdist_group("fastpath-pinned-source")

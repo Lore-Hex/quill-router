@@ -288,17 +288,22 @@ def test_add_members_keeps_a_manager_another_add_wrote_after_its_read(
     assert {row.user_id: row.role for row in store.list_members(workspace_id)}[kept.user_id] == "admin"
 
 
-def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_id, workspace_id):
+def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_id, workspace_id, monkeypatch):
     """API key auth reads no membership, so a removed user's chat keys would
     stay usable, and an admin's (which carry no python_admission_only) would
     stay live were the user added back as a member. remove_members freezes
     every indexed chat key of the user's in the workspace that can still take
-    a hold: disabled, and its limit cut to what it has used and holds. A key
-    already frozen is not written again, and other users' keys are untouched."""
+    a hold: disabled, and its limit cut to what it has used and holds. That
+    includes an enabled key already at its limit; a key already frozen is not
+    written again, and other users' keys are untouched."""
     admin_email = f"removed-{unique}@example.com"
     [admin] = store.add_members(workspace_id, [admin_email], role="admin")
     keys = {}
-    for who, creator in (("admin", admin.user_id), ("already frozen", admin.user_id), ("owner", user_id)):
+    makers = (
+        ("admin", admin.user_id), ("at its limit", admin.user_id), ("already frozen", admin.user_id),
+        ("owner", user_id),
+    )
+    for who, creator in makers:
         _raw, key = store.create_api_key(
             workspace_id=workspace_id, name=f"chat-browser-{who}", creator_user_id=creator,
             limit_microdollars=5_000_000,
@@ -306,6 +311,15 @@ def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_
         store.record_chat_browser_key(workspace_id, creator, key.hash)
         keys[who] = key
     earlier = store.update_key(keys["already frozen"].hash, {"disabled": True, "limit_microdollars_at_most": 0})
+    store.update_key(keys["at its limit"].hash, {"limit_microdollars_at_most": 0})
+    update_key = store.update_key
+    written = []
+
+    def record(key_hash, patch):
+        written.append(key_hash)
+        return update_key(key_hash, patch)
+
+    monkeypatch.setattr(store, "update_key", record)
     try:
         store.remove_members(workspace_id, [admin.user_id])
     except NotImplementedError:
@@ -313,8 +327,10 @@ def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_
         assert type(store).__name__ == "PostgresStore"
         return
     assert admin.user_id not in {row.user_id for row in store.list_members(workspace_id)}
-    frozen = store.get_key_by_hash(keys["admin"].hash)
-    assert frozen is not None and frozen.disabled and frozen.limit_microdollars == 0
+    assert sorted(written) == sorted([keys["admin"].hash, keys["at its limit"].hash])
+    for who in ("admin", "at its limit"):
+        frozen = store.get_key_by_hash(keys[who].hash)
+        assert frozen is not None and frozen.disabled and frozen.limit_microdollars == 0
     untouched = store.get_key_by_hash(keys["already frozen"].hash)
     assert untouched is not None and earlier is not None and untouched.updated_at == earlier.updated_at
     kept = store.get_key_by_hash(keys["owner"].hash)
