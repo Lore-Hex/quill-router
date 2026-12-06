@@ -237,8 +237,9 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
         raise
     finally:
         # Sessions are deleted over the open channel, then the channels close.
-        # Both always run; the first failure is raised, and a teardown failure
-        # never replaces the one already propagating from the test.
+        # Both always run, even after an interrupt, so no watched channel is
+        # left for the garbage collector; raise_teardown_errors picks what
+        # propagates.
         cleanup_errors: list[BaseException] = []
         for cleanup in (lambda: store._database.close(), lambda: close_store_channels(store)):
             try:
@@ -248,20 +249,43 @@ def emulator_store(instance_id: str) -> Iterator[Any]:
         raise_teardown_errors(original_error, cleanup_errors)
 
 
-def raise_teardown_errors(original_error: BaseException | None, cleanup_errors: list[BaseException]) -> None:
-    """Raise the first teardown failure only when nothing else is failing.
+# Exits that end the run. They propagate ahead of any failure.
+_ABORTS = (KeyboardInterrupt, SystemExit, pytest.exit.Exception)
+# Exits that are not failures. They pass through a clean teardown untouched,
+# and never hide a failing one: pytest reports them without their notes, and
+# generator.close() discards GeneratorExit. pytest.xfail.Exception subclasses
+# pytest.fail.Exception, so it is named here explicitly.
+_NOT_FAILURES = (pytest.skip.Exception, pytest.xfail.Exception, GeneratorExit)
 
-    Every other failure is attached as a note to the one that propagates, so a
-    channel-close error neither hides the test's own failure or the session
-    cleanup's, nor disappears.
+
+def raise_teardown_errors(original_error: BaseException | None, cleanup_errors: list[BaseException]) -> None:
+    """Decide what leaves emulator_store once both cleanups have run.
+
+    original_error is what the setup or the test raised, if anything. In order:
+    the first abort (KeyboardInterrupt, SystemExit, pytest.exit) wherever it
+    happened; else the test's own failure; else the first cleanup failure. A
+    clean teardown leaves original_error to propagate untouched. Everything
+    else rides on the winner as a note, so nothing disappears. original_error
+    is never raised here: it propagates from the except clause with its own
+    traceback.
     """
-    failures = ([original_error] if original_error is not None else []) + cleanup_errors
-    if not failures:
+    raised = ([original_error] if original_error is not None else []) + cleanup_errors
+    aborts = [error for error in raised if isinstance(error, _ABORTS)]
+    primary: BaseException
+    if aborts:
+        primary = aborts[0]
+    elif original_error is not None and not isinstance(original_error, _NOT_FAILURES):
+        primary = original_error
+    elif cleanup_errors:
+        primary = cleanup_errors[0]
+    else:
         return
-    primary, *others = failures
-    for other in others:
-        primary.add_note(f"emulator_store teardown also failed: {other!r}")
-    if original_error is None:
+    for other in raised:
+        if other is original_error and other is not primary:
+            primary.add_note(f"emulator_store teardown began while this propagated: {other!r}")
+        elif other is not primary:
+            primary.add_note(f"emulator_store teardown also failed: {other!r}")
+    if primary is not original_error:
         raise primary
 
 

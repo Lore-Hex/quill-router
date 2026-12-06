@@ -6,10 +6,15 @@ left open is freed later by the cyclic garbage collector, inside whichever
 test triggers the collection, and that test's thread waits for every watched
 close: the native shadow observation tests lost their real-time deadlines to
 such pauses. See close_store_channels in spanner_emulator.py.
+
+The teardown always runs both cleanups, and what propagates follows
+raise_teardown_errors: an abort first, then the test's own failure, then the
+first cleanup failure. Skips, xfails and generator closes pass through a clean
+teardown untouched and never hide a failing one.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
+import traceback
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -17,12 +22,19 @@ import pytest
 
 from tests.conformance.spanner_emulator import emulator_store
 
+ORIGINAL_NOTE = "emulator_store teardown began while this propagated: {!r}"
+CLEANUP_NOTE = "emulator_store teardown also failed: {!r}"
+CLEANUPS = ("sessions", "channels")
 
-def _recording_store(monkeypatch, calls, failing):
+
+def _install(monkeypatch, errors):
+    """Fake the store; errors maps "reader", "sessions" or "channels" to what it raises."""
+    calls: list[str] = []
+
     def step(name):
         calls.append(name)
-        if name in failing:
-            raise RuntimeError(name)
+        if errors.get(name) is not None:
+            raise errors[name]
 
     class Transport:
         def close(self):
@@ -39,12 +51,58 @@ def _recording_store(monkeypatch, calls, failing):
             self._database = Database()
 
     def reader(**kwargs):
-        if "reader" in failing:
-            raise RuntimeError("reader")
+        if errors.get("reader") is not None:
+            raise errors["reader"]
         return SimpleNamespace(**kwargs)
 
     monkeypatch.setattr("trusted_router.storage_gcp.SpannerStore", Store)
     monkeypatch.setattr("tests.fakes.analytics_pipeline.OutboxAnalyticsReader", reader)
+    return calls
+
+
+def _exit_of(run):
+    """What run() raised, any BaseException included, or None."""
+    try:
+        run()
+    except BaseException as exc:
+        return exc
+    return None
+
+
+def _run_store(monkeypatch, errors):
+    calls = _install(monkeypatch, errors)
+    entered: list[bool] = []
+
+    def use():
+        with emulator_store("offline"):
+            entered.append(True)
+            if errors.get("body") is not None:
+                raise errors["body"]
+
+    return _exit_of(use), calls, bool(entered)
+
+
+def _check(raised, errors, calls, entered, winner, noted):
+    """winner: the step whose exception propagates, or None. noted: the other
+    steps whose exceptions ride on it as notes, in the order they happened."""
+    # Both cleanups ran, sessions first, whatever happened; the body ran
+    # only when the setup did not fail.
+    assert calls == ["sessions", "channels"]
+    assert entered is (errors.get("reader") is None)
+    if winner is None:
+        assert raised is None
+        return
+    # The very instance propagates, so its type, and with it pytest's
+    # reported outcome, and its traceback are the original's.
+    assert raised is errors[winner]
+    assert getattr(raised, "__notes__", []) == [
+        (CLEANUP_NOTE if step in CLEANUPS else ORIGINAL_NOTE).format(errors[step]) for step in noted
+    ]
+    frames = traceback.extract_tb(raised.__traceback__)
+    assert frames[-1].name == {"reader": "reader", "body": "use"}.get(winner, "step")
+    if winner in ("reader", "body"):
+        # Propagated from the except clause, never re-raised by the teardown.
+        assert "raise_teardown_errors" not in [frame.name for frame in frames]
 
 
 # Each case lists the failing steps in the order they happen: the reader is
@@ -61,24 +119,96 @@ def _recording_store(monkeypatch, calls, failing):
     ("sessions", "channels"),
     ("body", "sessions", "channels"),
 ], ids=lambda failing: "+".join(failing) or "clean")
-def test_teardown_closes_channels_and_raises_the_first_failure(monkeypatch, failing):
-    calls: list[str] = []
-    _recording_store(monkeypatch, calls, failing)
-    with ExitStack() as stack:
-        raised = stack.enter_context(pytest.raises(RuntimeError)) if failing else None
+def test_the_first_failure_propagates_with_later_ones_as_notes(monkeypatch, failing):
+    errors = {step: RuntimeError(step) for step in failing}
+    raised, calls, entered = _run_store(monkeypatch, errors)
+    _check(raised, errors, calls, entered, failing[0] if failing else None, failing[1:])
+
+
+def _skip():
+    return pytest.skip.Exception("skipped")
+
+
+def _xfail():
+    return pytest.xfail.Exception("xfailed")
+
+
+def _fail():
+    return pytest.fail.Exception("failed")
+
+
+def _error(name):
+    return lambda: RuntimeError(name)
+
+
+ABORTS = {
+    "interrupt": KeyboardInterrupt,
+    "system-exit": lambda: SystemExit(3),
+    "pytest-exit": lambda: pytest.exit.Exception("exit"),
+}
+
+
+# (id, what each step raises, winner, noted)
+CASES = [
+    # pytest.fail is a real failure: it wins over the teardown's.
+    ("fail+teardown", {"body": _fail, "sessions": _error("sessions"), "channels": _error("channels")},
+     "body", ["sessions", "channels"]),
+    ("fail", {"body": _fail}, "body", []),
+    # Skips and xfails pass a clean teardown untouched, and lose to a
+    # failing one: pytest would report them without the notes.
+    ("skip", {"body": _skip}, "body", []),
+    ("skip+teardown", {"body": _skip, "sessions": _error("sessions"), "channels": _error("channels")},
+     "sessions", ["body", "channels"]),
+    ("xfail", {"body": _xfail}, "body", []),
+    ("xfail+teardown", {"body": _xfail, "channels": _error("channels")}, "channels", ["body"]),
+]
+for name, abort in ABORTS.items():
+    CASES += [
+        # An abort wins wherever it happens, and both cleanups still run.
+        (f"{name}", {"body": abort}, "body", []),
+        (f"{name}+teardown", {"body": abort, "sessions": _error("sessions")}, "body", ["sessions"]),
+        (f"body+{name}-in-sessions", {"body": _error("body"), "sessions": abort}, "sessions", ["body"]),
+        (f"body+{name}-in-channels", {"body": _error("body"), "channels": abort}, "channels", ["body"]),
+        (f"sessions+{name}-in-channels", {"sessions": _error("sessions"), "channels": abort},
+         "channels", ["sessions"]),
+        (f"{name}-in-sessions", {"sessions": abort}, "sessions", []),
+        (f"reader+{name}-in-channels", {"reader": _error("reader"), "channels": abort}, "channels", ["reader"]),
+        (f"skip+{name}-in-channels", {"body": _skip, "channels": abort}, "channels", ["body"]),
+        (f"xfail+{name}-in-sessions", {"body": _xfail, "sessions": abort}, "sessions", ["body"]),
+    ]
+# The first abort wins over a later one.
+CASES.append(("interrupt+pytest-exit-in-channels",
+              {"body": KeyboardInterrupt, "channels": ABORTS["pytest-exit"]}, "body", ["channels"]))
+
+
+@pytest.mark.parametrize(("raises", "winner", "noted"), [case[1:] for case in CASES], ids=[case[0] for case in CASES])
+def test_aborts_win_and_outcomes_never_hide_a_failing_teardown(monkeypatch, raises, winner, noted):
+    errors = {step: make() for step, make in raises.items()}
+    raised, calls, entered = _run_store(monkeypatch, errors)
+    _check(raised, errors, calls, entered, winner, noted)
+
+
+@pytest.mark.parametrize("teardown_fails", [False, True], ids=["clean", "failing"])
+def test_a_closed_generator_never_swallows_a_failing_teardown(monkeypatch, teardown_fails):
+    # generator.close() throws GeneratorExit at the yield and discards it, so
+    # a teardown failure recorded only as its note would vanish.
+    failure = RuntimeError("channels")
+    calls = _install(monkeypatch, {"channels": failure if teardown_fails else None})
+
+    def holder():
         with emulator_store("offline"):
-            if "body" in failing:
-                raise RuntimeError("body")
-    # Sessions are deleted over the open channel first. The channels close
-    # whatever failed, including a store that failed before its test began.
+            yield
+
+    generator = holder()
+    next(generator)
+    raised = _exit_of(generator.close)
     assert calls == ["sessions", "channels"]
-    if raised is not None:
-        # The first failure propagates; each later teardown failure rides on
-        # it as a note instead of replacing it.
-        assert str(raised.value) == failing[0]
-        assert getattr(raised.value, "__notes__", []) == [
-            f"emulator_store teardown also failed: {RuntimeError(later)!r}" for later in failing[1:]
-        ]
+    if teardown_fails:
+        assert raised is failure
+        assert raised.__notes__ == [ORIGINAL_NOTE.format(raised.__context__)]
+        assert isinstance(raised.__context__, GeneratorExit)
+    else:
+        assert raised is None
 
 
 @pytest.mark.xdist_group("conformance-spanner-emulator")
