@@ -17,9 +17,13 @@ def test_abliterated_model_discovery(client: TestClient, monkeypatch: pytest.Mon
     catalog = BeautifulSoup(client.get("/models").text, "html.parser")
     card = catalog.select_one(f'[data-model-id="{model_id}"]')
     assert card and "uncensored" in str(card["data-search-text"])
+    assert "Abliterated/Uncensored" in card.select_one("h2").get_text()
     picker = client.get("/v1/models/picker").json()["data"]
-    assert "uncensored" in next(row for row in picker if row["id"] == model_id)["search_aliases"]
+    row = next(row for row in picker if row["id"] == model_id)
+    assert "Abliterated/Uncensored" in row["name"]
+    assert "uncensored" in row["search_aliases"]
     detail = BeautifulSoup(client.get(f"/models/{model_id}").text, "html.parser")
+    assert "Abliterated/Uncensored" in detail.select_one("h1").get_text()
     description = detail.select_one('meta[name="description"]')
     assert description and "uncensored" in str(description["content"]).lower()
     assert detail.select_one('.md-hero a[href="/uncensored-ai-models"]')

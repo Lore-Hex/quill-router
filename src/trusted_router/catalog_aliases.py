@@ -1,5 +1,6 @@
 """Reviewed model equivalences, independent of provider-native request IDs."""
 
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 
@@ -31,6 +32,26 @@ def model_search_aliases(model_id: str, name: str) -> str:
     if "abliterate" in identity or "uncensored" in identity:
         return "abliterated uncensored AI models"
     return ""
+
+
+# The DeepSeek guide cites the publisher's ABLITERATED alias for these checkpoints.
+_DOCUMENTED_ABLITERATED_IDS = {
+    "dealignai/deepseek-v4.1-flash-1017-uncensored",
+    "dealignai/deepseek-v4.1-flash-1017-uncensored-fp8",
+}
+
+
+def model_display_name(model: Model) -> str:
+    """Pair the two discovery terms on variants explicitly labeled as abliterated."""
+    name = model.name
+    identity = f"{model.id.rsplit('/', 1)[-1]} {name.rsplit('/', 1)[-1]}".casefold()
+    if "abliterate" not in identity and model.id not in _DOCUMENTED_ABLITERATED_IDS:
+        return name
+    if "abliterated/uncensored" in name.casefold():
+        return name
+    label = "Abliterated/Uncensored"
+    updated, count = re.subn(r"\b(?:abliterated|uncensored)\b", label, name, count=1, flags=re.I)
+    return updated if count else f"{name} ({label})"
 
 
 def canonical_listing_id(model_id: str, models: Mapping[str, object]) -> str:

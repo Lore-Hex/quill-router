@@ -79,7 +79,11 @@ from trusted_router.catalog import (
     published_context_length,
     serves_bare_chat,
 )
-from trusted_router.catalog_aliases import is_listing_alias, model_search_aliases
+from trusted_router.catalog_aliases import (
+    is_listing_alias,
+    model_display_name,
+    model_search_aliases,
+)
 from trusted_router.catalog_data import AUTHORS_NAMING_NO_MAKER, maker_provider_slug
 from trusted_router.catalog_usage_policy import provider_usage_estimation_policy
 from trusted_router.competitor_comparisons import (
@@ -2637,9 +2641,10 @@ def _format_uptime(value: float | None, decimals: int = 4) -> str:
 
 def _seo_model_name(model: Model) -> str:
     prefix = f"{model.provider}: "
-    if model.name.lower().startswith(prefix.lower()):
-        return model.name[len(prefix) :]
-    return model.name
+    name = model_display_name(model)
+    if name.lower().startswith(prefix.lower()):
+        return name[len(prefix) :]
+    return name
 
 
 def _hero_model_name(model: Model) -> str:
@@ -6569,7 +6574,7 @@ def _model_view(model: Model, *, test_mode: bool = False) -> dict[str, object]:
     ]
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -7072,7 +7077,7 @@ def _model_detail_view(
     )
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "provider": publisher.name,
         "publisher_slug": publisher.slug,
         "context_length": f"{context_length:,}",
@@ -8350,7 +8355,7 @@ def _provider_model_rows(provider_slug: str, *, test_mode: bool = False) -> list
         rows.append(
             {
                 "id": model.id,
-                "name": model.name,
+                "name": model_display_name(model),
                 "detail_href": f"/models/{model.id}",
                 "benchmarks_href": (
                     f"/models/{model.id}/benchmarks" if scores_for_model(model.id) else None
@@ -8486,7 +8491,7 @@ def _model_service_node(settings: Settings, model: Model, site_url: str) -> dict
         brand["logo"] = _absolute_url(settings, provider_logo_url(publisher.slug))
     return {
         "@type": "Service",
-        "name": model.name,
+        "name": model_display_name(model),
         "description": (
             f"{model.name} via TrustedRouter. Prepaid reranking through POST /v1/rerank; "
             "pricing shown is USD per million input tokens."
