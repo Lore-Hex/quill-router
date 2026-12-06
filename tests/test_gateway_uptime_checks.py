@@ -175,6 +175,21 @@ def test_each_policy_notifies_the_channel_of_the_balancers_emergency_page() -> N
     assert "${local.gateway_uptime_runbook}" in policy
 
 
+def test_the_page_says_when_off_is_not_enough() -> None:
+    # Answering /health is not attesting: below the reconciler's floor `off`
+    # publishes nothing, and the backup names follow only on a Route 53 copy.
+    policy = resource(source(), "google_monitoring_alert_policy", "gateway_api_uptime")
+    content = attribute(policy, "content")
+    assert len(content) == 1
+    for phrase in (
+        "With at least two gateways attested",
+        "below that floor",
+        '\\"Below the floor, by hand\\"',
+        "`tools/sync-route53-api-aliases.py --apply`",
+    ):
+        assert phrase in content[0], phrase
+
+
 def test_no_condition_can_hit_the_retest_window_limit() -> None:
     text = source()
     assert "condition_prometheus_query_language" not in text

@@ -173,6 +173,7 @@ def test_a_fatal_line_notifies_at_once() -> None:
     assert attribute(policy, "comparison") == ['"COMPARISON_GT"']
     assert attribute(policy, "threshold_value") == ["0"]
     assert attribute(policy, "duration") == ['"0s"']
+    assert attribute(policy, "auto_close") == ['"1800s"']
     assert attribute(policy, "per_series_aligner") == ['"ALIGN_SUM"']
     assert attribute(policy, "cross_series_reducer") == ['"REDUCE_SUM"']
     assert attribute(policy, "severity") == ['"CRITICAL"']
@@ -192,6 +193,26 @@ def test_the_fatal_page_says_how_to_get_off_the_balancer_below_the_floor() -> No
         assert phrase in content[0], phrase
 
 
+def test_the_stall_page_covers_the_names_a_hand_publish_leaves() -> None:
+    # The runbook's hand publish writes the canonical record and its mirror;
+    # NYTE's plain name is reconciled by every pass that runs, so with no
+    # pass running it keeps whatever the last one left. A guard that stops
+    # before any name is reconciled leaves it the same way.
+    stalled = resource(source(), "google_monitoring_alert_policy", "dns_reconciler_stalled")
+    content = attribute(stalled, "content")
+    assert len(content) == 1
+    for phrase in (
+        "api.nytokenexchange.com (zone exchange-nytokenexchange-com)",
+        "execute the job once by hand",
+        "read `owner=` and `expires_in=`",
+        '\\"Below the floor, by hand\\"',
+    ):
+        assert phrase in content[0], phrase
+    assert "expires on its own" not in content[0]
+    fatal = resource(source(), "google_monitoring_alert_policy", "dns_reconciler_fatal")
+    assert "api.nytokenexchange.com included" in attribute(fatal, "content")[0]
+
+
 def test_ten_minutes_without_a_finished_pass_notifies() -> None:
     policy = resource(source(), "google_monitoring_alert_policy", "dns_reconciler_stalled")
     assert metric_filter(policy) == [
@@ -201,6 +222,9 @@ def test_ten_minutes_without_a_finished_pass_notifies() -> None:
     assert len(re.findall(r"^\s*condition_absent \{$", policy, re.MULTILINE)) == 1
     assert "condition_threshold" not in policy
     assert attribute(policy, "duration") == ['"600s"']
+    # Auto-close counts time without data, which for an absence condition is
+    # the stall itself; at the maximum it cannot close an open stall.
+    assert attribute(policy, "auto_close") == ['"604800s"']
     # One-minute points, so the ten minutes are the wait and not ten more.
     assert attribute(policy, "alignment_period") == ['"60s"']
     assert attribute(policy, "per_series_aligner") == ['"ALIGN_SUM"']
