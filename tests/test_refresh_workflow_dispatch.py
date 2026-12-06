@@ -120,7 +120,7 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before = 'if [ -n "${ci_run_id}" ]; then\n      # Once the listing has found the run'
         after = 'if false; then\n      # Once the listing has found the run'
     elif guard == "skip_branch_push":
-        before = 'git push --force origin "HEAD:refs/heads/${BRANCH}"'
+        before = 'timeout -k 10 120 git push --force origin "HEAD:refs/heads/${BRANCH}"'
         after = f"if false; then {before}; fi"
     elif guard == "deploy_dispatch":
         # Put back the deploy dispatch publication made after its main push.
@@ -179,6 +179,20 @@ def remove_publication_guard(script: str, guard: str) -> str:
         # Dispatch a CI run however late it is.
         before = 'if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then\n    queue_recompute'
         after = 'if false; then\n    queue_recompute'
+    elif guard == "deadline_checked_before_push":
+        # Check the dispatch deadline before the branch push, as before.
+        push = 'timeout -k 10 120 git push --force origin "HEAD:refs/heads/${BRANCH}"\n'
+        check = ('if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then\n'
+                 '    queue_recompute "no time remains to wait for an exact-SHA CI run"\n'
+                 '    exit 0\n'
+                 '  fi\n')
+        between = ("  # A CI run dispatched now could not be waited for: no time remains.\n"
+                   "  # Checked just before the dispatch, after the push took its time.\n  ")
+        before, after = push + between + check, check + "  " + push
+    elif guard == "discovery_from_the_deadline":
+        # Look for an unlisted run until minute 220, however late its dispatch returned.
+        before = "$(( dispatched_at + 10 * 60 ))"
+        after = "$(( CI_WAIT_DEADLINE + 10 * 60 ))"
     elif guard == "deadline_drops_discovery":
         # Stop at the CI wait deadline before the dispatched run is found.
         before = 'if [ -n "${ci_run_id}" ]; then\n        ci_wait_limit='
@@ -294,6 +308,7 @@ class PublicationRepo:
         reset_fault: str | None = None,
         started_minutes_ago: int | None = None,
         dispatch_seconds: int = 0,
+        branch_push_seconds: int = 0,
         wall_seconds: float = 60,
     ) -> subprocess.CompletedProcess[str]:
         if changed:
@@ -329,6 +344,9 @@ class PublicationRepo:
         if dispatch_seconds:
             # A ci.yml dispatch that moves the fake clock on by this much.
             scenario["dispatch_seconds"] = dispatch_seconds
+        if branch_push_seconds:
+            # A push of the round's CI branch that moves the fake clock on.
+            scenario["branch_push_seconds"] = branch_push_seconds
         env = dict(self.env)
         if started_minutes_ago is not None:
             # The job's first step's record of when the refresh began.
@@ -964,14 +982,54 @@ def test_a_run_dispatched_just_before_minute_210_is_found_and_cancelled(
         assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
 
 
-def test_a_run_never_listed_after_minute_210_is_looked_for_10_minutes(publication_repo: PublicationRepo) -> None:
+def test_a_run_never_listed_is_looked_for_10_minutes_after_its_dispatch(publication_repo: PublicationRepo) -> None:
     result = publication_repo.run(polls=[[]], started_minutes_ago=209, dispatch_seconds=120)
     assert_snapshot_withheld(publication_repo, result)
     assert "CI did not pass within the refresh's time limit (minute 210), its run never listed" in result.stdout
     listings = [call for call in publication_repo.calls if call[:2] == ["run", "list"]]
-    # Minute 211 to minute 220 at four polls a minute, give or take a poll.
-    assert 35 <= len(listings) <= 37
+    # The dispatch returned at minute 211: minute 211 to minute 221 at four
+    # polls a minute, give or take a poll.
+    assert 39 <= len(listings) <= 41
     assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
+
+
+@pytest.mark.parametrize("mutation", [None, "deadline_checked_before_push"])
+def test_a_branch_push_that_ends_past_minute_210_dispatches_nothing(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The deadline check passes at minute 209, but the branch push ends at
+    # minute 221. The check comes again just before the dispatch, so no run
+    # is dispatched that could not be waited for.
+    result = publication_repo.run(started_minutes_ago=209, branch_push_seconds=12 * 60, mutation=mutation)
+    if mutation is None:
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "no time remains to wait for an exact-SHA CI run" in result.stdout
+        assert publication_repo.dispatched_shas == []
+        assert publication_repo.dispatches == [publication_repo.dispatch("refresh-prices.yml", "main")]
+        assert publication_repo.main == publication_repo.base
+    else:
+        assert len(publication_repo.dispatched_shas) == 1
+
+
+@pytest.mark.parametrize("mutation", [None, "discovery_from_the_deadline"])
+def test_a_dispatch_that_returns_past_minute_220_is_still_found_and_cancelled(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # Dispatched at minute 209, the dispatch call returns at minute 221: the
+    # run is looked for 10 minutes from then, found, and cancelled by id.
+    result = publication_repo.run(polls=not_listed_then(IN_PROGRESS), started_minutes_ago=209,
+                                  dispatch_seconds=12 * 60, mutation=mutation)
+    assert_snapshot_withheld(publication_repo, result)
+    repo = publication_repo.env["GITHUB_REPOSITORY"]
+    polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
+    if mutation is None:
+        assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
+        assert len(polls) == 4  # found at the third, stopped at the fifth's deadline check
+        assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", repo]
+    else:
+        # The first poll's deadline check gives up before the run is listed.
+        assert len(polls) == 0
+        assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
 
 
 def test_the_publication_time_limits_fit_the_job_timeout() -> None:
@@ -990,15 +1048,28 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     found = re.search(r"timeout -k (\d+) (\d+) uv run python -m scripts\.pricing\.quarantine reproduce", script)
     assert found is not None
     reproduce = (int(found[1]) + int(found[2])) / 60
-    discovery = re.search(r"CI_WAIT_DEADLINE \+ (\d+) \* 60", script)
+    # The round's branch push is bounded and comes before the last deadline
+    # check, so no dispatch starts at or after minute 210 however long the
+    # push took; an unlisted run is looked for from when its dispatch returned.
+    branch_push = re.search(r'timeout -k (\d+) (\d+) git push --force origin "HEAD:refs/heads/\$\{BRANCH\}"', script)
+    assert branch_push is not None and (int(branch_push[1]) + int(branch_push[2])) / 60 <= 3
+    assert re.search(r'timeout -k \d+ \d+ git push --force origin "\$\{SNAPSHOT_SHA\}:refs/heads/\$\{BRANCH\}"',
+                     script)
+    order = [script.index(branch_push[0]),
+             script.index('if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then\n    queue_recompute'),
+             script.index('gh workflow run ci.yml \\\n    --ref "${BRANCH}"'),
+             script.index("dispatched_at=$(date +%s)")]
+    assert order == sorted(order)
+    discovery = re.search(r"dispatched_at \+ (\d+) \* 60", script)
     assert discovery is not None
     accepted = re.search(r'--deadline "\$\(\( REFRESH_STARTED_AT \+ (\d+) \* 60 \)\)"',
                          steps["Wait for the accepted snapshot's own CI run"]["run"])
     assert accepted is not None
-    # Minutes of polls between deadline checks, of pushes and acceptance
-    # tries, of a cancel, and of the steps after these.
-    between_checks, pushes, cancel, later = 2, 12, 1, 10
-    publication_ends = minutes("CI_WAIT_DEADLINE") + max(reproduce, int(discovery[1])) + between_checks + pushes
+    # Minutes of a dispatch call, of polls between deadline checks, of pushes
+    # and acceptance tries, of a cancel, and of the steps after these.
+    dispatch_call, between_checks, pushes, cancel, later = 1, 2, 12, 1, 10
+    publication_ends = (minutes("CI_WAIT_DEADLINE") + max(reproduce, dispatch_call + int(discovery[1]))
+                        + between_checks + pushes)
     # Then the accepted snapshot's CI wait, stopped by its deadline, or the
     # quarantine step, stopped by its own timeout.
     assert publication_ends < int(accepted[1])

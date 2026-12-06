@@ -713,6 +713,38 @@ def test_a_probe_out_of_time_leaves_no_process_behind(tmp_path: Path) -> None:
         kill_all(survivors or [])
 
 
+def leaves_a_child_behind(pidfile: Path, code: int) -> list[str]:
+    """A command that starts a child with its output sent elsewhere (so
+    communicate() does not wait for it), records both pids in PIDFILE, and
+    exits CODE at once, leaving the child running."""
+    script = ("import os, subprocess, sys\n"
+              "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'],\n"
+              "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+              f"open({str(pidfile)!r} + '.part', 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
+              f"os.replace({str(pidfile)!r} + '.part', {str(pidfile)!r})\n"
+              f"sys.exit({code})\n")
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.parametrize("code", [0, 1])
+def test_a_finished_probe_leaves_no_process_behind(tmp_path: Path, code: int) -> None:
+    # The probe exits on its own, so communicate() returns normally; what it
+    # started must still go, or it overlaps the next probe or writes into a
+    # tree already put back.
+    pidfile = tmp_path / "probe.pids"
+    survivors: list[int] | None = None
+    try:
+        result = quarantine._run_group(leaves_a_child_behind(pidfile, code), cwd=tmp_path,
+                                       env=dict(os.environ), timeout=60)
+        assert result is not None and result.returncode == code
+        survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
+        assert not survivors, "a process the probe started outlived it"
+    finally:
+        if survivors is None and pidfile.exists():
+            survivors = started(pidfile)
+        kill_all(survivors or [])
+
+
 # A probe owner with no SIGTERM handler of its own (refresh.py's recheck, the
 # diagnose command), stopped while its probe runs: ARGV[1] names the owner,
 # the rest is the probe (sleeper_with_a_child) its pytest would have been.
@@ -774,6 +806,59 @@ def test_the_probe_sigterm_handler_lasts_only_as_long_as_the_probe(tmp_path: Pat
             assert signal.getsignal(signal.SIGTERM) is handler
     finally:
         signal.signal(signal.SIGTERM, previous)
+
+
+# A SIGTERM taken while Popen starts the probe: once the probe and its child
+# exist, before Popen has returned their handle. ARGV[1] names the owner (one
+# with Python's default SIGTERM, or reproduce with its own handler), ARGV[2]
+# the pidfile, the rest is the probe (sleeper_with_a_child).
+STARTUP_RACE = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+from scripts.pricing import quarantine as q
+
+owner, pidfile, probe = sys.argv[1], Path(sys.argv[2]), sys.argv[3:]
+if owner == "reproduce":
+    q._exit_on_sigterm()
+
+
+class Starting(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        while not pidfile.exists():
+            time.sleep(0.05)
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.5)
+
+
+q.subprocess.Popen = Starting
+q._run_group(probe, cwd=Path.cwd(), env=dict(os.environ), timeout=10)
+"""
+
+
+@pytest.mark.parametrize("owner, code", [("recheck", quarantine.TERMINATED), ("reproduce", quarantine.NOT_CHECKED)])
+def test_sigterm_while_the_probe_starts_still_kills_it(tmp_path: Path, owner: str, code: int) -> None:
+    # Unwinding inside Popen would leave no handle to kill the probe by. The
+    # SIGTERM waits for the handle, then stops the owner, and the probe's
+    # group is killed.
+    pidfile = tmp_path / "probe.pids"
+    child = subprocess.Popen(  # noqa: S603 -- this interpreter, on a probe that only sleeps
+        [sys.executable, "-c", STARTUP_RACE, owner, str(pidfile), *sleeper_with_a_child(pidfile)],
+        cwd=Path(__file__).resolve().parents[1], start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    survivors: list[int] | None = None
+    try:
+        output, _ = child.communicate(timeout=60)
+        assert child.returncode == code, output
+        survivors = [pid for pid in started(pidfile, within=0) if not gone(pid)]
+        assert not survivors, "the probe outlived a SIGTERM taken while it started"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.communicate()
+        if survivors is None and pidfile.exists():
+            survivors = started(pidfile)
+        kill_all(survivors or [])
 
 
 # One failed test as `gh run view --log-failed` prints it (pytest-xdist group suffix included).

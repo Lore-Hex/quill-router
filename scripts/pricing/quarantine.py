@@ -47,7 +47,8 @@ left the provider frozen for the rest of its 12 hours):
   passes. Stopped by SIGTERM (the step's timeout), it still puts the
   snapshot's tree back and kills its pytest. Every probe, whoever runs it
   (``reproduce``, ``diagnose``, refresh.py's ``recheck``), has its process
-  group killed when its owner is stopped by SIGTERM.
+  group killed once it ends, however it ends: finished, out of time, or its
+  owner stopped by SIGTERM, even one taken while the probe was starting.
 * ``recheck`` lifts a quarantine early. An entry records the tests that
   quarantined it; refresh.py lets the provider's fresh data in on probation,
   runs those tests on the written snapshot, and keeps the entry (holding the
@@ -87,6 +88,7 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import FrameType
 from typing import Any
 from xml.parsers import expat
 
@@ -492,7 +494,9 @@ Runner = Callable[[list[str], float], ProbeRun | None]
 
 
 def _kill_group(process: subprocess.Popen[str]) -> None:
-    """Kill PROCESS's whole process group and reap PROCESS."""
+    """Kill every process left in PROCESS's process group (PROCESS itself,
+    if it still runs) and reap PROCESS. The group outlives PROCESS while any
+    member is left, so this works after PROCESS has exited too."""
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (ProcessLookupError, PermissionError):
@@ -504,56 +508,75 @@ def _kill_group(process: subprocess.Popen[str]) -> None:
 
 
 @contextmanager
-def _sigterm_unwinds() -> Iterator[None]:
-    """While a probe runs, SIGTERM raises SystemExit(TERMINATED) instead of
+def _sigterm_unwinds() -> Iterator[Callable[[], None]]:
+    """While a probe runs, SIGTERM unwinds its owner (SystemExit) instead of
     killing Python outright, so _run_group's cleanup kills the probe's group.
+    Yields `started`, for _run_group to call once Popen has returned the
+    probe's handle.
 
     The probe runs in a session of its own (it must not get the signals
     meant for its owner), so nothing else would stop it: its owner's default
-    SIGTERM skips every finally and leaves it running. Any owner gets this:
-    reproduce, diagnose and refresh.py's recheck. An owner with a SIGTERM
-    handler of its own (reproduce's _exit_on_sigterm) keeps it; off the main
-    thread no handler can be set, and none is."""
-    if (threading.current_thread() is not threading.main_thread()
-            or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL):
-        yield
+    SIGTERM skips every finally and leaves it running. Until `started`, a
+    SIGTERM is only recorded: unwinding inside Popen, after the child exists
+    but before its handle does, would leave the probe running with nothing
+    to kill it by. `started` puts the running handler in place and replays a
+    recorded SIGTERM through it. That handler raises SystemExit(TERMINATED)
+    for an owner with Python's default SIGTERM (diagnose, refresh.py's
+    recheck); an owner with a handler of its own (reproduce's
+    _exit_on_sigterm) keeps it. Off the main thread no handler can be set,
+    and none is; a handler Python did not install is left alone."""
+    owner = signal.getsignal(signal.SIGTERM)
+    if threading.current_thread() is not threading.main_thread() or owner is None:
+        yield lambda: None
         return
+    taken: list[FrameType | None] = []
 
-    def stop(_signum: int, _frame: object) -> None:
+    def defer(_signum: int, frame: FrameType | None) -> None:
+        taken.append(frame)
+
+    def stop(_signum: int, _frame: FrameType | None) -> None:
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         raise SystemExit(TERMINATED)
 
-    signal.signal(signal.SIGTERM, stop)
+    running = stop if owner is signal.SIG_DFL else owner
+
+    def started() -> None:
+        signal.signal(signal.SIGTERM, running)
+        if taken and callable(running):
+            running(signal.SIGTERM, taken[0])
+
+    signal.signal(signal.SIGTERM, defer)
     try:
-        yield
+        yield started
     finally:
         # A SIGTERM taken here already exits; keep ignoring any other.
-        if signal.getsignal(signal.SIGTERM) is stop:
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        if signal.getsignal(signal.SIGTERM) in (defer, stop):
+            signal.signal(signal.SIGTERM, owner)
 
 
 def _run_group(
     command: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
 ) -> subprocess.CompletedProcess[str] | None:
     """Run COMMAND in a process group of its own; None when it did not finish
-    within TIMEOUT seconds. A run that ends early (the timeout, SIGTERM to its
-    owner, any error) kills the whole group, not only the process it started:
-    uv's pytest, and anything pytest started, never outlive it to overlap the
-    next run or the job."""
+    within TIMEOUT seconds. Whatever the exit (finished, the timeout, SIGTERM
+    to its owner, any error), the whole group is killed once the run ends,
+    not only the process it started: uv's pytest, anything pytest started,
+    and anything that outlived them with its output sent elsewhere (which
+    communicate() does not wait for) never overlap the next run, the job, or
+    a tree already put back."""
     process: subprocess.Popen[str] | None = None
-    with _sigterm_unwinds():
+    with _sigterm_unwinds() as started:
         try:
             process = subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,  # noqa: S603 - the probe command
                                        stderr=subprocess.PIPE, text=True, start_new_session=True)
+            started()
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            assert process is not None
-            _kill_group(process)
             return None
-        except BaseException:
+        finally:
             if process is not None:
                 _kill_group(process)
-            raise
+    assert process is not None
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 

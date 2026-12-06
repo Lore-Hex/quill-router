@@ -617,9 +617,11 @@ jobs:
           # out of them instead of pushing them out:
           #   * a new round starts only until minute 156: 150 minutes after
           #     publication begins, which is about minute 8 on a typical run;
-          #   * no CI run is dispatched from minute 210, and a round waits for
-          #     its CI run only until then. A run dispatched just before is
-          #     still looked for (up to 10 minutes) so that it can be
+          #   * no CI run is dispatched from minute 210 (checked just before
+          #     the dispatch; the branch push before it is bounded to 2
+          #     minutes), and a round waits for its CI run only until then. A
+          #     run dispatched just before is still looked for (until 10
+          #     minutes after its dispatch returned) so that it can be
           #     cancelled by id.
           # Worst case against the job's 360-minute timeout: CI waits that end
           # by minute 210, plus at most 22.5 more for a reproduction started
@@ -873,21 +875,26 @@ jobs:
               echo "  main gained no refresh-input changes; carried the snapshot onto ${main_sha}"
             fi
 
-            # A CI run dispatched now could not be waited for: no time remains.
-            if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
-              queue_recompute "no time remains to wait for an exact-SHA CI run"
-              exit 0
-            fi
             SNAPSHOT_SHA=$(git rev-parse HEAD)
             # The SHA and parent this round's CI run checks.
             TESTED_SHA="${SNAPSHOT_SHA}"
             TESTED_BASE="${PUBLISH_BASE}"
             # --force: a later round replaces the branch with the carried commit.
-            git push --force origin "HEAD:refs/heads/${BRANCH}"
+            # Bounded: a stalled push fails the step instead of holding it.
+            timeout -k 10 120 git push --force origin "HEAD:refs/heads/${BRANCH}"
+            # A CI run dispatched now could not be waited for: no time remains.
+            # Checked just before the dispatch, after the push took its time.
+            if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+              queue_recompute "no time remains to wait for an exact-SHA CI run"
+              exit 0
+            fi
             gh workflow run ci.yml \
               --ref "${BRANCH}" \
               --repo "${GITHUB_REPOSITORY}" \
               -f scope=paths
+            # When the dispatch returned: its run is looked for until at least
+            # 10 minutes after this, so that it can be found and cancelled.
+            dispatched_at=$(date +%s)
             echo "  dispatched ci.yml for generated snapshot ${SNAPSHOT_SHA} (round ${round})"
 
             ci_passed=""
@@ -916,13 +923,14 @@ jobs:
               fi
               # The refresh's own time limit, read about once a minute. A run
               # dispatched before it but not listed yet is still looked for,
-              # for up to 10 minutes, so that it can be cancelled by id below.
+              # until 10 minutes after its dispatch returned, so that it can be
+              # cancelled by id below.
               if [ $(( poll % 4 )) -eq 1 ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
                 if [ -n "${ci_run_id}" ]; then
                   ci_wait_limit="the refresh's time limit (minute 210)"
                   break
                 fi
-                if [ "$(date +%s)" -ge $(( CI_WAIT_DEADLINE + 10 * 60 )) ]; then
+                if [ "$(date +%s)" -ge $(( dispatched_at + 10 * 60 )) ]; then
                   ci_wait_limit="the refresh's time limit (minute 210), its run never listed"
                   break
                 fi
@@ -1065,7 +1073,7 @@ jobs:
               SNAPSHOT_SHA=$(git rev-parse HEAD)
               echo "  accepting the data-only snapshot onto ${main_sha} as ${SNAPSHOT_SHA}: ci run ${ci_run_id} passed it on ${TESTED_BASE}"
               # The branch names the carried SHA for its own CI run (rule 5).
-              git push --force origin "${SNAPSHOT_SHA}:refs/heads/${BRANCH}"
+              timeout -k 10 120 git push --force origin "${SNAPSHOT_SHA}:refs/heads/${BRANCH}"
               publish_snapshot "Snapshot CI passed on ${TESTED_SHA:0:12}; data-only carry onto main"
               if [ "${push_outcome}" = pushed ]; then
                 # Rule 5. deploy.yml's gate-on-ci needs a green run of this exact

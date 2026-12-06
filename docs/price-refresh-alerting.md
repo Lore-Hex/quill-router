@@ -184,10 +184,11 @@ Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
 count from the job's first step, which records `REFRESH_STARTED_AT` before
 the checkout, so setup, the refresh and the quarantine re-check are all
 charged. No new round starts after minute 156, and no snapshot CI run is
-dispatched from minute 210. A wait for a snapshot's CI run stops at minute
-210 once the run is found, and the step then cancels it. A run dispatched
-just before minute 210 is looked for up to 10 minutes longer, so it can still
-be found and cancelled. The worst case after that (a 20.5-minute
+dispatched from minute 210: the check comes just before the dispatch, after
+the branch push, which is bounded to 2 minutes. A wait for a snapshot's CI
+run stops at minute 210 once the run is found, and the step then cancels it.
+A run dispatched just before minute 210 is looked for until 10 minutes after
+its dispatch returned, so it can still be found and cancelled. The worst case after that (a 20.5-minute
 reproduction, the pushes) ends near minute 245. The accepted snapshot's own
 CI wait stops by minute 345, cancelling its run, so everything fits the job's
 360-minute timeout. A run that runs out of rounds queues a fresh
@@ -238,7 +239,9 @@ instead of failing everything:
    the SIGTERM unwinds the reproduction, so the control's published files go
    and its probe is killed. The same holds for every quarantine command that
    runs probes (the diagnosis and the lift re-check too): a SIGTERM kills the
-   running probe's process group before the command exits. After any exit,
+   running probe's process group before the command exits, even one that
+   arrives while the probe is starting. A probe that finishes on its own has
+   anything it left running killed too. After any exit,
    SIGKILL included, the step resets the tree to the tested SHA and checks
    HEAD and the tracked files. If the tree cannot be put back, the job stops
    with a "Snapshot tree not restored" error and publishes nothing.
