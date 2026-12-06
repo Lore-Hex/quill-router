@@ -11,11 +11,12 @@ from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
 
-# A hang guard for test_unexposed_authorize_hands_finalization_to_worker, not a
-# latency bound: each of its waits ends on an event (the request reaching
-# finalize, the request returning, the owner and worker finishing after the
-# test releases them), so a loaded runner only makes it slower. At 2 s a loaded
-# CI runner timed out before the first, cold authorize reached finalize.
+# A hang guard, not a latency bound, for the waits below that end on an event
+# (the request reaching finalize, the worker reaching its Port operation, the
+# owner taking the lock, the request returning), so a loaded runner only makes
+# them slower. At 2 s a loaded CI runner timed out before the first, cold
+# authorize reached finalize, and again before the worker, which normally gets
+# there about a millisecond after dispatch, reached its Port operation.
 HANG_SECONDS = 30.
 
 
@@ -29,6 +30,17 @@ def reached(event, future):
             future.result()  # Raises the request's own error, if it had one.
             pytest.fail('the request returned without reaching finalize')
         assert time.monotonic() < deadline or event.is_set(), 'hang guard'
+
+
+def attempted(probe, port):
+    """Wait for the worker's Port attempt, failing at once if the worker fails first."""
+    deadline = time.monotonic()+HANG_SECONDS
+    while not probe.attempted.wait(.005):
+        # The worker marks the port lost on any error, including an assertion
+        # in the wrapped operation, so a worker that will never attempt fails here.
+        if port.lost.is_set() and not probe.attempted.is_set():
+            pytest.fail('the worker failed before reaching the Port operation')
+        assert time.monotonic() < deadline or probe.attempted.is_set(), 'hang guard'
 
 
 def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
@@ -100,13 +112,14 @@ def test_worker_momentary_port_collision_completes_slot(monkeypatch, operation):
     def holder():
         with real:
             held.set()
-            assert unlock.wait(2)
+            # Released by the test (or in finally) after the worker's attempt.
+            assert unlock.wait(2*HANG_SECONDS)
     def wrapped(*args, **kwargs):
         nonlocal owner
         if owner is None:
             owner = threading.Thread(target=holder)
             owner.start()
-            assert held.wait(2)
+            assert held.wait(HANG_SECONDS)
             service.lock = probe
         return original(*args, **kwargs)
     monkeypatch.setattr(service.port, operation, wrapped)
@@ -114,7 +127,7 @@ def test_worker_momentary_port_collision_completes_slot(monkeypatch, operation):
         cap, size = shell.capture_terminal(request(), ctx.body, ctx.authorization, 'settle')
         assert cap is not None
         assert shell.dispatch(shell.work, cap, size)
-        assert probe.attempted.wait(2)
+        attempted(probe, service.port)
         # A real 20ms owner collision, comfortably inside the worker budget.
         assert not unlock.wait(.02)
         unlock.set()
