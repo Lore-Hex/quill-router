@@ -275,12 +275,14 @@ The incident's resource names the subscription:
   in it, so their oldest message rests near a minute. To tell a writer
   that fell behind for a while from one that stopped, check the
   subscription's state is `ACTIVE`
-  (`gcloud pubsub subscriptions describe settle-log-archive --format='value(cloudStorageConfig.state)'`;
+  (`gcloud pubsub subscriptions describe settle-log-archive --project=quill-cloud-proxy --format='value(cloudStorageConfig.state)'`;
   `PERMISSION_DENIED` or `NOT_FOUND` means the bucket or its grant to
   Pub/Sub's service agent changed), that new files are still landing
-  (`gcloud storage ls -l "gs://tr-fastpath-archive-settle-log-<project>/settle-log/$(date -u +%Y-%m-%d)T*" | tail -4`;
-  the bucket keeps every file, so list one day's prefix, not the whole bucket),
-  and that the age falls back. A few minutes behind during a burst of
+  (`gcloud storage ls -l "gs://tr-fastpath-archive-settle-log-quill-cloud-proxy/settle-log/$(date -u +%Y-%m-%d)T*" | tail -4`;
+  the bucket keeps every file, so list one day's prefix, not the whole bucket,
+  and just after 00:00 UTC list the previous day's too),
+  and that the age falls back. For `records-archive`, put `records` in
+  place of `settle-log` in the subscription, the bucket and the prefix. A few minutes behind during a burst of
   settlements may be transient (2026-12-06: seven minutes, then back to a
   minute on its own), but it is closed only once the age is back near a
   minute. If it stays behind with the state `ACTIVE` and files landing,
