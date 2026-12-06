@@ -270,6 +270,19 @@ The incident's resource names the subscription:
   keeps it seven days. A lease stopped at a gap needs the archive, so fix
   this first.
 
+  These are Cloud Storage subscriptions: Pub/Sub's own writer, not ours,
+  writes a file every `max_duration` (60 s) and acknowledges the messages
+  in it, so their oldest message rests near a minute. To tell a writer
+  that fell behind for a while from one that stopped, check the
+  subscription's state is `ACTIVE`
+  (`gcloud pubsub subscriptions describe settle-log-archive --format='value(cloudStorageConfig.state)'`;
+  `PERMISSION_DENIED` or `NOT_FOUND` means the bucket or its grant to
+  Pub/Sub's service agent changed), that new files are still landing
+  (`gcloud storage ls -l "gs://tr-fastpath-archive-settle-log-<project>/settle-log/$(date -u +%Y-%m-%d)T*" | tail -4`;
+  the bucket keeps every file, so list one day's prefix, not the whole bucket),
+  and that the age falls back. A few minutes behind during a burst of
+  settlements is the writer scaling up; it closes on its own.
+
 ## Auditor lag, and the auditor acknowledging nothing
 
 The auditor is not keeping up, so records stop being checked and leases
