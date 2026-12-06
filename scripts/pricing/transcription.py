@@ -15,6 +15,7 @@ from bs4 import BeautifulSoup
 from scripts.pricing.base import safe_exception_summary
 from scripts.pricing.catalog_pages import collect_text_pages
 from scripts.pricing.currency import ECB_FX_URL, eur_microdollars_per_million, usd_per_eur
+from scripts.pricing.mistral_media import audio_input_rate
 from trusted_router.transcription import TRANSCRIPTION_MODELS
 
 SNAPSHOT = Path(__file__).resolve().parents[2] / "src/trusted_router/data/transcription_pricing.json"
@@ -54,6 +55,10 @@ def parse_token_prices(raw: str) -> dict[str, int]:
 
 
 def parse_price(model: str, raw: str, *, usd_eur_rate: Decimal | None = None) -> int:
+    names = {"mistralai/voxtral-mini-transcribe-3": "Voxtral Mini Transcribe 3",
+             "mistralai/voxtral-small-transcribe-3": "Voxtral Small Transcribe 3"}
+    if model in names:
+        return audio_input_rate(raw, names[model], "Min")
     if model in {"openai/whisper-large-v3", "mistralai/voxtral-mini-3b-2507"}:
         if usd_eur_rate is None:
             raise ValueError("Privatemode audio requires an explicit EUR/USD reference rate")

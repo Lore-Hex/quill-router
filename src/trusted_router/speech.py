@@ -141,6 +141,11 @@ SPEECH_MODELS = {
             1.0,
             "https://docs.mistral.ai/inference/pricing",
         ),
+        SpeechModel(
+            "mistralai/voxtral-mini-tts-3", "Mistral: Voxtral Mini TTS 3", "mistral", "voxtral-mini-tts-3",
+            _PRICES["mistralai/voxtral-mini-tts-3"], ("en_paul_neutral",), ("mp3",), 4096, 1.0, 1.0,
+            "https://docs.mistral.ai/inference/pricing",
+        ),
     )
 }
 for _model in ("gemini-3.8-flash-tts", "gemini-3.8-flash-lite-tts"):

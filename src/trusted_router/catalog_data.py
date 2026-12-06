@@ -688,6 +688,7 @@ PROVIDERS: dict[str, Provider] = {
         slug="mistral",
         name="Mistral",
         supports_prepaid=True,
+        supports_embeddings=True,
         provider_zero_data_retention=False,
         provider_policy=(
             "TrustedRouter's managed Mistral account has model-training use disabled, "

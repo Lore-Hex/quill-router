@@ -8,6 +8,7 @@
     "microsoft/mai-voice-2.1": 22000000,
     "microsoft/mai-voice-2.1-flash": 15000000,
     "mistralai/voxtral-mini-tts-2603": 16000000,
+    "mistralai/voxtral-mini-tts-3": 13000000,
     "x-ai/grok-voice-tts-1.0": 15000000
   },
   "request_price_unit": "microdollars_per_request",
