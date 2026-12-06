@@ -397,6 +397,13 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("scaledown", "scaledown/toolcall"),
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
+                    # Release c50fb9d5: these exact new identities are GCP-only.
+                    ("tinfoil", "thinkingmachines/inkling-2-small"),
+                    ("mistral", "mistralai/codestral-embed"),
+                    ("mistral", "mistralai/mistral-embed"),
+                    ("mistral", "mistralai/voxtral-mini-tts-3"),
+                    ("mistral", "mistralai/voxtral-mini-transcribe-3"),
+                    ("mistral", "mistralai/voxtral-small-transcribe-3"),
                     # Baseten System One decisions (#2388): the adapter ships
                     # with quill-cloud-proxy on the GCP fleet first.
                     ("baseten", "decision-models/baseten-elephant-9b-latest"),
