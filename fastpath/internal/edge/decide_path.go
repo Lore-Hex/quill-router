@@ -1030,7 +1030,7 @@ const maxRefusalHead = 4 << 10
 // unchanged as it comes (scopeReader), its bytes, its end and its failures
 // alike, and the scope is known when it ends (with a declared length, in
 // the read that brings its last bytes, before they are passed on), fails,
-// or is closed.
+// passes maxRefusalHead bytes, or is closed.
 type answerScope struct {
 	mu     sync.Mutex
 	status int
@@ -1073,7 +1073,10 @@ func (s *answerScope) result() evictScope {
 	return s.scope
 }
 
-// saw takes what one read of the body gave: n of its bytes, and err.
+// saw takes what one read of the body gave: its bytes b, and err. The
+// scope is known, in the same hold of mu, once the body has ended, failed,
+// or passed maxRefusalHead bytes: past them it is not read, as a body
+// declaring more is not, whatever is still to come.
 func (s *answerScope) saw(b []byte, err error) {
 	s.mu.Lock()
 	if s.done {
@@ -1081,31 +1084,46 @@ func (s *answerScope) saw(b []byte, err error) {
 		return
 	}
 	s.seen += int64(len(b))
-	switch {
-	case s.over:
-	case len(s.head)+len(b) > maxRefusalHead:
+	if len(s.head)+len(b) > maxRefusalHead {
 		s.over, s.head = true, nil
-	default:
+	} else {
 		s.head = append(s.head, b...)
 	}
-	whole := err == io.EOF || (err == nil && s.length >= 0 && s.seen == s.length)
-	s.mu.Unlock()
+	var scope evictScope
+	var onDone func(evictScope)
 	switch {
-	case whole:
-		s.end(true)
+	case s.over:
+		scope, onDone = s.finishLocked(false)
+	case err == io.EOF || (err == nil && s.length >= 0 && s.seen == s.length):
+		scope, onDone = s.finishLocked(true)
 	case err != nil:
-		s.end(false)
+		scope, onDone = s.finishLocked(false)
+	}
+	s.mu.Unlock()
+	if onDone != nil {
+		onDone(scope)
 	}
 }
 
 // end makes the scope known, from the body read whole or not, and calls
-// onDone; only its first call counts.
+// onDone; only the first end or finish counts.
 func (s *answerScope) end(whole bool) {
 	s.mu.Lock()
 	if s.done {
 		s.mu.Unlock()
 		return
 	}
+	scope, onDone := s.finishLocked(whole)
+	s.mu.Unlock()
+	if onDone != nil {
+		onDone(scope)
+	}
+}
+
+// finishLocked makes the scope known, from the body read whole or not, and
+// returns it with the onDone to call once mu is released. The caller holds
+// mu, and the scope is not yet known.
+func (s *answerScope) finishLocked(whole bool) (evictScope, func(evictScope)) {
 	s.done = true
 	read := whole && !s.over && (s.length < 0 || s.seen == s.length)
 	switch s.status {
@@ -1122,11 +1140,7 @@ func (s *answerScope) end(whole bool) {
 		}
 	}
 	s.head = nil
-	scope, onDone := s.scope, s.onDone
-	s.mu.Unlock()
-	if onDone != nil {
-		onDone(scope)
-	}
+	return s.scope, s.onDone
 }
 
 // scopeReader passes an answer's body on unchanged, each read as it comes,
@@ -1143,10 +1157,11 @@ func (r *scopeReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// Close ends the scope before it closes the body, so a read the close
+// cuts short, whatever it answers, cannot make the body whole.
 func (r *scopeReader) Close() error {
-	err := r.rc.Close()
 	r.s.end(false)
-	return err
+	return r.rc.Close()
 }
 
 // evict drops what the cache holds of a request the decide path passed, as
