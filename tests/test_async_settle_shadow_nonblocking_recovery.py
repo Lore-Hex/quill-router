@@ -11,6 +11,22 @@ from tests.test_async_settle_shadow import NOW, context
 from tests.test_async_settle_shadow_cohort_runtime import installed, request
 from tests.test_async_settle_shadow_release_accounting import BASE, CollisionGuard
 
+# A hang guard, not a latency bound: each wait below ends on an event (the
+# request or worker reaching the port, the request returning, the test
+# releasing the owner's lock), so a loaded runner only makes it slower. At 2 s a
+# loaded CI runner timed out before the first, cold authorize reached finalize.
+HANG_SECONDS = 30.
+
+
+def reached(event, future):
+    """Wait for ``event``, failing at once if ``future`` ends first."""
+    deadline = time.monotonic()+HANG_SECONDS
+    while not event.wait(.005):
+        if future.done():
+            future.result()  # Raises the request's own error, if it had one.
+            pytest.fail('the request returned without reaching finalize')
+        assert time.monotonic() < deadline, 'hang guard'
+
 
 def test_refund_returns_while_guard_held_and_next_admission_recovers_capacity():
     shell, _, _ = installed()
@@ -177,13 +193,14 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
     def holder():
         with real:
             held.set()
-            assert unlock.wait(3)
+            # Released only after the request has returned (or in finally).
+            assert unlock.wait(2*HANG_SECONDS)
     def wrapped(*args, **kwargs):
         nonlocal owner
         if owner is None:
             owner = threading.Thread(target=holder)
             owner.start()
-            assert held.wait(2)
+            assert held.wait(HANG_SECONDS)
             service.lock = probe
         return original(*args, **kwargs)
     try:
@@ -195,15 +212,19 @@ def test_unexposed_authorize_hands_finalization_to_worker(monkeypatch, replay):
         values = additions()
         before = copy.deepcopy(values)
         with ThreadPoolExecutor(max_workers=1) as pool:
-            future = pool.submit(shell.authorize_http, req, body, ctx.authorization, values, [endpoint()],
-                typed=True, federated=False, replay=replay)
-            assert held.wait(2)
-            # The request completes while the owner still holds the exact lock.
-            future.result(timeout=1)
-            assert values == before and 'billing_shadow_binding' not in values
-            slot = service.journal.pages[-1].slots[-1]
-            assert slot.body is None
-            unlock.set()
+            try:
+                future = pool.submit(shell.authorize_http, req, body, ctx.authorization, values, [endpoint()],
+                    typed=True, federated=False, replay=replay)
+                reached(held, future)
+                # The request completes while the owner still holds the exact
+                # lock: the owner releases it only after this returns, so a
+                # request that waited on the lock fails at the hang guard.
+                future.result(timeout=HANG_SECONDS)
+                assert values == before and 'billing_shadow_binding' not in values
+                slot = service.journal.pages[-1].slots[-1]
+                assert slot.body is None
+            finally:
+                unlock.set()  # Before the pool joins a request that may be waiting.
         shell.join()
         owner.join(2)
         service.lock = real

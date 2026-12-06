@@ -28,7 +28,8 @@ async def until(predicate, seconds=10.):
     # A hang guard, not a latency bound: every caller waits for progress while
     # the logical clock is held, and budgets run on that clock. At 2 s a loaded
     # CI runner timed out waiting for the owner's first checkpoint (runs
-    # 42988523375 and 43234260853).
+    # 42988523375 and 43234260853). Callers keep this default rather than a
+    # shorter one, even where the product paces itself in real time.
     async with asyncio.timeout(seconds):
         while not predicate():
             await asyncio.sleep(.005)
@@ -351,7 +352,8 @@ async def test_start_failure_retries_without_cohort_admission(monkeypatch, failu
         assert svc.port.reserve(NOW_US) is None
         assert not ticks.call_count
         advance(4.)
-        await until(lambda: len(calls) >= 2 and ticks.call_count, seconds=3.)
+        # The retry waits out the supervisor's real 1 s pause, then the start.
+        await until(lambda: len(calls) >= 2 and ticks.call_count)
         await until(lambda: (HEALTH_KIND, 'local/fleet') in db.rows)
         assert svc.runtime_stop.available and not reasons
     finally:
@@ -379,7 +381,11 @@ async def test_owner_backstop_recovers_suspended_owner_once(monkeypatch, caplog,
         svc.start()
         await started.wait()
         advance(shell.OWNER_PROGRESS_SECONDS+1)
-        await until(lambda: len(calls) == 2, seconds=3.)
+        # Recovery takes up to 2 s of real time on its own: the supervisor polls
+        # the owner every real second and pauses a real second before the
+        # restart. A 3 s guard here timed out on a loaded CI runner after the
+        # recovery was logged (run 47572204119).
+        await until(lambda: len(calls) == 2)
         await until(lambda: (HEALTH_KIND, 'local/fleet') in db.rows)
         await until(lambda: checkpoint(db) > 0)
         assert svc.counters[next(iter(svc.counters))]['diagnostics']['owner_recoveries'] == 1
