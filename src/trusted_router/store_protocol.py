@@ -471,6 +471,7 @@ class Store(Protocol):
         limit_monthly_microdollars: int | None = ...,
         budget_alert_only: bool = ...,
         budget_strict: bool = ...,
+        python_admission_only: bool = ...,
         tags: dict[str, str] | None = ...,
         scopes: list[str] | None = ...,
         app_id: str = ...,

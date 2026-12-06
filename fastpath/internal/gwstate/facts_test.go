@@ -537,11 +537,12 @@ type capFactsCase struct {
 	Name   string `json:"name"`
 	Body   string `json:"body"`
 	Python struct {
-		Error   *string `json:"error"`
-		Capped  bool    `json:"capped"`
-		Strict  bool    `json:"strict"`
-		KeyHold bool    `json:"key_hold"`
-		Shards  int     `json:"shards"`
+		Error      *string `json:"error"`
+		Capped     bool    `json:"capped"`
+		Strict     bool    `json:"strict"`
+		KeyHold    bool    `json:"key_hold"`
+		Shards     int     `json:"shards"`
+		PythonOnly bool    `json:"python_only"`
 	} `json:"python"`
 	Go json.RawMessage `json:"go"`
 }
@@ -600,7 +601,7 @@ func TestTheKeyCapFactsAreTheVectors(t *testing.T) {
 			continue
 		}
 		if c.Python.Error != nil || !c.Python.Capped || c.Python.Strict || !c.Python.KeyHold ||
-			c.Python.Shards != w.Shards {
+			c.Python.Shards != w.Shards || c.Python.PythonOnly {
 			t.Errorf("%s: Go reads a cap where Python reads %+v", c.Name, c.Python)
 		}
 		if ok, reason := k.PilotAt(now); ok || reason != ReasonKeyLimit {
@@ -667,6 +668,81 @@ func TestACappedKeyIsInTheCohortOnlyAsTheSoftCapRuleReadsIt(t *testing.T) {
 			(k.Windows != nil) != v.windows || k.Eligible != (v.reason == "") {
 			t.Errorf("%s: eligible %v %q cap %+v windows %v, want %q %+v %v", v.name, k.Eligible, k.Reason, k.Cap,
 				k.Windows != nil, v.reason, v.cap, v.windows)
+		}
+		if ok, reason := k.PilotAt(now); ok != (v.pilot == "") || reason != v.pilot {
+			t.Errorf("%s: PilotAt %v %q, want %q", v.name, ok, reason, v.pilot)
+		}
+	}
+}
+
+// TestAKeyPythonAdmitsIsNeverInTheCohort: python_admission_only true keeps a
+// key out as key_limit, with no Cap, whatever else would admit it: a cap the
+// soft-cap rule reads exactly, no cap, windows, strict with no limit. False
+// and absent change nothing. Any value that is not a JSON bool, an unknown
+// one included, is key_shape, so the key is out either way. The facts
+// Python checks before the cap keep their own reasons.
+func TestAKeyPythonAdmitsIsNeverInTheCohort(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	body := func(extra string) string {
+		return `{"hash":"kh_synthetic","salt":"s","secret_hash":"x","lookup_hash":"lh_synthetic","name":"n",` +
+			`"label":"l","workspace_id":"ws_synthetic","creator_user_id":"u"` + extra + `}`
+	}
+	const shape = ReasonKeyShape + ":python_admission_only"
+	for _, v := range []struct {
+		name, extra string
+		cap         *KeyCap
+		reason      string
+		pilot       string
+	}{
+		{"a cap", `,"limit_microdollars":9,"python_admission_only":true`, nil, ReasonKeyLimit, ReasonKeyLimit},
+		{"a zero cap", `,"limit_microdollars":0,"python_admission_only":true`, nil, ReasonKeyLimit, ReasonKeyLimit},
+		{"a cap on four shards", `,"limit_microdollars":9,"usage_shard_count":4,"python_admission_only":true`, nil,
+			ReasonKeyLimit, ReasonKeyLimit},
+		{"a cap and a window", `,"limit_microdollars":9,"limit_daily_microdollars":5,"python_admission_only":true`,
+			nil, ReasonKeyLimit, ReasonKeyLimit},
+		{"no cap", `,"python_admission_only":true`, nil, ReasonKeyLimit, ReasonKeyLimit},
+		{"a null cap", `,"limit_microdollars":null,"python_admission_only":true`, nil, ReasonKeyLimit, ReasonKeyLimit},
+		{"a window alone", `,"limit_daily_microdollars":5,"python_admission_only":true`, nil, ReasonKeyLimit,
+			ReasonKeyLimit},
+		{"strict, no limit", `,"budget_strict":true,"python_admission_only":true`, nil, ReasonKeyLimit,
+			ReasonKeyLimit},
+		{"strict, a cap", `,"limit_microdollars":9,"budget_strict":true,"python_admission_only":true`, nil,
+			ReasonKeyLimit, ReasonKeyLimit},
+		{"first in the body", `,"python_admission_only":true,"limit_microdollars":9`, nil, ReasonKeyLimit,
+			ReasonKeyLimit},
+		// Facts before the cap's place keep their reasons.
+		{"disabled", `,"limit_microdollars":9,"disabled":true,"python_admission_only":true`, nil,
+			ReasonKeyDisabled, ReasonKeyDisabled},
+		{"an app's key", `,"limit_microdollars":9,"app_id":"app","python_admission_only":true`, nil, ReasonKeyApp,
+			ReasonKeyApp},
+		{"expired", `,"limit_microdollars":9,"expires_at":"2026-01-01T00:00:00Z","python_admission_only":true`, nil,
+			ReasonKeyLimit, ReasonKeyExpired},
+		// False and absent: the key as it was.
+		{"false, a cap", `,"limit_microdollars":9,"python_admission_only":false`, &KeyCap{Limit: 9, Shards: 1}, "",
+			ReasonKeyLimit},
+		{"absent, a cap", `,"limit_microdollars":9`, &KeyCap{Limit: 9, Shards: 1}, "", ReasonKeyLimit},
+		{"false, no cap", `,"python_admission_only":false`, nil, "", ""},
+		// Malformed and unknown values: key_shape, out whatever else it is.
+		{"null", `,"limit_microdollars":9,"python_admission_only":null`, nil, shape, shape},
+		{"a string true", `,"limit_microdollars":9,"python_admission_only":"true"`, nil, shape, shape},
+		{"a string false", `,"limit_microdollars":9,"python_admission_only":"false"`, nil, shape, shape},
+		{"an empty string", `,"limit_microdollars":9,"python_admission_only":""`, nil, shape, shape},
+		{"an unknown word", `,"limit_microdollars":9,"python_admission_only":"yes"`, nil, shape, shape},
+		{"one", `,"limit_microdollars":9,"python_admission_only":1`, nil, shape, shape},
+		{"zero", `,"limit_microdollars":9,"python_admission_only":0`, nil, shape, shape},
+		{"an object", `,"limit_microdollars":9,"python_admission_only":{}`, nil, shape, shape},
+		{"a list", `,"limit_microdollars":9,"python_admission_only":[true]`, nil, shape, shape},
+		{"no cap, a string", `,"python_admission_only":"no"`, nil, shape, shape},
+		{"disabled, a string", `,"disabled":true,"python_admission_only":"no"`, nil, shape, shape},
+	} {
+		k := ParseKey(body(v.extra))
+		if (k.Cap == nil) != (v.cap == nil) || (k.Cap != nil && *k.Cap != *v.cap) || k.Reason != v.reason ||
+			k.Eligible != (v.reason == "") {
+			t.Errorf("%s: eligible %v %q cap %+v, want %q %+v", v.name, k.Eligible, k.Reason, k.Cap, v.reason, v.cap)
+		}
+		if v.reason != "" && (k.Cap != nil || k.Windows != nil || k.StrictLimitless) {
+			t.Errorf("%s: out of the cohort with cap %+v windows %+v strict %v", v.name, k.Cap, k.Windows,
+				k.StrictLimitless)
 		}
 		if ok, reason := k.PilotAt(now); ok != (v.pilot == "") || reason != v.pilot {
 			t.Errorf("%s: PilotAt %v %q, want %q", v.name, ok, reason, v.pilot)

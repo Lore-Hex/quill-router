@@ -28,11 +28,20 @@ The rule, by role in the selected workspace:
     of the $5 after everything the member's other chat keys may have spent
     in the last 24 hours, every other chat key of theirs is frozen (disabled
     and capped at what it has spent and holds) so at most one can take new
-    holds, and their keys expire after 24 hours.
+    holds, and their keys expire after 24 hours. Their keys carry
+    python_admission_only, so every request on one is held in its counters
+    when they reissue: see the first fact in `_issue_member_key`.
     The cap covers chat keys issued by this code. A member's chat keys issued
     before it (each a lifetime $5, 30-day key, any number of them) are not
     indexed, so they are neither counted nor frozen; they stay usable up to
     their own limits until they expire, at most 30 days after issue.
+    A member's key issued before member keys carried python_admission_only
+    expires 24 hours after issue. An owner's or admin's chat key does not
+    carry it; were its user made a member, the edge could have answered
+    requests on it that the member's next reissue does not see. No route
+    makes an owner or admin a member (a transfer of ownership leaves the old
+    owner an admin); test_no_production_path_makes_an_owner_or_admin_a_member
+    pins it.
 
 Every chat key is indexed under its user and workspace, so issuance reads
 only that user's chat keys, never the rest of the workspace. For everyone,
@@ -214,8 +223,23 @@ def _issue_member_key(
     in this workspace, it cannot take their spend past $5 in any rolling 24
     hours.
 
-    Four facts carry the bound:
+    Five facts carry the bound:
 
+    0. Every request on a member's chat key is held in its counters
+       (`reserved`) from the moment it is admitted: the key carries
+       python_admission_only. The fast path edge answers no request on such
+       a key, under any fastpath_pilot_soft_caps mode (gwstate.ParseKey
+       reads it as key_limit), and Python's pilot keeps it off a lease
+       (fastpath_frontdoor.pilot_key_capped), so Python's authorize admits
+       every one and holds its estimate against the key's limit
+       (storage_gcp_authorize.authorize_atomic's key hold). A capped key the
+       edge may answer is one whose requests the edge holds nowhere a
+       reissue reads until they settle
+       (docs/design/fast-admission-e2-soft-caps.md); a reissue would freeze
+       the old key at what it saw and mint the allowance those requests will
+       spend. The key is not budget_strict, so its authorizes take no
+       per-key slot (strict_budget.py) and the chat page's parallel requests
+       are admitted together.
     1. The new key's lifetime limit is the allowance left after the lifetime
        spend (used plus reserved, BYOK included) of each of the member's chat
        keys that may have spent in the last 24 hours: one not expired and not
@@ -267,6 +291,8 @@ def _issue_member_key(
         limit_microdollars=allowance,
         expires_at=_iso(now + CHAT_BROWSER_MEMBER_KEY_TTL),
         include_byok_in_limit=True,
+        # Fact 0: Python admits every request, so each is in `reserved`.
+        python_admission_only=True,
     )
     STORE.record_chat_browser_key(
         workspace_id, user_id, api_key.hash, expires_at=api_key.expires_at,

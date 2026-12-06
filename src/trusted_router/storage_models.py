@@ -421,6 +421,14 @@ class ApiKey:
     # Creation-time admission policy. Strict keys keep one counter shard and
     # count every in-flight hold against each configured UTC window.
     budget_strict: bool = False
+    # Creation-time admission policy: Python admits every request on the key.
+    # The fast path edge answers none of them (gwstate.ParseKey reads the key
+    # as key_limit, with a cap or without) and Python's pilot keeps the key
+    # off a lease (fastpath_frontdoor.pilot_key_capped), so each request's
+    # estimate is in the key's rows (`reserved`) from the moment it is
+    # admitted. Set on the chat page's member keys, whose allowance a
+    # reissue counts from those rows (routes/internal/chat_browser_key.py).
+    python_admission_only: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True
     # Lenient request parsing: the gateway drops unknown and unsupported
