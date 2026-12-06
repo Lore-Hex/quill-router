@@ -330,6 +330,17 @@ def test_discovery_reads_the_membership_and_the_region_targets(
     assert looked_up == [MARKER_LOOKUP, MEMBERSHIP, "regional-endpoint.example"]
 
 
+def test_the_receipts_page_names_every_per_region_hostname() -> None:
+    # The page tells clients to resolve these instead of the default API
+    # hostname, which can resolve to the load balancer.
+    page = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "src/trusted_router/templates/public/receipts.html"
+    ).read_text()
+    for host in collector.regional_gateway_hosts(_gcp_settings()):
+        assert f"<code>{host}</code>" in page
+
+
 def test_regional_gateway_hosts_are_the_reconcilers_per_region_names() -> None:
     assert collector.regional_gateway_hosts(_gcp_settings()) == list(REGIONAL_RECORDS)
     # A standalone deployment has none, whatever its regions are called.
