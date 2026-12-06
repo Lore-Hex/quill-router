@@ -25,7 +25,8 @@
 #     the region passes the rollout's gates and the group keeps the size the
 #     rollout's waits were budgeted for;
 #   - resume sets ONLY_SCALE_OUT after the region is promoted, recovered or
-#     cleaned up, or ON when the reconciler's balancer setting is `only`;
+#     cleaned up, in every balancer setting, `only` included, and sets an
+#     autoscaler it finds ON back to it (Lore-Hex/quill-cloud-proxy#1016);
 #   - detach deletes the autoscaler before the stockout workflow resizes the
 #     group and deletes VMs by name (tools/relieve-mig-stockout.py refuses a
 #     group that still has one). The next apply of this root creates it again.
@@ -38,10 +39,9 @@
 #
 # Terraform writes the mode only when it creates an autoscaler, and then it
 # writes ONLY_SCALE_OUT: a new or recreated autoscaler never starts in ON.
-# The tooling sets ON once the setting is `only`, so `only` must not be
-# allowed before the balancer's draining is raised from 0 (gateway_lb.tf):
-# with draining 0 the group deletes a VM without letting its connections
-# finish. The design note has the plan.
+# Nothing sets ON. Scale-in waits for the balancer's draining to be raised
+# from 0 (gateway_lb.tf): with draining 0 the group deletes a VM without
+# letting its connections finish. The design note has the plan.
 #
 # NEVER DURING A GATEWAY ROLLOUT
 #
@@ -95,8 +95,9 @@ resource "google_compute_region_autoscaler" "gateway" {
       target = 0.6
     }
 
-    # For scale-in, when the tooling sets ON: at most one VM removed in any
-    # ten minutes. Inert while the mode is ONLY_SCALE_OUT or OFF.
+    # For scale-in, once something sets ON (nothing does yet: see above): at
+    # most one VM removed in any ten minutes. Inert while the mode is
+    # ONLY_SCALE_OUT or OFF.
     scale_in_control {
       max_scaled_in_replicas {
         fixed = 1
@@ -107,8 +108,9 @@ resource "google_compute_region_autoscaler" "gateway" {
 
   lifecycle {
     # The mode, and nothing else. Without it an apply during a roll would
-    # undo the tooling's suspend, and an apply under `only` would turn
-    # scale-in off. A list, so its one element's field can be named.
+    # undo the tooling's suspend, and once scale-in is turned on (ON, after
+    # the balancer's draining is raised) an apply would turn it off again. A
+    # list, so its one element's field can be named.
     ignore_changes = [autoscaling_policy[0].mode]
   }
 }

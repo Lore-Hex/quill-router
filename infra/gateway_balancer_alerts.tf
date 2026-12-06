@@ -11,8 +11,9 @@
 #   reconcile: BALANCER WITHDRAWN (setting <mode>): <reasons>  not published
 #   reconcile: EMERGENCY gateway path check failed (B7); ...   see below
 #
-# With the setting off, which is where it stands, the job checks nothing of
-# the balancer and writes none of them, so neither policy can fire.
+# The setting has been `only` since 2026-12-06. With the setting off, which
+# is the way back, the job checks nothing of the balancer and writes none of
+# them, so neither policy can fire.
 #
 # EMERGENCY. A gateway believes the PROXY line on a connection from the
 # balancer because the balancer writes its own line first. Each pass sends a

@@ -1,6 +1,11 @@
 # Fast admission and batched settlement
 
-Status: **approved by Joseph on 2026-10-03 (v25). Nothing built.** v8 changed
+Status: **approved by Joseph on 2026-10-03 (v25). Admission is built and
+live; settlement is not.** The leases are granted to every eligible GCP
+workspace (`fast-admission-widening.md`), and the Go edge answers the
+cohort's authorizes itself (E2 of `fast-admission-enclave-direct.md`). Settle,
+the request records and stream heartbeats still go through Python, with
+Spanner commits per request (E3 and E4 there are not built). v8 changed
 direction to regional leases, Joseph's choice (§2). Codex and Fable reviewed
 v1-v25 (§11) and both accepted v25. v26 to v41 add §4.13, how this fits with
 the work in flight on the same path, and §5.1, the TLA+ specs that are

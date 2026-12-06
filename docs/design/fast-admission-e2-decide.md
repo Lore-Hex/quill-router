@@ -17,10 +17,14 @@ authorization row payload that Python settles from.
 
 Line citations are against `origin/main` at `bc5a19c16`.
 
-Status (G11): the decide pipeline, its full-response shadow
-(`-edge-decide-shadow`) and the decide path that admits, inserts and
-answers (`-edge-decide`) are built and dark: both flags default off, and
-the decide table is empty, so nothing answers.
+Status (G11): live. The decide path (`-edge-decide`) and its
+full-response shadow (`-edge-decide-shadow`) are on on both fast-path
+nodes, the control load balancer sends the enclaves' authorizes through the
+edge, Python's pilot set is in all mode since 2026-11-09, and the wildcard
+decide row is on for every GCP region since 2026-11-15
+(`fast-admission-widening.md` §8.2), so the edge answers the cohort for every
+workspace the switch enables. Settle, heartbeat, disposition, the reaper and
+every refusal are still Python's.
 
 ## 1. What Go answers
 
