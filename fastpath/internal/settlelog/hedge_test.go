@@ -72,6 +72,17 @@ func openFake(t *testing.T, c *calls, s Settings) *Log {
 	return l
 }
 
+// oneHedge are settings under which a batch is hedged once at most: the hedge
+// comes at Hedge, 450 ms inside the deadline, and the next could come no
+// sooner than three times Hedge (the schedule is Hedge, three and seven times
+// Hedge), past the deadline, and sendBatch sends no hedge at or past it. A
+// test that holds a hedged batch's calls open and paces them itself uses
+// them: once the hedge is sent, however slowly the runner paces the rest, the
+// batch is sent exactly twice. With a 20 ms hedge and a 10 s deadline, a
+// runner some 10 ms slower than usual between the hedge and its answer sent
+// the second hedge the schedule allows, at 60 ms.
+var oneHedge = Settings{Deadline: 700 * time.Millisecond, Hedge: 250 * time.Millisecond}
+
 // TestAHeldCallIsHedged: a call the server holds is joined by another
 // carrying the same batch, whose answer acknowledges the records long before
 // the deadline, and the held call is then cancelled. Without a hedge, the
@@ -150,7 +161,9 @@ func TestNothingBehindABatchIsSentBeforeItIsAcknowledged(t *testing.T) {
 		}
 		return nil
 	}}
-	l := openFake(t, c, Settings{Deadline: 10 * time.Second, Hedge: 20 * time.Millisecond})
+	// Hedged once at most (oneHedge), so a third call while the hedge is
+	// held is the record behind the batch, never the batch's second hedge.
+	l := openFake(t, c, oneHedge)
 	first := l.Publish("la", []byte("la#1"), nil)
 	waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
 	second := l.Publish("la", []byte("la#2"), nil)
@@ -223,7 +236,10 @@ func TestAFailedCallEndsTheBatchOnlyWithNoneUnderWay(t *testing.T) {
 			<-answer
 			return nil
 		}}
-		l := openFake(t, c, Settings{Deadline: 10 * time.Second, Hedge: 20 * time.Millisecond})
+		// Hedged once at most (oneHedge): the calls here wait for the test
+		// alone, not their context, so even a runner slow past the deadline
+		// sees the batch end with the hedge's answer, sent exactly twice.
+		l := openFake(t, c, oneHedge)
 		p := l.Publish("la", []byte("la#1"), nil)
 		waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
 		close(fail)
