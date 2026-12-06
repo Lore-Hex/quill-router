@@ -66,8 +66,12 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
 )
 DISCOVERY_PAGE_SIZE = 1000
 DISCOVERY_EXACT_IDS = frozenset({
+    "google/gemma-2-27b-it",
     "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
     "inclusionAI/Ling-3.2-air",
+    "meta-llama/Meta-Llama-3.1-70B-Instruct",
+    "Sao10K/L3-8B-Lunaris-v1",
+    "TheDrummer/UnslopNemo-12B-v4.1",
     "tngtech/DeepSeek-TNG-R1T2-Chimera",
 })
 _MAX_DISCOVERY_PAGES = 128
@@ -326,7 +330,12 @@ CATALOG = DirectOpenAIProvider(
         slug=SLUG,
         base_url=BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
-        explicit_model_map={"tngtech/DeepSeek-TNG-R1T2-Chimera": "tngtech/deepseek-r1t2-chimera"},
+        explicit_model_map={
+            "meta-llama/Meta-Llama-3.1-70B-Instruct": "meta-llama/llama-3.1-70b-instruct",
+            "Sao10K/L3-8B-Lunaris-v1": "sao10k/l3-lunaris-8b",
+            "TheDrummer/UnslopNemo-12B-v4.1": "thedrummer/unslopnemo-12b",
+            "tngtech/DeepSeek-TNG-R1T2-Chimera": "tngtech/deepseek-r1t2-chimera",
+        },
         expected_models=(
             "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4-flash-0731",
@@ -341,6 +350,9 @@ CATALOG = DirectOpenAIProvider(
         normalize_rows=_normalize_rows,
         pricing_source_url=PRICING_URL,
         canary_max_tokens=32,
+        canary_require_message=True,
+        canary_require_usage=True,
+        canary_require_model_match=True,
     ),
     manifest_path=MANIFEST_PATH,
 )
