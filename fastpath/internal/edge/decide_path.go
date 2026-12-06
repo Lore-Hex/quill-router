@@ -1055,12 +1055,12 @@ func readAnswerScope(resp *http.Response, onDone func(evictScope)) *answerScope 
 	case http.StatusPaymentRequired, http.StatusServiceUnavailable:
 		if resp.Body == nil || resp.Body == http.NoBody || resp.Header.Get("Content-Encoding") != "" ||
 			resp.ContentLength > maxRefusalHead {
-			s.end(false)
+			s.end()
 			return s
 		}
 		resp.Body = &scopeReader{rc: resp.Body, s: s}
 	default:
-		s.end(false)
+		s.end()
 	}
 	return s
 }
@@ -1105,15 +1105,16 @@ func (s *answerScope) saw(b []byte, err error) {
 	}
 }
 
-// end makes the scope known, from the body read whole or not, and calls
-// onDone; only the first end or finish counts.
-func (s *answerScope) end(whole bool) {
+// end makes the scope known, the body taken as not read whole, and calls
+// onDone; only the first end or finish counts. readAnswerScope ends so a
+// status known at once and a body not watched, and Close a body closed.
+func (s *answerScope) end() {
 	s.mu.Lock()
 	if s.done {
 		s.mu.Unlock()
 		return
 	}
-	scope, onDone := s.finishLocked(whole)
+	scope, onDone := s.finishLocked(false)
 	s.mu.Unlock()
 	if onDone != nil {
 		onDone(scope)
@@ -1160,7 +1161,7 @@ func (r *scopeReader) Read(p []byte) (int, error) {
 // Close ends the scope before it closes the body, so a read the close
 // cuts short, whatever it answers, cannot make the body whole.
 func (r *scopeReader) Close() error {
-	r.s.end(false)
+	r.s.end()
 	return r.rc.Close()
 }
 

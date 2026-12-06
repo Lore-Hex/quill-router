@@ -1226,7 +1226,6 @@ func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
 	release := make(chan struct{})
 	var once sync.Once
 	let := func() { once.Do(func() { close(release) }) }
-	t.Cleanup(let)
 	past := maxRefusalHead + 1
 	respond := func(w http.ResponseWriter) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1239,43 +1238,54 @@ func TestAChunkedRefusalPastTheBoundIsSettledAtOnce(t *testing.T) {
 	}
 	h.python.respond.Store(&respond)
 	server := httptest.NewServer(h.edge)
+	// Deferred after the close, so on any early return Python is let go
+	// first and the close does not wait on a handler held at release.
 	defer server.Close()
+	defer let()
 	req, err := http.NewRequest(http.MethodPost, server.URL+c.Request.Path, bytes.NewReader(c.body()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	req.Header = c.header()
-	first, rest := make(chan error, 1), make(chan []byte, 1)
+	type part struct {
+		b   []byte
+		err error
+	}
+	first, rest := make(chan part, 1), make(chan part, 1)
 	go func() {
 		r, err := server.Client().Do(req)
 		if err != nil {
-			first <- err
-			rest <- nil
+			first <- part{err: err}
+			rest <- part{err: err}
 			return
 		}
 		defer func() { _ = r.Body.Close() }()
-		_, err = io.ReadFull(r.Body, make([]byte, past))
-		first <- err
-		b, _ := io.ReadAll(r.Body)
-		rest <- b
+		b := make([]byte, past)
+		_, err = io.ReadFull(r.Body, b)
+		first <- part{b: b, err: err}
+		b, err = io.ReadAll(r.Body)
+		rest <- part{b: b, err: err}
 	}()
 	select {
-	case err := <-first:
+	case p := <-first:
 		h.cache.mu.Lock()
 		evicted, keys, workspaces := slices.Clone(h.cache.evicted), slices.Clone(h.cache.keys),
 			slices.Clone(h.cache.workspaces)
 		h.cache.mu.Unlock()
-		if err != nil {
-			t.Errorf("the enclave's first %d bytes: %v", past, err)
+		if p.err != nil || !bytes.Equal(p.b, body[:past]) {
+			t.Errorf("the enclave's first %d bytes: %d bytes, %v; want Python's", past, len(p.b), p.err)
 		}
 		evictedAs(t, "a chunked 402 past the bound, before its end", "all", c, evicted, keys, workspaces)
 	case <-time.After(10 * time.Second):
 		t.Error("the enclave did not have the first bytes before Python finished")
 	}
 	let()
-	if b := <-rest; !bytes.Equal(b, body[past:]) {
-		t.Errorf("the rest of the answer came as %d bytes, want %d", len(b), len(body)-past)
+	if p := <-rest; p.err != nil || !bytes.Equal(p.b, body[past:]) {
+		t.Errorf("the rest of the answer came as %d bytes, %v; want %d bytes", len(p.b), p.err, len(body)-past)
 	}
+	// The server's close waits for the handler, so the decide path's
+	// hand-off (it adds to mixPending) happens before the waits below.
+	server.Close()
 	h.edge.decider.refunds.Wait()
 	h.edge.decider.mixPending.Wait()
 	h.cache.mu.Lock()
@@ -1378,8 +1388,9 @@ func TestARefusalThatFailsAfterItsBytesIsNotReadWhole(t *testing.T) {
 
 // TestAnAnswerScopeReadsOnlyWhatItMust: a status that says what is stale
 // alone (401, 403, 409, 200), and a 402 or a 503 whose body is not to be read
-// (encoded, or declaring more than maxRefusalHead bytes), is known at once,
-// its body left as it is; any other 402 or 503 is watched as it passes, and
+// (encoded, declaring more than maxRefusalHead bytes, or absent: nil or
+// http.NoBody), is known at once, its body left as it is; any other 402 or
+// 503 is watched as it passes, and
 // known when its body ends: with a declared length, in the read that brings
 // its last bytes, before they are passed on; closed before its end, as not
 // read. The edge reads an answer for the decide shadow alone only while the
@@ -1415,6 +1426,24 @@ func TestAnAnswerScopeReadsOnlyWhatItMust(t *testing.T) {
 			(len(told) == 1) == tc.watched {
 			t.Errorf("%d of %d bytes, encoding %q: watched %v, scope %d, told %v; want watched %v, scope %d",
 				tc.status, tc.length, tc.encoding, watched, s.result(), told, tc.watched, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		status int
+		body   io.ReadCloser
+		want   evictScope
+	}{
+		{402, nil, evictAll},
+		{503, nil, evictNone},
+		{402, http.NoBody, evictAll},
+		{503, http.NoBody, evictNone},
+	} {
+		resp := &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: tc.body}
+		var told []evictScope
+		s := readAnswerScope(resp, func(scope evictScope) { told = append(told, scope) })
+		if resp.Body != tc.body || s.result() != tc.want || !slices.Equal(told, []evictScope{tc.want}) {
+			t.Errorf("%d with body %v: left as it was %v, scope %d, told %v; want left, scope %d, told once",
+				tc.status, tc.body, resp.Body == tc.body, s.result(), told, tc.want)
 		}
 	}
 
