@@ -3,6 +3,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 
 import pytest
+from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 from fastapi.testclient import TestClient
 
@@ -93,3 +94,18 @@ def test_feature_docs_keep_guarantees_scoped(client: TestClient) -> None:
     assert 'id="session-affinity"' in cache
     assert '"session_id":' in cache
     assert "best-effort" in cache and "process-local" in cache
+
+
+def test_spend_controls_docs_say_the_lifetime_limit_can_be_passed_by_requests_in_flight(client: TestClient) -> None:
+    """docs/design/fast-admission-e2-soft-caps.md section 11 item 7: with soft
+    caps enforced the edge answers a capped key far from its cap without a
+    hold on the key, so the lifetime limit is not exact. The guide says so,
+    and says what section 4.5 bounds it by: the unspent limit once for each
+    server admitting the key's requests, more for a request past the five
+    minute pending window or booked late, and strict keys untouched."""
+    text = " ".join(BeautifulSoup(client.get("/docs/spend-controls").text, "html.parser").get_text(" ").split())
+    assert "A key's lifetime limit can be exceeded briefly by requests in flight." in text
+    assert "by at most what is unspent under it, once for each server that admits the key's requests" in text
+    assert "A request that runs longer than five minutes, or whose charge is recorded late after an outage" in text
+    assert "refused with 402 until the limit is raised" in text
+    assert "This does not apply to a key created with budget_strict" in text

@@ -1221,15 +1221,21 @@ def test_the_golden_files_ignore_the_soft_caps_environment(monkeypatch: pytest.M
     assert VECTORS.OUTPUT_MANIFEST.read_text() == VECTORS.render_manifest()
 
 
-def test_rollout_renders_soft_caps_as_a_literal_shadow() -> None:
-    """Shadow, a literal (docs/design/fast-admission-e2-soft-caps.md section
-    6, docs/runbooks/fastpath-edge-decide.md section 8): enforce waits for the
-    gate, 20,000 soft_cap_admits with zero soft_cap_would_admit_python_refused
-    and zero soft_cap_race_unconfirmed, beside 100 near-cap refusals across
-    10 keys."""
+def test_rollout_renders_soft_caps_as_a_literal_enforce() -> None:
+    """Enforce, a literal (docs/design/fast-admission-e2-soft-caps.md section
+    8 step 5, docs/runbooks/fastpath-edge-decide.md section 8), on the
+    operator's decision to take section 6's gate before its counts. Over
+    2026-12-04T00:00Z to 2026-12-06T03:40Z the shadow showed 1,103
+    soft_cap_admits (the gate asks 20,000), zero
+    soft_cap_would_admit_python_refused, zero soft_cap_race and zero
+    soft_cap_race_unconfirmed, zero soft_cap_near_python_refused across zero
+    keys (the gate asks 100 across 10), soft_cap_unread 0 of 1,103 reads,
+    every read under 50 ms (1,060 under 10 ms), and one differ in 1,110
+    compared, on the candidate list, which the capped key does not cause
+    (section 6 records it). Off is the way back (section 9)."""
     rollout = (ROOT / "scripts" / "deploy" / "rollout.sh").read_text()
     assert re.findall(r'"TR_FASTPATH_PILOT_SOFT_CAPS=[^"]*"', rollout) == [
-        '"TR_FASTPATH_PILOT_SOFT_CAPS=shadow"']
+        '"TR_FASTPATH_PILOT_SOFT_CAPS=enforce"']
 
 
 @pytest.mark.parametrize("mode", ["shadow", "enforce"])

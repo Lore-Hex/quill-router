@@ -32,6 +32,12 @@ policy opens an incident at `WARNING` and notifies no one:
   `fastpath-fleet-audit` attribute (`local.fastpath_fleet_audit` in
   `infra/fastpath.tf`), so it is off while the audit is dark. See
   [The fleet audit](#the-fleet-audit).
+- **TR Fast path: key_cap.unread sustained**, when five or more
+  node-minutes within an hour, summed over the nodes, counted a cap check
+  the decide path passed `key_cap.unread` (a log-based metric,
+  `logging.googleapis.com/user/fastpath_edge_cap_unread`, over the decide
+  line's `caps` map). See
+  [Capped keys passed unread](#capped-keys-passed-unread).
 
 The auditor's two are tighter than the others' because a member that
 stops acknowledging holds its leases' keys shut (the settle log is
@@ -259,6 +265,50 @@ gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" 
   --project=quill-cloud-proxy --freshness=1h --limit=100 \
   --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
 ```
+
+## Capped keys passed unread
+
+`docs/design/fast-admission-e2-soft-caps.md` §4.3 and §11 item 7. With
+`fastpath_pilot_soft_caps` at `enforce`, the decide path reads a capped
+key's `tr_key_limit` rows for each request it may answer (request tag
+`fastpath-read-key-cap`, at most 300 ms). A read that fails or runs late,
+or a node with no reader, passes the request to Python as `key_cap.unread`.
+Nothing was admitted unchecked: Python answered each of those requests
+with its own hold, so money is not at risk, only coverage. The decide line's
+`caps` map counts each minute's checks (`reads`, `latency.*`, `unread`, and
+`verdict.admit` or `verdict.key_cap.*`), and the metric counts the lines
+whose `verdict.key_cap.unread` is one or more.
+
+**TR Fast path: key_cap.unread sustained** pages at five or more such
+node-minutes within an hour. A lone slow read, or a stall of a few seconds
+on a node, makes fewer. Read the minutes:
+
+```bash
+gcloud logging read 'logName="projects/quill-cloud-proxy/logs/fastpath_journal" AND jsonPayload.MESSAGE:"fastpath edge decide: answered=" AND jsonPayload.MESSAGE=~" caps=\{[^}]*\"verdict\.key_cap\.unread\":[1-9]"' \
+  --project=quill-cloud-proxy --freshness=2h --limit=100 \
+  --format='table(timestamp,labels."compute.googleapis.com/resource_name",jsonPayload.MESSAGE)'
+```
+
+- **Both nodes**, with `latency.gt_300ms` beside `unread`: Spanner is slow
+  for the nodes. Read Spanner's read latency for the request tag
+  `fastpath-read-key-cap`, and whether the windows' reads
+  (`key_window.unread`, `edge_decide_window_unread`) suffer with them.
+- **One node**: what that node alone has, its own Spanner connection
+  first; the other node's minutes say whether Spanner itself is well.
+- **`unread` with no `reads`** beside it: the checks made no read at all, a
+  node started with no reader (`edgeDecide` in
+  `fastpath/internal/service/service.go`), which is a defect of the
+  release.
+- **Fast reads, still unread**: the read fails outright. The node's journal
+  carries nothing more per read, so read Spanner's errors for the tag, and
+  check the edge's service account still reads `tr_key_limit` and that its
+  columns are still the ones `store.ReadKeyCap` reads.
+
+If it persists, set `TR_FASTPATH_PILOT_SOFT_CAPS` to `off` (or `shadow`) in
+`scripts/deploy/rollout.sh` and deploy the control plane: within the
+policy's 60 s life the edge passes every capped key as `key.key_cap` before
+any read, which stops the counts and the page (`fastpath-edge-decide.md`,
+the way back).
 
 ## Subscription lag
 

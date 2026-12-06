@@ -763,7 +763,9 @@ member is pinned on both nodes. The gate was taken early on 2026-11-30
 
 A key with a lifetime cap that is not `budget_strict` is gated by the setting
 `fastpath_pilot_soft_caps`, which the edge policy carries
-(`docs/design/fast-admission-e2-soft-caps.md` §5).
+(`docs/design/fast-admission-e2-soft-caps.md` §5). It is `enforce` from the
+merge of #PRNUM (`shadow` from 2026-12-04); the gate below was taken before
+its counts, and the design's §6 records the figures.
 
 **Off** (the member absent). Every capped key passes `key.key_cap` as
 before, and its `tr_key_limit` rows are never read. Its decisions are the
@@ -799,6 +801,13 @@ says why:
 | `key_cap.overflow` | a sum left int64 |
 
 A strict key with a cap passes `key.key_cap` under every setting.
+
+The decide line's `caps` map counts the checks each minute: `reads`, their
+`latency.*` buckets, `unread`, and each verdict (`verdict.admit`,
+`verdict.key_cap.*`). **TR Fast path: key_cap.unread sustained**
+(`infra/fastpath_alerts.tf`; `fastpath-alerts.md`, "Capped keys passed
+unread") pages when five or more node-minutes in an hour count a check
+passed `key_cap.unread`.
 
 The cap is not exact for a key the edge answers (design §4.5). One edge
 process's answers that have not settled never exceed the room it read under
@@ -861,10 +870,18 @@ The gate cannot see the overshoot: under `shadow` Python holds every
 request. Its admit count is also more than `enforce` will answer, which
 passes `key_cap.busy` and `key_cap.untracked` besides.
 
+The gate was taken before its counts, on the operator's decision: over
+2026-12-04T00:00Z to 2026-12-06T03:40Z, 1,103 `soft_cap_admits` with no
+would-admit, race or unconfirmed race, but no `soft_cap_near_python_refused`
+at all, so the zero would-admits were never put to a cap refusal (the
+design's §6 has every figure and the one `differ`, explained). Under
+`enforce`, the pass mix's `key_cap.*` reasons show how much capped traffic
+is left to Python, and the policy above watches the reads.
+
 The setting moves in `rollout.sh`, a Python deploy, and from `off` only once
 the edge release that reads the member is pinned on every node: a node on an
 earlier release refuses a policy that carries it and passes everything
-(`cache.policy`).
+(`cache.policy`). The pinned release (98a89d9e) reads `enforce`.
 
 ## The way back, fastest first
 
@@ -891,7 +908,9 @@ untouched, and what the edge admitted settles through Python as before.
    **Capped keys only**, every workspace: `fastpath_pilot_soft_caps` back to
    `off` in `scripts/deploy/rollout.sh`, a Python deploy; the edge passes
    every capped key `key.key_cap` within the policy's 60 s life, before any
-   read (§8). What it already answered settles through Python as before.
+   read (§8). `shadow` stops the answers too and keeps the comparison, but
+   it still publishes the member, so it does not do for the pin back below.
+   What it already answered settles through Python as before.
    Do this first, and wait out the 60 s, before pinning any node back to a
    release from before #3109 (`ddde9504f`): such a release refuses a policy
    that carries `fastpath_pilot_soft_caps` and passes every request as
