@@ -726,24 +726,43 @@ is a reviewed change:
   just before the canonical record and never holds the balancer's address.
   Below the floor it keeps its last-good value, as the canonical name does.
 
-  Beside it is a freshness marker, a TXT value `v1 at=<unix seconds>` at the
-  same name: when a reconciler pass last verified the record. The
-  reconciler rewrites it at most every five minutes, so while its passes
-  succeed the marker is at most about eight minutes old (nine with a
-  resolver's 60 s cache). The collector refuses the record when the marker
-  is missing, malformed, more than 15 minutes old or more than five minutes
-  ahead of its clock: about three failed or skipped passes of slack before a
-  record that stopped being reconciled is refused rather than trusted. The
-  canonical names never wait on this record: a pass that fails to reconcile
-  it still publishes them, and the marker ages. Whatever failed (the
-  record's write, the marker's, or the read of the groups), it is a warning
-  while the marker is under ten minutes old, since the next pass tries
-  again. From then on, or with no marker the reconciler can trust, the pass
-  ends with a `[FAIL]` line that the reconciler's fatal alert reads
-  (`infra/dns_reconciler_alerts.tf`): about five minutes before the
-  collector would refuse the record. Rollouts, recoveries and the
-  reconciler's five-minute workflow go on after it, with a warning; only
-  entering `only` stops on it.
+  Beside it is a freshness marker, a TXT value
+  `v2 at=<unix seconds> set=<digest>` at the same name: when a reconciler
+  pass last verified the record, and which addresses it verified. The
+  digest is the first 16 hex digits of the SHA-256 of those addresses, each
+  as its dotted quad, without duplicates, sorted as strings and joined by
+  newlines, with no newline at the end (`membership_set_digest`, in both
+  repositories; quill-cloud-proxy `docs/runbooks/gateway-balancer.md`, "The
+  membership record", has a shell check). The reconciler writes the marker
+  only after the A record is verified, for that set, and rewrites it at most
+  every five minutes or when the set changes, so while its passes succeed
+  the marker is at most about seven minutes old (eight with a resolver's
+  60 s cache). The collector refuses the record when the marker is missing,
+  malformed (a `v1` marker, from before the digest, included), more than 15
+  minutes old or more than five minutes ahead of its clock, when it names
+  another set than the A record holds, and when either answer came through
+  an alias (a CNAME) rather than from the name itself: about three failed or
+  skipped passes of slack before a record that stopped being reconciled is
+  refused rather than trusted, and none for a record that anything but a
+  verifying pass changed. Ages are whole seconds, the collector's clock
+  taken down to one.
+
+  The canonical names never wait on this record: a pass that fails to
+  reconcile it still publishes them, and the marker ages. An A record write
+  is retried on transient failures (server errors, conflicts, rate limits,
+  transport and token failures) within a phase deadline; one that still
+  fails ends the pass with a `[FAIL]` line at once. Only a failed read (of
+  the groups, or of the record before any write) and a marker that alone
+  could not be rewritten wait: a warning while the marker is under eight
+  minutes old, since the next pass tries again, and the `[FAIL]` line from
+  then on, or with no marker the reconciler can trust: at least five minutes
+  before the collector would refuse the record. What pages on that line is
+  the policy "TR Gateway: the DNS reconciler stopped a pass on a [FAIL]
+  guard" in `infra/dns_reconciler_alerts.tf` (#3203), on the log metric
+  `dns_reconciler_fatal`, which matches `[FAIL] ` at the start of the
+  job's log line. Rollouts, recoveries and the reconciler's five-minute
+  workflow go on after it, with a warning; only entering `only` stops on it,
+  on any membership failure whatever the marker's age.
 
   Every address it lists is a target, with the canonical name as server name
   and `Host`, as before, and a run is complete when every one was read. The
@@ -763,17 +782,29 @@ is a reviewed change:
   limit of 128, which the run does not read. A standalone deployment without
   the reconciler (`TR_SYNTHETIC_REGIONAL_PROBES_ENABLED=false`) reads the
   canonical name's A records, as before, and a lookup of it that fails is
-  incomplete too. The record and its marker are written by the reconciler
-  change above, which has to be live before this collector: merged, the
-  reconciler job redeployed, and both resolving.
+  incomplete too.
 
-  One consequence to watch: a VM the record lists that is deleted before the
-  reconciler's next pass (within its two minutes and the record's lifetime)
-  makes a run incomplete. One such run is not a page; two in a row leave the
-  collector's heartbeat stale past its 11 minutes, and the remediator pages.
-  The canonical name has the same window today. A reconciler rolled back to
-  a release from before the record leaves it frozen, and its marker ages:
-  runs are refused within 15 minutes.
+  Order of deploys: #3203 merged and applied first, so that the `[FAIL]`
+  line pages before anything depends on it; then the reconciler change
+  (Lore-Hex/quill-cloud-proxy#1019) live: merged, the reconciler job
+  redeployed, and `_gateway-vms.api.trustedrouter.com` resolving with its A
+  record and a current `v2` marker for that A record's set; only then this
+  collector. Rolling back goes the other way: revert this collector and
+  deploy it before the reconciler change is rolled back, or collection
+  stops succeeding within 15 minutes, when the markers age out.
+
+  One consequence to watch: a rollout drains a region before it replaces
+  its VMs, and a drained region's VMs, and any VM its group is deleting or
+  abandoning, leave the record on the reconciler's next pass. A VM that is
+  stopped or deleted without that (a crash, a preemption, a deletion by hand)
+  stays in the record until the next pass sees it, up to the two minutes
+  between passes, and in a resolver's cache for the record's 60 s lifetime
+  after that; a run in that window fails to reach it and is incomplete. One
+  such run is not a page; two in a row leave the collector's heartbeat stale
+  past its 11 minutes, and the remediator pages. The canonical name has the
+  same window today. A reconciler rolled back to a release from before the
+  record leaves it frozen, and its marker ages: runs are refused within 15
+  minutes.
 - **The backup domains.** They copy the canonical record, so under `only`
   they hold the one address too. Keeping them on VM addresses would leave a
   path that does not depend on the balancer. They follow the canonical name

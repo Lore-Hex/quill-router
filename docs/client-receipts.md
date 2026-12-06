@@ -40,8 +40,9 @@ its A records, connects to each IP with the gateway hostname as TLS SNI and
 the instances it attested in its last pass (docs/design/gateway-load-balancer.md),
 rather than from the API name, which can resolve to the gateway load balancer.
 A pass that cannot read that record, or whose freshness marker (a TXT value
-the reconciler refreshes beside it) is missing or more than 15 minutes old,
-is incomplete, as is a pass with a configured target that does not resolve.
+the reconciler refreshes beside it) is missing, more than 15 minutes old, or
+names another set of addresses than the record holds, is incomplete, as is a
+pass with a configured target that does not resolve.
 Cloud Scheduler invokes
 `POST /v1/internal/gateway/receipt-keys/collect` with the internal gateway
 token; only complete passes record the `job:receipt-key-collector`
