@@ -1,16 +1,21 @@
 package edge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
@@ -493,7 +498,7 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 			raceRereadMarked, 1},
 		{"a snapshot short, its re-read failed", snapshot(hold, 2, 900, 600), short, failed, 1e9, fundingCandidate,
 			raceUnread, 1},
-		{"a snapshot short, no token for its re-read", snapshot(hold, 2, 900, 600), short, nil, 1, fundingCandidate,
+		{"a snapshot short, no token for its re-read", snapshot(hold, 2, 900, 600), short, nil, 1e-9, fundingCandidate,
 			raceLimiter, 0},
 		{"a locked read short", locked(hold, 2, 999, 999), short, nil, 1e9, race, raceConfirmed, 0},
 		{"a locked read short by its sum beside a row that owes", locked(hold, 2, -5, 999), short, nil, 1e9, race,
@@ -551,6 +556,9 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{1000, 500}}, standingAt: x.at,
 			errAt: x.errAt}
 		sh, alerts, logs := fundingShadow(t, credit, x.rate)
+		// Where the rate makes no token within the wait, the one there is:
+		// the first read's.
+		sh.funding.tokens = max(1, x.rate)
 		r := fullResult{class: fundingCandidate}
 		sh.confirmFunding(&Decision{Workspace: "ws-made-up", Reservation: hold}, x.header, &r)
 		sh.record("digest", r)
@@ -774,5 +782,672 @@ func TestTheFundingRaceRateIsWatched(t *testing.T) {
 	sh.flush()
 	if got := alerts.taken()[AlertFundingRace]; len(got) != 1 {
 		t.Errorf("the flush raised %q", got)
+	}
+}
+
+// timedCredit is a ShadowCreditReader for a burst: each read takes a while
+// and answers a workspace's rows as they stood when it began, as a Spanner
+// read does, the strong reads standing's and the reads at a timestamp
+// standingAt's. It notes every read, in the order they began.
+type timedCredit struct {
+	takes time.Duration
+
+	mu                   sync.Mutex
+	standing, standingAt map[string]store.CreditStanding
+	err                  error
+	made                 []timedRead
+}
+
+type timedRead struct {
+	workspace    string
+	at           time.Time
+	began, ended time.Time
+}
+
+func (c *timedCredit) read(workspace string, at time.Time) (store.CreditStanding, error) {
+	c.mu.Lock()
+	rows, err, i := c.standing[workspace], c.err, len(c.made)
+	if !at.IsZero() {
+		rows = c.standingAt[workspace]
+	}
+	c.made = append(c.made, timedRead{workspace: workspace, at: at, began: time.Now()})
+	c.mu.Unlock()
+	time.Sleep(c.takes)
+	c.mu.Lock()
+	c.made[i].ended = time.Now()
+	c.mu.Unlock()
+	return rows, err
+}
+
+func (c *timedCredit) ReadCreditStanding(_ context.Context, workspace string) (store.CreditStanding, error) {
+	return c.read(workspace, time.Time{})
+}
+
+func (c *timedCredit) ReadCreditStandingAt(_ context.Context, workspace string, at time.Time) (store.CreditStanding,
+	error) {
+	return c.read(workspace, at)
+}
+
+// set changes the rows the workspace's strong reads find from now on.
+func (c *timedCredit) set(workspace string, rows store.CreditStanding) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.standing[workspace] = rows
+}
+
+func (c *timedCredit) reads() []timedRead {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]timedRead(nil), c.made...)
+}
+
+// within holds the reads made to the bucket of rate tokens refilled at rate
+// a second: between any two of them, no more than the bucket and what it
+// took in meanwhile.
+func (c *timedCredit) within(t *testing.T, rate float64) {
+	t.Helper()
+	made := c.reads()
+	for i := range made {
+		for j := i; j < len(made); j++ {
+			apart := made[j].began.Sub(made[i].began).Seconds()
+			if n := float64(j - i + 1); n > rate+rate*apart+1e-6 {
+				t.Fatalf("%v reads in %v s, at %v a second", n, apart, rate)
+			}
+		}
+	}
+}
+
+// burst sends credit refusals to a shadow, each settled and counted on a
+// goroutine of its own as follow does.
+type burst struct {
+	sh      *fullShadow
+	mu      sync.Mutex
+	settled []*burstRefusal
+}
+
+// burstRefusal is one refusal of a burst: its workspace, when Python's
+// answer was in and when it was settled, and what it was settled as.
+type burstRefusal struct {
+	workspace string
+	asked     time.Time
+	done      time.Time
+	class     string
+	outcome   string
+	race      string
+}
+
+func (b *burst) refuse(workspace string, hold int64, header string) {
+	asked := time.Now()
+	b.sh.wg.Add(1)
+	go func() {
+		defer b.sh.wg.Done()
+		r := fullResult{class: fundingCandidate}
+		b.sh.confirmFunding(&Decision{Workspace: workspace, Reservation: hold}, header, &r)
+		b.sh.record("digest", r)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.settled = append(b.settled, &burstRefusal{workspace: workspace, asked: asked, done: time.Now(),
+			class: r.class, outcome: r.funding.outcome, race: r.funding.race})
+	}()
+}
+
+// wait waits for the refusals sent, and is the workspace's among them.
+func (b *burst) wait(workspace string) []*burstRefusal {
+	b.sh.wg.Wait()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*burstRefusal
+	for _, r := range b.settled {
+		if r.workspace == workspace {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// tokens sets how many tokens the bucket holds now.
+func (b *burst) tokens(n float64) {
+	q := b.sh.funding
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.tokens, q.at = n, time.Now()
+}
+
+// idle holds the shadow to keeping nothing of the refusals it has settled.
+func (b *burst) idle(t *testing.T) {
+	t.Helper()
+	q := b.sh.funding
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.refusals != 0 || len(q.lanes) != 0 {
+		t.Errorf("%d refusal(s) and %d workspace(s) still held", q.refusals, len(q.lanes))
+	}
+}
+
+const (
+	burstShort = ClassFundingUnchecked + ".402." + creditRefusal
+	burstRace  = ClassFundingRace + ".402." + creditRefusal
+)
+
+// TestABurstOfCreditRefusalsIsSettledNotPaged: the 2026-12-06 22:36:23Z
+// page. A workspace out of credit, its one row far below the hold, sent 44
+// requests in 2.4 s; Python refused each, and the 17 refusals that found the
+// shadow's limiter empty in a third of a second each paged. Sent so, in a
+// third of a second, all at once, or for half a minute, every refusal is
+// settled funding_unchecked and none pages; the reads stay within the
+// bucket; and each refusal is settled, within a token's time and the read's,
+// by a read begun after Python's answer.
+func TestABurstOfCreditRefusalsIsSettledNotPaged(t *testing.T) {
+	const ws, rate, takes = "ws-made-up-burst", 5, 10 * time.Millisecond
+	for _, x := range []struct {
+		name  string
+		n     int
+		apart time.Duration
+	}{
+		{"44 in 2.4 s", 44, 55 * time.Millisecond},
+		{"44 in a third of a second", 44, 7 * time.Millisecond},
+		{"44 at once", 44, 0},
+		{"600 in half a minute", 600, 50 * time.Millisecond},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			credit := &timedCredit{takes: takes,
+				standing: map[string]store.CreditStanding{ws: {Headroom: []int64{7}}}}
+			sh, alerts, _ := fundingShadow(t, credit, rate)
+			// A minute before, one refusal: the bucket fills no further.
+			b := &burst{sh: sh}
+			b.refuse(ws, 1000, "")
+			time.Sleep(time.Minute)
+			began := time.Now()
+			for i := range x.n {
+				time.Sleep(time.Until(began.Add(time.Duration(i) * x.apart)))
+				b.refuse(ws, 1000, "")
+			}
+			got := b.wait(ws)
+			if paged := alerts.taken(); len(paged) != 0 {
+				t.Errorf("%s: paged %d times: %q", x.name, len(paged[AlertWouldAdmit]), paged)
+			}
+			if n := sh.totals.classes[burstShort]; n != 1+x.n || len(sh.totals.classes) != 1 {
+				t.Errorf("%s: classes %v", x.name, sh.totals.classes)
+			}
+			// The bucket, and what it took in by the last refusal's read.
+			made := credit.reads()
+			most := rate + int(math.Ceil(rate*(time.Duration(x.n-1)*x.apart+time.Second/rate).Seconds()))
+			if len(made)-1 > most {
+				t.Errorf("%s: %d reads of the burst, more than %d", x.name, len(made)-1, most)
+			}
+			credit.within(t, rate)
+			for _, r := range got {
+				if took := r.done.Sub(r.asked); took > time.Second/rate+takes+time.Millisecond {
+					t.Errorf("%s: a refusal settled after %v", x.name, took)
+				}
+				if !slices.ContainsFunc(made, func(m timedRead) bool {
+					return !m.began.Before(r.asked) && !m.ended.After(r.done)
+				}) {
+					t.Errorf("%s: no read between the refusal at %v and its settling at %v: %v", x.name, r.asked, r.done,
+						made)
+				}
+			}
+		})
+	}
+}
+
+// TestABurstTheRowsDoNotExplainPages: a burst settles nothing one refusal
+// does not. Marked rows, rows that cover the hold with no read of Python's
+// to make them a race, and a read that fails leave every refusal of the
+// burst the would-admit, counted each, the page of each naming why, however
+// many share the read.
+func TestABurstTheRowsDoNotExplainPages(t *testing.T) {
+	const ws, n = "ws-made-up-burst", 44
+	for _, x := range []struct {
+		name string
+		rows store.CreditStanding
+		err  error
+		note string
+	}{
+		{"marked rows", store.CreditStanding{Headroom: []int64{7}, Marked: true}, nil, "funding=marked"},
+		{"rows that cover", store.CreditStanding{Headroom: []int64{1000}}, nil, "funding=covered race=none"},
+		{"a failed read", store.CreditStanding{}, errors.New("synthetic credit read failure"), "funding=unread"},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			credit := &timedCredit{takes: 10 * time.Millisecond, err: x.err,
+				standing: map[string]store.CreditStanding{ws: x.rows}}
+			sh, alerts, _ := fundingShadow(t, credit, 5)
+			b := &burst{sh: sh}
+			for range n {
+				b.refuse(ws, 1000, "")
+				time.Sleep(7 * time.Millisecond)
+			}
+			b.wait(ws)
+			if sh.totals.classes[fundingCandidate] != n || len(sh.totals.classes) != 1 {
+				t.Errorf("%s: classes %v", x.name, sh.totals.classes)
+			}
+			paged := alerts.taken()[AlertWouldAdmit]
+			if len(paged) != maxCriticalLogs || slices.ContainsFunc(paged, func(p string) bool {
+				return !strings.HasSuffix(p, " "+x.note)
+			}) {
+				t.Errorf("%s: alerts %q, want %d ending %s", x.name, paged, maxCriticalLogs, x.note)
+			}
+			if made := len(credit.reads()); made >= n/2 {
+				t.Errorf("%s: %d reads for %d refusals: none was shared", x.name, made, n)
+			}
+			b.idle(t)
+		})
+	}
+}
+
+// TestASharedReadHoldsEachRefusalToItsOwnHold: refusals of several holds
+// that share one read are each settled against their own: the rows are short
+// of one hold and cover another.
+func TestASharedReadHoldsEachRefusalToItsOwnHold(t *testing.T) {
+	const ws = "ws-made-up-burst"
+	synctest.Test(t, func(t *testing.T) {
+		credit := &timedCredit{standing: map[string]store.CreditStanding{ws: {Headroom: []int64{60, 40}}}}
+		sh, _, _ := fundingShadow(t, credit, 5)
+		b := &burst{sh: sh}
+		b.tokens(0)
+		for i := range 10 {
+			b.refuse(ws, 100+int64(i%2), "")
+		}
+		b.wait(ws)
+		if got := sh.totals.classes; got[burstShort] != 5 || got[fundingCandidate] != 5 || len(credit.reads()) != 1 {
+			t.Errorf("classes %v of %d read(s)", got, len(credit.reads()))
+		}
+	})
+}
+
+// TestARefusalSharesNoReadBegunBeforeIt: a refusal joins the read that waits
+// for its token, never one that has begun, which may miss what Python
+// refused on. Here the rows are marked while the first read runs; the
+// refusal that comes then is settled by a read of its own, finds the mark
+// and pages, while the two the first read was made for find none.
+func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
+	const ws = "ws-made-up-burst"
+	synctest.Test(t, func(t *testing.T) {
+		credit := &timedCredit{takes: 100 * time.Millisecond,
+			standing: map[string]store.CreditStanding{ws: {Headroom: []int64{7}}}}
+		sh, alerts, _ := fundingShadow(t, credit, 5)
+		b, began := &burst{sh: sh}, time.Now()
+		b.tokens(0)
+		b.refuse(ws, 1000, "") // waits for the token of 0.2 s
+		time.Sleep(100 * time.Millisecond)
+		b.refuse(ws, 1000, "") // joins it
+		time.Sleep(150 * time.Millisecond)
+		// At 0.25 s the read, begun at 0.2 s, runs until 0.3 s.
+		credit.set(ws, store.CreditStanding{Headroom: []int64{7}, Marked: true})
+		b.refuse(ws, 1000, "")
+		got := b.wait(ws)
+		made := credit.reads()
+		if len(made) != 2 || made[0].began.Sub(began).Round(time.Millisecond) != 200*time.Millisecond ||
+			made[1].began.Sub(began).Round(time.Millisecond) != 400*time.Millisecond {
+			t.Fatalf("the reads: %v", made)
+		}
+		for i, want := range []string{fundingShort, fundingShort, fundingMarked} {
+			if len(got) != 3 || got[i].outcome != want {
+				t.Errorf("refusal %d of %d: %+v, want %s", i, len(got), got[i], want)
+			}
+		}
+		if paged := alerts.taken()[AlertWouldAdmit]; len(paged) != 1 || !strings.HasSuffix(paged[0], "funding=marked") {
+			t.Errorf("alerts %q", paged)
+		}
+	})
+}
+
+// pythonReadOf is the header of Python's 402 whose snapshot, at read_at i
+// nanoseconds past an instant, read two rows short of the hold.
+func pythonReadOf(i int, hold int64) string {
+	at := time.Date(2026, 12, 6, 22, 36, 23, i, time.UTC)
+	return "read=remembered read_at=" + at.Format(readAtLayout) + " hold=" + strconv.FormatInt(hold, 10) +
+		" rows=2 sum=7 most=7"
+}
+
+// TestOneWorkspacesBurstStarvesNoOthers: while one workspace's refusals come
+// a hundred a second, another's, one each second and a half, are settled by
+// its own rows within the few tokens ahead of theirs. The first's rows are
+// marked, and each of its refusals pages; or cover the hold, each refusal
+// naming a read of Python's to be re-read, which waits too. The other's rows
+// are short; or cover the hold too, its race confirmed. The other never
+// pages, and the reads stay within the bucket.
+func TestOneWorkspacesBurstStarvesNoOthers(t *testing.T) {
+	const hot, other, n = "ws-made-up-hot", "ws-made-up-other", 450
+	const hold, rate, takes = 1000, 5, 10 * time.Millisecond
+	short := store.CreditStanding{Headroom: []int64{7, 0}}
+	marked := store.CreditStanding{Headroom: []int64{7, 0}, Marked: true}
+	covers := store.CreditStanding{Headroom: []int64{hold, 0}}
+	for _, x := range []struct {
+		name          string
+		hotRows, rows store.CreditStanding
+		class         string
+		// tokens bound the other's wait, reads how many it makes.
+		tokens, reads int
+	}{
+		// The hot one's read ahead, then its own.
+		{"a marked burst beside short rows", marked, short, burstShort, 2, 1},
+		// The hot one's read and re-read ahead, then its own.
+		{"a covered burst beside short rows", covers, short, burstShort, 3, 1},
+		// And as many again for its re-read.
+		{"a covered burst beside rows that cover", covers, covers, burstRace, 6, 2},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			credit := &timedCredit{takes: takes,
+				standing:   map[string]store.CreditStanding{hot: x.hotRows, other: x.rows},
+				standingAt: map[string]store.CreditStanding{hot: short, other: short}}
+			sh, _, _ := fundingShadow(t, credit, rate)
+			b := &burst{sh: sh}
+			for i := range n {
+				b.refuse(hot, hold, pythonReadOf(i, hold))
+				if i%150 == 75 {
+					b.refuse(other, hold, pythonReadOf(i, hold))
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			others := b.wait(other)
+			if len(others) != 3 {
+				t.Fatalf("%s: %d of the other's refusals settled", x.name, len(others))
+			}
+			most := time.Duration(x.tokens)*time.Second/rate + time.Duration(x.reads)*takes + time.Millisecond
+			for _, r := range others {
+				if took := r.done.Sub(r.asked); r.class != x.class || took > most {
+					t.Errorf("%s: the other's refusal %+v after %v", x.name, r, took)
+				}
+			}
+			paging := 0
+			for _, r := range b.wait(hot) {
+				if r.class == fundingCandidate {
+					paging++
+				}
+			}
+			// A hundred re-reads a second are past the bucket: the covered
+			// refusals it does not reach page, the rest are races.
+			races := sh.totals.classes[burstRace]
+			if x.class == burstRace {
+				races -= len(others)
+			}
+			if allPage := x.hotRows.Marked; paging+races != n || (races == 0) != allPage {
+				t.Errorf("%s: %d of the burst's refusals page, %d are races", x.name, paging, races)
+			}
+			credit.within(t, rate)
+			b.idle(t)
+		})
+	}
+}
+
+// TestACoveredRefusalsReReadWaitsItsTurn: refusals whose rows cover the
+// hold each need a re-read at their own read of Python's, which no other can
+// use. With the bucket empty, five at once wait for theirs one at a time
+// behind the read they share, and all are confirmed races; of thirty, those
+// whose re-read does not come within the wait page race=limiter.
+func TestACoveredRefusalsReReadWaitsItsTurn(t *testing.T) {
+	const ws, hold = "ws-made-up-burst", 1000
+	for _, x := range []struct{ n, races int }{
+		{5, 5},
+		// Tokens each 0.2 s, the shared read's 0.15 s after the refusals
+		// and the last within their 2 s at 1.95 s: nine re-reads.
+		{30, 9},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			credit := &timedCredit{standing: map[string]store.CreditStanding{ws: {Headroom: []int64{hold, 0}}},
+				standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7, 0}}}}
+			sh, alerts, _ := fundingShadow(t, credit, 5)
+			b := &burst{sh: sh}
+			b.tokens(0)
+			time.Sleep(50 * time.Millisecond)
+			for i := range x.n {
+				b.refuse(ws, hold, pythonReadOf(i, hold))
+			}
+			races, at := 0, map[time.Time]bool{}
+			for _, r := range b.wait(ws) {
+				switch {
+				case r.class == burstRace && r.race == raceConfirmed:
+					races++
+				case r.class != fundingCandidate || r.race != raceLimiter:
+					t.Errorf("%d at once: %+v", x.n, r)
+				}
+				if took := r.done.Sub(r.asked); took > fundingWait {
+					t.Errorf("%d at once: settled after %v", x.n, took)
+				}
+			}
+			for _, m := range credit.reads() {
+				at[m.at] = true
+			}
+			if races != x.races || len(credit.reads()) != 1+x.races || len(at) != 1+x.races {
+				t.Errorf("%d at once: %d races by %d reads at %d instants", x.n, races, len(credit.reads()), len(at))
+			}
+			if paged := alerts.taken()[AlertWouldAdmit]; len(paged) != min(x.n-x.races, maxCriticalLogs) {
+				t.Errorf("%d at once: alerts %q", x.n, paged)
+			}
+			credit.within(t, 5)
+			b.idle(t)
+		})
+	}
+}
+
+// TestARefusalWhoseReadCannotComeInTimePages: with more workspaces refused
+// at once than the bucket reads within fundingWait, the refusals past it
+// say limiter and page at once, waiting for nothing; the others are settled,
+// the last after the whole wait.
+func TestARefusalWhoseReadCannotComeInTimePages(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rows := map[string]store.CreditStanding{}
+		credit := &timedCredit{standing: rows}
+		sh, alerts, _ := fundingShadow(t, credit, 5)
+		b, names := &burst{sh: sh}, []string{}
+		for i := range 18 {
+			names = append(names, "ws-made-up-"+strconv.Itoa(i))
+			rows[names[i]] = store.CreditStanding{Headroom: []int64{7}}
+		}
+		for _, name := range names {
+			b.refuse(name, 1000, "")
+		}
+		settled, longest := 0, time.Duration(0)
+		for _, name := range names {
+			r := b.wait(name)[0]
+			took := r.done.Sub(r.asked)
+			switch r.outcome {
+			case fundingShort:
+				settled, longest = settled+1, max(longest, took)
+			case fundingLimiter:
+				if took != 0 {
+					t.Errorf("a refusal no read could settle in time held its job for %v", took)
+				}
+			default:
+				t.Errorf("%+v", r)
+			}
+		}
+		// Five tokens at once, and ten in the two seconds.
+		if settled != 15 || longest != fundingWait || len(credit.reads()) != 15 {
+			t.Errorf("%d settled by %d reads, the last after %v", settled, len(credit.reads()), longest)
+		}
+		paged := alerts.taken()[AlertWouldAdmit]
+		if len(paged) != 3 || slices.ContainsFunc(paged, func(p string) bool {
+			return !strings.HasSuffix(p, " funding=limiter")
+		}) {
+			t.Errorf("alerts %q", paged)
+		}
+		b.idle(t)
+	})
+}
+
+// TestRefusalsBeingSettledHoldTheirShareOfTheJobs: the refusals that wait
+// hold at most one in fundingJobs of the shadow's jobs, and one workspace's
+// half of those; the next says limiter at once, and pages.
+func TestRefusalsBeingSettledHoldTheirShareOfTheJobs(t *testing.T) {
+	if sh, _, _ := fundingShadow(t, nil, 5); sh.funding.most != 256 {
+		t.Errorf("%d refusals settled at once by default", sh.funding.most)
+	}
+	for _, x := range []struct {
+		name       string
+		workspaces int
+		settled    int
+	}{
+		{"one workspace's", 1, 4},
+		{"three workspaces'", 3, 8},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			credit := &timedCredit{standing: map[string]store.CreditStanding{}}
+			sh, err := newFullShadow(DecideShadowConfig{Cache: &recordingCache{}, Decides: &fakeDecides{},
+				Rows: &fakeRows{}, Credit: credit, ReadsPerSecond: 5, Jobs: 16}, func(string, ...any) {}, time.Now, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, names := &burst{sh: sh}, []string{}
+			for i := range x.workspaces {
+				names = append(names, "ws-made-up-"+strconv.Itoa(i))
+				credit.set(names[i], store.CreditStanding{Headroom: []int64{7}})
+			}
+			b.tokens(0)
+			for i := range 30 {
+				b.refuse(names[i%x.workspaces], 1000, "")
+			}
+			settled := 0
+			for _, name := range names {
+				for _, r := range b.wait(name) {
+					switch {
+					case r.outcome == fundingShort:
+						settled++
+					case r.outcome != fundingLimiter || !r.done.Equal(r.asked):
+						t.Errorf("%s: %+v", x.name, r)
+					}
+				}
+			}
+			if settled != x.settled || sh.totals.classes[fundingCandidate] != 30-x.settled {
+				t.Errorf("%s: %d settled: %v", x.name, settled, sh.totals.classes)
+			}
+			b.idle(t)
+		})
+	}
+}
+
+// TestTheShadowsStopEndsTheWaits: WaitDecideShadow, at the node's stop, does
+// not wait for a token. The refusals that wait for a read, share one or wait
+// for a re-read's turn end at once, unread, and page; a read that has begun
+// is waited for and settles its refusal; and none begins afterwards.
+func TestTheShadowsStopEndsTheWaits(t *testing.T) {
+	const reading, sharing, covered, hold = "ws-made-up-reading", "ws-made-up-sharing", "ws-made-up-covered", 1000
+	synctest.Test(t, func(t *testing.T) {
+		credit := &timedCredit{takes: 100 * time.Millisecond, standing: map[string]store.CreditStanding{
+			reading: {Headroom: []int64{7, 0}}, sharing: {Headroom: []int64{7, 0}}, covered: {Headroom: []int64{hold, 0}}}}
+		sh, alerts, _ := fundingShadow(t, credit, 5)
+		b, edge := &burst{sh: sh}, &Edge{full: sh}
+		b.tokens(0)
+		for i := range 3 {
+			b.refuse(covered, hold, pythonReadOf(i, hold))
+		}
+		// The shared read of 0.2 s is done at 0.3 s, and the three want a
+		// re-read: one waits for the token of 0.4 s, two for their turn.
+		time.Sleep(350 * time.Millisecond)
+		b.tokens(1)
+		b.refuse(reading, hold, "") // takes it, and reads until 0.45 s
+		synctest.Wait()
+		b.refuse(sharing, hold, "")
+		b.refuse(sharing, hold, "")
+		synctest.Wait()
+		before, stopped := len(credit.reads()), time.Now()
+		edge.WaitDecideShadow()
+		if took := time.Since(stopped); took > credit.takes {
+			t.Errorf("the stop took %v", took)
+		}
+		if after := len(credit.reads()); before != 2 || after != before {
+			t.Errorf("%d reads before the stop, %d after", before, after)
+		}
+		if r := b.wait(reading); len(r) != 1 || r[0].outcome != fundingShort {
+			t.Errorf("the read under way: %+v", r)
+		}
+		for _, r := range b.wait(sharing) {
+			if r.outcome != fundingLimiter || !r.done.Equal(stopped) {
+				t.Errorf("a refusal that waited for a read: %+v", r)
+			}
+		}
+		for _, r := range b.wait(covered) {
+			if r.race != raceLimiter || !r.done.Equal(stopped) {
+				t.Errorf("a refusal that waited for a re-read: %+v", r)
+			}
+		}
+		if paged := alerts.taken()[AlertWouldAdmit]; len(paged) != 5 {
+			t.Errorf("alerts %q", paged)
+		}
+		b.idle(t)
+	})
+}
+
+// TestAReadThatPanicsLeavesNoRefusalWaiting: the refusals that share a read
+// that panics are unread, and page; none waits for it for good.
+func TestAReadThatPanicsLeavesNoRefusalWaiting(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		sh, _, _ := fundingShadow(t, nil, 5)
+		b := &burst{sh: sh}
+		b.tokens(0)
+		lane, until := sh.funding.enter("ws-made-up"), time.Now().Add(fundingWait)
+		caught := make(chan any)
+		go func() {
+			defer func() { caught <- recover() }()
+			sh.funding.shared(lane, until, func() (store.CreditStanding, error) { panic("synthetic") })
+		}()
+		synctest.Wait()
+		why := make(chan string)
+		go func() {
+			_, w := sh.funding.shared(lane, until, func() (store.CreditStanding, error) {
+				return store.CreditStanding{Headroom: []int64{7}}, nil
+			})
+			why <- w
+		}()
+		synctest.Wait()
+		if p := <-caught; p != "synthetic" {
+			t.Errorf("recovered %v", p)
+		}
+		if w := <-why; w != fundingUnread {
+			t.Errorf("the refusal that shared the read: %q", w)
+		}
+		sh.funding.leave("ws-made-up", lane)
+		b.idle(t)
+	})
+}
+
+// keptCache is a KeyCache no eviction empties, as a refused workspace's is
+// once its facts are read again.
+type keptCache struct{ KeyCache }
+
+func (keptCache) Evict(string)          {}
+func (keptCache) EvictKey(string)       {}
+func (keptCache) EvictWorkspace(string) {}
+
+// TestAFollowedBurstIsSettledNotPaged: through the edge, at the default five
+// reads a second, thirty requests at once that Python refuses for credit,
+// with the rows short, are each followed to a read, shared or their own, and
+// counted funding_unchecked; none pages.
+func TestAFollowedBurstIsSettledNotPaged(t *testing.T) {
+	const n = 30
+	f := authorizeGoldens(t)
+	c := authorizeCaseNamed(t, "answer:app_categories_empty")
+	credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
+	taken := &alerts{}
+	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
+		cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond = keptCache{cfg.Cache}, credit, taken.raise, 0
+	})
+	h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+	var sent sync.WaitGroup
+	for range n {
+		sent.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+		})
+	}
+	sent.Wait()
+	// Not WaitDecideShadow, the node's stop, which ends the waits.
+	waitFor(t, func() bool {
+		total := 0
+		for _, count := range h.edge.DecideShadowCounts().Classes {
+			total += count
+		}
+		return total == n
+	})
+	if got := h.edge.DecideShadowCounts(); got.Classes[burstShort] != n {
+		t.Errorf("classes %v", got.Classes)
+	}
+	if paged := taken.taken(); len(paged) != 0 {
+		t.Errorf("paged %q", paged)
+	}
+	if reads := len(credit.reads()); reads >= n {
+		t.Errorf("%d reads for %d refusals", reads, n)
 	}
 }

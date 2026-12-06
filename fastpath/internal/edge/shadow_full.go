@@ -291,12 +291,9 @@ type fullShadow struct {
 		tokens float64
 		at     time.Time
 	}
-	// fundingLimiter bounds the credit reads (confirmFunding) the same way.
-	fundingLimiter struct {
-		sync.Mutex
-		tokens float64
-		at     time.Time
-	}
+	// funding bounds the credit reads (confirmFunding) at the same rate, a
+	// refusal that finds no token waiting for one (fundingReads).
+	funding *fundingReads
 	// capLimiter bounds the cap checks' reads (checkCap) and capRaceLimiter
 	// the re-reads that settle a cap race (confirmCapRace), each the same
 	// way and apart from the window reads': a capped key's traffic takes no
@@ -457,7 +454,7 @@ func newFullShadow(cfg DecideShadowConfig, logf func(string, ...any), clock func
 	}
 	sh.limiter.tokens = cfg.ReadsPerSecond
 	sh.windowLimiter.tokens = cfg.ReadsPerSecond
-	sh.fundingLimiter.tokens = cfg.ReadsPerSecond
+	sh.funding = newFundingReads(cfg.ReadsPerSecond, cfg.Jobs)
 	sh.capLimiter.tokens = cfg.ReadsPerSecond
 	sh.capRaceLimiter.tokens = cfg.ReadsPerSecond
 	return sh, nil
@@ -2018,10 +2015,12 @@ func (e *Edge) DecideShadowOn() bool { return e.full != nil }
 // returned, so no read the shadow makes outlives the store's client).
 //
 // It is called only once no handler can begin following a request: the
-// WaitGroup it waits on is the handlers' to add to. It then logs the
-// period's last counts.
+// WaitGroup it waits on is the handlers' to add to. A credit refusal that
+// waits for its read's token waits no longer, and pages (fundingReads). It
+// then logs the period's last counts.
 func (e *Edge) WaitDecideShadow() {
 	if e.full != nil {
+		e.full.funding.stop()
 		e.full.wg.Wait()
 		e.full.flush()
 	}

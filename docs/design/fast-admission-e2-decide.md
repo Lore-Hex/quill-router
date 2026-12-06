@@ -1849,19 +1849,33 @@ counts, per snapshot and policy digest:
   never paged. Python answers a workspace marked in debt with the same
   402, and that one Go's `workspace.in_debt` gate should have stopped
   (decision 17), so the mark is what the read is for: a marked row, rows
-  that cover the hold, or no read (a failure, the limiter of five reads
-  a second, no reader) leave the refusal
+  that cover the hold, or no read (a failure, no token of the limiter in
+  time, no reader) leave the refusal
   `would_admit_python_refused.402.insufficient_credits`, which pages
   with the reason (`funding=marked`, `covered`, `unread`, `limiter`,
-  `no_reader`). The read is strong and follows Python's answer, so what
-  changes between the two is read as it stands afterwards. Credit freed
+  `no_reader`). The limiter is five reads a second (`fundingReads`). A
+  refusal that finds no token waits for the next, at most two seconds,
+  and the workspace's refusals that come before that read begins share
+  it, each held to its own hold; a read that has begun is never joined,
+  since it may miss what Python refused on. A workspace waits for at most
+  two tokens, its shared read's and one re-read's (`funding_race`,
+  below), so its burst does not starve another's read; the refusals being
+  settled hold at most half the shadow's jobs (256 of 512), one
+  workspace's at most half of those. Past either bound, or at the node's
+  stop, the refusal is `limiter`. On 2026-12-06 at 22:36Z, before a
+  refusal waited, a burst of one workspace out of credit emptied the
+  limiter and paged 17 times. The read is strong and follows Python's
+  answer, by up to two seconds when it waits, so what changes between
+  the two is read as it stands afterwards. Credit freed
   or added reads as `covered`, which the read Python's refusal names
   settles (`funding_race`, below); a mark set since pages. A mark cleared
   since, with the
   rows still short of the hold, is counted as the balance and not paged:
   Python itself clears a stale mark (rows marked whose signed sum is no
   longer negative) inside the refusing request, and its refusal is then
-  for the balance, while a mark that stands is still there at the read.
+  for the balance, while a mark that stands is still there at the read:
+  the wait misses one only if it is cleared within the two seconds, and
+  Go's gate missed it only if it had stood the facts' 15 s.
   Python's first refusal of a workspace with several rows goes by their
   signed sum alone, so it can refuse while one row covers the hold beside
   one that owes; that reads as `covered` and pages. Before the
@@ -1891,8 +1905,9 @@ counts, per snapshot and policy digest:
   the shadow's read found, Python held it to the hold the decision takes
   and neither a row nor the sum reached it, and, for a snapshot, the rows
   re-read at exactly its read timestamp (`store.ReadCreditStandingAt`,
-  within the funding limiter, a second token) are as many, unmarked and
-  short too, as the window race is confirmed at Python's read timestamp:
+  within the funding limiter, a second token that no other refusal
+  shares, waited for within the same two seconds) are as many, unmarked
+  and short too, as the window race is confirmed at Python's read timestamp:
   a hold released or credit added between Python's read and the shadow's.
   Counted, never paged. The locked read is taken on Python's figures
   alone, its row count checked; it reads no debt mark (selecting it would
