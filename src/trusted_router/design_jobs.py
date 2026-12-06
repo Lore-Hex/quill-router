@@ -8,13 +8,16 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 
-from trusted_router.design_billing import JUICE_V1, juice_completed_charge
+from trusted_router.design_billing import (
+    ENDPOINT,
+    JUICE_V1,
+    MODEL,
+    PROVIDER,
+    juice_completed_charge,
+)
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 
-MODEL = "magicpath/juice-1"
-PROVIDER = "juice"
-ENDPOINT = MODEL + "@juice/prepaid"
 JOB_KIND = "juice_design_job_v1"
 DUE_KIND = "juice_design_due_v1"
 _GEN = re.compile(r"gen_[A-Za-z0-9_-]{1,128}")
@@ -159,6 +162,21 @@ class DesignJobs:
         else:
             raise ValueError("Unrecognized Juice observation")
         return self._advance(old, new)
+
+    def rejected(self, old: DesignJob) -> DesignJob:
+        # Only the enclave that attempted create can attest an explicit rejection.
+        # The recovery worker must never infer rejection from a missing provider ID.
+        if old.status != "submitting" or old.provider_id:
+            raise ValueError("Cannot reject an accepted design")
+        return self._advance(
+            old,
+            replace(
+                old,
+                status="refund_due",
+                next_poll=int(self._clock()) + 1,
+                revision=old.revision + 1,
+            ),
+        )
 
     def finalize(self, old: DesignJob, auth: GatewayAuthorization) -> DesignJob:
         success = old.status == "settle_due"

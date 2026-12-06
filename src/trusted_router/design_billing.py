@@ -1,7 +1,17 @@
 """Content-free, versioned native design billing. Do not settle through video pricing."""
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
+
+MODEL = "magicpath/juice-1"
+PROVIDER = "juice"
+ENDPOINT = MODEL + "@juice/prepaid"
+ROUTE = "designs"
+
+
+def purchases_enabled() -> bool:
+    return os.environ.get("TR_JUICE_DESIGNS_ENABLED") == "1"
 
 
 @dataclass(frozen=True)
@@ -24,6 +34,19 @@ class DesignTariff:
 # Persist this version at authorization. New rates get a new version; never
 # edit the terms under an existing version, including its allocation order.
 JUICE_V1 = DesignTariff("juice-1:retail-v1", 29, 18, 480_000, 100_000, 20)
+
+
+def public_pricing() -> dict[str, str]:
+    from trusted_router.money import microdollars_to_decimal
+
+    return {
+        field: microdollars_to_decimal(rate)
+        for field, rate in (
+            ("prompt", JUICE_V1.prompt_microdollars),
+            ("completion", JUICE_V1.completion_microdollars),
+            ("image", JUICE_V1.image_microdollars),
+        )
+    }
 
 
 @dataclass(frozen=True)

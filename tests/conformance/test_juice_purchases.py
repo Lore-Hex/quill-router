@@ -3,8 +3,7 @@ from dataclasses import asdict, replace
 
 import pytest
 
-from trusted_router.design_billing import JUICE_V1
-from trusted_router.design_jobs import ENDPOINT, MODEL, PROVIDER
+from trusted_router.design_billing import ENDPOINT, JUICE_V1, MODEL, PROVIDER
 from trusted_router.storage_models import GatewayAuthorization
 from trusted_router.types import UsageType
 

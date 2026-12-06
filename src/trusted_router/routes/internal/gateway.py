@@ -36,6 +36,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from trusted_router import catalog as model_catalog
+from trusted_router import design_billing, design_jobs
 from trusted_router import openai_service_tiers as _openai_service_tiers
 from trusted_router import provider_contracts as _provider_contracts
 from trusted_router import routing as _routing
@@ -1391,6 +1392,15 @@ def _authorize_gateway_sync_impl(
     is_speech_request = body.route_type == "audio.speech"
     is_transcription_request = body.route_type == "audio.transcriptions"
     is_fetch_request = body.route_type == FETCH_ROUTE_TYPE
+    is_design = body.route_type == design_billing.ROUTE
+    if is_design:
+        if (not design_billing.purchases_enabled() or body.model != design_billing.MODEL or body.models
+            or not request_idempotency_key or not body.request_fingerprint or body.estimated_input_tokens
+            or body.output_estimate != 1 or body.service_tier or body.inference_receipt or body.rampart_applied
+            or body.additional_cost_reservation_microdollars):
+            raise api_error(400, "Invalid native design purchase", ErrorType.BAD_REQUEST)
+    elif design_billing.MODEL in (route_model_id, *(body.models or [])):
+        raise api_error(400, "Juice requires POST /v1/designs", ErrorType.MODEL_NOT_SUPPORTED)
     if is_fetch_request:
         if (
             body.model != FETCH_MODEL_ID or body.models
@@ -1643,6 +1653,8 @@ def _authorize_gateway_sync_impl(
     additional_cost_reservation = speech_quote if is_speech_request else body.additional_cost_reservation_microdollars
     if is_transcription_request:
         additional_cost_reservation = transcription_quote
+    if is_design:
+        additional_cost_reservation = design_billing.JUICE_V1.hold
 
     affinity: Affinity = "none"
 
@@ -1711,6 +1723,10 @@ def _authorize_gateway_sync_impl(
     model_estimate = candidate_outcome.model_estimate
     model_reservation = candidate_outcome.model_reservation
     model_usage_type = UsageType.for_endpoint(endpoint)
+    if is_design:
+        if endpoint.id != design_billing.ENDPOINT or model_usage_type != UsageType.CREDITS:
+            raise api_error(400, "Design purchases require the fixed prepaid tariff", ErrorType.BAD_REQUEST)
+        model_estimate = model_reservation = 0
     if (is_transcription_request and not transcription_spec.token_billed) or (is_speech_request and not speech_spec.token_billed):
         # Duration/characters are not tokens. The complete frozen quote is held below.
         model_estimate = model_reservation = 0
@@ -1780,6 +1796,8 @@ def _authorize_gateway_sync_impl(
     # Suspension stops NEW authorizations. Resolve replay first so a lost
     # response can be recovered and in-flight work can settle under frozen terms.
     app_markup_basis_points, app_owner_user_id = _oauth_app_terms_for_key(api_key)
+    if is_design and app_markup_basis_points:
+        raise api_error(400, "Design purchases do not support app markups", ErrorType.BAD_REQUEST)
     if app_markup_basis_points > 0:
         # Settle-side caps compare against this frozen hold. If authorize held
         # only the base, those caps would claw the app markup back at settle.
@@ -4711,6 +4729,16 @@ def _settle_gateway_authorization(
         )
         actual_cost += custom_model_markup_micro
     additional_cost = body.additional_cost_microdollars
+    if authorization.model_id == design_billing.MODEL:
+        job = STORE.design_purchases().owned(design_jobs.public_id(authorization.id), authorization.workspace_id, authorization.key_hash)
+        if (not job or job.authorization_id != authorization.id or body.route_type != design_billing.ROUTE
+            or selected_endpoint.id != design_billing.ENDPOINT or additional_cost or cache_read or cache_creation
+            or body.service_tier or body.usage_estimated or job.status != ("settle_due" if success else "refund_due")
+            or (total_input, output_tokens) != (job.prompt_tokens, job.completion_tokens)):
+            raise api_error(409, "Design settlement requires a matching terminal receipt", ErrorType.CONFLICT)
+        actual_cost = job.cost
+    elif body.route_type == design_billing.ROUTE:
+        raise api_error(400, "Authorization is not for a design purchase", ErrorType.BAD_REQUEST)
     fetch_operator_cost = (
         billing_snapshot.get("fetch_upstream_cost_microdollars")
         if authorization.model_id == FETCH_MODEL_ID and billing_snapshot is not None else None
