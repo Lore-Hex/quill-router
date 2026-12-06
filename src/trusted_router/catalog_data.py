@@ -145,6 +145,7 @@ PROVIDER_JURISDICTION_SG = "SG"
 # starts where this one stopped instead of repeating it. Keys must be provider
 # slugs whose provider_headquarters_country is None.
 PROVIDER_JURISDICTION_UNVERIFIED: dict[str, str] = {
+    "juice": "Checked the Juice design API documentation at tryjuice.ai/platform/docs/errors-and-limits. We have not verified the provider's legal headquarters.",
     "maple": (
         "Checked maple.ai/privacy and maple.ai/terms on 2026-10-28. They name "
         "Maple Privacy Labs Inc.; the pilot has not established the contracting "
@@ -2560,6 +2561,7 @@ PROVIDERS: dict[str, Provider] = {
 
 GATEWAY_PREPAID_PROVIDER_SLUGS = frozenset(
     {
+        "juice",
         "maple",
         "fortanix",
         "byteplus",

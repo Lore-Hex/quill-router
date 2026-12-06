@@ -17,8 +17,13 @@ from scripts.pricing.base import (
     validate,
 )
 from scripts.pricing.catalog_pages import catalog_get
-from scripts.pricing.manifest import write_discovered_chat_manifest
+from scripts.pricing.manifest import (
+    apply_canary_results,
+    models_requiring_canary,
+    write_discovered_chat_manifest,
+)
 from scripts.pricing.model_ids import remember_upstream_id
+from scripts.pricing.openai_catalog import probe_openai_chat
 
 SLUG = "morph"
 MODELS_URL = "https://api.morphllm.com/v1/models"
@@ -32,6 +37,7 @@ MANIFEST_PATH = (
     / "morph.json"
 )
 _NATIVE_TO_MODEL_ID = {
+    "morph-qwen4-35b-a3b": "qwen/qwen4-35b-a3b",
     "morph-ergo": "amazon/ergo",
     "morph-glm52-744b": "z-ai/glm-5.2",
     "morph-qwen35-397b": "qwen/qwen3.5-397b-a17b",
@@ -48,6 +54,7 @@ UPSTREAM_ID_MAP = {
     model_id: native_id for native_id, model_id in _NATIVE_TO_MODEL_ID.items()
 }
 _CONTEXT_LENGTHS = {
+    "morph-qwen4-35b-a3b": 1_048_576,
     "morph-ergo": 1_048_576,
     "morph-glm52-744b": 1_048_576,
     "morph-qwen35-397b": 262_144,
@@ -115,8 +122,17 @@ def fetch() -> ProviderPricingResult:
             parameters = live_rows[native_id].get("supported_parameters")
             if isinstance(parameters, list):
                 discovered[model_id]["supported_parameters"] = [p for p in parameters if isinstance(p, str)]
+        if native_id == "morph-qwen4-35b-a3b":
+            discovered[model_id].update(display_name="Qwen4 35B A3B", max_output_tokens=131_072)
         prices[model_id] = pricing.prices[model_id]
 
+    checked = models_requiring_canary(MANIFEST_PATH, discovered.keys() & {"qwen/qwen4-35b-a3b"})
+    healthy = {model_id for model_id in checked if probe_openai_chat(
+        base_url=MODELS_URL.removesuffix("/models"), api_key=api_key,
+        model=UPSTREAM_ID_MAP[model_id], require_model_match=True, require_usage=True,
+        require_message=True, max_tokens=64,
+    )}
+    apply_canary_results(discovered, checked_model_ids=checked, healthy_model_ids=healthy)
     _DISCOVERED_MANIFEST_ROWS = discovered
     errors = validate(prices, EXPECTED_MODELS)
     if errors:
@@ -125,6 +141,7 @@ def fetch() -> ProviderPricingResult:
         slug=SLUG,
         prices=prices,
         source=pricing.source,
+        price_holds={model_id: "provider-canary-failed" for model_id in checked - healthy},
         fetched_url="https://www.morphllm.com/pricing",
         notes=[f"intersected {len(discovered)} live chat models with official prices"],
     )

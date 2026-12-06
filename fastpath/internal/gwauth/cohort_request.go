@@ -93,6 +93,12 @@ func (r *Request) cohort(object pyjson.Object, h Headers, streams bool) Pass {
 	}
 	for _, m := range requested {
 		lower := strings.ToLower(m)
+		// Design billing uses a completed job receipt, not a token snapshot.
+		base, _, _ := strings.Cut(lower, ":")
+		if base == "magicpath/juice-1" || base == "juice-1" ||
+			strings.HasPrefix(base, "magicpath/juice-1-") || strings.HasPrefix(base, "juice-1-") {
+			return passFor(ReasonPricedExtra)
+		}
 		// Retired creator models, and the partner model whose billing mode
 		// the evaluator does not reproduce, must reach Python.
 		if strings.HasPrefix(lower, "tr-custom-model/") || strings.HasPrefix(lower, "tr-user-model/") ||

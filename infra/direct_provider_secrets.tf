@@ -79,6 +79,7 @@ locals {
     "trustedrouter-inceptron-api-key",
     "trustedrouter-io-net-api-key",
     "trustedrouter-jina-api-key",
+    "trustedrouter-juice-api-key",
     "trustedrouter-kimi-api-key",
     "trustedrouter-kling-api-key",
     "trustedrouter-krea-api-key",

@@ -1,6 +1,8 @@
 <section class="content-section" id="maple-api" aria-labelledby="maple-api-heading">
   <h2 id="maple-api-heading">Maple Confidential API</h2>
   <p>Use your TrustedRouter API key and Credits. This request selects only Maple's dedicated uncensored DeepSeek route, requires Confidential, and disables alternate-provider fallback. If the qualified route is unavailable or verification fails, the request fails closed.</p>
+  <h3>Is the uncensored DeepSeek FP8 API free?</h3>
+  <p>If you found the checkpoint through a <code>:free</code> listing, use <code>dealignai/deepseek-v4.1-flash-1017-uncensored</code> as the model ID on TrustedRouter. Eligible signup credits cover usage until those credits run out. Continuing requests use your balance at the <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">current input and output token rates</a>.</p>
   <pre class="maple-api-example"><code id="maple-api-request">curl --fail-with-body --no-buffer {{ api_base_url }}/chat/completions \
   -H "Authorization: Bearer ${TRUSTEDROUTER_API_KEY:?Set your TrustedRouter API key}" \
   -H 'Content-Type: application/json' \

@@ -1861,6 +1861,82 @@ func TestTheStoreIsTheCapReader(t *testing.T) {
 	var _ KeyCapReader = (*store.Store)(nil)
 }
 
+// TestAKeyPythonAdmitsIsPassedUnderEveryMode: a key carrying
+// python_admission_only true is passed as key.key_cap under every
+// fastpath_pilot_soft_caps mode, an unknown one included, with the key
+// windows' and strict keys' modes at enforce too: never admitted, no
+// decision composed for the shadow, and its rows never read, through the
+// decide path as through Decide. A value Go cannot read is passed the same
+// way (key_shape). Without the field the same key is admitted under
+// enforce, so the field alone keeps it out.
+func TestAKeyPythonAdmitsIsPassedUnderEveryMode(t *testing.T) {
+	const limit = int64(10_000_000)
+	half := limit / 2
+	rows := func(context.Context) ([]keycap.Row, error) {
+		return []keycap.Row{capRow(0, half, 0), capRow(1, half, 0)}, nil
+	}
+	capped := map[string]any{"limit_microdollars": limit, "usage_shard_count": 2}
+	with := func(extra map[string]any) map[string]any {
+		out := map[string]any{}
+		for k, v := range capped {
+			out[k] = v
+		}
+		for k, v := range extra {
+			out[k] = v
+		}
+		return out
+	}
+	modes := []string{"", routingsnapshot.SoftCapsShadow, routingsnapshot.SoftCapsEnforce, "alert"}
+	for _, v := range []struct {
+		name   string
+		fields map[string]any
+		pass   string
+	}{
+		{"a cap", with(map[string]any{"python_admission_only": true}), PassKeyCap},
+		{"no cap", map[string]any{"python_admission_only": true}, PassKeyCap},
+		{"a cap and a window", with(map[string]any{"python_admission_only": true, "limit_daily_microdollars": 5000}),
+			PassKeyCap},
+		{"strict, no limit", map[string]any{"python_admission_only": true, "budget_strict": true}, PassKeyCap},
+		{"a string", with(map[string]any{"python_admission_only": "true"}), PassKeyShape},
+		{"a number", with(map[string]any{"python_admission_only": 1}), PassKeyShape},
+		{"null", with(map[string]any{"python_admission_only": nil}), PassKeyShape},
+	} {
+		for _, mode := range modes {
+			in := softCapInputs(t, v.fields, mode, routingsnapshot.KeyWindowsEnforce)
+			p := *in.Policy
+			strict := routingsnapshot.StrictKeysEnforce
+			p.FastpathPilotStrictKeys = &strict
+			in.Policy = &p
+			d := Decide(in)
+			if _, ok := d.Admit(); ok || d.Pass != v.pass || d.ForShadow() != nil {
+				t.Errorf("%s under %q: admitted %v, passed %q, decision %v; want %q", v.name, mode, ok, d.Pass,
+					d.ForShadow() != nil, v.pass)
+			}
+			if mode == "alert" {
+				continue // the policy's parser refuses it; Decide reads it as off
+			}
+			h, c, caps := softCapDecideEdge(t, v.fields, mode, rows)
+			rec := h.send(t, c)
+			admits, _, _ := h.admitter.seen()
+			counts := h.edge.DecideCounts()
+			if rec.Code != http.StatusTeapot || len(admits) != 0 || len(caps.seen()) != 0 || len(counts.Caps) != 0 ||
+				counts.Passed[v.pass] != 1 || len(h.rows.inserted()) != 0 {
+				t.Errorf("%s under %q through the decide path: %d, %d admits, %d reads, passed %v, caps %v", v.name,
+					mode, rec.Code, len(admits), len(caps.seen()), counts.Passed, counts.Caps)
+			}
+		}
+	}
+	// The control: the same capped key without the field, or with it false,
+	// is admitted under enforce on the same rows.
+	for _, fields := range []map[string]any{capped, with(map[string]any{"python_admission_only": false})} {
+		h, c, caps := softCapDecideEdge(t, fields, routingsnapshot.SoftCapsEnforce, rows)
+		rec := h.send(t, c)
+		if admits, _, _ := h.admitter.seen(); rec.Code != http.StatusOK || len(admits) != 1 || len(caps.seen()) != 1 {
+			t.Errorf("control %v: %d, %d admits, %d reads", fields, rec.Code, len(admits), len(caps.seen()))
+		}
+	}
+}
+
 // TestATicketIsAskedForOnlyOnceTheKeysChecksAdmit: with edge tickets on, the
 // edge asks the control plane for an async ticket only for a request it may
 // answer. A capped key's request the cap check passes (key_cap.untracked for

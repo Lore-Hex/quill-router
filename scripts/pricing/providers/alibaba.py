@@ -148,6 +148,9 @@ def _price(native_id: str) -> ModelPrice | None:
         # one rate through 1M input tokens; cached is a hit, not cache creation.
         # https://www.alibabacloud.com/help/en/model-studio/model-pricing
         prompt, completion, cached = 1.413, 4.24, 0.071
+    elif model == "qwen4-35b-a3b":
+        # Germany (Frankfurt), Global: https://www.alibabacloud.com/help/en/model-studio/qwen4-35b-a3b
+        prompt, completion, cached = 0.057, 0.339, 0.003
     elif model.startswith("glm-5."):
         prompt, completion, cached = 1.40, 4.40, 0.26
     elif model == "kimi-k2.7-code":
@@ -252,6 +255,9 @@ def _manifest_row(
         row["created"] = created
     if native_id.startswith("qwen3.7-"):
         row["context_length"] = 1_048_576
+    if native_id == "qwen4-35b-a3b":
+        row.update(context_length=1_000_000, max_output_tokens=131_072,
+                   input_modalities=["text", "image"], output_modalities=["text"])
     if native_id.startswith("qwen3.7-flash"):
         row["input_modalities"] = ["text", "image"]
         row["output_modalities"] = ["text"]

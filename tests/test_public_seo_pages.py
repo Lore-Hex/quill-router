@@ -2088,6 +2088,10 @@ def test_retired_model_pages_redirect_to_current_catalog_entries(client: TestCli
         ("nvidia/nemotron-120b-a12b", "nvidia/nemotron-3-120b-a12b"),
         ("lightning-ai/nemotron-3-nano-omni-30b-a3b-reasoning", "nvidia/nemotron-3-nano-omni-reasoning-30b-a3b"),
         ("MiniMaxAI/MiniMax-M2.5/providers", "minimax/minimax-m2.5/providers"),
+        ("anthropic/claude-haiku-4-5-20251001", "anthropic/claude-haiku-4.5"),
+        ("anthropic/claude-opus-4-5-20251101", "anthropic/claude-opus-4.5"),
+        ("anthropic/claude-opus-4-6", "anthropic/claude-opus-4.6"),
+        ("moonshotai/kimi-k2-5", "moonshotai/kimi-k2.5"),
     ],
 )
 def test_model_aliases_redirect_once_to_existing_pages(

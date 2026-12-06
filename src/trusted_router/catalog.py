@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from trusted_router import design_billing
 from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
@@ -632,14 +633,23 @@ WEAKEST_MEMBER_PRIVACY_MODEL_IDS = frozenset({LIBERTY_4_0_MODEL_ID, LIBERTY_4_1_
 
 def _weakest_member_privacy_tier(model_id: str) -> int:
     us_only = model_id in US_PROVIDER_ONLY_MODEL_IDS
+
+    def eligible(endpoint: ModelEndpoint) -> bool:
+        if us_only and PROVIDERS[endpoint.provider].provider_headquarters_country != PROVIDER_JURISDICTION_US:
+            return False
+        if model_id == LIBERTY_4_1_MODEL_ID and endpoint.model_id == "thinkingmachines/inkling-2-small":
+            # The gateway's longContextComboProviders pins this member to Cloudflare.
+            # A higher-tier standalone endpoint cannot elevate the panel's rating.
+            return (endpoint.provider == "cloudflare-workers-ai"
+                    and (endpoint.context_length or 0) >= MODELS[model_id].context_length)
+        return True
+
     member_tiers = [
         max(
             (
                 endpoint_privacy_tier(endpoint)
                 for endpoint in endpoints_for_model(member.id)
-                if not us_only
-                or PROVIDERS[endpoint.provider].provider_headquarters_country
-                == PROVIDER_JURISDICTION_US
+                if eligible(endpoint)
             ),
             default=PRIVACY_TIER_STANDARD,
         )
@@ -977,6 +987,8 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
         pricing = TRANSCRIPTION_MODELS[model.id].pricing
     if model.id == FETCH_MODEL_ID:
         pricing = fetch_pricing()
+    if model.id == design_billing.MODEL:
+        pricing = design_billing.public_pricing()
     # The endpoint payloads have always published input_cache_read; the model
     # headline never did, so /v1/models hid the cache-read discount on more
     # than a thousand endpoints. OR convention, same field name. The cache rate
@@ -1199,6 +1211,11 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
     if model.id == FETCH_MODEL_ID:
         tr_block["supports_fetch"] = True
         tr_block["fetch"] = fetch_metadata()
+    if model.id == design_billing.MODEL:
+        tariff = design_billing.JUICE_V1
+        tr_block["design"] = {"endpoint": "/v1/designs", "reservation_microdollars": tariff.hold,
+                              "combined_billable_token_limit": tariff.token_limit, "billable_image_limit": tariff.image_limit,
+                              "token_allocation": "input_first", "output": "untrusted_html_and_hosted_assets"}
     if model.id in SPEECH_MODELS:
         tr_block["speech"] = speech_metadata(model.id)
         tr_block["supports_speech"] = True

@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-06T14:42:36Z",
+  "generated_at": "2026-12-06T18:41:57Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30,
   "models": [
@@ -703,7 +703,8 @@
       ],
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 400000,
-      "cached_input_token_price_per_m": 10000
+      "cached_input_token_price_per_m": 10000,
+      "missing_since": "2026-12-06"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V4.1-Flash-1017",

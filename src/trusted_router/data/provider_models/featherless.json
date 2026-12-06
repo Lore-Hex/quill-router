@@ -416,11 +416,12 @@
       "id": "xiaomi/mimo-v2.5",
       "upstream_id": "XiaomiMiMo/MiMo-V2.5",
       "context_length": 32768,
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 149000,
       "output_token_price_per_m": 493000,
       "supported_features": [],
-      "missing_since": "2026-12-06"
+      "missing_since": "2026-12-06",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "zai-org/GLM-5.1",
@@ -966,10 +967,11 @@
       "upstream_id": "deepseek-ai/DeepSeek-V3.1-Terminus",
       "context_length": 131072,
       "supported_features": [],
-      "routable": true,
+      "routable": false,
       "input_token_price_per_m": 285000,
       "output_token_price_per_m": 1000000,
-      "missing_since": "2026-12-06"
+      "missing_since": "2026-12-06",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-V3.2",
@@ -1919,7 +1921,8 @@
       "title": "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -2105,8 +2108,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3006,8 +3008,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3056,8 +3057,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3177,8 +3177,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -3300,8 +3299,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3446,8 +3444,7 @@
       "context_length": 32768,
       "max_output_tokens": 32768,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 800000,
       "output_token_price_per_m": 1000000
     },
@@ -3998,7 +3995,8 @@
       "title": "Qwen/Qwen4-35B-A3B",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -4335,7 +4333,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-06T14:42:36Z",
+  "generated_at": "2026-12-06T18:41:57Z",
   "price_scale": "microdollars_per_million",
   "model_count": 176
 }

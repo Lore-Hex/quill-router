@@ -175,6 +175,7 @@ class InMemoryApiKeys:
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -207,6 +208,7 @@ class InMemoryApiKeys:
                 limit_monthly_microdollars=limit_monthly_microdollars,
                 budget_alert_only=budget_alert_only,
                 budget_strict=budget_strict,
+                python_admission_only=python_admission_only,
                 tags=dict(tags or {}),
             )
             self.keys[key_id] = api_key

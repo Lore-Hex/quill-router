@@ -24,6 +24,8 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_billing import MODEL as DESIGN_MODEL
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
 from trusted_router.operational_analytics_freshness import (
@@ -51,6 +53,7 @@ from trusted_router.storage_auth_sessions import InMemoryAuthSessions
 from trusted_router.storage_broadcast import InMemoryBroadcastDestinations
 from trusted_router.storage_byok import InMemoryByok
 from trusted_router.storage_custom_models import InMemoryCustomModels
+from trusted_router.storage_design_jobs import memory_design_jobs
 from trusted_router.storage_email_blocks import InMemoryEmailBlocks
 from trusted_router.storage_errors import StoreConflict
 from trusted_router.storage_gcp_codec import (
@@ -60,6 +63,7 @@ from trusted_router.storage_gcp_codec import (
 )
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_group_buy import InMemoryBedrockGroupBuy
+from trusted_router.storage_key_usage import freeze_chat_browser_keys
 from trusted_router.storage_keys import InMemoryApiKeys
 from trusted_router.storage_legacy_trust import trust_program_armed
 from trusted_router.storage_models import (
@@ -67,6 +71,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -266,6 +271,7 @@ class InMemoryStore:
         self.user_model_store = InMemoryUserProvidedModels(lock=self._lock)
         self.broadcast_store = InMemoryBroadcastDestinations(lock=self._lock)
         self.video_job_store = InMemoryVideoJobs(lock=self._lock)
+        self.design_jobs = memory_design_jobs()
         self.auth_session_store = InMemoryAuthSessions(lock=self._lock)
         self.oauth_code_store = InMemoryOAuthCodes(lock=self._lock)
         self.oauth_app_store = InMemoryOAuthApps(lock=self._lock)
@@ -334,6 +340,7 @@ class InMemoryStore:
             self.user_model_store.reset()
             self.broadcast_store.reset()
             self.video_job_store.reset()
+            self.design_jobs = memory_design_jobs()
             self.auth_session_store.reset()
             self.oauth_code_store.reset()
             self.oauth_app_store.reset()
@@ -1187,20 +1194,29 @@ class InMemoryStore:
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
         with self._lock:
-            members: list[Member] = []
-            for email in emails:
-                user = self.ensure_user(email)
-                member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self.members[(workspace_id, user.id)] = member
-                members.append(member)
-            return members
+            users = [self.ensure_user(email) for email in emails]
+            resolved: dict[str, Member] = {}
+            for user_id in dict.fromkeys(user.id for user in users):
+                existing = self.members.get((workspace_id, user_id))
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    resolved[user_id] = existing  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id=workspace_id, user_id=user_id, role=role)
+                self.members[(workspace_id, user_id)] = member
+                resolved[user_id] = member
+            return [resolved[user.id] for user in users]
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
+        removed: list[str] = []
         with self._lock:
             for identifier in user_ids:
                 user_id = self._resolve_user_identifier(identifier)
                 if user_id is not None:
                     self.members.pop((workspace_id, user_id), None)
+                    removed.append(user_id)
+        # An id and an email naming one user freeze that user's keys once.
+        for user_id in dict.fromkeys(removed):
+            freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:
         with self._lock:
@@ -1533,6 +1549,7 @@ class InMemoryStore:
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -1552,6 +1569,7 @@ class InMemoryStore:
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=tags,
             scopes=scopes,
             app_id=app_id,
@@ -2079,6 +2097,9 @@ class InMemoryStore:
             error=error,
             lease_owner=lease_owner,
         )
+
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
 
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         return self.video_job_store.prepare(job)
@@ -3477,7 +3498,7 @@ class InMemoryStore:
                         if idempotency_key is not None:
                             self._paused_authorizations.add(terminal_key)
                     raise BillingPausedError()
-            return self.api_keys.create_gateway_authorization(
+            authorization = self.api_keys.create_gateway_authorization(
                 workspace_id=workspace_id,
                 key_hash=key_hash,
                 model_id=model_id,
@@ -3523,6 +3544,9 @@ class InMemoryStore:
                 gateway_request_id=gateway_request_id,
                 created_at=created_at,
             )
+            if model_id == DESIGN_MODEL and not authorization.settled:
+                self.design_jobs.reserve(authorization)
+            return authorization
 
     def get_gateway_authorization(self, authorization_id: str) -> GatewayAuthorization | None:
         return self.api_keys.get_gateway_authorization(authorization_id)

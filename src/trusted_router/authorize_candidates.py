@@ -37,6 +37,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from trusted_router import catalog as model_catalog
+from trusted_router import design_billing
 from trusted_router.catalog import (
     DECIDE_PATH,
     MODELS,
@@ -97,6 +98,7 @@ ADDITIONAL_COST_ROUTE_TYPES = frozenset(
         "responses.web_search.planner",
         "chat.completions.web_search.planner",
         "images",
+        design_billing.ROUTE,
         "audio.speech",
         "audio.transcriptions",
         "videos",
@@ -321,6 +323,17 @@ def resolve_candidates(
             pricing_effective_at=at,
             allowed_providers=request.video_allowed_providers,
         )
+    elif request.route_type == design_billing.ROUTE:
+        if not design_billing.purchases_enabled() or normalized.model_ids != (design_billing.MODEL,):
+            raise api_error(400, "Design purchases are unavailable", ErrorType.MODEL_NOT_SUPPORTED)
+        from trusted_router.routing import catalog_endpoint_candidates
+
+        endpoint_candidates = [
+            candidate for candidate in catalog_endpoint_candidates(MODELS[design_billing.MODEL], normalized.preferences)
+            if candidate[1].id == design_billing.ENDPOINT and not candidate[1].is_byok
+        ]
+        if not endpoint_candidates:
+            raise api_error(400, "No design route satisfies this key's policies", ErrorType.MODEL_NOT_SUPPORTED)
     elif plan.is_fetch:
         endpoint_candidates = fetch_route_endpoint_candidates(normalized)
     elif plan.is_transcription:
