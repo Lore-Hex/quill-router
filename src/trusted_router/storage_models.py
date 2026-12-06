@@ -370,6 +370,13 @@ def document_pause_causes(
     )
 
 
+# The roles that manage a workspace. A store's add_members never rewrites
+# one, so adding a user by email never demotes an owner or admin. Ownership
+# moves only through transfer_workspace_ownership, which leaves both users
+# managers.
+MANAGER_ROLES = frozenset({"owner", "admin"})
+
+
 @dataclass
 class Member:
     workspace_id: str
@@ -421,6 +428,14 @@ class ApiKey:
     # Creation-time admission policy. Strict keys keep one counter shard and
     # count every in-flight hold against each configured UTC window.
     budget_strict: bool = False
+    # Creation-time admission policy: Python admits every request on the key.
+    # The fast path edge answers none of them (gwstate.ParseKey reads the key
+    # as key_limit, with a cap or without) and Python's pilot keeps the key
+    # off a lease (fastpath_frontdoor.pilot_key_capped), so each request's
+    # estimate is in the key's rows (`reserved`) from the moment it is
+    # admitted. Set on every chat page key, from whose rows a member's
+    # reissue counts their allowance (routes/internal/chat_browser_key.py).
+    python_admission_only: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True
     # Lenient request parsing: the gateway drops unknown and unsupported

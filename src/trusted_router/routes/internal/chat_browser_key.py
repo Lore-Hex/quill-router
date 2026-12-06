@@ -29,10 +29,34 @@ The rule, by role in the selected workspace:
     in the last 24 hours, every other chat key of theirs is frozen (disabled
     and capped at what it has spent and holds) so at most one can take new
     holds, and their keys expire after 24 hours.
-    The cap covers chat keys issued by this code. A member's chat keys issued
-    before it (each a lifetime $5, 30-day key, any number of them) are not
-    indexed, so they are neither counted nor frozen; they stay usable up to
-    their own limits until they expire, at most 30 days after issue.
+
+Every chat key, an owner's or admin's too, carries python_admission_only, so
+every request on one is held in its counters from the moment it is admitted
+(the first fact in `_issue_member_key`). A user made a member, or removed
+and added back as one, has their earlier chat keys counted at what they show
+and frozen like any other. API key auth reads no membership, so
+remove_members freezes the removed user's chat keys
+(storage_key_usage.freeze_chat_browser_keys). The store methods that write a
+membership row are listed in tests/test_internal_chat_browser_key.py
+::test_the_store_methods_that_write_membership_rows_are_the_known_ones.
+
+The cap covers chat keys issued by this code. Two kinds of earlier key are
+outside it:
+
+  * A member's chat keys issued before chat keys were indexed (each a
+    lifetime $5, 30-day key, any number of them) are neither counted nor
+    frozen; they stay usable up to their own limits until they expire, at
+    most 30 days after issue.
+  * Chat keys issued before every chat key carried python_admission_only (an
+    owner's or admin's, 30 days; a member's, 24 hours) are counted and
+    frozen, but under the soft caps' enforce mode, the one mode in which the
+    fast path edge answers a capped key, requests the edge answered on one
+    would reach its counters only when they settle. The soft caps stay off
+    enforce until the last of them has expired
+    (tests/test_fastpath_python_admission_only.py
+    ::test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire);
+    until then the edge answers no capped key, so Python holds every request
+    on them too.
 
 Every chat key is indexed under its user and workspace, so issuance reads
 only that user's chat keys, never the rest of the workspace. For everyone,
@@ -70,6 +94,7 @@ from trusted_router.request_limits import fingerprint_subject, rate_limit_header
 from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.routes.console.social_rewards import _same_origin
 from trusted_router.storage import STORE, ApiKey
+from trusted_router.storage_key_usage import chat_browser_key_freeze, chat_browser_key_frozen
 from trusted_router.storage_models import ApiKeyUsageSnapshot
 
 log = logging.getLogger(__name__)
@@ -164,6 +189,9 @@ def register(router: APIRouter) -> None:
                 limit_microdollars=CHAT_BROWSER_KEY_LIMIT_MICRODOLLARS,
                 expires_at=_iso(now + dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS)),
                 include_byok_in_limit=True,
+                # Fact 0 of `_issue_member_key` holds for every chat key, so a
+                # member's count sees what their owner-era keys hold too.
+                python_admission_only=True,
             )
             # Indexed too: if this user is later made a plain member, their
             # live owner-era chat keys are counted and frozen like any other.
@@ -214,16 +242,49 @@ def _issue_member_key(
     in this workspace, it cannot take their spend past $5 in any rolling 24
     hours.
 
-    Four facts carry the bound:
+    Five facts carry the bound:
 
+    0. Every request on a chat key is held in its counters (`reserved`) from
+       the moment it is admitted until it settles, however late, or the
+       reaper releases it (a settle that loses to the reaper books nothing:
+       storage_gcp_authorize.reap_expired_reservations_result): every chat
+       key, an owner's or admin's too, carries python_admission_only. The
+       fast path edge answers no request on such
+       a key, under any mode of the edge's soft caps (gwstate.ParseKey
+       reads it as key_limit), and Python's pilot keeps it off a lease
+       (fastpath_frontdoor.pilot_key_capped), so Python's authorize admits
+       every one and holds its estimate against the key's limit
+       (storage_gcp_authorize.authorize_atomic's key hold). A capped key the
+       edge may answer is one whose requests the edge holds nowhere a
+       reissue reads until they settle
+       (docs/design/fast-admission-e2-soft-caps.md); a reissue would freeze
+       the old key at what it saw and mint the allowance those requests will
+       spend. The key is not budget_strict, so its authorizes take no
+       per-key slot (strict_budget.py) and the chat page's parallel requests
+       are admitted together.
     1. The new key's lifetime limit is the allowance left after the lifetime
        spend (used plus reserved, BYOK included) of each of the member's chat
        keys that may have spent in the last 24 hours: one not expired and not
        disabled before the window began. A key's whole lifetime spend counts,
        because the counters do not say when it was spent; that over-counts,
-       never under-counts.
-    2. Every other chat key of theirs that could still take a hold is frozen:
-       disabled, and its lifetime limit cut to what it has used and holds. The
+       never under-counts. A key that is left out was frozen or expired
+       before the window began, so every request on it was admitted before
+       then; one that settles later turns a hold an earlier count saw into
+       use on that key (with any charge above the hold, the bound's one
+       excess: tests/test_internal_chat_browser_key.py
+       ::test_member_reissue_bound_when_a_request_settles_above_its_estimate).
+    2. Every other chat key of theirs that is not frozen already, unless it
+       expired or was disabled before the window began, is frozen
+       (`_needs_freeze`): disabled, and its lifetime limit cut to what it has
+       used and holds. That includes a key at its limit, which takes no hold
+       now but gets headroom back when a hold is refunded or settles below
+       its estimate, and a key only disabled, which a request that read it
+       before can outrun. A key disabled before the window began is left as
+       it is: no request still outruns that disable, and the freeze would
+       stamp its updated_at and bring its whole spend back into the count.
+       When the allowance is used up the refusal freezes the same keys, so
+       none of them reopens, and one at its limit stops counting 24 hours
+       later instead of when it expires. The
        cut is a key-limit write (update_key with limit_microdollars), which
        every backend serializes with the reserve that checks that limit
        (Spanner: the typed transaction over tr_key_limit; Postgres: the
@@ -256,6 +317,9 @@ def _issue_member_key(
     before = STORE.list_chat_browser_keys(workspace_id, user_id)
     allowance = CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS - _spent_since(before, window_start)
     if allowance <= 0:
+        for snapshot in before:
+            if _needs_freeze(snapshot, now, window_start):
+                _freeze(snapshot)  # fact 2: none of them reopens
         _forget_finished(workspace_id, user_id, before, window_start)
         raise _allowance_used_up()
     _enforce_issue_rate_limit(workspace_id, user_id)
@@ -267,6 +331,8 @@ def _issue_member_key(
         limit_microdollars=allowance,
         expires_at=_iso(now + CHAT_BROWSER_MEMBER_KEY_TTL),
         include_byok_in_limit=True,
+        # Fact 0: Python admits every request, so each is in `reserved`.
+        python_admission_only=True,
     )
     STORE.record_chat_browser_key(
         workspace_id, user_id, api_key.hash, expires_at=api_key.expires_at,
@@ -285,7 +351,7 @@ def _issue_member_key(
     if dangling:  # index rows of deleted keys
         STORE.forget_chat_browser_keys(workspace_id, user_id, sorted(dangling))
     others = before + found_keys
-    to_freeze = [snapshot for snapshot in others if _can_take_holds(snapshot, now)]
+    to_freeze = [snapshot for snapshot in others if _needs_freeze(snapshot, now, window_start)]
     for snapshot in to_freeze:
         _freeze(snapshot)
     if not (to_freeze or found):
@@ -315,17 +381,13 @@ def _issue_member_key(
     return raw_key, api_key
 
 
-def _consumed(snapshot: ApiKeyUsageSnapshot) -> int:
-    """What the key's lifetime limit is measured against."""
-    byok = snapshot.byok_usage_microdollars if snapshot.api_key.include_byok_in_limit else 0
-    return snapshot.usage_microdollars + byok + snapshot.reserved_microdollars
+def _shown_spend(snapshot: ApiKeyUsageSnapshot) -> int:
+    return snapshot.usage_microdollars + snapshot.byok_usage_microdollars + snapshot.reserved_microdollars
 
 
 def _spent_since(snapshots: list[ApiKeyUsageSnapshot], window_start: dt.datetime) -> int:
     return sum(
-        snapshot.usage_microdollars
-        + snapshot.byok_usage_microdollars
-        + snapshot.reserved_microdollars
+        _shown_spend(snapshot)
         for snapshot in snapshots
         if _may_have_spent_since(snapshot.api_key, window_start)
     )
@@ -339,17 +401,13 @@ def _committed_since(
     lifetime limit (a frozen one through a request that read it before the
     freeze once a hold settles below its estimate, an unfrozen one at its cap
     the same way), so it counts at the larger of its spend and its limit. A
-    key with no limit left after the freezes counts as the whole allowance."""
+    key with no limit counts as at least the whole allowance."""
     total = 0
     for snapshot in snapshots:
         key = snapshot.api_key
         if not _may_have_spent_since(key, window_start):
             continue
-        spent = (
-            snapshot.usage_microdollars
-            + snapshot.byok_usage_microdollars
-            + snapshot.reserved_microdollars
-        )
+        spent = _shown_spend(snapshot)
         if not _expired(key, now):
             if key.limit_microdollars is None:
                 spent = max(spent, CHAT_BROWSER_MEMBER_ALLOWANCE_MICRODOLLARS)
@@ -359,23 +417,20 @@ def _committed_since(
     return total
 
 
-def _can_take_holds(snapshot: ApiKeyUsageSnapshot, now: dt.datetime) -> bool:
-    """Not expired and with headroom under its lifetime limit, disabled or
-    not: a key disabled any other way (an owner in the console) is a
-    metadata write, which a request that already read the key can outrun."""
+def _needs_freeze(snapshot: ApiKeyUsageSnapshot, now: dt.datetime, window_start: dt.datetime) -> bool:
+    """Fact 2: the key has not expired, may have spent in the window, and is
+    not frozen already (storage_key_usage.chat_browser_key_frozen: disabled
+    and with no headroom under its lifetime limit)."""
     key = snapshot.api_key
-    if _expired(key, now):
+    if _expired(key, now) or not _may_have_spent_since(key, window_start):
         return False
-    return key.limit_microdollars is None or key.limit_microdollars > _consumed(snapshot)
+    return not chat_browser_key_frozen(snapshot)
 
 
 def _freeze(snapshot: ApiKeyUsageSnapshot) -> None:
     # A conditional lower: two requests freezing the same key from reads
     # taken at different moments leave the lower cut in place.
-    STORE.update_key(
-        snapshot.api_key.hash,
-        {"disabled": True, "limit_microdollars_at_most": _consumed(snapshot)},
-    )
+    STORE.update_key(snapshot.api_key.hash, chat_browser_key_freeze(snapshot))
 
 
 def _forget_finished(
