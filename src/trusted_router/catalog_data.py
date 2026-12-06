@@ -3894,16 +3894,21 @@ _EMBEDDING_SPECS: tuple[_EmbeddingSpec, ...] = (
         )
         for native, context, rate in (
             ("BAAI/bge-base-en-v1.5", 512, "0.005"),
+            ("BAAI/bge-en-icl", 8192, "0.01"),
             ("BAAI/bge-large-en-v1.5", 512, "0.01"),
             ("BAAI/bge-m3", 8192, "0.01"),
             ("intfloat/e5-base-v2", 512, "0.005"),
             ("intfloat/e5-large-v2", 512, "0.01"),
             ("intfloat/multilingual-e5-large", 512, "0.01"),
+            ("nvidia/Nemotron-3-Embed-1B-BF16", 32768, "0.015"),
+            ("nvidia/Nemotron-3-Embed-8B", 32768, "0.035"),
+            ("Qwen/Qwen3-Embedding-0.6B", 32768, "0.01"),
             ("sentence-transformers/all-MiniLM-L6-v2", 512, "0.005"),
             ("sentence-transformers/all-MiniLM-L12-v2", 512, "0.005"),
             ("sentence-transformers/all-mpnet-base-v2", 512, "0.005"),
             ("sentence-transformers/multi-qa-mpnet-base-dot-v1", 512, "0.005"),
             ("sentence-transformers/paraphrase-MiniLM-L6-v2", 512, "0.005"),
+            ("shibing624/text2vec-base-chinese", 512, "0.005"),
             ("thenlper/gte-base", 512, "0.005"),
             ("thenlper/gte-large", 512, "0.01"),
         )
