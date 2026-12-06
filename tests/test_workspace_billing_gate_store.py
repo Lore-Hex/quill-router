@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import sysconfig
 import threading
 import time
 from collections import Counter
@@ -126,13 +127,15 @@ def fresh_gate(monkeypatch: pytest.MonkeyPatch) -> FifoKeyedGate:
 @dataclass(frozen=True)
 class GateCall:
     """One call to ``FifoKeyedGate.acquire``: the wait bound it was given,
-    how long it took on the monotonic clock, how it got past, and whether
-    it was a ``first`` caller (every kind but a reserve)."""
+    how long it took on the monotonic clock, how it got past, whether it
+    was a ``first`` caller (every kind but a reserve), and whether it was
+    handed a slot token."""
 
     bound: float
     elapsed: float
     passed: GatePass
     first: bool
+    has_token: bool
 
 
 @dataclass
@@ -241,7 +244,7 @@ class RowTraffic:
             token, passed = acquire(subject, **bounds)
             call = GateCall(
                 bounds["wait_seconds"], time.monotonic() - began, passed,
-                bool(bounds.get("first", False)),
+                bool(bounds.get("first", False)), token is not None,
             )
             with traffic.lock:
                 thread = threading.get_ident()
@@ -349,8 +352,10 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
     assert traffic.finished["tr_authorize"] == traffic.finished["tr_settle_one_commit"] == 24
     lines = _gate_lines(caplog)
     if gate_on:
-        # Every credit-row transaction called the gate exactly once.
+        # Every credit-row transaction called the gate exactly once, and each
+        # call was handed a slot token exactly when it reported holding one.
         assert len(traffic.passes) == sum(traffic.finished.values())
+        assert all(call.has_token == call.passed.held for call in traffic.passes)
         # Behind the gate, one at a time: no two transactions whose callers
         # held the workspace's slot were ever inside the store together,
         # however the runner scheduled the threads.
@@ -373,15 +378,21 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
             call is not None and call.first == (tag != "tr_authorize")
             for tag, call in traffic.ungated
         )
-        # On CI (Linux) a wait that times out is timed on the monotonic clock
-        # and ends no sooner than its bound; scheduling only adds to it.
-        # Where the wait is timed on the wall clock instead (macOS, some
-        # Python builds), clock slew can end it a fraction of a millisecond
-        # early, and a coarse clock can round the measure down by a tick.
-        # The floor allows that and no more. A wait cut short by more than
-        # the floor fails here unless the runner took even longer to wake the
-        # waiter, which hides the shortfall from any measure of the wait.
-        floor = max(0.002, time.get_clock_info("monotonic").resolution)
+        assert len(traffic.ungated) == len(went_around)
+        # Where CPython has sem_clockwait (CI's Linux Python), a lock wait
+        # with a timeout is timed on the monotonic clock, its timeout is
+        # rounded up, and it resumes after a signal: a wait that times out
+        # ends no sooner than its bound, and scheduling only adds to it. So
+        # there the comparisons are exact, and a gate that ends a wait even
+        # a millisecond early fails. Elsewhere (macOS, Python builds without
+        # sem_clockwait) the wait is timed on the wall clock, whose slew can
+        # end it a fraction of a millisecond early, and a coarse monotonic
+        # clock can round the measure down by a tick: the floor allows that
+        # and no more.
+        if sysconfig.get_config_var("HAVE_SEM_CLOCKWAIT"):
+            floor = 0.0
+        else:
+            floor = max(0.002, time.get_clock_info("monotonic").resolution)
         for call in went_around:
             assert call.bound > floor and call.passed.outcome == TIMEOUT
             assert call.passed.wait_seconds >= call.bound - floor
@@ -405,7 +416,7 @@ def test_one_workspaces_burst_runs_one_credit_row_transaction_at_a_time_behind_t
         assert traffic.peak > 1
         assert traffic.redone > 0
         assert not lines
-        assert not traffic.passes and traffic.peak_behind_gate == 0
+        assert not traffic.passes
     # No slot or waiter is left behind either way.
     assert (fresh_gate.subjects(), fresh_gate.total_waiting()) == (0, 0)
 
