@@ -228,7 +228,7 @@ def _issue_member_key(
     0. Every request on a member's chat key is held in its counters
        (`reserved`) from the moment it is admitted: the key carries
        python_admission_only. The fast path edge answers no request on such
-       a key, under any fastpath_pilot_soft_caps mode (gwstate.ParseKey
+       a key, under any mode of the edge's soft caps (gwstate.ParseKey
        reads it as key_limit), and Python's pilot keeps it off a lease
        (fastpath_frontdoor.pilot_key_capped), so Python's authorize admits
        every one and holds its estimate against the key's limit
