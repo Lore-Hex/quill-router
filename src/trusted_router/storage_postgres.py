@@ -2323,19 +2323,32 @@ class PostgresStore(OperationalAnalyticsReads):
         users = [self.ensure_user(email) for email in emails]
 
         def txn(conn: Any) -> list[Member]:
-            members: list[Member] = []
-            for user in users:
-                member_key = member_id(workspace_id, user.id)
-                existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
-                if existing is not None and existing.role in MANAGER_ROLES:
-                    members.append(existing)  # an add never rewrites a manager (MANAGER_ROLES)
-                    continue
-                member = Member(workspace_id, user.id, role)
-                self._write_entity_tx(conn, "member", member_key, member)
-                members.append(member)
-            return members
+            # Each row once, locked in id order, so two adds naming the same
+            # users in different orders cannot deadlock.
+            resolved = {
+                user_id: self._add_member_tx(conn, workspace_id, user_id, role)
+                for user_id in sorted({user.id for user in users})
+            }
+            return [resolved[user.id] for user in users]
 
         return self._run_transaction(txn)
+
+    def _add_member_tx(self, conn: Any, workspace_id: str, user_id: str, role: str) -> Member:
+        member_key = member_id(workspace_id, user_id)
+        member = Member(workspace_id, user_id, role)
+        existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+        if existing is None:
+            # FOR UPDATE locks no absent row under READ COMMITTED, so a manager
+            # row another transaction commits after the read would be
+            # overwritten by an upsert. Insert only while the row is absent;
+            # otherwise read the committed row again, now locked.
+            if self._insert_entity_once_tx(conn, "member", member_key, member):
+                return member
+            existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+        if existing is not None and existing.role in MANAGER_ROLES:
+            return existing  # an add never rewrites a manager (MANAGER_ROLES)
+        self._write_entity_tx(conn, "member", member_key, member)
+        return member
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
         self._not_implemented("remove_members")

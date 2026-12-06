@@ -48,12 +48,15 @@ from trusted_router.strict_budget import strict_budget_slot
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "trusted_router"
 FACTS = "fastpath/internal/gwstate/facts.go"
-# The edge reads the field: the parser's own read of it.
-READS_THE_FIELD = re.compile(r'\b\w+\.boolean\("python_admission_only"\)')
-# Go string and rune literals are kept whole; comments outside them are dropped.
-GO_STRING_OR_COMMENT = re.compile(
-    r'("(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\')|//[^\n]*|/\*.*?\*/', re.DOTALL,
+# A Go literal or comment. Matched left to right, so a quote inside a comment
+# and a "//" inside a string are each read as what they are.
+GO_LITERAL_OR_COMMENT = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/', re.DOTALL,
 )
+# A .boolean call on any receiver whose argument is one string literal, which
+# _go_code has numbered.
+BOOLEAN_READ = re.compile(r'\b[A-Za-z_]\w*\.boolean\(\s*"(\d+)"\s*\)')
+PARSE_KEY = re.compile(r'\bfunc\s+ParseKey\s*\(')
 # The release pinned when the field was added, which does not read it.
 RELEASE_BEFORE_THE_FIELD = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
 # The chat page sends up to four requests at once and a fusion panel up to
@@ -357,27 +360,83 @@ def _pinned_release() -> str:
     return commit
 
 
-def _go_code(source: str) -> str:
-    return GO_STRING_OR_COMMENT.sub(lambda m: m.group(1) or "", source)
+def _go_code(source: str) -> tuple[str, list[str]]:
+    """The source with comments dropped, raw strings and runes emptied, and
+    each interpreted string replaced by its number in the returned list of
+    their texts. Nothing inside a literal is then code: not a call, a brace,
+    or a comment marker."""
+    texts: list[str] = []
+
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if token.startswith('"'):
+            texts.append(token[1:-1])
+            return f'"{len(texts) - 1}"'
+        if token.startswith("`"):
+            return "``"
+        if token.startswith("'"):
+            return "' '"
+        return " "
+
+    return GO_LITERAL_OR_COMMENT.sub(replace, source), texts
+
+
+def _parse_key_body(code: str) -> str:
+    """ParseKey's body in literal-free code: from the first brace after its
+    parameter and result lists to the brace that closes it."""
+    match = PARSE_KEY.search(code)
+    if match is None:
+        return ""
+    depth, index = 1, match.end()
+    while index < len(code) and (depth or code[index] != "{"):
+        depth += {"(": 1, ")": -1}.get(code[index], 0)
+        index += 1
+    start, depth = index, 0
+    for index in range(start, len(code)):
+        depth += {"{": 1, "}": -1}.get(code[index], 0)
+        if depth == 0:
+            return code[start:index + 1]
+    return ""
+
+
+def _parser_reads_the_field(facts_source: str) -> bool:
+    """ParseKey itself calls .boolean("python_admission_only"), in code: not
+    in a comment, not inside another literal, not in another function."""
+    code, texts = _go_code(facts_source)
+    return any(
+        texts[int(read.group(1))] == "python_admission_only"
+        for read in BOOLEAN_READ.finditer(_parse_key_body(code))
+    )
 
 
 def _enforce_is_safe(mode: str, facts_source: str) -> bool:
-    """The parser reads the field: a read in code, on any receiver, not in a
-    comment."""
-    return mode != "enforce" or bool(READS_THE_FIELD.search(_go_code(facts_source)))
+    return mode != "enforce" or _parser_reads_the_field(facts_source)
+
+
+def _parse_key(*lines: str) -> str:
+    return "func ParseKey(body string) KeyFacts {\n" + "".join(f"\t{line}\n" for line in lines) + "}\n"
 
 
 @pytest.mark.parametrize(("source", "reads"), [
-    ('pythonOnly, ok := f.boolean("python_admission_only")', True),
-    ('pythonOnly, ok := body.boolean("python_admission_only")', True),
-    ('u := "http://x"; pythonOnly, ok := f.boolean("python_admission_only")', True),
-    ('// pythonOnly, ok := f.boolean("python_admission_only")', False),
-    ('/* pythonOnly, ok :=\n f.boolean("python_admission_only") */', False),
-    ('x := 1 // later: f.boolean("python_admission_only")', False),
-    ('name := "python_admission_only"', False),
-    ("quote := '\"'; pythonOnly, ok := f.boolean(\"python_admission_only\")", True),
+    (_parse_key('pythonOnly, ok := f.boolean("python_admission_only")'), True),
+    (_parse_key('pythonOnly, ok := body.boolean( "python_admission_only" )'), True),
+    (_parse_key('u := "http://x"', 'pythonOnly, ok := f.boolean("python_admission_only")'), True),
+    (_parse_key("quote := '\"'", 'pythonOnly, ok := f.boolean("python_admission_only")'), True),
+    (_parse_key('closing := "}"', 'pythonOnly, ok := f.boolean("python_admission_only")'), True),
+    (_parse_key('// pythonOnly, ok := f.boolean("python_admission_only")'), False),
+    (_parse_key('/* pythonOnly, ok :=', ' f.boolean("python_admission_only") */'), False),
+    (_parse_key('x := 1 // later: f.boolean("python_admission_only")'), False),
+    (_parse_key('name := "python_admission_only"'), False),
+    (_parse_key('doc := `f.boolean("python_admission_only")`'), False),
+    (_parse_key('doc := "f.boolean(\\"python_admission_only\\")"'), False),
+    (_parse_key('pythonOnly, ok := f.boolean("python_admission_only_v2")'), False),
+    (_parse_key("return KeyFacts{}") + 'func other(f fields) {\n\tf.boolean("python_admission_only")\n}\n', False),
+    ('func other(f fields) {\n\tf.boolean("python_admission_only")\n}\n', False),
 ])
-def test_the_guard_reads_the_field_in_code_alone(source: str, reads: bool) -> None:
+def test_the_guard_reads_the_field_in_parse_key_code_alone(source: str, reads: bool) -> None:
+    """A .boolean read of the field's own literal, on any receiver, inside
+    ParseKey; never one in a comment, inside a raw or interpreted string, or
+    in another function."""
     assert _enforce_is_safe("enforce", source) is reads
 
 
@@ -389,7 +448,7 @@ def test_soft_caps_enforce_needs_a_pinned_edge_that_reads_the_field() -> None:
     when the field was added, and holding on this tree's parser."""
     working = (ROOT / FACTS).read_text()
     before = _source_at(RELEASE_BEFORE_THE_FIELD, FACTS)
-    assert READS_THE_FIELD.search(_go_code(working))
+    assert _parser_reads_the_field(working)
     assert "python_admission_only" not in before
     assert _enforce_is_safe("enforce", working)
     assert not _enforce_is_safe("enforce", before)

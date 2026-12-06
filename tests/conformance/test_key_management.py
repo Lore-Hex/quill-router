@@ -230,6 +230,100 @@ def test_add_members_never_rewrites_an_owner_or_admin(store, unique, user_id, wo
     assert roles()[user_id] == "admin" and roles()[admin.user_id] == "owner"
 
 
+
+def test_add_members_gives_emails_naming_one_user_one_row(store, unique, user_id, workspace_id):
+    """Emails naming one user (a repeat, or a case variant where the store
+    resolves it to the same user) share that user's row: one row comes back
+    per email, in order, the user has one membership, and a manager's row is
+    still kept. Spanner reads none of a transaction's own mutations, so the
+    store must not read and write one row twice in a call."""
+    email = f"twice-{unique}@example.com"
+    emails = [email, email.upper(), email]
+    users = [store.ensure_user(each).id for each in emails]
+    for asked, want in (("admin", "admin"), ("member", "admin")):
+        rows = store.add_members(workspace_id, emails, role=asked)
+        assert [row.user_id for row in rows] == users, asked
+        assert [row.role for row in rows] == [want] * len(emails), asked
+        listed = [row for row in store.list_members(workspace_id) if row.user_id in set(users)]
+        assert sorted(row.user_id for row in listed) == sorted(set(users)), asked
+        assert {row.role for row in listed} == {want}, asked
+
+
+def test_add_members_keeps_a_manager_another_add_wrote_after_its_read(
+    store, request, unique, workspace_id, monkeypatch,
+):
+    """An add reads a user's row, finds none, and another add makes the user
+    an admin and commits before this one writes. The write must not turn the
+    admin into a member. Postgres locks no absent row under READ COMMITTED,
+    so its add inserts only while the row is absent and otherwise reads it
+    again, locked; Spanner's read-write transaction fails its commit and
+    retries, and the retry reads the admin."""
+    backend = request.node.callspec.params["store"]
+    if backend == "memory":
+        pytest.skip("InMemoryStore reads and writes a row under one lock, so no add runs between them")
+    if backend in {"spanner-emulator", "spanner-pg"}:
+        pytest.skip("the emulator runs one read-write transaction at a time, so the other add cannot commit inside this one")
+    email = f"raced-{unique}@example.com"
+    read = store._read_entity_tx
+    raced: list[str] = []
+    seen_after: list[str | None] = []
+
+    def read_then_race(conn, kind, entity_id, cls, **options):
+        found = read(conn, kind, entity_id, cls, **options)
+        if kind == "member" and raced == [entity_id]:
+            seen_after.append(found.role if found is not None else None)
+        if kind == "member" and found is None and not raced:
+            raced.append(entity_id)
+            [admin] = store.add_members(workspace_id, [email], role="admin")
+            assert admin.role == "admin"
+        return found
+
+    monkeypatch.setattr(store, "_read_entity_tx", read_then_race)
+    [kept] = store.add_members(workspace_id, [email])
+    assert raced, "the add never read an absent row"
+    # The other add read the row absent; this one then read the admin's row
+    # again (Postgres after its insert found the row, Spanner on its retry).
+    assert seen_after[0] is None and seen_after[-1] == "admin", seen_after
+    assert kept.role == "admin"
+    assert {row.user_id: row.role for row in store.list_members(workspace_id)}[kept.user_id] == "admin"
+
+
+def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_id, workspace_id):
+    """API key auth reads no membership, so a removed user's chat keys would
+    stay usable, and an admin's (which carry no python_admission_only) would
+    stay live were the user added back as a member. remove_members freezes
+    every indexed chat key of the user's in the workspace that can still take
+    a hold: disabled, and its limit cut to what it has used and holds. A key
+    already frozen is not written again, and other users' keys are untouched."""
+    admin_email = f"removed-{unique}@example.com"
+    [admin] = store.add_members(workspace_id, [admin_email], role="admin")
+    keys = {}
+    for who, creator in (("admin", admin.user_id), ("already frozen", admin.user_id), ("owner", user_id)):
+        _raw, key = store.create_api_key(
+            workspace_id=workspace_id, name=f"chat-browser-{who}", creator_user_id=creator,
+            limit_microdollars=5_000_000,
+        )
+        store.record_chat_browser_key(workspace_id, creator, key.hash)
+        keys[who] = key
+    earlier = store.update_key(keys["already frozen"].hash, {"disabled": True, "limit_microdollars_at_most": 0})
+    try:
+        store.remove_members(workspace_id, [admin.user_id])
+    except NotImplementedError:
+        # PostgresStore removes no members yet; once it does, this test holds it to the freeze.
+        assert type(store).__name__ == "PostgresStore"
+        return
+    assert admin.user_id not in {row.user_id for row in store.list_members(workspace_id)}
+    frozen = store.get_key_by_hash(keys["admin"].hash)
+    assert frozen is not None and frozen.disabled and frozen.limit_microdollars == 0
+    untouched = store.get_key_by_hash(keys["already frozen"].hash)
+    assert untouched is not None and earlier is not None and untouched.updated_at == earlier.updated_at
+    kept = store.get_key_by_hash(keys["owner"].hash)
+    assert kept is not None and not kept.disabled and kept.limit_microdollars == 5_000_000
+    [back] = store.add_members(workspace_id, [admin_email])
+    assert back.role == "member"
+    again = store.get_key_by_hash(keys["admin"].hash)
+    assert again is not None and again.disabled and again.limit_microdollars == 0
+
 def test_forget_expired_chat_browser_keys_prunes_only_expired_rows(store, unique, user_id, workspace_id):
     """Each backend stores a row's expiry with the index row itself, so the
     owner-side prune removes only rows that expired before the cutoff and keeps

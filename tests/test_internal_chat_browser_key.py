@@ -29,6 +29,7 @@ import datetime as dt
 import functools
 import importlib.util
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -587,11 +588,16 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
     A reissue freezes the old key at usage plus reserved and gives the new
     key the rest. So a request in flight at the reissue that settles above
     its estimate takes the member past the allowance by exactly that
-    overrun: the bound is the allowance plus, for each key, the overruns of
-    the requests in flight when it stopped admitting. A strict key has the
-    same bound (its reserve also holds the estimate and its settle is the
-    same statement) without the enclave's cap cut on streams, which Stage D
-    gives only keys that are not strict (gateway.py, eligibility_enabled)."""
+    overrun. The bound is the allowance plus, for each key and each of its
+    usage shards, the overruns of the requests in flight on that shard at its
+    last admission (the freeze, for an old key): a shard's row does not see
+    an overrun another shard settled (tests/test_fastpath_python_admission_only.py
+    ::test_a_settled_overrun_on_one_shard_leaves_the_other_shards_share).
+    A strict key has one shard, so it has the one-shard form of that bound
+    (its reserve also holds the estimate and its settle is the same
+    statement), without the enclave's cap cut on streams, which Stage D gives
+    only keys that are not strict (gateway.py, eligibility_enabled). The
+    in-memory store this test runs on keeps one counter per key."""
     owner, _, workspace_id = _console_client()
     member, member_id = _member_client(owner, workspace_id)
     first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
@@ -636,104 +642,174 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
 
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
-# Every store method that writes a membership role today, keyed by module and
-# Class.method (a function nested in a method counts as the method). Each
-# writes a manager role, except add_members, which keeps an owner's or
-# admin's row as it is (storage_models.MANAGER_ROLES).
-MEMBERSHIP_ROLE_WRITERS = {
-    ("storage.py", "InMemoryStore.add_members"),
-    ("storage.py", "InMemoryStore.create_workspace"),
-    ("storage.py", "InMemoryStore.transfer_workspace_ownership"),
-    ("storage_gcp.py", "SpannerStore.add_members"),
-    ("storage_gcp.py", "SpannerStore.create_wallet_user"),
-    ("storage_gcp.py", "SpannerStore.create_workspace"),
-    ("storage_gcp.py", "SpannerStore.ensure_user"),
-    ("storage_gcp.py", "SpannerStore.transfer_workspace_ownership"),
-    ("storage_postgres.py", "PostgresStore._create_workspace_tx"),
-    ("storage_postgres.py", "PostgresStore.add_members"),
-    ("storage_postgres.py", "PostgresStore.transfer_workspace_ownership"),
+# Every store function that touches a membership row, keyed by module and
+# Class.method (a function nested in one counts as it), with what it does.
+# A row is reached only through the memory store's members collection or the
+# "member" entity kind, so a new function that writes one, in any form, joins
+# this list. A role writer writes only manager roles, except add_members,
+# which keeps a manager's row (storage_models.MANAGER_ROLES); remove_members
+# freezes the removed user's chat keys.
+MEMBERSHIP_ROW_ACCESS = {
+    ("storage.py", "InMemoryStore.__init__"): "creates the empty collection",
+    ("storage.py", "InMemoryStore.reset"): "clears the collection",
+    ("storage.py", "InMemoryStore.add_members"): "writes a role",
+    ("storage.py", "InMemoryStore.create_workspace"): "writes the owner",
+    ("storage.py", "InMemoryStore.transfer_workspace_ownership"): "writes the owner and an admin",
+    ("storage.py", "InMemoryStore.remove_members"): "deletes rows",
+    ("storage.py", "InMemoryStore.list_members"): "reads",
+    ("storage.py", "InMemoryStore.list_workspaces_for_user"): "reads",
+    ("storage.py", "InMemoryStore.session_auth_context"): "reads",
+    ("storage.py", "InMemoryStore.user_can_manage"): "reads",
+    ("storage.py", "InMemoryStore.user_is_member"): "reads",
+    ("storage_account_closure.py", "close_memory"): "reads",
+    ("storage_account_closure.py", "close_postgres"): "reads",
+    ("storage_account_closure.py", "close_spanner"): "reads",
+    ("storage_gcp.py", "SpannerStore.add_members"): "writes a role",
+    ("storage_gcp.py", "SpannerStore.create_wallet_user"): "writes the owner",
+    ("storage_gcp.py", "SpannerStore.create_workspace"): "writes the owner",
+    ("storage_gcp.py", "SpannerStore.ensure_user"): "writes the owner",
+    ("storage_gcp.py", "SpannerStore.transfer_workspace_ownership"): "writes the owner and an admin",
+    ("storage_gcp.py", "SpannerStore.remove_members"): "deletes rows",
+    ("storage_gcp.py", "SpannerStore.list_members"): "reads",
+    ("storage_gcp.py", "SpannerStore.list_workspaces_for_user"): "reads",
+    ("storage_gcp.py", "SpannerStore.session_auth_context"): "reads",
+    ("storage_gcp.py", "SpannerStore.user_can_manage"): "reads",
+    ("storage_gcp.py", "SpannerStore.user_is_member"): "reads",
+    ("storage_postgres.py", "PostgresStore.add_members"): "writes a role (through _add_member_tx)",
+    ("storage_postgres.py", "PostgresStore._add_member_tx"): "writes a role",
+    ("storage_postgres.py", "PostgresStore._create_workspace_tx"): "writes the owner",
+    ("storage_postgres.py", "PostgresStore.transfer_workspace_ownership"): "writes the owner and an admin",
+    ("storage_postgres.py", "PostgresStore.list_members"): "reads",
+    ("storage_postgres.py", "PostgresStore.session_auth_context"): "reads",
 }
+# The entity kind as a value, or quoted in SQL text.
+_MEMBER_KIND_SQL = re.compile(r"'member'")
 
 
-def _membership_role_writers(source: str, module: str) -> set[tuple[str, str]]:
-    """Where a module constructs a Member with a role, writes the member
-    entity kind, or (in a storage module) assigns a .role."""
+def _names_the_member_kind(value: object) -> bool:
+    return isinstance(value, str) and (value == "member" or bool(_MEMBER_KIND_SQL.search(value)))
+
+
+def _sets_a_role(target: ast.AST) -> bool:
+    if isinstance(target, ast.Attribute):
+        return target.attr == "role"
+    if isinstance(target, ast.Tuple | ast.List):
+        return any(_sets_a_role(element) for element in target.elts)
+    if isinstance(target, ast.Starred):
+        return _sets_a_role(target.value)
+    return False
+
+
+def _touches_a_membership_row(node: ast.AST, kind_names: set[str]) -> bool:
+    """The members collection (any use, aliases included), the member kind
+    (a literal anywhere, quoted SQL, or a module name bound to either), or a
+    role set on any object (an assignment in any target form, setattr, or a
+    dataclasses.replace with role)."""
+    if isinstance(node, ast.Attribute) and node.attr == "members":
+        return True
+    if isinstance(node, ast.Constant) and _names_the_member_kind(node.value):
+        return True
+    if isinstance(node, ast.Name) and node.id in kind_names:
+        return True
+    if isinstance(node, ast.Assign):
+        return any(_sets_a_role(target) for target in node.targets)
+    if isinstance(node, ast.AugAssign | ast.AnnAssign):
+        return _sets_a_role(node.target)
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        if name in {"setattr", "__setattr__"}:
+            return any(isinstance(arg, ast.Constant) and arg.value == "role" for arg in node.args)
+        if name == "replace":
+            return any(keyword.arg == "role" for keyword in node.keywords)
+    return False
+
+
+def _membership_row_access(source: str, module: str) -> set[tuple[str, str]]:
+    tree = ast.parse(source)
+    kind_names = {
+        target.id
+        for statement in tree.body
+        if isinstance(statement, ast.Assign | ast.AnnAssign)
+        and isinstance(statement.value, ast.Constant) and _names_the_member_kind(statement.value.value)
+        for target in (statement.targets if isinstance(statement, ast.Assign) else [statement.target])
+        if isinstance(target, ast.Name)
+    }
     found: set[tuple[str, str]] = set()
 
-    def visit(node: ast.AST, scope: list[str]) -> None:
+    def visit(node: ast.AST, scope: list[str], in_function: bool) -> None:
         for child in ast.iter_child_nodes(node):
-            if isinstance(child, ast.ClassDef):
-                visit(child, [*scope, child.name])
-                continue
-            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
-                visit(child, [*scope, child.name] if len(scope) < 2 else scope)
-                continue
-            writes = False
-            if isinstance(child, ast.Call):
-                func = child.func
-                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
-                # Member(**row) decodes a stored row; a role keyword or a third
-                # positional argument writes one.
-                writes = (name == "Member" and (
-                    any(k.arg == "role" for k in child.keywords) or len(child.args) >= 3
-                )) or ("write" in name and any(
-                    isinstance(a, ast.Constant) and a.value == "member" for a in child.args
-                ))
-            elif Path(module).name.startswith("storage") and isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
-                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
-                writes = any(isinstance(t, ast.Attribute) and t.attr == "role" for t in targets)
-            if writes:
-                found.add((module, ".".join(scope)))
-            visit(child, scope)
+            if isinstance(child, ast.ClassDef) and not in_function:
+                visit(child, [*scope, child.name], False)
+            elif isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef) and not in_function:
+                visit(child, [*scope, child.name], True)
+            else:
+                if in_function and _touches_a_membership_row(child, kind_names):
+                    found.add((module, ".".join(scope)))
+                visit(child, scope, in_function)
 
-    visit(ast.parse(source), [])
+    visit(tree, [], False)
     return found
 
 
-def _planted(body: str) -> str:
-    return "class S:\n    def m(self, t, w, u, r, row, key, m):\n" + "".join(
+def _planted(body: str, prelude: str = "") -> str:
+    return prelude + "class S:\n    def m(self, t, w, u, r, key, m, existing, conn, grant):\n" + "".join(
         f"        {line}\n" for line in body.splitlines()
     )
 
 
-@pytest.mark.parametrize(("module", "source", "writes"), [
-    ("storage_x.py", _planted("Member(workspace_id=w, user_id=u, role=r)"), True),
-    ("routes/x.py", _planted("Member(workspace_id=w, user_id=u, role=r)"), True),
-    ("storage_x.py", _planted("Member(w, u, r)"), True),
-    ("storage_x.py", _planted("Member(w, u)"), False),
-    ("storage_x.py", _planted("Member(**row)"), False),
-    ("storage_x.py", _planted('self._write_entity_tx(t, "member", key, m)'), True),
-    ("storage_x.py", _planted('self._write_entity_batch(t, "member", key, m)'), True),
-    ("storage_x.py", _planted('self._write_entity_tx(t, "user", key, m)'), False),
-    ("storage_x.py", _planted('self._read_entity_tx(t, "member", key, Member)'), False),
-    ("storage_x.py", _planted("m.role = r"), True),
-    ("storage_x.py", _planted("m.role: str = r"), True),
-    ("storage_x.py", _planted("m.role += r"), True),
-    ("storage_x.py", _planted("m.name = r"), False),
-    ("routes/x.py", _planted("m.role = r"), False),
-    ("storage_x.py", _planted("def txn(t):\n    Member(w, u, r)"), True),
+@pytest.mark.parametrize(("source", "touches"), [
+    (_planted('self.members[key] = dataclasses.replace(existing, role="member")'), True),
+    (_planted("self.members[key] = Member(w, u, r)"), True),
+    (_planted("self.members.update({key: m})"), True),
+    (_planted("self.members.setdefault(key, m)"), True),
+    (_planted("del self.members[key]"), True),
+    (_planted("rows = self.members\nrows[key] = m"), True),
+    (_planted("found = self.members.get(key)\nfound.role, found.user_id = r, u"), True),
+    (_planted('setattr(self.members[key], "role", r)'), True),
+    (_planted('self._write_entity_tx(t, kind="member", entity_id=key, value=m)'), True),
+    (_planted('self._insert_entity_once_tx(conn, "member", key, m)'), True),
+    (_planted('t.insert_or_update(table="tr_entities", columns=COLUMNS, values=[("member", key, m)])'), True),
+    (_planted("self._write_entity_tx(t, KIND, key, m)", prelude='KIND = "member"\n'), True),
+    (_planted("conn.execute(\"UPDATE tr_entities SET body = %s WHERE kind = 'member' AND id = %s\", (m, key))"), True),
+    (_planted("def txn(t):\n    self._write_entity_tx(t, 'member', key, m)"), True),
+    (_planted("existing.role = r"), True),
+    (_planted("existing.role: str = r"), True),
+    (_planted("existing.role += r"), True),
+    (_planted("*rest, existing.role = [u, r]"), True),
+    (_planted('existing.__setattr__("role", r)'), True),
+    (_planted("updated = replace(existing, role=r)"), True),
+    (_planted("self.users[key] = m"), False),
+    (_planted('self._write_entity_tx(t, "user", key, m)'), False),
+    (_planted('self._write_entity_tx(t, KIND, key, m)', prelude='KIND = "user"\n'), False),
+    (_planted("grant.name = r"), False),
+    (_planted('setattr(grant, "name", r)'), False),
+    (_planted("updated = replace(existing, name=r)"), False),
+    (_planted('text = "the members page"'), False),
 ])
-def test_the_inventory_sees_each_way_a_store_writes_a_role(module: str, source: str, writes: bool) -> None:
-    """Each form the inventory below reads, planted alone in a method: a
-    nested function counts as its method."""
-    assert _membership_role_writers(source, module) == ({(module, "S.m")} if writes else set())
+def test_the_inventory_sees_each_way_a_store_reaches_a_membership_row(source: str, touches: bool) -> None:
+    """Each form the inventory below reads, planted alone in a method of a
+    store module (a nested function counts as its method), with forms that
+    must not count."""
+    assert _membership_row_access(source, "storage_x.py") == ({("storage_x.py", "S.m")} if touches else set())
 
 
-def test_the_store_methods_that_write_a_membership_role_are_the_known_ones() -> None:
+def test_the_store_methods_that_write_membership_rows_are_the_known_ones() -> None:
     """An owner's or admin's chat keys carry no python_admission_only, so
     under soft caps the edge may answer requests on them and write nothing
     to their rows until they settle. Were the user made a member, the
     member's first reissue would read none of those still in flight. The
     stores enforce that no add makes a manager a member: add_members keeps
-    an owner's or admin's row as it is
-    (tests/conformance/test_key_management.py
-    ::test_add_members_never_rewrites_an_owner_or_admin, on every backend).
-    The other writers write only manager roles. A new writer must keep that
-    rule (or retire the user's chat keys first) and then join this list."""
+    an owner's or admin's row as it is, even against a concurrent add
+    (tests/conformance/test_key_management.py, on every backend), and
+    remove_members freezes the removed user's chat keys, so a user added
+    back as a member has none live. Every store function that touches a
+    membership row is listed in MEMBERSHIP_ROW_ACCESS; a new one must keep
+    those rules (or freeze the user's chat keys first) and then join it."""
     found: set[tuple[str, str]] = set()
-    for path in sorted(SRC.rglob("*.py")):
-        found |= _membership_role_writers(path.read_text(), str(path.relative_to(SRC)))
-    assert found == MEMBERSHIP_ROLE_WRITERS
+    for path in sorted(SRC.glob("storage*.py")):
+        found |= _membership_row_access(path.read_text(), path.name)
+    assert found == set(MEMBERSHIP_ROW_ACCESS)
 
 
 def test_adding_an_owner_or_admin_as_a_member_keeps_their_keys_unmarked(no_issuance_cap: None) -> None:
@@ -756,6 +832,129 @@ def test_adding_an_owner_or_admin_as_a_member_keeps_their_keys_unmarked(no_issua
     key = STORE.get_key_by_hash(newcomer.post(ISSUE_PATH).json()["data"]["key_hash"])
     assert key.python_admission_only is True
 
+
+
+def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client: TestClient) -> None:
+    """API key auth reads no membership, so before remove_members froze them
+    a removed admin's chat key was still admitted, and the user added back as
+    a member kept an unmarked key the edge may answer. remove_members freezes
+    the user's indexed chat keys: the gateway refuses the old key, and the
+    member's own key, which carries python_admission_only, is their only
+    live one."""
+    owner, _, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-removed@example.com", role="admin")
+    key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
+    key = STORE.get_key_by_hash(key_hash)
+    assert key.python_admission_only is False and key.disabled is False
+    STORE.remove_members(workspace_id, [admin_id])
+    refused = client.post("/v1/internal/gateway/authorize", json={
+        "api_key_hash": key_hash, "model": OVERRUN_MODEL, "estimated_input_tokens": 100,
+        "max_tokens": 16, "idempotency_key": "chat-removed-admin",
+    })
+    assert refused.status_code == 401, refused.text
+    frozen = STORE.get_key_by_hash(key_hash)
+    assert frozen.disabled is True and frozen.limit_microdollars == 0
+    back, _ = _member_client(owner, workspace_id, "chat-removed@example.com")
+    issued = STORE.get_key_by_hash(back.post(ISSUE_PATH).json()["data"]["key_hash"])
+    assert issued.python_admission_only is True
+    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [issued.hash]
+
+
+@pytest.mark.parametrize("role", ["member", "admin"])
+def test_spanner_add_members_writes_each_row_once(monkeypatch: pytest.MonkeyPatch, role: str) -> None:
+    """Spanner reads none of a transaction's own mutations, so an add naming
+    one user twice must read and write that user's row once, not queue a
+    second mutation from a read that missed the first. (The fake's reads do
+    see the transaction's own mutations, so as an admin the second read
+    there finds a manager and writes nothing; as a member it writes again.)"""
+    from tests.fakes.spanner import make_fake_store
+
+    store, _database = make_fake_store()
+    owner = store.ensure_user("spanner-owner@example.com")
+    workspace = store.create_workspace(owner.id, "spanner-once", trial_credit_microdollars=0)
+    writes: list[str] = []
+    write = store._write_entity_tx
+
+    def counting(transaction: Any, kind: str, entity_id: str, value: Any) -> None:
+        # ensure_user writes a new user's own workspace's owner row too.
+        if kind == "member" and entity_id.startswith(f"{workspace.id}#"):
+            writes.append(entity_id)
+        write(transaction, kind, entity_id, value)
+
+    monkeypatch.setattr(store, "_write_entity_tx", counting)
+    emails = ["spanner-twice@example.com", "spanner-twice@example.com", "spanner-other@example.com"]
+    rows = store.add_members(workspace.id, emails, role=role)
+    assert [row.role for row in rows] == [role] * 3
+    assert rows[0].user_id == rows[1].user_id != rows[2].user_id
+    assert sorted(writes) == sorted({f"{workspace.id}#{row.user_id}" for row in rows})
+
+
+def test_postgres_add_members_keeps_a_manager_committed_after_its_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Postgres's FOR UPDATE locks no absent row under READ COMMITTED, so a
+    manager row another transaction commits between the add's read and its
+    write is invisible to the read. The add inserts only while the row is
+    absent and otherwise reads it again, so it keeps the admin. Run on the
+    store's own SQL over the SQLite harness, with the other commit placed
+    between the read and the write; the conformance suite runs the same race
+    on a real Postgres."""
+    from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    owner = store.ensure_user("pg-owner@example.com")
+    workspace = store.create_workspace(owner.id, "pg-raced", trial_credit_microdollars=0)
+    user = store.ensure_user("pg-raced@example.com")
+    read = store._read_entity_tx
+    raced: list[str] = []
+
+    def read_then_race(connection: Any, kind: str, entity_id: str, cls: Any, **options: Any) -> Any:
+        found = read(connection, kind, entity_id, cls, **options)
+        if kind == "member" and found is None and not raced:
+            raced.append(entity_id)
+            connection.execute(
+                "INSERT INTO tr_entities (kind, id, body, updated_at) VALUES (%s, %s, %s, CURRENT_TIMESTAMP)",
+                ("member", entity_id, json_body(Member(workspace.id, user.id, "admin"))),
+            )
+        return found
+
+    monkeypatch.setattr(store, "_read_entity_tx", read_then_race)
+    [kept] = store.add_members(workspace.id, ["pg-raced@example.com"])
+    assert raced == [f"{workspace.id}#{user.id}"]
+    assert kept.role == "admin"
+    assert {row.user_id: row.role for row in store.list_members(workspace.id)}[user.id] == "admin"
+    conn._raw.close()
+
+
+def test_postgres_add_members_keeps_managers_and_writes_each_row_once() -> None:
+    """The store's own SQL over the SQLite harness: a manager's row is kept
+    whatever role the add asks for, a member is promoted, a new user is
+    inserted, and emails naming one user share one row, written once."""
+    from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    owner = store.ensure_user("pg-keep-owner@example.com")
+    workspace = store.create_workspace(owner.id, "pg-keep", trial_credit_microdollars=0)
+    [admin] = store.add_members(workspace.id, ["pg-admin@example.com"], role="admin")
+    [member] = store.add_members(workspace.id, ["pg-member@example.com"])
+    kept = store.add_members(workspace.id, ["pg-keep-owner@example.com", "pg-admin@example.com"])
+    assert [(row.user_id, row.role) for row in kept] == [(owner.id, "owner"), (admin.user_id, "admin")]
+    before = len(conn.statements)
+    rows = store.add_members(
+        workspace.id, ["pg-member@example.com", "pg-new@example.com", "pg-member@example.com"], role="admin",
+    )
+    assert [row.role for row in rows] == ["admin"] * 3
+    assert rows[0].user_id == rows[2].user_id == member.user_id != rows[1].user_id
+    # ensure_user writes a new user's own workspace's owner row too.
+    member_writes = [
+        params[1] for sql, params in conn.statements[before:]
+        if sql.startswith("INSERT INTO tr_entities") and params[0] == "member"
+        and params[1].startswith(f"{workspace.id}#")
+    ]
+    assert sorted(member_writes) == sorted({f"{workspace.id}#{row.user_id}" for row in rows})
+    roles = {row.user_id: row.role for row in store.list_members(workspace.id)}
+    assert roles == {owner.id: "owner", admin.user_id: "admin", member.user_id: "admin", rows[1].user_id: "admin"}
+    conn._raw.close()
 
 def test_member_switching_between_two_devices_fits_the_daily_cap(one_utc_day: None) -> None:
     """Each switch re-issues and freezes the other device's key. Thirty

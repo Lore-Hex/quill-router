@@ -38,10 +38,15 @@ The rule, by role in the selected workspace:
     A member's key issued before member keys carried python_admission_only
     expires 24 hours after issue. An owner's or admin's chat key does not
     carry it; were its user made a member, the edge could have answered
-    requests on it that the member's next reissue does not see. No route
-    makes an owner or admin a member (a transfer of ownership leaves the old
-    owner an admin); test_no_production_path_makes_an_owner_or_admin_a_member
-    pins it.
+    requests on it that the member's next reissue does not see. So no store
+    makes an owner or admin a member: add_members keeps a manager's row
+    (storage_models.MANAGER_ROLES; tests/conformance/test_key_management.py
+    ::test_add_members_never_rewrites_an_owner_or_admin), a transfer of
+    ownership leaves the old owner an admin, and remove_members freezes the
+    removed user's chat keys, so one added back as a member has none live
+    (storage_key_usage.freeze_chat_browser_keys). The store methods that write
+    a membership row are listed in tests/test_internal_chat_browser_key.py
+    ::test_the_store_methods_that_write_membership_rows_are_the_known_ones.
 
 Every chat key is indexed under its user and workspace, so issuance reads
 only that user's chat keys, never the rest of the workspace. For everyone,
@@ -79,6 +84,7 @@ from trusted_router.request_limits import fingerprint_subject, rate_limit_header
 from trusted_router.routes.console._shared import ConsoleDep
 from trusted_router.routes.console.social_rewards import _same_origin
 from trusted_router.storage import STORE, ApiKey
+from trusted_router.storage_key_usage import chat_browser_key_consumed, chat_browser_key_freeze
 from trusted_router.storage_models import ApiKeyUsageSnapshot
 
 log = logging.getLogger(__name__)
@@ -343,8 +349,7 @@ def _issue_member_key(
 
 def _consumed(snapshot: ApiKeyUsageSnapshot) -> int:
     """What the key's lifetime limit is measured against."""
-    byok = snapshot.byok_usage_microdollars if snapshot.api_key.include_byok_in_limit else 0
-    return snapshot.usage_microdollars + byok + snapshot.reserved_microdollars
+    return chat_browser_key_consumed(snapshot)
 
 
 def _spent_since(snapshots: list[ApiKeyUsageSnapshot], window_start: dt.datetime) -> int:
@@ -398,10 +403,7 @@ def _can_take_holds(snapshot: ApiKeyUsageSnapshot, now: dt.datetime) -> bool:
 def _freeze(snapshot: ApiKeyUsageSnapshot) -> None:
     # A conditional lower: two requests freezing the same key from reads
     # taken at different moments leave the lower cut in place.
-    STORE.update_key(
-        snapshot.api_key.hash,
-        {"disabled": True, "limit_microdollars_at_most": _consumed(snapshot)},
-    )
+    STORE.update_key(snapshot.api_key.hash, chat_browser_key_freeze(snapshot))
 
 
 def _forget_finished(

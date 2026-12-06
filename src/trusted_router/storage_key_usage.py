@@ -134,6 +134,33 @@ def is_users_chat_browser_key(api_key: ApiKey, workspace_id: str, user_id: str) 
     return api_key.workspace_id == workspace_id and api_key.creator_user_id == user_id
 
 
+def chat_browser_key_consumed(snapshot: ApiKeyUsageSnapshot) -> int:
+    """What a chat key's lifetime limit is measured against."""
+    byok = snapshot.byok_usage_microdollars if snapshot.api_key.include_byok_in_limit else 0
+    return snapshot.usage_microdollars + byok + snapshot.reserved_microdollars
+
+
+def chat_browser_key_freeze(snapshot: ApiKeyUsageSnapshot) -> dict[str, Any]:
+    """The update that freezes a chat key: disabled, and its lifetime limit
+    lowered (never raised) to what it has used and holds. Disabling alone is a
+    metadata write that a request which already read the key can outrun; the
+    lower refuses its hold."""
+    return {"disabled": True, "limit_microdollars_at_most": chat_browser_key_consumed(snapshot)}
+
+
+def freeze_chat_browser_keys(store: Any, workspace_id: str, user_id: str) -> None:
+    """Freeze every indexed chat key of the user's in the workspace that can
+    still take a hold. API key auth reads no membership, so a removed user's
+    keys would otherwise stay usable, and an owner's or admin's (which do not
+    carry python_admission_only) would stay live were the user added back as
+    a member."""
+    for snapshot in store.list_chat_browser_keys(workspace_id, user_id):
+        key = snapshot.api_key
+        consumed = chat_browser_key_consumed(snapshot)
+        if not key.disabled or key.limit_microdollars is None or key.limit_microdollars > consumed:
+            store.update_key(key.hash, chat_browser_key_freeze(snapshot))
+
+
 def api_key_usage_from_typed(
     api_key: ApiKey,
     typed: dict[str, Any] | None,
