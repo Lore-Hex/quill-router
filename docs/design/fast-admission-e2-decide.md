@@ -76,8 +76,11 @@ The flow, per request, in this order:
    would otherwise drop its workspace's other keys and credit entry on every
    retry. Which eviction an answer calls for is read once, from the answer
    as Python sent it, and the decide path and the decide shadow (which
-   share the cache) both evict by that one reading. No per-key publisher
-   and no new signing key.
+   share the cache) both evict by that one reading. Nothing is read ahead:
+   the answer passes to the enclave as it comes, and the eviction comes
+   when its body ends (with a declared length, in the read that brings its
+   last bytes, before they are passed on); a body declaring more than 4 KiB
+   is not read at all. No per-key publisher and no new signing key.
    **Read-through (2026-11, `-edge-decide-cache-wait`, off by default).**
    An entry unused for a minute is not refreshed and is stale 15 s later,
    so a key whose requests reach a node more than about 75 s apart finds

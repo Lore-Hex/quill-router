@@ -1,7 +1,6 @@
 package edge
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -996,7 +995,7 @@ func codeName(c codes.Code) string {
 }
 
 // evictScope is what Python's answer to a forwarded request says the
-// cache holds stale (evictionOf): nothing, the key alone, or the key and
+// cache holds stale (answerScope): nothing, the key alone, or the key and
 // its workspace.
 type evictScope uint8
 
@@ -1006,41 +1005,152 @@ const (
 	evictAll
 )
 
-// evictionOf is what Python's answer says the cache holds stale: a 401 or a
-// 403 the key and its workspace, by the status alone; a 402 the key alone
+// maxRefusalHead bounds what an answerScope keeps of an answer's body: a
+// body longer than this is not read.
+const maxRefusalHead = 4 << 10
+
+// answerScope is what Python's answer says the cache holds stale: a 401 or
+// a 403 the key and its workspace, by the status alone; a 402 the key alone
 // when it is Python's refusal for the key's own lifetime limit
 // (capRefusal), and the key and its workspace for any other (a credit
-// refusal, or one whose type is not read); a 503 the key and its workspace
+// refusal, or one whose body is not read); a 503 the key and its workspace
 // when it is Python's pause, nothing otherwise; any other status nothing.
 // The cap check reads the key's rows strongly on every request, so the cap
 // refusal says nothing stale of the workspace, and a capped key retrying at
 // its cap would otherwise drop its workspace's other keys and credit entry
-// on every retry.
+// on every retry. A body is read only unencoded and of at most
+// maxRefusalHead bytes, whole: one longer, one declaring more, an encoded
+// one, or one that failed or was closed before its end is not read.
 //
-// It is read once per answer, from the answer as Python sent it, before
-// either copy of it is taken, and both the decide path (decider.evict) and
-// the decide shadow (fullShadow.evict) evict by it: they share one cache,
-// so neither may read the same answer differently from the other (by what
-// the shadow's copy held, its encoding, or its length).
-func evictionOf(resp *http.Response) evictScope {
+// It is read once per answer, from the answer as Python sent it, and both
+// the decide path (decider.evict) and the decide shadow (fullShadow.evict)
+// evict by it: they share one cache, so neither may read the same answer
+// differently from the other (by what the shadow's copy held, its encoding,
+// or its length). Nothing is read ahead: the body passes to the enclave
+// unchanged as it comes (scopeReader), its bytes, its end and its failures
+// alike, and the scope is known when it ends (with a declared length, in
+// the read that brings its last bytes, before they are passed on), fails,
+// or is closed.
+type answerScope struct {
+	mu     sync.Mutex
+	status int
+	length int64 // the declared length, -1 when none
+	seen   int64
+	head   []byte
+	over   bool
+	done   bool
+	scope  evictScope
+	onDone func(evictScope)
+}
+
+// readAnswerScope starts reading what resp says the cache holds stale
+// (answerScope). A status that says it alone, and a 402 or 503 whose body
+// is not to be read (encoded, or declaring more than maxRefusalHead bytes),
+// is known at once and resp.Body is left as it is; otherwise resp.Body is
+// watched as it passes. onDone, when not nil, is called once with the
+// scope once it is known, on the goroutine that reads or closes the body.
+func readAnswerScope(resp *http.Response, onDone func(evictScope)) *answerScope {
+	s := &answerScope{status: resp.StatusCode, length: resp.ContentLength, onDone: onDone}
 	switch resp.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
-		return evictAll
-	case http.StatusPaymentRequired:
-		if refusal, read := refusalHead(resp); read && refusal.kind == capRefusal {
-			return evictKey
+	case http.StatusPaymentRequired, http.StatusServiceUnavailable:
+		if resp.Body == nil || resp.Body == http.NoBody || resp.Header.Get("Content-Encoding") != "" ||
+			resp.ContentLength > maxRefusalHead {
+			s.end(false)
+			return s
 		}
-		return evictAll
+		resp.Body = &scopeReader{rc: resp.Body, s: s}
+	default:
+		s.end(false)
+	}
+	return s
+}
+
+// result is the scope; evictNone until it is known, which it is once the
+// body the proxy passed on has ended or been closed.
+func (s *answerScope) result() evictScope {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.scope
+}
+
+// saw takes what one read of the body gave: n of its bytes, and err.
+func (s *answerScope) saw(b []byte, err error) {
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.seen += int64(len(b))
+	switch {
+	case s.over:
+	case len(s.head)+len(b) > maxRefusalHead:
+		s.over, s.head = true, nil
+	default:
+		s.head = append(s.head, b...)
+	}
+	whole := err == io.EOF || (err == nil && s.length >= 0 && s.seen == s.length)
+	s.mu.Unlock()
+	switch {
+	case whole:
+		s.end(true)
+	case err != nil:
+		s.end(false)
+	}
+}
+
+// end makes the scope known, from the body read whole or not, and calls
+// onDone; only its first call counts.
+func (s *answerScope) end(whole bool) {
+	s.mu.Lock()
+	if s.done {
+		s.mu.Unlock()
+		return
+	}
+	s.done = true
+	read := whole && !s.over && (s.length < 0 || s.seen == s.length)
+	switch s.status {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		s.scope = evictAll
+	case http.StatusPaymentRequired:
+		s.scope = evictAll
+		if read && errorOf(pyAnswer{status: s.status, body: s.head}).kind == capRefusal {
+			s.scope = evictKey
+		}
 	case http.StatusServiceUnavailable:
-		if refusal, read := refusalHead(resp); read && refusal.message == pauseMessage {
-			return evictAll
+		if read && errorOf(pyAnswer{status: s.status, body: s.head}).message == pauseMessage {
+			s.scope = evictAll
 		}
 	}
-	return evictNone
+	s.head = nil
+	scope, onDone := s.scope, s.onDone
+	s.mu.Unlock()
+	if onDone != nil {
+		onDone(scope)
+	}
+}
+
+// scopeReader passes an answer's body on unchanged, each read as it comes,
+// showing it to its answerScope; closed before its end, the body is not
+// read.
+type scopeReader struct {
+	rc io.ReadCloser
+	s  *answerScope
+}
+
+func (r *scopeReader) Read(p []byte) (int, error) {
+	n, err := r.rc.Read(p)
+	r.s.saw(p[:n], err)
+	return n, err
+}
+
+func (r *scopeReader) Close() error {
+	err := r.rc.Close()
+	r.s.end(false)
+	return err
 }
 
 // evict drops what the cache holds of a request the decide path passed, as
-// Python's answer to it says (evictionOf): the lookup hash the request
+// Python's answer to it says (answerScope): the lookup hash the request
 // named, alone (EvictKey) or with its workspace.
 func (dp *decider) evict(scope evictScope, p decidePassed) {
 	if scope == evictNone {
@@ -1060,47 +1170,6 @@ func (dp *decider) evict(scope evictScope, p decidePassed) {
 		dp.cfg.Cache.EvictWorkspace(p.workspace)
 	}
 }
-
-// maxRefusalHead bounds what refusalHead reads of an answer's body: a body
-// longer than this is not read.
-const maxRefusalHead = 4 << 10
-
-// refusalHead is the refusal an error answer names (errorOf), from a body
-// of at most maxRefusalHead bytes. read is false for a body it did not
-// read: none, an encoded one, a longer one, or a read that failed. What it
-// read is given back to the body the proxy passes on, and so is how the
-// body ended: a body that ended within the bound is passed as the bytes
-// read, and a read that failed fails again after them, whatever the body
-// would answer to a second read, so a body cut short is never passed on as
-// a whole one.
-func refusalHead(resp *http.Response) (refusal refusalOf, read bool) {
-	if resp.Body == nil || resp.Header.Get("Content-Encoding") != "" {
-		return refusalOf{}, false
-	}
-	head, err := io.ReadAll(io.LimitReader(resp.Body, maxRefusalHead+1))
-	var rest io.Reader
-	switch {
-	case err != nil:
-		rest = io.MultiReader(bytes.NewReader(head), failedRead{err})
-	case len(head) > maxRefusalHead:
-		rest = io.MultiReader(bytes.NewReader(head), resp.Body)
-	default:
-		rest = bytes.NewReader(head)
-	}
-	resp.Body = struct {
-		io.Reader
-		io.Closer
-	}{rest, resp.Body}
-	if err != nil || len(head) > maxRefusalHead {
-		return refusalOf{}, false
-	}
-	return errorOf(pyAnswer{status: resp.StatusCode, body: head}), true
-}
-
-// failedRead is a read that failed, given back: every Read is its error.
-type failedRead struct{ err error }
-
-func (f failedRead) Read([]byte) (int, error) { return 0, f.err }
 
 // DecideCounts are the decide path's counts since the edge started: the
 // requests it answered (of which read back, the 200 after a read-back), the

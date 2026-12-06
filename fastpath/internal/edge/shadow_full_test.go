@@ -1576,7 +1576,7 @@ func TestAnUnreadRefusalIsStillARefusal(t *testing.T) {
 	// 403 by its status alone, a body past every bound or not.
 	past := &http.Response{StatusCode: 403, Header: http.Header{},
 		Body: io.NopCloser(strings.NewReader(strings.Repeat("x", maxShadowResponse+1)))}
-	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: evictionOf(past)}, c.body())
+	h.edge.full.evict(d, pyAnswer{status: 403, why: "bound", evict: readAnswerScope(past, nil).result()}, c.body())
 	h.cache.mu.Lock()
 	defer h.cache.mu.Unlock()
 	if len(h.cache.evicted) != 1 || len(h.cache.workspaces) != 1 {

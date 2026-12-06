@@ -348,28 +348,16 @@ func New(cfg Config) (*Edge, error) {
 		// cannot reach: it is given back under the authority the caller used.
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.Request != nil {
-				p, passed := resp.Request.Context().Value(decidePassedKey{}).(decidePassed)
-				if passed {
+				if p, ok := resp.Request.Context().Value(decidePassedKey{}).(decidePassed); ok {
 					e.decider.answeredUpstream(p)
 				}
-				// What the answer says the cache holds stale is read once,
-				// from the answer as it came and before any copy of it is
-				// taken, for the decide path and the decide shadow alike:
-				// they evict from one cache (evictionOf).
-				job, followed := resp.Request.Context().Value(fullKey{}).(*fullJob)
-				scope := evictNone
-				if passed || followed {
-					scope = evictionOf(resp)
-				}
-				if passed {
-					e.decider.evict(scope, p)
-				}
+				scope, job := e.evictionFor(resp)
 				// The comparator reads a copy of the bytes as they pass;
 				// the status, the headers and the bytes are Python's.
 				if call, ok := resp.Request.Context().Value(shadowKey{}).(*shadowCall); ok {
 					e.shadow.tapResponse(resp, call)
 				}
-				if followed {
+				if job != nil {
 					e.full.tapFull(resp, job, scope)
 				}
 			}
@@ -528,6 +516,31 @@ func (e *Edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	out = e.beginFull(out, at, body, seen)
 	e.forward(w, out, pass)
+}
+
+// evictionFor starts reading what Python's answer says the cache holds
+// stale (readAnswerScope), once, for the decide path when it passed the
+// request and for the decide shadow when it follows it (job, nil when it
+// does not; a job the shadow has given up on is not followed): the decide
+// path evicts when the scope is known, and the shadow's job is handed it
+// with the answer. The body passes on as it comes; nil when neither reads.
+func (e *Edge) evictionFor(resp *http.Response) (*answerScope, *fullJob) {
+	ctx := resp.Request.Context()
+	p, passed := ctx.Value(decidePassedKey{}).(decidePassed)
+	job, followed := ctx.Value(fullKey{}).(*fullJob)
+	followed = followed && !job.isAbandoned()
+	if !passed && !followed {
+		return nil, nil
+	}
+	var onDone func(evictScope)
+	if passed {
+		onDone = func(s evictScope) { e.decider.evict(s, p) }
+	}
+	scope := readAnswerScope(resp, onDone)
+	if !followed {
+		job = nil
+	}
+	return scope, job
 }
 
 // endAtLength is a request body of a declared length that ends there for
