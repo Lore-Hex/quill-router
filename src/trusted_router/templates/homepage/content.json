@@ -54,7 +54,7 @@
   "hero": {
     "headline": "Encrypt all your",
     "headline_emphasis": "AI chats",
-    "subtitle": "Browse the model catalog. Run inference through one OpenAI-compatible API.",
+    "subtitle": "Browse {breadth} with one OpenAI-compatible API. Choose an end-to-end encrypted route to run confidentially.",
     "four_words": [
       {
         "word": "Secure",

@@ -152,6 +152,7 @@ def homepage_context(api_base_url: str) -> dict[str, Any]:
     )
     return {
         "homepage_version": homepage_assets_version(),
+        "homepage_description": content["hero"]["subtitle"].format(breadth=public_catalog_claim()),
         "homepage_pricing": _pricing_comparison(public_ids),
         "homepage_catalog": {
             "total": len(public_ids),

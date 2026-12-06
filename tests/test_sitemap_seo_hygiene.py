@@ -127,7 +127,8 @@ def test_every_sitemap_page_has_clean_search_metadata(test_settings: Settings) -
             # The homepage deliberately shares the approved, shorter hero copy.
             # Require that exact copy rather than padding it to the generated-page minimum.
             expected_description = (
-                f"Browse {public_catalog_claim()}. Run inference through one OpenAI-compatible API."
+                f"Browse {public_catalog_claim()} with one OpenAI-compatible API. "
+                "Choose an end-to-end encrypted route to run confidentially."
             )
             if parser.description != expected_description:
                 issues.append(f"{path}: description does not match the approved hero copy")

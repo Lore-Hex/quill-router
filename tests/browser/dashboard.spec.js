@@ -6,7 +6,7 @@ test("homepage opens sign-in modal and handles missing MetaMask", async ({ page 
   await expect(page.getByRole("heading", { level: 1 })).toHaveText("Encrypt all your AI chats");
   await expect(page.locator("#top .hero-promises li")).toHaveCount(4);
   await expect(page.locator("#top .hero .sub")).toHaveText(
-    /^Browse \d+00\+ (models|model and routing IDs)\. Run inference through one OpenAI-compatible API\.$/,
+    /^Browse \d+00\+ (models|model and routing IDs) with one OpenAI-compatible API\. Choose an end-to-end encrypted route to run confidentially\.$/,
   );
   await expect(page.locator("#top .hero .button-primary")).toHaveText("Start building");
   await expect(page.locator("#top .cta-note")).toContainText("No card required");
