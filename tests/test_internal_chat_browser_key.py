@@ -594,6 +594,7 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
     owner, _, workspace_id = _console_client()
     member, member_id = _member_client(owner, workspace_id)
     first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
+    assert _spend(first, DOLLAR) == DOLLAR  # spent and settled before the reissue
     authorized = client.post("/v1/internal/gateway/authorize", json={
         "api_key_hash": first, "model": OVERRUN_MODEL, "estimated_input_tokens": PROMPT_ESTIMATE,
         "max_tokens": OUTPUT_BUDGET, "idempotency_key": "chat-member-overrun",
@@ -607,8 +608,8 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
     assert second.status_code == 200, second.text
     second_key = second.json()["data"]
     frozen = STORE.get_key_by_hash(first)
-    assert frozen.disabled is True and frozen.limit_microdollars == estimate
-    assert second_key["limit_microdollars"] == ALLOWANCE - estimate
+    assert frozen.disabled is True and frozen.limit_microdollars == DOLLAR + estimate
+    assert second_key["limit_microdollars"] == ALLOWANCE - DOLLAR - estimate
 
     settled = client.post("/v1/internal/gateway/settle", json={
         "authorization_id": authorized.json()["data"]["authorization_id"],
@@ -620,9 +621,10 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
     overrun = charged - estimate
     assert overrun > 0
     [old] = [s for s in STORE.list_api_keys_with_usage(workspace_id) if s.api_key.hash == first]
-    assert old.usage_microdollars == charged > frozen.limit_microdollars and old.reserved_microdollars == 0
+    assert old.usage_microdollars == DOLLAR + charged > frozen.limit_microdollars
+    assert old.reserved_microdollars == 0
 
-    assert _spend(second_key["key_hash"], second_key["limit_microdollars"]) == ALLOWANCE - estimate
+    assert _spend(second_key["key_hash"], second_key["limit_microdollars"]) == ALLOWANCE - DOLLAR - estimate
     assert _spend(second_key["key_hash"], 1) == 0
     total = sum(
         s.usage_microdollars + s.byok_usage_microdollars + s.reserved_microdollars

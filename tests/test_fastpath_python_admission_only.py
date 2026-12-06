@@ -115,7 +115,9 @@ def test_a_settle_above_the_estimate_books_the_same_as_on_a_strict_key(kind: dic
     by a request's overrun exactly as a strict key does, and the next
     request on either is refused. The prompt delivered here is four times
     its estimate, as tools or a tokenizer that counts more than four
-    characters a token can make it."""
+    characters a token can make it. A small request settles first, so the
+    key's spend windows start and the overrun's settle takes the release's
+    current-window form; the first settle took the form that starts them."""
     store, db = make_fake_store()
     workspace = store.create_workspace("owner", "chat", trial_credit_microdollars=5_000_000)
     _, key = store.create_api_key(
@@ -132,22 +134,31 @@ def test_a_settle_above_the_estimate_books_the_same_as_on_a_strict_key(kind: dic
         mine = [row for (key_hash, _shard), row in db.typed["tr_key_limit"].items() if key_hash == key.hash]
         return sum(row["usage"] for row in mine), sum(row["reserved"] for row in mine)
 
+    def settle(authorization_id: str, request_id: str, input_tokens: int, output_tokens: int) -> int:
+        settled = client.post("/v1/internal/gateway/settle", json={
+            "authorization_id": authorization_id, "actual_input_tokens": input_tokens,
+            "actual_output_tokens": output_tokens, "request_id": request_id, "elapsed_seconds": 1.0,
+        })
+        assert settled.status_code == 200, settled.text
+        return int(settled.json()["data"]["cost_microdollars"])
+
+    small = client.post("/v1/internal/gateway/authorize", json={
+        **request, "estimated_input_tokens": 10, "max_tokens": 10, "idempotency_key": "small",
+    })
+    assert small.status_code == 200, small.text
+    first = settle(small.json()["data"]["authorization_id"], "small", 10, 10)
+    assert 0 < first and rows() == (first, 0)
+
     authorized = client.post("/v1/internal/gateway/authorize", json={**request, "idempotency_key": "overrun"})
     assert authorized.status_code == 200, authorized.text
     estimate = authorized.json()["data"]["estimated_cost_microdollars"]
-    assert 0 < estimate < OVERRUN_LIMIT and rows() == (0, estimate)
-    settled = client.post("/v1/internal/gateway/settle", json={
-        "authorization_id": authorized.json()["data"]["authorization_id"],
-        "actual_input_tokens": 4 * 20_000, "actual_output_tokens": 1_024,
-        "request_id": "overrun", "elapsed_seconds": 1.0,
-    })
-    assert settled.status_code == 200, settled.text
-    charged = settled.json()["data"]["cost_microdollars"]
-    assert charged > OVERRUN_LIMIT > estimate
-    assert rows() == (charged, 0)
+    assert 0 < first + estimate < OVERRUN_LIMIT and rows() == (first, estimate)
+    charged = settle(authorized.json()["data"]["authorization_id"], "overrun", 4 * 20_000, 1_024)
+    assert first + charged > OVERRUN_LIMIT > first + estimate
+    assert rows() == (first + charged, 0)
     refused = client.post("/v1/internal/gateway/authorize", json={**request, "idempotency_key": "after"})
     assert refused.status_code == 402, refused.text
-    assert rows() == (charged, 0)
+    assert rows() == (first + charged, 0)
 
 
 @pytest.mark.parametrize(
