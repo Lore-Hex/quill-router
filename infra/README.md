@@ -37,7 +37,7 @@ permissions in `scripts/deploy/gateway_reliability_iam.sh`).
 attestation quota (CreateChallenge and VerifyConfidentialSpace) in each
 gateway region. Its first apply needs the Cloud Quotas API enabled and
 `roles/cloudquotas.admin` for the deploy identity, both granted by an owner
-(the file says how), and Google decides how much of each request to grant.
+(the file says how), and Google decides how much of each request to approve.
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`

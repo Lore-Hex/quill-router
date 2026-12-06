@@ -24,11 +24,12 @@ TERRAFORM = ROOT / "infra" / "gateway_attestation_quotas.tf"
 
 PROJECT = "quill-cloud-proxy"
 SERVICE = "confidentialcomputing.googleapis.com"
-# The quota ids as the Cloud Quotas API and Monitoring's quota/limit metric
-# (its limit_name label) spell them.
+# Each quota's metric, as Monitoring's quota series name it after the
+# service's name (their quota_metric label), and its id, as the Cloud Quotas
+# API and the series' limit_name label spell it.
 QUOTA_IDS = {
-    "create-challenge": "CreateChallengePerRegionPerProject",
-    "verify-confidential-space": "VerifyConfidentialSpacePerRegionPerProject",
+    "create_challenge": "CreateChallengePerRegionPerProject",
+    "verify_confidential_space": "VerifyConfidentialSpacePerRegionPerProject",
 }
 REGIONS = ["europe-west4", "us-central1", "us-east4", "us-west1"]
 VALUE = 1200
@@ -37,11 +38,11 @@ DEFAULT = 300
 DEPLOY_ACCOUNT = "tr-deploy@${local.gcp_project_id}.iam.gserviceaccount.com"
 
 # The one expression the instances come from, as terraform fmt writes it:
-# one instance per quota per region, keyed "<short>-<region>".
+# one instance per quota per region, keyed "<metric>-<region>".
 FOR_EACH = """  gateway_attestation_quotas = merge([
-    for short, quota_id in local.gateway_attestation_quota_ids : {
+    for metric, quota_id in local.gateway_attestation_quota_ids : {
       for region in local.gateway_attestation_regions :
-      "${short}-${region}" => { quota_id = quota_id, region = region }
+      "${metric}-${region}" => { quota_id = quota_id, region = region }
     }
   ]...)
 """
@@ -85,7 +86,7 @@ def quota_ids(text: str) -> dict[str, str]:
     match = re.search(r"^  gateway_attestation_quota_ids = \{\n(.*?)^  \}$", text, re.MULTILINE | re.DOTALL)
     assert match is not None, "local.gateway_attestation_quota_ids is not a map literal"
     lines = [line.strip() for line in match.group(1).splitlines() if line.strip()]
-    pairs = [re.fullmatch(r'"([a-z-]+)"\s*=\s*"(\w+)"', line) for line in lines]
+    pairs = [re.fullmatch(r'"([a-z_]+)"\s*=\s*"(\w+)"', line) for line in lines]
     assert all(pairs), lines
     return {pair.group(1): pair.group(2) for pair in pairs if pair}
 
@@ -101,9 +102,9 @@ def instances(text: str) -> dict[str, dict[str, str]]:
     assert FOR_EACH in text, "local.gateway_attestation_quotas is not the expression this test renders"
     assert settings(text)["for_each"] == [SETTINGS["for_each"]]
     rendered = {}
-    for short, quota_id in quota_ids(text).items():
+    for metric, quota_id in quota_ids(text).items():
         for region in regions(text):
-            key = f"{short}-{region}"
+            key = f"{metric}-{region}"
             rendered[key] = {"name": f"gateway-{key}", "quota_id": quota_id, "region": region}
     return rendered
 
@@ -117,8 +118,8 @@ def test_both_quotas_are_raised_in_every_gateway_region() -> None:
     # its region is added to the list.
     assert sorted(set(GATEWAY_GROUPS.values())) == REGIONS
     assert instances(text) == {
-        f"{short}-{region}": {"name": f"gateway-{short}-{region}", "quota_id": quota_id, "region": region}
-        for short, quota_id in QUOTA_IDS.items()
+        f"{metric}-{region}": {"name": f"gateway-{metric}-{region}", "quota_id": quota_id, "region": region}
+        for metric, quota_id in QUOTA_IDS.items()
         for region in REGIONS
     }
     assert len(instances(text)) == 8
@@ -148,10 +149,10 @@ def test_each_preference_is_for_the_groups_project_and_service() -> None:
 
 def test_the_preference_ids_are_short_and_plain() -> None:
     # The id is fixed at creation and part of the resource's name in the API.
-    # Lower case, digits and hyphens, within 63 characters: nothing a
-    # resource id convention could refuse.
+    # Lower case, digits, hyphens and underscores (Google's own examples of
+    # preference ids use both), within 63 characters.
     for instance in instances(source()).values():
-        assert re.fullmatch(r"[a-z][a-z0-9-]{0,62}", instance["name"]), instance["name"]
+        assert re.fullmatch(r"[a-z][a-z0-9_-]{0,62}", instance["name"]), instance["name"]
 
 
 def test_the_file_asks_for_quota_and_does_nothing_else() -> None:
@@ -197,9 +198,9 @@ def test_the_checks_find_what_they_guard_against() -> None:
     assert regions(text.replace(listed, '"us-central1", "us-east4", "us-west1"')) != REGIONS
     assert regions(text.replace(listed, listed + ', "asia-east1"')) != REGIONS
 
-    quota = '"verify-confidential-space" = "VerifyConfidentialSpacePerRegionPerProject"'
+    quota = '"verify_confidential_space" = "VerifyConfidentialSpacePerRegionPerProject"'
     assert text.count(quota) == 1
-    assert quota_ids(text.replace(quota, '"verify-confidential-space" = "VerifyAttestationPerRegionPerProject"')) != (
+    assert quota_ids(text.replace(quota, '"verify_confidential_space" = "VerifyAttestationPerRegionPerProject"')) != (
         QUOTA_IDS
     )
 

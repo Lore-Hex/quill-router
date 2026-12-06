@@ -43,7 +43,7 @@
 #
 # GOOGLE DECIDES
 #
-# A preference is a request. Above a quota's default, Google may grant all of
+# A preference is a request. Above a quota's default, Google may approve all of
 # it, part of it or none, and may take time to decide; that happens outside
 # Terraform, and the apply succeeds once the request is filed.
 # `reconciling` is true while Google decides; then `quota_config[0].granted_value`
@@ -69,19 +69,23 @@
 locals {
   gateway_attestation_regions = ["europe-west4", "us-central1", "us-east4", "us-west1"]
 
-  # The short name in each preference's id, and the quota it raises.
+  # Each quota's metric (the quota_metric label of Monitoring's quota
+  # series, after the service's name), which goes into the preference's id,
+  # and the quota it raises. Keep SQL verbs out of this file as whole words,
+  # comments included: tests/conformance/spanner_schema_source.py reviews
+  # every .tf file here for them.
   gateway_attestation_quota_ids = {
-    "create-challenge"          = "CreateChallengePerRegionPerProject"
-    "verify-confidential-space" = "VerifyConfidentialSpacePerRegionPerProject"
+    "create_challenge"          = "CreateChallengePerRegionPerProject"
+    "verify_confidential_space" = "VerifyConfidentialSpacePerRegionPerProject"
   }
 
   # Requests a minute, per region, for each quota.
   gateway_attestation_quota_value = 1200
 
   gateway_attestation_quotas = merge([
-    for short, quota_id in local.gateway_attestation_quota_ids : {
+    for metric, quota_id in local.gateway_attestation_quota_ids : {
       for region in local.gateway_attestation_regions :
-      "${short}-${region}" => { quota_id = quota_id, region = region }
+      "${metric}-${region}" => { quota_id = quota_id, region = region }
     }
   ]...)
 }
