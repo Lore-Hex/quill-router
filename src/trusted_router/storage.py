@@ -24,6 +24,7 @@ from trusted_router.custom_model_billing import (
 from trusted_router.custom_model_markup_billing import (
     custom_model_markup_authorization_id_from_payout_event_id,
 )
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
 from trusted_router.operational_analytics_freshness import (
@@ -51,6 +52,7 @@ from trusted_router.storage_auth_sessions import InMemoryAuthSessions
 from trusted_router.storage_broadcast import InMemoryBroadcastDestinations
 from trusted_router.storage_byok import InMemoryByok
 from trusted_router.storage_custom_models import InMemoryCustomModels
+from trusted_router.storage_design_jobs import memory_design_jobs
 from trusted_router.storage_email_blocks import InMemoryEmailBlocks
 from trusted_router.storage_errors import StoreConflict
 from trusted_router.storage_gcp_codec import (
@@ -266,6 +268,7 @@ class InMemoryStore:
         self.user_model_store = InMemoryUserProvidedModels(lock=self._lock)
         self.broadcast_store = InMemoryBroadcastDestinations(lock=self._lock)
         self.video_job_store = InMemoryVideoJobs(lock=self._lock)
+        self.design_jobs = memory_design_jobs()
         self.auth_session_store = InMemoryAuthSessions(lock=self._lock)
         self.oauth_code_store = InMemoryOAuthCodes(lock=self._lock)
         self.oauth_app_store = InMemoryOAuthApps(lock=self._lock)
@@ -334,6 +337,7 @@ class InMemoryStore:
             self.user_model_store.reset()
             self.broadcast_store.reset()
             self.video_job_store.reset()
+            self.design_jobs = memory_design_jobs()
             self.auth_session_store.reset()
             self.oauth_code_store.reset()
             self.oauth_app_store.reset()
@@ -2079,6 +2083,9 @@ class InMemoryStore:
             error=error,
             lease_owner=lease_owner,
         )
+
+    def design_purchases(self) -> DesignJobs:
+        return self.design_jobs
 
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]:
         return self.video_job_store.prepare(job)

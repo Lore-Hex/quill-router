@@ -4830,6 +4830,10 @@ def make_fake_store(
     store.user_model_store = SpannerUserProvidedModels(io)
     store.broadcast_store = SpannerBroadcastDestinations(io)
     store.video_job_store = SpannerVideoJobs(io)
+    if hasattr(type(store), "design_purchases"):  # The differential harness also instantiates frozen main.
+        from trusted_router.storage_design_jobs import spanner_design_jobs
+
+        store.design_jobs = spanner_design_jobs(io)
     store.settle_outbox = SpannerSettleOutbox(store._database, store._param_types)
     store.auth_session_store = SpannerAuthSessions(io)
     store.oauth_app_store = SpannerOAuthApps(io)

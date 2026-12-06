@@ -1,0 +1,197 @@
+"""Content-free purchase records for native Juice jobs, separate from the video poller."""
+
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+
+from trusted_router.design_billing import JUICE_V1, juice_completed_charge
+from trusted_router.storage_models import GatewayAuthorization
+from trusted_router.types import UsageType
+
+MODEL = "magicpath/juice-1"
+PROVIDER = "juice"
+ENDPOINT = MODEL + "@juice/prepaid"
+JOB_KIND = "juice_design_job_v1"
+DUE_KIND = "juice_design_due_v1"
+_GEN = re.compile(r"gen_[A-Za-z0-9_-]{1,128}")
+
+
+@dataclass(frozen=True)
+class DesignJob:
+    id: str
+    workspace_id: str
+    key_hash: str
+    authorization_id: str
+    tariff_version: str
+    held_microdollars: int
+    next_poll: int
+    revision: int = 0
+    status: str = "submitting"
+    provider_id: str = ""
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    images_generated: int = 0
+    cost: int = 0
+
+    @property
+    def due_id(self) -> str:
+        return f"{self.next_poll:016d}#{self.id}" if self.next_poll else ""
+
+
+def public_id(authorization_id: str) -> str:
+    return "design_" + hashlib.sha256(("juice-v1:" + authorization_id).encode()).hexdigest()
+
+
+class DesignJobs:
+    def __init__(
+        self,
+        get: Callable[[str], DesignJob | None],
+        swap: Callable[[DesignJob | None, DesignJob], bool],
+        due: Callable[[int], list[dict]],
+        *,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.get = get
+        self._swap = swap
+        self._due = due
+        self._clock = clock
+
+    def prepare(self, auth: GatewayAuthorization) -> tuple[DesignJob, bool]:
+        job_id = public_id(auth.id)
+        if not (
+            auth.id
+            and auth.workspace_id
+            and auth.key_hash
+            and auth.idempotency_key
+            and auth.credit_reservation_id
+            and auth.usage_type == UsageType.CREDITS
+            and auth.model_id == MODEL
+            and auth.provider == PROVIDER
+            and auth.endpoint_id == ENDPOINT
+            and auth.additional_cost_reservation_microdollars
+            == auth.estimated_microdollars
+            == JUICE_V1.hold
+        ):
+            raise ValueError("Invalid Juice purchase authorization")
+        job = DesignJob(
+            job_id,
+            auth.workspace_id,
+            auth.key_hash,
+            auth.id,
+            JUICE_V1.version,
+            JUICE_V1.hold,
+            int(self._clock()) + 45,
+        )
+        # Only the winning insert may ever submit to Juice. Recovery, including
+        # an empty provider listing after a crash, can only read by the opaque tag.
+        if not auth.settled and self._swap(None, job):
+            return job, True
+        prior = self.owned(job_id, auth.workspace_id, auth.key_hash)
+        if prior is None or prior.authorization_id != auth.id:
+            raise ValueError("No matching Juice purchase")
+        return prior, False
+
+    def owned(self, job_id: str, workspace_id: str, key_hash: str) -> DesignJob | None:
+        if not re.fullmatch(r"design_[a-f0-9]{64}", job_id) or not workspace_id or not key_hash:
+            return None
+        job = self.get(job_id)
+        return job if job and (job.workspace_id, job.key_hash) == (workspace_id, key_hash) else None
+
+    def claim(self, limit: int = 4) -> list[DesignJob]:
+        now = int(self._clock())
+        result = []
+        for pointer in self._due(min(max(limit, 1), 16)):
+            if int(pointer["next_poll"]) > now:
+                break
+            old = self.get(pointer["id"])
+            if not old or old.next_poll != pointer["next_poll"] or old.next_poll <= 0:
+                continue
+            leased = replace(old, next_poll=now + 90, revision=old.revision + 1)
+            if self._swap(old, leased):
+                result.append(leased)
+        return result
+
+    def observe(self, old: DesignJob, receipt: Mapping[str, object]) -> DesignJob:
+        provider_id = receipt.get("id")
+        status = receipt.get("status")
+        if (
+            not isinstance(provider_id, str)
+            or not _GEN.fullmatch(provider_id)
+            or (old.provider_id and provider_id != old.provider_id)
+            or receipt.get("model") != "juice-1"
+            or receipt.get("object") != "generation"
+            or receipt.get("client_user_id") != old.id
+            or receipt.get("external_reference") != old.id
+        ):
+            raise ValueError("Juice observation does not match the purchase")
+        if old.status in {"settle_due", "refund_due", "completed", "failed"}:
+            return old
+        new = replace(
+            old,
+            provider_id=provider_id,
+            next_poll=int(self._clock()) + 15,
+            revision=old.revision + 1,
+        )
+        if status == "completed":
+            charge = juice_completed_charge(
+                receipt,
+                job_id=provider_id,
+                operation_tag=old.id,
+                tariff_version=old.tariff_version,
+                held_microdollars=old.held_microdollars,
+            )
+            new = replace(
+                new,
+                status="settle_due",
+                cost=charge.microdollars,
+                prompt_tokens=charge.prompt_tokens,
+                completion_tokens=charge.completion_tokens,
+                images_generated=charge.images_generated,
+            )
+        elif status in ("failed", "canceled"):
+            new = replace(new, status="refund_due")
+        elif status in ("pending", "processing"):
+            new = replace(new, status="processing" if old.status == "processing" else str(status))
+        else:
+            raise ValueError("Unrecognized Juice observation")
+        return self._advance(old, new)
+
+    def finalize(self, old: DesignJob, auth: GatewayAuthorization) -> DesignJob:
+        success = old.status == "settle_due"
+        if (
+            old.status not in {"settle_due", "refund_due"}
+            or not auth.settled
+            or (
+                auth.id,
+                auth.workspace_id,
+                auth.key_hash,
+                auth.model_id,
+                auth.provider,
+                auth.endpoint_id,
+            )
+            != (old.authorization_id, old.workspace_id, old.key_hash, MODEL, PROVIDER, ENDPOINT)
+            or auth.finalized_cost_microdollars != old.cost
+            or auth.finalization_outcome != ("settled" if success else "refunded")
+        ):
+            raise ValueError("Juice ledger result does not match the purchase")
+        return self._advance(
+            old,
+            replace(
+                old,
+                status="completed" if success else "failed",
+                next_poll=0,
+                revision=old.revision + 1,
+            ),
+        )
+
+    def _advance(self, old: DesignJob, new: DesignJob) -> DesignJob:
+        if self._swap(old, new):
+            return new
+        latest = self.get(old.id)
+        if not latest:
+            raise ValueError("Missing Juice purchase")
+        return latest

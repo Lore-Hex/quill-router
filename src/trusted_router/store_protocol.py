@@ -14,6 +14,7 @@ from collections.abc import Callable
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 
+from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.operational_analytics_freshness import OutboxFreshness
 from trusted_router.spend_windows import KeyLimitReserveResult
@@ -790,6 +791,8 @@ class Store(Protocol):
     ) -> BroadcastDeliveryJob | None: ...
 
     # Asynchronous video jobs -----------------------------------------------
+    def design_purchases(self) -> DesignJobs: ...
+
     def prepare_video_job(self, job: VideoJob) -> tuple[VideoJob, bool]: ...
     def get_video_job(self, job_id: str) -> VideoJob | None: ...
     def get_video_job_for_key(self, job_id: str, key_hash: str) -> VideoJob | None: ...
