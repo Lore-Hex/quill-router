@@ -35,6 +35,7 @@ def authorize(client: TestClient, key: str, **changes: Any) -> Any:
         "api_key_hash": key,
         "model": "openai/whisper-1",
         "route_type": "audio.transcriptions",
+        "region": "us-central1",
         "estimated_input_tokens": 0,
         "max_output_tokens": 1,
         "transcription_duration_ms": 1250,

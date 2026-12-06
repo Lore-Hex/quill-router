@@ -371,8 +371,12 @@ def _mistral_source(today: date) -> Updates:
     page still shows that exact schedule; anything else holds for review.
     """
     model = "mistralai/voxtral-mini-tts-2603"
+    from scripts.pricing.mistral_media import audio_input_rate
+
+    html = _fetch_text(SOURCES[model])
+    rates = {}
     try:
-        return {"prices": {model: parse_character_price(model, _fetch_text(SOURCES[model]))}}
+        rates[model] = parse_character_price(model, html)
     except MissingSpeechTariff:
         deprecated_on, retires_on = parse_mistral_lifecycle(
             _fetch_text(MISTRAL_MODELS_URL), "voxtral-mini-tts-2603"
@@ -384,7 +388,8 @@ def _mistral_source(today: date) -> Updates:
             ) from None
         if not deprecated_on <= today < retires_on:
             raise ValueError(f"No published Mistral tariff for {model}") from None
-        return {}
+    rates["mistralai/voxtral-mini-tts-3"] = audio_input_rate(html, "Voxtral Mini TTS 3", "M Chars")
+    return {"prices": rates}
 
 
 # Section of the snapshot each source refreshes, keyed by model id.

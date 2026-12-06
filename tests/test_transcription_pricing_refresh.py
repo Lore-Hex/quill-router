@@ -21,6 +21,10 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for spec in transcription.TRANSCRIPTION_MODELS.values():
         if spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
+        elif spec.upstream_id in {"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"}:
+            pages[spec.pricing_source] = """<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>
+            <tr><td>Voxtral Mini Transcribe 3</td><td>$0.0035 /Min</td><td>-</td><td>-</td></tr>
+            <tr><td>Voxtral Small Transcribe 3</td><td>$0.004 /Min</td><td>-</td><td>-</td></tr></table>"""
         elif spec.provider == "mistral":
             pages[spec.pricing_source] = "voxtral-mini-2602 $0.003 /Min"
         elif spec.provider == "privatemode":

@@ -23,6 +23,7 @@ MICROSOFT_ARTICLE = Path(__file__).parent / "fixtures/pricing/microsoft_speech_a
 def mistral_audio_pricing_html() -> str:
     return """<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>
     <tr><td>Voxtral TTS 3</td><td>$13 /M Chars</td><td>$1.3 /M Chars</td><td>-</td></tr>
+    <tr><td>Voxtral Mini TTS 3</td><td>$<!-- -->13 /M Chars</td><td>-</td><td>-</td></tr>
     <tr><td>Voxtral TTS</td><td>$16 /M Chars</td><td>$1.6 /M Chars</td><td>-</td></tr></table>"""
 
 
@@ -76,6 +77,7 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         "prices": {
             "x-ai/grok-voice-tts-1.0": 15_000_000,
             "mistralai/voxtral-mini-tts-2603": 16_000_000,
+            "mistralai/voxtral-mini-tts-3": 13_000_000,
             "elevenlabs/eleven-v3": 80_000_000,
             "elevenlabs/eleven-multilingual-v2": 80_000_000,
             "elevenlabs/eleven-flash-v2.5": 40_000_000,
@@ -95,8 +97,7 @@ def refresh_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Pa
         ]}),
         speech.SOURCES["x-ai/grok-voice-tts-1.0"]:
             "<table><tr><td>Pricing</td><td>$15 / 1M chars</td></tr></table>",
-        speech.SOURCES["mistralai/voxtral-mini-tts-2603"]:
-            "<table><tr><td>Voxtral TTS</td><td>-</td><td>-</td><td>$16 /M Chars</td></tr></table>",
+        speech.SOURCES["mistralai/voxtral-mini-tts-2603"]: mistral_audio_pricing_html(),
         speech.ELEVENLABS_URL: "".join(
             f"<section><h3>{name}</h3><p>Text to Speech</p><p>${price}</p><p>Price per 1K characters</p></section>"
             for name, price in (("v3", "0.08"), ("v2 Multilingual", "0.08"), ("Flash / Turbo", "0.04"))
@@ -620,7 +621,10 @@ def test_mistral_price_page_without_voxtral_tts_row_is_a_missing_tariff() -> Non
 
 
 def _mistral_deprecated_pages(pages: dict[str, str], lifecycle: Path = MISTRAL_DEPRECATED_MODELS) -> None:
-    pages[speech.SOURCES["mistralai/voxtral-mini-tts-2603"]] = MISTRAL_AUDIO_PRICING.read_text()
+    pages[speech.SOURCES["mistralai/voxtral-mini-tts-2603"]] = MISTRAL_AUDIO_PRICING.read_text() + (
+        '<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>'
+        '<tr><td>Voxtral Mini TTS 3</td><td>$13 /M Chars</td><td>-</td><td>-</td></tr></table>'
+    )
     pages[speech.MISTRAL_MODELS_URL] = lifecycle.read_text()
 
 
@@ -641,7 +645,7 @@ def test_refresh_keeps_deprecated_voxtral_price_while_mistral_schedules_retireme
         previous["prices"]["mistralai/voxtral-mini-tts-2603"]
     )
     out = capsys.readouterr().out
-    assert "  mistral: kept committed prices (deprecated model, no published tariff)" in out
+    assert "  mistral: refreshed mistralai/voxtral-mini-tts-3" in out
     assert speech.HELD_FOR_REVIEW_HEADING not in out
 
 

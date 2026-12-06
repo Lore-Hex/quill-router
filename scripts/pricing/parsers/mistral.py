@@ -19,6 +19,8 @@ from bs4 import BeautifulSoup, Tag
 
 # Display name on mistral.ai → OR-canonical id. Extended over time.
 _NAME_TO_OR_ID = {
+    "Codestral Embed": "mistralai/codestral-embed",
+    "Mistral Embed": "mistralai/mistral-embed",
     "GLM-5.4": "z-ai/glm-5.4",
     "GLM 5.3": "z-ai/glm-5.3",
     "GLM 5.3 Flash": "z-ai/glm-5.3-flash",
@@ -237,6 +239,10 @@ def _parse_tables(html: str) -> dict:
                 # of regional/discounted prices as one token rate.
                 if re.fullmatch(r"\$\d+(?:\.\d+)?", text):
                     row[field] = _to_micro_per_m(text)
+            if name in {"Codestral Embed", "Mistral Embed"}:
+                if any(_table_rate_text(values[label]) not in {"-", "\u2014"} for label in ("output", "cached input")):
+                    continue
+                row["completion_micro_per_m"] = 0
             if "prompt_micro_per_m" not in row or "completion_micro_per_m" not in row:
                 continue
             cached_text = values["cached input"].get_text(" ", strip=True)
