@@ -19,6 +19,18 @@ AGED_OUT_NATIVE = "Qwen/Qwen3.5-9B"
 AGED_OUT_MODEL = "qwen/qwen3.5-9b"
 
 
+@pytest.mark.parametrize("native", sorted(featherless.DISCOVERY_EXACT_IDS))
+def test_gap_candidates_require_exact_name_and_current_plan(native):
+    assert featherless._is_discovery_candidate({"id": native, "available_on_current_plan": True})
+    assert not featherless._is_discovery_candidate({"id": native, "available_on_current_plan": False})
+    assert not featherless._is_discovery_candidate({"id": native + "-other", "available_on_current_plan": True})
+
+
+def test_new_featherless_routes_cannot_qualify_with_only_http_200():
+    spec = featherless.CATALOG.spec
+    assert spec.canary_require_message and spec.canary_require_usage and spec.canary_require_model_match
+
+
 @pytest.fixture
 def catalog(monkeypatch, tmp_path):
     committed = json.loads(featherless.MANIFEST_PATH.read_text())
