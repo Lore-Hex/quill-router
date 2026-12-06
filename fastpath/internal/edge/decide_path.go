@@ -38,8 +38,10 @@ import (
 // budget instead (decision 12): the admit's ends DecideBudget after the
 // request's arrival, the insert's and its one read-back are the store's
 // (store.InsertDeadline, store.ReadBackDeadline), and a refund runs on its
-// own RefundBudget, never delaying the pass. No log line carries a body, an
-// id, a key or an envelope.
+// own RefundBudget, never delaying the pass. No log line carries a body, a
+// key or an envelope, and one alone carries an id: the provider-choice line
+// (provider_choice.go), with the 200's generation id, which
+// docs/runbooks/provider-choice.md joins to the settled generation.
 
 // The §3 reasons the decide path names after the pipeline's.
 const (
@@ -250,6 +252,9 @@ type decider struct {
 	// decide path a check of its own making.
 	capPending *capPending
 	capCheck   func(ctx context.Context, d *Decision, at, budget time.Time) (capRead, capCharge)
+	// choices hands each 200's provider-choice line to its writer, capped
+	// (provider_choice.go).
+	choices *providerChoices
 
 	mu sync.Mutex
 	// total is the counts since the edge started, period the period's;
@@ -311,13 +316,17 @@ type decideTally struct {
 	// latency.<bucket> and verdict.<outcome>, as windows are the window
 	// checks'.
 	caps map[string]int64
+	// choiceDropped counts the 200s whose provider-choice line was not
+	// written, by why (ProviderChoiceOverCap, ProviderChoiceQueueFull).
+	choiceDropped map[string]int64
 }
 
 func newDecideTally() decideTally {
 	return decideTally{unavailable: map[string]int64{}, passed: map[string]int64{}, slow: map[string]int64{},
 		windows: map[string]int64{}, via: map[string]int64{}, tickets: map[string]int64{},
 		floatAt: map[string]int64{}, passedEnabled: map[string]int64{}, passedUnknown: map[string]int64{},
-		cacheMiss: map[string]int64{}, cacheWait: map[string]int64{}, caps: map[string]int64{}}
+		cacheMiss: map[string]int64{}, cacheWait: map[string]int64{}, caps: map[string]int64{},
+		choiceDropped: map[string]int64{}}
 }
 
 func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.Time, every time.Duration) *decider {
@@ -328,7 +337,8 @@ func newDecider(cfg DecideConfig, logf func(string, ...any), clock func() time.T
 	dp := &decider{cfg: cfg, logf: logf, every: every, decides: newDecideCopy(cfg.Decides, 0, clock, logf),
 		slowAtEdge: SlowAtEdge, slowInAll: SlowInAll, total: newDecideTally(), period: newDecideTally(),
 		measure: true, lenient: lenientLookupHash, mixes: make(chan *pendingMix, mixQueue),
-		mixQuit: make(chan struct{}), capPending: newCapPending(CapPendingWindow, capPendingKeys, time.Now)}
+		mixQuit: make(chan struct{}), capPending: newCapPending(CapPendingWindow, capPendingKeys, time.Now),
+		choices: newProviderChoices(logf)}
 	dp.capCheck = dp.checkCap
 	return dp
 }
@@ -605,14 +615,14 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	case store.Inserted:
 		dp.count(func(t *decideTally) { t.answered++; t.via[decided.Via]++ })
 		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+1), false))
-		e.recordProviderChoice(d, composed.GenerationID)
+		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Landed:
 		// The commit's answer was lost or AlreadyExists, and the row read
 		// back is ours: Python's bytes after a read-back (§6).
 		dp.count(func(t *decideTally) { t.answered++; t.readBack++; t.via[decided.Via]++ })
 		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), true))
-		e.recordProviderChoice(d, composed.GenerationID)
+		dp.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Unknown:
 		// The commit may have applied: never refunded. Python's 503, the
@@ -1212,6 +1222,9 @@ type DecideCounts struct {
 	CacheMiss, CacheWait                                    map[string]int64
 	// Caps are the cap checks' counts (decideTally's caps).
 	Caps map[string]int64
+	// ProviderChoiceDropped are the 200s whose provider-choice line was
+	// not written, by why (decideTally's choiceDropped).
+	ProviderChoiceDropped map[string]int64
 }
 
 // DecideCounts are the counts now; zero with the decide path off.
@@ -1229,7 +1242,7 @@ func (e *Edge) DecideCounts() DecideCounts {
 		DecidedVia: maps.Clone(t.via), Tickets: maps.Clone(t.tickets), FloatAt: maps.Clone(t.floatAt),
 		PassedEnabled: maps.Clone(t.passedEnabled), PassedUnknown: maps.Clone(t.passedUnknown),
 		EnabledUnknown: sum(t.passedUnknown), MixDropped: t.mixDropped, CacheMiss: maps.Clone(t.cacheMiss),
-		CacheWait: maps.Clone(t.cacheWait), Caps: maps.Clone(t.caps)}
+		CacheWait: maps.Clone(t.cacheWait), Caps: maps.Clone(t.caps), ProviderChoiceDropped: maps.Clone(t.choiceDropped)}
 }
 
 func sum(m map[string]int64) int64 {
@@ -1291,19 +1304,20 @@ func (dp *decider) flush() {
 	}
 	dp.mu.Unlock()
 	// The pass mix goes after every field a reader of the line before it
-	// knew, the cache's counts after it, and the cap checks' after those.
+	// knew, the cache's counts after it, the cap checks' after those, and
+	// the provider-choice lines' drops last.
 	dp.logf("fastpath edge decide: answered=%d read_back=%d unavailable=%d refunded=%d refund_failed=%d "+
 		"unavailable_by_code=%s passed=%s slow=%s windows=%s decided_via=%s tickets=%s "+
 		"ticket_call_ms_sum=%d ticket_call_ms_max=%d ticket_wait_ms_sum=%d ticket_wait_ms_max=%d "+
 		"insert_call_ms_sum=%d insert_call_ms_max=%d float_at=%s passed_enabled=%s passed_unknown=%s "+
 		"enabled_unknown=%d mix_dropped=%d cache_miss=%s cache_wait=%s cache_wait_ms_sum=%d cache_wait_ms_max=%d "+
-		"caps=%s",
+		"caps=%s provider_choice_dropped=%s",
 		p.answered, p.readBack, unavailable,
 		p.refunded, p.refundFailed, jsonOf(p.unavailable), jsonOf(p.passed), jsonOf(p.slow), jsonOf(p.windows),
 		jsonOf(p.via), jsonOf(p.tickets), p.ticketCall.sum, p.ticketCall.max, p.ticketWait.sum, p.ticketWait.max,
 		p.insertCall.sum, p.insertCall.max, jsonOf(p.floatAt), jsonOf(p.passedEnabled), jsonOf(p.passedUnknown),
 		sum(p.passedUnknown), p.mixDropped, jsonOf(p.cacheMiss), jsonOf(p.cacheWait), p.cacheWaitTime.sum,
-		p.cacheWaitTime.max, jsonOf(p.caps))
+		p.cacheWaitTime.max, jsonOf(p.caps), jsonOf(p.choiceDropped))
 	if unavailable > 0 {
 		dp.alert(AlertUnavailable, fmt.Sprintf("the edge answered %d authorizes unavailable, their insert's "+
 			"outcome not known; by the insert's gRPC code: %s", unavailable, jsonOf(p.unavailable)))
@@ -1341,12 +1355,14 @@ func (dp *decider) alert(kind, what string) {
 // WaitDecide waits for the decide path's refunds still running (at
 // shutdown, once the edge's handlers have returned, so no refund outlives
 // the front door or the store's client) and the pass mixes still to count,
-// ends the mix worker, then logs the last counts. The store's own inserts
-// are waited for apart (store.Store.WaitLeasedInserts).
+// ends the mix worker, writes the provider-choice lines still queued and
+// ends their writer, then logs the last counts. The store's own inserts are
+// waited for apart (store.Store.WaitLeasedInserts).
 func (e *Edge) WaitDecide() {
 	if e.decider != nil {
 		e.decider.refunds.Wait()
 		e.decider.stopMixes()
+		e.decider.choices.stop()
 		e.decider.flush()
 	}
 }
