@@ -3070,17 +3070,35 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
     # Names too long for any wording are left out whole, never cut.
     nameless = f"Compare {compared} for these two models on TrustedRouter."
     if pair not in _FEATURED_COMPARISON_PAIRS:
-        lead = str(comparison["summary"]).strip()
-        # Too long: keep the first sentence, so the snippet is not cut off with "...".
-        first_sentence = lead.split(". ")[0].rstrip(".") + "." if lead else ""
+        sentences = [
+            text
+            for sentence in cast(Sequence[str], comparison["summary_sentences"])
+            if (text := " ".join(sentence.split()))
+        ]
+        lead = " ".join(sentences)
+        # Too long: keep the first sentence, so the snippet is not cut off with
+        # "...". The summary comes as separate sentences, so no sentence end is
+        # looked for inside a name such as "Dr. Llama 70B".
+        first_sentence = sentences[0] if sentences else ""
         # Too thin: name both models.
         named = f"Compare {compared} for {first} and {second}"
         # One sentence listing several advantages can fill the snippet alone,
         # without its "(1,048,576 vs 262,144 tokens)" detail, or down to its
-        # first advantage, before any cut. Only that detail goes: a model name
-        # such as "Kimi-K3.1-Pro (US)" keeps its parentheses.
-        compact = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", first_sentence)
-        first_claim = re.sub(r"^(.+? has .+?)(?:, | and ).*$", r"\1.", compact)
+        # first advantage, before any cut. Both edits look only past the model
+        # name the sentence opens with, so a name such as "Kimi-K3.1-Pro (US)"
+        # or "Qvx has Eyes and Ears" is never edited.
+        subject = next(
+            (
+                name
+                for name in sorted({_comparison_model_name(left), _comparison_model_name(right)}, key=len, reverse=True)
+                if first_sentence.startswith(f"{name} has ")
+            ),
+            "",
+        )
+        claims = first_sentence.removeprefix(subject)
+        compact_claims = re.sub(r" \([\d,]+ vs [\d,]+ tokens\)", "", claims)
+        compact = f"{subject}{compact_claims}"
+        first_claim = subject + re.sub(r"^(.*? has .+?)(?:, | and ).*$", r"\1.", compact_claims)
         naming_both = (
             f"{lead} {named} on TrustedRouter.",
             f"{first_sentence} {named} on TrustedRouter.",
@@ -3100,9 +3118,11 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
         )
         # A wording that names both models wins whenever one fits, even padded
         # with tails; one that names a single model is for names too long to fit.
+        # With no summary there is no such wording: a bare "Compare context and
+        # privacy." would leave the tails' "them" with nothing to point at.
         fits = any(len(" ".join(wording.split())) <= SEO_DESCRIPTION_MAX_LENGTH for wording in naming_both)
         return fit_seo_description(
-            naming_both if fits else naming_one,
+            naming_both if fits else naming_one if lead else nameless,
             *_comparison_description_tails(comparison, featured=False),
             fallback=nameless,
         )
@@ -5162,8 +5182,15 @@ def public_provider_detail_html(settings: Settings, provider_slug: str) -> str |
     provider_view = _provider_detail_view(provider, served_models=served_models)
     pricing_example = None
     if provider_slug == "byteplus":
+        # Quote a row priced per token on both sides. A zero price (a model
+        # billed per image or second, or a free route) is labeled "selected
+        # route", which would read "costs selected route input".
         pricing_example = next(
-            (row for row in served_models if row["min_prompt_microdollars"] is not None), None
+            (
+                row for row in served_models
+                if row["min_prompt_microdollars"] and row["completion_price"] != "selected route"
+            ),
+            None,
         )
     description = _provider_description(provider.name, pricing_example)
     return (
@@ -7746,7 +7773,7 @@ def _comparison_view(
     left_measured = cast(int | None, left_evidence["fastest_ttft_ms"])
     right_measured = cast(int | None, right_evidence["fastest_ttft_ms"])
     return {
-        "summary": _comparison_summary(
+        "summary_sentences": _comparison_summary_sentences(
             left,
             right,
             left_total=left_total,
@@ -8100,8 +8127,8 @@ def _model_comparison_faq_items(
     items: list[tuple[str, str]] = []
     names = (_comparison_model_name(left), _comparison_model_name(right))
     left_name, right_name = names
-    if comparison["summary"]:
-        answer = str(comparison["summary"])
+    answer = " ".join(cast(Sequence[str], comparison["summary_sentences"]))
+    if answer:
         if (left.id, right.id) == _GEMMA_CODING_PAIR:
             answer += (
                 " With one TrustedRouter API key, give each model the same coding task. "
@@ -8182,7 +8209,7 @@ def _same_api_answer(left: Model, right: Model) -> str:
     )
 
 
-def _comparison_summary(
+def _comparison_summary_sentences(
     left: Model,
     right: Model,
     *,
@@ -8192,7 +8219,12 @@ def _comparison_summary(
     right_routes: int,
     left_measured: int | None,
     right_measured: int | None,
-) -> str:
+) -> tuple[str, ...]:
+    """The comparison verdict, one sentence per item.
+
+    Kept apart so a caller never looks for a sentence end in the joined text: a
+    model name such as "Acme Inc. Llama" or "Dr. Llama 70B" has one inside it.
+    """
     # Group advantages by model so one name is not repeated for every metric.
     # A tie or absent route/measurement must never become a claimed winner.
     advantages: tuple[list[str], list[str]] = ([], [])
@@ -8235,7 +8267,7 @@ def _comparison_summary(
         if metrics:
             joined = metrics[0] if len(metrics) == 1 else ", ".join(metrics[:-1]) + " and " + metrics[-1]
             sentences.append(f"{_comparison_model_name(model)} has {joined}.")
-    return " ".join(sentences + notes)
+    return (*sentences, *notes)
 
 
 def _cheapest_total_microdollars(model: Model) -> int:

@@ -33,16 +33,24 @@ def provider_link_rel(url: str | None, blank: bool = False) -> str:
     return f"nofollow {rel}"
 
 
+# Left off the end of cut text, so "..." never follows a period ("....") or a
+# dangling comma, colon, semicolon, bar or hyphen.
+_CUT_TRAILING_PUNCTUATION = " ,:;|-."
+
+
 def truncate_seo_text(value: str, max_length: int, *, min_length: int = 0) -> str:
     normalized = " ".join(value.split())
     if len(normalized) <= max_length:
         return normalized
     cutoff = max_length - 3
-    shortened = normalized[:cutoff].rsplit(" ", 1)[0].rstrip(" ,:;|-")
+    shortened = normalized[:cutoff].rsplit(" ", 1)[0].rstrip(_CUT_TRAILING_PUNCTUATION)
     # A word boundary that would leave the text short of min_length (one very
-    # long token) gives way to a cut inside the word.
+    # long token) gives way to a cut inside the word, which drops trailing
+    # punctuation too unless that would fall short of min_length again.
     if not shortened or len(shortened) + 3 < min_length:
-        shortened = normalized[:cutoff].rstrip()
+        in_word = normalized[:cutoff].rstrip()
+        stripped = in_word.rstrip(_CUT_TRAILING_PUNCTUATION)
+        shortened = stripped if stripped and len(stripped) + 3 >= min_length else in_word
     return f"{shortened}..."
 
 

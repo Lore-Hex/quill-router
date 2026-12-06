@@ -158,6 +158,47 @@ def test_truncate_min_length_cuts_inside_a_word_only_when_needed() -> None:
     assert truncate_seo_text(sentence, HIGH, min_length=LOW) == truncate_seo_text(sentence, HIGH)
 
 
+CUT_PUNCTUATION = tuple(" ,:;|-.")
+
+
+def test_truncate_never_puts_dots_after_a_period() -> None:
+    # The word-boundary cut lands just after a sentence's period: "...." before.
+    assert truncate_seo_text("x" * 150 + ". " + "y" * 20, HIGH) == "x" * 150 + "..."
+    assert fit_seo_description("A" * 117 + ".", "B" * 50) == "A" * 117 + "..."
+    # Titles too: a cut after "Inc." in a name.
+    assert seo_title("A" * 50 + " Inc. Model Name Long") == "A" * 50 + " Inc..."
+
+
+@pytest.mark.parametrize("mark", [",", "-", ":", ";", "|", "."])
+def test_truncate_inside_a_word_drops_dangling_punctuation(mark: str) -> None:
+    # A cut inside one long token that ends on punctuation: "a-..." before.
+    text = "Short " + "a" * 150 + mark + "b" * 20
+    assert truncate_seo_text(text, HIGH, min_length=LOW) == "Short " + "a" * 150 + "..."
+
+
+def test_truncate_keeps_punctuation_when_dropping_it_would_fall_short() -> None:
+    # Dropping a long run of punctuation would leave the text under min_length.
+    text = "Short " + "a" * 80 + "-" * 100
+    result = truncate_seo_text(text, HIGH, min_length=LOW)
+    assert result == text[: HIGH - 3] + "..."
+    assert_in_range(result)
+
+
+@_property
+@given(text=st.text(alphabet="ab .,:;|-", min_size=1, max_size=400))
+def test_truncate_holds_the_range_and_cuts_cleanly_whenever_it_can(text: str) -> None:
+    normalized = " ".join(text.split())
+    result = truncate_seo_text(text, HIGH, min_length=LOW)
+    if len(normalized) <= HIGH:
+        assert result == normalized
+        return
+    assert_in_range(result)
+    kept = result.removesuffix("...")
+    assert normalized.startswith(kept)
+    # Punctuation stays before "..." only when dropping it would fall short.
+    assert not kept.endswith(CUT_PUNCTUATION) or len(kept.rstrip("".join(CUT_PUNCTUATION))) + 3 < LOW, result
+
+
 _words = st.lists(st.text(alphabet="abcdefghij", min_size=1, max_size=14), max_size=30).map(" ".join)
 _short_tail = st.text(alphabet="abcdefghij ", min_size=1, max_size=SLACK - 1).map(
     lambda text: (" ".join(text.split()) or "x") + "."
@@ -365,28 +406,37 @@ def test_launch_offer_snippet_without_the_lowest_claim_is_padded_whole() -> None
 
 # --- comparison pages -------------------------------------------------------------
 
-SUMMARIES = (
-    "",
-    "Each model is served by one provider.",
-    "Beta has more providers to fall back on.",
-    "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on "
-    "and the larger context window (1,048,576 vs 262,144 tokens). Beta has the shorter median "
-    "time to first token on its fastest sampled route.",
-    "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on, "
-    "the larger context window (1,048,576 vs 262,144 tokens) and the shorter median time to "
-    "first token on its fastest sampled route.",
-    "Z " * 200,
+# Summaries as `_comparison_summary_sentences` gives them: one sentence per item.
+SUMMARIES: tuple[tuple[str, ...], ...] = (
+    (),
+    ("Each model is served by one provider.",),
+    ("Beta has more providers to fall back on.",),
+    (
+        "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on "
+        "and the larger context window (1,048,576 vs 262,144 tokens).",
+        "Beta has the shorter median time to first token on its fastest sampled route.",
+    ),
+    (
+        "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on, "
+        "the larger context window (1,048,576 vs 262,144 tokens) and the shorter median time to "
+        "first token on its fastest sampled route.",
+    ),
+    ("Z " * 200,),
 )
 
 
-@pytest.mark.parametrize("summary", SUMMARIES)
-def test_comparison_snippet_is_in_range_for_any_pair(summary: str) -> None:
+def _summary_sentences(left: Model, right: Model, **values: int | None) -> tuple[str, ...]:
+    return dashboard._comparison_summary_sentences(left, right, **values)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("sentences", SUMMARIES)
+def test_comparison_snippet_is_in_range_for_any_pair(sentences: tuple[str, ...]) -> None:
     for left_name, right_name, both_timed, shows_price in product(
         NAMES, ["Y", SPACED_80], [False, True], [False, True],
     ):
         left = Model(id="test/left", name=left_name, provider="test", context_length=0)
         right = Model(id="test/right", name=right_name, provider="test", context_length=0)
-        comparison = {"summary": summary, "both_timed": both_timed, "shows_price": shows_price}
+        comparison = {"summary_sentences": sentences, "both_timed": both_timed, "shows_price": shows_price}
         assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
 
 
@@ -400,7 +450,7 @@ def test_featured_comparison_snippet_and_title_are_in_range(pair: tuple[str, str
     ):
         left = Model(id=pair[0], name=left_name, provider="test", context_length=contexts[0])
         right = Model(id=pair[1], name=right_name, provider="test", context_length=contexts[1])
-        comparison = {"summary": "", "left_price": prices[0], "right_price": prices[1]}
+        comparison = {"summary_sentences": (), "left_price": prices[0], "right_price": prices[1]}
         assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
         # The hygiene test's title rule: identity first; past 60 characters, nothing else.
         title = dashboard._seo_comparison_title(left, right, comparison)
@@ -413,14 +463,16 @@ def test_comparison_snippets_read_whole_for_real_pair_shapes() -> None:
     alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
     beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
 
-    def snippet(summary: str, left: Model = alpha) -> str:
-        return dashboard._seo_comparison_description(left, beta, {"summary": summary, "shows_price": True})
+    def snippet(sentences: tuple[str, ...], left: Model = alpha) -> str:
+        return dashboard._seo_comparison_description(
+            left, beta, {"summary_sentences": sentences, "shows_price": True},
+        )
 
-    for summary in SUMMARIES[:5]:
-        assert_whole(snippet(summary))
+    for sentences in SUMMARIES[:5]:
+        assert_whole(snippet(sentences))
     # The first sentence alone would fill the snippet with one name; both names
     # take the place of its token counts.
-    first_sentence = SUMMARIES[3].split(" Beta has")[0]
+    first_sentence = SUMMARIES[3][0]
     assert_whole(first_sentence)
     assert snippet(SUMMARIES[3]) == (
         f"{first_sentence.replace(' (1,048,576 vs 262,144 tokens)', '')} Compare Alpha and Beta."
@@ -433,9 +485,9 @@ def test_comparison_snippets_read_whole_for_real_pair_shapes() -> None:
     )
     assert len(summary) > HIGH
     long_alpha = Model(id="test/alpha", name="Alpha " * 15, provider="test", context_length=200_000)
-    assert snippet(summary, long_alpha) == summary.replace(" (1,048,576 vs 65,536 tokens)", "")
+    assert snippet((summary,), long_alpha) == summary.replace(" (1,048,576 vs 65,536 tokens)", "")
     # With room for both names, they follow the same claims.
-    assert snippet(summary) == (
+    assert snippet((summary,)) == (
         f"{summary.replace(' (1,048,576 vs 65,536 tokens)', '')} Compare Alpha and Beta."
     )
     # Four advantages: keep the first one whole rather than cut the list.
@@ -486,20 +538,23 @@ def test_comparison_snippet_keeps_parenthesized_model_names_in_every_wording(
         [(3, 1), (1, 3), (2, 2), (1, 1), (0, 1)],
         [(None, None), (100, 200), (200, 100), (100, 100)],
     ):
-        summary = dashboard._comparison_summary(
+        sentences = _summary_sentences(
             left, right, left_total=left_total, right_total=right_total, left_routes=left_routes,
             right_routes=right_routes, left_measured=measured[0], right_measured=measured[1],
         )
         text = dashboard._seo_comparison_description(
             left, right,
-            {"summary": summary, "both_timed": measured[0] is not None, "shows_price": 0 not in (left_total, right_total)},
+            {
+                "summary_sentences": sentences, "both_timed": measured[0] is not None,
+                "shows_price": 0 not in (left_total, right_total),
+            },
         )
         assert_whole(text)
         _assert_names_whole(text, left_name, right_name)
     # The first sentence with every claim keeps the parentheses whatever it drops.
     for claims in (CLAIMS_FOUR, CLAIMS_THREE):
         _assert_names_whole(
-            dashboard._seo_comparison_description(left, right, {"summary": f"{left_name} {claims}"}),
+            dashboard._seo_comparison_description(left, right, {"summary_sentences": (f"{left_name} {claims}",)}),
             left_name, right_name,
         )
 
@@ -511,7 +566,7 @@ def test_comparison_snippet_wordings_drop_only_the_token_counts() -> None:
 
     def snippet(claims: str, right: Model) -> str:
         return dashboard._seo_comparison_description(
-            kimi, right, {"summary": f"Kimi-K3.1-Pro (US) {claims}", "shows_price": True},
+            kimi, right, {"summary_sentences": (f"Kimi-K3.1-Pro (US) {claims}",), "shows_price": True},
         )
 
     first_claim = "Kimi-K3.1-Pro (US) has the lower price per 1M input + 1M output tokens."
@@ -536,7 +591,7 @@ def test_comparison_snippet_names_both_models_whenever_they_fit() -> None:
         [(3, 1), (1, 3), (2, 2), (1, 1), (0, 1), (0, 0)],
         [(None, None), (100, 200), (200, 100), (100, 100)],
     ):
-        summaries.append(dashboard._comparison_summary(
+        summaries.append(_summary_sentences(
             alpha, beta, left_total=totals[0], right_total=totals[1], left_routes=routes[0],
             right_routes=routes[1], left_measured=measured[0], right_measured=measured[1],
         ))
@@ -546,9 +601,11 @@ def test_comparison_snippet_names_both_models_whenever_they_fit() -> None:
         "Alpha has the lower price per 1M input + 1M output tokens, more providers to fall back on "
         "and the larger context window (200,000 vs 100,000 tokens)."
     )
-    assert one_sided in summaries and LOW <= len(one_sided) <= HIGH
-    for summary, shows_price in product(summaries, [False, True]):
-        text = dashboard._seo_comparison_description(alpha, beta, {"summary": summary, "shows_price": shows_price})
+    assert (one_sided,) in summaries and LOW <= len(one_sided) <= HIGH
+    for sentences, shows_price in product(summaries, [False, True]):
+        text = dashboard._seo_comparison_description(
+            alpha, beta, {"summary_sentences": sentences, "shows_price": shows_price},
+        )
         assert_whole(text)
         assert "Alpha" in text and "Beta" in text, text
 
@@ -558,19 +615,19 @@ def test_comparison_snippet_names_what_its_table_compares() -> None:
     # models often have none), and the speed rows need both timed.
     alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
     beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
-    for summary, shows_price, both_timed in product(SUMMARIES[:3], [False, True], [False, True]):
+    for sentences, shows_price, both_timed in product(SUMMARIES[:3], [False, True], [False, True]):
         text = dashboard._seo_comparison_description(
-            alpha, beta, {"summary": summary, "shows_price": shows_price, "both_timed": both_timed},
+            alpha, beta, {"summary_sentences": sentences, "shows_price": shows_price, "both_timed": both_timed},
         )
         assert_whole(text)
         assert ("price" in text) is shows_price, text
         assert ("speed" in text) is both_timed, text
-    unpriced = dashboard._seo_comparison_description(alpha, beta, {"summary": SUMMARIES[1]})
+    unpriced = dashboard._seo_comparison_description(alpha, beta, {"summary_sentences": SUMMARIES[1]})
     assert unpriced == (
         "Each model is served by one provider. Compare context and privacy for Alpha and Beta on TrustedRouter. "
         "See them side by side below."
     )
-    timed = dashboard._seo_comparison_description(alpha, beta, {"summary": SUMMARIES[1], "both_timed": True})
+    timed = dashboard._seo_comparison_description(alpha, beta, {"summary_sentences": SUMMARIES[1], "both_timed": True})
     assert "Compare speed, context, and privacy for Alpha and Beta" in timed
 
 
@@ -620,17 +677,23 @@ def test_data_derived_titles_fit_the_title_budget(name: str) -> None:
         ("", "", ""),
         (SPACED_80, "$0.5275/1M to $2.6375/1M", "$123,456.789/1M to $987,654.321/1M"),
         ("A" * 80, "$1/1M", "$2/1M"),
+        # Characters the page escapes, and characters outside ASCII: the
+        # rendered snippet decodes to exactly the text that was measured.
+        ('R&D "Seed" <Pro> Modèle 日本語', "€1,477/1M & up", "¥4.642/1M \"list\""),
+        ("Ünïcödé & Co. " * 6, "$1/1M", "$2/1M"),
     ],
 )
 def test_rendered_byteplus_page_snippet_survives_any_priced_row(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, model_name: str, prompt: str, completion: str,
 ) -> None:
     real_rows = dashboard._provider_model_rows
+    quoted: dict[str, object] = {}
 
     def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
         copies = [dict(row) for row in real_rows(provider_slug, test_mode=test_mode)]
-        priced = next(row for row in copies if row["min_prompt_microdollars"] is not None)
+        priced = next(row for row in copies if row["min_prompt_microdollars"])
         priced.update(name=model_name, prompt_price=prompt, completion_price=completion)
+        quoted.update(priced)
         return copies
 
     monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
@@ -639,6 +702,62 @@ def test_rendered_byteplus_page_snippet_survives_any_priced_row(
     page = _SeoParser()
     page.feed(response.text)
     assert_in_range(page.description or "")
+    assert page.description == dashboard._provider_description(dashboard.PROVIDERS["byteplus"].name, quoted)
+
+
+def _byteplus_rows_with(monkeypatch: pytest.MonkeyPatch, *extra: dict[str, object]) -> list[dict[str, object]]:
+    """BytePlus rows with `extra` rows sorted ahead of the catalog's own."""
+    real_rows = dashboard._provider_model_rows
+    catalog = [dict(row) for row in real_rows("byteplus", test_mode=True)]
+    template = next(row for row in catalog if row["min_prompt_microdollars"])
+    added = [{**template, **row} for row in extra]
+
+    def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
+        copies = [dict(row) for row in real_rows(provider_slug, test_mode=test_mode)]
+        return [*(dict(row) for row in added), *copies] if provider_slug == "byteplus" else copies
+
+    monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
+    return catalog
+
+
+ZERO_INPUT_ROW = {
+    "id": "aaa/zero-input", "name": "Zqz Zero Input", "min_prompt_microdollars": 0,
+    "prompt_price": "selected route", "completion_price": "selected route",
+}
+ZERO_OUTPUT_ROW = {
+    "id": "aaa/zero-output", "name": "Zqz Zero Output", "min_prompt_microdollars": 1_000_000,
+    "prompt_price": "$1/1M", "completion_price": "selected route",
+}
+
+
+def test_rendered_byteplus_page_never_quotes_a_zero_priced_row(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A model billed per image or second, or a free route, has a zero token
+    # price, which renders as "selected route": "costs selected route input".
+    catalog = _byteplus_rows_with(monkeypatch, ZERO_INPUT_ROW, ZERO_OUTPUT_ROW)
+    expected = next(row for row in catalog if row["min_prompt_microdollars"])
+    description, soup = _rendered(client, "/providers/byteplus")
+    assert "selected route" not in description and "Zqz" not in description, description
+    assert description == dashboard._provider_description(dashboard.PROVIDERS["byteplus"].name, expected)
+    # The page's own pricing sentence quotes the same row.
+    link = soup.find("a", string="See the model pricing row")
+    assert link is not None and link["href"] == f"#model-{expected['id']}"
+    assert "Zqz" not in link.parent.get_text() and "selected route" not in link.parent.get_text()
+
+
+def test_rendered_byteplus_page_without_a_token_priced_row_quotes_none(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    catalog = _byteplus_rows_with(monkeypatch)
+
+    def zero_priced(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
+        return [{**row, **ZERO_INPUT_ROW, "id": row["id"]} for row in catalog]
+
+    monkeypatch.setattr(dashboard, "_provider_model_rows", zero_priced)
+    description, soup = _rendered(client, "/providers/byteplus")
+    assert description == dashboard._provider_description(dashboard.PROVIDERS["byteplus"].name, None)
+    assert "See the model pricing row" not in soup.get_text()
 
 
 # --- every tail states a fact its page shows -------------------------------------------
@@ -715,7 +834,7 @@ def test_byteplus_snippet_tails_are_true_on_its_page(
 
     def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
         copies = [dict(item) for item in real_rows(provider_slug, test_mode=test_mode)]
-        next(item for item in copies if item["min_prompt_microdollars"] is not None).update(row)
+        next(item for item in copies if item["min_prompt_microdollars"]).update(row)
         return copies
 
     monkeypatch.setattr(dashboard, "_provider_model_rows", rows)
@@ -973,23 +1092,118 @@ def test_launch_offer_snippet_quotes_long_names_whole_or_leaves_them_out() -> No
             assert_name_whole_or_absent(text, provider_name)
 
 
+def _assert_comparison_snippets_quote_names_whole_or_leave_them_out(left_name: str, right_name: str) -> None:
+    left = Model(id="test/left", name=left_name, provider="test", context_length=1_048_576)
+    right = Model(id="test/right", name=right_name, provider="test", context_length=65_536)
+    sentences = _summary_sentences(
+        left, right, left_total=100, right_total=200, left_routes=3, right_routes=1,
+        left_measured=200, right_measured=100,
+    )
+    for comparison in (
+        {"summary_sentences": sentences, "shows_price": True, "both_timed": True},
+        {"summary_sentences": ("Each model is served by one provider.",), "shows_price": False},
+        {"summary_sentences": (), "shows_price": False},
+    ):
+        text = dashboard._seo_comparison_description(left, right, comparison)
+        assert_whole(text)
+        for model in (left, right):
+            assert_name_whole_or_absent(text, model.name)
+
+
+SHORT_OTHER = "Wkp 2"
+
+
 def test_comparison_snippets_quote_long_names_whole_or_leave_them_out() -> None:
-    others = _suffixed_names("Wkp ")
-    for name, other in zip(LONG_NAMES, others * 2, strict=True):
-        left = Model(id="test/left", name=name, provider="test", context_length=1_048_576)
-        right = Model(id="test/right", name=other, provider="test", context_length=65_536)
-        summary = dashboard._comparison_summary(
-            left, right, left_total=100, right_total=200, left_routes=3, right_routes=1,
-            left_measured=200, right_measured=100,
+    others = _suffixed_names("Wkp ") * 2
+    pairs = (
+        *zip(LONG_NAMES, others, strict=True),  # names of about the same length
+        *zip(LONG_NAMES, others[::-1], strict=True),  # a short name against a very long one, both ways
+        *((name, SHORT_OTHER) for name in LONG_NAMES),
+        *((SHORT_OTHER, name) for name in LONG_NAMES),
+    )
+    for left_name, right_name in pairs:
+        _assert_comparison_snippets_quote_names_whole_or_leave_them_out(left_name, right_name)
+
+
+# Names with a sentence end (". "), clause words (" has ", " and ", ", ") or
+# token-count text inside them. The snippet must never treat any of it as the
+# summary's own punctuation and publish part of the name.
+DOTTED_NAMES = (
+    "Dr. Qvx 70B",
+    "Qvx Inc. Llama 4 Scout",
+    "Qvx A. B. C. (US)",
+    "Qvx Inc. " + "Experimental " * 12 + "(US)",  # too long for any wording
+    "Qvx has Eyes and Ears, v2.7",
+    "Qvx (1,048,576 vs 65,536 tokens) Edition",
+)
+
+
+def test_comparison_snippets_never_cut_a_name_at_its_own_punctuation() -> None:
+    others = _suffixed_names("Wkp ")[::20]
+    for name in (*DOTTED_NAMES, *_suffixed_names("Qvx Inc. Model ")):
+        for other in (SHORT_OTHER, *others):
+            _assert_comparison_snippets_quote_names_whole_or_leave_them_out(name, other)
+            _assert_comparison_snippets_quote_names_whole_or_leave_them_out(other, name)
+
+
+def test_comparison_snippet_drops_a_long_dotted_name_whole() -> None:
+    # Cutting the summary at its first ". " once left "Acme Inc.", padded with
+    # tails into a snippet naming part of the model.
+    acme = Model(id="test/left", name="Acme Inc. " + "Experimental " * 12 + "(US)", provider="test", context_length=1_048_576)
+    beta = Model(id="test/right", name="Beta", provider="test", context_length=65_536)
+    sentences = _summary_sentences(
+        acme, beta, left_total=0, right_total=0, left_routes=0, right_routes=0, left_measured=None, right_measured=None,
+    )
+    assert sentences == (f"{acme.name} has the larger context window (1,048,576 vs 65,536 tokens).",)
+    assert dashboard._seo_comparison_description(acme, beta, {"summary_sentences": sentences}) == (
+        "Compare context and privacy for these two models on TrustedRouter. "
+        "See them side by side below. Each model links to its overview page."
+    )
+
+
+def test_comparison_snippet_keeps_a_short_dotted_name_and_its_claims_whole() -> None:
+    doctor = Model(id="test/left", name="Dr. Llama 70B", provider="test", context_length=1_048_576)
+    beta = Model(id="test/right", name="Beta", provider="test", context_length=65_536)
+    sentences = _summary_sentences(
+        doctor, beta, left_total=100, right_total=200, left_routes=3, right_routes=1,
+        left_measured=100, right_measured=200,
+    )
+    # Four advantages: the first is kept whole after the whole name, never "Dr.".
+    assert dashboard._seo_comparison_description(doctor, beta, {"summary_sentences": sentences, "shows_price": True}) == (
+        "Dr. Llama 70B has the lower price per 1M input + 1M output tokens. "
+        "Compare price, context, and privacy for Dr. Llama 70B and Beta."
+    )
+    clauses = Model(id="test/left", name="Qvx has Eyes and Ears, v2.7", provider="test", context_length=1_048_576)
+    sentences = _summary_sentences(
+        clauses, beta, left_total=100, right_total=200, left_routes=3, right_routes=1,
+        left_measured=100, right_measured=200,
+    )
+    text = dashboard._seo_comparison_description(clauses, beta, {"summary_sentences": sentences, "shows_price": True})
+    assert text.startswith("Qvx has Eyes and Ears, v2.7 has the lower price per 1M input + 1M output tokens."), text
+
+
+def test_comparison_snippet_with_no_summary_names_both_models_or_neither() -> None:
+    # With no summary and names too long to quote, the tails' "them" needs the
+    # nameless wording's "these two models" to point at.
+    long_left = Model(id="test/left", name="Alpha " + SPACED_80, provider="test", context_length=0)
+    long_right = Model(id="test/right", name="Beta " + SPACED_80, provider="test", context_length=0)
+    assert dashboard._seo_comparison_description(long_left, long_right, {"summary_sentences": ()}) == (
+        "Compare context and privacy for these two models on TrustedRouter. "
+        "See them side by side below. Each model links to its overview page."
+    )
+    for left_name, right_name, shows_price, both_timed in product(
+        (*NAMES, long_left.name), ("Y", SPACED_80, long_right.name), [False, True], [False, True],
+    ):
+        left = Model(id="test/left", name=left_name, provider="test", context_length=0)
+        right = Model(id="test/right", name=right_name, provider="test", context_length=0)
+        text = dashboard._seo_comparison_description(
+            left, right, {"summary_sentences": (), "shows_price": shows_price, "both_timed": both_timed},
         )
-        for comparison in (
-            {"summary": summary, "shows_price": True, "both_timed": True},
-            {"summary": "Each model is served by one provider.", "shows_price": False},
-        ):
-            text = dashboard._seo_comparison_description(left, right, comparison)
-            assert_whole(text)
-            for model in (left, right):
-                assert_name_whole_or_absent(text, model.name)
+        assert_whole(text)
+        assert text.startswith("Compare "), text
+        assert "these two models" in text or all(
+            " ".join(name.split()) in text for name in (left_name, right_name)
+        ), text
 
 
 @pytest.mark.parametrize("pair", sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3])
@@ -1002,7 +1216,7 @@ def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(p
         left = Model(id=pair[0], name=name, provider="test", context_length=contexts[0])
         right = Model(id=pair[1], name=other, provider="test", context_length=contexts[1])
         text = dashboard._seo_comparison_description(
-            left, right, {"summary": "", "left_price": prices[0], "right_price": prices[1]},
+            left, right, {"summary_sentences": (), "left_price": prices[0], "right_price": prices[1]},
         )
         assert_whole(text)
         for model in (left, right):
