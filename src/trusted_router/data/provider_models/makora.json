@@ -3,9 +3,9 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-06T01:12:27Z",
+  "generated_at": "2026-12-06T05:50:41Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 24,
+  "model_count": 25,
   "models": [
     {
       "id": "deepseek/deepseek-v4-flash",
@@ -943,7 +943,50 @@
       ],
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 360000,
-      "cached_input_token_price_per_m": 3000
+      "cached_input_token_price_per_m": 6000
+    },
+    {
+      "display_name": "google/gemma-4-31B-it",
+      "title": "google/gemma-4-31B-it",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "google/gemma-4-31b-it",
+      "upstream_id": "google/gemma-4-31B-it",
+      "context_length": 262144,
+      "max_output_tokens": 128000,
+      "features": [
+        "tools",
+        "json_mode",
+        "structured_outputs",
+        "reasoning",
+        "logprobs"
+      ],
+      "supported_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "min_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "stop",
+        "seed",
+        "max_tokens"
+      ],
+      "input_token_price_per_m": 120000,
+      "output_token_price_per_m": 340000,
+      "cached_input_token_price_per_m": 75000
     }
   ]
 }
