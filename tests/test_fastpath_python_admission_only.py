@@ -71,9 +71,11 @@ FAN_OUT = 4 + 8
 # or admin's lives CHAT_BROWSER_KEY_TTL_DAYS, a member's 24 hours), and under
 # the soft caps' enforce the edge could answer requests on them that reach
 # their counters only when they settle. Once the release that marks every
-# chat key has deployed, set this to the day it deployed plus
-# CHAT_BROWSER_KEY_TTL_DAYS; enforce can go on the day after.
-UNMARKED_CHAT_KEYS_LIVE_UNTIL: dt.date | None = None
+# chat key has deployed on every control plane, set this to the UTC day the
+# last of those rollouts finished plus CHAT_BROWSER_KEY_TTL_DAYS; enforce can
+# go on the day after. #3228 finished rolling out on 2026-12-06 (UTC): AWS
+# at 18:02Z, Azure at 18:10Z and GCP at 19:09Z.
+UNMARKED_CHAT_KEYS_LIVE_UNTIL: dt.date | None = dt.date(2027, 1, 5)
 # The day the change that marks every chat key was written. It deploys no
 # earlier, so the last unmarked chat key lives at least until this day plus
 # CHAT_BROWSER_KEY_TTL_DAYS.
@@ -552,6 +554,6 @@ def test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire() -> None
     assert _unmarked_chat_keys_gone(mode, UNMARKED_CHAT_KEYS_LIVE_UNTIL, dt.datetime.now(dt.UTC).date()), (
         "TR_FASTPATH_PILOT_SOFT_CAPS=enforce waits for every chat key issued without python_admission_only "
         "to expire: set UNMARKED_CHAT_KEYS_LIVE_UNTIL in tests/test_fastpath_python_admission_only.py to the "
-        f"day the release that marks every chat key deployed plus {CHAT_BROWSER_KEY_TTL_DAYS} days, and turn "
-        "enforce on after that day"
+        "UTC day the release that marks every chat key finished deploying on every control plane plus "
+        f"{CHAT_BROWSER_KEY_TTL_DAYS} days, and turn enforce on after that day"
     )
