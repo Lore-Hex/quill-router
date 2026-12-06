@@ -6,6 +6,10 @@ from trusted_router.catalog_aliases import canonical_listing_id
 from trusted_router.model_aliases import canonical_router_model_id
 
 LEGACY_MODEL_ID_ALIASES: dict[str, str] = {
+    "anthropic/claude-haiku-4-5-20251001": "anthropic/claude-haiku-4.5",
+    "anthropic/claude-opus-4-5-20251101": "anthropic/claude-opus-4.5",
+    "anthropic/claude-opus-4-6": "anthropic/claude-opus-4.6",
+    "moonshotai/kimi-k2-5": "moonshotai/kimi-k2.5",
     "meta-llama/llama-4-scout": "meta-llama/llama-4-scout-17b-16e-instruct",
     "mistralai/mistral-small-3.2-24b-instruct": "mistralai/mistral-small-3.2-24b-instruct-2506",
     "lightning-ai/nemotron-3-nano-omni-30b-a3b-reasoning": (

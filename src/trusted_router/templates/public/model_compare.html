@@ -15,6 +15,9 @@
     <h1>{{ heading }}</h1>
   </div>
   <p class="compare-lead">{% if board.verdict %}<strong>Practical read:</strong> {# Phones show the short form (compare.css); both come from the same live data. #}<span class="compare-verdict-full">{{ board.verdict }}</span><span class="compare-verdict-short">{{ board.verdict_short }}</span>{% else %}{{ hero_pitch }}{% endif %}</p>
+  {% if left.id == 'qwen/qwen3.6-35b-a3b' and right.id == 'qwen/qwen4-max' %}
+  <p>Looking for Qwen4 35B A3B? See <a href="/models/qwen/qwen4-35b-a3b">Qwen4 35B A3B pricing, providers and API details</a>.</p>
+  {% endif %}
   {% if left.id == 'abliteration/abliterated-model' and right.id == 'moonshotai/kimi-k3.1-pro' %}
   <p>Looking for “Kimi K3.1 Pro abliterated”? These are two separate API models. Choose <a href="/models/{{ right.id }}">Kimi K3.1 Pro</a> for MoonshotAI’s release or <a href="/models/{{ left.id }}">Abliterated Model</a> for Abliteration’s listing. For a documented weight-modified DeepSeek checkpoint, see the <a href="/abliterated-deepseek">uncensored DeepSeek guide</a>.</p>
   {% endif %}
