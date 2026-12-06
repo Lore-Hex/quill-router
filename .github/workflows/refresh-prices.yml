@@ -551,13 +551,13 @@ jobs:
           # The organization intentionally forbids Actions-created PRs.
           BRANCH="automation/price-refresh-${GITHUB_RUN_ID}"
           cleanup_branch() {
-            git push origin --delete "${BRANCH}" >/dev/null 2>&1 || true
+            timeout -k 10 120 git push origin --delete "${BRANCH}" >/dev/null 2>&1 || true
           }
           trap cleanup_branch EXIT
 
           queue_recompute() {
             echo "::warning::$1; queueing a fresh recomputation"
-            gh workflow run refresh-prices.yml \
+            timeout -k 10 120 gh workflow run refresh-prices.yml \
               --ref main \
               --repo "${GITHUB_REPOSITORY}"
           }
@@ -618,18 +618,34 @@ jobs:
           #   * a new round starts only until minute 156: 150 minutes after
           #     publication begins, which is about minute 8 on a typical run;
           #   * no CI run is dispatched from minute 210 (checked just before
-          #     the dispatch; the branch push before it is bounded to 2
-          #     minutes), and a round waits for its CI run only until then. A
-          #     run dispatched just before is still looked for (until 10
-          #     minutes after its dispatch returned) so that it can be
-          #     cancelled by id.
-          # Worst case against the job's 360-minute timeout: CI waits that end
-          # by minute 210, plus at most 22.5 more for a reproduction started
-          # just before the deadline and the polls between deadline checks;
-          # about 12 minutes of pushes and acceptance tries (about minute 245
-          # in all). Then either the accepted snapshot's CI wait, which stops
-          # (cancelling its run) by minute 345, or the 45-minute quarantine
-          # step; then later steps, with 14 minutes to spare after minute 345.
+          #     the dispatch, after the branch push), and a round waits for
+          #     its CI run only until then. A run dispatched just before is
+          #     still looked for (until 10 minutes after its dispatch
+          #     returned) so that it can be cancelled by id;
+          #   * no reproduction or rerun starts from minute 210, nor once the
+          #     round's poll budget is spent (ci_time_left).
+          # Every push, dispatch and rerun request is bounded to 130 seconds
+          # (timeout -k 10 120), the reproduction to 20.5 minutes. Worst case
+          # against the job's 360-minute timeout, with each of those taking
+          # its whole bound and each other GitHub call (gh api, run list,
+          # view and cancel, git fetch; about a second each) counted at 10
+          # seconds:
+          #   * the CI wait ends by minute 210 plus the polls between two
+          #     deadline checks and the longest thing started just before:
+          #     a reproduction, a rerun request, or the 10-minute search for
+          #     a run whose dispatch returned 130 seconds late (about minute
+          #     234);
+          #   * a failed run then goes to the 45-minute quarantine step;
+          #   * a passed one is published: the exact push (the status bridge
+          #     and up to 4 main pushes), then up to MAX_ACCEPT_TRIES
+          #     acceptance tries (a branch push and the same publication
+          #     each), a dispatch and the branch's deletion: 31 bounded
+          #     calls, about 113 minutes in all (about minute 326). Then the
+          #     accepted snapshot's CI wait stops, cancelling its run, by
+          #     minute 345.
+          # Later steps have the job's last 15 minutes. The arithmetic is
+          # test_the_publication_time_limits_fit_the_job_timeout's; a GitHub
+          # call that hangs past its allowance is left to the job's timeout.
           case "${REFRESH_STARTED_AT:-}" in
             ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
           esac
@@ -723,6 +739,13 @@ jobs:
             fi
           }
 
+          # Whether the round may still start something it would then wait
+          # for (a reproduction, a rerun): the refresh's time limit has not
+          # come, and the round has polls left after this one.
+          ci_time_left() {
+            [ "$(date +%s)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]
+          }
+
           # Whether the failed tests of ci run $1 fail again offline on
           # SNAPSHOT_SHA, the exact tree it tested, and pass on the published
           # data it replaced (scripts/pricing/quarantine.py reproduce). On
@@ -738,14 +761,38 @@ jobs:
           # is reset to SNAPSHOT_SHA and checked. A tree that is not exactly
           # SNAPSHOT_SHA then stops the job, publishing nothing: a rerun, a
           # carry or a push must never start from the published files.
+          # errexit does not apply inside a function called from `if`, so
+          # every git command is checked explicitly. A control run cut off
+          # inside `git read-tree -u` can write the files only the published
+          # tree has (those the snapshot commit deletes) before the index
+          # tracks them: untracked, neither the reset nor a status without
+          # untracked files sees them, so they are removed, and a status of
+          # just those paths (untracked and ignored files included) must then
+          # show nothing. A path the snapshot turned into a directory of
+          # tracked files shows nothing there either.
           failure_reproduces() {
-            local rc=0
+            local rc=0 restored=1 deleted leftover head tree_status
+            local published_only=()
             git reset -q --hard HEAD || return 1
+            deleted=$(git diff --no-renames --name-only --diff-filter=D "${SNAPSHOT_SHA}^" "${SNAPSHOT_SHA}") || return 1
+            if [ -n "${deleted}" ]; then
+              mapfile -t published_only <<<"${deleted}"
+            fi
             timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce \
               --repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?
-            if ! git reset -q --hard "${SNAPSHOT_SHA}" || \
-               [ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \
-               [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+            git reset -q --hard "${SNAPSHOT_SHA}" || restored=""
+            if [ "${#published_only[@]}" -gt 0 ]; then
+              git clean -fqx -- "${published_only[@]}" || restored=""
+              if ! leftover=$(git status --porcelain --untracked-files=all --ignored -- "${published_only[@]}") || \
+                 [ -n "${leftover}" ]; then
+                restored=""
+              fi
+            fi
+            if ! head=$(git rev-parse HEAD) || [ "${head}" != "${SNAPSHOT_SHA}" ]; then restored=""; fi
+            if ! tree_status=$(git status --porcelain --untracked-files=no) || [ -n "${tree_status}" ]; then
+              restored=""
+            fi
+            if [ -z "${restored}" ]; then
               echo "::error title=Snapshot tree not restored::the working tree is not exactly ${SNAPSHOT_SHA} after the reproduction of ci run $1; stopping without publishing"
               exit 1
             fi
@@ -836,17 +883,30 @@ jobs:
             # same SHA on the same unmoved parent, a bounded number of times.
             # GitHub still enforces protection on every attempt; any other
             # rejection, or the last attempt's, withholds the snapshot.
+            # Each push is bounded. One cut off by its timeout may still have
+            # landed, which the fetch after it shows; one that did not land
+            # stops the step.
             push_log=$(mktemp)
             for push_try in 1 2 3 4; do
-              if git push origin "HEAD:refs/heads/main" 2>"${push_log}"; then
+              push_rc=0
+              timeout -k 10 120 git push origin "HEAD:refs/heads/main" 2>"${push_log}" || push_rc=$?
+              if [ "${push_rc}" -eq 0 ]; then
                 push_outcome=pushed
                 break
               fi
               cat "${push_log}" >&2
               git fetch -q origin main
+              if [ "$(git rev-parse origin/main)" = "${SNAPSHOT_SHA}" ]; then
+                push_outcome=pushed
+                break
+              fi
               if [ "$(git rev-parse origin/main)" != "${PUBLISH_BASE}" ]; then
                 push_outcome=raced
                 break
+              fi
+              if [ "${push_rc}" -eq 124 ] || [ "${push_rc}" -eq 137 ]; then
+                echo "the push of ${SNAPSHOT_SHA} to main timed out without landing"
+                exit 1
               fi
               if [ "${push_try}" -ge 4 ] || \
                  grep -qiE 'required status checks? .*(fail|error|pending|cancel)' "${push_log}" || \
@@ -888,10 +948,18 @@ jobs:
               queue_recompute "no time remains to wait for an exact-SHA CI run"
               exit 0
             fi
-            gh workflow run ci.yml \
+            # Bounded too. A dispatch that fails or times out may still have
+            # started its run: it is looked for all the same, and waited for
+            # or cancelled like any other, until 10 minutes after the call
+            # returned.
+            dispatch_failed=""
+            if ! timeout -k 10 120 gh workflow run ci.yml \
               --ref "${BRANCH}" \
               --repo "${GITHUB_REPOSITORY}" \
-              -f scope=paths
+              -f scope=paths; then
+              dispatch_failed=1
+              echo "::warning title=Snapshot CI dispatch::the ci.yml dispatch for ${SNAPSHOT_SHA} failed or timed out; looking for its run in case it started"
+            fi
             # When the dispatch returned: its run is looked for until at least
             # 10 minutes after this, so that it can be found and cancelled.
             dispatched_at=$(date +%s)
@@ -934,6 +1002,11 @@ jobs:
                   ci_wait_limit="the refresh's time limit (minute 210), its run never listed"
                   break
                 fi
+              fi
+              if [ -n "${dispatch_failed}" ] && [ -z "${ci_run_id}" ] && [ $(( poll % 4 )) -eq 1 ] && \
+                 [ "$(date +%s)" -ge $(( dispatched_at + 10 * 60 )) ]; then
+                ci_wait_limit="10 minutes of a failed dispatch, its run never listed"
+                break
               fi
               if [ -n "${ci_run_id}" ]; then
                 # Once the listing has found the run, poll that run by id. A
@@ -994,21 +1067,35 @@ jobs:
                     ci_passed=1
                     break
                   fi
+                  # With no time left for a reproduction or a rerun (nothing
+                  # could wait for it), the failure goes to the quarantine
+                  # step as it is.
                   if [ "${conclusion}" = "failure" ] && [ -z "${ci_rerun_attempt}" ]; then
-                    reproduce_started=$(date +%s)
-                    if failure_reproduces "${ci_run_id}"; then
-                      echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
+                    if ! ci_time_left; then
+                      echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed with no time left to reproduce or rerun it"
                     else
-                      ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))
-                      echo "::warning title=Snapshot CI rerun::ci run ${ci_run_id} attempt ${attempt} failed; rerunning its failed jobs once"
-                      if ! gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
-                        echo "could not rerun the failed jobs of ci run ${ci_run_id}"
-                        exit 1
+                      reproduce_started=$(date +%s)
+                      if failure_reproduces "${ci_run_id}"; then
+                        echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
+                      else
+                        ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))
+                        if ! ci_time_left; then
+                          echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed, and its reproduction left no time to rerun it"
+                        else
+                          echo "::warning title=Snapshot CI rerun::ci run ${ci_run_id} attempt ${attempt} failed; rerunning its failed jobs once"
+                          if ! timeout -k 10 120 gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
+                            # A request that timed out may have started the rerun.
+                            echo "could not rerun the failed jobs of ci run ${ci_run_id}"
+                            gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
+                              echo "::warning::could not cancel ci run ${ci_run_id}"
+                            exit 1
+                          fi
+                          ci_rerun_attempt=$((attempt + 1))
+                          echo "ci_rerun=${ci_run_id}:${ci_rerun_attempt}" >> "$GITHUB_OUTPUT"
+                          sleep 15
+                          continue
+                        fi
                       fi
-                      ci_rerun_attempt=$((attempt + 1))
-                      echo "ci_rerun=${ci_run_id}:${ci_rerun_attempt}" >> "$GITHUB_OUTPUT"
-                      sleep 15
-                      continue
                     fi
                   fi
                   if [ "${conclusion}" = "failure" ]; then
@@ -1078,10 +1165,12 @@ jobs:
               if [ "${push_outcome}" = pushed ]; then
                 # Rule 5. deploy.yml's gate-on-ci needs a green run of this exact
                 # SHA, and the next step waits for this one.
-                if gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" -f scope=paths; then
+                # Bounded. A dispatch that failed or timed out may still have
+                # started the run; the next step looks for it either way.
+                if timeout -k 10 120 gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" -f scope=paths; then
                   echo "  dispatched ci.yml for the accepted snapshot ${SNAPSHOT_SHA}"
                 else
-                  echo "::warning::could not dispatch ci.yml for the accepted snapshot ${SNAPSHOT_SHA}"
+                  echo "::warning::could not dispatch ci.yml for the accepted snapshot ${SNAPSHOT_SHA}, or the dispatch timed out"
                 fi
                 echo "accepted_sha=${SNAPSHOT_SHA}" >> "$GITHUB_OUTPUT"
                 echo "validated=true" >> "$GITHUB_OUTPUT"

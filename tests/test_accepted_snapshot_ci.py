@@ -22,10 +22,12 @@ def run(status: str, conclusion: str | None = None, attempt: int = 1, sha: str =
 class FakeGh:
     """Answers each list/view with the next scripted run (repeating the last); records every call."""
 
-    def __init__(self, answers: list[object], *, rerun_ok: bool = True) -> None:
+    def __init__(self, answers: list[object], *, rerun_ok: bool = True, view_seconds: float = 0) -> None:
         self.answers = answers
         self.calls: list[list[str]] = []
         self.rerun_ok = rerun_ok
+        # How long each `run view` takes on the fake clock.
+        self.view_seconds = view_seconds
         self.clock = 0.0
 
     def __call__(self, args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -43,8 +45,10 @@ class FakeGh:
             assert args[args.index("--event") + 1] == "workflow_dispatch"
             assert args[args.index("--workflow") + 1] == "ci.yml"
             answer = [] if answer is None else [run("completed", "success", sha="b" * 40, run_id=3), answer]
-        elif answer is None:
-            return subprocess.CompletedProcess(args, 1, "", "api error")
+        else:
+            self.clock += self.view_seconds
+            if answer is None:
+                return subprocess.CompletedProcess(args, 1, "", "api error")
         return subprocess.CompletedProcess(args, 0, json.dumps(answer), "")
 
     def sleep(self, seconds: float) -> None:
@@ -53,7 +57,7 @@ class FakeGh:
 
 @pytest.fixture
 def gh(monkeypatch: pytest.MonkeyPatch):
-    def install(answers: list[object], **kwargs: bool) -> FakeGh:
+    def install(answers: list[object], **kwargs: float) -> FakeGh:
         fake = FakeGh(answers, **kwargs)
         monkeypatch.setattr(check, "_gh", fake)
         monkeypatch.setattr(check, "_sleep", fake.sleep)
@@ -109,6 +113,22 @@ def test_a_failed_rerun_request_fails(gh) -> None:
     fake = gh([run("completed", "failure")], rerun_ok=False)
     assert check.wait(REPO, SHA, BRANCH) == 1
     assert verbs(fake).count("run rerun") == 1
+
+
+@pytest.mark.parametrize("limit", ["deadline", "timeout"])
+def test_a_failure_seen_after_the_time_is_up_is_not_rerun(
+    gh, capsys: pytest.CaptureFixture[str], limit: str,
+) -> None:
+    # The time was not up when the poll began, but the view that read the
+    # failure took past the refresh job's deadline (or TIMEOUT_SECONDS):
+    # a rerun then could not be waited for, so none is started.
+    deadline = EPOCH + 60 if limit == "deadline" else None
+    view_seconds = 120 if limit == "deadline" else check.TIMEOUT_SECONDS
+    fake = gh([run("in_progress"), run("completed", "failure")], view_seconds=view_seconds)
+    assert check.wait(REPO, SHA, BRANCH, deadline=deadline) == 1
+    assert "run rerun" not in verbs(fake)
+    out = capsys.readouterr().out
+    assert "failed, with no time left to rerun it" in out and f"git revert --no-edit {SHA}" in out
 
 
 def test_a_run_that_never_appears_fails(gh, capsys: pytest.CaptureFixture[str]) -> None:

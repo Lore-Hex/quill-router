@@ -185,13 +185,29 @@ count from the job's first step, which records `REFRESH_STARTED_AT` before
 the checkout, so setup, the refresh and the quarantine re-check are all
 charged. No new round starts after minute 156, and no snapshot CI run is
 dispatched from minute 210: the check comes just before the dispatch, after
-the branch push, which is bounded to 2 minutes. A wait for a snapshot's CI
-run stops at minute 210 once the run is found, and the step then cancels it.
-A run dispatched just before minute 210 is looked for until 10 minutes after
-its dispatch returned, so it can still be found and cancelled. The worst case after that (a 20.5-minute
-reproduction, the pushes) ends near minute 245. The accepted snapshot's own
-CI wait stops by minute 345, cancelling its run, so everything fits the job's
-360-minute timeout. A run that runs out of rounds queues a fresh
+the branch push. A wait for a snapshot's CI run stops at minute 210 once the
+run is found, and the step then cancels it. A run dispatched just before
+minute 210 is looked for until 10 minutes after its dispatch returned, so it
+can still be found and cancelled. No reproduction or rerun starts from
+minute 210, or once the round's poll budget is spent; the failure then goes
+to the quarantine step as it is.
+
+Every push (branch, main, the branch's deletion), every dispatch (the
+snapshot's, the accepted snapshot's, a recompute) and the rerun request is
+bounded to 130 seconds (`timeout -k 10 120`). A dispatch that fails or times
+out may still have started its run, so its run is looked for all the same:
+waited for or cancelled like any other if it shows up, given up on 10
+minutes after the call returned if not. A main push cut off by its timeout
+may have landed; the fetch after it tells, and one that did not land stops
+the step. A rerun request that fails cancels its run, in case it started.
+
+With each bounded call taking its whole bound and each other GitHub call
+counted at 10 seconds, the CI wait ends by about minute 234, and a passed
+snapshot's publication (up to 31 bounded calls over the exact push and five
+acceptance tries) by about minute 326. The accepted snapshot's own CI wait
+stops by minute 345, cancelling its run, so everything fits the job's
+360-minute timeout (`test_the_publication_time_limits_fit_the_job_timeout`
+does the arithmetic). A run that runs out of rounds queues a fresh
 recomputation and ends green without validating, which the stale alert
 counts as no publication.
 
@@ -239,11 +255,18 @@ instead of failing everything:
    the SIGTERM unwinds the reproduction, so the control's published files go
    and its probe is killed. The same holds for every quarantine command that
    runs probes (the diagnosis and the lift re-check too): a SIGTERM kills the
-   running probe's process group before the command exits, even one that
-   arrives while the probe is starting. A probe that finishes on its own has
-   anything it left running killed too. After any exit,
-   SIGKILL included, the step resets the tree to the tested SHA and checks
-   HEAD and the tracked files. If the tree cannot be put back, the job stops
+   running probe's process group before the command exits, whenever it comes
+   (while the probe starts, runs or is being killed: it is held until the
+   kill is done, then delivered). A probe that finishes on its own has
+   anything it left running killed too. Each probe runs under a small leader
+   process that lives until the group is killed, so the kill can never reach
+   a group that reused the id; if the command itself is killed outright, the
+   leader kills the group. A SIGTERM while the published files are put back
+   waits for git, so they are still put back. After any exit, SIGKILL
+   included, the step resets the tree to the tested SHA, removes any file
+   only the published tree has (a control cut off inside `git read-tree` can
+   leave one untracked), and checks HEAD and the tracked files, every git
+   command checked for failure. If the tree cannot be put back, the job stops
    with a "Snapshot tree not restored" error and publishes nothing.
 2. **Diagnose.** "Quarantine providers that failed snapshot CI" runs only when
    the exact-SHA run failed: after its one rerun, or at once when step 1
@@ -290,7 +313,17 @@ instead of failing everything:
    The entry is lifted only if every one of the tests ran and passed. A skip
    (a test that needs a database the runner lacks) does not count. A lifted
    provider's fresh data goes through the snapshot's exact-SHA CI like any
-   other provider's, and a failure there quarantines it again.
+   other provider's, and a failure there quarantines it again. A lifted
+   provider whose fresh data then spikes (the snapshot changes as other
+   probation providers are put back) is spike-held like any other provider.
+
+   Providers on probation are re-checked together, on the snapshot with all
+   of their fresh data in. One provider's data could in principle make
+   another's tests pass or fail; that is not isolated here, because every
+   outcome is still safe. A wrongly kept provider is held as before and
+   re-checked next run. A wrongly lifted one has its fresh data go through
+   the snapshot's exact-SHA CI with everything else, and a failure there
+   quarantines it again.
 
    Otherwise the provider is held exactly as in step 4, with the same summary
    and the same count toward the majority rule, and the entry stays. That

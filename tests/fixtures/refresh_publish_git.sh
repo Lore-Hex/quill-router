@@ -17,6 +17,35 @@ if [ "$#" -eq 4 ] && [ "$1 $2 $3" = "reset -q --hard" ] && [ "$4" != HEAD ] && [
     noop) exit 0 ;;
   esac
 fi
+# A status that fails, printing nothing (scenario `git_status_fails`):
+# "tracked", the status of the tracked files; "published", the status of the
+# files only the published tree has.
+if [ "$#" -ge 3 ] && [ "$1 $2" = "status --porcelain" ] && [ -f "${scenario}" ]; then
+  status_fails=$(jq -r '.git_status_fails // empty' "${scenario}")
+  if { [ "${status_fails}" = tracked ] && [ "$#" -eq 3 ] && [ "$3" = --untracked-files=no ]; } || \
+     { [ "${status_fails}" = published ] && [ "$3" = --untracked-files=all ]; }; then
+    echo "simulated status failure" >&2
+    exit 128
+  fi
+fi
+# A clean that exits 0 having removed nothing (scenario `clean_noop`).
+if [ "$1" = clean ] && [ -f "${scenario}" ] && [ "$(jq -r '.clean_noop // false' "${scenario}")" = true ]; then
+  exit 0
+fi
+# The first main push cut off by its timeout (scenario `main_push_cut_off`):
+# "landed" after it reached the remote, "lost" before. Either way it exits
+# 124, as timeout(1) reports a command it stopped.
+for arg in "$@"; do
+  if [ "${arg}" = "HEAD:refs/heads/main" ] && [ -f "${scenario}" ] && [ ! -f "${TMPDIR}/main-push-cut-off" ]; then
+    cut_off=$(jq -r '.main_push_cut_off // empty' "${scenario}")
+    if [ -n "${cut_off}" ]; then
+      : > "${TMPDIR}/main-push-cut-off"
+      if [ "${cut_off}" = landed ]; then "${REAL_GIT}" "$@"; fi
+      echo "simulated push timeout" >&2
+      exit 124
+    fi
+  fi
+done
 # A push of the round's CI branch that takes time (scenario
 # `branch_push_seconds`) moves the fake clock (refresh_publish_date.sh) on, as
 # a slow push would: the step's next `date +%s` comes that much later.

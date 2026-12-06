@@ -149,6 +149,12 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                     print(f"accepted snapshot {sha} passed its own CI run {run_id}")
                     return 0
                 if conclusion == "failure" and rerun_attempt is None:
+                    # Read again: the view above took its time. A rerun that
+                    # could not be waited for is not started.
+                    if _now() - start >= TIMEOUT_SECONDS or (deadline is not None and _wall() >= deadline):
+                        print(f"::error title=Accepted snapshot CI::ci run {run_id} attempt {attempt} failed, "
+                              "with no time left to rerun it; " + revert_hint(sha))
+                        return 1
                     print(f"::warning title=Accepted snapshot CI rerun::ci run {run_id} attempt {attempt} "
                           "failed; rerunning its failed jobs once")
                     if not _gh_ok(["run", "rerun", str(run_id), "--failed", "--repo", repo]):

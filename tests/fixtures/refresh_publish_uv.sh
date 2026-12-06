@@ -36,6 +36,14 @@ fi
 if [ "$(jq -r '.reproduce_leaves_published // false' "${scenario}")" = true ]; then
   git read-tree -u --reset "${11}^"
 fi
+# A reproduction killed inside `git read-tree -u` of its control run, after
+# it wrote the files only the published tree has (those SHA deletes) but
+# before the index tracked them: they are left untracked.
+if [ "$(jq -r '.reproduce_leaves_untracked // false' "${scenario}")" = true ]; then
+  while IFS= read -r path; do
+    git show "${11}^:${path}" > "${path}"
+  done < <(git diff --no-renames --name-only --diff-filter=D "${11}^" "${11}")
+fi
 # A reproduction that left HEAD on another commit (SHA's parent), with a
 # clean tree there.
 if [ "$(jq -r '.reproduce_moves_head // false' "${scenario}")" = true ]; then

@@ -4,6 +4,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import textwrap
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,7 +114,7 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = ('git commit --allow-empty -m "Never ran CI"\n'
                  'SNAPSHOT_SHA=$(git rev-parse HEAD)\n' + before)
     elif guard == "unverified_commit_before_dispatch":
-        before = "gh workflow run ci.yml \\\n"
+        before = "if ! timeout -k 10 120 gh workflow run ci.yml \\\n"
         after = 'git commit --allow-empty -m "Never ran CI"\n' + before
     elif guard == "poll_by_listing":
         # Keep re-reading the branch listing after the run was found.
@@ -159,7 +160,8 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = "if false; then"
     elif guard == "no_accepted_ci":
         # Leave the accepted SHA without its own exact-SHA CI run.
-        before = 'if gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" -f scope=paths; then'
+        before = ('if timeout -k 10 120 gh workflow run ci.yml --ref "${BRANCH}" --repo "${GITHUB_REPOSITORY}" '
+                  '-f scope=paths; then')
         after = "if true; then"
     elif guard == "reproduce_unreset_tree":
         # Reproduce on the working tree as the refresh left it, not the tested SHA's.
@@ -170,7 +172,7 @@ def remove_publication_guard(script: str, guard: str) -> str:
         after = ":"
     elif guard == "reproduce_tree_left":
         # Leave the tree as the reproduction left it.
-        before, after = 'if ! git reset -q --hard "${SNAPSHOT_SHA}" || \\', "if false || \\"
+        before, after = 'git reset -q --hard "${SNAPSHOT_SHA}" || restored=""', ":"
     elif guard == "reproduce_restore_not_fatal":
         # A tree that cannot be put back answers "not reproduced", as before.
         before = 'stopping without publishing"\n    exit 1'
@@ -191,20 +193,56 @@ def remove_publication_guard(script: str, guard: str) -> str:
         before, after = push + between + check, check + "  " + push
     elif guard == "discovery_from_the_deadline":
         # Look for an unlisted run until minute 220, however late its dispatch returned.
-        before = "$(( dispatched_at + 10 * 60 ))"
-        after = "$(( CI_WAIT_DEADLINE + 10 * 60 ))"
+        before = 'if [ "$(date +%s)" -ge $(( dispatched_at + 10 * 60 )) ]'
+        after = 'if [ "$(date +%s)" -ge $(( CI_WAIT_DEADLINE + 10 * 60 )) ]'
     elif guard == "deadline_drops_discovery":
         # Stop at the CI wait deadline before the dispatched run is found.
         before = 'if [ -n "${ci_run_id}" ]; then\n        ci_wait_limit='
         after = 'if true; then\n        ci_wait_limit='
     elif guard == "reproduce_tree_unchecked":
         # Trust the reset to have put the snapshot's files back.
-        before = '[ -n "$(git status --porcelain --untracked-files=no)" ]; then'
+        before = '! tree_status=$(git status --porcelain --untracked-files=no) || [ -n "${tree_status}" ]; then'
         after = "false; then"
+    elif guard == "reproduce_status_unchecked":
+        # Read the status without checking that it ran, as before.
+        before = '! tree_status=$(git status --porcelain --untracked-files=no) || [ -n "${tree_status}" ]; then'
+        after = '[ -n "$(git status --porcelain --untracked-files=no)" ]; then'
     elif guard == "reproduce_head_unchecked":
         # Trust the reset to have put HEAD back on the snapshot.
-        before = '[ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \\'
-        after = "false || \\"
+        before = '! head=$(git rev-parse HEAD) || [ "${head}" != "${SNAPSHOT_SHA}" ]; then'
+        after = "false; then"
+    elif guard == "reproduce_leftover_status_unchecked":
+        # Read the status of the published-only files without checking that it ran.
+        before = ('! leftover=$(git status --porcelain --untracked-files=all --ignored -- "${published_only[@]}") || \\\n'
+                  '       [ -n "${leftover}" ]; then')
+        after = '[ -n "$(git status --porcelain --untracked-files=all --ignored -- "${published_only[@]}")" ]; then'
+    elif guard == "reproduce_leftovers_kept":
+        # Leave untracked whatever a cut-off read-tree wrote.
+        before, after = 'if [ "${#published_only[@]}" -gt 0 ]; then\n    git clean', "if false; then\n    git clean"
+    elif guard == "reproduce_without_time":
+        # Reproduce (and rerun) a failure however late it is read.
+        before = "if ! ci_time_left; then\n            echo \"::warning title=Snapshot CI not rerun::"
+        after = before.replace("if ! ci_time_left;", "if false;")
+    elif guard == "rerun_without_time":
+        # Rerun after the reproduction however much time it took.
+        before = "if ! ci_time_left; then\n                echo \"::warning title=Snapshot CI not rerun::"
+        after = before.replace("if ! ci_time_left;", "if false;")
+    elif guard == "unchecked_dispatch":
+        # A plain dispatch, as before: one that fails stops the step, its run
+        # (if it started) left going.
+        before = "if ! timeout -k 10 120 gh workflow run ci.yml \\\n"
+        after = "gh workflow run ci.yml \\\n"
+        assert script.count("-f scope=paths; then\n    dispatch_failed=1") == 1
+        script = script.replace("-f scope=paths; then\n    dispatch_failed=1",
+                                "-f scope=paths\n  if false; then\n    dispatch_failed=1")
+    elif guard == "failed_dispatch_search_unbounded":
+        # Look for the run of a failed dispatch as long as for any other.
+        before = 'if [ -n "${dispatch_failed}" ] && [ -z "${ci_run_id}" ]'
+        after = 'if false && [ -z "${ci_run_id}" ]'
+    elif guard == "no_landed_check":
+        # Read a push cut off after it landed as a race, as before.
+        before = 'if [ "$(git rev-parse origin/main)" = "${SNAPSHOT_SHA}" ]; then'
+        after = "if false; then"
     elif guard == "round_deadline_from_publication":
         # Count the round deadline from publication, as before REFRESH_STARTED_AT.
         before = "ROUND_START_DEADLINE=$(( REFRESH_STARTED_AT + 156 * 60 ))"
@@ -309,12 +347,22 @@ class PublicationRepo:
         started_minutes_ago: int | None = None,
         dispatch_seconds: int = 0,
         branch_push_seconds: int = 0,
+        dispatch_faults: list[str | None] | None = None,
+        git_status_fails: str | None = None,
+        main_push_cut_off: str | None = None,
+        reproduce_leaves_untracked: bool = False,
+        clean_noop: bool = False,
+        snapshot_renames: tuple[str, str] | None = None,
         wall_seconds: float = 60,
     ) -> subprocess.CompletedProcess[str]:
         if changed:
             snapshot = self.clone / "src/trusted_router/data/openrouter_snapshot.json"
             snapshot.write_text('{"generated": true}\n')
             self.git("add", str(snapshot))
+        if snapshot_renames is not None:
+            # The snapshot commit also renames a published file: the old
+            # path is one only the published tree has.
+            self.git("mv", "--", *snapshot_renames)
         # A self-healed parser or new alias vectors in the same snapshot.
         for flag, path in ((parser_change, PARSER), (vectors_change, VECTORS)):
             if flag:
@@ -347,10 +395,26 @@ class PublicationRepo:
         if branch_push_seconds:
             # A push of the round's CI branch that moves the fake clock on.
             scenario["branch_push_seconds"] = branch_push_seconds
+        if dispatch_faults is not None:
+            # Per ci.yml dispatch call: None, "before" (no run) or "after" (run started).
+            scenario["dispatch_faults"] = dispatch_faults
+        if git_status_fails:
+            scenario["git_status_fails"] = git_status_fails
+        if main_push_cut_off is not None:
+            # The first main push cut off by its timeout: "landed" or "lost".
+            scenario["main_push_cut_off"] = main_push_cut_off
+        if reproduce_leaves_untracked:
+            scenario["reproduce_leaves_untracked"] = True
+        if clean_noop:
+            scenario["clean_noop"] = True
         env = dict(self.env)
+        # The fake clock starts at a fixed epoch: only the step's own fake
+        # waits move it, never the test's real time.
+        epoch = int(time.time())
+        env["FAKE_EPOCH"] = str(epoch)
         if started_minutes_ago is not None:
             # The job's first step's record of when the refresh began.
-            env["REFRESH_STARTED_AT"] = str(int(time.time()) - started_minutes_ago * 60)
+            env["REFRESH_STARTED_AT"] = str(epoch - started_minutes_ago * 60)
         if move_main:
             peer = self.root / "peer"
             self.git("clone", "-q", str(self.root / "origin.git"), str(peer))
@@ -679,7 +743,10 @@ def test_missing_remote_dispatch_ref_mutation_is_detected(publication_repo: Publ
     assert not any(call[0] == "api" for call in publication_repo.calls)
     assert publication_repo.dispatches == [publication_repo.dispatch("ci.yml", "automation/price-refresh-42")]
     assert "Could not resolve dispatched ref" in result.stderr
-    assert not any(event[0] == "poll" for event in publication_repo.events)
+    # A failed dispatch may still have started a run, so it is looked for;
+    # none is ever listed here, and the step stops 10 minutes later.
+    assert "CI did not pass within 10 minutes of a failed dispatch, its run never listed" in result.stdout
+    assert all(event[2] == "" for event in publication_repo.events if event[0] == "poll")
 
 
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled"])
@@ -701,6 +768,19 @@ def test_publication_rejects_unsuccessful_ci(publication_repo: PublicationRepo, 
     lines = output.read_text().splitlines() if output.exists() else []
     expected = ["snapshot_ci_failed=1234"] if conclusion == "failure" else []
     assert [line for line in lines if line.startswith("snapshot_ci_failed=")] == expected
+
+
+def assert_cancelled_cleanly(result: subprocess.CompletedProcess[str]) -> None:
+    """Every cancel went through: the fake gh refuses a run its polls never
+    named, which the step would only warn about."""
+    assert "could not cancel" not in result.stdout, result.stdout
+    assert "Unexpected run cancel" not in result.stderr, result.stderr
+
+
+def assert_cancelled(repo: PublicationRepo, result: subprocess.CompletedProcess[str]) -> None:
+    """The step ended by cancelling the run it found, by its id, cleanly."""
+    assert repo.calls[-1] == ["run", "cancel", "1234", "--repo", repo.env["GITHUB_REPOSITORY"]]
+    assert_cancelled_cleanly(result)
 
 
 def reruns(repo: PublicationRepo) -> list[list[str]]:
@@ -754,6 +834,8 @@ def test_a_failed_rerun_request_withholds_the_snapshot(publication_repo: Publica
     result = publication_repo.run(run_states=flaky_then_green(), rerun_fault="error")
     assert_snapshot_withheld(publication_repo, result)
     assert "could not rerun the failed jobs of ci run 1234" in result.stdout
+    # A request that timed out may have started the rerun: it is cancelled.
+    assert_cancelled(publication_repo, result)
 
 
 def reproductions(repo: PublicationRepo) -> list[list[str]]:
@@ -890,6 +972,182 @@ def test_a_reproduction_that_leaves_head_elsewhere_stops_the_job(
         assert len(reruns(publication_repo)) == 1
 
 
+RENAMED = ("src/trusted_router/data/provider_models/fixture.json",
+           "src/trusted_router/data/provider_models/fixture_v2.json")
+
+
+@pytest.mark.parametrize("mutation, clean_noop", [(None, False), ("reproduce_leftovers_kept", False), (None, True)])
+def test_a_reproduction_cut_off_inside_read_tree_leaves_no_published_file(
+    publication_repo: PublicationRepo, mutation: str | None, clean_noop: bool,
+) -> None:
+    # The snapshot renames a published file. A control run cut off inside
+    # `git read-tree -u` wrote it back before the index tracked it: the reset
+    # and a status of tracked files both miss it, and the quarantine step's
+    # probes would run with it. It is removed; the failure was a flake, so
+    # the failed jobs are rerun and the snapshot published. A clean that
+    # removed nothing leaves it there, which stops the job.
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="timeout",
+                                  reproduce_leaves_untracked=True, snapshot_renames=RENAMED, mutation=mutation,
+                                  clean_noop=clean_noop)
+    if clean_noop:
+        assert_stopped_on_an_unrestored_tree(publication_repo, result)
+        return
+    assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+    assert (publication_repo.clone / RENAMED[0]).exists() is (mutation is not None)
+    assert (publication_repo.clone / RENAMED[1]).exists()
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_leftover_status_unchecked"])
+def test_a_status_of_the_published_only_files_that_fails_is_not_a_clean_tree(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The control run's leftover is still there (the clean did nothing), and
+    # the status that would show it fails, printing nothing.
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="timeout",
+                                  reproduce_leaves_untracked=True, snapshot_renames=RENAMED, clean_noop=True,
+                                  git_status_fails="published", mutation=mutation)
+    if mutation is None:
+        assert_stopped_on_an_unrestored_tree(publication_repo, result)
+    else:
+        assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+        assert (publication_repo.clone / RENAMED[0]).exists()
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_status_unchecked"])
+def test_a_status_that_fails_is_not_a_clean_tree(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The published files are still in the tree (the reset did nothing), and
+    # the status that would show them fails, printing nothing. Inside `if`,
+    # errexit is off: read unchecked, the empty output looks clean.
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="passes",
+                                  reproduce_leaves_published=True, reset_fault="noop", git_status_fails="tracked",
+                                  mutation=mutation)
+    if mutation is None:
+        assert_stopped_on_an_unrestored_tree(publication_repo, result)
+    else:
+        assert_snapshot_published(publication_repo, result, reruns=("1234:2",))
+
+
+def ci_failed_output(repo: PublicationRepo) -> list[str]:
+    output = Path(repo.env["GITHUB_OUTPUT"])
+    lines = output.read_text().splitlines() if output.exists() else []
+    return [line for line in lines if line.startswith("snapshot_ci_failed=")]
+
+
+@pytest.mark.parametrize("mutation", [None, "reproduce_without_time"])
+def test_a_failure_read_after_minute_210_is_neither_reproduced_nor_rerun(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # Dispatched at minute 209 (the call returns 50 seconds later), the run's
+    # failure is read 5 seconds past minute 210, between two deadline checks.
+    # Nothing could wait for a reproduction or a rerun now: the failure goes
+    # to the quarantine step as it is.
+    result = publication_repo.run(run_states=[("in_progress", None), ("completed", "failure", 1)],
+                                  started_minutes_ago=209, dispatch_seconds=50, mutation=mutation)
+    assert_snapshot_withheld(publication_repo, result)
+    assert ci_failed_output(publication_repo) == ["snapshot_ci_failed=1234"]
+    assert reruns(publication_repo) == []
+    if mutation is None:
+        assert reproductions(publication_repo) == []
+        assert "failed with no time left to reproduce or rerun it" in result.stdout
+    else:
+        assert len(reproductions(publication_repo)) == 1
+
+
+@pytest.mark.parametrize("limit", ["deadline", "poll budget"])
+@pytest.mark.parametrize("mutation", [None, "rerun_without_time"])
+def test_no_rerun_starts_once_the_reproduction_has_used_up_the_time(
+    publication_repo: PublicationRepo, mutation: str | None, limit: str,
+) -> None:
+    # The failure is read in time, but its reproduction (a flake) ends past
+    # minute 210, or after the round's 480 polls' worth of time: a rerun now
+    # could not be waited for, so the failure goes to the quarantine step.
+    late = {"deadline": {"started_minutes_ago": 209, "reproduce_seconds": 120},
+            "poll budget": {"reproduce_seconds": 480 * 15}}[limit]
+    result = publication_repo.run(run_states=flaky_then_green(), reproduce="passes", mutation=mutation,
+                                  **late)  # type: ignore[arg-type]
+    assert len(reproductions(publication_repo)) == 1
+    if mutation is None:
+        assert_snapshot_withheld(publication_repo, result)
+        assert reruns(publication_repo) == []
+        assert ci_failed_output(publication_repo) == ["snapshot_ci_failed=1234"]
+        assert "its reproduction left no time to rerun it" in result.stdout
+    else:
+        assert len(reruns(publication_repo)) == 1
+
+
+@pytest.mark.parametrize("mutation", [None, "unchecked_dispatch"])
+def test_a_dispatch_that_fails_after_starting_its_run_is_still_waited_for(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The dispatch call timed out (or failed) after GitHub had started the
+    # run. It is the exact SHA's run all the same: found, waited for and,
+    # once green, the snapshot published. A failed dispatch that stopped the
+    # step left that run going on a deleted branch.
+    result = publication_repo.run(dispatch_faults=["after"], mutation=mutation)
+    if mutation is None:
+        assert_snapshot_published(publication_repo, result)
+        assert "the ci.yml dispatch for" in result.stdout and "failed or timed out" in result.stdout
+    else:
+        assert result.returncode != 0 and publication_repo.main == publication_repo.base
+        assert not any(call[:2] in (["run", "list"], ["run", "cancel"]) for call in publication_repo.calls)
+
+
+@pytest.mark.parametrize("mutation", [None, "failed_dispatch_search_unbounded"])
+def test_a_failed_dispatch_with_no_run_is_looked_for_10_minutes(
+    publication_repo: PublicationRepo, mutation: str | None,
+) -> None:
+    # The dispatch failed before any run started: nothing is ever listed. Its
+    # run is looked for 10 minutes after the call returned, not the round's
+    # 120, and the step stops with nothing to cancel.
+    result = publication_repo.run(dispatch_faults=["before"], polls=[[]], mutation=mutation,
+                                  wall_seconds=LONG_WAIT_SECONDS)
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert publication_repo.main == publication_repo.base and publication_repo.dispatched_shas == []
+    listings = [call for call in publication_repo.calls if call[:2] == ["run", "list"]]
+    if mutation is None:
+        assert "CI did not pass within 10 minutes of a failed dispatch, its run never listed" in result.stdout
+        assert len(listings) == 40  # four a minute, the 41st poll's check stops it
+    else:
+        assert len(listings) == 480
+    assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
+
+
+def test_an_accepted_dispatch_that_fails_still_hands_the_sha_to_the_next_step(
+    publication_repo: PublicationRepo,
+) -> None:
+    # The accepted SHA's own dispatch failed or timed out (here after its run
+    # started). The push stands; the next step looks for the run either way
+    # and fails the refresh loudly if none passes.
+    result = publication_repo.run(advance_main={"dispatches": 1, "path": None}, dispatch_faults=[None, "after"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    output = Path(publication_repo.env["GITHUB_OUTPUT"]).read_text()
+    assert f"accepted_sha={publication_repo.main}" in output and "validated=true" in output
+    assert "could not dispatch ci.yml for the accepted snapshot" in result.stdout
+
+
+@pytest.mark.parametrize("cut_off, mutation", [("landed", None), ("landed", "no_landed_check"), ("lost", None)])
+def test_a_main_push_cut_off_by_its_timeout(
+    publication_repo: PublicationRepo, cut_off: str, mutation: str | None,
+) -> None:
+    # A push cut off after it reached main published the snapshot: the fetch
+    # after it shows main at the snapshot, which is no race. One cut off
+    # before stops the step, main unchanged.
+    result = publication_repo.run(main_push_cut_off=cut_off, mutation=mutation)
+    if cut_off == "landed" and mutation is None:
+        assert_snapshot_published(publication_repo, result)
+    elif cut_off == "landed":
+        assert publication_repo.main == publication_repo.dispatched_sha  # it landed all the same
+        assert "main raced the checked snapshot push" in result.stdout
+        output = Path(publication_repo.env["GITHUB_OUTPUT"])
+        assert not output.exists() or "validated=true" not in output.read_text()
+    else:
+        assert result.returncode == 1, result.stdout + result.stderr
+        assert f"the push of {publication_repo.dispatched_sha} to main timed out without landing" in result.stdout
+        assert publication_repo.main == publication_repo.base
+
+
 @pytest.mark.parametrize("started, mutation, rounds", [
     (150, None, 2),  # minute 150 of the refresh: a second round still starts
     (157, None, 1),  # minute 157: no time remains for another exact-SHA CI run
@@ -931,7 +1189,7 @@ def test_a_round_waits_for_ci_only_until_minute_210_of_the_refresh(
         assert_snapshot_withheld(publication_repo, result)
         assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
         assert len(polls) == 4
-        assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+        assert_cancelled(publication_repo, result)
 
 
 def test_no_ci_run_is_dispatched_from_minute_210(publication_repo: PublicationRepo) -> None:
@@ -971,12 +1229,11 @@ def test_a_run_dispatched_just_before_minute_210_is_found_and_cancelled(
     result = publication_repo.run(polls=not_listed_then(IN_PROGRESS), started_minutes_ago=209,
                                   dispatch_seconds=120, mutation=mutation)
     assert_snapshot_withheld(publication_repo, result)
-    repo = publication_repo.env["GITHUB_REPOSITORY"]
     polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
     if mutation is None:
         assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
         assert len(polls) == 4  # found at the third, stopped at the fifth's deadline check
-        assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", repo]
+        assert_cancelled(publication_repo, result)
     else:
         assert len(polls) == 0
         assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
@@ -988,8 +1245,8 @@ def test_a_run_never_listed_is_looked_for_10_minutes_after_its_dispatch(publicat
     assert "CI did not pass within the refresh's time limit (minute 210), its run never listed" in result.stdout
     listings = [call for call in publication_repo.calls if call[:2] == ["run", "list"]]
     # The dispatch returned at minute 211: minute 211 to minute 221 at four
-    # polls a minute, give or take a poll.
-    assert 39 <= len(listings) <= 41
+    # polls a minute; the 41st poll's check stops it.
+    assert len(listings) == 40
     assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
 
 
@@ -1020,23 +1277,36 @@ def test_a_dispatch_that_returns_past_minute_220_is_still_found_and_cancelled(
     result = publication_repo.run(polls=not_listed_then(IN_PROGRESS), started_minutes_ago=209,
                                   dispatch_seconds=12 * 60, mutation=mutation)
     assert_snapshot_withheld(publication_repo, result)
-    repo = publication_repo.env["GITHUB_REPOSITORY"]
     polls = [call for call in publication_repo.calls if call[:2] in (["run", "list"], ["run", "view"])]
     if mutation is None:
         assert "CI did not pass within the refresh's time limit (minute 210)" in result.stdout
         assert len(polls) == 4  # found at the third, stopped at the fifth's deadline check
-        assert publication_repo.calls[-1] == ["run", "cancel", "1234", "--repo", repo]
+        assert_cancelled(publication_repo, result)
     else:
         # The first poll's deadline check gives up before the run is listed.
         assert len(polls) == 0
         assert not any(call[:2] == ["run", "cancel"] for call in publication_repo.calls)
 
 
+# Every command of the publication step that can wait on GitHub for long:
+# each must be bounded by timeout(1).
+BOUNDED = {
+    "round branch push": 'git push --force origin "HEAD:refs/heads/${BRANCH}"',
+    "accepted branch push": 'git push --force origin "${SNAPSHOT_SHA}:refs/heads/${BRANCH}"',
+    "main push": 'git push origin "HEAD:refs/heads/main"',
+    "branch deletion": 'git push origin --delete "${BRANCH}"',
+    "round dispatch": "gh workflow run ci.yml \\\n    --ref",
+    "accepted dispatch": 'gh workflow run ci.yml --ref "${BRANCH}"',
+    "recompute dispatch": "gh workflow run refresh-prices.yml",
+    "rerun request": 'gh run rerun "${ci_run_id}"',
+}
+
+
 def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     workflow = yaml.safe_load((ROOT / ".github/workflows/refresh-prices.yml").read_text())
     job = workflow["jobs"]["refresh"]
     steps = {step.get("name"): step for step in job["steps"]}
-    script = steps["Commit, verify, and push if changed"]["run"]
+    script = textwrap.dedent(steps["Commit, verify, and push if changed"]["run"])
     # The clock starts at the job's first step: setup is charged, not assumed.
     assert job["steps"][0]["run"] == 'echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"'
 
@@ -1045,19 +1315,21 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
         assert match is not None, name
         return int(match[1])
 
-    found = re.search(r"timeout -k (\d+) (\d+) uv run python -m scripts\.pricing\.quarantine reproduce", script)
-    assert found is not None
-    reproduce = (int(found[1]) + int(found[2])) / 60
-    # The round's branch push is bounded and comes before the last deadline
-    # check, so no dispatch starts at or after minute 210 however long the
-    # push took; an unlisted run is looked for from when its dispatch returned.
-    branch_push = re.search(r'timeout -k (\d+) (\d+) git push --force origin "HEAD:refs/heads/\$\{BRANCH\}"', script)
-    assert branch_push is not None and (int(branch_push[1]) + int(branch_push[2])) / 60 <= 3
-    assert re.search(r'timeout -k \d+ \d+ git push --force origin "\$\{SNAPSHOT_SHA\}:refs/heads/\$\{BRANCH\}"',
-                     script)
-    order = [script.index(branch_push[0]),
+    def bound(command: str) -> float:
+        """Minutes COMMAND may take: timeout's limit plus its kill delay."""
+        found = re.findall(r"timeout -k (\d+) (\d+) " + re.escape(command), script)
+        assert found and script.count(command) == len(found), f"unbounded: {command}"
+        return max(int(kill) + int(limit) for kill, limit in found) / 60
+
+    reproduce = bound("uv run python -m scripts.pricing.quarantine reproduce")
+    call = max(bound(command) for command in BOUNDED.values())  # each bounded call
+    api = 10 / 60  # each unbounded GitHub call (gh api, run list/view/cancel, fetch)
+    # The round's branch push comes before the last deadline check, so no
+    # dispatch starts at or after minute 210 however long the push took; an
+    # unlisted run is looked for from when its dispatch returned.
+    order = [script.index(BOUNDED["round branch push"]),
              script.index('if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then\n    queue_recompute'),
-             script.index('gh workflow run ci.yml \\\n    --ref "${BRANCH}"'),
+             script.index(BOUNDED["round dispatch"]),
              script.index("dispatched_at=$(date +%s)")]
     assert order == sorted(order)
     discovery = re.search(r"dispatched_at \+ (\d+) \* 60", script)
@@ -1065,18 +1337,47 @@ def test_the_publication_time_limits_fit_the_job_timeout() -> None:
     accepted = re.search(r'--deadline "\$\(\( REFRESH_STARTED_AT \+ (\d+) \* 60 \)\)"',
                          steps["Wait for the accepted snapshot's own CI run"]["run"])
     assert accepted is not None
-    # Minutes of a dispatch call, of polls between deadline checks, of pushes
-    # and acceptance tries, of a cancel, and of the steps after these.
-    dispatch_call, between_checks, pushes, cancel, later = 1, 2, 12, 1, 10
-    publication_ends = (minutes("CI_WAIT_DEADLINE") + max(reproduce, dispatch_call + int(discovery[1]))
-                        + between_checks + pushes)
-    # Then the accepted snapshot's CI wait, stopped by its deadline, or the
-    # quarantine step, stopped by its own timeout.
-    assert publication_ends < int(accepted[1])
+
+    # The CI wait: minute 210, the polls between two deadline checks (each a
+    # 15-second sleep, a run view and every fourth a fetch), and the longest
+    # thing started just before: a reproduction, a rerun request, or the
+    # search for a run whose dispatch returned late.
+    between_checks = 4 * (15 / 60 + 2 * api)
+    wait_ends = minutes("CI_WAIT_DEADLINE") + between_checks + max(
+        reproduce + 6 * api, call, call + int(discovery[1]))
+    # A passed run is published. The status bridge: per required context a
+    # POST and up to 5 reads, 2 seconds apart; then up to 4 main pushes, each
+    # failed one followed by a fetch, with 10, 20 and 30 seconds between.
+    contexts = re.search(r'for context in ((?:"[^"]+" ?)+); do', script)
+    assert contexts is not None and (n_contexts := len(re.findall(r'"[^"]+"', contexts[1]))) == 5
+    assert "for status_read in $(seq 1 5); do" in script and "sleep 2; fi" in script
+    tries = re.search(r"for push_try in ((?:\d+ ?)+); do", script)
+    assert tries is not None and (n_tries := len(tries[1].split())) == 4
+    assert "sleep $(( push_try * 10 ))" in script
+    publish = (n_contexts * (6 * api + 4 * 2 / 60) + n_tries * (call + api)
+               + sum(10 * t for t in range(1, n_tries)) / 60)
+    accept_tries = re.search(r"^MAX_ACCEPT_TRIES=(\d+)$", script, re.MULTILINE)
+    assert accept_tries is not None
+    # A fetch and the exact publication; each acceptance try (a fetch, the red
+    # main check, the branch push, the publication); then the accepted
+    # dispatch or a fetch and the recompute dispatch; then the branch's
+    # deletion on exit.
+    publication = ((api + publish) + int(accept_tries[1]) * (2 * api + call + publish)
+                   + (api + call) + call)
+    passed_ends = minutes("CI_WAIT_DEADLINE") + between_checks + publication
+    assert passed_ends < int(accepted[1]), passed_ends
+    cancel, later = api, 10
     worst = max(int(accepted[1]) + cancel + later,
-                publication_ends + steps["Quarantine providers that failed snapshot CI"]["timeout-minutes"] + later)
+                wait_ends + call + steps["Quarantine providers that failed snapshot CI"]["timeout-minutes"] + later)
     assert minutes("ROUND_START_DEADLINE") < minutes("CI_WAIT_DEADLINE")
     assert worst <= job["timeout-minutes"] == 360
+    # The workflow's comment gives the same figures.
+    comment = " ".join(line.strip().lstrip("#").strip() for line in script.splitlines()
+                       if line.strip().startswith("#"))
+    n_bounded = n_tries + int(accept_tries[1]) * (1 + n_tries) + 2
+    for figure in (f"(about minute {round(wait_ends)});", f"{n_bounded} bounded calls",
+                   f"about {round(publication)} minutes in all (about minute {round(passed_ends)})"):
+        assert figure in comment, figure
 
 
 def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRepo) -> None:
@@ -1089,7 +1390,7 @@ def test_the_rerun_shares_the_round_poll_budget(publication_repo: PublicationRep
     calls = publication_repo.calls
     assert len([call for call in calls if call[:2] in (["run", "list"], ["run", "view"])]) == 480
     assert len(reruns(publication_repo)) == 1
-    assert calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+    assert_cancelled(publication_repo, result)
 
 
 @pytest.mark.parametrize("mutation", [None, "reproduce_free"])
@@ -1166,7 +1467,7 @@ def test_publication_cancels_the_dispatched_run_it_stops_waiting_for(
     # Found by the listing once, then polled and cancelled by its id.
     assert len([call for call in calls if call[:2] == ["run", "list"]]) == 1
     assert len([call for call in calls if call[:2] == ["run", "view"]]) == 479
-    assert calls[-1] == ["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]
+    assert_cancelled(publication_repo, result)
 
 
 def test_publication_recomputes_when_main_rewound(publication_repo: PublicationRepo) -> None:
@@ -1258,6 +1559,7 @@ def test_carrying_stops_after_bounded_superseded_rounds(publication_repo: Public
     assert_snapshot_withheld(publication_repo, result, rounds=6)
     assert "main advanced during each of 6 exact-SHA CI runs" in result.stdout
     assert len(cancels(publication_repo)) == 6
+    assert_cancelled_cleanly(result)
 
 
 def cancels(repo: PublicationRepo) -> list[list[str]]:
@@ -1294,6 +1596,7 @@ def test_a_superseded_ci_run_is_cancelled_and_the_snapshot_carried_at_once(
     assert_carried_onto(publication_repo, moved, PARSER)
     assert round_polls(publication_repo) == [4, 13]
     assert cancels(publication_repo) == [["run", "cancel", "1234", "--repo", publication_repo.env["GITHUB_REPOSITORY"]]]
+    assert_cancelled_cleanly(result)
     events = publication_repo.events
     cancel = next(i for i, event in enumerate(events) if event[1:3] == ["run", "cancel"])
     second = [i for i, event in enumerate(events) if event[0] == "ci-dispatch"][1]
@@ -1308,6 +1611,7 @@ def test_a_superseded_ci_run_is_cancelled_before_recomputing(publication_repo: P
     assert_snapshot_withheld(publication_repo, result, rounds=1)
     assert round_polls(publication_repo) == [4]
     assert len(cancels(publication_repo)) == 1
+    assert_cancelled_cleanly(result)
     assert "main gained changes to refresh inputs:" in result.stdout
 
 
@@ -1880,6 +2184,7 @@ def test_a_kept_run_is_cancelled_once_main_changes_a_refresh_input(publication_r
     assert_snapshot_withheld(publication_repo, result, rounds=1)
     assert round_polls(publication_repo) == [8]
     assert len(cancels(publication_repo)) == 1
+    assert_cancelled_cleanly(result)
     assert "main gained changes to refresh inputs:" in result.stdout
 
 

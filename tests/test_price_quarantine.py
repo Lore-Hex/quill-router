@@ -1942,16 +1942,27 @@ def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None
     run = step(workflow_steps(), "Commit, verify, and push if changed")["run"]
     function = run[run.index("failure_reproduces() {"):]
     function = function[:function.index("\n}\n")]
-    # Exactly the tree the CI run tested, then the reproduction's own checks,
-    # the whole call bounded in time (SIGKILL 30 s after its SIGTERM), then the
-    # tree put back at the tested SHA and checked, however the call ended: a
-    # tree that is not exactly that stops the job (exit, not return).
+    # Exactly the tree the CI run tested and the files only the published
+    # tree has, then the reproduction's own checks, the whole call bounded in
+    # time (SIGKILL 30 s after its SIGTERM), then the tree put back at the
+    # tested SHA, those files removed, and everything checked, every git
+    # command's own failure included, however the call ended: a tree that is
+    # not exactly that stops the job (exit, not return).
     order = ["git reset -q --hard HEAD || return 1",
+             'deleted=$(git diff --no-renames --name-only --diff-filter=D "${SNAPSHOT_SHA}^" "${SNAPSHOT_SHA}")'
+             " || return 1",
              "timeout -k 30 1200 uv run python -m scripts.pricing.quarantine reproduce",
              '--repo "${GITHUB_REPOSITORY}" --ci-run "$1" --sha "${SNAPSHOT_SHA}" || rc=$?',
-             'if ! git reset -q --hard "${SNAPSHOT_SHA}" || \\',
-             '[ "$(git rev-parse HEAD)" != "${SNAPSHOT_SHA}" ] || \\',
-             '[ -n "$(git status --porcelain --untracked-files=no)" ]; then',
+             'git reset -q --hard "${SNAPSHOT_SHA}" || restored=""',
+             'git clean -fqx -- "${published_only[@]}" || restored=""',
+             'if ! leftover=$(git status --porcelain --untracked-files=all --ignored -- "${published_only[@]}")'
+             " || \\",
+             '[ -n "${leftover}" ]; then',
+             'restored=""',
+             'if ! head=$(git rev-parse HEAD) || [ "${head}" != "${SNAPSHOT_SHA}" ]; then restored=""; fi',
+             'if ! tree_status=$(git status --porcelain --untracked-files=no) || [ -n "${tree_status}" ]; then',
+             'restored=""',
+             'if [ -z "${restored}" ]; then',
              "stopping without publishing\"\n    exit 1\n",
              'return "${rc}"']
     at = 0

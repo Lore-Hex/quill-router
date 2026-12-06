@@ -92,9 +92,27 @@ poll_move() {
   "${REAL_GIT}" -C "${peer}" rev-parse HEAD > "${TMPDIR}/main-moved"
 }
 
+# Whether run $1 is one the scenario's polls name: only a run the step can
+# have found may be rerun or cancelled, never a guess.
+known_run() {
+  jq -e --arg id "$1" 'any(.polls[][]; (.databaseId | tostring) == $id)' "${scenario}" >/dev/null
+}
+
 if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
   case "${third}" in
     ci.yml)
+      # The scenario's fault, if any, for this dispatch call (1-based, in
+      # call order): "before" fails with no run started; "after" starts the
+      # run, then fails as timeout(1) reports a call it stopped.
+      calls=0
+      if [ -f "${TMPDIR}/dispatch-calls" ]; then read -r calls < "${TMPDIR}/dispatch-calls"; fi
+      calls=$((calls + 1))
+      printf '%s\n' "${calls}" > "${TMPDIR}/dispatch-calls"
+      fault=$(jq -r --argjson call "${calls}" '.dispatch_faults[$call - 1] // empty' "${scenario}")
+      if [ "${fault}" = before ]; then
+        echo "simulated dispatch failure" >&2
+        exit 1
+      fi
       # Dispatch runs the pushed remote ref, never the checkout's mutable HEAD.
       if ! dispatched_sha=$(git --git-dir="${TMPDIR}/origin.git" rev-parse --verify "refs/heads/${ref_arg}^{commit}"); then
         echo "Could not resolve dispatched ref: ${ref_arg}" >&2
@@ -148,6 +166,10 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
         fi
         "${REAL_GIT}" -C "${peer}" push -q origin HEAD:main
         "${REAL_GIT}" -C "${peer}" rev-parse HEAD > "${TMPDIR}/main-moved"
+      fi
+      if [ "${fault}" = after ]; then
+        echo "simulated dispatch timeout after the run started" >&2
+        exit 124
       fi
       ;;
     refresh-prices.yml|deploy.yml) ;;
@@ -208,17 +230,17 @@ elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   record_event poll "${poll}" "${answer}" "${main_sha}"
   printf '%s\n' "${answer}"
 elif [ "${command}" = run ] && [ "${subcommand}" = cancel ]; then
-  # Only the run the poll found may be cancelled, and only once the poll has
-  # found it: the scenario's run id, never a guess.
-  if [ "${third}" != "$(jq -r '.polls[0][0].databaseId' "${scenario}")" ]; then
+  # Only a run the poll can have found may be cancelled: a run id from the
+  # scenario's polls, never a guess.
+  if ! known_run "${third}"; then
     echo "Unexpected run cancel: ${third}" >&2
     exit 1
   fi
 elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
-  # Only the failed jobs of the run the poll found, by its id: never a whole
+  # Only the failed jobs of a run the poll found, by its id: never a whole
   # rerun, another run or a fresh dispatch. The scenario's later polls answer
   # for the rerun's attempt.
-  if [ "${third}" != "$(jq -r '.polls[0][0].databaseId' "${scenario}")" ] || [ -z "${failed_arg}" ]; then
+  if ! known_run "${third}" || [ -z "${failed_arg}" ]; then
     echo "Unexpected run rerun: ${third} failed=${failed_arg}" >&2
     exit 1
   fi
