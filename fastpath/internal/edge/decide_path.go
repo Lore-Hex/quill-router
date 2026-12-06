@@ -605,12 +605,14 @@ func (e *Edge) decide(w http.ResponseWriter, r *http.Request, at time.Time, mark
 	case store.Inserted:
 		dp.count(func(t *decideTally) { t.answered++; t.via[decided.Via]++ })
 		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+1), false))
+		e.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Landed:
 		// The commit's answer was lost or AlreadyExists, and the row read
 		// back is ours: Python's bytes after a read-back (§6).
 		dp.count(func(t *decideTally) { t.answered++; t.readBack++; t.via[decided.Via]++ })
 		writeAnswer(w, http.StatusOK, composed.Render(timing(rpcs+2), true))
+		e.recordProviderChoice(d, composed.GenerationID)
 		return true, passed
 	case store.Unknown:
 		// The commit may have applied: never refunded. Python's 503, the
