@@ -73,7 +73,7 @@ func openFake(t *testing.T, c *calls, s Settings) *Log {
 }
 
 // oneHedge are settings under which a batch is hedged once at most: the hedge
-// comes at Hedge, 450 ms inside the deadline, and the next could come no
+// comes at Hedge, 900 ms inside the deadline, and the next could come no
 // sooner than three times Hedge (the schedule is Hedge, three and seven times
 // Hedge), past the deadline, and sendBatch sends no hedge at or past it. A
 // test that holds a hedged batch's calls open and paces them itself uses
@@ -81,7 +81,7 @@ func openFake(t *testing.T, c *calls, s Settings) *Log {
 // batch is sent exactly twice. With a 20 ms hedge and a 10 s deadline, a
 // runner some 10 ms slower than usual between the hedge and its answer sent
 // the second hedge the schedule allows, at 60 ms.
-var oneHedge = Settings{Deadline: 700 * time.Millisecond, Hedge: 250 * time.Millisecond}
+var oneHedge = Settings{Deadline: 1400 * time.Millisecond, Hedge: 500 * time.Millisecond}
 
 // TestAHeldCallIsHedged: a call the server holds is joined by another
 // carrying the same batch, whose answer acknowledges the records long before
@@ -228,6 +228,7 @@ func TestHedgesEndAtTheirLimitAndTheDeadline(t *testing.T) {
 func TestAFailedCallEndsTheBatchOnlyWithNoneUnderWay(t *testing.T) {
 	t.Run("a hedge under way", func(t *testing.T) {
 		fail, answer := make(chan struct{}), make(chan struct{})
+		failNow, answerNow := sync.OnceFunc(func() { close(fail) }), sync.OnceFunc(func() { close(answer) })
 		c := &calls{answer: func(n int, ctx context.Context) error {
 			if n == 0 {
 				<-fail
@@ -240,9 +241,12 @@ func TestAFailedCallEndsTheBatchOnlyWithNoneUnderWay(t *testing.T) {
 		// alone, not their context, so even a runner slow past the deadline
 		// sees the batch end with the hedge's answer, sent exactly twice.
 		l := openFake(t, c, oneHedge)
+		// A test that stops part way ends its calls, so l.Stop, a cleanup
+		// that runs after this one, does not wait on them for ever.
+		t.Cleanup(func() { failNow(); answerNow() })
 		p := l.Publish("la", []byte("la#1"), nil)
 		waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
-		close(fail)
+		failNow()
 		waitUntil(t, "the first call's failure", func() bool {
 			c.mu.Lock()
 			defer c.mu.Unlock()
@@ -253,7 +257,7 @@ func TestAFailedCallEndsTheBatchOnlyWithNoneUnderWay(t *testing.T) {
 			t.Fatalf("the batch ended with its hedge under way: %v", p.err)
 		case <-time.After(30 * time.Millisecond):
 		}
-		close(answer)
+		answerNow()
 		if err := wait(t, p); err != nil {
 			t.Fatalf("the hedge's answer: %v", err)
 		}
