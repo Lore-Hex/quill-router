@@ -217,6 +217,7 @@ from trusted_router.storage_key_usage import (
     chat_browser_key_index_expired,
     chat_browser_key_index_id,
     chat_browser_key_index_prefix,
+    freeze_chat_browser_keys,
     is_users_chat_browser_key,
 )
 from trusted_router.storage_models import (
@@ -224,6 +225,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     ApiKeyAuthContext,
     AppMarkupPayout,
     BedrockGroupBuyAggregate,
@@ -2186,23 +2188,39 @@ class SpannerStore(OperationalAnalyticsReads):
     def add_members(
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
-        members: list[Member] = []
-        with self._database.batch() as batch:
-            for email in emails:
-                user = self.ensure_user(email)
-                member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self._write_entity_batch(batch, "member", _member_id(workspace_id, user.id), member)
-                members.append(member)
-        return members
+        users = [self.ensure_user(email) for email in emails]
+
+        def txn(transaction: Any) -> list[Member]:
+            # One read and at most one mutation per row: a mutation is not
+            # visible to the transaction's later reads, so a repeated email
+            # (or a case variant) must not read and write its row again.
+            resolved: dict[str, Member] = {}
+            for user_id in dict.fromkeys(user.id for user in users):
+                member_key = _member_id(workspace_id, user_id)
+                existing = self._read_entity_tx(transaction, "member", member_key, Member)
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    resolved[user_id] = existing  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id=workspace_id, user_id=user_id, role=role)
+                self._write_entity_tx(transaction, "member", member_key, member)
+                resolved[user_id] = member
+            return [resolved[user.id] for user in users]
+
+        return self._run_in_transaction(txn)
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
-        ids: list[str] = []
+        removed: list[str] = []
         for identifier in user_ids:
             user_id = self._resolve_user_identifier(identifier)
             if user_id is not None:
-                ids.append(_member_id(workspace_id, user_id))
-        if ids:
-            self._delete_entities("member", ids)
+                removed.append(user_id)
+        # Each user once: an id and an email naming one user would put one key
+        # in the delete twice and freeze that user's keys twice.
+        removed = list(dict.fromkeys(removed))
+        if removed:
+            self._delete_entities("member", [_member_id(workspace_id, user_id) for user_id in removed])
+        for user_id in removed:
+            freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:
         return self._list_entities("member", prefix=f"{workspace_id}#", cls=Member)
@@ -2757,6 +2775,7 @@ class SpannerStore(OperationalAnalyticsReads):
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -2780,6 +2799,7 @@ class SpannerStore(OperationalAnalyticsReads):
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=tags,
             scopes=scopes,
             app_id=app_id,

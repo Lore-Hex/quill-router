@@ -72,6 +72,7 @@ sys.path.insert(0, str(ROOT / "src"))
 for _name in [name for name in os.environ if name.startswith("TR_")]:
     del os.environ[_name]
 
+from trusted_router.services.fastpath_frontdoor import pilot_key_python_only  # noqa: E402
 from trusted_router.storage_codec import json_body  # noqa: E402
 from trusted_router.storage_gcp_counter_dml import (  # noqa: E402
     EXCLUSIVE_SCAN_HINT,
@@ -520,8 +521,9 @@ WINDOW_FIELDS = ("limit_daily_microdollars", "limit_weekly_microdollars", "limit
 
 def _python_facts(body: str) -> dict[str, Any]:
     """Python's reading of the body, as the route reads it: whether the
-    authorize reserves on the key (the negation of its skip_key_limit), and
-    whether the key is strict."""
+    authorize reserves on the key (the negation of its skip_key_limit),
+    whether the key is strict, and whether Python admits it alone
+    (``pilot_key_python_only``, which keeps it off a lease)."""
     try:
         key = decode_auth_record(body, ApiKey)
         shards = key_usage_shard_count(key)
@@ -529,24 +531,32 @@ def _python_facts(body: str) -> dict[str, Any]:
         return {"error": type(exc).__name__}
     capped = key.limit_microdollars is not None
     return {"error": None, "capped": capped, "strict": bool(key.budget_strict),
-            "key_hold": capped or bool(key.budget_strict), "shards": shards}
+            "key_hold": capped or bool(key.budget_strict), "shards": shards,
+            "python_only": pilot_key_python_only(key)}
 
 
 def _go_facts(body: str) -> str | dict[str, Any]:
     """gwstate.ParseKey's expected reading of a key with a lifetime limit set,
     the edge's own rule: its Cap when the limit is a JSON integer from 0 to
     int64's largest, the key is not strict, and its windows are ones Go
-    reads; else "key_limit", today's reason, whatever the windows say.
-    "uncapped" is a key with no lifetime limit, "key_shape:<field>" one whose
-    earlier fields Go does not read."""
+    reads; else "key_limit", today's reason, whatever the windows say. A key
+    carrying python_admission_only true is "key_limit" with a limit or
+    without one. "uncapped" is a key with no lifetime limit, "key_shape:<field>"
+    one whose earlier fields Go does not read (python_admission_only anything
+    but a JSON bool among them)."""
     data = json.loads(body)
     strict = data.get("budget_strict", False)
     if not isinstance(strict, bool):
         return "key_shape:budget_strict"
+    python_only = data.get("python_admission_only", False)
+    if not isinstance(python_only, bool):
+        return "key_shape:python_admission_only"
     shards = data.get("usage_shard_count", 1)
     if "usage_shard_count" in data and (not _int64(shards) or not 1 <= shards <= MAX_KEY_USAGE_SHARDS):
         return "key_shape:usage_shard_count"
     limit = data.get("limit_microdollars")
+    if python_only:
+        return "key_limit"
     if limit is None:
         return "uncapped"
     if not _int64(limit) or limit < 0 or strict:
@@ -568,6 +578,7 @@ def facts_case(name: str, labels: tuple[str, ...] = (), **fields: Any) -> dict[s
         # Where Go reads a cap, Python's route reserves on the key for it,
         # the key is not strict, and the two read one shard count.
         assert python["error"] is None and python["capped"] and not python["strict"], (name, python)
+        assert not python["python_only"], (name, python)
         assert python["shards"] == go["shards"], (name, python, go)
     outcome = "cap" if isinstance(go, dict) else go.split(":")[0]
     return {"name": name, "labels": sorted({*labels, outcome}), "body": body, "python": python, "go": go}
@@ -624,6 +635,24 @@ def facts_cases() -> list[dict[str, Any]]:
         include_byok_in_limit=False)
     add("limit_byok_as_string", ("integer", "exclude_byok"), limit_microdollars=10_000_000,
         include_byok_in_limit="no")
+    # python_admission_only: true keeps the key on Python, capped or not;
+    # false or absent leaves it as it was; anything else Go does not read.
+    add("python_only_with_limit", ("python_only",), limit_microdollars=10_000_000, python_admission_only=True)
+    add("python_only_no_limit", ("python_only",), python_admission_only=True)
+    add("python_only_with_limit_and_window", ("python_only", "windows"), limit_microdollars=10_000_000,
+        limit_daily_microdollars=1_000, python_admission_only=True)
+    add("python_only_two_shards", ("python_only", "multi_shard"), limit_microdollars=10_000_000,
+        usage_shard_count=2, python_admission_only=True)
+    add("python_only_chat_member_key", ("python_only",), limit_microdollars=5_000_000,
+        include_byok_in_limit=True, expires_at="2026-12-03T12:00:00Z", python_admission_only=True)
+    add("python_only_false", ("integer", "python_only"), limit_microdollars=10_000_000,
+        python_admission_only=False)
+    add("python_only_absent", ("integer", "python_only"), limit_microdollars=10_000_000,
+        python_admission_only=ABSENT)
+    add("python_only_null", ("python_only",), limit_microdollars=10_000_000, python_admission_only=None)
+    add("python_only_string", ("python_only",), limit_microdollars=10_000_000, python_admission_only="true")
+    add("python_only_number", ("python_only",), limit_microdollars=10_000_000, python_admission_only=1)
+    add("python_only_list", ("python_only",), limit_microdollars=10_000_000, python_admission_only=[True])
     return cases
 
 

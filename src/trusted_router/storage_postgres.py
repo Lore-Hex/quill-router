@@ -143,6 +143,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
     FUTURE_SAMPLE_SKEW_SECONDS,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -657,6 +658,11 @@ def _video_due_id(job: VideoJob) -> str:
 
 #: Statement bound for the best-effort starter-session gate (services/starter_session_gate.py).
 STARTER_SESSION_STATEMENT_MS = 500
+
+
+# How many times an add inserts a member row that a concurrent removal keeps
+# taking away before it gives up (PostgresStore._add_member_tx).
+_MEMBER_INSERT_ATTEMPTS = 3
 
 
 class PostgresStore(OperationalAnalyticsReads):
@@ -2319,12 +2325,40 @@ class PostgresStore(OperationalAnalyticsReads):
         emails: list[str],
         role: str = "member",
     ) -> list[Member]:
-        members = [Member(workspace_id, self.ensure_user(email).id, role) for email in emails]
+        users = [self.ensure_user(email) for email in emails]
+
         def txn(conn: Any) -> list[Member]:
-            for member in members:
-                self._write_entity_tx(conn, "member", member_id(workspace_id, member.user_id), member)
-            return members
+            # Each row once, locked in id order, so two adds naming the same
+            # users in different orders cannot deadlock.
+            resolved = {
+                user_id: self._add_member_tx(conn, workspace_id, user_id, role)
+                for user_id in sorted({user.id for user in users})
+            }
+            return [resolved[user.id] for user in users]
+
         return self._run_transaction(txn)
+
+    def _add_member_tx(self, conn: Any, workspace_id: str, user_id: str, role: str) -> Member:
+        member_key = member_id(workspace_id, user_id)
+        member = Member(workspace_id, user_id, role)
+        # FOR UPDATE locks no absent row under READ COMMITTED, so a manager row
+        # another transaction commits after the read would be overwritten by an
+        # upsert. Insert only while the row is absent; when the insert finds
+        # one, read it again, now locked. A row removed in between leaves
+        # nothing to lock, so try again, a few times, and never write a row
+        # this transaction has not locked.
+        for _attempt in range(_MEMBER_INSERT_ATTEMPTS):
+            existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+            if existing is not None:
+                break
+            if self._insert_entity_once_tx(conn, "member", member_key, member):
+                return member
+        else:
+            raise StoreConflict("member row kept vanishing between its insert and its read")
+        if existing.role in MANAGER_ROLES:
+            return existing  # an add never rewrites a manager (MANAGER_ROLES)
+        self._write_entity_tx(conn, "member", member_key, member)
+        return member
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
         self._not_implemented("remove_members")
@@ -3525,6 +3559,7 @@ class PostgresStore(OperationalAnalyticsReads):
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -3552,6 +3587,7 @@ class PostgresStore(OperationalAnalyticsReads):
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=dict(tags or {}),
         )
         key.secret_hash = hash_api_key(raw, key.salt)

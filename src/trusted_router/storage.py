@@ -60,6 +60,7 @@ from trusted_router.storage_gcp_codec import (
 )
 from trusted_router.storage_generations import InMemoryGenerations
 from trusted_router.storage_group_buy import InMemoryBedrockGroupBuy
+from trusted_router.storage_key_usage import freeze_chat_browser_keys
 from trusted_router.storage_keys import InMemoryApiKeys
 from trusted_router.storage_legacy_trust import trust_program_armed
 from trusted_router.storage_models import (
@@ -67,6 +68,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -1187,20 +1189,29 @@ class InMemoryStore:
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
         with self._lock:
-            members: list[Member] = []
-            for email in emails:
-                user = self.ensure_user(email)
-                member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self.members[(workspace_id, user.id)] = member
-                members.append(member)
-            return members
+            users = [self.ensure_user(email) for email in emails]
+            resolved: dict[str, Member] = {}
+            for user_id in dict.fromkeys(user.id for user in users):
+                existing = self.members.get((workspace_id, user_id))
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    resolved[user_id] = existing  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id=workspace_id, user_id=user_id, role=role)
+                self.members[(workspace_id, user_id)] = member
+                resolved[user_id] = member
+            return [resolved[user.id] for user in users]
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
+        removed: list[str] = []
         with self._lock:
             for identifier in user_ids:
                 user_id = self._resolve_user_identifier(identifier)
                 if user_id is not None:
                     self.members.pop((workspace_id, user_id), None)
+                    removed.append(user_id)
+        # An id and an email naming one user freeze that user's keys once.
+        for user_id in dict.fromkeys(removed):
+            freeze_chat_browser_keys(self, workspace_id, user_id)
 
     def list_members(self, workspace_id: str) -> list[Member]:
         with self._lock:
@@ -1533,6 +1544,7 @@ class InMemoryStore:
         limit_monthly_microdollars: int | None = None,
         budget_alert_only: bool = False,
         budget_strict: bool = False,
+        python_admission_only: bool = False,
         tags: dict[str, str] | None = None,
         scopes: list[str] | None = None,
         app_id: str = "",
@@ -1552,6 +1564,7 @@ class InMemoryStore:
             limit_monthly_microdollars=limit_monthly_microdollars,
             budget_alert_only=budget_alert_only,
             budget_strict=budget_strict,
+            python_admission_only=python_admission_only,
             tags=tags,
             scopes=scopes,
             app_id=app_id,

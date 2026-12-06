@@ -247,6 +247,15 @@ func ParseKey(body string) KeyFacts {
 	if !ok {
 		return keyShape("budget_strict")
 	}
+	// ApiKey.python_admission_only: Python admits every request on the key
+	// itself, holding each estimate in the key's rows, so the edge answers
+	// none of them, whatever else the key carries. Absent is false (a key
+	// stored before the field); anything but a JSON bool is key_shape, so a
+	// value Go cannot read keeps the key out too.
+	pythonOnly, ok := f.boolean("python_admission_only")
+	if !ok {
+		return keyShape("python_admission_only")
+	}
 	// storage_gcp_counters.key_usage_shard_count, which the route calls on
 	// every authorize: absent is 1, and what it cannot read as 1 to 64 is a
 	// raise (500). Go reads a JSON integer 1 to 64 and passes the rest.
@@ -281,6 +290,12 @@ func ParseKey(body string) KeyFacts {
 		k.Reason = tagReason
 	case app != "":
 		k.Reason = ReasonKeyApp
+	case pythonOnly:
+		// At the cap's place in the fact order, as Python's pilot keeps the
+		// key out as key_cap (pilot_key_capped), and with no Cap, so no
+		// fastpath_pilot_soft_caps mode reads or answers it: a key carrying
+		// the field is key_limit with a cap or without one.
+		k.Reason = ReasonKeyLimit
 	case f.set("limit_microdollars"):
 		// A lifetime cap keeps the key out, as it always has, unless every
 		// part of it is one the soft-cap rule reads exactly: the limit a
@@ -398,6 +413,7 @@ var consultedKeyFields = map[string]string{
 	"limit_monthly_microdollars": "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"limit_weekly_microdollars":  "Windows.Limits (key_shape:<field> unless a JSON integer in int64)",
 	"lookup_hash":                "LookupHash",
+	"python_admission_only":      "key_limit when true, with a cap or without (key_shape:python_admission_only unless a JSON bool)",
 	"scopes":                     "key_scope",
 	"tags":                       "Tags, key_tags",
 	"usage_shard_count":          "Windows.Shards (key_shape:usage_shard_count unless an integer 1 to 64)",

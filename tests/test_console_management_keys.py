@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 from fastapi.testclient import TestClient
 
 from trusted_router.storage import STORE
+from trusted_router.storage_models import Member
 
 PATH = "/console/api-keys/management"
 ORIGIN = {"Origin": "http://testserver"}
@@ -104,7 +105,11 @@ def test_permission_revocation_hides_form_and_blocks_old_confirmation(client: Te
     data = form(client)
     workspace = owner["workspace"]
     before = len(STORE.list_keys(workspace.id))
-    STORE.add_members(workspace.id, [owner["user"].email], role="member")
+    # No store method demotes a manager (add_members keeps an owner's or
+    # admin's row), so the revocation is a direct row write.
+    STORE.members[(workspace.id, owner["user"].id)] = Member(
+        workspace_id=workspace.id, user_id=owner["user"].id, role="member",
+    )
     page = client.get("/console/api-keys")
     assert f'action="{PATH}"' not in page.text
     assert 'name="csrf_token"' not in page.text

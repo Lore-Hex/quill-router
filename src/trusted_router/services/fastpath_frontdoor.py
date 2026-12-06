@@ -709,10 +709,19 @@ def key_windows_covered(mode: str, key: ApiKey) -> bool:
     return alert_only is False and mode == "enforce"
 
 
+def pilot_key_python_only(key: ApiKey) -> bool:
+    """A key whose every request Python admits itself, holding the estimate
+    in the key's rows (``ApiKey.python_admission_only``): kept off a lease,
+    as gwstate.ParseKey keeps it off the edge as key_limit. Anything but
+    False keeps it off, so a value a body should never hold fails safe."""
+    return key.python_admission_only is not False
+
+
 def pilot_key_capped(mode: str, key: ApiKey) -> bool:
-    """The cohort's ``key_capped``: a lifetime cap, or spend windows the
-    mode does not cover. A key without either is not capped."""
-    if key.limit_microdollars is not None:
+    """The cohort's ``key_capped``: a key Python admits alone
+    (``pilot_key_python_only``), a lifetime cap, or spend windows the mode
+    does not cover. A key with none of them is not capped."""
+    if pilot_key_python_only(key) or key.limit_microdollars is not None:
         return True
     if all(value is None for value in _window_limits(key)):
         return False
