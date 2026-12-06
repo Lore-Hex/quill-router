@@ -77,10 +77,33 @@ DISCOVERY_EXACT_IDS = frozenset({
 _MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
 
+# Text instruction families, not every upload or re-quantization by a publisher.
+# Use full matches on native IDs; a similarly named community fork is not eligible.
+_CHAT_FAMILIES = tuple(re.compile(pattern) for pattern in (
+    r"google/(?:gemma(?:-\d+)?-(?:[Ee]?\d+(?:[BbMm])?)(?:-[Aa]\d+[Bb])?|translategemma-\d+b)-it",
+    r"microsoft/Phi-[\d.]+-(?:mini|small|medium)(?:-\d+k)?-instruct",
+    r"mistralai/Mistral-(?:\d+B-Instruct-v[\d.]+|Small-[\d.]+-\d+B-Instruct-\d{4})",
+    r"nvidia/AceMath-[\d.]+B-Instruct",
+    r"nvidia/Llama-3\.1-Nemotron-8B-UltraLong-[124]M-Instruct",
+    r"ibm-granite/granite-[\d.]+(?:-\d+b|b)-instruct",
+    r"upstage/SOLAR-[\d.]+B-Instruct-v[\d.]+",
+))
+
 # Shared serving is 256K; the API currently reports the base model's 1M.
 # Full 1M is a separate dedicated offering. Do not raise a lower API limit.
 # https://featherless.ai/blog/minimax-m3-1-flash-is-live-on-featherless
 _SHARED_CONTEXT_CAPS = {"MiniMaxAI/MiniMax-M3.1-Flash": 262_144}
+
+
+def _priced_chat_family(native_id: str, row: dict[str, Any]) -> bool:
+    if not any(pattern.fullmatch(native_id) for pattern in _CHAT_FAMILIES):
+        return False
+    pricing = row.get("pricing")
+    if not isinstance(pricing, dict) or positive_int(row.get("context_length")) is None:
+        return False
+    # Featherless's input/output fields are USD per MILLION, not USD/token.
+    return all((dollars_per_token_to_micro_per_m(pricing.get(k)) or 0) > 0
+               for k in ("prompt", "completion"))
 
 
 def _is_discovery_candidate(row: dict[str, Any]) -> bool:
@@ -90,6 +113,7 @@ def _is_discovery_candidate(row: dict[str, Any]) -> bool:
         and (
             native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
             or native_id in DISCOVERY_EXACT_IDS
+            or _priced_chat_family(native_id, row)
         )
         and row.get("available_on_current_plan") is True
     )
@@ -353,6 +377,8 @@ CATALOG = DirectOpenAIProvider(
         canary_require_message=True,
         canary_require_usage=True,
         canary_require_model_match=True,
+        canary_batch_limit=12,
+        canary_require_visible_content=True,
     ),
     manifest_path=MANIFEST_PATH,
 )

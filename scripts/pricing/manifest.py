@@ -446,8 +446,25 @@ def models_requiring_canary(
         for model_id in discovered_model_ids
         if model_id not in existing
         or existing[model_id].get("routable_reason")
-        in {failure_reason, "delisted-upstream", "awaiting-price"}
+        in {failure_reason, "delisted-upstream", "awaiting-price", "awaiting-canary"}
     )
+
+
+def hourly_canary_window(
+    model_ids: Collection[str], *, limit: int, now: datetime | None = None,
+) -> tuple[str, ...]:
+    """Bound paid probes and rotate the first probe too, in case of account throttling."""
+    ordered = sorted(set(model_ids), key=lambda key: (hashlib.sha256(key.encode()).digest(), key))
+    if not ordered or limit <= 0:
+        return ()
+    hour = int((now or datetime.now(UTC)).timestamp() // 3600)
+    # Even a 429 on the first probe must not strand a fixed first model.
+    size = min(limit, len(ordered))
+    # Interleave blocks; each full sweep also rotates which model leads a block.
+    blocks = (len(ordered) + size - 1) // size
+    sweep, block = divmod(hour, blocks)
+    start = (block * size + sweep) % len(ordered)
+    return tuple((ordered + ordered)[start:start + size])
 
 
 def routable_models_to_recheck(

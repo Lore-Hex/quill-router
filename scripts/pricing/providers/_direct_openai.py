@@ -18,11 +18,13 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.manifest import (
     apply_canary_results,
+    hourly_canary_window,
     models_requiring_canary,
     write_discovered_chat_manifest,
 )
 from scripts.pricing.model_ids import mapped_or_canonical_model_id
 from scripts.pricing.openai_catalog import (
+    ProviderCanaryRateLimited,
     discover_available_priced_chat_catalog,
     discover_openai_chat_catalog,
     probe_openai_chat,
@@ -77,6 +79,8 @@ class DirectOpenAIProviderSpec:
     canary_require_usage: bool = False
     canary_require_message: bool = False
     canary_require_model_match: bool = False
+    canary_batch_limit: int | None = None
+    canary_require_visible_content: bool = False
     canary_endpoint_path: str = "/chat/completions"
     canary_extra_body: dict[str, Any] = field(default_factory=dict)
     canary_prompt: str = "Reply PONG"
@@ -242,26 +246,41 @@ class DirectOpenAIProvider:
                 - operator_holds.keys(),
                 failure_reason="price-unavailable",
             )
-        healthy = {
-            model_id
-            for model_id in checked
-            if probe_openai_chat(
-                base_url=self.spec.base_url,
-                api_key=api_key,
-                model=self.upstream_id_map[model_id],
-                max_tokens=self.spec.canary_max_tokens,
-                expected_content=self.spec.canary_expected_content,
-                require_usage=self.spec.canary_require_usage,
-                require_message=self.spec.canary_require_message,
-                **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
-                endpoint_path=self.spec.canary_endpoint_path,
-                extra_body=self.spec.canary_extra_body,
-                prompt=self.spec.canary_prompt,
+        limit = self.spec.canary_batch_limit
+        scheduled = checked if limit is None else hourly_canary_window(checked, limit=limit)
+        attempted: set[str] = set()
+        healthy: set[str] = set()
+        for model_id in scheduled:
+            try:
+                passed = probe_openai_chat(
+                    base_url=self.spec.base_url,
+                    api_key=api_key,
+                    model=self.upstream_id_map[model_id],
+                    max_tokens=self.spec.canary_max_tokens,
+                    expected_content=self.spec.canary_expected_content,
+                    require_usage=self.spec.canary_require_usage,
+                    require_message=self.spec.canary_require_message,
+                    **({"require_model_match": True} if self.spec.canary_require_model_match else {}),
+                    **({"stop_on_rate_limit": True} if limit is not None else {}),
+                    **({"require_visible_content": True} if self.spec.canary_require_visible_content else {}),
+                    endpoint_path=self.spec.canary_endpoint_path,
+                    extra_body=self.spec.canary_extra_body,
+                    prompt=self.spec.canary_prompt,
+                )
+            except ProviderCanaryRateLimited:
+                break
+            attempted.add(model_id)
+            if passed:
+                healthy.add(model_id)
+        deferred = checked - attempted
+        if deferred:
+            apply_canary_results(
+                discovered, checked_model_ids=deferred, healthy_model_ids=(),
+                failure_reason="awaiting-canary",
             )
-        }
         apply_canary_results(
             discovered,
-            checked_model_ids=checked,
+            checked_model_ids=attempted,
             healthy_model_ids=healthy,
         )
         for model_id, reason in operator_holds.items():
@@ -282,7 +301,8 @@ class DirectOpenAIProvider:
             fetched_url=self.spec.pricing_source_url or catalog_url,
             notes=[
                 f"discovered {len(prices)} priced chat models",
-                f"canaried {len(checked)} new or unhealthy routes; {len(healthy)} passed",
+                f"canaried {len(attempted)} new or unhealthy routes; {len(healthy)} passed",
+                *([f"{len(deferred)} candidates remain held pending a canary"] if deferred else []),
             ],
         )
         self._fetched = True

@@ -866,6 +866,7 @@ def reconcile_manifest_tombstones(
     fresh = source == "api"
     discovery_managed_reasons = {
         "account-unfunded",
+        "awaiting-canary",
         "awaiting-price",
         "delisted-upstream",
         "price-unavailable",
