@@ -90,14 +90,14 @@ def test_picker_javascript_uses_consistent_totals() -> None:
 
 
 @pytest.mark.parametrize("current,old", [
-    ('dom.liveCount.textContent = "600+";',
+    ('dom.liveCount.textContent = breadth;',
      'dom.liveCount.textContent = String(state.catalog.catalog_model_count);'),
     ('dom.providerCount.textContent = "100+";',
      'dom.providerCount.textContent = String(state.catalog.catalog_provider_count);'),
-    ("a catalog of 600+ models across 100+ providers",
+    ("${breadth} across 100+ providers",
      "${state.catalog.catalog_route_count} live routes across "
      "${state.catalog.catalog_provider_count} providers"),
-    ("600+ models", "more than 550 models"),
+    ("${breadth}", "more than 550 models"),
     ("100+ providers", "More than 81 providers"),
 ])
 def test_picker_scan_rejects_old_claims_in_memory(current: str, old: str) -> None:
