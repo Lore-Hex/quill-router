@@ -7,8 +7,8 @@
 # does (infra/secret_manager_audit.tf).
 #
 # No account is exempt, the gateways included: a stolen workload token is
-# exactly the caller these records exist to name. Key uses are few, on the
-# order of 0.1 GB of records a day.
+# exactly the caller these records exist to name. Key uses are few enough to
+# record every one.
 #
 # infra-apply runs as tr-deploy, which cannot write the project IAM policy, so
 # an operator creates this resource with a targeted apply

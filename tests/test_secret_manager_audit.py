@@ -154,3 +154,14 @@ def test_the_daily_baseline_check_expects_kms_data_read_and_nothing_wider(tmp_pa
     exempted = _live_audit_configs()
     exempted[4]["auditLogConfigs"][0]["exemptedMembers"] = ["user:someone@example.com"]
     assert any("exemptedMembers" in line for line in _audit_section_findings(tmp_path, exempted))
+
+
+def test_the_ingestion_alerts_do_not_send_anyone_to_turn_these_records_off() -> None:
+    guard = (ROOT / "infra/log_ingestion_cost_guard.tf").read_text()
+    said = re.findall(r"DATA_READ is meant to be off[^;)]*", guard)
+    assert len(said) == 2
+    for text in said:
+        assert text == (
+            "DATA_READ is meant to be off for allServices, and on for the services in "
+            "infra/*_audit.tf: leave those on"
+        )
