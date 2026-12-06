@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+from trusted_router.catalog_aliases import model_display_name
 from trusted_router.catalog_capabilities import (
     manifest_supported_parameters,
     provider_extension_parameters,
@@ -1247,7 +1248,7 @@ def model_to_openrouter_shape(model: Model) -> dict[str, object]:
 
     return {
         "id": model.id,
-        "name": model.name,
+        "name": model_display_name(model),
         "created": 0,
         "description": (
             model.documentation.description
