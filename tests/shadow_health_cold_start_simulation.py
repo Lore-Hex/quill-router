@@ -279,15 +279,18 @@ def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
         assert not (bound := real_clock_bindings(module)), f"{module.__name__} keeps real clocks: {bound}"
 
 
-REAL_CLOCK_FUNCTIONS = {id(value) for value in vars(time).values() if callable(value)}
+# The real time module and its functions: an alias of the module (t = time)
+# reaches them all.
+REAL_CLOCKS = {id(time)} | {id(value) for value in vars(time).values() if callable(value)}
 
 
 def real_clock_bindings(module):
-    """Where a module's own globals, classes and functions still hold a real ``time`` function.
+    """Where a module's own globals, classes and functions still hold the real ``time`` module or a function of it.
 
-    Looks at module and class attributes, function defaults and closures (a
-    dataclass's default factory lives in its __init__'s closure), the places a
-    binding made at import time keeps its value.
+    Looks at module and class attributes, property accessors, function
+    defaults and closures (a dataclass's default factory lives in its
+    __init__'s closure), the places a binding made at import time keeps its
+    value. Run after on_virtual_clock, which rebinds the module's own ``time``.
     """
     found = []
 
@@ -306,7 +309,7 @@ def real_clock_bindings(module):
                 pass  # An empty cell.
 
     def check(where, value):
-        if id(value) in REAL_CLOCK_FUNCTIONS:
+        if id(value) in REAL_CLOCKS:
             found.append(where)
 
     for name, value in vars(module).items():
@@ -318,6 +321,7 @@ def real_clock_bindings(module):
                 function(f"{name}.{attribute}", member)
                 if isinstance(member, property):
                     for accessor in (member.fget, member.fset, member.fdel):
+                        check(f"{name}.{attribute}", accessor)  # property(time.monotonic)
                         function(f"{name}.{attribute}", accessor)
     return found
 

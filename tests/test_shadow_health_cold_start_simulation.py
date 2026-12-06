@@ -36,12 +36,14 @@ import pytest
 from google.api_core.exceptions import Aborted
 
 from tests.shadow_health_cold_start_simulation import (
+    PUBLISH_COMMIT_SECONDS,
     START,
     Clock,
     Database,
     OffVirtualClock,
     Reader,
     VirtualTime,
+    claim_intervals_ms,
     modules,
     on_virtual_clock,
     real_clock_bindings,
@@ -192,6 +194,7 @@ IMPORT_TIME_CLOCKS = '''
 import time
 from dataclasses import dataclass, field
 
+clock_module = time
 alias = time.monotonic
 
 
@@ -226,6 +229,8 @@ class Holder:
     def now(self, clock=time.monotonic_ns):
         return clock()
 
+    stamp = property(time.monotonic)
+
 
 def clean():
     return time.monotonic()  # Looked up when called, so on the virtual clock.
@@ -236,8 +241,9 @@ def test_real_clock_bindings_finds_each_binding_made_at_import(monkeypatch):
     module = ModuleType("shadow_sim_import_time_clocks")
     monkeypatch.setitem(sys.modules, module.__name__, module)  # dataclass looks it up
     exec(compile(IMPORT_TIME_CLOCKS, module.__name__, "exec"), vars(module))  # noqa: S102 - a fixed test module
-    assert real_clock_bindings(module) == ["alias", "default default 0", "keyword default wall",
-        "reader closure", "Stamped.__init__ closure", "Holder.read", "Holder.now default 0"]
+    module.time = VirtualTime(Clock())  # As on_virtual_clock rebinds it.
+    assert real_clock_bindings(module) == ["clock_module", "alias", "default default 0", "keyword default wall",
+        "reader closure", "Stamped.__init__ closure", "Holder.read", "Holder.now default 0", "Holder.stamp"]
 
 
 def test_on_virtual_clock_rejects_a_copy_that_keeps_a_real_clock():
@@ -426,6 +432,40 @@ def test_injected_observation_ordering_fault(caplog, warm):
     assert result["max_published_cycle_ms"] <= 500
 
 
+def test_claim_intervals_put_the_ack_on_the_server_clock():
+    """The claim and observation are server stamps, the ack the boot's local
+    wall. A boot whose wall runs 55 ms ahead stamps an ack 206 ms after its
+    claim as 261 ms, past the bound, until its offset is applied; one 55 ms
+    behind would hide a 55 ms delay. A slower publish commit moves the ack
+    bound by the difference."""
+    claim = START*2_000_000_000
+
+    def published(boot, ack_ms, observed_ms=53):
+        return dict(outcome="published", boot=boot, claim_at_ns=claim,
+                    observed_at_ns=claim+observed_ms*1_000_000, ack_at_us=(claim+ack_ms*1_000_000)//1000)
+
+    ahead = published("ahead", 206+55)
+    lost = dict(ahead, outcome="lost_claim", observed_at_ns=None, ack_at_us=None)  # Not published: ignored.
+    assert claim_intervals_ms([ahead, lost], bounded=True, offsets={"ahead": -.055}) == dict(
+        max_published_claim_to_observation_ms=53., max_published_claim_to_ack_ms=206.)
+    with pytest.raises(AssertionError, match=r"claim to ack \(ms\): \[261\.0\]"):
+        claim_intervals_ms([ahead], bounded=True)
+    behind = published("behind", 261-55)
+    assert claim_intervals_ms([behind], bounded=True)["max_published_claim_to_ack_ms"] == 206.
+    with pytest.raises(AssertionError, match=r"claim to ack \(ms\): \[261\.0\]"):
+        claim_intervals_ms([behind], bounded=True, offsets={"behind": .055})
+    # A publish commit 50 ms slower than the fake's raises the ack bound to 310 ms.
+    slow = published("ahead", 300+55)
+    assert claim_intervals_ms([slow], bounded=True, offsets={"ahead": -.055},
+        publish_commit_seconds=PUBLISH_COMMIT_SECONDS+.05)["max_published_claim_to_ack_ms"] == 300.
+    with pytest.raises(AssertionError, match=r"claim to ack \(ms\): \[300\.0\]"):
+        claim_intervals_ms([slow], bounded=True, offsets={"ahead": -.055})
+    with pytest.raises(AssertionError, match=r"claim to observation \(ms\): \[101\.0\]"):
+        claim_intervals_ms([published("ahead", 206+55, observed_ms=101)], bounded=True, offsets={"ahead": -.055})
+    # Unbounded runs only report.
+    assert claim_intervals_ms([slow], bounded=False)["max_published_claim_to_ack_ms"] == 355.
+
+
 def test_claim_bounds_pass_a_late_owner():
     """A warm incumbent that ticks 100 ms late observes 100 ms later, with the
     same claim-to-observation and claim-to-ack intervals, so the bounds each
@@ -544,6 +584,17 @@ class HostProbe:
                     pass  # The stdin of a killed probe.
 
 
+async def stop_probes(probe, host):
+    """Stop the in-process probes, then the host sleeper off the event loop.
+
+    The sleeper's stop blocks in communicate(); on the loop thread while the
+    loop probe still sampled, that would count as time the loop lost. Its
+    wakes become the probe's ``host`` series.
+    """
+    await probe.stop()
+    probe.wakes["host"] = await asyncio.to_thread(host.stop)
+
+
 class StallProbe:
     """When an idle event-loop task and an idle thread woke, and how late.
 
@@ -564,19 +615,24 @@ class StallProbe:
         self.thread = threading.Thread(target=self.watch_thread, daemon=True)
         self.thread.start()
 
+    # Each wake's lateness is measured from the previous wake, as host_sampler
+    # measures it, so a stop between reading one wake and starting the next
+    # sleep is counted too.
     async def watch_loop(self, monotonic=time.monotonic, sleep=asyncio.sleep):
+        last = monotonic()
         while not self.done.is_set():
-            before = monotonic()
             await sleep(STALL_PROBE_SECONDS)
             woke = monotonic()
-            self.wakes["loop"].append((woke, woke-before-STALL_PROBE_SECONDS))
+            self.wakes["loop"].append((woke, woke-last-STALL_PROBE_SECONDS))
+            last = woke
 
     def watch_thread(self, monotonic=time.monotonic, sleep=time.sleep):
+        last = monotonic()
         while not self.done.is_set():
-            before = monotonic()
             sleep(STALL_PROBE_SECONDS)
             woke = monotonic()
-            self.wakes["thread"].append((woke, woke-before-STALL_PROBE_SECONDS))
+            self.wakes["thread"].append((woke, woke-last-STALL_PROBE_SECONDS))
+            last = woke
 
     async def sleep_until(self, boundary, *, clock=None):
         """Sleep until the wall-clock ``boundary``; only wakes from then on count.
@@ -779,6 +835,31 @@ async def test_stall_probe_samplers_on_scripted_sleeps(loop, thread, lost, reaso
     assert summary["reasons"] == reasons and summary["loop_only"] == loop_only
 
 
+@pytest.mark.asyncio
+async def test_stall_probe_samplers_count_a_stop_between_sleeps():
+    """A host that stops a sampler after it reads one wake and before its next
+    sleep starts makes the next wake that much late: each wake is measured from
+    the one before, as HostProbe's sampler measures it. The scripted clock moves
+    only when slept on, or here when the first wake is recorded."""
+    watch = StallProbe(start=False)
+    for name in ("thread", "loop"):
+        clock = ScriptedSleeps(watch, .002, .002, .002)
+
+        def stop(wakes, clock=clock):
+            if len(wakes) == 1:
+                clock.now += .15  # Stopped right after the first wake was read.
+        watch.wakes[name] = WakeLog(stop)
+        watch.done.clear()
+        if name == "thread":
+            watch.watch_thread(clock.monotonic, clock.sleep)
+        else:
+            await watch.watch_loop(clock.monotonic, clock.async_sleep)
+        assert [lag for _, lag in watch.wakes[name]] == pytest.approx([.002, .152, .002])
+    summary = watch.summary()
+    assert summary["lost_seconds"] == {"loop": .152, "thread": .152}
+    assert summary["reasons"] == ["thread_probe_lost_0.152s"] and not summary["loop_only"]
+
+
 class WakeLog(list):
     """A probe's wake list that calls ``on_wake`` with itself after each wake."""
 
@@ -860,6 +941,30 @@ def test_host_sampler_counts_lateness_between_wakes():
     summary = stall_summary({"loop": [], "thread": [], "host": wakes}, since=float("-inf"))
     assert summary["lost_seconds"]["host"] == .15 and summary["host_stalled"]
     assert not stall_summary({"loop": [], "thread": [], "host": wakes[:1]}, since=float("-inf"))["host_stalled"]
+
+
+@pytest.mark.asyncio
+async def test_probes_stop_before_the_host_sleeper_which_stops_off_the_loop():
+    """Teardown order, on fakes: the in-process probes stop first, then the
+    host sleeper, whose blocking stop runs on another thread."""
+    events, loop_thread = [], threading.get_ident()
+
+    class Probe:
+        def __init__(self):
+            self.wakes = {}
+
+        async def stop(self):
+            events.append("probes")
+
+    class Host:
+        def stop(self):
+            events.append(("host", threading.get_ident() != loop_thread))
+            return [(1., 0.)]
+
+    probe = Probe()
+    await stop_probes(probe, Host())
+    assert events == ["probes", ("host", True)]
+    assert probe.wakes["host"] == [(1., 0.)]
 
 
 def test_host_probe_counts_its_process_stopped():
@@ -1104,9 +1209,6 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         for svc in services:
             svc.stopped.set()
 
-    def record_host(probe, host):
-        probe.wakes["host"] = host.stop()
-
     async def gather_owners():
         await asyncio.gather(*tasks)
 
@@ -1117,7 +1219,8 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
     # 250 ms admission window could make every candidate miss on a loaded
     # runner. Teardown runs from the last step registered to the first, and
     # every step runs even if one before it raised: stop the owners, stop the
-    # probes, wait for the owners, then close each service.
+    # in-process probes and then the host sleeper, wait for the owners, then
+    # close each service.
     async with AsyncExitStack() as teardown:
         for _ in range(3):
             settings = Settings(environment="test", async_settle_shadow_policy=POLICY,
@@ -1134,10 +1237,10 @@ async def real_threads_asyncio_run(caplog, *, slots, attempt, stall=None):
         # Probe from before the boundary is chosen, so a stall before it or
         # across it is seen.
         probe = StallProbe()
-        teardown.push_async_callback(probe.stop)
+        teardown.push_async_callback(probe.stop)  # Safe to repeat; here in case HostProbe() fails.
         host = HostProbe()
         teardown.callback(host.close)
-        teardown.callback(record_host, probe, host)
+        teardown.push_async_callback(stop_probes, probe, host)
         # The next boundary at least half a second away.
         first_slot = int((time.time()+.5)/2)+1
         for index, svc in enumerate(services):
