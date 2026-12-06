@@ -224,6 +224,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     ApiKeyAuthContext,
     AppMarkupPayout,
     BedrockGroupBuyAggregate,
@@ -2186,14 +2187,22 @@ class SpannerStore(OperationalAnalyticsReads):
     def add_members(
         self, workspace_id: str, emails: list[str], role: str = "member"
     ) -> list[Member]:
-        members: list[Member] = []
-        with self._database.batch() as batch:
-            for email in emails:
-                user = self.ensure_user(email)
+        users = [self.ensure_user(email) for email in emails]
+
+        def txn(transaction: Any) -> list[Member]:
+            members: list[Member] = []
+            for user in users:
+                member_key = _member_id(workspace_id, user.id)
+                existing = self._read_entity_tx(transaction, "member", member_key, Member)
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    members.append(existing)  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
                 member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
-                self._write_entity_batch(batch, "member", _member_id(workspace_id, user.id), member)
+                self._write_entity_tx(transaction, "member", member_key, member)
                 members.append(member)
-        return members
+            return members
+
+        return self._run_in_transaction(txn)
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:
         ids: list[str] = []

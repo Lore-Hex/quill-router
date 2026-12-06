@@ -34,14 +34,26 @@ from trusted_router.main import create_app
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_codec import json_body
-from trusted_router.storage_models import ApiKey, decode_auth_record
+from trusted_router.storage_gcp_authorize import (
+    AuthorizeOutcome,
+    SettleOutcome,
+    authorize_atomic,
+    settle_atomic,
+)
+from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, KEY_LIMIT_TABLE
+from trusted_router.storage_gcp_key_escrow import rebalance_key_limit_headroom
+from trusted_router.storage_models import ApiKey, CreditAccount, Workspace, decode_auth_record
 from trusted_router.strict_budget import strict_budget_slot
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src" / "trusted_router"
 FACTS = "fastpath/internal/gwstate/facts.go"
 # The edge reads the field: the parser's own read of it.
-READS_THE_FIELD = re.compile(r'f\.boolean\("python_admission_only"\)')
+READS_THE_FIELD = re.compile(r'\b\w+\.boolean\("python_admission_only"\)')
+# Go string and rune literals are kept whole; comments outside them are dropped.
+GO_STRING_OR_COMMENT = re.compile(
+    r'("(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\')|//[^\n]*|/\*.*?\*/', re.DOTALL,
+)
 # The release pinned when the field was added, which does not read it.
 RELEASE_BEFORE_THE_FIELD = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
 # The chat page sends up to four requests at once and a fusion panel up to
@@ -96,6 +108,83 @@ def test_python_holds_every_request_on_a_key_python_admits() -> None:
     assert all(hold > 0 for hold in held), held
     [snapshot] = store.list_chat_browser_keys(workspace.id, "member")
     assert snapshot.reserved_microdollars == sum(held) == reserved()
+
+
+SHARDED_LIMIT = 100_000
+
+
+@pytest.mark.parametrize("shards", [1, 2])
+def test_a_settled_overrun_on_one_shard_leaves_the_other_shards_share(shards: int) -> None:
+    """A key that is not strict takes its workspace's credit shard count
+    (SpannerStore.create_api_key), and its lifetime limit is split into
+    per-shard sub-budgets that admit on their own
+    (storage_gcp_counters.partition_key_limit). So an overrun already settled
+    on one shard does not come out of another shard's share. A member key
+    in a workspace on two shards, limit 100,000 split 50,000 each: a request
+    holds 10,000 on shard 0 and settles at 60,000; then a request of 50,000,
+    trying shard 0 first, is admitted on shard 1 and settles in full. The
+    key has spent 110,000, past the limit by 10,000, although no request was
+    in flight at its last admission. The bound counts each shard's own
+    in-flight overruns: limit plus shard 0's 50,000. A key on one shard, as
+    every strict key is, refuses that second request: its one budget has
+    40,000 left, and spending that brings it to the limit exactly. A rebalance (rebalance_key_limit_headroom) moves escrow only
+    within what every shard has left, so it refuses the next request too."""
+    store, database = make_fake_store()
+    workspace_id = "ws_synthetic_shards"
+    store._write_entity("workspace", workspace_id, Workspace(
+        id=workspace_id, name="shards", owner_user_id="owner", billing_paused=True,
+    ))
+    store._write_entity("credit", workspace_id, CreditAccount(workspace_id=workspace_id, shard_count=shards))
+    for shard in range(shards):
+        database.typed.setdefault(CREDIT_BALANCE_TABLE, {})[(workspace_id, shard)] = {
+            "workspace_id": workspace_id, "shard": shard, "total_credits": 1_000_000,
+            "total_usage": 0, "reserved": 0, "source_updated_at": None, "updated_at": None,
+        }
+    _, key = store.create_api_key(
+        workspace_id=workspace_id, creator_user_id="member", name="chat-browser-synthetic",
+        limit_microdollars=SHARDED_LIMIT, include_byok_in_limit=True, python_admission_only=True,
+    )
+    assert key.usage_shard_count == shards and key.budget_strict is False
+    rows = database.typed[KEY_LIMIT_TABLE]
+    assert [rows[(key.hash, shard)]["limit_micro"] for shard in range(shards)] == [SHARDED_LIMIT // shards] * shards
+
+    def authorize(name: str, estimate: int) -> dict[str, Any]:
+        return authorize_atomic(
+            store._database, store._param_types, workspace_id=workspace_id, key_hash=key.hash,
+            estimate=estimate, has_credit_candidate=True, reservation_usage_type="Credits",
+            idempotency_scope=name, idempotency_fingerprint=name, expires_at="2026-12-31T00:00:00Z",
+            build_auth_body=lambda authorization_id, reservation_id: json.dumps(
+                {"id": authorization_id, "credit_reservation_id": reservation_id}),
+            key_shard_candidates=tuple(range(shards)),
+        )
+
+    def settle(result: dict[str, Any], actual: int) -> None:
+        settled = settle_atomic(store._database, store._param_types, reservation_id=result["reservation_id"],
+                                actual_micro=actual, settled_usage_type="Credits", success=True)
+        assert settled["outcome"] == SettleOutcome.SETTLED
+
+    def spent() -> int:
+        return sum(rows[(key.hash, shard)]["usage"] for shard in range(shards))
+
+    first = authorize("first", 10_000)
+    assert first["outcome"] == AuthorizeOutcome.ACCEPTED and first["key_shard"] == 0
+    settle(first, 60_000)
+    second = authorize("second", 50_000)
+    if shards == 1:
+        assert second["outcome"] == AuthorizeOutcome.KEY_LIMIT_EXCEEDED
+        rest = authorize("rest", SHARDED_LIMIT - 60_000)  # what the one budget has left
+        assert rest["outcome"] == AuthorizeOutcome.ACCEPTED
+        settle(rest, SHARDED_LIMIT - 60_000)
+        assert spent() == SHARDED_LIMIT
+    else:
+        assert second["outcome"] == AuthorizeOutcome.ACCEPTED and second["key_shard"] == 1
+        settle(second, 50_000)
+        assert spent() == SHARDED_LIMIT + 10_000 <= SHARDED_LIMIT + (60_000 - 10_000)
+        assert not rebalance_key_limit_headroom(
+            store._database, store._param_types, key_hash=key.hash, shard_count=shards,
+            estimate=1, preferred_shard=0,
+        )
+    assert authorize("next", 1)["outcome"] == AuthorizeOutcome.KEY_LIMIT_EXCEEDED
 
 
 OVERRUN_LIMIT = 200_000
@@ -268,8 +357,28 @@ def _pinned_release() -> str:
     return commit
 
 
+def _go_code(source: str) -> str:
+    return GO_STRING_OR_COMMENT.sub(lambda m: m.group(1) or "", source)
+
+
 def _enforce_is_safe(mode: str, facts_source: str) -> bool:
-    return mode != "enforce" or bool(READS_THE_FIELD.search(facts_source))
+    """The parser reads the field: a read in code, on any receiver, not in a
+    comment."""
+    return mode != "enforce" or bool(READS_THE_FIELD.search(_go_code(facts_source)))
+
+
+@pytest.mark.parametrize(("source", "reads"), [
+    ('pythonOnly, ok := f.boolean("python_admission_only")', True),
+    ('pythonOnly, ok := body.boolean("python_admission_only")', True),
+    ('u := "http://x"; pythonOnly, ok := f.boolean("python_admission_only")', True),
+    ('// pythonOnly, ok := f.boolean("python_admission_only")', False),
+    ('/* pythonOnly, ok :=\n f.boolean("python_admission_only") */', False),
+    ('x := 1 // later: f.boolean("python_admission_only")', False),
+    ('name := "python_admission_only"', False),
+    ("quote := '\"'; pythonOnly, ok := f.boolean(\"python_admission_only\")", True),
+])
+def test_the_guard_reads_the_field_in_code_alone(source: str, reads: bool) -> None:
+    assert _enforce_is_safe("enforce", source) is reads
 
 
 @pytest.mark.xdist_group("fastpath-pinned-source")
@@ -280,7 +389,7 @@ def test_soft_caps_enforce_needs_a_pinned_edge_that_reads_the_field() -> None:
     when the field was added, and holding on this tree's parser."""
     working = (ROOT / FACTS).read_text()
     before = _source_at(RELEASE_BEFORE_THE_FIELD, FACTS)
-    assert READS_THE_FIELD.search(working)
+    assert READS_THE_FIELD.search(_go_code(working))
     assert "python_admission_only" not in before
     assert _enforce_is_safe("enforce", working)
     assert not _enforce_is_safe("enforce", before)

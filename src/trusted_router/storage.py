@@ -67,6 +67,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_ATTACHED,
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -1190,6 +1191,10 @@ class InMemoryStore:
             members: list[Member] = []
             for email in emails:
                 user = self.ensure_user(email)
+                existing = self.members.get((workspace_id, user.id))
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    members.append(existing)  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
                 member = Member(workspace_id=workspace_id, user_id=user.id, role=role)
                 self.members[(workspace_id, user.id)] = member
                 members.append(member)

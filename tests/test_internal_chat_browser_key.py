@@ -51,6 +51,7 @@ from trusted_router.routes.internal.chat_browser_key import (
 from trusted_router.spend_windows import KeyLimitExceeded
 from trusted_router.storage import STORE, InMemoryStore
 from trusted_router.storage_codec import json_body
+from trusted_router.storage_models import Member
 
 # The browser's Origin for TestClient's default base URL. Local and test
 # environments compare against the request's own base URL.
@@ -635,106 +636,97 @@ def test_member_reissue_bound_when_a_request_settles_above_its_estimate(
 
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "trusted_router"
-MANAGER_ROLES = {"owner", "admin"}
+# Every store method that writes a membership role today, keyed by module and
+# Class.method (a function nested in a method counts as the method). Each
+# writes a manager role, except add_members, which keeps an owner's or
+# admin's row as it is (storage_models.MANAGER_ROLES).
+MEMBERSHIP_ROLE_WRITERS = {
+    ("storage.py", "InMemoryStore.add_members"),
+    ("storage.py", "InMemoryStore.create_workspace"),
+    ("storage.py", "InMemoryStore.transfer_workspace_ownership"),
+    ("storage_gcp.py", "SpannerStore.add_members"),
+    ("storage_gcp.py", "SpannerStore.create_wallet_user"),
+    ("storage_gcp.py", "SpannerStore.create_workspace"),
+    ("storage_gcp.py", "SpannerStore.ensure_user"),
+    ("storage_gcp.py", "SpannerStore.transfer_workspace_ownership"),
+    ("storage_postgres.py", "PostgresStore._create_workspace_tx"),
+    ("storage_postgres.py", "PostgresStore.add_members"),
+    ("storage_postgres.py", "PostgresStore.transfer_workspace_ownership"),
+}
 
 
-def _role_writes(source: str, filename: str = "<planted>") -> tuple[list[int], list[int]]:
-    """The lines of a module that call add_members, and those that write a
-    role other than an owner's or an admin's: an assignment to *.role,
-    Member(...) or *.Member(...) with a role, replace(..., role=...) or
-    *.replace(..., role=...) (dataclasses.replace and its aliases), and
-    setattr(x, "role", v) or *.__setattr__(x, "role", v). A role that is not
-    a constant counts as written, since nothing says it is a manager's."""
-    tree = ast.parse(source, filename=filename)
-    adders = {
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.FunctionDef) and node.name == "add_members"
-    }
-    inside = {id(n) for adder in adders for n in ast.walk(adder)}
+def _membership_role_writers(path: Path) -> set[tuple[str, str]]:
+    """Where a module constructs a Member with a role, writes the member
+    entity kind, or (in a storage module) assigns a .role."""
+    module = str(path.relative_to(SRC))
+    found: set[tuple[str, str]] = set()
 
-    def named(func: ast.expr, *names: str) -> bool:
-        return (isinstance(func, ast.Name) and func.id in names) or (
-            isinstance(func, ast.Attribute) and func.attr in names
-        )
+    def visit(node: ast.AST, scope: list[str]) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, [*scope, child.name])
+                continue
+            if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef):
+                visit(child, [*scope, child.name] if len(scope) < 2 else scope)
+                continue
+            writes = False
+            if isinstance(child, ast.Call):
+                func = child.func
+                name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+                # Member(**row) decodes a stored row; a role keyword or a third
+                # positional argument writes one.
+                writes = (name == "Member" and (
+                    any(k.arg == "role" for k in child.keywords) or len(child.args) >= 3
+                )) or ("write" in name and any(
+                    isinstance(a, ast.Constant) and a.value == "member" for a in child.args
+                ))
+            elif path.name.startswith("storage") and isinstance(child, ast.Assign | ast.AnnAssign | ast.AugAssign):
+                targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+                writes = any(isinstance(t, ast.Attribute) and t.attr == "role" for t in targets)
+            if writes:
+                found.add((module, ".".join(scope)))
+            visit(child, scope)
 
-    calls, written = [], []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-                and node.func.attr == "add_members":
-            calls.append(node.lineno)
-        values: list[ast.expr] = []
-        if isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if node.value is not None and any(
-                isinstance(t, ast.Attribute) and t.attr == "role" for t in targets
-            ):
-                values.append(node.value)
-        if isinstance(node, ast.Call) and named(node.func, "Member"):
-            values += [k.value for k in node.keywords if k.arg == "role"]
-            values += node.args[2:3]
-        if isinstance(node, ast.Call) and named(node.func, "replace"):
-            values += [k.value for k in node.keywords if k.arg == "role"]
-        if isinstance(node, ast.Call) and named(node.func, "setattr", "__setattr__"):
-            # setattr(x, name, v), object.__setattr__(x, name, v), super().__setattr__(name, v)
-            *_, name, value = [None, None, *node.args]
-            if isinstance(name, ast.Constant) and name.value == "role" and value is not None:
-                values.append(value)
-        for value in values:
-            if id(value) in inside:
-                continue  # add_members's own role parameter, checked above
-            if not (isinstance(value, ast.Constant) and value.value in MANAGER_ROLES):
-                written.append(value.lineno)
-    return calls, written
+    visit(ast.parse(path.read_text(), filename=str(path)), [])
+    return found
 
 
-def test_the_role_tripwire_sees_each_way_of_writing_a_role() -> None:
-    planted = {
-        "member.role = 'member'": 1,
-        "member.role: str = 'member'": 1,
-        "member.role += 'x'": 1,
-        "Member(workspace_id='w', user_id='u', role='member')": 1,
-        "Member('w', 'u', 'member')": 1,
-        "storage_models.Member(workspace_id='w', user_id='u', role='member')": 1,
-        "dataclasses.replace(member, role='member')": 1,
-        "replace(member, role='member')": 1,
-        "setattr(member, 'role', 'member')": 1,
-        "object.__setattr__(member, 'role', 'member')": 1,
-        "super().__setattr__('role', 'member')": 1,
-        "Member(workspace_id='w', user_id='u', role=role)": 1,
-        "dataclasses.replace(member, role=new_role)": 1,
-        # An owner's or an admin's role, or no role at all, is not a demotion.
-        "Member(workspace_id='w', user_id='u', role='owner')": 0,
-        "storage_models.Member(workspace_id='w', user_id='u', role='admin')": 0,
-        "dataclasses.replace(member, role='admin')": 0,
-        "setattr(member, 'role', 'owner')": 0,
-        "dataclasses.replace(member, created_at='t')": 0,
-        "setattr(member, 'user_id', 'u')": 0,
-        "object.__setattr__(row, '_validated', True)": 0,
-        "name.replace('a', 'b')": 0,
-    }
-    for line, count in planted.items():
-        assert _role_writes(line) == ([], [1] * count), line
-    assert _role_writes("store.add_members('w', [])") == ([1], [])
-
-
-def test_no_production_path_makes_an_owner_or_admin_a_member() -> None:
-    """An owner's or admin's chat keys do not carry python_admission_only, so
+def test_the_store_methods_that_write_a_membership_role_are_the_known_ones() -> None:
+    """An owner's or admin's chat keys carry no python_admission_only, so
     under soft caps the edge may answer requests on them and write nothing
-    to their rows until they settle. Were their user made a member, the
-    member's first reissue would read none of those still in flight. No
-    route does that: the only writer of the member role is
-    Store.add_members, which nothing in src calls
-    (/workspaces/{id}/members/add is a stub, routes/compat.py), and every
-    other role written is an owner's or an admin's (a transfer of ownership
-    leaves the old owner an admin). A route that demotes must first retire
-    the user's chat keys in the workspace; this test is the reminder."""
-    calls, written = [], []
+    to their rows until they settle. Were the user made a member, the
+    member's first reissue would read none of those still in flight. The
+    stores enforce that no add makes a manager a member: add_members keeps
+    an owner's or admin's row as it is
+    (tests/conformance/test_key_management.py
+    ::test_add_members_never_rewrites_an_owner_or_admin, on every backend).
+    The other writers write only manager roles. A new writer must keep that
+    rule (or retire the user's chat keys first) and then join this list."""
+    found: set[tuple[str, str]] = set()
     for path in sorted(SRC.rglob("*.py")):
-        adds, roles = _role_writes(path.read_text(), filename=str(path))
-        calls += [f"{path.relative_to(SRC)}:{line}" for line in adds]
-        written += [f"{path.relative_to(SRC)}:{line}" for line in roles]
-    assert calls == []
-    assert written == []
+        found |= _membership_role_writers(path)
+    assert found == MEMBERSHIP_ROLE_WRITERS
+
+
+def test_adding_an_owner_or_admin_as_a_member_keeps_their_keys_unmarked(no_issuance_cap: None) -> None:
+    """Through the chat page: adding the owner and an admin as members
+    changes neither role, so each still gets an owner's or admin's key,
+    with neither field, and a member added beside them gets a member's."""
+    owner, owner_id, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-admin@example.com", role="admin")
+    owner_email = STORE.get_user(owner_id).email
+    returned = STORE.add_members(workspace_id, [owner_email, "chat-admin@example.com", "chat-new@example.com"])
+    assert [m.role for m in returned] == ["owner", "admin", "member"]
+    roles = {m.user_id: m.role for m in STORE.list_members(workspace_id)}
+    assert roles[owner_id] == "owner" and roles[admin_id] == "admin"
+    for client in (owner, admin):
+        body = client.post(ISSUE_PATH).json()["data"]
+        assert body["limit_microdollars"] == CHAT_BROWSER_KEY_LIMIT_MICRODOLLARS
+        key = STORE.get_key_by_hash(body["key_hash"])
+        assert key.python_admission_only is False and key.budget_strict is False
+    newcomer, _ = _member_client(owner, workspace_id, "chat-new@example.com")
+    key = STORE.get_key_by_hash(newcomer.post(ISSUE_PATH).json()["data"]["key_hash"])
+    assert key.python_admission_only is True
 
 
 def test_member_switching_between_two_devices_fits_the_daily_cap(one_utc_day: None) -> None:
@@ -1192,14 +1184,19 @@ def test_reserves_racing_a_supersede_cannot_take_the_member_past_5_dollars(
 
 def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(no_issuance_cap: None) -> None:
     """An admin's chat keys are indexed too; demoted to member, their live
-    $5 keys are counted and frozen at the next issuance."""
+    $5 keys are counted and frozen at the next issuance. No store method
+    demotes a manager (add_members keeps the row, as the first assertion
+    shows), so the demotion here is a direct row write, as a data change
+    would be."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-demoted@example.com", role="admin")
     first = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
     second = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
     assert _spend(first, 2 * DOLLAR) == 2 * DOLLAR
     assert _spend(second, DOLLAR) == DOLLAR
-    STORE.add_members(workspace_id, ["chat-demoted@example.com"], role="member")
+    [kept] = STORE.add_members(workspace_id, ["chat-demoted@example.com"], role="member")
+    assert kept.role == "admin" and STORE.user_can_manage(admin_id, workspace_id)
+    STORE.members[(workspace_id, admin_id)] = Member(workspace_id=workspace_id, user_id=admin_id, role="member")
     assert not STORE.user_can_manage(admin_id, workspace_id)
 
     as_member = admin.post(ISSUE_PATH)

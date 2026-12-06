@@ -143,6 +143,7 @@ from trusted_router.storage_models import (
     EMAIL_ATTACH_MISSING_USER,
     EMAIL_ATTACH_TAKEN,
     FUTURE_SAMPLE_SKEW_SECONDS,
+    MANAGER_ROLES,
     AcquisitionAttribution,
     ActivationReminderTask,
     AdverseTrustEvent,
@@ -2319,11 +2320,21 @@ class PostgresStore(OperationalAnalyticsReads):
         emails: list[str],
         role: str = "member",
     ) -> list[Member]:
-        members = [Member(workspace_id, self.ensure_user(email).id, role) for email in emails]
+        users = [self.ensure_user(email) for email in emails]
+
         def txn(conn: Any) -> list[Member]:
-            for member in members:
-                self._write_entity_tx(conn, "member", member_id(workspace_id, member.user_id), member)
+            members: list[Member] = []
+            for user in users:
+                member_key = member_id(workspace_id, user.id)
+                existing = self._read_entity_tx(conn, "member", member_key, Member, for_update=True)
+                if existing is not None and existing.role in MANAGER_ROLES:
+                    members.append(existing)  # an add never rewrites a manager (MANAGER_ROLES)
+                    continue
+                member = Member(workspace_id, user.id, role)
+                self._write_entity_tx(conn, "member", member_key, member)
+                members.append(member)
             return members
+
         return self._run_transaction(txn)
 
     def remove_members(self, workspace_id: str, user_ids: list[str]) -> None:

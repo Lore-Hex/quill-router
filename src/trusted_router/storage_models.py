@@ -370,6 +370,15 @@ def document_pause_causes(
     )
 
 
+# The roles that manage a workspace. A store's add_members never rewrites
+# one: an owner's or admin's chat keys are issued without
+# python_admission_only, so the fast path edge may answer requests on them,
+# and a member's reissue would not count those in flight
+# (routes/internal/chat_browser_key.py). Ownership moves only through
+# transfer_workspace_ownership, which leaves both users managers.
+MANAGER_ROLES = frozenset({"owner", "admin"})
+
+
 @dataclass
 class Member:
     workspace_id: str

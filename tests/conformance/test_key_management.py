@@ -144,31 +144,50 @@ def test_chat_browser_key_index_and_freeze(store, unique, user_id, workspace_id)
     assert store.chat_browser_key_hashes(workspace_id, other_user) == [key_c.hash]
 
 
+def _key_reads(store, raw, key, workspace_id, user_id):
+    """The key as each read the gateway and the chat key reissue make returns
+    it, through methods every backend implements: by hash, by lookup hash
+    (authorize), the API key auth context (a raw key), the enclave's auth
+    context where the store has one, the member's chat key index (the
+    reissue), and the console's list. None where a read misses it."""
+    context = store.api_key_auth_context(raw)
+    found = {
+        "hash": store.get_key_by_hash(key.hash),
+        "lookup": store.get_key_by_lookup_hash(key.lookup_hash),
+        "auth context": context.api_key if context is not None else None,
+        "chat key index": next(
+            (row.api_key for row in store.list_chat_browser_keys(workspace_id, user_id)
+             if row.api_key.hash == key.hash),
+            None,
+        ),
+        "console list": next(
+            (row.api_key for row in store.list_api_keys_with_usage(workspace_id) if row.api_key.hash == key.hash),
+            None,
+        ),
+    }
+    gateway_context = getattr(store, "gateway_api_key_auth_context", None)
+    if callable(gateway_context):
+        enclave = gateway_context(key.lookup_hash)
+        found["enclave auth context"] = enclave.api_key if enclave is not None else None
+    return found
+
+
 def test_python_admission_only_round_trips(store, unique, user_id, workspace_id):
     """python_admission_only is written at creation and read back by every
     backend: absent is False, True and False come back as given, through
-    each read the gateway and the console use. An edit (a rename, a lower
-    limit, the chat key freeze) keeps it: a key that lost it would come into
-    the fast path edge's soft cap cohort."""
+    every read in _key_reads. An edit (a rename, a lower limit, the chat key
+    freeze) keeps it: a key that lost it would come into the fast path
+    edge's soft cap cohort."""
     for flag in (None, True, False):
         extra = {} if flag is None else {"python_admission_only": flag}
         raw, key = store.create_api_key(
             workspace_id=workspace_id, name=f"admission-{flag}", creator_user_id=user_id,
             limit_microdollars=5_000_000, **extra,
         )
+        store.record_chat_browser_key(workspace_id, user_id, key.hash)
         want = flag is True
         assert key.python_admission_only is want, flag
-        reads = {
-            "hash": store.get_key_by_hash(key.hash),
-            "lookup": store.get_key_by_lookup_hash(key.lookup_hash),
-            "raw": store.get_key_by_raw(raw),
-            "list": next(k for k in store.list_keys(workspace_id) if k.hash == key.hash),
-            "usage": next(
-                row.api_key for row in store.list_api_keys_with_usage(workspace_id)
-                if row.api_key.hash == key.hash
-            ),
-        }
-        for read, again in reads.items():
+        for read, again in _key_reads(store, raw, key, workspace_id, user_id).items():
             assert again is not None and again.python_admission_only is want, (flag, read)
         for patch in (
             {"name": f"renamed-{flag}"},
@@ -177,8 +196,38 @@ def test_python_admission_only_round_trips(store, unique, user_id, workspace_id)
         ):
             edited = store.update_key(key.hash, patch)
             assert edited is not None and edited.python_admission_only is want, (flag, patch)
-            again = store.get_key_by_hash(key.hash)
-            assert again is not None and again.python_admission_only is want, (flag, patch)
+            for read, again in _key_reads(store, raw, key, workspace_id, user_id).items():
+                assert again is not None and again.python_admission_only is want, (flag, patch, read)
+
+
+def test_add_members_never_rewrites_an_owner_or_admin(store, unique, user_id, workspace_id):
+    """An owner's or admin's chat keys carry no python_admission_only, so a
+    member's reissue would not count their requests the fast path edge
+    answers. So no add makes a manager a member: add_members keeps an
+    owner's or admin's row as it is, whatever role it is asked for, and
+    returns it as stored. A new user, or an existing member, is written as
+    asked. Ownership moves only through transfer_workspace_ownership, which
+    leaves both users managers."""
+    owner_email = store.get_user(user_id).email
+    admin_email, member_email, new_email = (f"{who}-{unique}@example.com" for who in ("admin", "member", "new"))
+    [admin] = store.add_members(workspace_id, [admin_email], role="admin")
+    [member] = store.add_members(workspace_id, [member_email])
+    assert (admin.role, member.role) == ("admin", "member")
+
+    def roles() -> dict[str, str]:
+        return {row.user_id: row.role for row in store.list_members(workspace_id)}
+
+    for asked in ("member", "owner", "viewer"):
+        returned = store.add_members(workspace_id, [owner_email, admin_email], role=asked)
+        assert [(row.user_id, row.role) for row in returned] == [(user_id, "owner"), (admin.user_id, "admin")]
+        assert roles()[user_id] == "owner" and roles()[admin.user_id] == "admin", asked
+    [added] = store.add_members(workspace_id, [new_email])
+    assert added.role == "member" and roles()[added.user_id] == "member"
+    [promoted] = store.add_members(workspace_id, [member_email], role="admin")
+    assert promoted.role == "admin" and roles()[member.user_id] == "admin"
+
+    store.transfer_workspace_ownership(workspace_id, admin.user_id)
+    assert roles()[user_id] == "admin" and roles()[admin.user_id] == "owner"
 
 
 def test_forget_expired_chat_browser_keys_prunes_only_expired_rows(store, unique, user_id, workspace_id):
