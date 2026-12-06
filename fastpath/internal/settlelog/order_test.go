@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +17,23 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// waitSent waits until the server has been sent data, and so until the key's
+// sender has taken its batch: a record handed to the key next waits behind it.
+func (f *fakeLog) waitSent(t *testing.T, data string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		f.reactor.mu.Lock()
+		sent := slices.Contains(f.reactor.sent, data)
+		f.reactor.mu.Unlock()
+		if sent {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s was never sent", data)
+		}
+	}
+}
+
 // TestResumeKeepsQueuedRecordsBehindAFailedOne: a record queued behind one
 // whose publish then fails fails too, without being sent, so the owner's
 // republish after Resume stores them in order.
@@ -26,7 +44,7 @@ func TestResumeKeepsQueuedRecordsBehindAFailedOne(t *testing.T) {
 	f.reactor.gate = make(chan struct{})
 	f.reactor.mu.Unlock()
 	first := l.Publish("la", []byte("la#1"), map[string]string{"fail": "held"})
-	time.Sleep(20 * time.Millisecond) // la#1 is in its call, held
+	f.waitSent(t, "la#1") // la#1 is in its call, held
 	second := l.Publish("la", []byte("la#2"), nil)
 	close(f.reactor.gate)
 	if err := wait(t, first); err == nil {
@@ -66,7 +84,7 @@ func TestTheDeadlineRunsFromHandOver(t *testing.T) {
 		defer mu.Unlock()
 		return time.Now().Add(offset)
 	}
-	l, err := openLog(publisherOf(f.client), f.topic, Settings{Deadline: time.Second}, clock)
+	l, err := openLog(publisherOf(f.client), f.topic, Settings{Deadline: 10 * time.Second}, clock)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,10 +93,10 @@ func TestTheDeadlineRunsFromHandOver(t *testing.T) {
 	f.reactor.gate = make(chan struct{})
 	f.reactor.mu.Unlock()
 	first := l.Publish("la", []byte("la#1"), map[string]string{"fail": "slow"})
-	time.Sleep(20 * time.Millisecond)
+	f.waitSent(t, "la#1") // la#1 is in its call, held
 	second := l.Publish("la", []byte("la#2"), nil)
 	mu.Lock()
-	offset = 2 * time.Second // la#2's deadline passes while la#1's call is held
+	offset = 20 * time.Second // la#2's deadline passes while la#1's call is held
 	mu.Unlock()
 	close(f.reactor.gate)
 	if err := wait(t, first); err != nil {

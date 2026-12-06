@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/pubsub/v2/apiv1/pubsubpb"
@@ -18,10 +20,11 @@ import (
 
 // calls is a fake Publish call: each call's answer is decided by answer,
 // given the call's number from 0 and its context, and every call's messages
-// are kept in the order the calls began.
+// and its start are kept in the order the calls began.
 type calls struct {
 	mu     sync.Mutex
 	sent   [][]string
+	began  []time.Time
 	ended  []error
 	answer func(n int, ctx context.Context) error
 }
@@ -34,6 +37,7 @@ func (c *calls) publish(ctx context.Context, req *pubsubpb.PublishRequest) (*pub
 		data = append(data, string(m.Data))
 	}
 	c.sent = append(c.sent, data)
+	c.began = append(c.began, time.Now())
 	c.mu.Unlock()
 	err := c.answer(n, ctx)
 	c.mu.Lock()
@@ -55,6 +59,13 @@ func (c *calls) seen() [][]string {
 	return append([][]string(nil), c.sent...)
 }
 
+// ends are the calls' errors so far, in the order the calls ended.
+func (c *calls) ends() []error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]error(nil), c.ended...)
+}
+
 // held is a call the server holds until its context ends, as 2026-11-16's
 // settle log calls were held until their 5 s deadline cancelled them.
 func held(ctx context.Context) error {
@@ -62,6 +73,23 @@ func held(ctx context.Context) error {
 	return status.FromContextError(ctx.Err()).Err()
 }
 
+// until is a call the server holds until the test closes let, and then
+// answers with err, unless its context ends first.
+func until(ctx context.Context, let <-chan struct{}, err error) error {
+	select {
+	case <-let:
+		return err
+	case <-ctx.Done():
+		return status.FromContextError(ctx.Err()).Err()
+	}
+}
+
+// openFake opens a log on c's calls, in the test's synctest bubble. Time in a
+// bubble stands still while any of its goroutines can run and then moves to
+// the next timer, so a hedge, a deadline and the test's own sleeps come at
+// exactly their times, however slow the runner. Every call c holds must end
+// with its context: the batch's deadline then ends it, and l.Stop's wait, for
+// a test that stops part way.
 func openFake(t *testing.T, c *calls, s Settings) *Log {
 	t.Helper()
 	l, err := openLog(c.publish, "projects/spike/topics/settle-log", s, time.Now)
@@ -72,16 +100,9 @@ func openFake(t *testing.T, c *calls, s Settings) *Log {
 	return l
 }
 
-// oneHedge are settings under which a batch is hedged once at most: the hedge
-// comes at Hedge, 900 ms inside the deadline, and the next could come no
-// sooner than three times Hedge (the schedule is Hedge, three and seven times
-// Hedge), past the deadline, and sendBatch sends no hedge at or past it. A
-// test that holds a hedged batch's calls open and paces them itself uses
-// them: once the hedge is sent, however slowly the runner paces the rest, the
-// batch is sent exactly twice. With a 20 ms hedge and a 10 s deadline, a
-// runner some 10 ms slower than usual between the hedge and its answer sent
-// the second hedge the schedule allows, at 60 ms.
-var oneHedge = Settings{Deadline: 1400 * time.Millisecond, Hedge: 500 * time.Millisecond}
+// hedging are the hedge tests' settings: hedges at 100, 300 and 700 ms, all
+// inside the deadline.
+var hedging = Settings{Deadline: 2 * time.Second, Hedge: 100 * time.Millisecond}
 
 // TestAHeldCallIsHedged: a call the server holds is joined by another
 // carrying the same batch, whose answer acknowledges the records long before
@@ -89,56 +110,59 @@ var oneHedge = Settings{Deadline: 1400 * time.Millisecond, Hedge: 500 * time.Mil
 // same held call holds the key until the deadline fails it: the incident.
 func TestAHeldCallIsHedged(t *testing.T) {
 	t.Run("hedged", func(t *testing.T) {
-		c := &calls{answer: func(n int, ctx context.Context) error {
-			if n == 0 {
-				return held(ctx)
+		synctest.Test(t, func(t *testing.T) {
+			c := &calls{answer: func(n int, ctx context.Context) error {
+				if n == 0 {
+					return held(ctx)
+				}
+				return nil
+			}}
+			l := openFake(t, c, hedging)
+			began := time.Now()
+			p := l.Publish("la", []byte("la#1"), nil)
+			id, err := p.Wait(context.Background())
+			if took := time.Since(began); err != nil || took != hedging.Hedge {
+				t.Fatalf("a held call's hedge: %q, %v after %v", id, err, took)
 			}
-			return nil
-		}}
-		l := openFake(t, c, Settings{Deadline: 10 * time.Second, Hedge: 20 * time.Millisecond})
-		began := time.Now()
-		p := l.Publish("la", []byte("la#1"), nil)
-		id, err := p.Wait(context.Background())
-		if took := time.Since(began); err != nil || took > 5*time.Second {
-			t.Fatalf("a held call's hedge: %q, %v after %v", id, err, took)
-		}
-		if id != "id-1-0" {
-			t.Fatalf("the batch's answer is %q, not the hedge's", id)
-		}
-		if got := c.seen(); len(got) != 2 || !equal(got[0], []string{"la#1"}) || !equal(got[1], []string{"la#1"}) {
-			t.Fatalf("the calls carried %v", got)
-		}
-		waitUntil(t, "the held call's cancellation", func() bool {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return len(c.ended) == 2 && status.Code(c.ended[1]) == codes.Canceled
+			if id != "id-1-0" {
+				t.Fatalf("the batch's answer is %q, not the hedge's", id)
+			}
+			if got := c.seen(); len(got) != 2 || !equal(got[0], []string{"la#1"}) || !equal(got[1], []string{"la#1"}) {
+				t.Fatalf("the calls carried %v", got)
+			}
+			synctest.Wait()
+			if got := c.ends(); len(got) != 2 || status.Code(got[1]) != codes.Canceled {
+				t.Fatalf("the held call was not cancelled: the calls ended %v", got)
+			}
+			if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: 1, Won: 1}) {
+				t.Fatalf("the calls: %+v", c)
+			}
+			if c := l.TakeCalls(); c != (Calls{}) {
+				t.Fatalf("the calls taken again: %+v", c)
+			}
 		})
-		if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: 1, Won: 1}) {
-			t.Fatalf("the calls: %+v", c)
-		}
-		if c := l.TakeCalls(); c != (Calls{}) {
-			t.Fatalf("the calls taken again: %+v", c)
-		}
 	})
 	t.Run("not hedged", func(t *testing.T) {
-		c := &calls{answer: func(n int, ctx context.Context) error {
-			if n == 0 {
-				return held(ctx)
+		synctest.Test(t, func(t *testing.T) {
+			c := &calls{answer: func(n int, ctx context.Context) error {
+				if n == 0 {
+					return held(ctx)
+				}
+				return nil
+			}}
+			l := openFake(t, c, Settings{Deadline: hedging.Deadline})
+			began := time.Now()
+			_, err := l.Publish("la", []byte("la#1"), nil).Wait(context.Background())
+			if took := time.Since(began); err == nil || took != hedging.Deadline {
+				t.Fatalf("a held call with no hedge: %v after %v", err, took)
 			}
-			return nil
-		}}
-		l := openFake(t, c, Settings{Deadline: 300 * time.Millisecond})
-		began := time.Now()
-		_, err := l.Publish("la", []byte("la#1"), nil).Wait(context.Background())
-		if took := time.Since(began); err == nil || took < 250*time.Millisecond {
-			t.Fatalf("a held call with no hedge: %v after %v", err, took)
-		}
-		if got := c.seen(); len(got) != 1 {
-			t.Fatalf("the calls carried %v", got)
-		}
-		if err := wait(t, l.Publish("la", []byte("la#2"), nil)); !errors.Is(err, ErrPaused) {
-			t.Fatalf("a record after the failed batch: %v", err)
-		}
+			if got := c.seen(); len(got) != 1 {
+				t.Fatalf("the calls carried %v", got)
+			}
+			if err := wait(t, l.Publish("la", []byte("la#2"), nil)); !errors.Is(err, ErrPaused) {
+				t.Fatalf("a record after the failed batch: %v", err)
+			}
+		})
 	})
 }
 
@@ -146,44 +170,44 @@ func TestAHeldCallIsHedged(t *testing.T) {
 // a batch's call is held waits for the batch's acknowledgement, the hedge's;
 // the hedge carries the batch alone.
 func TestNothingBehindABatchIsSentBeforeItIsAcknowledged(t *testing.T) {
-	release := make(chan struct{})
-	releaseNow := sync.OnceFunc(func() { close(release) })
-	c := &calls{answer: func(n int, ctx context.Context) error {
-		switch n {
-		case 0:
-			return held(ctx)
-		case 1:
-			<-release
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		c := &calls{answer: func(n int, ctx context.Context) error {
+			switch n {
+			case 0:
+				return held(ctx)
+			case 1:
+				return until(ctx, release, nil)
+			}
 			return nil
+		}}
+		l := openFake(t, c, hedging)
+		first := l.Publish("la", []byte("la#1"), nil)
+		time.Sleep(hedging.Hedge)
+		synctest.Wait()
+		if got := c.seen(); len(got) != 2 {
+			t.Fatalf("at Hedge, the calls carried %v", got)
 		}
-		return nil
-	}}
-	// Hedged once at most (oneHedge), so a third call while the hedge is
-	// held is the record behind the batch, never the batch's second hedge.
-	// The hedge waits for the test alone, not its context, so even a runner
-	// slow past the deadline sees the batch end with the hedge's answer.
-	l := openFake(t, c, oneHedge)
-	// A test that stops part way ends the hedge, so l.Stop, a cleanup that
-	// runs after this one, does not wait on it for ever.
-	t.Cleanup(releaseNow)
-	first := l.Publish("la", []byte("la#1"), nil)
-	waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
-	second := l.Publish("la", []byte("la#2"), nil)
-	time.Sleep(30 * time.Millisecond)
-	if got := c.seen(); len(got) != 2 {
-		t.Fatalf("a record behind an unacknowledged batch was sent: %v", got)
-	}
-	releaseNow()
-	for _, p := range []*Pending{first, second} {
-		if err := wait(t, p); err != nil {
-			t.Fatal(err)
+		second := l.Publish("la", []byte("la#2"), nil)
+		// Past la#2's own Hedge, and short of three times la#1's, when its
+		// batch is hedged again: a third call by now would carry la#2.
+		time.Sleep(hedging.Hedge * 3 / 2)
+		synctest.Wait()
+		if got := c.seen(); len(got) != 2 {
+			t.Fatalf("a record behind an unacknowledged batch was sent: %v", got)
 		}
-	}
-	got := c.seen()
-	if len(got) != 3 || !equal(got[0], []string{"la#1"}) || !equal(got[1], []string{"la#1"}) ||
-		!equal(got[2], []string{"la#2"}) {
-		t.Fatalf("the calls carried %v", got)
-	}
+		close(release)
+		for _, p := range []*Pending{first, second} {
+			if err := wait(t, p); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got := c.seen()
+		if len(got) != 3 || !equal(got[0], []string{"la#1"}) || !equal(got[1], []string{"la#1"}) ||
+			!equal(got[2], []string{"la#2"}) {
+			t.Fatalf("the calls carried %v", got)
+		}
+	})
 }
 
 // TestHedgesEndAtTheirLimitAndTheDeadline: a batch every call of which is
@@ -191,34 +215,41 @@ func TestNothingBehindABatchIsSentBeforeItIsAcknowledged(t *testing.T) {
 // Hedge, none at or past the deadline, and fails at the deadline, the key
 // paused as before.
 func TestHedgesEndAtTheirLimitAndTheDeadline(t *testing.T) {
+	const ms = time.Millisecond
 	for _, tc := range []struct {
-		name            string
-		hedge, deadline time.Duration
-		calls           int
+		name     string
+		settings Settings
+		calls    []time.Duration // when each is sent
 	}{
-		// Hedges at 10, 30 and 70 ms, all far inside the deadline.
-		{"the limit", 10 * time.Millisecond, 2 * time.Second, 1 + maxHedges},
-		// A hedge at 0.5 s, half a second inside the deadline; the next
-		// would be at 1.5 s, half a second past it.
-		{"the deadline", 500 * time.Millisecond, time.Second, 2},
+		{"the limit", hedging, []time.Duration{0, 100 * ms, 300 * ms, 700 * ms}},
+		// The second hedge would come at 300 ms.
+		{"the deadline", Settings{Deadline: 200 * ms, Hedge: 100 * ms}, []time.Duration{0, 100 * ms}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c := &calls{answer: func(_ int, ctx context.Context) error { return held(ctx) }}
-			l := openFake(t, c, Settings{Deadline: tc.deadline, Hedge: tc.hedge})
-			began := time.Now()
-			_, err := l.Publish("la", []byte("la#1"), nil).Wait(context.Background())
-			if took := time.Since(began); err == nil || took < tc.deadline-50*time.Millisecond {
-				t.Fatalf("a batch whose every call is held: %v after %v", err, took)
-			}
-			if got := c.seen(); len(got) != tc.calls {
-				t.Fatalf("%d calls, want %d: %v", len(got), tc.calls, got)
-			}
-			if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: int64(tc.calls - 1)}) {
-				t.Fatalf("the calls: %+v", c)
-			}
-			if err := wait(t, l.Publish("la", []byte("la#2"), nil)); !errors.Is(err, ErrPaused) {
-				t.Fatalf("a record after the failed batch: %v", err)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				c := &calls{answer: func(_ int, ctx context.Context) error { return held(ctx) }}
+				l := openFake(t, c, tc.settings)
+				began := time.Now()
+				_, err := l.Publish("la", []byte("la#1"), nil).Wait(context.Background())
+				if took := time.Since(began); err == nil || took != tc.settings.Deadline {
+					t.Fatalf("a batch whose every call is held: %v after %v", err, took)
+				}
+				var sent []time.Duration
+				c.mu.Lock()
+				for _, at := range c.began {
+					sent = append(sent, at.Sub(began))
+				}
+				c.mu.Unlock()
+				if !slices.Equal(sent, tc.calls) {
+					t.Fatalf("calls sent at %v, want %v", sent, tc.calls)
+				}
+				if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: int64(len(tc.calls) - 1)}) {
+					t.Fatalf("the calls: %+v", c)
+				}
+				if err := wait(t, l.Publish("la", []byte("la#2"), nil)); !errors.Is(err, ErrPaused) {
+					t.Fatalf("a record after the failed batch: %v", err)
+				}
+			})
 		})
 	}
 }
@@ -229,57 +260,58 @@ func TestHedgesEndAtTheirLimitAndTheDeadline(t *testing.T) {
 // library has already retried what it could.
 func TestAFailedCallEndsTheBatchOnlyWithNoneUnderWay(t *testing.T) {
 	t.Run("a hedge under way", func(t *testing.T) {
-		fail, answer := make(chan struct{}), make(chan struct{})
-		failNow, answerNow := sync.OnceFunc(func() { close(fail) }), sync.OnceFunc(func() { close(answer) })
-		c := &calls{answer: func(n int, ctx context.Context) error {
-			if n == 0 {
-				<-fail
-				return status.Error(codes.Internal, "refused after a wait")
+		synctest.Test(t, func(t *testing.T) {
+			fail, answer := make(chan struct{}), make(chan struct{})
+			c := &calls{answer: func(n int, ctx context.Context) error {
+				if n == 0 {
+					return until(ctx, fail, status.Error(codes.Internal, "refused after a wait"))
+				}
+				return until(ctx, answer, nil)
+			}}
+			l := openFake(t, c, hedging)
+			p := l.Publish("la", []byte("la#1"), nil)
+			time.Sleep(hedging.Hedge)
+			synctest.Wait()
+			if got := c.seen(); len(got) != 2 {
+				t.Fatalf("at Hedge, the calls carried %v", got)
 			}
-			<-answer
-			return nil
-		}}
-		// Hedged once at most (oneHedge): the calls here wait for the test
-		// alone, not their context, so even a runner slow past the deadline
-		// sees the batch end with the hedge's answer, sent exactly twice.
-		l := openFake(t, c, oneHedge)
-		// A test that stops part way ends its calls, so l.Stop, a cleanup
-		// that runs after this one, does not wait on them for ever.
-		t.Cleanup(func() { failNow(); answerNow() })
-		p := l.Publish("la", []byte("la#1"), nil)
-		waitUntil(t, "the hedge", func() bool { return len(c.seen()) == 2 })
-		failNow()
-		waitUntil(t, "the first call's failure", func() bool {
-			c.mu.Lock()
-			defer c.mu.Unlock()
-			return len(c.ended) == 1
+			close(fail)
+			synctest.Wait()
+			if got := c.ends(); len(got) != 1 || status.Code(got[0]) != codes.Internal {
+				t.Fatalf("the first call did not fail alone: the calls ended %v", got)
+			}
+			// The failure leaves the hedges' schedule as it was: the next is
+			// due at three times Hedge. One the failure had timed afresh
+			// would come at twice Hedge, before the answer.
+			time.Sleep(hedging.Hedge * 3 / 2)
+			synctest.Wait()
+			select {
+			case <-p.done:
+				t.Fatalf("the batch ended with its hedge under way: %v", p.err)
+			default:
+			}
+			close(answer)
+			if err := wait(t, p); err != nil {
+				t.Fatalf("the hedge's answer: %v", err)
+			}
+			if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: 1, Won: 1}) {
+				t.Fatalf("the calls: %+v", c)
+			}
 		})
-		select {
-		case <-p.done:
-			t.Fatalf("the batch ended with its hedge under way: %v", p.err)
-		case <-time.After(30 * time.Millisecond):
-		}
-		answerNow()
-		if err := wait(t, p); err != nil {
-			t.Fatalf("the hedge's answer: %v", err)
-		}
-		if c := l.TakeCalls(); c != (Calls{Batches: 1, Hedges: 1, Won: 1}) {
-			t.Fatalf("the calls: %+v", c)
-		}
 	})
 	t.Run("none under way", func(t *testing.T) {
-		c := &calls{answer: func(int, context.Context) error { return status.Error(codes.InvalidArgument, "refused") }}
-		// The hedge would come at 10 s: a batch that waited for it, rather
-		// than failing at once, would take at least that.
-		l := openFake(t, c, Settings{Deadline: 20 * time.Second, Hedge: 10 * time.Second})
-		began := time.Now()
-		err := wait(t, l.Publish("la", []byte("la#1"), nil))
-		if took := time.Since(began); status.Code(err) != codes.InvalidArgument || took > 5*time.Second {
-			t.Fatalf("a refused call: %v after %v", err, took)
-		}
-		if got := c.seen(); len(got) != 1 {
-			t.Fatalf("a refused call was hedged: %v", got)
-		}
+		synctest.Test(t, func(t *testing.T) {
+			c := &calls{answer: func(int, context.Context) error { return status.Error(codes.InvalidArgument, "refused") }}
+			l := openFake(t, c, hedging)
+			began := time.Now()
+			err := wait(t, l.Publish("la", []byte("la#1"), nil))
+			if took := time.Since(began); status.Code(err) != codes.InvalidArgument || took != 0 {
+				t.Fatalf("a refused call: %v after %v", err, took)
+			}
+			if got := c.seen(); len(got) != 1 {
+				t.Fatalf("a refused call was hedged: %v", got)
+			}
+		})
 	})
 }
 
@@ -317,16 +349,22 @@ func lateFirstPublish(gate <-chan struct{}, sent chan<- error) grpc.DialOption {
 func TestALateCopyOfAHedgedBatchIsADuplicateBehindTheLog(t *testing.T) {
 	gate, sent := make(chan struct{}), make(chan error, 1)
 	f := newFakeLog(t, true, lateFirstPublish(gate, sent))
-	l, err := OpenLog(f.client, f.topic, Settings{Deadline: 10 * time.Second, Hedge: 50 * time.Millisecond})
+	l, err := OpenLog(f.client, f.topic, Settings{Deadline: 30 * time.Second, Hedge: 50 * time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer l.Stop()
-	if err := wait(t, l.Publish("la", []byte("la#1"), nil)); err != nil {
+	// The server is real gRPC, on the wall clock, so a slow runner can leave
+	// any call unanswered past Hedge. The budget allows one hedge in all:
+	// la#1's call earns its last tenth, and la#2's only a tenth of another.
+	l.calls.mu.Lock()
+	l.calls.tenths = hedgeShare - 1
+	l.calls.mu.Unlock()
+	if _, err := l.Publish("la", []byte("la#1"), nil).Wait(context.Background()); err != nil {
 		close(gate)
 		t.Fatalf("the hedged batch: %v", err)
 	}
-	if err := wait(t, l.Publish("la", []byte("la#2"), nil)); err != nil {
+	if _, err := l.Publish("la", []byte("la#2"), nil).Wait(context.Background()); err != nil {
 		close(gate)
 		t.Fatal(err)
 	}
@@ -336,10 +374,10 @@ func TestALateCopyOfAHedgedBatchIsADuplicateBehindTheLog(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the late copy: %v", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the late copy was never answered")
 	}
-	got := f.receive(t, 3, 10*time.Second, nil)
+	got := f.receive(t, 3, 30*time.Second, nil)
 	if !equal(got["la"], []string{"la#1", "la#2", "la#1"}) {
 		t.Fatalf("the log holds %v", got)
 	}
@@ -373,38 +411,40 @@ func heldOnce(c *calls) func(n int, ctx context.Context) error {
 // sent once, however long its call is held, and the hedge withheld is
 // counted; one at the bound is hedged.
 func TestALargeBatchIsNotHedged(t *testing.T) {
-	c := &calls{}
-	c.answer = heldOnce(c)
-	l := openFake(t, c, Settings{Deadline: time.Second, Hedge: 20 * time.Millisecond})
-	// A record whose request is exactly the bound, and one a byte past it.
-	pad := func(n int) []byte {
-		data := []byte("held-" + strings.Repeat("x", n))
-		for requestSize(&pubsubpb.PubsubMessage{Data: data, OrderingKey: "la"}) > n {
-			data = data[:len(data)-1]
+	synctest.Test(t, func(t *testing.T) {
+		c := &calls{}
+		c.answer = heldOnce(c)
+		l := openFake(t, c, hedging)
+		// A record whose request is exactly the bound, and one a byte past it.
+		pad := func(n int) []byte {
+			data := []byte("held-" + strings.Repeat("x", n))
+			for requestSize(&pubsubpb.PubsubMessage{Data: data, OrderingKey: "la"}) > n {
+				data = data[:len(data)-1]
+			}
+			return data
 		}
-		return data
-	}
-	at, past := pad(maxHedgeBytes), pad(maxHedgeBytes)
-	past = append(past, 'y')
-	if got := requestSize(&pubsubpb.PubsubMessage{Data: at, OrderingKey: "la"}); got != maxHedgeBytes {
-		t.Fatalf("the bound's record is %d bytes, want %d", got, maxHedgeBytes)
-	}
-	if err := wait(t, l.Publish("la", at, nil)); err != nil {
-		t.Fatalf("a batch at the bound: %v", err)
-	}
-	if got := c.seen(); len(got) != 2 {
-		t.Fatalf("a batch at the bound was sent %d times, want 2", len(got))
-	}
-	_, err := l.Publish("lb", past, nil).Wait(context.Background())
-	if err == nil {
-		t.Fatal("a held batch past the bound succeeded")
-	}
-	if got := c.seen(); len(got) != 3 {
-		t.Fatalf("a batch past the bound was hedged: %d calls in all, want 3", len(got))
-	}
-	if got := l.TakeCalls(); got != (Calls{Batches: 2, Hedges: 1, Won: 1, Withheld: 1}) {
-		t.Fatalf("the calls: %+v", got)
-	}
+		at, past := pad(maxHedgeBytes), pad(maxHedgeBytes)
+		past = append(past, 'y')
+		if got := requestSize(&pubsubpb.PubsubMessage{Data: at, OrderingKey: "la"}); got != maxHedgeBytes {
+			t.Fatalf("the bound's record is %d bytes, want %d", got, maxHedgeBytes)
+		}
+		if err := wait(t, l.Publish("la", at, nil)); err != nil {
+			t.Fatalf("a batch at the bound: %v", err)
+		}
+		if got := c.seen(); len(got) != 2 {
+			t.Fatalf("a batch at the bound was sent %d times, want 2", len(got))
+		}
+		_, err := l.Publish("lb", past, nil).Wait(context.Background())
+		if err == nil {
+			t.Fatal("a held batch past the bound succeeded")
+		}
+		if got := c.seen(); len(got) != 3 {
+			t.Fatalf("a batch past the bound was hedged: %d calls in all, want 3", len(got))
+		}
+		if got := l.TakeCalls(); got != (Calls{Batches: 2, Hedges: 1, Won: 1, Withheld: 1}) {
+			t.Fatalf("the calls: %+v", got)
+		}
+	})
 }
 
 // TestHedgesAreBudgeted: with no hedge banked, a held batch is sent once and
@@ -412,35 +452,37 @@ func TestALargeBatchIsNotHedged(t *testing.T) {
 // hedge, and the tenth call since the budget ran dry earns the hedge the next
 // held batch takes.
 func TestHedgesAreBudgeted(t *testing.T) {
-	c := &calls{}
-	c.answer = heldOnce(c)
-	l := openFake(t, c, Settings{Deadline: time.Second, Hedge: 20 * time.Millisecond})
-	l.calls.mu.Lock()
-	l.calls.tenths = 0
-	l.calls.mu.Unlock()
-	// A dry budget: held-a earns a tenth and is not hedged.
-	if _, err := l.Publish("la", []byte("held-a"), nil).Wait(context.Background()); err == nil {
-		t.Fatal("a held batch with no hedge banked succeeded")
-	}
-	// Seven quick batches: eight tenths, and held-b's own call a ninth.
-	for i := range 7 {
-		if err := wait(t, l.Publish("lq", []byte(fmt.Sprintf("q#%d", i)), nil)); err != nil {
-			t.Fatal(err)
+	synctest.Test(t, func(t *testing.T) {
+		c := &calls{}
+		c.answer = heldOnce(c)
+		l := openFake(t, c, hedging)
+		l.calls.mu.Lock()
+		l.calls.tenths = 0
+		l.calls.mu.Unlock()
+		// A dry budget: held-a earns a tenth and is not hedged.
+		if _, err := l.Publish("la", []byte("held-a"), nil).Wait(context.Background()); err == nil {
+			t.Fatal("a held batch with no hedge banked succeeded")
 		}
-	}
-	if _, err := l.Publish("lb", []byte("held-b"), nil).Wait(context.Background()); err == nil {
-		t.Fatal("a held batch with nine tenths of a hedge banked succeeded")
-	}
-	// held-c's own call is the tenth: it is hedged, and the hedge answers.
-	if err := wait(t, l.Publish("lc", []byte("held-c"), nil)); err != nil {
-		t.Fatalf("a held batch with a hedge banked: %v", err)
-	}
-	if got := len(c.seen()); got != 1+7+1+2 {
-		t.Fatalf("%d calls, want 11", got)
-	}
-	if got := l.TakeCalls(); got != (Calls{Batches: 10, Hedges: 1, Won: 1, Withheld: 2}) {
-		t.Fatalf("the calls: %+v", got)
-	}
+		// Seven quick batches: eight tenths, and held-b's own call a ninth.
+		for i := range 7 {
+			if err := wait(t, l.Publish("lq", []byte(fmt.Sprintf("q#%d", i)), nil)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := l.Publish("lb", []byte("held-b"), nil).Wait(context.Background()); err == nil {
+			t.Fatal("a held batch with nine tenths of a hedge banked succeeded")
+		}
+		// held-c's own call is the tenth: it is hedged, and the hedge answers.
+		if err := wait(t, l.Publish("lc", []byte("held-c"), nil)); err != nil {
+			t.Fatalf("a held batch with a hedge banked: %v", err)
+		}
+		if got := len(c.seen()); got != 1+7+1+2 {
+			t.Fatalf("%d calls, want 11", got)
+		}
+		if got := l.TakeCalls(); got != (Calls{Batches: 10, Hedges: 1, Won: 1, Withheld: 2}) {
+			t.Fatalf("the calls: %+v", got)
+		}
+	})
 }
 
 // TestTheBudgetBanksAtMostTheBurst: however many calls earn it, at most
@@ -476,16 +518,5 @@ func TestANegativeHedgeIsRefused(t *testing.T) {
 	c := &calls{answer: func(int, context.Context) error { return nil }}
 	if _, err := openLog(c.publish, "t", Settings{Deadline: time.Second, Hedge: -time.Millisecond}, time.Now); err == nil {
 		t.Fatal("a log opens with a negative hedge")
-	}
-}
-
-func waitUntil(t *testing.T, what string, cond func() bool) {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("%s did not happen", what)
-		}
-		time.Sleep(time.Millisecond)
 	}
 }
