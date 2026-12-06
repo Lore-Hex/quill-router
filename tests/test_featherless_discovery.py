@@ -19,6 +19,12 @@ AGED_OUT_NATIVE = "Qwen/Qwen3.5-9B"
 AGED_OUT_MODEL = "qwen/qwen3.5-9b"
 
 
+@pytest.mark.parametrize("native", ["inclusionAI/Ling-3.2-air", "tngtech/DeepSeek-TNG-R1T2-Chimera"])
+def test_gap_candidates_require_exact_name_and_current_plan(native):
+    assert featherless._is_discovery_candidate({"id": native, "available_on_current_plan": True})
+    assert not featherless._is_discovery_candidate({"id": native, "available_on_current_plan": False})
+    assert not featherless._is_discovery_candidate({"id": native + "-other", "available_on_current_plan": True})
+
 @pytest.fixture
 def catalog(monkeypatch, tmp_path):
     committed = json.loads(featherless.MANIFEST_PATH.read_text())

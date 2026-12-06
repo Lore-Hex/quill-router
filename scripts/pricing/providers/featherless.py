@@ -65,6 +65,11 @@ DISCOVERY_NATIVE_OWNERS = frozenset(
     }
 )
 DISCOVERY_PAGE_SIZE = 1000
+DISCOVERY_EXACT_IDS = frozenset({
+    "huihui-ai/Huihui-Qwen3.8-27B-abliterated",
+    "inclusionAI/Ling-3.2-air",
+    "tngtech/DeepSeek-TNG-R1T2-Chimera",
+})
 _MAX_DISCOVERY_PAGES = 128
 _PRESERVED_NATIVE_IDS: set[str] = set()
 
@@ -80,7 +85,7 @@ def _is_discovery_candidate(row: dict[str, Any]) -> bool:
         isinstance(native_id, str)
         and (
             native_id.partition("/")[0] in DISCOVERY_NATIVE_OWNERS
-            or native_id == "huihui-ai/Huihui-Qwen3.8-27B-abliterated"
+            or native_id in DISCOVERY_EXACT_IDS
         )
         and row.get("available_on_current_plan") is True
     )
@@ -321,7 +326,7 @@ CATALOG = DirectOpenAIProvider(
         slug=SLUG,
         base_url=BASE_URL,
         api_key_env="FEATHERLESS_API_KEY",
-        explicit_model_map={},
+        explicit_model_map={"tngtech/DeepSeek-TNG-R1T2-Chimera": "tngtech/deepseek-r1t2-chimera"},
         expected_models=(
             "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4-flash-0731",
