@@ -27,7 +27,12 @@ gateways' liveness port). That balancer is dark: no DNS name points at it; see
 with the four groups and then ignores its backend set: which groups are
 backends, and each one's capacity, are the gateway rollout's and the
 operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
-gateway's DNS reconciler says about the balancer.
+gateway's DNS reconciler says about the balancer, `dns_reconciler_alerts.tf`
+notifies when a reconciler pass stops on a `[FAIL]` guard or none finishes for
+ten minutes (its stall policy needs the check under "After an apply"), and
+`gateway_uptime_checks.tf` checks `/health` on the API names every minute from
+four Cloud Monitoring locations (its first apply needs the uptime-check
+permissions in `scripts/deploy/gateway_reliability_iam.sh`).
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
@@ -116,6 +121,33 @@ For credential-free structural validation, initialize without the backend:
 terraform -chdir=infra init -backend=false
 terraform -chdir=infra validate
 ```
+
+## After an apply
+
+A metric-absence condition watches only a series it has seen since its policy
+was created or last changed. `google_monitoring_alert_policy.dns_reconciler_stalled`
+(`dns_reconciler_alerts.tf`) is one: if the DNS reconciler job is already
+stalled when an apply creates or edits it, it stays silent until the job writes
+its first completion line. After any apply that creates or changes that policy
+or its metric, confirm the metric has a point newer than the apply, and do not
+count on the stall alert until it does. In Metrics Explorer, look at
+`logging.googleapis.com/user/dns_reconciler_pass_completed`. Or, read-only,
+with `APPLY_TIME` set to the apply's finish in UTC (for example
+`2026-01-01T00:00:00Z`):
+
+```bash
+curl -sG -H "Authorization: Bearer $(gcloud auth print-access-token)" \
+  https://monitoring.googleapis.com/v3/projects/quill-cloud-proxy/timeSeries \
+  --data-urlencode 'filter=metric.type="logging.googleapis.com/user/dns_reconciler_pass_completed"' \
+  --data-urlencode "interval.startTime=${APPLY_TIME}" \
+  --data-urlencode "interval.endTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --data-urlencode view=HEADERS
+```
+
+A `timeSeries` entry in the answer means the policy is armed. An empty answer,
+or a 404 for a metric made in the last ten minutes, means wait a few minutes and
+look again; still nothing means the job is not finishing passes, which is
+itself the incident the policy exists for.
 
 ## Existing-resource imports (the 2026 adoption apply)
 

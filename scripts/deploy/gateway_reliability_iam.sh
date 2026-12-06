@@ -14,7 +14,10 @@ ROLE_NAME="projects/${PROJECT_ID}/roles/${ROLE_ID}"
 # Monitoring replaces the associated Logging notification rule when a
 # log-matched policy is updated. Google therefore requires rule create/delete
 # in addition to alertPolicies.update; neither permission grants log access.
-PERMISSIONS="logging.logMetrics.create,logging.logMetrics.get,logging.logMetrics.list,logging.logMetrics.update,logging.notificationRules.create,logging.notificationRules.delete,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.notificationChannelDescriptors.get,monitoring.notificationChannelDescriptors.list,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list"
+# The uptime checks in infra/gateway_uptime_checks.tf need uptimeCheckConfigs
+# create, get and update: Terraform creates, reads and changes a check by name
+# and never lists them. Like the policies, they are never deleted.
+PERMISSIONS="logging.logMetrics.create,logging.logMetrics.get,logging.logMetrics.list,logging.logMetrics.update,logging.notificationRules.create,logging.notificationRules.delete,monitoring.alertPolicies.create,monitoring.alertPolicies.get,monitoring.alertPolicies.list,monitoring.alertPolicies.update,monitoring.notificationChannelDescriptors.get,monitoring.notificationChannelDescriptors.list,monitoring.notificationChannels.create,monitoring.notificationChannels.get,monitoring.notificationChannels.list,monitoring.uptimeCheckConfigs.create,monitoring.uptimeCheckConfigs.get,monitoring.uptimeCheckConfigs.update"
 APPLY=0
 
 if [ "${1:-}" = "--apply" ]; then
@@ -41,14 +44,14 @@ gc() {
 if gc iam roles describe "$ROLE_ID" >/dev/null 2>&1; then
   run gc iam roles update "$ROLE_ID" \
     --title="TrustedRouter Alert Reconciler" \
-    --description="Reconciles TrustedRouter-owned log metrics and alerts; cannot delete metrics or policies, read logs, or change IAM." \
+    --description="Reconciles TrustedRouter-owned log metrics, alerts and uptime checks; cannot delete metrics, policies or checks, read logs, or change IAM." \
     --permissions="$PERMISSIONS" \
     --stage=GA \
     --quiet
 else
   run gc iam roles create "$ROLE_ID" \
     --title="TrustedRouter Alert Reconciler" \
-    --description="Reconciles TrustedRouter-owned log metrics and alerts; cannot delete metrics or policies, read logs, or change IAM." \
+    --description="Reconciles TrustedRouter-owned log metrics, alerts and uptime checks; cannot delete metrics, policies or checks, read logs, or change IAM." \
     --permissions="$PERMISSIONS" \
     --stage=GA \
     --quiet
