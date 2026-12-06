@@ -319,6 +319,7 @@
     if (tier === 4) return "Trusted";
     if (tier >= 3) return "Verified";
     if (tier >= 2) return "ZDR";
+    if (tier === 1) return "No-store";
     return "Open";
   }
 
