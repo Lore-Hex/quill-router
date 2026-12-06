@@ -123,9 +123,11 @@ resource "google_monitoring_alert_policy" "fastpath_subscription_lag" {
   combiner     = "OR"
   severity     = "ERROR"
 
-  # An archive writes a file every max_duration (300 s), so its oldest
-  # message is up to five minutes old in the normal course; ten minutes,
-  # held for five, is past that for every subscription.
+  # An archive writes a file every max_duration (60 s), so its oldest
+  # message is up to a minute old in the normal course; ten minutes, held
+  # for five, is past that for every subscription, with nine minutes for
+  # Pub/Sub's writer to fall behind (it does, for a few minutes, in bursts)
+  # before it pages.
   conditions {
     display_name = "A fast path subscription's oldest unacked message is over ten minutes old"
     condition_threshold {
