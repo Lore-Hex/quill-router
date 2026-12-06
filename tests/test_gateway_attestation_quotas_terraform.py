@@ -830,7 +830,9 @@ def test_the_plan_and_the_mask_read_the_same_pinned_version() -> None:
     text = source()
     data = block(text, CONTACT_BLOCK)
     assert re.findall(r"^  version\s*=\s*(.+)$", data, re.MULTILINE) == ["local.gateway_attestation_quota_contact_version"]
-    assert [int(found) for found in VERSION_LINE.findall(text)] == [1]
+    # One positive number literal, raised by the pull request that rotates
+    # the address; the mask reads it from the checked-out file.
+    assert len(VERSION_LINE.findall(text)) == 1
     script = MASK_SCRIPT.read_text(encoding="utf-8")
     assert VERSION_LINE.pattern in script and SWITCH.pattern in script
     assert '"latest"' not in script and "'latest'" not in script
