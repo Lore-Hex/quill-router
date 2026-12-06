@@ -46,7 +46,7 @@ from trusted_router.async_settle_shadow_v2_a1_health import (
     PUBLISHER_SLOT_TRACE,
 )
 from trusted_router.async_settle_shadow_v2_schema import POLICY
-from trusted_router.storage_gcp_shadow_io import _RECORDER
+from trusted_router.storage_gcp_shadow_io import _RECORDER, elapsed_clock
 
 ROOT = Path(__file__).resolve().parents[1]
 START = 896313600
@@ -272,20 +272,23 @@ def on_virtual_clock(clock, storage, publisher, *, sleep=None, wall=None):
     # Bound when the copy was imported, before this ran. Every virtual run
     # passes its clocks explicitly, but none can fall back to real time.
     storage.elapsed_clock = virtual.monotonic
+    storage.Budget.clock = virtual.monotonic  # The class attribute; each Budget sets its own.
     storage.Budget.__init__.__defaults__ = (virtual.monotonic,)
     storage.ObservationStore.__init__.__kwdefaults__ = dict(clock=virtual.monotonic, wall=virtual.time)
-    # Any other binding made at import time still holds a real time function.
+    # Any other binding made at import time still holds a real clock.
     for module in (storage, publisher, publisher.lifecycle):
         assert not (bound := real_clock_bindings(module)), f"{module.__name__} keeps real clocks: {bound}"
 
 
-# The real time module and its functions: an alias of the module (t = time)
-# reaches them all.
-REAL_CLOCKS = {id(time)} | {id(value) for value in vars(time).values() if callable(value)}
+# The real time module and its functions (an alias of the module, t = time,
+# reaches them all), and the product's elapsed_clock, which reads the real
+# clock from a module that is not copied.
+REAL_CLOCKS = ({id(time), id(elapsed_clock)}
+               | {id(value) for value in vars(time).values() if callable(value)})
 
 
 def real_clock_bindings(module):
-    """Where a module's own globals, classes and functions still hold the real ``time`` module or a function of it.
+    """Where a module's own globals, classes and functions still hold a real clock (REAL_CLOCKS).
 
     Looks at module and class attributes, property accessors, function
     defaults and closures (a dataclass's default factory lives in its

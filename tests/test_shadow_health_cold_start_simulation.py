@@ -194,6 +194,8 @@ IMPORT_TIME_CLOCKS = '''
 import time
 from dataclasses import dataclass, field
 
+from trusted_router.storage_gcp_shadow_io import elapsed_clock
+
 clock_module = time
 alias = time.monotonic
 
@@ -222,6 +224,11 @@ class Stamped:
     at: float = field(default_factory=time.perf_counter)
 
 
+@dataclass(frozen=True)
+class Budget:
+    clock: object = elapsed_clock
+
+
 class Holder:
     read = staticmethod(time.monotonic)
 
@@ -242,8 +249,10 @@ def test_real_clock_bindings_finds_each_binding_made_at_import(monkeypatch):
     monkeypatch.setitem(sys.modules, module.__name__, module)  # dataclass looks it up
     exec(compile(IMPORT_TIME_CLOCKS, module.__name__, "exec"), vars(module))  # noqa: S102 - a fixed test module
     module.time = VirtualTime(Clock())  # As on_virtual_clock rebinds it.
-    assert real_clock_bindings(module) == ["clock_module", "alias", "default default 0", "keyword default wall",
-        "reader closure", "Stamped.__init__ closure", "Holder.read", "Holder.now default 0", "Holder.stamp"]
+    assert real_clock_bindings(module) == [
+        "elapsed_clock", "clock_module", "alias", "default default 0", "keyword default wall", "reader closure",
+        "Stamped.__init__ closure", "Budget.clock", "Budget.__init__ default 0", "Holder.read",
+        "Holder.now default 0", "Holder.stamp"]
 
 
 def test_on_virtual_clock_rejects_a_copy_that_keeps_a_real_clock():
@@ -617,7 +626,9 @@ class StallProbe:
 
     # Each wake's lateness is measured from the previous wake, as host_sampler
     # measures it, so a stop between reading one wake and starting the next
-    # sleep is counted too.
+    # sleep is counted too. The loop sampler checks ``done`` before each sleep:
+    # stop() sets it on the same event loop, so only while this task sleeps,
+    # and the wake that ends that sleep is still recorded.
     async def watch_loop(self, monotonic=time.monotonic, sleep=asyncio.sleep):
         last = monotonic()
         while not self.done.is_set():
@@ -626,13 +637,24 @@ class StallProbe:
             self.wakes["loop"].append((woke, woke-last-STALL_PROBE_SECONDS))
             last = woke
 
-    def watch_thread(self, monotonic=time.monotonic, sleep=time.sleep):
+    def watch_thread(self, monotonic=time.monotonic, wait=None):
+        """Wake every probe interval until ``done``, then once more, like host_sampler.
+
+        ``done`` can be set at any instant on this thread, even while the host
+        has stopped it after it read a wake, so it is checked only after the
+        next wake is recorded: a stop that ran past the end of the run still
+        counts. Waiting on ``done`` also ends the last wait at once. ``wait``
+        is ``done.wait`` unless a test scripts it.
+        """
+        wait = self.done.wait if wait is None else wait
         last = monotonic()
-        while not self.done.is_set():
-            sleep(STALL_PROBE_SECONDS)
+        while True:
+            stopped = wait(STALL_PROBE_SECONDS)
             woke = monotonic()
             self.wakes["thread"].append((woke, woke-last-STALL_PROBE_SECONDS))
             last = woke
+            if stopped:
+                return
 
     async def sleep_until(self, boundary, *, clock=None):
         """Sleep until the wall-clock ``boundary``; only wakes from then on count.
@@ -804,6 +826,13 @@ class ScriptedSleeps:
     async def async_sleep(self, seconds):
         self.sleep(seconds)
 
+    def wait(self, seconds):
+        """As the probe's ``done.wait``: at once if the probe is stopped, else a
+        sleep; either way, whether it is stopped."""
+        if not self.probe.done.is_set():
+            self.sleep(seconds)
+        return self.probe.done.is_set()
+
 
 QUIET = [.002]*20
 
@@ -823,7 +852,7 @@ async def test_stall_probe_samplers_on_scripted_sleeps(loop, thread, lost, reaso
     classifies the attempt, with no real time involved."""
     watch = StallProbe(start=False)
     clock = ScriptedSleeps(watch, *thread)
-    watch.watch_thread(clock.monotonic, clock.sleep)
+    watch.watch_thread(clock.monotonic, clock.wait)
     watch.done.clear()
     clock = ScriptedSleeps(watch, *loop)
     await watch.watch_loop(clock.monotonic, clock.async_sleep)
@@ -851,13 +880,36 @@ async def test_stall_probe_samplers_count_a_stop_between_sleeps():
         watch.wakes[name] = WakeLog(stop)
         watch.done.clear()
         if name == "thread":
-            watch.watch_thread(clock.monotonic, clock.sleep)
+            watch.watch_thread(clock.monotonic, clock.wait)
         else:
             await watch.watch_loop(clock.monotonic, clock.async_sleep)
         assert [lag for _, lag in watch.wakes[name]] == pytest.approx([.002, .152, .002])
     summary = watch.summary()
     assert summary["lost_seconds"] == {"loop": .152, "thread": .152}
     assert summary["reasons"] == ["thread_probe_lost_0.152s"] and not summary["loop_only"]
+
+
+def test_thread_probe_counts_a_stop_that_runs_past_the_end():
+    """The host stops the thread probe right after it reads a wake, and the run
+    ends meanwhile: teardown sets ``done`` before the probe resumes. The probe
+    still records that last interval, as the loop probe and HostProbe's sampler
+    do, so the attempt reads as a stalled host, which is rerun, and not as a
+    blocked loop, which fails at once."""
+    watch = StallProbe(start=False)
+    clock = ScriptedSleeps(watch, .002, .002, .002)
+
+    def stop_past_the_end(wakes):
+        if len(wakes) == 1:
+            clock.now += .15  # Stopped right after the first wake was read,
+            watch.done.set()  # and the run ended meanwhile.
+    watch.wakes["thread"] = WakeLog(stop_past_the_end)
+    watch.watch_thread(clock.monotonic, clock.wait)
+    # The next wait returned at once, as done.wait does once done is set.
+    assert [lag for _, lag in watch.wakes["thread"]] == pytest.approx([.002, .15-STALL_PROBE_SECONDS])
+    watch.wakes["loop"] = [(64.012, .002), (64.172, .15)]  # Asleep through the same stop.
+    summary = watch.summary()
+    assert summary["lost_seconds"] == {"loop": .15, "thread": .14}
+    assert summary["reasons"] == ["thread_probe_lost_0.14s"] and not summary["loop_only"]
 
 
 class WakeLog(list):
