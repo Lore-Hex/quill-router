@@ -18,9 +18,9 @@ autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
 without the canonical name, and the backend service keeps no connection log.
-Each region also has a dark test listener (step 4, "Test listeners"), so the
-gates can test a region on the balancer's path before it takes balancer
-traffic.
+The dark test listeners per region were removed on 2026-12-06: a second
+backend service over a region's group made every drain fail (step 3, "Not
+verified").
 Four of the items step 3 left unverified were done in production on
 2026-12-04 and one, the stale fingerprint, on a throwaway backend service on
 2026-12-05; two are open (step 3, "Not verified").
@@ -629,6 +629,23 @@ setting `off`, and the stale fingerprint on 2026-12-05; two are open.
   that such a request is refused is what the API documents and what the
   PATCH and Terraform tests showed.
 
+- **Seen: a group that two backend services name cannot be drained on
+  one of them.** On 2026-12-06 the first rollout after the dark test
+  listeners were applied failed at its drain. Each test listener's backend
+  service named one region's group at capacity 1, and the update of
+  `tr-gateway-backend` setting that group to 0 was refused every time
+  (400 `INCOMPATIBLE_BACKEND_SERVICES`, in the admin activity audit log), in
+  the rollout and again in its recovery step. The same update had succeeded
+  many times on 2026-12-05, before the listeners existed. The two backend
+  services had the same scheme, protocol, named port, health check, balancing
+  mode and utilization; only the capacity differed. Setting the test backend
+  service to 0 as well is not possible, because it had only that one backend
+  (400, "None of the backends have a valid capacity"). The failure was safe:
+  `set_capacity` raised before any drain was recorded, so nothing was rolled.
+  The listeners were removed, and
+  `test_no_other_file_makes_the_gateway_groups_a_backend` again refuses any
+  second backend service over the groups.
+
 ## Step 4: cutover
 
 `mixed`, watch, then `only`. The way back at every point is the reconciler's
@@ -652,9 +669,12 @@ until the reviewed change that lifts it.
   that canary carries a share of traffic; under `only` it would carry all of
   a region's. A dark listener per region would give the gates a path to
   test; it touches the "one balancer" tests in this repository.
-  **Built in this repository:** one dark test listener per region
-  (`infra/gateway_lb_regional_test.tf`; "Test listeners", below). The gates
-  that use them are the gateway tooling's.
+  **Tried and removed.** One dark test listener per region, each with a
+  backend service over that region's group alone, was applied on 2026-12-05
+  and removed on 2026-12-06: with a group named by two backend services, GCP
+  refuses to set its capacity on one of them to 0 (step 3, "Not verified"),
+  so no region could be drained. A test path has to reach a region without a
+  second backend service over its group; that is open.
 - **Liveness answers before a VM can attest.** A new VM answers its liveness
   port before its attestation endpoint is ready. In a rollout that is
   harmless, because new VMs appear only in a region at capacity 0. A VM that
@@ -859,49 +879,6 @@ is a reviewed change:
   an overflow still moves a session. And nearest-region routing is not
   data residency: nothing here promises that an EU caller stays in the EU.
 
-### Test listeners
-
-`infra/gateway_lb_regional_test.tf` gives each region of
-`local.gateway_groups` the balancer's path to that region alone: a global
-address and a TCP listener on 443, both named `tr-gateway-test-<key>`, a TCP
-proxy `tr-gateway-test-tcp-proxy-<key>`, and a backend service
-`tr-gateway-test-backend-<key>` that holds that region's group and nothing
-else. The gateway tooling looks them up by these names, so they are fixed.
-
-- **Never in DNS.** No record, alias or copy names these addresses, in any
-  setting, and this root outputs none of them. They carry no customer
-  traffic. Like the balancer's own address before `mixed`, they are
-  unpublished, not unreachable.
-- **The balancer's settings.** Each backend service copies
-  `tr-gateway-backend`'s scheme, protocol, named port, health check, idle
-  timeout, draining time (0), balancing mode and utilization, and keeps no
-  connection log; each proxy writes the PROXY line. The tests in
-  `tests/test_gateway_lb_terraform.py` hold the two files together, so a
-  region tested here meets the settings it meets on the balancer. The
-  draining time matters beyond the copy: a group waits out the longest
-  draining time of the backend services that name it, so step 5's hold has
-  to read all of them, these included.
-- **Full capacity, owned by Terraform.** The rollout drains and restores a
-  region on `tr-gateway-backend` only; the tooling names that backend service
-  and no other. These backends stay at capacity 1, with no lifecycle rule and
-  no `[gateway-rollout-owns-capacity]` marker, so a drained region, whose new
-  VMs are the ones a gate tests, is still reachable here once they answer
-  `/ready`.
-- **Nothing else changes.** `quill-allow-public-tls` already admits 443 from
-  everywhere, and `tr-gateway-lb-health` admits the health checkers, whose
-  check is the balancer's. Each backend service probes its own backends, so
-  a gateway's liveness port answers more probes than before.
-- **Removing a region** plans the deletion of its four resources here, which
-  the apply's plan guard refuses: an operator's plan, as for its autoscaler.
-
-**Cost, estimated.** From GCP's public list prices (US) as of 2026-12, not a
-quote. The project already has more than five global forwarding rules, so
-each of the four new rules bills at the additional-rule rate, $0.01 an hour:
-$0.04 an hour, about $29 a month at 730 hours. A static address assigned to
-a forwarding rule is not charged; the higher rate for a reserved, unassigned
-address applies only between an address's creation and its listener's. Bytes
-through the proxies are billed per gigabyte, and test traffic comes to cents.
-
 ## Step 5: autoscaling
 
 Built in `infra/gateway_autoscalers.tf`, pinned by
@@ -1084,8 +1061,6 @@ computed when its roll begins. Nothing enforces that.
 
 - The balancer bills a listener and each gigabyte through the proxy. API
   traffic is small in bytes, so this is minor next to the VMs it fronts.
-  The four test listeners add about $29 a month, an estimate (step 4,
-  "Test listeners").
 - No connection logs. A connection log line of the backend service carries
   the caller's address, and the decision is privacy first: the backend
   service keeps none, sampled or not, from before the first customer

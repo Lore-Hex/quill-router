@@ -26,13 +26,8 @@ gateways' liveness port). That balancer is dark: no DNS name points at it; see
 `docs/design/gateway-load-balancer.md`. Terraform creates the backend service
 with the four groups and then ignores its backend set: which groups are
 backends, and each one's capacity, are the gateway rollout's and the
-operator's (the note's step 3). `gateway_lb_regional_test.tf` adds one dark
-test listener per gateway region (its own address, listener, proxy and a
-backend service over that region's group alone, at full capacity), so a
-region can be tested on the balancer's path before it takes balancer
-traffic; no DNS name ever points at those addresses.
-`gateway_balancer_alerts.tf` watches what the gateway's DNS reconciler says
-about the balancer.
+operator's (the note's step 3). `gateway_balancer_alerts.tf` watches what the
+gateway's DNS reconciler says about the balancer.
 
 This root also owns the SES sending subdomains `notices.trustedrouter.com`
 (`ses_notices.tf`) and `auth.trustedrouter.com` and `account.trustedrouter.com`
