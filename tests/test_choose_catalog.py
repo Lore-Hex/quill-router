@@ -110,7 +110,7 @@ def test_choose_catalog_never_inherits_privacy_from_another_provider(
 
     assert gmi_endpoints
     assert {endpoint["privacy_tier"] for endpoint in gmi_endpoints} == {0}
-    assert all(endpoint["privacy_tier_label"] == "Standard" for endpoint in gmi_endpoints)
+    assert all(endpoint["privacy_tier_label"] == "Open" for endpoint in gmi_endpoints)
 
     deepseek = next(
         model for model in payload["models"] if model["id"] == "deepseek/deepseek-v4-pro"

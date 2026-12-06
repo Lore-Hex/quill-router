@@ -123,7 +123,7 @@ def test_publication_privacy_prices_and_hourly_refresh(client):
     assert "TR-funded routes" in response.text
     assert "ZDR" in response.text
     assert "Operational counters and billing records remain" in response.text
-    assert "routes remain Standard" not in response.text
+    assert "routes remain Open" not in response.text
     assert "divy@" not in response.text and "hitesh@" not in response.text
     root = Path(__file__).resolve().parents[1]
     assert "CORALBRICKS_API_KEY:trustedrouter-coralbricks-api-key" in (root / ".github/workflows/refresh-prices.yml").read_text()

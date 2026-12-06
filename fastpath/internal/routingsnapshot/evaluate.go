@@ -142,8 +142,8 @@ func noRoute() Result { return refused(400, "model_not_supported", noRouteMessag
 // The refusals routing.provider_route_preferences makes for the two fields
 // this file evaluates from the snapshot's tables, byte for byte.
 const (
-	minPrivacyMessage = "provider.min_privacy must be one of: any, no_store, zdr, confidential, " +
-		"trusted (aliases: e2e, e2ee)"
+	minPrivacyMessage = "provider.min_privacy must be one of: open, no_store, zdr, verified, trusted " +
+		"(open aliases: standard, any; verified aliases: confidential, e2e, e2ee)"
 	requireParametersMessage = "provider.require_parameters must be a boolean"
 )
 

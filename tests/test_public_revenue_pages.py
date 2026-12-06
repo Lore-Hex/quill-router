@@ -852,7 +852,7 @@ def test_polyphemus_page_uses_routing_neutral_publisher(client: TestClient) -> N
     assert "TrustedRouter selects a model for your task" in response.text
     assert "$0.05 per million selector prompt tokens" in response.text
     assert "estimated from the serialized conversation and tools" in response.text
-    assert "Standard privacy, not ZDR or confidential" in response.text
+    assert "Open privacy tier, not ZDR or Verified" in response.text
     assert "same session_id" in response.text
     assert "one hour of inactivity" in response.text
     assert "without a selector fee" in response.text

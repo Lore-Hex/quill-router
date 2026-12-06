@@ -88,18 +88,18 @@ const r = await client.chat.completions.create({
 
 <section style="margin-top:48px" id="confidential-api">
   <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Verified-only API hostname") }}</h2>
-  <p>Use <code>https://api.verified.trustedrouter.com/v1</code> with <code>"provider": {"min_privacy": "verified"}</code> in every inference request. The older URL <code>https://api.confidential.trustedrouter.com/v1</code> and the explicit value <code>confidential</code> remain supported. The hostname is an additional guard, not an implicit default: missing, weaker, or shorthand values such as <code>e2e</code> return <code>400 confidential_privacy_required</code> before inference.</p>
+  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> with <code>"provider": {"min_privacy": "confidential"}</code> in every inference request to require Verified routes. The hostname is an additional guard, not an implicit default: missing or weaker values, including Open, return <code>400 confidential_privacy_required</code> before inference.</p>
   <pre><code>from openai import OpenAI
 import os
 
 client = OpenAI(
     api_key=os.environ["TRUSTEDROUTER_API_KEY"],
-    base_url="https://api.verified.trustedrouter.com/v1",
+    base_url="https://api.confidential.trustedrouter.com/v1",
 )
 response = client.chat.completions.create(
     model="trustedrouter/confidential",
     messages=[{"role": "user", "content": "Hello"}],
-    extra_body={"provider": {"min_privacy": "verified"}},
+    extra_body={"provider": {"min_privacy": "confidential"}},
 )</code></pre>
   <p>Chat Completions, Responses, and Anthropic Messages use the same hard confidential filter, including internal orchestration calls and fallback candidates. If no eligible endpoint remains, the request fails instead of using an ordinary provider. Hosted web search, batch/files, embeddings, rerank, and media APIs are not supported on this hostname.</p>
   <p>The equivalent mirror base URLs are <code>https://api.confidential.quillrouter.com/v1</code>, <code>https://api.confidential.allyrouter.com/v1</code>, and <code>https://api.confidential.uptimerouter.com/v1</code>. They require the same explicit setting. Health, attestation, and public catalog discovery remain available without it; the catalog is not a filtered list of eligible endpoints.</p>

@@ -4,8 +4,7 @@ from fastapi.testclient import TestClient
 def test_confidential_hostname_docs_require_explicit_policy(client: TestClient) -> None:
     response = client.get("/docs")
     assert response.status_code == 200
-    assert "https://api.verified.trustedrouter.com/v1" in response.text
-    assert '"min_privacy": "verified"' in response.text
+    assert '"min_privacy": "confidential"' in response.text
     for domain in ("trustedrouter", "quillrouter", "allyrouter", "uptimerouter"):
         assert f"https://api.confidential.{domain}.com/v1" in response.text
     assert "confidential_privacy_required" in response.text

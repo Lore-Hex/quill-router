@@ -27,7 +27,11 @@ from trusted_router.catalog import (
 )
 from trusted_router.config import Settings
 from trusted_router.provider_contracts import MAPLE_MODEL_ID, MAPLE_NATIVE_ID
-from trusted_router.routing import chat_route_endpoint_candidates, resolve_model_alias
+from trusted_router.routing import (
+    chat_route_endpoint_candidates,
+    provider_route_preferences,
+    resolve_model_alias,
+)
 from trusted_router.routing_snapshot import live_requested_models
 
 
@@ -54,8 +58,13 @@ def pinned_model(monkeypatch: pytest.MonkeyPatch) -> str:
     return model_id
 
 
+@pytest.mark.parametrize("spelling", ["open", "Open", "standard", "any"])
+def test_open_is_the_unchanged_baseline(spelling) -> None:
+    assert provider_route_preferences({"provider": {"min_privacy": spelling}}) == provider_route_preferences({})
+
+
 @pytest.mark.parametrize("alias", [TRUSTED_MODEL_ID, "nyte/trusted"])
-@pytest.mark.parametrize("preferences", [{}, {"min_privacy": "any"}, {"order": ["openai", "phala"]}])
+@pytest.mark.parametrize("preferences", [{}, {"min_privacy": "any"}, {"min_privacy": "open"}, {"order": ["openai", "phala"]}])
 def test_alias_never_routes_outside_trusted(alias, preferences) -> None:
     candidates = chat_route_endpoint_candidates({"model": alias, "provider": preferences}, Settings())
     assert candidates
