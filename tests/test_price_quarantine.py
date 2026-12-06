@@ -348,12 +348,20 @@ def test_failures_from_log_command_writes_the_record(tmp_path: Path) -> None:
     assert json.loads(out.read_text()) == quarantine.failures_from_log(_CI_LOG)
 
 
+def spike_record(directory: Path, *slugs: str) -> Path:
+    """A spike-hold record (quarantine.record_spike_holds) naming SLUGS."""
+    path = directory / "spike-holds.json"
+    path.write_text(json.dumps({"spike_holds": list(slugs)}))
+    return path
+
+
 def test_collection_errors_quarantine_nothing(tmp_path: Path) -> None:
     (tmp_path / "f").mkdir()
     (tmp_path / "f" / "failures.json").write_text(json.dumps({"failed": [], "collection_errors": ["tests/x.py"]}))
     out = tmp_path / "out.json"
     code = quarantine.main(["diagnose", "--baseline", str(tmp_path), "--failures", str(tmp_path / "f"),
-                            "--state", str(tmp_path / "none.json"), "--out", str(out), "--ci-run", "1"])
+                            "--state", str(tmp_path / "none.json"), "--out", str(out), "--ci-run", "1",
+                            "--spike-holds", str(spike_record(tmp_path))])
     assert code == 3
     assert not out.exists()
 
@@ -432,7 +440,7 @@ def test_diagnosis_names_the_provider_and_leaves_the_tree_as_it_found_it(
         return completed(1, dict.fromkeys(tests, "failed")) if good_c_is_fresh() else passed(tests)
 
     assert quarantine.changed_providers(baseline) == ["good_a", "good_b", "good_c", "good_d"]
-    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=good_c_fresh_breaks_a_test)
+    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=good_c_fresh_breaks_a_test, spike=False)
     assert (result.status, result.culprits) == ("culprits", ["good_c"])
     assert {p.relative_to(root): p.read_bytes() for p in root.rglob("*")
             if p.is_file() and baseline not in p.parents} == after
@@ -458,9 +466,146 @@ def test_a_diagnosis_restores_a_provider_with_the_routes_its_quarantine_keeps(
         broken = good_c_is_fresh() or "acme/good_c-dark" not in snapshot_now_ids()
         return completed(1, dict.fromkeys(tests, "failed")) if broken else passed(tests)
 
-    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=run)
+    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=run, spike=False)
     assert (result.status, result.culprits) == ("culprits", ["good_c"])
     shutil.rmtree(baseline)
+
+
+def needs_the_dark_route(slug: str) -> Any:
+    """A probe whose test needs SLUG's published route acme/SLUG-dark."""
+    def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun:
+        missing = f"acme/{slug}-dark" not in snapshot_now_ids()
+        return completed(1, dict.fromkeys(tests, "failed")) if missing else passed(tests)
+    return run
+
+
+def write_failures(directory: Path, *tests: str) -> Path:
+    (directory / "f").mkdir()
+    (directory / "f" / "failures.json").write_text(json.dumps({"failed": list(tests), "collection_errors": []}))
+    return directory / "f"
+
+
+def test_a_diagnosis_restores_providers_by_the_hold_rule_of_the_run_it_diagnoses(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # good_b's fresh price spikes, so this run holds a spike, and its holds
+    # drop the published routes already disabled at runtime: bad_a, whose
+    # fetch failed, loses acme/bad_a-dark, which a test needs. No provider's
+    # fresh data is at fault; the snapshot fails by its run's own hold rule.
+    # The run records its spike holds, and the diagnosis restores providers
+    # by that rule: bad_a restored still lacks the route, and nothing is
+    # quarantined. Restored with no spike, bad_a got the route back and was
+    # quarantined for a failure its data had no part in.
+    disable_a_published_route(refresh_run, "bad_a")
+    baseline = published_baseline(refresh_run, tmp_path)
+    monkeypatch.setattr(refresh, "_spiking_results", spike_on("good_b"))
+    record = tmp_path / "spike-holds.json"
+    monkeypatch.setenv("TR_PRICE_SPIKE_HOLDS", str(record))
+    assert refresh.main([]) == 0
+    assert quarantine.spike_holds(record) == ["good_b"]
+    assert "acme/bad_a-dark" not in snapshot_now_ids()
+    assert "bad_a" in quarantine.changed_providers(baseline)
+    tree = tree_bytes(refresh_run["root"])
+    runs = offline_pytest(monkeypatch, needs_the_dark_route("bad_a"))
+    capsys.readouterr()
+
+    out = tmp_path / "out.json"
+    assert quarantine.main(["diagnose", "--baseline", str(baseline), "--failures",
+                            str(write_failures(tmp_path, "tests/x.py::t")), "--state", str(tmp_path / "in.json"),
+                            "--out", str(out), "--ci-run", "1", "--spike-holds", str(record)]) == 3
+    assert not out.exists()
+    printed = capsys.readouterr().out
+    assert "The refresh held price spikes (good_b)" in printed
+    assert "Diagnosis: not_provider_data after 2 probe(s)" in printed
+    assert len(runs) == 2 and tree_bytes(refresh_run["root"]) == tree
+    # The scenario turns on the rule: by the one the run did not use, the
+    # same probes blame bad_a.
+    result = quarantine.diagnose(baseline, ["tests/x.py::t"], run=needs_the_dark_route("bad_a"), spike=False)
+    assert (result.status, result.culprits) == ("culprits", ["bad_a"])
+    shutil.rmtree(baseline)
+
+
+@pytest.mark.parametrize("holds", [(), ("good_b",)])
+def test_diagnose_cli_diagnoses_by_the_refreshs_recorded_hold_rule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holds: tuple[str, ...],
+) -> None:
+    seen: list[bool] = []
+
+    def diagnose(_baseline: Path, tests: list[str], *, spike: bool) -> quarantine.Diagnosis:
+        seen.append(spike)
+        return quarantine.Diagnosis("not_provider_data")
+
+    monkeypatch.setattr(quarantine, "diagnose", diagnose)
+    assert quarantine.main(["diagnose", "--baseline", str(tmp_path), "--failures",
+                            str(write_failures(tmp_path, "tests/x.py::t")), "--state", str(tmp_path / "in.json"),
+                            "--out", str(tmp_path / "out.json"), "--ci-run", "1",
+                            "--spike-holds", str(spike_record(tmp_path, *holds))]) == 3
+    assert seen == [bool(holds)]
+
+
+@pytest.mark.parametrize("record", [None, "", "not json", "[]", '{"spike_holds": "good_b"}',
+                                    '{"spike_holds": [1]}', '{"held": []}'],
+                         ids=["missing", "empty", "not-json", "a-list", "a-string", "not-slugs", "no-key"])
+def test_diagnose_cli_quarantines_nothing_without_the_refreshs_spike_holds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], record: str | None,
+) -> None:
+    # Without the record the run's hold rule is unknown: no probe could
+    # restore a provider as the run held it, so none runs.
+    ran: list[bool] = []
+
+    def diagnose(_baseline: Path, tests: list[str], *, spike: bool) -> quarantine.Diagnosis:
+        ran.append(spike)
+        return quarantine.Diagnosis("culprits", ["gmi"])
+
+    monkeypatch.setattr(quarantine, "diagnose", diagnose)
+    path = tmp_path / "spike-holds.json"
+    if record is not None:
+        path.write_text(record)
+    out = tmp_path / "out.json"
+    assert quarantine.main(["diagnose", "--baseline", str(tmp_path), "--failures",
+                            str(write_failures(tmp_path, "tests/x.py::t")), "--state", str(tmp_path / "in.json"),
+                            "--out", str(out), "--ci-run", "1", "--spike-holds", str(path)]) == 3
+    assert ran == [] and not out.exists()
+    assert "cannot be read" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("spiking", [None, "good_b"])
+def test_the_refresh_records_the_providers_it_holds_for_a_price_spike(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spiking: str | None,
+) -> None:
+    if spiking is not None:
+        monkeypatch.setattr(refresh, "_spiking_results", spike_on(spiking))
+    record = tmp_path / "spike-holds.json"
+    record.write_text('{"spike_holds": ["stale"]}')  # replaced whole
+    monkeypatch.setenv("TR_PRICE_SPIKE_HOLDS", str(record))
+    assert refresh.main([]) == 0
+    assert quarantine.spike_holds(record) == ([spiking] if spiking else [])
+
+
+def test_a_refresh_that_cannot_record_its_spike_holds_leaves_no_record(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The diagnosis then quarantines nothing (above); the refresh itself
+    # goes on.
+    record = tmp_path / "spike-holds.json"
+    record.write_text('{"spike_holds": []}')
+    monkeypatch.setenv("TR_PRICE_SPIKE_HOLDS", str(record))
+    monkeypatch.setattr(quarantine, "_replace_file", lambda *_args: (_ for _ in ()).throw(OSError("disk full")))
+    assert refresh.main([]) == 0
+    assert not record.exists()
+
+
+def test_a_summary_only_refresh_records_no_spike_holds(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    record = tmp_path / "spike-holds.json"
+    monkeypatch.setenv("TR_PRICE_SPIKE_HOLDS", str(record))
+    assert refresh.main(["--summary-only"]) == 0
+    assert not record.exists()
 
 
 def test_a_flake_that_failed_ci_and_the_reproduction_then_passes_quarantines_nothing(
@@ -482,7 +627,7 @@ def test_a_flake_that_failed_ci_and_the_reproduction_then_passes_quarantines_not
 
     assert quarantine.reproduce("o/r", "77", "abc", fetch_log=lambda *_: FAILED_LOG, tree_is=lambda _sha: True,
                                 run=flaky, published_tree=lambda _sha: contextlib.nullcontext()) == quarantine.REPRODUCED
-    result = quarantine.diagnose(baseline, ["tests/a.py::t"], run=flaky)
+    result = quarantine.diagnose(baseline, ["tests/a.py::t"], run=flaky, spike=False)
     assert (result.status, result.culprits, result.probes) == ("not_reproduced", [], 1)
     shutil.rmtree(baseline)
 
@@ -494,10 +639,11 @@ def test_diagnose_cli_records_the_culprits_for_the_next_refresh(
     (tmp_path / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
     previous = write_state(tmp_path / "in.json", [("older", datetime.now(UTC) + timedelta(hours=2))])
     monkeypatch.setattr(quarantine, "diagnose",
-                        lambda _baseline, tests: quarantine.Diagnosis("culprits", ["gmi"], 7))
+                        lambda _baseline, tests, *, spike: quarantine.Diagnosis("culprits", ["gmi"], 7))
     out = tmp_path / "out.json"
     assert quarantine.main(["diagnose", "--baseline", str(tmp_path), "--failures", str(tmp_path / "f"),
-                            "--state", str(previous), "--out", str(out), "--ci-run", "44811033112"]) == 0
+                            "--state", str(previous), "--out", str(out), "--ci-run", "44811033112",
+                            "--spike-holds", str(spike_record(tmp_path))]) == 0
     entries = quarantine.load_state(out)
     assert [e.slug for e in entries] == ["gmi", "older"]
     gmi = entries[0]
@@ -515,10 +661,12 @@ def test_diagnose_cli_writes_no_state_without_a_clean_attribution(
 ) -> None:
     (tmp_path / "f").mkdir()
     (tmp_path / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
-    monkeypatch.setattr(quarantine, "diagnose", lambda _baseline, tests: quarantine.Diagnosis(status, ["x"]))
+    monkeypatch.setattr(quarantine, "diagnose",
+                        lambda _baseline, tests, *, spike: quarantine.Diagnosis(status, ["x"]))
     out = tmp_path / "out.json"
     assert quarantine.main(["diagnose", "--baseline", str(tmp_path), "--failures", str(tmp_path / "f"),
-                            "--state", str(tmp_path / "in.json"), "--out", str(out), "--ci-run", "1"]) == 3
+                            "--state", str(tmp_path / "in.json"), "--out", str(out), "--ci-run", "1",
+                            "--spike-holds", str(spike_record(tmp_path))]) == 3
     assert not out.exists()
 
 
@@ -656,7 +804,7 @@ def test_only_an_unambiguous_pass_makes_a_restoration_name_a_culprit(
     def run(tests: list[str], _timeout: float = 0) -> quarantine.ProbeRun | None:
         return completed(1, dict.fromkeys(tests, "failed")) if good_c_is_fresh() else restored
 
-    result = quarantine.diagnose(baseline, TWO, run=run)
+    result = quarantine.diagnose(baseline, TWO, run=run, spike=False)
     assert (result.status, result.culprits) == (status, ["good_c"] if status == "culprits" else [])
     shutil.rmtree(baseline)
 
@@ -687,7 +835,7 @@ def test_the_snapshot_as_published_reproduces_only_a_reported_failure(
         probes.append(good_c_is_fresh())
         return published if good_c_is_fresh() else passed(tests)
 
-    result = quarantine.diagnose(baseline, TWO, run=run)
+    result = quarantine.diagnose(baseline, TWO, run=run, spike=False)
     assert (result.status, result.culprits) == (status, ["good_c"] if status == "culprits" else [])
     if status != "culprits":
         assert (probes, result.probes) == ([True], 1)
@@ -722,7 +870,7 @@ def test_an_ambiguous_probe_mid_search_names_no_healthy_provider(
             return completed(1, dict.fromkeys(tests, "failed"))
         return answer if restored == {"good_a", "good_b", "good_c"} else passed(tests)
 
-    result = quarantine.diagnose(baseline, TWO, run=run)
+    result = quarantine.diagnose(baseline, TWO, run=run, spike=False)
     assert (result.status, result.culprits, result.probes) == ("ambiguous", [], 4)
     assert probes == [set(), set(changed), {"good_a", "good_b"}, {"good_a", "good_b", "good_c"}]
     shutil.rmtree(baseline)
@@ -1014,9 +1162,12 @@ try:
     else:
         (work / "f").mkdir()
         (work / "f" / "failures.json").write_text(json.dumps({"failed": ["tests/x.py::t"], "collection_errors": []}))
-        q.diagnose = lambda _baseline, tests: q.Diagnosis("culprits" if not q.tests_pass(tests) else "no_tests", [])
+        (work / "spike-holds.json").write_text('{"spike_holds": []}')
+        q.diagnose = lambda _baseline, tests, *, spike: q.Diagnosis(
+            "culprits" if not q.tests_pass(tests) else "no_tests", [])
         sys.exit(q.main(["diagnose", "--baseline", str(work), "--failures", str(work / "f"), "--state",
-                         str(work / "in.json"), "--out", str(work / "out.json"), "--ci-run", "1"]))
+                         str(work / "in.json"), "--out", str(work / "out.json"), "--ci-run", "1",
+                         "--spike-holds", str(work / "spike-holds.json")]))
 finally:
     report_survivors(pidfile)
 """
@@ -2051,6 +2202,50 @@ def spike_on(slug: str) -> Any:
     return spiking
 
 
+def test_a_quarantine_recheck_runs_on_the_tree_the_hold_repair_leaves(
+    refresh_run: dict[str, Any],  # noqa: F811
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # bad_a's fetch failed, so its published routes on acme/shared are held,
+    # and here the hold keeps one of them inexactly (its cached price
+    # changed). The endpoint guard repairs that by keeping acme/shared's
+    # committed row. good_a, also on acme/shared, is on probation: its
+    # recorded tests must run on the tree the repair leaves, the one its
+    # lift is recorded for. They ran before the repair, on the damaged row,
+    # and the lift was recorded for a tree the repair then changed.
+    refresh_run["fetch_failures"].discard("bad_b")
+    keep = refresh._keep_failed_snapshot_routes
+
+    def keep_inexactly(merged: dict[str, Any], published: dict[str, Any], failed: dict[str, list[str]],
+                       *, disabled_routes: set[str] | None = None) -> dict[str, str]:
+        held = keep(merged, published, failed, disabled_routes=disabled_routes)
+        for row in merged["models"]:
+            row["endpoints"] = [
+                {**endpoint, "pricing": {**endpoint["pricing"], "input_cache_read": "0.0000009"}}
+                if endpoint["tr_provider_slug"] == "bad_a" and endpoint.get("tag") == "region-b" else endpoint
+                for endpoint in row["endpoints"]]
+        return held
+
+    monkeypatch.setattr(refresh, "_keep_failed_snapshot_routes", keep_inexactly)
+    monkeypatch.setenv("TR_PRICE_QUARANTINE", str(recheckable_state(
+        tmp_path / "quarantine.json", ("good_a", ("tests/x.py::t",), timedelta(hours=1)))))
+    record = lift_record(tmp_path, monkeypatch)
+    committed = next(row for row in refresh_run["published"]["models"] if row["id"] == "acme/shared")
+    seen: list[dict[str, Any]] = []
+
+    def check(tests: list[str]) -> quarantine.ProbeRun:
+        rows = json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]
+        seen.append(next(row for row in rows if row["id"] == "acme/shared"))
+        return passed(tests)
+
+    offline_pytest(monkeypatch, check)
+    assert refresh.main([]) == 0
+    assert seen == [committed]
+    assert [entry.slug for entry in quarantine.load_state(record)] == ["good_a"]
+    rows = json.loads(refresh.SNAPSHOT_PATH.read_text())["models"]
+    assert next(row for row in rows if row["id"] == "acme/shared") == committed
+
+
 @pytest.mark.parametrize("case, slug", [
     ("spike", "good_c"),  # a spike holds its fresh data
     ("manifest_rejected", "good_c"),  # rejected, recovered from its committed manifest
@@ -2340,8 +2535,8 @@ def test_the_refresh_reads_the_quarantine_before_any_provider_refresh() -> None:
     assert load["continue-on-error"] is True
     run = load["run"]
     # The time limits count from the job's first step, not from here.
-    assert steps[0]["run"] == 'echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"'
-    assert "REFRESH_STARTED_AT" not in run
+    assert 'echo "REFRESH_STARTED_UPTIME=${uptime}" >> "$GITHUB_ENV"' in steps[0]["run"]
+    assert "REFRESH_STARTED_UPTIME" not in run
     assert run.index('echo "TR_PRICE_QUARANTINE=/tmp/price-quarantine.json" >> "$GITHUB_ENV"') < run.index("gh run")
     # Where refresh.py records its lifts (absent: nothing lifted).
     assert run.index('echo "TR_PRICE_QUARANTINE_LIFTED=/tmp/price-quarantine-lifted.json" >> "$GITHUB_ENV"') < run.index("gh run")
@@ -2388,6 +2583,13 @@ def test_quarantine_runs_only_after_a_failed_snapshot_ci_and_resaves_state() -> 
     assert save["with"]["name"] == "price-quarantine"
     assert recompute["if"] == "always() && steps.quarantine.outputs.quarantined == 'true'"
     assert recompute["run"].startswith("gh workflow run refresh-prices.yml --ref main")
+
+
+def test_the_diagnosis_reads_the_spike_holds_the_refresh_recorded() -> None:
+    steps = workflow_steps()
+    record = step(steps, "Refresh provider-direct prices (with self-heal)")["env"]["TR_PRICE_SPIKE_HOLDS"]
+    assert record == "/tmp/price-spike-holds.json"  # noqa: S108 -- the workflow's own scratch path
+    assert f"--spike-holds {record} " in step(steps, "Quarantine providers that failed snapshot CI")["run"]
 
 
 def test_the_publication_step_reproduces_a_failure_before_rerunning_it() -> None:

@@ -21,15 +21,23 @@ snapshot's own CI poll does. The run is found by the refresh branch and the
 exact SHA, then polled by id.
 
     python3 -m scripts.pricing.accepted_snapshot_ci --repo OWNER/NAME --sha SHA --branch BRANCH \
-        [--deadline EPOCH_SECONDS]
+        [--job-started UPTIME_SECONDS --deadline-minutes MINUTES]
 
-With --deadline (the refresh job's own time limit, less room for the steps
-after this one), the wait stops by then as it does at TIMEOUT_SECONDS:
-the run is cancelled and the refresh fails, before the job's timeout could
-cut the wait off and leave the run going. Every gh call is bounded to
-GH_TIMEOUT_SECONDS, so the wait ends at most two of them after the deadline:
-one started just before it, then the cancel. (A rerun still being looked for
-then is waited for first; its search ends by the deadline, see below.)
+With --deadline-minutes (the refresh job's own time limit, less room for the
+steps after this one, counted from --job-started), the wait stops by then as
+it does at TIMEOUT_SECONDS: the run is cancelled and the refresh fails,
+before the job's timeout could cut the wait off and leave the run going.
+Every gh call is bounded to GH_TIMEOUT_SECONDS, so the wait ends at most two
+of them after the deadline: one started just before it, then the cancel. (A
+rerun still being looked for then is waited for first; its search ends by
+the deadline, see below.)
+
+No wall clock is read: one can step back or forward. The job's start comes
+in as the machine's uptime then (/proc/uptime, CLOCK_BOOTTIME, which never
+steps; the workflow's first step records it), so the time left is read once
+against the same clock, and from there every limit is measured on
+time.monotonic within this process. An uptime that cannot be read leaves no
+time: the wait stops at once, as at the deadline.
 
 Every rerun is looked for until FIND_SECONDS after its request returned,
 however the request ended: one that fails or times out may still have
@@ -41,8 +49,8 @@ before the time limit (RERUN_RESERVE_SECONDS): GitHub refuses to cancel a run
 whose latest attempt has completed, so a limit reached while the failed
 attempt was still the latest could not stop a rerun that started after it.
 For the same reason the time limit waits while the search goes on: a
-request that returns a little past its bound, or a wall clock that steps,
-can end the search seconds after the limit.
+request that returns a little past its bound can end the search seconds
+after the limit.
 
 Exit 0 when the run concluded success, 1 otherwise. Stdlib only.
 """
@@ -51,10 +59,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from collections.abc import Sequence
+from pathlib import Path
 
 CI_WORKFLOW = "ci.yml"
 POLL_SECONDS: float = 15
@@ -70,10 +80,31 @@ GH_TIMEOUT_SECONDS: float = 120
 RERUN_RESERVE_SECONDS: float = GH_TIMEOUT_SECONDS + FIND_SECONDS
 RUN_FIELDS = "databaseId,headSha,status,conclusion,attempt"
 
-# The pause, the clock and the wall clock for --deadline (patched in tests).
+# The pause and the clock (patched in tests).
 _sleep = time.sleep
 _now = time.monotonic
-_wall = time.time
+# The job's uptime clock; REFRESH_UPTIME_FILE stands in for it in tests.
+UPTIME_FILE = "/proc/uptime"
+
+
+def _uptime() -> float | None:
+    """The machine's uptime in seconds (CLOCK_BOOTTIME), as the workflow's
+    first step read it for the job's start; None if it cannot be read."""
+    try:
+        return float(Path(os.environ.get("REFRESH_UPTIME_FILE") or UPTIME_FILE).read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def job_time_left(job_started: float | None, limit_seconds: float) -> float:
+    """Seconds left of the refresh job's LIMIT_SECONDS, counted on the uptime
+    clock from JOB_STARTED (from now when it is unknown). The time since the
+    start is never below 0; an uptime that cannot be read leaves none."""
+    now = _uptime()
+    if now is None:
+        print("accepted_snapshot_ci: could not read the uptime clock; no time is left", file=sys.stderr)
+        return 0.0
+    return limit_seconds - max(0.0, now - (now if job_started is None else job_started))
 
 
 def _gh(args: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -138,6 +169,8 @@ def revert_hint(sha: str) -> str:
 
 
 def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int:
+    """Wait for the run, until TIMEOUT_SECONDS or DEADLINE (a time on _now's
+    clock), whichever comes first."""
     start = _now()
     run_id: int | None = None
     rerun_attempt: int | None = None
@@ -145,7 +178,7 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
     rerun_unconfirmed_until: float | None = None
     while True:
         elapsed = _now() - start
-        out_of_time = deadline is not None and _wall() >= deadline
+        out_of_time = deadline is not None and _now() >= deadline
         if run_id is None:
             if elapsed >= FIND_SECONDS or out_of_time:
                 print(f"::error title=Accepted snapshot CI::no ci.yml run of {sha} on {branch} appeared"
@@ -189,7 +222,7 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
                     # request and search would not end before the time limit
                     # is not started.
                     if (_now() - start + RERUN_RESERVE_SECONDS > TIMEOUT_SECONDS
-                            or (deadline is not None and _wall() + RERUN_RESERVE_SECONDS > deadline)):
+                            or (deadline is not None and _now() + RERUN_RESERVE_SECONDS > deadline)):
                         print(f"::error title=Accepted snapshot CI::ci run {run_id} attempt {attempt} failed, "
                               "with no time left to rerun it and look for the rerun; " + revert_hint(sha))
                         return 1
@@ -211,7 +244,7 @@ def wait(repo: str, sha: str, branch: str, deadline: float | None = None) -> int
         if rerun_unconfirmed_until is not None:
             ends = _now() >= rerun_unconfirmed_until
         else:
-            ends = _now() - start >= TIMEOUT_SECONDS or (deadline is not None and _wall() >= deadline)
+            ends = _now() - start >= TIMEOUT_SECONDS or (deadline is not None and _now() >= deadline)
         if not ends:
             _sleep(POLL_SECONDS)
 
@@ -221,10 +254,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", required=True)
     parser.add_argument("--sha", required=True)
     parser.add_argument("--branch", required=True)
-    parser.add_argument("--deadline", type=float, default=None,
-                        help="epoch seconds by which to stop waiting, cancelling the run")
+    parser.add_argument("--job-started", default="",
+                        help="the machine's uptime in seconds when the refresh job began (empty: now)")
+    parser.add_argument("--deadline-minutes", type=float, default=None,
+                        help="minutes after --job-started by which to stop waiting, cancelling the run")
     args = parser.parse_args(argv)
-    return wait(args.repo, args.sha, args.branch, args.deadline)
+    deadline = None
+    if args.deadline_minutes is not None:
+        try:
+            job_started = float(args.job_started) if args.job_started else None
+        except ValueError:
+            job_started = None
+        deadline = _now() + job_time_left(job_started, args.deadline_minutes * 60)
+    return wait(args.repo, args.sha, args.branch, deadline)
 
 
 if __name__ == "__main__":

@@ -57,7 +57,7 @@ jobs:
     runs-on: ubuntu-latest
     # GitHub's limit for a hosted job, stated: the time limits of the
     # publication step and of the accepted snapshot's CI wait count from
-    # REFRESH_STARTED_AT (this job's first step) and keep the worst case
+    # REFRESH_STARTED_UPTIME (this job's first step) and keep the worst case
     # within it.
     timeout-minutes: 360
     env:
@@ -76,7 +76,20 @@ jobs:
       - name: Record when the refresh began
         # The first step: every time limit below counts from here, so slow
         # setup (dependencies, credentials) is charged too, never added on top.
-        run: echo "REFRESH_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+        # The job's one clock for its time limits is the machine's uptime in
+        # whole seconds (/proc/uptime, CLOCK_BOOTTIME): a wall clock (date,
+        # bash's $SECONDS) can step back or forward, uptime never does, so no
+        # time correction can move a limit. A runner whose uptime cannot be
+        # read fails here, before anything starts. REFRESH_UPTIME_FILE stands
+        # in for /proc/uptime in tests only.
+        run: |
+          set -euo pipefail
+          read -r uptime _ < "${REFRESH_UPTIME_FILE:-/proc/uptime}"
+          uptime=${uptime%%.*}
+          case "${uptime}" in
+            ''|*[!0-9]*) echo "::error::cannot read the job's uptime clock"; exit 1 ;;
+          esac
+          echo "REFRESH_STARTED_UPTIME=${uptime}" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -368,6 +381,11 @@ jobs:
         # failed entirely) actually fails the step. Without pipefail
         # the pipe exit code is `tee`'s, which is 0 even when the
         # script returned non-zero.
+        # refresh.py records the providers it holds for a price spike in
+        # TR_PRICE_SPIKE_HOLDS: the quarantine diagnosis restores providers
+        # by the same hold rule as the run whose snapshot it diagnoses.
+        env:
+          TR_PRICE_SPIKE_HOLDS: /tmp/price-spike-holds.json
         run: |
           set -o pipefail
           uv run python -m scripts.pricing.speech | tee /tmp/speech-summary.txt
@@ -612,9 +630,9 @@ jobs:
           # Carried pushes that main's next merge may race before a new round.
           MAX_ACCEPT_TRIES=5
           # The time limits count from the job's first step
-          # (REFRESH_STARTED_AT), so the minutes everything before this step
-          # takes (setup, the refresh, up to 15 of quarantine re-checks) come
-          # out of them instead of pushing them out:
+          # (REFRESH_STARTED_UPTIME), so the minutes everything before this
+          # step takes (setup, the refresh, up to 15 of quarantine re-checks)
+          # come out of them instead of pushing them out:
           #   * a new round starts only until minute 156: 150 minutes after
           #     publication begins, which is about minute 8 on a typical run;
           #   * no CI run is dispatched from minute 210 (checked just before
@@ -629,6 +647,11 @@ jobs:
           #     (rerun_time_left): GitHub refuses to cancel a completed run,
           #     so a wait cut off while the failed attempt is still the
           #     latest could not stop a rerun that starts after it;
+          #   * every limit and budget is measured on the job's uptime clock
+          #     (elapsed, since), which no wall-clock step moves. Each poll
+          #     sleeps 15 seconds, all of which uptime counts, so a rerun's
+          #     10-minute search ends by the 40th poll after its request,
+          #     inside the poll budget that rerun_time_left reserved;
           #   * no publication attempt (the exact push, or an acceptance try)
           #     starts from minute 295 (publish_time_left).
           # Every GitHub call is bounded: a push, a dispatch or the rerun
@@ -658,12 +681,45 @@ jobs:
           #     2-minute calls.
           # Later steps keep the job's last 10 minutes. The arithmetic is
           # test_the_publication_time_limits_fit_the_job_timeout's.
-          case "${REFRESH_STARTED_AT:-}" in
-            ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
+          # The machine's uptime in whole seconds, or -1 if it cannot be read
+          # (REFRESH_UPTIME_FILE stands in for /proc/uptime in tests).
+          uptime_now() {
+            local up="" rest
+            read -r up rest 2>/dev/null < "${REFRESH_UPTIME_FILE:-/proc/uptime}" || true
+            up=${up%%.*}
+            case "${up}" in
+              ''|*[!0-9]*)
+                echo "::warning title=Job clock::could not read the uptime clock; every time limit counts as reached" >&2
+                echo -1
+                ;;
+              *) echo "${up}" ;;
+            esac
+          }
+          # The step's only clock reading for its limits: the seconds of
+          # uptime since $1, an earlier uptime_now, never below 0. An uptime
+          # that could not be read, then or now, reads as the time being up.
+          since() {
+            local now
+            now=$(uptime_now)
+            if [ "${now}" -lt 0 ] || [ "$1" -lt 0 ]; then
+              echo 999999999
+            elif [ "${now}" -gt "$1" ]; then
+              echo $(( now - $1 ))
+            else
+              echo 0
+            fi
+          }
+          # Without the first step's record, the limits count from here.
+          case "${REFRESH_STARTED_UPTIME:-}" in
+            ''|*[!0-9]*) REFRESH_STARTED_UPTIME=$(uptime_now) ;;
           esac
-          ROUND_START_DEADLINE=$(( REFRESH_STARTED_AT + 156 * 60 ))
-          CI_WAIT_DEADLINE=$(( REFRESH_STARTED_AT + 210 * 60 ))
-          PUBLISH_DEADLINE=$(( REFRESH_STARTED_AT + 295 * 60 ))
+          # The seconds since the job began.
+          elapsed() {
+            since "${REFRESH_STARTED_UPTIME}"
+          }
+          ROUND_START_DEADLINE=$(( 156 * 60 ))
+          CI_WAIT_DEADLINE=$(( 210 * 60 ))
+          PUBLISH_DEADLINE=$(( 295 * 60 ))
           refresh_inputs=()
           if [ -s /tmp/refresh-inputs.txt ]; then
             mapfile -t refresh_inputs < /tmp/refresh-inputs.txt
@@ -756,23 +812,23 @@ jobs:
           # for (a reproduction, a rerun): the refresh's time limit has not
           # come, and the round has polls left after this one.
           ci_time_left() {
-            [ "$(date +%s)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]
+            [ "$(elapsed)" -lt "${CI_WAIT_DEADLINE}" ] && [ "${poll}" -lt "${ci_poll_limit}" ]
           }
 
           # Whether a rerun may still be requested: the request (130 seconds)
           # and the 10-minute search for its attempt after it end before the
           # refresh's time limit and within the round's poll budget (40 polls,
-          # each at least 15 seconds apart). Neither limit can then end the
-          # wait while the rerun is still being looked for.
+          # each at least 15 seconds of uptime apart). Neither limit can then
+          # end the wait while the rerun is still being looked for.
           rerun_time_left() {
-            [ $(( $(date +%s) + 130 + 10 * 60 )) -le "${CI_WAIT_DEADLINE}" ] && \
+            [ $(( $(elapsed) + 130 + 10 * 60 )) -le "${CI_WAIT_DEADLINE}" ] && \
               [ $(( poll + 40 )) -le "${ci_poll_limit}" ]
           }
 
           # Whether a publication attempt (the exact push, or an acceptance
           # try) may still start: one takes at most 31 minutes.
           publish_time_left() {
-            [ "$(date +%s)" -lt "${PUBLISH_DEADLINE}" ]
+            [ "$(elapsed)" -lt "${PUBLISH_DEADLINE}" ]
           }
 
           # Whether the failed tests of ci run $1 fail again offline on
@@ -954,7 +1010,7 @@ jobs:
             timeout -k 5 25 git fetch -q origin main
             main_sha=$(git rev-parse origin/main)
             if [ "${main_sha}" != "${PUBLISH_BASE}" ]; then
-              if [ "${round}" -gt 1 ] && [ "$(date +%s)" -ge "${ROUND_START_DEADLINE}" ]; then
+              if [ "${round}" -gt 1 ] && [ "$(elapsed)" -ge "${ROUND_START_DEADLINE}" ]; then
                 queue_recompute "main advanced and no time remains for another exact-SHA CI run"
                 exit 0
               fi
@@ -974,7 +1030,7 @@ jobs:
             timeout -k 10 120 git push --force origin "HEAD:refs/heads/${BRANCH}"
             # A CI run dispatched now could not be waited for: no time remains.
             # Checked just before the dispatch, after the push took its time.
-            if [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+            if [ "$(elapsed)" -ge "${CI_WAIT_DEADLINE}" ]; then
               queue_recompute "no time remains to wait for an exact-SHA CI run"
               exit 0
             fi
@@ -992,7 +1048,7 @@ jobs:
             fi
             # When the dispatch returned: its run is looked for until at least
             # 10 minutes after this, so that it can be found and cancelled.
-            dispatched_at=$(date +%s)
+            dispatched_at=$(uptime_now)
             echo "  dispatched ci.yml for generated snapshot ${SNAPSHOT_SHA} (round ${round})"
 
             ci_passed=""
@@ -1008,8 +1064,9 @@ jobs:
             # rerun: it goes straight to the quarantine step. The time the
             # reproduction takes comes out of the same poll budget.
             ci_rerun_attempt=""
-            # Until when the requested rerun is looked for; empty once it shows up.
-            ci_rerun_unconfirmed_until=""
+            # When the rerun request returned (uptime_now); empty once its
+            # attempt shows up.
+            ci_rerun_requested_at=""
             ci_superseded=""
             # The main head this run was last kept for (accept_check passed).
             ci_kept_for=""
@@ -1017,31 +1074,21 @@ jobs:
             ci_wait_limit="120 minutes"
             # Keep exact-SHA completion mandatory, but allow the test matrix
             # and runner queue to finish. The Oct 20 matrix passed after 54 minutes.
-            # The round's poll budget, and up to 40 polls more for a rerun
-            # still looked for past it (below).
-            for poll in $(seq 1 $(( ci_poll_limit + 40 ))); do
+            for poll in $(seq 1 480); do
               # A requested rerun that has not shown up 10 minutes after the
               # request returned never will. Checked first, before any read,
               # so polls that fail cannot keep the search going. The search
-              # ends by the time limit and within the poll budget
-              # (rerun_time_left), and both wait for it. Only a wall clock
-              # that steps back can keep it going past them, so 40 polls past
-              # the budget it ends whatever the clock says: at least 80 polls,
-              # each 15 seconds of sleep, after the request.
-              if [ -n "${ci_rerun_unconfirmed_until}" ] && \
-                 { [ "$(date +%s)" -ge "${ci_rerun_unconfirmed_until}" ] || \
-                   [ "${poll}" -ge $(( ci_poll_limit + 40 )) ]; }; then
+              # fits the poll budget (rerun_time_left): every poll sleeps 15
+              # seconds, which uptime counts in full, so it ends by the 40th
+              # poll after the request, before the budget could end the wait.
+              if [ -n "${ci_rerun_requested_at}" ] && [ "$(since "${ci_rerun_requested_at}")" -ge $(( 10 * 60 )) ]; then
                 echo "could not rerun the failed jobs of ci run ${ci_run_id}: no rerun appeared within 10 minutes of the request"
                 # Once more, in case it starts now.
                 timeout -k 5 25 gh run cancel "${ci_run_id}" --repo "${GITHUB_REPOSITORY}" || \
                   echo "::warning::could not cancel ci run ${ci_run_id}"
                 exit 1
               fi
-              # The poll budget waits for a rerun being looked for, as the
-              # time limit below does: cut off, the wait would cancel the
-              # failed attempt, which GitHub refuses as completed, and a
-              # rerun that started next would be left going.
-              if [ "${poll}" -gt "${ci_poll_limit}" ] && [ -z "${ci_rerun_unconfirmed_until}" ]; then
+              if [ "${poll}" -gt "${ci_poll_limit}" ]; then
                 break
               fi
               # The refresh's own time limit, read about once a minute. A run
@@ -1049,21 +1096,21 @@ jobs:
               # until 10 minutes after its dispatch returned, so that it can be
               # cancelled by id below. A rerun being looked for is waited for
               # too: its search ends by the limit, or seconds after it if the
-              # request returned late or the clock stepped. Cut off there, the
-              # wait would cancel the failed attempt, which GitHub refuses as
-              # completed, and a rerun that started next would be left going.
-              if [ $(( poll % 4 )) -eq 1 ] && [ -z "${ci_rerun_unconfirmed_until}" ] && [ "$(date +%s)" -ge "${CI_WAIT_DEADLINE}" ]; then
+              # request returned past its bound. Cut off there, the wait would
+              # cancel the failed attempt, which GitHub refuses as completed,
+              # and a rerun that started next would be left going.
+              if [ $(( poll % 4 )) -eq 1 ] && [ -z "${ci_rerun_requested_at}" ] && [ "$(elapsed)" -ge "${CI_WAIT_DEADLINE}" ]; then
                 if [ -n "${ci_run_id}" ]; then
                   ci_wait_limit="the refresh's time limit (minute 210)"
                   break
                 fi
-                if [ "$(date +%s)" -ge $(( dispatched_at + 10 * 60 )) ]; then
+                if [ "$(since "${dispatched_at}")" -ge $(( 10 * 60 )) ]; then
                   ci_wait_limit="the refresh's time limit (minute 210), its run never listed"
                   break
                 fi
               fi
               if [ -n "${dispatch_failed}" ] && [ -z "${ci_run_id}" ] && [ $(( poll % 4 )) -eq 1 ] && \
-                 [ "$(date +%s)" -ge $(( dispatched_at + 10 * 60 )) ]; then
+                 [ "$(since "${dispatched_at}")" -ge $(( 10 * 60 )) ]; then
                 ci_wait_limit="10 minutes of a failed dispatch, its run never listed"
                 break
               fi
@@ -1101,7 +1148,7 @@ jobs:
                 attempt=$(jq -r '.attempt // 1' <<<"${run_json}")
                 echo "  ci run ${ci_run_id} attempt ${attempt}: status=${status} conclusion=${conclusion:-<pending>}"
                 if [ -n "${ci_rerun_attempt}" ] && [ "${attempt}" -ge "${ci_rerun_attempt}" ]; then
-                  ci_rerun_unconfirmed_until=""
+                  ci_rerun_requested_at=""
                 fi
                 # Every fourth poll (about a minute) of an unfinished run, ask
                 # whether main moved. If it did and the run's success would not
@@ -1144,11 +1191,11 @@ jobs:
                     if ! ci_time_left; then
                       echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed with no time left to reproduce or rerun it"
                     else
-                      reproduce_started=$(date +%s)
+                      reproduce_started=$(uptime_now)
                       if failure_reproduces "${ci_run_id}"; then
                         echo "::warning title=Snapshot CI failure reproduced::ci run ${ci_run_id} attempt ${attempt} failed tests that fail again offline on ${SNAPSHOT_SHA}; not rerunning them"
                       else
-                        ci_poll_limit=$(( ci_poll_limit - ( $(date +%s) - reproduce_started ) / 15 ))
+                        ci_poll_limit=$(( ci_poll_limit - $(since "${reproduce_started}") / 15 ))
                         if ! rerun_time_left; then
                           echo "::warning title=Snapshot CI not rerun::ci run ${ci_run_id} attempt ${attempt} failed, with too little time left to rerun it and look for the rerun"
                         else
@@ -1163,7 +1210,7 @@ jobs:
                           if ! timeout -k 10 120 gh run rerun "${ci_run_id}" --failed --repo "${GITHUB_REPOSITORY}"; then
                             echo "::warning title=Snapshot CI rerun::the rerun request for ci run ${ci_run_id} failed or timed out; looking for its rerun in case it started"
                           fi
-                          ci_rerun_unconfirmed_until=$(( $(date +%s) + 10 * 60 ))
+                          ci_rerun_requested_at=$(uptime_now)
                           ci_rerun_attempt=$((attempt + 1))
                           echo "ci_rerun=${ci_run_id}:${ci_rerun_attempt}" >> "$GITHUB_OUTPUT"
                           sleep 15
@@ -1272,8 +1319,9 @@ jobs:
         # push: deploy.yml deploys nothing without it, and a red one fails
         # this run loudly with the revert to make
         # (scripts/pricing/accepted_snapshot_ci.py).
-        # It stops by minute 345 of the job (REFRESH_STARTED_AT), cancelling
-        # the run, so the job's timeout never cuts it off mid-wait.
+        # It stops by minute 345 of the job (REFRESH_STARTED_UPTIME, on the
+        # job's uptime clock), cancelling the run, so the job's timeout never
+        # cuts it off mid-wait.
         if: steps.publication.outputs.accepted_sha != ''
         timeout-minutes: 100
         env:
@@ -1281,12 +1329,9 @@ jobs:
           ACCEPTED_SHA: ${{ steps.publication.outputs.accepted_sha }}
         run: |
           set -euo pipefail
-          case "${REFRESH_STARTED_AT:-}" in
-            ''|*[!0-9]*) REFRESH_STARTED_AT=$(date +%s) ;;
-          esac
           python3 -m scripts.pricing.accepted_snapshot_ci --repo "${GITHUB_REPOSITORY}" \
             --sha "${ACCEPTED_SHA}" --branch "automation/price-refresh-${GITHUB_RUN_ID}" \
-            --deadline "$(( REFRESH_STARTED_AT + 345 * 60 ))"
+            --job-started "${REFRESH_STARTED_UPTIME:-}" --deadline-minutes 345
 
       - name: Quarantine providers that failed snapshot CI
         id: quarantine
@@ -1354,7 +1399,7 @@ jobs:
           uv run python -m scripts.pricing.quarantine diagnose \
             --baseline /tmp/quarantine-baseline --failures /tmp/snapshot-ci-failures \
             --state /tmp/price-quarantine.json --out /tmp/price-quarantine-next.json \
-            --ci-run "${CI_RUN}" | tee -a "$GITHUB_STEP_SUMMARY"
+            --ci-run "${CI_RUN}" --spike-holds /tmp/price-spike-holds.json | tee -a "$GITHUB_STEP_SUMMARY"
           rc=${PIPESTATUS[0]}
           set -e
           case "${rc}" in

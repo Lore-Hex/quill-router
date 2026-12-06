@@ -22,14 +22,14 @@ if [ "$(git rev-parse HEAD)" != "${11}" ] || ! git diff --quiet HEAD --; then
 fi
 scenario="${TMPDIR}/scenario.json"
 # A reproduction that takes time (the step charges it to its poll budget)
-# moves the fake clock (refresh_publish_date.sh) on instead of sleeping.
+# moves the fake uptime clock (refresh_publish_clock.sh) on instead of
+# sleeping, and the wall clock may step meanwhile (`wall_step` reproduce).
+source "${TMPDIR}/clock.sh"
 seconds=$(jq -r '.reproduce_seconds // 0' "${scenario}")
 if [ "${seconds}" != 0 ]; then
-  clock="${TMPDIR}/clock-offset"
-  offset=0
-  if [ -f "${clock}" ]; then read -r offset < "${clock}"; fi
-  echo $(( offset + seconds )) > "${clock}"
+  clock_add "${seconds}"
 fi
+wall_step_at reproduce
 # A reproduction killed inside its control run leaves the published files
 # (SHA's parent) in the tree and the index, as `git read-tree -u --reset`
 # put them there.

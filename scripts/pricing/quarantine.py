@@ -10,7 +10,9 @@ fixed it. This module isolates such a provider instead:
    per-shard failure records (scripts/ci/failure_record.py), reproduces the
    failing tests locally, and searches for the smallest set of changed
    providers whose committed state, restored exactly as a failed refresh
-   restores it (scripts/pricing/refresh.py), makes those tests pass. It
+   restores it (scripts/pricing/refresh.py) and by the hold rule of the
+   refresh that wrote the snapshot (whether it held a price spike, which it
+   records in TR_PRICE_SPIKE_HOLDS), makes those tests pass. It
    quarantines that set only when the attribution is clean: the tests fail on
    the snapshot as published, pass with every changed provider restored, and
    pass with only the chosen providers restored, each outcome read from
@@ -74,7 +76,7 @@ Usage:
   python -m scripts.pricing.quarantine active STATE
   python -m scripts.pricing.quarantine prune STATE OUT [--lifted LIFTED]
   python -m scripts.pricing.quarantine diagnose --baseline DIR --failures DIR \
-      --state STATE --out STATE --ci-run ID
+      --state STATE --out STATE --ci-run ID --spike-holds RECORD
   python -m scripts.pricing.quarantine failures-from-log LOG OUT
   python -m scripts.pricing.quarantine reproduce --repo OWNER/NAME --ci-run ID --sha SHA
 """
@@ -199,11 +201,15 @@ def dump_state(path: Path, entries: Iterable[Entry]) -> None:
 
 
 def _replace_state(path: Path, entries: Iterable[Entry]) -> None:
-    """dump_state, all or nothing: the entries go to a new file beside PATH,
+    """dump_state, all or nothing (_replace_file)."""
+    _replace_file(path, json.dumps({"quarantined": [e.as_json() for e in entries]}, indent=2) + "\n")
+
+
+def _replace_file(path: Path, body: str) -> None:
+    """Write BODY to PATH, all or nothing: it goes to a new file beside PATH,
     written, flushed and closed, which then replaces PATH. An error at any
     point (the write, the flush, the close or the replace) leaves PATH as it
     was: never half a record, nor a whole one the caller was told failed."""
-    body = json.dumps({"quarantined": [e.as_json() for e in entries]}, indent=2) + "\n"
     handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below, before the replace
         "w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False)
     try:
@@ -330,6 +336,41 @@ def discard_lifts() -> None:
     path = lift_record()
     if path is not None:
         path.unlink(missing_ok=True)
+
+
+def record_spike_holds(slugs: Iterable[str]) -> None:
+    """Record the providers this run's refresh holds for a price spike, once
+    its spike holds have settled (refresh.py), in TR_PRICE_SPIKE_HOLDS if set.
+
+    A hold drops the held providers' published routes already disabled at
+    runtime only in a run that holds a price spike (refresh._keep_held_routes),
+    so ``diagnose`` restores providers as this run held them only by reading
+    this record (``spike_holds``). It is replaced whole (_replace_file); one
+    that cannot be written is removed, and the OSError raised: a diagnosis
+    without a record quarantines nothing."""
+    raw = os.environ.get("TR_PRICE_SPIKE_HOLDS", "")
+    if not raw:
+        return
+    path = Path(raw)
+    try:
+        _replace_file(path, json.dumps({"spike_holds": sorted(slugs)}) + "\n")
+    except OSError:
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def spike_holds(path: Path) -> list[str] | None:
+    """The providers the refresh of this run's snapshot held for a price spike
+    (record_spike_holds), or None when the record cannot be read."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    holds = raw.get("spike_holds") if isinstance(raw, dict) else None
+    if not isinstance(holds, list) or not all(isinstance(slug, str) for slug in holds):
+        return None
+    return holds
 
 
 # --- culprit search ---------------------------------------------------------
@@ -518,10 +559,10 @@ def changed_providers(baseline: Path) -> list[str]:
 def restore_providers(baseline: Path, slugs: Iterable[str], *, spike: bool) -> None:
     """Put the providers back as a refresh holds them (refresh.py): their
     committed files, and their published routes kept by the hold's own
-    functions (_keep_held_routes, then _hold_exactly), so a probe runs on the
-    tree a hold would leave. SPIKE says whether that hold is in a run that
-    holds a price spike, the one case that drops published routes already
-    disabled at runtime."""
+    functions (_keep_held_routes, then _write_held_snapshot), so a probe runs
+    on the tree a hold would leave. SPIKE says whether that hold is in a run
+    that holds a price spike, the one case that drops published routes
+    already disabled at runtime."""
     from scripts.pricing import refresh
 
     held = {slug: ["quarantine probe"] for slug in slugs}
@@ -532,9 +573,7 @@ def restore_providers(baseline: Path, slugs: Iterable[str], *, spike: bool) -> N
     merged = json.loads(refresh.SNAPSHOT_PATH.read_text(encoding="utf-8"))
     published = json.loads((baseline / refresh.SNAPSHOT_PATH.name).read_text(encoding="utf-8"))
     refresh._keep_held_routes(merged, published, baseline, held, spike=spike)
-    refresh._write_snapshot(merged)
-    if refresh._held_routes_changed(baseline, held):
-        refresh._hold_exactly(merged, baseline, held)
+    refresh._write_held_snapshot(merged, baseline, held)
 
 
 @dataclass(frozen=True)
@@ -989,8 +1028,15 @@ def _exit_on_sigterm() -> None:
     signal.signal(signal.SIGTERM, stop)
 
 
-def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Diagnosis:
+def diagnose(baseline: Path, tests: list[str], run: Runner | None = None, *, spike: bool) -> Diagnosis:
     """Find the providers to quarantine; leaves the working tree as it found it.
+
+    Each probe restores providers by the hold rule of the refresh that wrote
+    the snapshot: SPIKE says whether that run held a price spike
+    (record_spike_holds), in which case its holds dropped the held providers'
+    published routes already disabled at runtime and the probes drop them
+    too. The run's own holds (its spike holds among them) stay as the
+    snapshot has them in every probe.
 
     Each probe is read from pytest's junit report. The tests fail only as
     step 1's reproduction reads a failure (tests_fail: pytest reports one of
@@ -1012,12 +1058,13 @@ def diagnose(baseline: Path, tests: list[str], run: Runner | None = None) -> Dia
 
         def fails(held: frozenset[str]) -> bool | None:
             refresh._restore_all_published_files(current)
-            # As the recompute that holds a quarantined provider keeps it
-            # when it holds no price spike, the usual case: whether it will
-            # cannot be known here. One that holds a spike also drops the
-            # provider's published routes already disabled at runtime; its
-            # snapshot goes through the exact-SHA CI gate again either way.
-            restore_providers(baseline, sorted(held), spike=False)
+            # By the rule of the run whose snapshot failed: a restored
+            # provider no longer differs from what that run would have
+            # published holding it, so only its fresh data can be what a
+            # probe tests. The recompute that holds a quarantined provider
+            # may hold a spike or not; its snapshot goes through the
+            # exact-SHA CI gate again either way.
+            restore_providers(baseline, sorted(held), spike=spike)
             outcome = probe_fails(tests, run)
             verdict = {True: "fails", False: "passes", None: "neither fails nor passes"}[outcome]
             print(f"  probe restoring {sorted(held) if len(held) < 6 else f'{len(held)} providers'}: "
@@ -1047,6 +1094,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--state", type=Path, required=True, help="this run's loaded quarantine state")
     run.add_argument("--out", type=Path, required=True, help="state to save for the next run")
     run.add_argument("--ci-run", required=True)
+    run.add_argument("--spike-holds", type=Path, required=True,
+                     help="the spike holds the refresh recorded (TR_PRICE_SPIKE_HOLDS)")
     from_log = sub.add_parser("failures-from-log",
                               help="write the failure record pytest's summary in a CI log implies")
     from_log.add_argument("log", type=Path, help="output of gh run view --log-failed")
@@ -1086,10 +1135,18 @@ def main(argv: list[str] | None = None) -> int:
     if collection_errors:
         print(f"Collection errors {collection_errors[:5]}: not attributable to provider data; nothing quarantined.")
         return 3
+    holds = spike_holds(args.spike_holds)
+    if holds is None:
+        print(f"The refresh's spike holds ({args.spike_holds}) cannot be read, so its hold rule is unknown "
+              "and providers cannot be restored as it held them; nothing quarantined.")
+        return 3
+    if holds:
+        print(f"The refresh held price spikes ({', '.join(holds)}): providers are restored as its holds "
+              "kept them, without the published routes already disabled at runtime.")
     print(f"Reproducing {len(tests)} failed test(s) from ci run {args.ci_run}:")
     for test in tests[:20]:
         print(f"  {test}")
-    result = diagnose(args.baseline, tests)
+    result = diagnose(args.baseline, tests, spike=bool(holds))
     print(f"Diagnosis: {result.status} after {result.probes} probe(s)")
     if result.status != "culprits":
         print("Nothing quarantined; the snapshot CI failure stands.")

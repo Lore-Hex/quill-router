@@ -182,9 +182,17 @@ rules keep the race winnable without ever pushing an untested tree:
   or whose acceptance is refused, keeps the exact-SHA path above.
 
 Rounds are bounded: at most six exact-SHA CI dispatches. Their time limits
-count from the job's first step, which records `REFRESH_STARTED_AT` before
+count from the job's first step, which records `REFRESH_STARTED_UPTIME` before
 the checkout, so setup, the refresh and the quarantine re-check are all
-charged. No new round starts after minute 156, and no snapshot CI run is
+charged. Every limit, deadline and poll budget in the job is measured on one
+clock: the machine's uptime (`/proc/uptime`, CLOCK_BOOTTIME), as seconds
+elapsed since that start. A wall clock (`date`, bash's `$SECONDS`) can step
+back or forward with a time correction; uptime never does, so no step can
+move a limit. The wall clock is read only for real timestamps (commit
+messages, GitHub API times). A runner whose uptime cannot be read fails the
+first step; one that cannot read it later counts every limit as reached and
+stops waiting, cancelling what it waited for. A computed elapsed time is never
+below zero. No new round starts after minute 156, and no snapshot CI run is
 dispatched from minute 210: the check comes just before the dispatch, after
 the branch push. A wait for a snapshot's CI run stops at minute 210 once the
 run is found, and the step then cancels it. A run dispatched just before
@@ -211,14 +219,15 @@ times out may still have reached GitHub, and one that succeeded can still
 list its attempt late. The rerun is looked for until 10 minutes after the
 request returned, and if none appears the step fails, cancelling the run
 once more in case the rerun starts late. That search is checked before any
-read, so polls that fail cannot keep it going, and both the minute-210
-limit and the poll budget wait for it: a request that returns a little past
-its bound, or a wall clock that steps back, can end it after them, and a
-cut-off there would cancel the failed attempt. The search is timed by the
-wall clock, so a clock that stepped back far would keep it going: 40 polls
-past the budget (at least 80 polls, each 15 seconds of sleep, after the
-request) it ends whatever the clock says. `accepted_snapshot_ci.py` waits
-for it at its own deadline too, and times it by the monotonic clock. A main
+read, so polls that fail cannot keep it going. It is timed on the uptime
+clock, which counts every poll's 15 seconds of sleep in full, so it ends by
+the 40th poll after the request: inside the poll budget the request
+reserved. The minute-210 limit waits for it, since a request that returns a
+little past its bound can end it seconds after the limit, and a cut-off
+there would cancel the failed attempt. `accepted_snapshot_ci.py` waits for
+it at its own deadline too. It gets the job's start as an uptime and its
+deadline as minutes since then, reads the time left once against the same
+clock, and from there measures every limit on the monotonic clock. A main
 push cut off by its timeout may have landed; the fetch
 after it tells (the snapshot is then in main's history, even if another
 merge followed it), and one that did not land stops the step.
@@ -306,10 +315,13 @@ instead of failing everything:
      provider. Measured here, the flake quarantines nothing.
    * Searches for the fewest changed providers whose committed state, restored
      the same way a failed fetch restores it, makes those tests pass. A
-     restored provider keeps the published routes its hold in the recompute
-     would keep, through the same code: with no price spike held there, the
-     usual case, that includes routes its committed manifest marks
-     `routable: false`.
+     restored provider keeps the published routes the run whose snapshot
+     failed would have kept holding it, through the same code. That run
+     records whether it held a price spike (`TR_PRICE_SPIKE_HOLDS`); only
+     then did its holds drop the published routes a committed manifest marks
+     `routable: false`, and only then do the probes drop them. The run's own
+     holds, its spike holds among them, stay as the snapshot has them. Without
+     that record the diagnosis quarantines nothing.
 3. **Quarantine only on a clean attribution.** Three conditions must all hold:
    * The tests fail on the snapshot as published.
    * They pass with every changed provider restored.
@@ -365,6 +377,11 @@ instead of failing everything:
    more, all together, on the snapshot as it will be written (unless it is
    exactly the snapshot each of them passed on); if they do not all pass, or
    no time is left, none of them is lifted.
+
+   Each of these trees is written with the hold's own repair already made:
+   a model whose held routes did not come out exactly as published keeps
+   its committed row before any test runs on it, so the lift is recorded for
+   the snapshot as it is published.
 
    A lifted provider whose fresh data then spikes (the snapshot changes as
    other probation providers are put back) is lifted no longer: it is held

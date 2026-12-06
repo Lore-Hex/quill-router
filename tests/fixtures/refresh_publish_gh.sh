@@ -5,6 +5,7 @@ set -euo pipefail
 scenario="${TMPDIR}/scenario.json"
 statuses="${TMPDIR}/statuses.json"
 source "${TMPDIR}/record-event.sh"
+source "${TMPDIR}/clock.sh"
 record_event gh "$@"
 
 command=$1
@@ -97,18 +98,6 @@ origin_main() {
   fi
 }
 
-# A read at poll $1 of the current dispatch moves the fake clock
-# (refresh_publish_date.sh) by the scenario's `poll_clock` [poll, seconds],
-# back for a negative number: the runner's wall clock stepping, as a time
-# correction can.
-poll_clock() {
-  local at='' seconds=0 offset=0
-  if [ -f "${TMPDIR}/poll-clock-at" ]; then read -r at seconds < "${TMPDIR}/poll-clock-at" || true; fi
-  if [ -z "${at}" ] || [ "$1" != "${at}" ]; then return 0; fi
-  if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
-  printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
-}
-
 poll_move() {
   local at='' path peer dispatch=0
   # Read once per dispatch (below): a poll runs no jq it does not need.
@@ -172,17 +161,16 @@ if [ "${command}" = workflow ] && [ "${subcommand}" = run ]; then
       cat "${scenario}.new" > "${scenario}"
       # What every poll of this dispatch reads, read once.
       jq -r '.poll_move.poll // empty' "${scenario}" > "${TMPDIR}/poll-move-at"
-      jq -r '.poll_clock // empty | "\(.[0]) \(.[1])"' "${scenario}" > "${TMPDIR}/poll-clock-at"
       poll_canon
       jq -r '(.poll_faults // [])[] | tostring' "${scenario}" > "${TMPDIR}/poll-faults"
-      # A dispatch that takes time (`dispatch_seconds`) moves the fake clock
-      # (refresh_publish_date.sh) on: the step's next poll comes that much later.
+      # A dispatch that takes time (`dispatch_seconds`) moves the fake uptime
+      # clock (refresh_publish_clock.sh) on: the step's next poll comes that
+      # much later. The wall clock may step meanwhile (`wall_step` dispatch).
       seconds=$(jq -r '.dispatch_seconds // 0' "${scenario}")
       if [ "${seconds}" != 0 ]; then
-        offset=0
-        if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
-        printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+        clock_add "${seconds}"
       fi
+      wall_step_at dispatch
       move_sha=$(jq -r '.move_main.sha // empty' "${scenario}")
       if [ -n "${move_sha}" ]; then
         peer=$(jq -r .move_main.clone "${scenario}")
@@ -240,7 +228,8 @@ elif [ "${command}" = run ] && [ "${subcommand}" = list ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
-  poll_clock "${poll}"
+  wall_step_at "${poll}"
+  uptime_fault_at "${poll}"
   if poll_fault "${poll}"; then
     record_event poll-fault "${poll}"
     echo "simulated run listing timeout" >&2
@@ -264,7 +253,8 @@ elif [ "${command}" = run ] && [ "${subcommand}" = view ]; then
   poll=$((poll + 1))
   printf '%s\n' "${poll}" > "${TMPDIR}/poll-count"
   poll_move "${poll}"
-  poll_clock "${poll}"
+  wall_step_at "${poll}"
+  uptime_fault_at "${poll}"
   if poll_fault "${poll}"; then
     record_event poll-fault "${poll}"
     echo "simulated run view timeout" >&2
@@ -308,13 +298,13 @@ elif [ "${command}" = run ] && [ "${subcommand}" = rerun ]; then
     echo "Unexpected run rerun: ${third} failed=${failed_arg}" >&2
     exit 1
   fi
-  # A request that takes time (`rerun_seconds`) moves the fake clock on.
+  # A request that takes time (`rerun_seconds`) moves the fake uptime clock
+  # on; the wall clock may step meanwhile (`wall_step` rerun).
   seconds=$(jq -r '.rerun_seconds // 0' "${scenario}")
   if [ "${seconds}" != 0 ]; then
-    offset=0
-    if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
-    printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+    clock_add "${seconds}"
   fi
+  wall_step_at rerun
   if [ "$(jq -r '.rerun_fault // empty' "${scenario}")" = error ]; then
     echo 'simulated rerun API failure' >&2
     exit 1

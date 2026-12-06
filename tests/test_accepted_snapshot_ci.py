@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +14,11 @@ from scripts.pricing import accepted_snapshot_ci as check
 REPO = "fixture/quill-router"
 SHA = "a" * 40
 BRANCH = "automation/price-refresh-42"
-EPOCH = 1_800_000_000.0  # the wall clock when the wait starts
+# The wall clock when the wait starts. The wait never reads it: tests step it
+# to show that.
+EPOCH = 1_800_000_000.0
+# Wall-clock steps forward and back of an hour and of three hours.
+WALL_STEPS = (3600, -3600, 10800, -10800)
 
 
 def run(status: str, conclusion: str | None = None, attempt: int = 1, sha: str = SHA, run_id: int = 7) -> dict:
@@ -77,7 +83,6 @@ def gh(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setattr(check, "_gh", fake)
         monkeypatch.setattr(check, "_sleep", fake.sleep)
         monkeypatch.setattr(check, "_now", lambda: fake.clock)
-        monkeypatch.setattr(check, "_wall", lambda: EPOCH + fake.clock)
         return fake
     return install
 
@@ -162,7 +167,7 @@ def test_no_rerun_is_requested_unless_its_search_fits_before_the_time_limit(
     fake = gh(delayed_rerun(60), rerun_ok=rerun_ok)
     if limit == "timeout":
         monkeypatch.setattr(check, "TIMEOUT_SECONDS", check.RERUN_RESERVE_SECONDS - 1)
-    deadline = EPOCH + check.RERUN_RESERVE_SECONDS - 1 if limit == "deadline" else None
+    deadline = check.RERUN_RESERVE_SECONDS - 1 if limit == "deadline" else None
     assert check.wait(REPO, SHA, BRANCH, deadline=deadline) == 1
     assert "run rerun" not in verbs(fake)
     assert fake.rejected == []
@@ -173,15 +178,14 @@ def test_no_rerun_is_requested_unless_its_search_fits_before_the_time_limit(
 
 def test_a_rerun_search_that_ends_past_the_deadline_is_not_cut_off(gh, capsys: pytest.CaptureFixture[str]) -> None:
     # The rerun is requested with exactly its reserve left, and the request
-    # returns 5 seconds past its bound (a slow kill, or the wall clock
-    # stepping), so the search ends 5 seconds after the deadline. The rerun
-    # lists in those seconds. The deadline waits for the search: the rerun is
+    # returns 5 seconds past its bound (a slow kill), so the search ends 5
+    # seconds after the deadline. The rerun lists in those seconds. The deadline waits for the search: the rerun is
     # found, then cancelled, which GitHub accepts. Cut off at the deadline,
     # the wait cancelled the failed attempt, refused as completed, and the
     # rerun was left going.
     fake = gh([run("completed", "failure")] * 30 + [run("in_progress", attempt=2)],
               rerun_seconds=check.GH_TIMEOUT_SECONDS + 5, view_seconds=5)
-    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.RERUN_RESERVE_SECONDS) == 1
+    assert check.wait(REPO, SHA, BRANCH, deadline=check.RERUN_RESERVE_SECONDS) == 1
     assert verbs(fake).count("run rerun") == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
     assert fake.rejected == []
@@ -196,7 +200,7 @@ def test_a_rerun_requested_in_time_is_cancelled_cleanly_at_the_deadline(gh, reru
     # attempt lists 5 minutes on, inside the search, and is still running at
     # the deadline, which cancels it: a running attempt GitHub cancels.
     fake = gh(delayed_rerun(20), rerun_ok=rerun_ok)
-    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.RERUN_RESERVE_SECONDS + 60) == 1
+    assert check.wait(REPO, SHA, BRANCH, deadline=check.RERUN_RESERVE_SECONDS + 60) == 1
     assert verbs(fake).count("run rerun") == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
     assert fake.rejected == []
@@ -216,7 +220,7 @@ def test_a_failed_rerun_request_whose_rerun_started_is_waited_for(gh, rerun: str
     else:
         fake = gh([run("completed", "failure"), run("in_progress", attempt=2)], rerun_ok=False)
         # Well past FIND_SECONDS: the rerun showed up, so only the deadline ends the wait.
-        assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + 3 * check.FIND_SECONDS) == 1
+        assert check.wait(REPO, SHA, BRANCH, deadline=3 * check.FIND_SECONDS) == 1
         assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
         assert fake.clock >= 3 * check.FIND_SECONDS
     assert verbs(fake).count("run rerun") == 1
@@ -226,7 +230,7 @@ def test_the_wait_ends_two_gh_calls_after_the_deadline_at_most(gh) -> None:
     # A view that takes its whole bound starts just before the deadline. The
     # run is then cancelled at once, not after another poll's pause.
     fake = gh([run("in_progress")], view_seconds=check.GH_TIMEOUT_SECONDS - 1)
-    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.POLL_SECONDS + 1) == 1
+    assert check.wait(REPO, SHA, BRANCH, deadline=check.POLL_SECONDS + 1) == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
     assert fake.clock == check.POLL_SECONDS + check.GH_TIMEOUT_SECONDS - 1
 
@@ -238,7 +242,7 @@ def test_a_failure_seen_after_the_time_is_up_is_not_rerun(
     # The time was not up when the poll began, but the view that read the
     # failure took past the refresh job's deadline (or TIMEOUT_SECONDS):
     # a rerun then could not be waited for, so none is started.
-    deadline = EPOCH + 60 if limit == "deadline" else None
+    deadline = 60 if limit == "deadline" else None
     view_seconds = 120 if limit == "deadline" else check.TIMEOUT_SECONDS
     fake = gh([run("in_progress"), run("completed", "failure")], view_seconds=view_seconds)
     assert check.wait(REPO, SHA, BRANCH, deadline=deadline) == 1
@@ -261,29 +265,96 @@ def test_a_run_that_never_finishes_is_cancelled(gh) -> None:
     assert fake.clock >= check.TIMEOUT_SECONDS
 
 
+def uptime(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, text: str | None) -> None:
+    """The job's uptime clock (REFRESH_UPTIME_FILE) reads TEXT, in
+    /proc/uptime's form; None: it cannot be read."""
+    path = tmp_path / "uptime"
+    if text is not None:
+        path.write_text(text)
+    monkeypatch.setenv("REFRESH_UPTIME_FILE", str(path))
+
+
+def step_the_wall_clock(monkeypatch: pytest.MonkeyPatch, fake: FakeGh, wall: int | None) -> None:
+    """The wall clock moves with the fake clock, and steps by WALL seconds
+    once the wait has begun."""
+    if wall is not None:
+        monkeypatch.setattr(time, "time", lambda: EPOCH + fake.clock + (wall if fake.clock > 0 else 0))
+
+
+@pytest.mark.parametrize("wall", [None, *WALL_STEPS])
 def test_the_refresh_jobs_deadline_stops_the_wait_and_cancels_the_run(
-    gh, capsys: pytest.CaptureFixture[str],
+    gh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], wall: int | None,
 ) -> None:
-    # The job's own time limit comes before TIMEOUT_SECONDS: the run is
-    # cancelled by id then, not left going when the job's timeout kills it.
+    # The job began 315 minutes and half a second ago on its uptime clock, so
+    # its 345-minute limit comes before TIMEOUT_SECONDS: the run is cancelled
+    # by id then, not left going when the job's timeout kills it. The wall
+    # clock stepping meanwhile changes nothing.
     fake = gh([run("in_progress")])
+    uptime(monkeypatch, tmp_path, "20000.50 77777.70\n")
+    step_the_wall_clock(monkeypatch, fake, wall)
     assert check.main(["--repo", REPO, "--sha", SHA, "--branch", BRANCH,
-                       "--deadline", str(EPOCH + 30 * 60)]) == 1
+                       "--job-started", str(20000 - 315 * 60), "--deadline-minutes", "345"]) == 1
     assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
-    assert 30 * 60 <= fake.clock < 30 * 60 + check.POLL_SECONDS < check.TIMEOUT_SECONDS
+    assert fake.clock == 30 * 60 < check.TIMEOUT_SECONDS
     assert "did not finish in the refresh job's time limit; cancelling it" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("started, stops", [
+    # A start the uptime clock has not reached (it cannot be) counts as no
+    # time gone: the whole limit is left, never more.
+    (21000, 5 * 60),
+    # Without a recorded start, the limit counts from now.
+    ("", 5 * 60),
+    ("not a number", 5 * 60),
+    # 200 seconds gone: the poll at or after the 100 left stops it.
+    (19800, 105),
+])
+def test_the_time_left_is_the_limit_less_the_jobs_elapsed_uptime(
+    gh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, started: int | str, stops: int,
+) -> None:
+    fake = gh([run("in_progress")])
+    uptime(monkeypatch, tmp_path, "20000.00 1.00\n")
+    assert check.main(["--repo", REPO, "--sha", SHA, "--branch", BRANCH,
+                       "--job-started", str(started), "--deadline-minutes", "5"]) == 1
+    assert fake.calls[-1] == ["run", "cancel", "7", "--repo", REPO]
+    assert fake.clock == stops
+
+
+@pytest.mark.parametrize("text", [None, "", "unreadable\n"])
+def test_an_unreadable_uptime_clock_leaves_no_time(
+    gh, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str], text: str | None,
+) -> None:
+    # The wait stops at once, as at the deadline, rather than wait with no
+    # clock to stop it.
+    fake = gh([None])
+    uptime(monkeypatch, tmp_path, text)
+    assert check.main(["--repo", REPO, "--sha", SHA, "--branch", BRANCH,
+                       "--job-started", "20000", "--deadline-minutes", "345"]) == 1
+    assert fake.clock == 0
+    captured = capsys.readouterr()
+    assert "before the refresh job ran out of time" in captured.out
+    assert "could not read the uptime clock" in captured.err
+
+
+def test_the_wait_reads_no_wall_clock() -> None:
+    # Every limit is measured on time.monotonic, or on the uptime clock for
+    # the job's start; a wall clock can step back or forward.
+    source = Path(check.__file__).read_text()
+    for wall in ("time.time", "time_ns", "datetime", "gmtime", "localtime"):
+        assert wall not in source, wall
+    assert check._now is time.monotonic
 
 
 def test_a_deadline_before_the_run_appears_fails_at_the_deadline(gh, capsys: pytest.CaptureFixture[str]) -> None:
     fake = gh([None])
-    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + 5 * 60) == 1
+    assert check.wait(REPO, SHA, BRANCH, deadline=5 * 60) == 1
     assert 5 * 60 <= fake.clock < 5 * 60 + check.POLL_SECONDS < check.FIND_SECONDS
     assert "before the refresh job ran out of time" in capsys.readouterr().out
 
 
 def test_a_later_deadline_changes_nothing(gh) -> None:
     fake = gh([run("in_progress")] * 3 + [run("completed", "success")])
-    assert check.wait(REPO, SHA, BRANCH, deadline=EPOCH + check.TIMEOUT_SECONDS) == 0
+    assert check.wait(REPO, SHA, BRANCH, deadline=check.TIMEOUT_SECONDS) == 0
     assert "run cancel" not in verbs(fake)
 
 

@@ -72,6 +72,7 @@ from scripts.pricing.quarantine import (
     lift_record,
     quarantine_entries,
     quarantined_providers,
+    record_spike_holds,
     restore_providers,
     tests_pass,
 )
@@ -579,7 +580,7 @@ def _keep_held_routes(
 def _hold_exactly(merged: dict[str, Any], baseline: Path, held: dict[str, list[str]]) -> dict[str, str]:
     """Keep the committed row of every model whose HELD routes MERGED did not
     keep exactly as published (_hold_inexact_snapshot_models), and write the
-    snapshot. Shared with quarantine.restore_providers, as _keep_held_routes is."""
+    snapshot (_write_held_snapshot)."""
     # Reload the immutable baseline: merged endpoints can share objects
     # with committed_snapshot, so a damaged copy is not recovery data.
     published = json.loads((baseline / SNAPSHOT_PATH.name).read_text(encoding="utf-8"))
@@ -587,6 +588,21 @@ def _hold_exactly(merged: dict[str, Any], baseline: Path, held: dict[str, list[s
         merged, published, held, _published_disabled_held_routes(baseline, published, held))
     _write_snapshot(merged)
     return held_models
+
+
+def _write_held_snapshot(merged: dict[str, Any], baseline: Path, held: dict[str, list[str]]) -> dict[str, str]:
+    """Write MERGED as the snapshot, then keep the committed row of every
+    model whose HELD routes it did not keep exactly as published
+    (_hold_exactly). Every tree a hold leaves is written here, before any
+    test runs on it: the refresh's own (before each quarantine re-check, and
+    before the lifts' last check and record) and the trees
+    quarantine.restore_providers prepares as a hold would leave them.
+    Returns the models whose committed rows were kept."""
+    _write_snapshot(merged)
+    if held and (changed := _held_routes_changed(baseline, held)):
+        log.warning("pricing.hold_not_exact providers=%s routes=%s", sorted(held), changed[:20])
+        return _hold_exactly(merged, baseline, held)
+    return {}
 
 
 def _hold_inexact_snapshot_models(
@@ -2015,7 +2031,7 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
 
     held: dict[str, list[str]] = {}
     if not summary_only:
-        _write_snapshot(merged)
+        held_models.update(_write_held_snapshot(merged, baseline, failed))
         # A price spike holds only its own provider at the last published
         # prices, so the rest of the catalog still refreshes. The workflow's
         # spike gate still fails the run on any spike not held here.
@@ -2048,24 +2064,28 @@ def _refresh(*, summary_only: bool, baseline: Path) -> int:
             # they are kept before this loop.
             held_models = _keep_held_routes(merged, committed_snapshot, baseline, {**held, **failed},
                                             spike=bool(held))
-            _write_snapshot(merged)
+            held_models.update(_write_held_snapshot(merged, baseline, {**held, **failed}))
+        # For the quarantine diagnosis of this snapshot, should its CI fail:
+        # it restores providers by this run's hold rule (spike or not).
+        try:
+            record_spike_holds(held)
+        except OSError as exc:
+            log.warning("pricing.spike_holds_not_recorded error=%s", safe_exception_summary(exc))
         # The probation providers left (a rejected manifest made them failed
         # before this loop) end as quarantined providers always have; the tree
         # already holds them.
         if recheck.settle(baseline, results, failures, failed, committed_snapshot):
             id_mismatches = _cross_check_ids(results, or_snapshot)
         held.update(failed)
+        # The endpoint guard (_write_held_snapshot) repaired the affected
+        # model rows as each tree was written, before any test ran on it. A
+        # failed manifest rollback remains fatal: no snapshot row can make a
+        # changed held manifest safe to publish.
         if held and (changed := _held_routes_changed(baseline, held)):
-            log.warning("pricing.hold_not_exact providers=%s routes=%s", sorted(held), changed[:20])
-            held_models.update(_hold_exactly(merged, baseline, held))
-            # The endpoint guard repairs only affected model rows. A failed
-            # manifest rollback remains fatal: no snapshot row can make a
-            # changed held manifest safe to publish.
-            if changed := _held_routes_changed(baseline, held):
-                print(f"Held providers could not be kept exactly as published: {', '.join(sorted(held))}")
-                for route in changed:
-                    print(f"  {route}")
-                return 1
+            print(f"Held providers could not be kept exactly as published: {', '.join(sorted(held))}")
+            for route in changed:
+                print(f"  {route}")
+            return 1
         log.info("pricing.refresh.wrote path=%s models=%d", SNAPSHOT_PATH, merged["model_count"])
 
     held.update(failed)

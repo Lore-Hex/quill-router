@@ -43,14 +43,13 @@ merge_onto_main() {
   printf '%s' "${moved}" > "${TMPDIR}/main-moved"
 }
 # A main push that takes time (scenario `main_push_seconds`) moves the fake
-# clock (refresh_publish_date.sh) on, as a slow push would.
+# uptime clock (refresh_publish_clock.sh) on, as a slow push would.
 for arg in "$@"; do
   if [ "${arg}" = "HEAD:refs/heads/main" ] && [ -f "${scenario}" ]; then
     seconds=$(jq -r '.main_push_seconds // 0' "${scenario}")
     if [ "${seconds}" != 0 ]; then
-      offset=0
-      if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
-      printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+      source "${TMPDIR}/clock.sh"
+      clock_add "${seconds}"
     fi
   fi
 done
@@ -73,18 +72,19 @@ for arg in "$@"; do
   fi
 done
 # A push of the round's CI branch that takes time (scenario
-# `branch_push_seconds`) moves the fake clock (refresh_publish_date.sh) on, as
-# a slow push would: the step's next `date +%s` comes that much later.
+# `branch_push_seconds`) moves the fake uptime clock (refresh_publish_clock.sh)
+# on, as a slow push would, and the wall clock may step meanwhile
+# (`wall_step` branch_push).
 for arg in "$@"; do
   case "${arg}" in
     HEAD:refs/heads/automation/*)
       if [ -f "${scenario}" ]; then
+        source "${TMPDIR}/clock.sh"
         seconds=$(jq -r '.branch_push_seconds // 0' "${scenario}")
         if [ "${seconds}" != 0 ]; then
-          offset=0
-          if [ -f "${TMPDIR}/clock-offset" ]; then read -r offset < "${TMPDIR}/clock-offset"; fi
-          printf '%s\n' "$(( offset + seconds ))" > "${TMPDIR}/clock-offset"
+          clock_add "${seconds}"
         fi
+        wall_step_at branch_push
       fi
       ;;
   esac
