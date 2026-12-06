@@ -73,6 +73,17 @@ def assert_whole(text: str) -> None:
     assert text.endswith(".") and not text.endswith("..."), text
 
 
+def assert_no_space_before_punctuation(text: str) -> None:
+    """A name with a trailing space must not leave " .", " ," or " :" behind it.
+
+    The snippet collapses runs of whitespace but keeps one space, so a name
+    published as "UI-TARS 7B " would read "UI-TARS 7B ." unless the builder
+    collapses the name itself before formatting.
+    """
+    for mark in (" .", " ,", " :"):
+        assert mark not in text, (mark, text)
+
+
 def test_bounds_match_the_sitemap_hygiene_rule() -> None:
     assert (LOW, HIGH, SEO_TITLE_MAX_LENGTH) == (120, 160, 60)
 
@@ -441,8 +452,19 @@ def test_comparison_snippet_is_in_range_for_any_pair(sentences: tuple[str, ...])
         assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
 
 
-@pytest.mark.parametrize("pair", sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3])
-def test_featured_comparison_snippet_and_title_are_in_range(pair: tuple[str, str]) -> None:
+# Three featured pairs and the one with its own hook, the Gemma coding pair.
+FEATURED_SAMPLE = sorted({*sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3], dashboard._GEMMA_CODING_PAIR})
+KEY_CLAIMS = ("one TrustedRouter key", "one API key")
+
+
+def test_the_featured_sample_includes_the_gemma_coding_pair() -> None:
+    assert dashboard._GEMMA_CODING_PAIR in FEATURED_SAMPLE
+    assert set(FEATURED_SAMPLE) <= dashboard._FEATURED_COMPARISON_PAIRS
+
+
+@pytest.mark.parametrize("routes", [0, 1])
+@pytest.mark.parametrize("pair", FEATURED_SAMPLE)
+def test_featured_comparison_snippet_and_title_are_in_range(pair: tuple[str, str], routes: int) -> None:
     for left_name, right_name, contexts, prices in product(
         NAMES,
         ["Y", SPACED_80],
@@ -451,8 +473,14 @@ def test_featured_comparison_snippet_and_title_are_in_range(pair: tuple[str, str
     ):
         left = Model(id=pair[0], name=left_name, provider="test", context_length=contexts[0])
         right = Model(id=pair[1], name=right_name, provider="test", context_length=contexts[1])
-        comparison = {"summary_sentences": (), "left_price": prices[0], "right_price": prices[1]}
-        assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
+        comparison = {
+            "summary_sentences": (), "left_price": prices[0], "right_price": prices[1],
+            "left_routes": routes, "right_routes": routes,
+        }
+        text = dashboard._seo_comparison_description(left, right, comparison)
+        assert_in_range(text)
+        # One key runs both on credits only when both have a Credits route.
+        assert routes or not any(claim in text for claim in KEY_CLAIMS), text
         # The hygiene test's title rule: identity first; past 60 characters, nothing else.
         title = dashboard._seo_comparison_title(left, right, comparison)
         identity = " ".join(" vs ".join(dashboard._comparison_heading_names(left, right)).split())
@@ -1140,6 +1168,7 @@ def _assert_comparison_snippets_quote_names_whole_or_leave_them_out(left_name: s
     for left, right, comparison in _comparison_cases(left_name, right_name):
         text = dashboard._seo_comparison_description(left, right, comparison)
         assert_whole(text)
+        assert_no_space_before_punctuation(text)
         for model in (left, right):
             assert_name_whole_or_absent(text, model.name)
 
@@ -1237,6 +1266,59 @@ def test_comparison_snippets_protect_names_with_irregular_whitespace() -> None:
         for other in (SHORT_OTHER, "Wkp Model 2 (EU)", LONG_OTHER):
             _assert_comparison_snippets_quote_names_whole_or_leave_them_out(name, other)
             _assert_comparison_snippets_quote_names_whole_or_leave_them_out(other, name)
+
+
+# Two live catalog names end in a space (src/trusted_router/data/openrouter_snapshot.json).
+TRAILING_SPACE_NAMES = ("ByteDance: UI-TARS 7B ", "Google: Gemma 4 26B A4B ", "Qvx 70B\t", "Qvx\u00a070B\u00a0")
+
+
+def test_irregular_whitespace_leaves_no_space_before_punctuation() -> None:
+    """Each builder collapses the names it formats, not only the snippet as a whole."""
+    row = {"name": "glm-5-4", "prompt_price": "$1.477/1M", "completion_price": "$4.642/1M"}
+    for name in (*TRAILING_SPACE_NAMES, *WHITESPACE_NAMES):
+        texts = [
+            dashboard._provider_description(name, None),
+            dashboard._provider_description(name, row),
+            dashboard._provider_description("BytePlus ModelArk", {**row, "name": name}),
+            dashboard._provider_performance_description(name),
+            dashboard._model_detail_description(name),
+            *(
+                dashboard._model_section_description(_model(name, rerank=rerank), section)
+                for section in dashboard.MODEL_SEO_SECTIONS
+                for rerank in (False, True)
+            ),
+            *(
+                dashboard._launch_offer_title_description(
+                    _offer(model_name, provider_name, split_price=split_price, lowest=lowest)
+                )[1]
+                for model_name, provider_name in ((name, "Fortanix"), ("GLM 5.3 Flash", name))
+                for split_price, lowest in product([False, True], [False, True])
+            ),
+        ]
+        for text in texts:
+            assert_whole(text)
+            assert_no_space_before_punctuation(text)
+            assert_name_whole_or_absent(text, name)
+        # A featured comparison names each model as its heading does
+        # ("Publisher: Name" as "Publisher Name").
+        for pair in FEATURED_SAMPLE:
+            for names, routes in product(((name, SHORT_OTHER), (SHORT_OTHER, name)), [0, 1]):
+                left = Model(id=pair[0], name=names[0], provider="test", context_length=1_048_576)
+                right = Model(id=pair[1], name=names[1], provider="test", context_length=65_536)
+                for prices in ((None, None), ("$0.23", "$2.80")):
+                    text = dashboard._seo_comparison_description(left, right, {
+                        "summary_sentences": (), "left_price": prices[0], "right_price": prices[1],
+                        "left_routes": routes, "right_routes": routes,
+                    })
+                    assert_whole(text)
+                    assert_no_space_before_punctuation(text)
+                    for heading_name in dashboard._comparison_heading_names(left, right):
+                        assert_name_whole_or_absent(text, heading_name)
+    # The live names are short enough to be quoted, so the check above saw them.
+    for name in TRAILING_SPACE_NAMES[:2]:
+        assert dashboard._model_detail_description(name).startswith(
+            f"Compare every TrustedRouter route for {name.strip()}, including"
+        )
 
 
 def test_comparison_snippet_keeps_a_double_spaced_name_whole_against_a_long_name() -> None:
@@ -1340,8 +1422,11 @@ def test_comparison_snippet_with_no_summary_names_both_models_or_neither() -> No
         ), text
 
 
-@pytest.mark.parametrize("pair", sorted(dashboard._FEATURED_COMPARISON_PAIRS)[:3])
-def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(pair: tuple[str, str]) -> None:
+@pytest.mark.parametrize("routes", [0, 1])
+@pytest.mark.parametrize("pair", FEATURED_SAMPLE)
+def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(
+    pair: tuple[str, str], routes: int,
+) -> None:
     others = _suffixed_names("Wkp ")
     # With no prices and no context windows the snippet has no facts to give.
     for name, other, prices, contexts in product(
@@ -1350,8 +1435,12 @@ def test_featured_comparison_snippets_quote_long_names_whole_or_leave_them_out(p
         left = Model(id=pair[0], name=name, provider="test", context_length=contexts[0])
         right = Model(id=pair[1], name=other, provider="test", context_length=contexts[1])
         text = dashboard._seo_comparison_description(
-            left, right, {"summary_sentences": (), "left_price": prices[0], "right_price": prices[1]},
+            left, right, {
+                "summary_sentences": (), "left_price": prices[0], "right_price": prices[1],
+                "left_routes": routes, "right_routes": routes,
+            },
         )
         assert_whole(text)
+        assert routes or not any(claim in text for claim in KEY_CLAIMS), text
         for model in (left, right):
             assert_name_whole_or_absent(text, model.name)

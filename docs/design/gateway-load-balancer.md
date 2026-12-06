@@ -4,16 +4,17 @@ Status: step 1 (the balancer, dark) is `infra/gateway_lb.tf`, applied and
 proven on 2026-12-02. Step 2: the balancer writes the PROXY line, and the
 gateway change that reads it is merged (Lore-Hex/quill-cloud-proxy#977). Step
 3 is the tooling in Lore-Hex/quill-cloud-proxy#981 and, in this repository,
-#3110. Step 4's `mixed` setting is live since 2026-12-05: the canonical
-name and its mirrors list the balancer beside the attested instances. The
+#3110. Step 4's `mixed` setting went live on 2026-12-05, and `only` on
+2026-12-06, once Lore-Hex/quill-cloud-proxy#1016 let it be set: the
+canonical name and the names derived from it (its mirror, the plain NYTE
+name and the backup domains' copies) resolve to the balancer alone. The
+per-region names keep instance addresses in every setting. The
 policy names (the confidential and trusted names, and NYTE's confidential
 name) list only instances, in every setting: since
 Lore-Hex/quill-cloud-proxy#1012 (merged 2026-12-05), a policy name never
 takes the balancer's address, because the balancer can send a connection
 to an instance the policy probe has not covered. Attestation through the
-balancer passes for all fifteen names (step 3, "Not verified"). `only` stays
-refused by default: the workflow refuses it, and the reconciler refuses it
-unless an operator passes `--override-only-blockers`. Step 5's
+balancer passes for all fifteen names (step 3, "Not verified"). Step 5's
 autoscalers are `infra/gateway_autoscalers.tf`, added once
 the three conditions its section lists held. Of step 4's prerequisites, this
 repository's two are done: the receipt-key collector enumerates the VMs
@@ -528,7 +529,9 @@ are untouched. Step 5 has the analysis.
 
 Nothing in step 3 was run against production when it was built. Step 4
 needs each of these measured or seen. Four were done on 2026-12-04, with the
-setting `off`, and the stale fingerprint on 2026-12-05; two are open.
+setting `off`, and the stale fingerprint on 2026-12-05; one finding was added
+from production on 2026-12-06 (a drain refused while a second backend service
+named the group, the last item); two are open.
 
 - **Measured: how long a capacity change takes to stop new connections.**
   With the setting `off` and no rollout running, an operator set us-west1's

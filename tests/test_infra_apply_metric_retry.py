@@ -1,0 +1,303 @@
+"""infra-apply.yml applies once more after a new log-based metric's 404, and on nothing else.
+
+An alert policy over a log-based metric created in the same apply is refused
+with a 404 until the metric reaches Cloud Monitoring, up to ten minutes later
+(the apply of #3203). infra/tools/check_metric_propagation_failure.py tells
+that failure from every other; the workflow's apply step then waits, plans
+again, runs every guard on the new plan and applies once more.
+
+The classifier is run on outputs shaped like Terraform's, with colour and
+without. The apply step is run verbatim, with a fake terraform, a fake sleep
+and a fake python3 that records each guard and the plan it read (the
+classifier itself runs for real).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+CLASSIFIER = ROOT / "infra" / "tools" / "check_metric_propagation_failure.py"
+
+DELETION_GUARD = "src/scripts/deploy/check_terraform_plan.py"
+WEBFONT_GUARD = "src/infra/tools/check_webfont_plan.py"
+NYTE_GUARD = "src/infra/tools/check_nyte_404_plan.py"
+AUTOSCALER_GUARD = "scripts.deploy.check_gateway_autoscaler_plan"
+
+RED_BAR = "\x1b[31m│\x1b[0m "
+YELLOW_BAR = "\x1b[33m│\x1b[0m "
+
+
+def created(metric: str, address: str | None = None) -> str:
+    return (
+        f"\x1b[0m\x1b[1mgoogle_logging_metric.{address or metric}: Creating...\x1b[0m\x1b[0m\n"
+        f"\x1b[0m\x1b[1mgoogle_logging_metric.{address or metric}: Creation complete after 2s [id={metric}]\x1b[0m\n"
+    )
+
+
+def not_found(metric: str, verb: str = "creating", metric_type: str | None = None) -> str:
+    return (
+        f"Error {verb} AlertPolicy: googleapi: Error 404: Cannot find metric(s) that match type = "
+        f'"{metric_type or "logging.googleapis.com/user/" + metric}". If a metric was created recently, it could'
+        " take up to 10 minutes to become available. Please try again soon."
+    )
+
+
+def diagnostic(summary: str, *, severity: str = "Error", colour: bool = True) -> str:
+    """One diagnostic as Terraform prints it, boxed with colour, plain with -no-color."""
+    if not colour:
+        return f"\n{severity}: {summary}\n\n  with google_monitoring_alert_policy.example,\n  on example.tf line 1:\n\n"
+    bar, start, end = (RED_BAR, "\x1b[31m╷", "\x1b[31m╵") if severity == "Error" else (YELLOW_BAR, "\x1b[33m╷", "\x1b[33m╵")
+    colour_code = "\x1b[31m" if severity == "Error" else "\x1b[33m"
+    return (
+        f"{start}\x1b[0m\x1b[0m\n"
+        f"{bar}\x1b[0m\x1b[1m{colour_code}{severity}: \x1b[0m\x1b[0m\x1b[1m{summary}\x1b[0m\n"
+        f"{bar}\x1b[0m\n"
+        f"{bar}\x1b[0m\x1b[0m  with google_monitoring_alert_policy.example,\n"
+        f"{bar}\x1b[0m\x1b[0m  on example.tf line 1, in resource \"google_monitoring_alert_policy\" \"example\":\n"
+        f"{end}\x1b[0m\x1b[0m\n"
+    )
+
+
+CHECK_WARNING = diagnostic("Check block assertion failed", severity="Warning")
+# The apply of #3203: two metrics and the two policies over them, an uptime
+# check created beside them, and a check block's warning.
+APPLY_3203 = (
+    created("dns_reconciler_pass_completed")
+    + created("dns_reconciler_fatal")
+    + "\x1b[0m\x1b[1mgoogle_monitoring_uptime_check_config.gateway_api[\"uptime\"]: Creation complete after 2s\x1b[0m\n"
+    + CHECK_WARNING
+    + diagnostic(not_found("dns_reconciler_fatal"))
+    + diagnostic(not_found("dns_reconciler_pass_completed"))
+)
+OTHER_ERROR = diagnostic('Error creating Service: googleapi: Error 403: Permission denied on resource "example"')
+
+
+def classify(output: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(  # noqa: S603 -- repository script with fixture input
+        [sys.executable, str(CLASSIFIER)], input=output, text=True, capture_output=True, encoding="utf-8",
+    )
+
+
+@pytest.mark.parametrize("output", [
+    pytest.param(APPLY_3203, id="the-apply-of-3203"),
+    pytest.param(created("m") + diagnostic(not_found("m"), colour=False), id="no-color"),
+    pytest.param(created("m") + diagnostic(not_found("m", verb="updating")), id="a-policy-updated-onto-a-new-metric"),
+    pytest.param(created("m", address='fleet["m"]') + diagnostic(not_found("m")), id="a-metric-of-a-for-each"),
+])
+def test_a_new_metrics_404_alone_is_retried(output: str) -> None:
+    result = classify(output)
+    assert result.returncode == 0, result.stderr
+    assert "Applying once more" in result.stdout
+
+
+@pytest.mark.parametrize("output", [
+    pytest.param("", id="no-output"),
+    pytest.param(created("m") + CHECK_WARNING, id="warnings-and-no-error"),
+    pytest.param(created("m") + OTHER_ERROR, id="another-error"),
+    pytest.param(APPLY_3203 + OTHER_ERROR, id="the-404-beside-another-error"),
+    pytest.param(OTHER_ERROR + APPLY_3203, id="another-error-first"),
+    pytest.param(diagnostic(not_found("m")), id="a-metric-this-apply-did-not-create"),
+    pytest.param(created("m") + diagnostic(not_found("n")), id="another-metric-than-the-one-created"),
+    pytest.param(created("m") + diagnostic(not_found("m", metric_type="compute.googleapis.com/m")),
+                 id="not-a-log-based-metric"),
+    pytest.param(created("m") + diagnostic(not_found("m").replace("Error 404", "Error 400")), id="not-a-404"),
+    pytest.param(created("m") + diagnostic("Error creating Metric: " + not_found("m")), id="not-an-alert-policy"),
+])
+def test_anything_else_is_not_retried(output: str) -> None:
+    result = classify(output)
+    assert result.returncode == 1
+    assert "no retry" in result.stderr
+
+
+# --- The apply step, run verbatim.
+
+FAKE_TERRAFORM = r"""
+import json, os, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+args = sys.argv[1:]
+
+def count(name, bump=False):
+    path = state / name
+    value = int(path.read_text()) if path.exists() else 0
+    if bump:
+        path.write_text(str(value + 1))
+    return value
+
+def log(*entry):
+    with (state / "calls.jsonl").open("a") as calls:
+        calls.write(json.dumps(list(entry)) + "\n")
+
+if args == ["-chdir=src/infra", "show", "-json", "tfplan"]:
+    print(json.dumps({"plan": count("plans")}))
+elif args == ["-chdir=src/infra", "plan", "-out=tfplan"]:
+    log("plan", count("plans", bump=True) + 1)
+elif args == ["-chdir=src/infra", "apply", "tfplan"]:
+    log("apply", count("plans"))
+    outcome = json.loads(os.environ["FAKE_APPLIES"])[count("applies", bump=True)]
+    # Terraform writes progress to stdout and diagnostics to stderr.
+    sys.stdout.write(outcome["stdout"])
+    sys.stdout.flush()
+    sys.stderr.write(outcome["stderr"])
+    sys.exit(outcome["code"])
+else:
+    sys.stderr.write("unexpected terraform call: %r\n" % args)
+    sys.exit(2)
+"""
+
+FAKE_PYTHON = r"""
+import json, os, sys
+from pathlib import Path
+
+state = Path(os.environ["FAKE_STATE"])
+args = sys.argv[1:]
+
+def log(*entry):
+    with (state / "calls.jsonl").open("a") as calls:
+        calls.write(json.dumps(list(entry)) + "\n")
+
+if args == ["src/infra/tools/check_metric_propagation_failure.py"]:
+    log("classify")
+    os.execv(sys.executable, [sys.executable, *args])
+guard = args[1] if args[0] == "-m" else args[0]
+plan = json.loads(sys.stdin.read())["plan"]
+log("guard", guard, plan)
+if os.environ.get("FAKE_REFUSE") == "%s@%d" % (guard, plan):
+    sys.stderr.write("refused\n")
+    sys.exit(1)
+"""
+
+FAKE_SLEEP = r"""
+import json, os, sys
+from pathlib import Path
+
+with (Path(os.environ["FAKE_STATE"]) / "calls.jsonl").open("a") as calls:
+    calls.write(json.dumps(["sleep", *sys.argv[1:]]) + "\n")
+"""
+
+
+def apply_step() -> dict[str, object]:
+    workflow = yaml.safe_load((ROOT / ".github/workflows/infra-apply.yml").read_text(encoding="utf-8"))
+    step: dict[str, object] = next(
+        s for s in workflow["jobs"]["apply"]["steps"] if s.get("name") == "Apply reviewed plan"
+    )
+    return step
+
+
+def run_apply_step(
+    tmp_path: Path, applies: list[tuple[str, str, int]], *, refuse: str = "", only_flags: bool = False,
+) -> tuple[subprocess.CompletedProcess[str], list[list[object]]]:
+    bash = shutil.which("bash")
+    assert bash, "the apply step runs in bash"
+    step = apply_step()
+    assert step["shell"] == "bash"
+    bin_dir, state, runner_temp = tmp_path / "bin", tmp_path / "state", tmp_path / "runner-temp"
+    for directory in (bin_dir, state, runner_temp):
+        directory.mkdir()
+    # The job checks the repository out at src/; the classifier runs from it.
+    (tmp_path / "src").symlink_to(ROOT, target_is_directory=True)
+    for name, source in (("terraform", FAKE_TERRAFORM), ("python3", FAKE_PYTHON), ("sleep", FAKE_SLEEP)):
+        (tmp_path / f"fake_{name}.py").write_text(source, encoding="utf-8")
+        wrapper = bin_dir / name
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{tmp_path / f"fake_{name}.py"}" "$@"\n')
+        wrapper.chmod(0o700)
+    script = tmp_path / "apply.sh"
+    script.write_text(str(step["run"]), encoding="utf-8")
+    flag = "true" if only_flags else "false"
+    result = subprocess.run(  # noqa: S603 -- the workflow step against fake tools
+        # GitHub's own invocation of `shell: bash`.
+        [bash, "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120,
+        env={
+            "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
+            "RUNNER_TEMP": str(runner_temp),
+            "FAKE_STATE": str(state),
+            "FAKE_APPLIES": json.dumps([{"stdout": out, "stderr": err, "code": code} for out, err, code in applies]),
+            "FAKE_REFUSE": refuse,
+            "WEBFONTS_ONLY": flag,
+            "NYTE_404_ONLY": flag,
+            "GH_TOKEN": "unused",
+        },
+    )
+    calls_file = state / "calls.jsonl"
+    calls = [json.loads(line) for line in calls_file.read_text().splitlines()] if calls_file.exists() else []
+    return result, calls
+
+
+def guards(plan: int, *, only_flags: bool = False) -> list[list[object]]:
+    names = [DELETION_GUARD, WEBFONT_GUARD, NYTE_GUARD] if only_flags else [DELETION_GUARD]
+    return [["guard", name, plan] for name in [*names, AUTOSCALER_GUARD]]
+
+
+# The progress lines go to stdout and the diagnostics to stderr, as Terraform
+# writes them: the step must read both.
+METRIC_404 = (created("dns_reconciler_pass_completed") + created("dns_reconciler_fatal"),
+              CHECK_WARNING + diagnostic(not_found("dns_reconciler_fatal"))
+              + diagnostic(not_found("dns_reconciler_pass_completed")), 1)
+APPLIED = ("\x1b[0m\x1b[1mApply complete! Resources: 2 added, 0 changed, 0 destroyed.\x1b[0m\n", "", 0)
+FAILED_OTHERWISE = (created("m"), OTHER_ERROR, 1)
+
+
+def test_an_apply_that_succeeds_is_not_repeated(tmp_path: Path) -> None:
+    result, calls = run_apply_step(tmp_path, [APPLIED])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [*guards(0), ["apply", 0]]
+    assert "Apply complete!" in result.stdout
+
+
+@pytest.mark.parametrize("only_flags", [False, True])
+def test_a_new_metrics_404_waits_plans_guards_and_applies_once_more(tmp_path: Path, only_flags: bool) -> None:
+    result, calls = run_apply_step(tmp_path, [METRIC_404, APPLIED], only_flags=only_flags)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert calls == [
+        *guards(0, only_flags=only_flags), ["apply", 0],
+        ["classify"], ["sleep", "600"], ["plan", 1],
+        *guards(1, only_flags=only_flags), ["apply", 1],
+    ]
+    # The failed apply's output still reaches the job's log.
+    assert "Error 404: Cannot find metric(s)" in result.stdout
+
+
+def test_the_retry_happens_once(tmp_path: Path) -> None:
+    result, calls = run_apply_step(tmp_path, [METRIC_404, METRIC_404, APPLIED])
+    assert result.returncode != 0
+    assert calls == [*guards(0), ["apply", 0], ["classify"], ["sleep", "600"], ["plan", 1], *guards(1), ["apply", 1]]
+
+
+@pytest.mark.parametrize("apply", [
+    pytest.param(FAILED_OTHERWISE, id="another-error"),
+    pytest.param((METRIC_404[0], METRIC_404[1] + OTHER_ERROR, 1), id="the-404-beside-another-error"),
+    pytest.param(("", "", 1), id="no-diagnostic"),
+])
+def test_any_other_failure_fails_at_once(tmp_path: Path, apply: tuple[str, str, int]) -> None:
+    result, calls = run_apply_step(tmp_path, [apply, APPLIED])
+    assert result.returncode != 0
+    assert calls == [*guards(0), ["apply", 0], ["classify"]]
+    assert "no retry" in result.stderr
+
+
+@pytest.mark.parametrize("guard", [DELETION_GUARD, AUTOSCALER_GUARD])
+def test_a_guard_refusing_the_new_plan_stops_the_retry(tmp_path: Path, guard: str) -> None:
+    # The guards are a function; a refusal inside it must still stop the step.
+    result, calls = run_apply_step(tmp_path, [METRIC_404, APPLIED], refuse=f"{guard}@1")
+    assert result.returncode != 0
+    assert ["apply", 1] not in calls
+    assert calls[-1] == ["guard", guard, 1]
+
+
+@pytest.mark.parametrize("guard", [DELETION_GUARD, AUTOSCALER_GUARD])
+def test_a_guard_refusing_the_first_plan_stops_before_any_apply(tmp_path: Path, guard: str) -> None:
+    result, calls = run_apply_step(tmp_path, [APPLIED], refuse=f"{guard}@0")
+    assert result.returncode != 0
+    assert not any(call[0] == "apply" for call in calls)
+    assert calls[-1] == ["guard", guard, 0]

@@ -210,11 +210,28 @@ def test_the_file_declares_these_two_and_names_no_address() -> None:
     assert not re.search(r"\b\d{1,3}(?:\.\d{1,3}){3}\b", TERRAFORM.read_text(encoding="utf-8"))
 
 
+def quoted_tool_commands(text: str) -> list[str]:
+    """The backticked spans that name a Python tool.
+
+    The spans are paired first, each on one line, and only then filtered: a
+    pattern that looks for a tool path between any two backticks resumes at
+    the closing backtick of a span without one, and captures the prose up to
+    the next opening backtick instead, across lines too.
+    """
+    return [span for span in re.findall(r"`([^`\n]+)`", text) if re.search(r"tools/\S*\.py\b", span)]
+
+
+def test_quoted_tool_commands_pairs_the_backticks() -> None:
+    text = "Read `mode` first; tools/prose.py is no command.\nThen `python3 tools/x.py --apply`, and `ok`."
+    assert quoted_tool_commands(text) == ["python3 tools/x.py --apply"]
+    assert quoted_tool_commands("`a`\ntools/prose.py\n`b`") == []
+
+
 def test_every_quoted_tool_command_runs_through_python3() -> None:
     # The quill-cloud-proxy tools are not executable (mode 0644) and every
     # caller there runs them with python3, so a command pasted from the page
     # must say so or it fails with "Permission denied".
-    commands = re.findall(r"`([^`]*tools/[^`]*\.py[^`]*)`", source())
+    commands = quoted_tool_commands(source())
     assert commands
     for command in commands:
         assert command.startswith("python3 tools/"), command
