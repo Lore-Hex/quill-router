@@ -16,8 +16,9 @@ Contract being locked:
   each call mints another live key
 - Everyone else: at most $5 per rolling 24 hours in total through their
   chat keys in the workspace, however often they reissue; one live chat
-  key at a time; keys expire after 24 hours and carry python_admission_only
-  (not budget_strict), so Python holds every request on one in its counters
+  key at a time; keys expire after 24 hours
+- Every chat key carries python_admission_only (not budget_strict), so
+  Python holds every request on one in its counters
 - Sets tr_chat_key cookie (HttpOnly=false, path=/chat, max-age=24h)
 - Returns raw key in response body
 """
@@ -37,6 +38,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.fakes.production_storage import PRODUCTION_SPANNER_STORAGE
+from trusted_router import storage_key_patch
 from trusted_router.auth import is_api_key_expired
 from trusted_router.config import Settings
 from trusted_router.domains import configured_control_domains
@@ -407,6 +409,13 @@ def no_issuance_cap(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(chat_key_module, "CHAT_BROWSER_KEY_ISSUES_PER_DAY", 1_000)
 
 
+def _travel(monkeypatch: pytest.MonkeyPatch, moment: dt.datetime) -> None:
+    """Issue at ``moment``, with the store stamping its key updates (a freeze
+    among them) at that moment too."""
+    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: moment)
+    monkeypatch.setattr(storage_key_patch, "iso_now", lambda: moment.isoformat().replace("+00:00", "Z"))
+
+
 def test_member_churn_cannot_spend_more_than_5_dollars_in_24_hours(no_issuance_cap: None) -> None:
     """Mint, spend close to $5, mint again and again: the member's total
     through all their chat keys stays at $5, superseded keys are refused,
@@ -445,9 +454,12 @@ def test_member_churn_cannot_spend_more_than_5_dollars_in_24_hours(no_issuance_c
 
     assert spent == ALLOWANCE
     assert statuses == [429] * 12
-    # A refusal creates no key and leaves the member's current key alone.
+    # A refusal creates no key. It freezes the member's current key, spent
+    # to its limit, so no refund of a hold could reopen it.
     assert len(_chat_keys(workspace_id)) == len(issued) == 2
-    assert [k.hash for k in _live_chat_keys(workspace_id, member_id)] == [issued[-1]]
+    current = STORE.get_key_by_hash(issued[-1])
+    assert current.disabled is True and current.limit_microdollars == 100_000
+    assert _live_chat_keys(workspace_id, member_id) == []
     refused = member.post(ISSUE_PATH)
     assert refused.status_code == 429
     assert "$5 chat allowance for the last 24 hours" in refused.json()["error"]["message"]
@@ -854,17 +866,13 @@ def test_the_inventory_sees_each_way_a_store_reaches_a_membership_row(source: st
 
 
 def test_the_store_methods_that_write_membership_rows_are_the_known_ones() -> None:
-    """An owner's or admin's chat keys carry no python_admission_only, so
-    under soft caps the edge may answer requests on them and write nothing
-    to their rows until they settle. Were the user made a member, the
-    member's first reissue would read none of those still in flight. The
-    stores enforce that no add makes a manager a member: add_members keeps
-    an owner's or admin's row as it is, even against a concurrent add
-    (tests/conformance/test_key_management.py, on every backend), and
-    remove_members freezes the removed user's chat keys, so a user added
-    back as a member has none live. Every store function that touches a
-    membership row is listed in MEMBERSHIP_ROW_ACCESS; a new one must keep
-    those rules (or freeze the user's chat keys first) and then join it."""
+    """API key auth reads no membership, so a store function that removes a
+    user from a workspace must freeze their chat keys, as remove_members
+    does, and add_members keeps an owner's or admin's row as it is, even
+    against a concurrent add (tests/conformance/test_key_management.py, on
+    every backend). Every store function that touches a membership row is
+    listed in MEMBERSHIP_ROW_ACCESS; a new one must keep those rules and
+    then join it."""
     # A binding of the kind spells it, so only modules that do are parsed.
     bound = set().union(*(
         _kind_bindings(ast.parse(source))
@@ -876,10 +884,11 @@ def test_the_store_methods_that_write_membership_rows_are_the_known_ones() -> No
     assert found == set(MEMBERSHIP_ROW_ACCESS)
 
 
-def test_adding_an_owner_or_admin_as_a_member_keeps_their_keys_unmarked(no_issuance_cap: None) -> None:
+def test_adding_an_owner_or_admin_as_a_member_keeps_their_role(no_issuance_cap: None) -> None:
     """Through the chat page: adding the owner and an admin as members
-    changes neither role, so each still gets an owner's or admin's key,
-    with neither field, and a member added beside them gets a member's."""
+    changes neither role, so each still gets an owner's or admin's key, and
+    a member added beside them gets a member's. Every one carries
+    python_admission_only and is not budget_strict."""
     owner, owner_id, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-admin@example.com", role="admin")
     owner_email = STORE.get_user(owner_id).email
@@ -891,24 +900,23 @@ def test_adding_an_owner_or_admin_as_a_member_keeps_their_keys_unmarked(no_issua
         body = client.post(ISSUE_PATH).json()["data"]
         assert body["limit_microdollars"] == CHAT_BROWSER_KEY_LIMIT_MICRODOLLARS
         key = STORE.get_key_by_hash(body["key_hash"])
-        assert key.python_admission_only is False and key.budget_strict is False
+        assert key.python_admission_only is True and key.budget_strict is False
     newcomer, _ = _member_client(owner, workspace_id, "chat-new@example.com")
     key = STORE.get_key_by_hash(newcomer.post(ISSUE_PATH).json()["data"]["key_hash"])
-    assert key.python_admission_only is True
+    assert key.python_admission_only is True and key.budget_strict is False
 
 
 
 def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client: TestClient) -> None:
     """API key auth reads no membership, so before remove_members froze them
-    a removed admin's chat key was still admitted, and the user added back as
-    a member kept an unmarked key the edge may answer. remove_members freezes
+    a removed admin's chat key was still admitted. remove_members freezes
     the user's indexed chat keys, and the gateway refuses the old key. What
     the user gets when added back as a member is the next test's."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-removed@example.com", role="admin")
     key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
     key = STORE.get_key_by_hash(key_hash)
-    assert key.python_admission_only is False and key.disabled is False
+    assert key.python_admission_only is True and key.disabled is False
     STORE.remove_members(workspace_id, [admin_id])
     refused = client.post("/v1/internal/gateway/authorize", json={
         "api_key_hash": key_hash, "model": OVERRUN_MODEL, "estimated_input_tokens": 100,
@@ -920,24 +928,26 @@ def test_removing_an_admin_freezes_their_chat_keys(no_issuance_cap: None, client
     assert _live_chat_keys(workspace_id, admin_id) == []
 
 
-def test_an_admin_removed_and_added_back_gets_nothing_their_edge_requests_may_spend(
+def test_an_admin_removed_and_added_back_has_every_request_counted_however_late_it_settles(
     monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
 ) -> None:
-    """Admit, remove, add back, issue, settle. Under the soft caps the edge
-    may answer requests on an admin's chat key and write nothing to its rows
-    until they settle, so the removal freezes the key at what it shows, here
-    nothing. Were the user, added back as a member, given the whole
-    allowance, those requests would settle on top of it. An owner's or
-    admin's chat key counts as the whole allowance while it may have spent
-    in the last 24 hours, so the member gets no key until then (and the
-    refusal writes nothing to the frozen key), and a day on gets the whole
-    allowance on a key that carries python_admission_only."""
+    """Admit, remove, add back, issue, issue a day on, then settle. An
+    admin's chat key carries python_admission_only, so the edge reads no cap
+    on it and each request is Python's hold in its counters: the removal
+    freezes the key at what it holds, and the member's first key gets the
+    rest of the allowance. The settlement is parked past the window and
+    lands after the issuance a day on, which no longer counts the old key
+    (frozen before that window began): it turns the holds the first count
+    saw into use on the old key, so what was admitted in the first window is
+    still the allowance. Were the edge to answer the key, the removal would
+    freeze it at nothing, the member's first key would get the whole
+    allowance, and the requests would settle on top of it."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-readded@example.com", role="admin")
     admin_key = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
     edge_answers = _edge_reads_a_cap(admin_key)
     in_flight = [DOLLAR, DOLLAR, DOLLAR]
-    # The edge holds nothing on the key; Python's authorize would hold each
+    # The edge would hold nothing on the key; Python's authorize holds each
     # request's estimate against its limit.
     held = [
         0 if edge_answers else STORE.reserve_key_limit(admin_key, amount, usage_type="Credits").reserved_microdollars
@@ -945,36 +955,30 @@ def test_an_admin_removed_and_added_back_gets_nothing_their_edge_requests_may_sp
     ]
     STORE.remove_members(workspace_id, [admin_id])
     member, _ = _member_client(owner, workspace_id, "chat-readded@example.com")
-    update_key = InMemoryStore.update_key
-    written: list[str] = []
+    first = member.post(ISSUE_PATH)
+    assert first.status_code == 200, first.text
+    first_key = first.json()["data"]
+    first_window = sum(in_flight) + _spend_everything([first_key["key_hash"]])
 
-    def record(self: InMemoryStore, key_hash: str, patch: dict[str, Any]) -> Any:
-        written.append(key_hash)
-        return update_key(self, key_hash, patch)
-
-    monkeypatch.setattr(InMemoryStore, "update_key", record)
-    issued = member.post(ISSUE_PATH)
-    # The requests settle on the frozen key at their estimates: a leased
-    # settle books the charge and releases no key hold.
+    real_now = dt.datetime.now(dt.UTC)
+    _travel(monkeypatch, real_now + dt.timedelta(hours=25))
+    later = member.post(ISSUE_PATH)
+    assert later.status_code == 200, later.text
+    # The parked settlement, each request at its estimate, after that issuance.
     for hold, amount in zip(held, in_flight, strict=True):
         STORE.settle_key_limit(admin_key, hold, amount, usage_type="Credits")
         STORE.api_keys.add_usage(admin_key, amount, is_byok=False)
-    new_keys = [issued.json()["data"]["key_hash"]] if issued.status_code == 200 else []
-    spent = sum(in_flight) + _spend_everything(new_keys)
 
-    assert spent <= ALLOWANCE, {"spent": spent, "issued": issued.status_code, "edge_reads_a_cap": edge_answers}
-    assert edge_answers and issued.status_code == 429
-    assert admin_key not in written
-    real_now = dt.datetime.now(dt.UTC)
-    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=23))
-    assert member.post(ISSUE_PATH).status_code == 429
-    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=25))
-    later = member.post(ISSUE_PATH)
-    assert later.status_code == 200, later.text
-    assert later.json()["data"]["limit_microdollars"] == ALLOWANCE
-    key = STORE.get_key_by_hash(later.json()["data"]["key_hash"])
-    assert key.python_admission_only is True
-    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [key.hash]
+    assert first_window == ALLOWANCE, {"first_window": first_window, "edge_reads_a_cap": edge_answers}
+    assert not edge_answers and held == in_flight
+    assert first_key["limit_microdollars"] == ALLOWANCE - sum(in_flight)
+    # A day on, the member's first key, live into the window, counts at its
+    # spend; the admin's key, frozen before the window began, does not,
+    # though its holds had not settled.
+    assert later.json()["data"]["limit_microdollars"] == ALLOWANCE - first_key["limit_microdollars"]
+    [old] = [s for s in STORE.list_api_keys_with_usage(workspace_id) if s.api_key.hash == admin_key]
+    assert old.usage_microdollars == sum(in_flight) and old.reserved_microdollars == 0
+    assert old.api_key.disabled is True and old.api_key.limit_microdollars == sum(in_flight)
 
 
 def _chat_key_at(*, python_admission_only: bool = False, life: dt.timedelta | None = None,
@@ -997,41 +1001,21 @@ def _chat_key_at(*, python_admission_only: bool = False, life: dt.timedelta | No
     )
 
 
-@pytest.mark.parametrize(("snapshot", "edge_may_answer"), [
-    (_chat_key_at(life=dt.timedelta(days=30)), True),
-    (_chat_key_at(life=2 * CHAT_BROWSER_MEMBER_KEY_TTL + dt.timedelta(seconds=1)), True),
-    (_chat_key_at(life=2 * CHAT_BROWSER_MEMBER_KEY_TTL), False),
-    (_chat_key_at(life=CHAT_BROWSER_MEMBER_KEY_TTL + dt.timedelta(seconds=1)), False),
-    (_chat_key_at(python_admission_only=True, life=dt.timedelta(days=30)), False),
-    (_chat_key_at(), True),
-    (_chat_key_at(created_at="not a time", life=dt.timedelta(hours=23)), True),
-])
-def test_an_owners_or_admins_chat_key_is_one_the_edge_may_answer(
-    snapshot: ApiKeyUsageSnapshot, edge_may_answer: bool,
-) -> None:
-    """No python_admission_only and a life over twice a member key's: an
-    owner's or admin's 30-day key. A member's key from before the field
-    lives 24 hours (a second more as stored); a key whose times do not
-    parse counts as a manager's."""
-    assert chat_key_module._edge_may_answer(snapshot.api_key) is edge_may_answer
-
-
-def test_both_counts_take_an_owners_or_admins_key_as_the_whole_allowance() -> None:
-    """The first count and the recount (which counts an expired key at its
-    spend) take a key the edge may answer at the whole allowance while it
-    may have spent in the window, expired or not; a member's key at its
-    spend."""
+@pytest.mark.parametrize("marked", [True, False])
+def test_both_counts_take_an_owners_or_admins_key_at_its_spend(marked: bool) -> None:
+    """Python holds every request on an owner's or admin's chat key too (on
+    one from before the field while the soft caps are off enforce), so the
+    first count and the recount (which counts an expired key at its spend)
+    take a 30-day key at what it shows, like a member's."""
     now = dt.datetime.now(dt.UTC)
     window_start = now - CHAT_BROWSER_MEMBER_WINDOW
     expired = (now - dt.timedelta(hours=1)).isoformat()
     created = (now - dt.timedelta(days=29)).isoformat()
-    manager = _chat_key_at(created_at=created, expires_at=expired)
+    manager = _chat_key_at(python_admission_only=marked, created_at=created, expires_at=expired)
     member = _chat_key_at(created_at=(now - dt.timedelta(hours=25)).isoformat(), expires_at=expired)
-    assert chat_key_module._spent_since([manager], window_start) == ALLOWANCE
-    assert chat_key_module._spent_since([member], window_start) == DOLLAR
-    assert chat_key_module._committed_since([manager], window_start, now) == ALLOWANCE
-    assert chat_key_module._committed_since([member], window_start, now) == DOLLAR
-    assert chat_key_module._spent_since([manager, member], window_start) == ALLOWANCE + DOLLAR
+    assert chat_key_module._spent_since([manager], window_start) == DOLLAR
+    assert chat_key_module._committed_since([manager], window_start, now) == DOLLAR
+    assert chat_key_module._spent_since([manager, member], window_start) == 2 * DOLLAR
 
 
 def test_the_counts_add_every_key_that_may_have_spent_in_the_window() -> None:
@@ -1072,22 +1056,26 @@ def test_a_refusal_drops_the_index_rows_of_keys_that_can_no_longer_count(
     assert _spend(second, ALLOWANCE) == ALLOWANCE
     real_now = dt.datetime.now(dt.UTC)
     # The first was disabled before this window began; the second expires
-    # within it, so its spend still counts and the allowance is used up.
-    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=23, minutes=30))
+    # within it (and the first refusal froze it then), so its spend still
+    # counts and the allowance is used up.
+    _travel(monkeypatch, real_now + dt.timedelta(hours=23, minutes=30))
     assert member.post(ISSUE_PATH).status_code == 429
     assert first in STORE.chat_browser_key_hashes(workspace_id, member_id)
-    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=24, minutes=30))
+    _travel(monkeypatch, real_now + dt.timedelta(hours=24, minutes=30))
     assert member.post(ISSUE_PATH).status_code == 429
     assert sorted(STORE.chat_browser_key_hashes(workspace_id, member_id)) == [second]
 
 
-def test_a_member_key_from_before_the_field_counts_at_its_spend(no_issuance_cap: None) -> None:
-    """A member's key issued before member keys carried python_admission_only
-    has no field either, but lives 24 hours: it counts at what it has spent,
-    as before, and the reissue freezes it."""
+@pytest.mark.parametrize("life", [CHAT_BROWSER_MEMBER_KEY_TTL, dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS)])
+def test_a_chat_key_from_before_the_field_counts_at_its_spend(life: dt.timedelta, no_issuance_cap: None) -> None:
+    """A chat key issued before every chat key carried python_admission_only
+    (a member's lives 24 hours, an owner's or admin's 30 days) has no field.
+    While the soft caps are off enforce the edge answers no capped key, so
+    Python holds every request on it too: it counts at what it has spent,
+    and the reissue freezes it."""
     owner, _, workspace_id = _console_client()
     member, member_id = _member_client(owner, workspace_id)
-    expires_at = (dt.datetime.now(dt.UTC) + CHAT_BROWSER_MEMBER_KEY_TTL).isoformat().replace("+00:00", "Z")
+    expires_at = (dt.datetime.now(dt.UTC) + life).isoformat().replace("+00:00", "Z")
     _, old = STORE.create_api_key(
         workspace_id=workspace_id, name="chat-browser-old", creator_user_id=member_id,
         limit_microdollars=ALLOWANCE, expires_at=expires_at, include_byok_in_limit=True,
@@ -1301,7 +1289,8 @@ def test_member_allowance_returns_once_spend_leaves_the_window(
     monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
 ) -> None:
     """Superseded keys stop counting 24 hours after they were disabled; the
-    last key stops counting 24 hours after it expired."""
+    last key counts while it may have spent in the window, until 24 hours
+    after a refusal froze it or it expired."""
     owner, _, workspace_id = _console_client()
     member, member_id = _member_client(owner, workspace_id)
     first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
@@ -1309,16 +1298,16 @@ def test_member_allowance_returns_once_spend_leaves_the_window(
     second = member.post(ISSUE_PATH).json()["data"]
     assert second["limit_microdollars"] == 2 * DOLLAR
     assert _spend(second["key_hash"], 2 * DOLLAR) == 2 * DOLLAR
-    assert member.post(ISSUE_PATH).status_code == 429
 
     real_now = dt.datetime.now(dt.UTC)
 
     def later(hours: float) -> None:
-        monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=hours))
+        _travel(monkeypatch, real_now + dt.timedelta(hours=hours))
 
-    # 23 hours on, everything still counts.
+    # 23 hours on, everything still counts; the refusal freezes the second.
     later(23)
     assert member.post(ISSUE_PATH).status_code == 429
+    assert STORE.get_key_by_hash(second["key_hash"]).disabled is True
     # 25 hours on, the first key (disabled a day ago) no longer counts; the
     # second may have spent within the window, so its $2 still does.
     later(25)
@@ -1374,10 +1363,11 @@ def test_owners_and_admins_keep_independent_5_dollar_keys(role: str, no_issuance
         expires_at = dt.datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00"))
         assert expires_at - dt.datetime.now(dt.UTC) > dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS - 1)
         hashes.append(body["key_hash"])
-        # Neither field: they can create ordinary keys, so the limit bounds a
-        # leaked key, and soft caps may let requests in flight pass it briefly.
+        # Not strict: they can create ordinary keys, so the limit bounds a
+        # leaked key. Python admits every request on it, as on a member's.
         key = STORE.get_key_by_hash(body["key_hash"])
-        assert key.python_admission_only is False and key.budget_strict is False
+        assert key.python_admission_only is True and key.budget_strict is False
+        assert not _edge_reads_a_cap(key.hash)
         assert _spend(body["key_hash"], 4 * DOLLAR) == 4 * DOLLAR
     assert sorted(k.hash for k in _live_chat_keys(workspace_id, user_id)) == sorted(hashes)
 
@@ -1708,16 +1698,12 @@ def test_reserves_racing_a_supersede_cannot_take_the_member_past_5_dollars(
     assert total == ALLOWANCE
 
 
-def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(
-    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
-) -> None:
+def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(no_issuance_cap: None) -> None:
     """An admin's chat keys are indexed too; demoted to member, their live
-    $5 keys each count as the whole allowance (the edge may have answered
-    requests on them that their counters do not show yet), so the next
-    issuance is refused, and the refusal freezes them. A day later they no
-    longer count. No store method demotes a manager (add_members keeps the
-    row, as the first assertion shows), so the demotion here is a direct row
-    write, as a data change would be."""
+    $5 keys are counted at what they show and frozen at the next issuance.
+    No store method demotes a manager (add_members keeps the row, as the
+    first assertion shows), so the demotion here is a direct row write, as a
+    data change would be."""
     owner, _, workspace_id = _console_client()
     admin, admin_id = _member_client(owner, workspace_id, "chat-demoted@example.com", role="admin")
     first = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
@@ -1726,21 +1712,138 @@ def test_owner_era_chat_keys_count_after_the_owner_becomes_a_member(
     assert _spend(second, DOLLAR) == DOLLAR
     [kept] = STORE.add_members(workspace_id, ["chat-demoted@example.com"], role="member")
     assert kept.role == "admin" and STORE.user_can_manage(admin_id, workspace_id)
-    STORE.members[(workspace_id, admin_id)] = Member(workspace_id=workspace_id, user_id=admin_id, role="member")
-    assert not STORE.user_can_manage(admin_id, workspace_id)
+    _demote(workspace_id, admin_id)
 
     as_member = admin.post(ISSUE_PATH)
-    assert as_member.status_code == 429, as_member.text
+    assert as_member.status_code == 200, as_member.text
+    assert as_member.json()["data"]["limit_microdollars"] == 2 * DOLLAR
     for key_hash, spent in ((first, 2 * DOLLAR), (second, DOLLAR)):
         frozen = STORE.get_key_by_hash(key_hash)
         assert frozen.disabled is True and frozen.limit_microdollars == spent
-    assert _live_chat_keys(workspace_id, admin_id) == []
+    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [as_member.json()["data"]["key_hash"]]
+
+
+def _demote(workspace_id: str, user_id: str) -> None:
+    """No store method demotes a manager, so a test demotes one by writing
+    the row directly, as a data change would."""
+    STORE.members[(workspace_id, user_id)] = Member(workspace_id=workspace_id, user_id=user_id, role="member")
+    assert not STORE.user_can_manage(user_id, workspace_id)
+
+
+def _authorize(client: TestClient, key_hash: str, tag: str) -> Any:
+    return client.post("/v1/internal/gateway/authorize", json={
+        "api_key_hash": key_hash, "model": OVERRUN_MODEL, "estimated_input_tokens": 100,
+        "max_tokens": 16, "idempotency_key": f"chat-{tag}",
+    })
+
+
+def test_a_refusal_freezes_a_key_whose_whole_limit_is_held(no_issuance_cap: None, client: TestClient) -> None:
+    """Full reservation, demotion, refused issuance, refund, authorization.
+    The admin's key holds its whole limit, so it takes no hold now, but the
+    refund gives it headroom back. The refusal freezes it (disabled, its
+    limit cut to what it held), so the authorization after the refund is
+    refused."""
+    owner, _, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-full@example.com", role="admin")
+    key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
+    authorized = _authorize(client, key_hash, "full-first")
+    assert authorized.status_code == 200, authorized.text
+    estimate = authorized.json()["data"]["estimated_cost_microdollars"]
+    rest = STORE.reserve_key_limit(key_hash, ALLOWANCE - estimate, usage_type="Credits").reserved_microdollars
+    assert 0 < estimate and rest == ALLOWANCE - estimate  # the whole limit is held
+    _demote(workspace_id, admin_id)
+
+    refused = admin.post(ISSUE_PATH)
+    assert refused.status_code == 429, refused.text
+    frozen = STORE.get_key_by_hash(key_hash)
+    assert frozen.disabled is True and frozen.limit_microdollars == ALLOWANCE
+    refund = client.post(
+        "/v1/internal/gateway/refund", json={"authorization_id": authorized.json()["data"]["authorization_id"]},
+    )
+    assert refund.status_code == 200, refund.text
+    [after] = [s for s in STORE.list_api_keys_with_usage(workspace_id) if s.api_key.hash == key_hash]
+    assert after.reserved_microdollars == ALLOWANCE - estimate
+    again = _authorize(client, key_hash, "full-again")
+    assert again.status_code == 401, again.text
+
+
+def test_a_spent_out_key_stops_counting_a_day_after_the_refusal(
+    monkeypatch: pytest.MonkeyPatch, no_issuance_cap: None,
+) -> None:
+    """An admin's 30-day key used to its whole limit, then demoted. The
+    member's issuance is refused and freezes the key, so it stops counting
+    24 hours later, not 24 hours after it expires 30 days on. A refusal in
+    between leaves the frozen key as it is."""
+    owner, _, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-spent@example.com", role="admin")
+    key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
+    assert _spend(key_hash, ALLOWANCE) == ALLOWANCE
+    _demote(workspace_id, admin_id)
+
+    assert admin.post(ISSUE_PATH).status_code == 429
+    frozen = STORE.get_key_by_hash(key_hash)
+    assert frozen.disabled is True and frozen.limit_microdollars == ALLOWANCE
     real_now = dt.datetime.now(dt.UTC)
-    monkeypatch.setattr(chat_key_module, "_utcnow", lambda: real_now + dt.timedelta(hours=25))
+    _travel(monkeypatch, real_now + dt.timedelta(hours=23))
+    assert admin.post(ISSUE_PATH).status_code == 429
+    assert STORE.get_key_by_hash(key_hash).updated_at == frozen.updated_at
+    _travel(monkeypatch, real_now + dt.timedelta(hours=25))
     fresh = admin.post(ISSUE_PATH)
     assert fresh.status_code == 200, fresh.text
     assert fresh.json()["data"]["limit_microdollars"] == ALLOWANCE
-    assert [k.hash for k in _live_chat_keys(workspace_id, admin_id)] == [fresh.json()["data"]["key_hash"]]
+
+
+def test_a_reissue_freezes_a_key_at_its_limit_that_a_refund_would_reopen(
+    no_issuance_cap: None, client: TestClient,
+) -> None:
+    """A member's key whose whole limit is held takes no hold now, but a
+    refund gives it headroom back. The reissue freezes it like any other,
+    so after the refund it is refused and the member has one live key."""
+    owner, _, workspace_id = _console_client()
+    member, member_id = _member_client(owner, workspace_id)
+    first = member.post(ISSUE_PATH).json()["data"]["key_hash"]
+    first_hold = STORE.reserve_key_limit(first, 3 * DOLLAR, usage_type="Credits").reserved_microdollars
+    second = member.post(ISSUE_PATH).json()["data"]
+    assert second["limit_microdollars"] == 2 * DOLLAR
+    authorized = _authorize(client, second["key_hash"], "at-limit-first")
+    assert authorized.status_code == 200, authorized.text
+    estimate = authorized.json()["data"]["estimated_cost_microdollars"]
+    rest = STORE.reserve_key_limit(second["key_hash"], 2 * DOLLAR - estimate, usage_type="Credits")
+    assert rest.reserved_microdollars == 2 * DOLLAR - estimate  # the whole limit is held
+    # The first key's request is refunded: it now shows nothing.
+    STORE.settle_key_limit(first, first_hold, 0, usage_type="Credits")
+
+    third = member.post(ISSUE_PATH)
+    assert third.status_code == 200, third.text
+    assert third.json()["data"]["limit_microdollars"] == 3 * DOLLAR
+    refund = client.post(
+        "/v1/internal/gateway/refund", json={"authorization_id": authorized.json()["data"]["authorization_id"]},
+    )
+    assert refund.status_code == 200, refund.text
+    assert _authorize(client, second["key_hash"], "at-limit-again").status_code == 401
+    assert [k.hash for k in _live_chat_keys(workspace_id, member_id)] == [third.json()["data"]["key_hash"]]
+
+
+def test_a_reissue_leaves_a_key_disabled_before_the_window_as_it_is(no_issuance_cap: None) -> None:
+    """An owner disabled the admin's key in the console more than a day
+    before the admin became a member, so it no longer counts. The member's
+    issuance leaves it as it is: a freeze would stamp its updated_at, bring
+    its spend back into the recount, and refuse the member for a day."""
+    owner, _, workspace_id = _console_client()
+    admin, admin_id = _member_client(owner, workspace_id, "chat-old-disable@example.com", role="admin")
+    key_hash = admin.post(ISSUE_PATH).json()["data"]["key_hash"]
+    assert _spend(key_hash, 3 * DOLLAR) == 3 * DOLLAR
+    STORE.update_key(key_hash, {"disabled": True})  # disable only, limit still $5
+    # Disabled a day ago: the stored record as it would then read.
+    a_day_ago = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=25)).isoformat()
+    STORE.api_keys.keys[key_hash].updated_at = a_day_ago
+    _demote(workspace_id, admin_id)
+
+    issued = admin.post(ISSUE_PATH)
+    assert issued.status_code == 200, issued.text
+    assert issued.json()["data"]["limit_microdollars"] == ALLOWANCE
+    kept = STORE.get_key_by_hash(key_hash)
+    assert kept.disabled is True and kept.limit_microdollars == ALLOWANCE and kept.updated_at == a_day_ago
 
 
 def test_reissue_freezes_a_chat_key_disabled_some_other_way(no_issuance_cap: None) -> None:

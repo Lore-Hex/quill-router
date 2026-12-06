@@ -371,11 +371,9 @@ def document_pause_causes(
 
 
 # The roles that manage a workspace. A store's add_members never rewrites
-# one: an owner's or admin's chat keys are issued without
-# python_admission_only, so the fast path edge may answer requests on them,
-# and a member's reissue would not count those in flight
-# (routes/internal/chat_browser_key.py). Ownership moves only through
-# transfer_workspace_ownership, which leaves both users managers.
+# one, so adding a user by email never demotes an owner or admin. Ownership
+# moves only through transfer_workspace_ownership, which leaves both users
+# managers.
 MANAGER_ROLES = frozenset({"owner", "admin"})
 
 
@@ -435,8 +433,8 @@ class ApiKey:
     # as key_limit, with a cap or without) and Python's pilot keeps the key
     # off a lease (fastpath_frontdoor.pilot_key_capped), so each request's
     # estimate is in the key's rows (`reserved`) from the moment it is
-    # admitted. Set on the chat page's member keys, whose allowance a
-    # reissue counts from those rows (routes/internal/chat_browser_key.py).
+    # admitted. Set on every chat page key, from whose rows a member's
+    # reissue counts their allowance (routes/internal/chat_browser_key.py).
     python_admission_only: bool = False
     budget_alerted: dict[str, str] = field(default_factory=dict)
     include_byok_in_limit: bool = True

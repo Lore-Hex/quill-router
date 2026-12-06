@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import datetime as dt
+
 import pytest
 
 from trusted_router.storage_key_patch import KEY_LIMIT_FIELDS, StrictKeyFirstLimit
@@ -201,13 +203,11 @@ def test_python_admission_only_round_trips(store, unique, user_id, workspace_id)
 
 
 def test_add_members_never_rewrites_an_owner_or_admin(store, unique, user_id, workspace_id):
-    """An owner's or admin's chat keys carry no python_admission_only, so a
-    member's reissue would not count their requests the fast path edge
-    answers. So no add makes a manager a member: add_members keeps an
-    owner's or admin's row as it is, whatever role it is asked for, and
-    returns it as stored. A new user, or an existing member, is written as
-    asked. Ownership moves only through transfer_workspace_ownership, which
-    leaves both users managers."""
+    """Adding a user by email never demotes an owner or admin: add_members
+    keeps an owner's or admin's row as it is, whatever role it is asked for,
+    and returns it as stored. A new user, or an existing member, is written
+    as asked. Ownership moves only through transfer_workspace_ownership,
+    which leaves both users managers."""
     owner_email = store.get_user(user_id).email
     admin_email, member_email, new_email = (f"{who}-{unique}@example.com" for who in ("admin", "member", "new"))
     [admin] = store.add_members(workspace_id, [admin_email], role="admin")
@@ -290,25 +290,27 @@ def test_add_members_keeps_a_manager_another_add_wrote_after_its_read(
 
 def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_id, workspace_id, monkeypatch):
     """API key auth reads no membership, so a removed user's chat keys would
-    stay usable, and an admin's (which carry no python_admission_only) would
-    stay live were the user added back as a member. remove_members freezes
-    every indexed chat key of the user's in the workspace that can still take
-    a hold: disabled, and its limit cut to what it has used and holds. That
-    includes an enabled key already at its limit; a key already frozen is not
-    written again, and other users' keys are untouched."""
+    stay usable. remove_members freezes every indexed chat key of the user's
+    in the workspace that has not expired and is not frozen already:
+    disabled, and its limit cut to what it has used and holds. That includes
+    an enabled key already at its limit, which a refund would reopen; a key
+    already frozen, or expired, is not written, and other users' keys are
+    untouched."""
     admin_email = f"removed-{unique}@example.com"
     [admin] = store.add_members(workspace_id, [admin_email], role="admin")
     keys = {}
     makers = (
         ("admin", admin.user_id), ("at its limit", admin.user_id), ("already frozen", admin.user_id),
-        ("owner", user_id),
+        ("expired", admin.user_id), ("owner", user_id),
     )
+    an_hour_ago = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     for who, creator in makers:
+        expires_at = an_hour_ago if who == "expired" else None
         _raw, key = store.create_api_key(
             workspace_id=workspace_id, name=f"chat-browser-{who}", creator_user_id=creator,
-            limit_microdollars=5_000_000,
+            limit_microdollars=5_000_000, expires_at=expires_at,
         )
-        store.record_chat_browser_key(workspace_id, creator, key.hash)
+        store.record_chat_browser_key(workspace_id, creator, key.hash, expires_at=expires_at)
         keys[who] = key
     earlier = store.update_key(keys["already frozen"].hash, {"disabled": True, "limit_microdollars_at_most": 0})
     store.update_key(keys["at its limit"].hash, {"limit_microdollars_at_most": 0})
@@ -333,6 +335,8 @@ def test_remove_members_freezes_the_removed_users_chat_keys(store, unique, user_
         assert frozen is not None and frozen.disabled and frozen.limit_microdollars == 0
     untouched = store.get_key_by_hash(keys["already frozen"].hash)
     assert untouched is not None and earlier is not None and untouched.updated_at == earlier.updated_at
+    expired = store.get_key_by_hash(keys["expired"].hash)
+    assert expired is not None and not expired.disabled and expired.limit_microdollars == 5_000_000
     kept = store.get_key_by_hash(keys["owner"].hash)
     assert kept is not None and not kept.disabled and kept.limit_microdollars == 5_000_000
     [back] = store.add_members(workspace_id, [admin_email])

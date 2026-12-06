@@ -148,17 +148,29 @@ def chat_browser_key_freeze(snapshot: ApiKeyUsageSnapshot) -> dict[str, Any]:
     return {"disabled": True, "limit_microdollars_at_most": chat_browser_key_consumed(snapshot)}
 
 
+def chat_browser_key_frozen(snapshot: ApiKeyUsageSnapshot) -> bool:
+    """Disabled and with no headroom under its lifetime limit. Either alone
+    is not enough: a key only disabled (an owner's console disable, a
+    metadata write) can still take a hold from a request that read it
+    before, and a key only at its limit gets headroom back when one of its
+    holds is refunded or settles below its estimate."""
+    key = snapshot.api_key
+    return (
+        key.disabled
+        and key.limit_microdollars is not None
+        and key.limit_microdollars <= chat_browser_key_consumed(snapshot)
+    )
+
+
 def freeze_chat_browser_keys(store: Any, workspace_id: str, user_id: str) -> None:
-    """Freeze every indexed chat key of the user's in the workspace that can
-    still take a hold. API key auth reads no membership, so a removed user's
-    keys would otherwise stay usable, and an owner's or admin's (which do not
-    carry python_admission_only) would stay live were the user added back as
-    a member."""
+    """Freeze every indexed chat key of the user's in the workspace that has
+    not expired and is not frozen already. API key auth reads no membership,
+    so a removed user's keys would otherwise stay usable."""
+    now = utcnow().isoformat()
     for snapshot in store.list_chat_browser_keys(workspace_id, user_id):
-        key = snapshot.api_key
-        consumed = chat_browser_key_consumed(snapshot)
-        if not key.disabled or key.limit_microdollars is None or key.limit_microdollars > consumed:
-            store.update_key(key.hash, chat_browser_key_freeze(snapshot))
+        expired = chat_browser_key_index_expired({"expires_at": snapshot.api_key.expires_at}, now)
+        if not expired and not chat_browser_key_frozen(snapshot):
+            store.update_key(snapshot.api_key.hash, chat_browser_key_freeze(snapshot))
 
 
 def api_key_usage_from_typed(

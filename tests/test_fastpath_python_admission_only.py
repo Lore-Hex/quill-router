@@ -5,20 +5,23 @@ with a cap or without, key_shape for anything but a JSON bool) and answers no
 request on such a key under any fastpath_pilot_soft_caps mode; Python's pilot
 keeps it off a lease (fastpath_frontdoor.pilot_key_python_only). So Python's
 authorize admits every request and holds its estimate in the key's rows,
-where the chat page's member reissue counts it
-(routes/internal/chat_browser_key.py). The Go side is tested in
-fastpath/internal/gwstate/facts_test.go and fastpath/internal/edge/softcap_test.go.
+where a member's reissue on the chat page counts it. Every chat page key
+carries the field (routes/internal/chat_browser_key.py). The Go side is
+tested in fastpath/internal/gwstate/facts_test.go and
+fastpath/internal/edge/softcap_test.go.
 
 An edge release from before the field ignores it, as it ignores every field
 it does not name. Under the soft caps' off and shadow it still answers no
 capped key; under enforce it could. So enforce needs a pinned release that
-reads the field, which the last test here holds CI to.
+reads the field, and no live chat key issued before every chat key carried
+it: the last two tests here hold CI to both.
 """
 
 from __future__ import annotations
 
 import ast
 import dataclasses
+import datetime as dt
 import json
 import re
 from pathlib import Path
@@ -31,6 +34,7 @@ from tests.fakes.spanner import make_fake_store
 from tests.test_fastpath_p1 import _source_at
 from trusted_router.config import Settings
 from trusted_router.main import create_app
+from trusted_router.routes.internal.chat_browser_key import CHAT_BROWSER_KEY_TTL_DAYS
 from trusted_router.services import fastpath_frontdoor as fd
 from trusted_router.storage import InMemoryStore, configure_store
 from trusted_router.storage_codec import json_body
@@ -62,6 +66,18 @@ RELEASE_BEFORE_THE_FIELD = "98a89d9e2e13aa5cbfba4b2c5487a5f58a88abfa"
 # The chat page sends up to four requests at once and a fusion panel up to
 # eight sub-calls, all on one key.
 FAN_OUT = 4 + 8
+# The last day a chat key without python_admission_only can be live. Chat
+# keys issued before every chat key carried the field have none (an owner's
+# or admin's lives CHAT_BROWSER_KEY_TTL_DAYS, a member's 24 hours), and under
+# the soft caps' enforce the edge could answer requests on them that reach
+# their counters only when they settle. Once the release that marks every
+# chat key has deployed, set this to the day it deployed plus
+# CHAT_BROWSER_KEY_TTL_DAYS; enforce can go on the day after.
+UNMARKED_CHAT_KEYS_LIVE_UNTIL: dt.date | None = None
+# The day the change that marks every chat key was written. It deploys no
+# earlier, so the last unmarked chat key lives at least until this day plus
+# CHAT_BROWSER_KEY_TTL_DAYS.
+EVERY_CHAT_KEY_MARKED_NO_EARLIER_THAN = dt.date(2026, 12, 6)
 
 
 def _key(**fields: Any) -> ApiKey:
@@ -462,7 +478,7 @@ def test_the_guards_code_view_sets_each_literal_and_comment_aside() -> None:
 def test_soft_caps_enforce_needs_a_pinned_edge_that_reads_the_field() -> None:
     """While rollout.sh sets the soft caps to enforce, the edge release
     infra/fastpath.tf pins must read python_admission_only, or the edge could
-    answer the chat page's member keys. Shown failing on the release pinned
+    answer the chat page's keys. Shown failing on the release pinned
     when the field was added, and holding on this tree's parser."""
     working = (ROOT / FACTS).read_text()
     before = _source_at(RELEASE_BEFORE_THE_FIELD, FACTS)
@@ -476,4 +492,46 @@ def test_soft_caps_enforce_needs_a_pinned_edge_that_reads_the_field() -> None:
     assert _enforce_is_safe(mode, _source_at(_pinned_release(), FACTS)), (
         "TR_FASTPATH_PILOT_SOFT_CAPS=enforce needs an edge release that reads python_admission_only "
         "pinned in infra/fastpath.tf first"
+    )
+
+
+def _unmarked_chat_keys_gone(mode: str, live_until: dt.date | None, today: dt.date) -> bool:
+    return mode != "enforce" or (live_until is not None and live_until < today)
+
+
+TODAY = dt.date(2027, 2, 1)
+
+
+@pytest.mark.parametrize(("mode", "live_until", "gone"), [
+    ("off", None, True),
+    ("shadow", None, True),
+    ("enforce", None, False),
+    ("enforce", TODAY + dt.timedelta(days=1), False),
+    ("enforce", TODAY, False),
+    ("enforce", TODAY - dt.timedelta(days=1), True),
+])
+def test_the_expiry_gate_opens_only_the_day_after_the_last_unmarked_chat_key(
+    mode: str, live_until: dt.date | None, gone: bool,
+) -> None:
+    """Off and shadow need nothing. Enforce needs the last day set, and
+    past: on that day an unmarked key can still be live."""
+    assert _unmarked_chat_keys_gone(mode, live_until, TODAY) is gone
+
+
+def test_soft_caps_enforce_waits_for_every_unmarked_chat_key_to_expire() -> None:
+    """While rollout.sh sets the soft caps to enforce, every chat key issued
+    without python_admission_only must have expired, or the edge could
+    answer requests on one that a member's count sees only once they settle.
+    Under off and shadow the edge answers no capped key, and every chat key
+    is capped, so Python holds every request on those keys too. The last
+    day can be no earlier than this change's day plus a manager key's life."""
+    earliest = EVERY_CHAT_KEY_MARKED_NO_EARLIER_THAN + dt.timedelta(days=CHAT_BROWSER_KEY_TTL_DAYS)
+    assert UNMARKED_CHAT_KEYS_LIVE_UNTIL is None or UNMARKED_CHAT_KEYS_LIVE_UNTIL >= earliest
+    mode = _rollout_soft_caps()
+    assert mode in {"off", "shadow", "enforce"}
+    assert _unmarked_chat_keys_gone(mode, UNMARKED_CHAT_KEYS_LIVE_UNTIL, dt.datetime.now(dt.UTC).date()), (
+        "TR_FASTPATH_PILOT_SOFT_CAPS=enforce waits for every chat key issued without python_admission_only "
+        "to expire: set UNMARKED_CHAT_KEYS_LIVE_UNTIL in tests/test_fastpath_python_admission_only.py to the "
+        f"day the release that marks every chat key deployed plus {CHAT_BROWSER_KEY_TTL_DAYS} days, and turn "
+        "enforce on after that day"
     )
