@@ -91,7 +91,8 @@ def test_featured_snippet_pairs_each_price_with_its_model(prices: tuple[str | No
     ],
 )
 def test_other_snippets_stay_whole_and_within_length(summary: str, expected_start: str) -> None:
-    description = _seo_comparison_description(ALPHA, BETA, {"summary": summary})
+    # Summaries comparing prices come from pairs whose table has a price row.
+    description = _seo_comparison_description(ALPHA, BETA, {"summary": summary, "shows_price": True})
     assert description.startswith(expected_start)
     assert description.endswith(".") and len(description) <= 160
 

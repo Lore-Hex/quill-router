@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import string
 from collections.abc import Callable
+from dataclasses import replace
 from itertools import product
 from pathlib import Path
 
@@ -320,6 +321,26 @@ def test_launch_offer_snippet_keeps_the_lowest_claim_whenever_it_fits() -> None:
     assert_whole(description)
 
 
+@pytest.mark.parametrize(
+    ("others_input", "others_output"),
+    [(10_000, 10_000), (10_000, 2_000_000_000), (2_000_000_000, 10_000)],
+)
+def test_launch_offer_snippet_makes_no_lowest_claim_when_another_route_costs_the_same(
+    others_input: int, others_output: int,
+) -> None:
+    # Another route matches the offer's own input or output price: a tie, not the lowest.
+    offer = replace(
+        _offer("GLM 5.3 Flash", "Fortanix", split_price=False, lowest=True),
+        others_input_microdollars=others_input, others_output_microdollars=others_output,
+    )
+    assert not offer.lowest
+    title, description = dashboard._launch_offer_title_description(offer)
+    assert "lowest" not in description and "lowest" not in title
+    assert description == dashboard._launch_offer_title_description(
+        _offer("GLM 5.3 Flash", "Fortanix", split_price=False, lowest=False)
+    )[1]
+
+
 def test_launch_offer_snippet_without_the_lowest_claim_is_padded_whole() -> None:
     _, description = dashboard._launch_offer_title_description(
         _offer("GLM 5.3 Flash", "Fortanix", split_price=False, lowest=False)
@@ -348,10 +369,12 @@ SUMMARIES = (
 
 @pytest.mark.parametrize("summary", SUMMARIES)
 def test_comparison_snippet_is_in_range_for_any_pair(summary: str) -> None:
-    for left_name, right_name, both_timed in product(NAMES, ["Y", SPACED_80], [False, True]):
+    for left_name, right_name, both_timed, shows_price in product(
+        NAMES, ["Y", SPACED_80], [False, True], [False, True],
+    ):
         left = Model(id="test/left", name=left_name, provider="test", context_length=0)
         right = Model(id="test/right", name=right_name, provider="test", context_length=0)
-        comparison = {"summary": summary, "both_timed": both_timed}
+        comparison = {"summary": summary, "both_timed": both_timed, "shows_price": shows_price}
         assert_in_range(dashboard._seo_comparison_description(left, right, comparison))
 
 
@@ -379,7 +402,7 @@ def test_comparison_snippets_read_whole_for_real_pair_shapes() -> None:
     beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
 
     def snippet(summary: str, left: Model = alpha) -> str:
-        return dashboard._seo_comparison_description(left, beta, {"summary": summary})
+        return dashboard._seo_comparison_description(left, beta, {"summary": summary, "shows_price": True})
 
     for summary in SUMMARIES[:5]:
         assert_whole(snippet(summary))
@@ -456,7 +479,8 @@ def test_comparison_snippet_keeps_parenthesized_model_names_in_every_wording(
             right_routes=right_routes, left_measured=measured[0], right_measured=measured[1],
         )
         text = dashboard._seo_comparison_description(
-            left, right, {"summary": summary, "both_timed": measured[0] is not None},
+            left, right,
+            {"summary": summary, "both_timed": measured[0] is not None, "shows_price": 0 not in (left_total, right_total)},
         )
         assert_whole(text)
         _assert_names_whole(text, left_name, right_name)
@@ -474,7 +498,9 @@ def test_comparison_snippet_wordings_drop_only_the_token_counts() -> None:
     long_s1 = Model(id="test/right", name="Decision Models s1-fast (EU) " * 3, provider="test", context_length=65_536)
 
     def snippet(claims: str, right: Model) -> str:
-        return dashboard._seo_comparison_description(kimi, right, {"summary": f"Kimi-K3.1-Pro (US) {claims}"})
+        return dashboard._seo_comparison_description(
+            kimi, right, {"summary": f"Kimi-K3.1-Pro (US) {claims}", "shows_price": True},
+        )
 
     first_claim = "Kimi-K3.1-Pro (US) has the lower price per 1M input + 1M output tokens."
     # The first claim and both names.
@@ -509,10 +535,31 @@ def test_comparison_snippet_names_both_models_whenever_they_fit() -> None:
         "and the larger context window (200,000 vs 100,000 tokens)."
     )
     assert one_sided in summaries and LOW <= len(one_sided) <= HIGH
-    for summary in summaries:
-        text = dashboard._seo_comparison_description(alpha, beta, {"summary": summary})
+    for summary, shows_price in product(summaries, [False, True]):
+        text = dashboard._seo_comparison_description(alpha, beta, {"summary": summary, "shows_price": shows_price})
         assert_whole(text)
         assert "Alpha" in text and "Beta" in text, text
+
+
+def test_comparison_snippet_names_what_its_table_compares() -> None:
+    # The price row needs a price for both models (speech, video and fetch
+    # models often have none), and the speed rows need both timed.
+    alpha = Model(id="test/alpha", name="Alpha", provider="test", context_length=200_000)
+    beta = Model(id="test/beta", name="Beta", provider="test", context_length=100_000)
+    for summary, shows_price, both_timed in product(SUMMARIES[:3], [False, True], [False, True]):
+        text = dashboard._seo_comparison_description(
+            alpha, beta, {"summary": summary, "shows_price": shows_price, "both_timed": both_timed},
+        )
+        assert_whole(text)
+        assert ("price" in text) is shows_price, text
+        assert ("speed" in text) is both_timed, text
+    unpriced = dashboard._seo_comparison_description(alpha, beta, {"summary": SUMMARIES[1]})
+    assert unpriced == (
+        "Each model is served by one provider. Compare context and privacy for Alpha and Beta on TrustedRouter. "
+        "See them side by side below."
+    )
+    timed = dashboard._seo_comparison_description(alpha, beta, {"summary": SUMMARIES[1], "both_timed": True})
+    assert "Compare speed, context, and privacy for Alpha and Beta" in timed
 
 
 # --- core pages whose snippet quotes data --------------------------------------------
@@ -626,7 +673,9 @@ PROVIDER_TAIL_FACTS: PageFacts = {
     "Each row links to its model page.": _model_table_rows_link_their_model_pages,
     "The table lists context limits too.": lambda soup: "Context" in _model_table_headers(soup),
     "Routing status is listed below.": lambda soup: any(
-        cell.get_text(strip=True) == "Routing status" for cell in soup.select(".panel table th")
+        cell.get_text(strip=True) == "Routing status"
+        and cell.find_next_sibling("td").get_text(strip=True) in {"Active", "Not routable"}
+        for cell in soup.select(".panel table th")
     ),
 }
 
@@ -637,6 +686,7 @@ def test_last_provider_tail_pads_a_short_name_with_a_long_price_row() -> None:
     assert dashboard._provider_description("B", row) == " ".join(("B pricing for .", *tails))
 
 
+@pytest.mark.parametrize("routable", [True, False])
 @pytest.mark.parametrize(
     ("row", "emitted"),
     [
@@ -645,8 +695,10 @@ def test_last_provider_tail_pads_a_short_name_with_a_long_price_row() -> None:
     ],
 )
 def test_byteplus_snippet_tails_are_true_on_its_page(
-    client: TestClient, monkeypatch: pytest.MonkeyPatch, row: dict[str, str], emitted: int,
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, row: dict[str, str], emitted: int, routable: bool,
 ) -> None:
+    # The Routing status row shows "Not routable" too, so its tail holds either way.
+    monkeypatch.setattr(dashboard, "provider_is_routable", lambda provider: routable)
     real_rows = dashboard._provider_model_rows
 
     def rows(provider_slug: str, *, test_mode: bool = False) -> list[dict[str, object]]:
@@ -713,6 +765,11 @@ def _assert_comparison_tails_are_this_pairs_facts(
     description, soup = _rendered(client, f"/compare/models/{left.id}/vs/{right.id}")
     view = dashboard._comparison_view(left, right, test_mode=True)
     tails = dashboard._comparison_description_tails(view, featured=featured)
+    # A snippet mentions price only when the table has a price row.
+    price_row = soup.select_one("tr.compare-row-price") is not None
+    assert view["shows_price"] is price_row
+    if "price" in description.lower():
+        assert price_row, description
     # The conditional tails follow what this page's table shows.
     assert ("Prices use each model's cheapest route." in tails) is _both_priced_on_a_cheapest_route(soup)
     assert ("Try both with one TrustedRouter key." in tails) is (_both_on_credits(soup) and not featured)
@@ -737,7 +794,7 @@ def _serve_without_credits(monkeypatch: pytest.MonkeyPatch, model: Model) -> Non
 
 
 @pytest.mark.parametrize("featured", [False, True])
-@pytest.mark.parametrize("without_credits", [(), ("right",), ("left", "right")])
+@pytest.mark.parametrize("without_credits", [(), ("left",), ("right",), ("left", "right")])
 def test_comparison_tails_follow_each_pairs_data(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, featured: bool, without_credits: tuple[str, ...],
 ) -> None:
@@ -774,8 +831,9 @@ def test_comparison_snippet_without_credits_routes_pads_only_with_what_its_page_
     right = _fixture_model(monkeypatch, "fixturelab/beta-two", "Beta Two", credits=False)
     description, tails = _assert_comparison_tails_are_this_pairs_facts(client, left, right, featured=False)
     assert tails == ("See them side by side below.", "Each model links to its overview page.", "Each model's API ID is in the table.")
+    # Nor a price: neither model has one, so the table has no price row.
     assert description == (
-        "Compare price, context, and privacy for Alpha One and Beta Two on TrustedRouter. "
+        "Compare context and privacy for Alpha One and Beta Two on TrustedRouter. "
         "See them side by side below. Each model links to its overview page."
     )
 
@@ -789,7 +847,7 @@ def test_comparison_snippet_on_credits_pads_with_the_one_key_tail(
     description, tails = _assert_comparison_tails_are_this_pairs_facts(client, left, right, featured=False)
     assert "Prices use each model's cheapest route." not in tails
     assert description == (
-        "Each model is served by one provider. Compare price, context, and privacy. "
+        "Each model is served by one provider. Compare context and privacy. "
         "See them side by side below. Try both with one TrustedRouter key."
     )
 

@@ -3060,7 +3060,14 @@ def _seo_comparison_description(left: Model, right: Model, comparison: Mapping[s
     pair = (left.id, right.id)
     first, second = _comparison_heading_names(left, right)
     if pair not in _FEATURED_COMPARISON_PAIRS:
-        compared = "price, speed, context, and privacy" if comparison.get("both_timed") else "price, context, and privacy"
+        # Name only what the table compares: a price row needs a price for both
+        # models, and speed needs both timed.
+        shown = (
+            *(("price",) if comparison.get("shows_price") else ()),
+            *(("speed",) if comparison.get("both_timed") else ()),
+            "context",
+        )
+        compared = f"{', '.join(shown)}, and privacy" if len(shown) > 1 else "context and privacy"
         lead = str(comparison["summary"]).strip()
         # Too long: keep the first sentence, so the snippet is not cut off with "...".
         first_sentence = lead.split(". ")[0].rstrip(".") + "." if lead else ""
@@ -7725,6 +7732,9 @@ def _comparison_view(
         "priced_routes": priced_routes,
         "left_price": _compare_dollars(left_total) if left_total else None,
         "right_price": _compare_dollars(right_total) if right_total else None,
+        # The table's price row, from a route price or a catalog reference
+        # price; the snippet promises a price comparison only with it.
+        "shows_price": all(_cheapest_total_microdollars(model) > 0 for model in (left, right)),
         "left_routes": left_routes,
         "right_routes": right_routes,
         "left_privacy": _privacy_summary(left),
@@ -7878,7 +7888,7 @@ def _comparison_board(
     # Display a catalog reference when available. Only compare two priced Credits routes.
     totals = tuple(_cheapest_total_microdollars(model) for model in models)
     both_routed = all(route is not None for route in routes)
-    if all(total > 0 for total in totals):
+    if comparison["shows_price"]:
         add(
             "price",
             "Price, 1M in + 1M out",
