@@ -288,6 +288,12 @@ ACCEPTED = [
     "o'brien@example.com",
     "Mary.O'Neil@example.com",
     "d'arcy.o'neil-smith@example.com",
+    # Every character the rule allows after an apostrophe, before and after
+    # a dot, and more than one apostrophe in one part.
+    "o'B7_%+-x@example.com",
+    "x.o'n7_%+y@example.com",
+    "a'b'c@example.com",
+    "x.a'b'c@example.com",
     "team5+quota@example.com",
     "first.Last_5%x-y@example.com",
     "a.b.c@example.com",
@@ -314,6 +320,12 @@ REFUSED = [
     "o'.brien@example.com",
     "o.'brien@example.com",
     "o'brien@exa'mple.com",
+    "a'b@c@example.com",
+    "x.a'b@c@example.com",
+    "x.o'@example.com",
+    "x.o''b@example.com",
+    "ops@'example.com",
+    "ops@example'.com",
     "<ops@example.com>",
     "<ops@example.com",
     "Ops Team <ops@example.com>",
@@ -703,11 +715,12 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
         version: int = 1,
         gcloud_status: int = 0,
         state_status: int = 0,
+        extra: str = "",
     ) -> tuple[int, list[str], str, list[str]]:
         case = Path(tempfile.mkdtemp(dir=root))
         infra = case / "infra"
         infra.mkdir()
-        text = VERSION_LINE.sub(f"  gateway_attestation_quota_contact_version = {version}", with_switch(raw, on))
+        text = VERSION_LINE.sub(f"  gateway_attestation_quota_contact_version = {version}", with_switch(raw, on)) + extra
         (infra / TERRAFORM.name).write_text(text, encoding="utf-8")
         bin_dir = case / "bin"
         bin_dir.mkdir()
@@ -715,12 +728,14 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
         (bin_dir / "gcloud").write_text(
             '#!/bin/sh\necho "gcloud $*" >> "$CALLS"\n'
             'case "$4" in 1) printf "%s" "$VERSION_1" ;; 2) printf "%s" "$VERSION_2" ;;'
-            ' latest) printf "%s" "$VERSION_LATEST" ;; *) exit 3 ;; esac\nexit "$GCLOUD_STATUS"\n',
+            ' latest) printf "%s" "$VERSION_LATEST" ;; *) exit 3 ;; esac\n'
+            '[ "$GCLOUD_STATUS" = 0 ] || echo "ERROR: permission denied" >&2\nexit "$GCLOUD_STATUS"\n',
             encoding="utf-8",
         )
         (bin_dir / "terraform").write_text(
             '#!/bin/sh\necho "terraform $*" >> "$CALLS"\n'
-            'if [ "$2 $3" = "state pull" ]; then printf "%s" "$STATE"; exit "$STATE_STATUS"; fi\nexit 9\n',
+            'if [ "$2 $3" = "state pull" ]; then printf "%s" "$STATE"\n'
+            '[ "$STATE_STATUS" = 0 ] || echo "Error: state lock held" >&2\nexit "$STATE_STATUS"; fi\nexit 9\n',
             encoding="utf-8",
         )
         for fake in bin_dir.iterdir():
@@ -743,7 +758,9 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
             check=False,
         )
         made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
-        return result.returncode, result.stdout.splitlines(), result.stderr, made
+        # The runner reads one command per LF; splitlines() would also split
+        # at the vertical tab, form feed and other characters a mask can hold.
+        return result.returncode, result.stdout.split("\n")[:-1], result.stderr, made
 
     def masks(*values: str) -> list[str]:
         return [f"::add-mask::{value}" for value in values]
@@ -763,6 +780,11 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
         "a\rb@example.com": masks("a%0Db@example.com"),
         # Printed as stored: no backslash is taken for an escape.
         "a\\b@example.com": masks("a\\b@example.com"),
+        # Every ASCII space trimspace() takes, NEL, and a CRLF ending.
+        "\t\x0b\x0c\x85ops@example.com\x85\x0c\x0b\t\r\n": masks("ops@example.com"),
+        # trimspace() keeps the separators U+001C to U+001F, which Python's
+        # bare strip() takes, so the mask keeps them too.
+        "\x1cops@example.com\x1f": masks("\x1cops@example.com\x1f"),
     }
     for stored, lines in expected_on.items():
         status, output, errors, made = run_mask(True, {"1": stored, "latest": "rotated@example.com"})
@@ -799,18 +821,28 @@ def mask_behaviour_problems(script: Path, raw: str, root: Path) -> list[str]:
         if len(pull(made)) != 1:
             problems.append("it does not read the state")
 
-    # What it cannot read stops the job before the plan, with nothing masked.
-    for on, state, gcloud_status, state_status, what in (
-        (True, "", 1, 0, "an unreadable secret"),
-        (True, "", 0, 1, "an unreadable state"),
-        (False, "", 0, 1, "an unreadable state"),
-        (False, "not a state", 0, 0, "a state it cannot parse"),
+    # What it cannot read stops the job before the plan, with nothing masked,
+    # its own message first, the tool's reason after it, and no address.
+    second_switch = "\nlocals {\n  gateway_attestation_quotas_enabled = false\n}\n"
+    second_version = "\nlocals {\n  gateway_attestation_quota_contact_version = 2\n}\n"
+    for on, state, gcloud_status, state_status, extra, reason, what in (
+        (True, "", 1, 0, "", "ERROR: permission denied", "an unreadable secret"),
+        (True, "", 0, 1, "", "Error: state lock held", "an unreadable state"),
+        (False, "", 0, 1, "", "Error: state lock held", "an unreadable state"),
+        (False, "not a state", 0, 0, "", "", "a state it cannot parse"),
+        (True, "", 0, 0, second_switch, "", "a second switch"),
+        (False, "", 0, 0, second_version, "", "a second pin"),
     ):
-        status, output, _, _ = run_mask(
-            on, {"1": "ops@example.com"}, state=state, gcloud_status=gcloud_status, state_status=state_status
+        status, output, errors, _ = run_mask(
+            on, {"1": "ops@example.com", "2": "ops@example.com"}, state=state,
+            gcloud_status=gcloud_status, state_status=state_status, extra=extra,
         )
         if status == 0 or output:
             problems.append(f"switched {'on' if on else 'off'}, {what} does not stop the job")
+        if not errors.startswith("mask_quota_contact: ") or reason not in errors:
+            problems.append(f"switched {'on' if on else 'off'}, {what} does not say why")
+        if "Traceback" in errors or "ops@example.com" in errors:
+            problems.append(f"switched {'on' if on else 'off'}, {what} prints a traceback or the address")
     return problems
 
 
