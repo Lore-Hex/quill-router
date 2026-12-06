@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-06T01:12:27Z",
+  "generated_at": "2026-12-06T03:36:13Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30,
   "models": [
@@ -734,7 +734,9 @@
       "input_token_price_per_m": 250000,
       "output_token_price_per_m": 1070000,
       "cached_input_token_price_per_m": 25000,
-      "missing_since": "2026-12-06"
+      "missing_since": "2026-12-06",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Amazon-FMR/Ergo",
@@ -909,7 +911,8 @@
       "supported_features": [
         "json_mode",
         "tools",
-        "structured_outputs"
+        "structured_outputs",
+        "reasoning"
       ],
       "input_token_price_per_m": 35000,
       "output_token_price_per_m": 140000,
