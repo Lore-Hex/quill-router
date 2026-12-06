@@ -16,6 +16,25 @@ set -euo pipefail
 # "logging.googleapis.com/labels" become the entry's labels and its
 # "logging.googleapis.com/severity" the entry's severity; a line that
 # states none keeps the journal's priority as its severity.
+# The agent's collector writes a warning to its stdout, which journald
+# keeps, for each line parse_json cannot parse (any line that is not
+# JSON), and the receiver reads the whole journal, so without a filter it
+# reads each warning back, fails to parse it and warns again
+# (infra/logging_sampling.tf, sample-fastpath-agent-parse-warnings, has the
+# measurements). The exclude_logs processor ahead of parse_json drops those
+# warnings before they are parsed: a line of the collector's unit whose
+# level is warn, whose message is "failed to execute statement" and whose
+# statement calls ParseJSON. Every other line of the collector's, its
+# errors included, is shipped as before. The rule is in the Ops Agent's
+# filter syntax (https://docs.cloud.google.com/stackdriver/docs/solutions/agents/ops-agent/configuration,
+# exclude_logs): `=` and `:` compare strings without case, `:` as a
+# substring, `=~` is an RE2 pattern, and jsonPayload names the journal
+# record's fields as the processors see them, _SYSTEMD_UNIT before
+# fastpath_fields moves it. The pattern is the exclusion's, with no
+# backslash or `$` for this heredoc or the YAML to change; each `.` stands
+# for one of the line's tabs. A node keeps the script it was created with
+# (ignore_changes in infra/fastpath.tf), so a node runs this when it is
+# replaced; until then the exclusion samples its warnings.
 if ! systemctl is-active --quiet google-cloud-ops-agent 2>/dev/null; then
   curl -sSfo /tmp/add-ops-agent-repo.sh https://dl.google.com/cloudagents/add-google-cloud-ops-agent-repo.sh
   bash /tmp/add-ops-agent-repo.sh --also-install
@@ -27,6 +46,10 @@ logging:
     fastpath_journal:
       type: systemd_journald
   processors:
+    fastpath_agent_parse_warnings:
+      type: exclude_logs
+      match_any:
+      - 'jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND jsonPayload.MESSAGE =~ "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z.warn.[A-Za-z0-9@./_-]+:[0-9]+.failed to execute statement." AND jsonPayload.MESSAGE : "ParseJSON("'
     fastpath_json:
       type: parse_json
       field: MESSAGE
@@ -39,7 +62,7 @@ logging:
     pipelines:
       fastpath:
         receivers: [fastpath_journal]
-        processors: [fastpath_json, fastpath_fields]
+        processors: [fastpath_agent_parse_warnings, fastpath_json, fastpath_fields]
 AGENT
 systemctl restart google-cloud-ops-agent
 release="$(curl -sf -H 'Metadata-Flavor: Google' 'http://metadata.google.internal/computeMetadata/v1/instance/attributes/fastpath-release' || true)"

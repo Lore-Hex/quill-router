@@ -40,6 +40,14 @@ def test_the_alert_policy_matches_the_lines_the_nodes_write() -> None:
     pipeline = logging["service"]["pipelines"]["fastpath"]
     assert pipeline["receivers"] == ["fastpath_journal"] and "fastpath_json" in pipeline["processors"]
     assert logging["processors"]["fastpath_json"] == {"type": "parse_json", "field": "MESSAGE"}
+    # The one processor ahead of the parser drops the agent's own parse
+    # warnings, a conjunction scoped to the collector's unit, so it cannot
+    # drop a line of the service's, an alert among them.
+    processors = pipeline["processors"]
+    assert processors[: processors.index("fastpath_json")] == ["fastpath_agent_parse_warnings"]
+    (rule,) = logging["processors"]["fastpath_agent_parse_warnings"]["match_any"]
+    assert rule.startswith('jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND ')
+    assert " OR " not in rule and "NOT " not in rule and "(" not in rule.replace('"ParseJSON("', "")
     assert '"logName=\\"projects/${local.gcp_project_id}/logs/fastpath_journal\\""' in tf
     # The service labels each alert with its kind and writes it at the
     # journal's err priority, which the agent maps to ERROR.

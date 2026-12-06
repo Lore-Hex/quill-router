@@ -144,7 +144,8 @@ def test_node_ships_its_journal_to_cloud_logging() -> None:
     alerting reads them in Cloud Logging, so the node runs the Ops Agent
     with a journald receiver whose parser reads the journal's MESSAGE and
     whose fields processor names the unit (P1's second run
-    found the alerts stopping in journald). The agent is set up before the
+    found the alerts stopping in journald), behind a filter that drops the
+    agent's own parse warnings. The agent is set up before the
     release is looked up, so a node with no release still ships its journal,
     and restarted on its configuration before the unit starts."""
     import yaml
@@ -169,7 +170,22 @@ def test_node_ships_its_journal_to_cloud_logging() -> None:
     service = (ROOT / "fastpath" / "internal" / "service" / "service.go").read_text(encoding="utf-8")
     assert '"<3>"+string(line)' in service and '"logging.googleapis.com/severity"' not in service
     pipeline = logging["service"]["pipelines"]["fastpath"]
-    assert pipeline == {"receivers": list(logging["receivers"]), "processors": ["fastpath_json", "fastpath_fields"]}
+    assert pipeline == {
+        "receivers": list(logging["receivers"]),
+        "processors": ["fastpath_agent_parse_warnings", "fastpath_json", "fastpath_fields"],
+    }
+    # Ahead of the parser, the agent drops its own warnings that a line was
+    # not JSON, so it never reads one back and warns about it again; one
+    # rule, scoped to the collector's unit, which no line of the service
+    # carries (tests/test_logging_sampling.py checks it against the lines).
+    warnings = logging["processors"]["fastpath_agent_parse_warnings"]
+    assert set(warnings) == {"type", "match_any"} and warnings["type"] == "exclude_logs"
+    (rule,) = warnings["match_any"]
+    assert rule.startswith('jsonPayload._SYSTEMD_UNIT = "google-cloud-ops-agent-opentelemetry-collector.service" AND ')
+    # Nothing the template, the heredoc or the YAML would read: no
+    # interpolation, backslash, `$`, backquote or single quote.
+    for character in ("${", "%{", "\\", "$", "`", "'"):
+        assert character not in rule, character
     # Order: install, then the configuration written, then the agent
     # restarted on it, then the release looked up (and its early exit), then
     # the unit started.

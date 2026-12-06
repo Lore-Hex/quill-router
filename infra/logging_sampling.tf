@@ -305,6 +305,60 @@ resource "google_logging_project_exclusion" "sample_static_site_request_noise" {
   EOT
 }
 
+# The Ops Agent's own parse warnings in the fast path nodes' journal log,
+# fastpath_journal. A node's agent (infra/fastpath_node_startup.sh.tftpl)
+# reads the whole journal and parses each line's MESSAGE as JSON. A line
+# that is not JSON (the service's log.Printf lines, the agent's own) fails
+# the parse, and the agent's collector writes a warning saying so to its
+# stdout, which journald keeps; the agent then reads that warning back,
+# fails to parse it too and warns again. In a ten-minute window on
+# 2026-12-06 the warnings were 860 of the log's 1355 entries, against 495
+# lines of every other unit, so at least 365 of them were about the agent's
+# own earlier warnings. Eight ten-minute windows across that day held 816
+# to 860 each: about 122,000 entries and 275 MB a day, near 60% of the
+# log's bytes.
+#
+# A warning names the statement and the parser's error, never the line
+# that failed, and that line is in the log on its own, so the warning adds
+# nothing to it. Nothing reads them: the W7 alert policies
+# (fastpath_alerts.tf) read entries labelled fastpath_alert at ERROR, and
+# the fleet audit's log metric, fastpathwatch and the runbooks read the
+# service's own lines, all of the unit fastpath.service (infra/, scripts/,
+# docs/, fastpath/ and quill-cloud-proxy, searched 2026-12-06).
+#
+# 1% is kept, not the 10% the exclusions above keep for lines with content
+# someone may read. Here the sample is evidence only: that a node still
+# parses the agent's own output. The startup script now drops these
+# warnings in the agent, an exclude_logs processor ahead of parse_json
+# with the same pattern, but a node keeps the script it was created with
+# (ignore_changes in fastpath.tf), so the nodes running today warn until
+# they are replaced, and the 1% shows which still do.
+#
+# Sampled: the collector's unit, below WARNING (journald records its
+# stdout at INFO), a line whose level is warn and whose message is
+# "failed to execute statement", for a statement that calls ParseJSON. The
+# pattern has no backslash: each `.` stands for one of the line's tabs, and
+# RE2 and Python read it alike. Kept whole: every other line of the
+# collector's (its startup lines, its deprecation warnings, its errors, a
+# failed statement of another processor) and every line of every other
+# unit. Counted against the window above with the sample clause left out,
+# the filter matched the 860 warnings and none of the 495 other entries;
+# none of the collector's 1108 other lines since 2026-11-29 matched it.
+resource "google_logging_project_exclusion" "sample_fastpath_agent_parse_warnings" {
+  project     = local.gcp_project_id
+  name        = "sample-fastpath-agent-parse-warnings"
+  description = "Keep 1% of the fast path nodes' Ops Agent warnings that a journal line was not JSON; keep every other agent line, every line of every other unit and every entry at WARNING or above."
+  filter      = <<-EOT
+    logName="projects/quill-cloud-proxy/logs/fastpath_journal"
+    AND resource.type="gce_instance"
+    AND labels.unit="google-cloud-ops-agent-opentelemetry-collector.service"
+    AND severity<WARNING
+    AND jsonPayload.MESSAGE=~"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z.warn.[A-Za-z0-9@./_-]+:[0-9]+.failed to execute statement."
+    AND jsonPayload.MESSAGE:"ParseJSON("
+    AND sample(insertId, 0.99)
+  EOT
+}
+
 # infra-apply runs as tr-deploy, which holds logging.viewer only. This role
 # lets it manage exclusions and nothing else in Logging (no sinks, buckets or
 # log reads). An owner creates the role and binding once; both are imported.
