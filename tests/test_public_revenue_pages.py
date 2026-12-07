@@ -461,7 +461,7 @@ def test_choose_app_static_asset_is_served(client: TestClient) -> None:
     assert "Upstream privacy floor" in response.text
     assert 'id="providerCount"' in response.text
     assert "/static/choose-app.css?v=2" in response.text
-    assert "/static/choose-app.js?v=7" in response.text
+    assert "/static/choose-app.js?v=8" in response.text
     assert "fonts.googleapis.com" not in response.text
     # Privacy floor defaults to Open (any provider), not ZDR.
     assert '<option value="0" selected>' in response.text
@@ -707,7 +707,7 @@ def test_public_kimi_k3_page_separates_router_attestation_from_provider_e2ee(
     assert catalog.status_code == 200
     assert detail.status_code == 200
     assert "TR router attested" not in catalog.text
-    assert "Verified provider compute + E2EE + explicit ZDR" in catalog.text
+    assert "Attested provider compute, end-to-end encryption and explicit zero retention" in catalog.text
     assert '<a class="md-inline-link" href="/trust">how we check privacy claims</a>' in detail.text
     assert "<th>TR router attested</th>" not in detail.text
     assert "<th>Attested</th>" not in detail.text
@@ -852,7 +852,7 @@ def test_polyphemus_page_uses_routing_neutral_publisher(client: TestClient) -> N
     assert "TrustedRouter selects a model for your task" in response.text
     assert "$0.05 per million selector prompt tokens" in response.text
     assert "estimated from the serialized conversation and tools" in response.text
-    assert "Standard privacy, not ZDR or confidential" in response.text
+    assert "Open privacy tier, not ZDR or Verified" in response.text
     assert "same session_id" in response.text
     assert "one hour of inactivity" in response.text
     assert "without a selector fee" in response.text
@@ -953,7 +953,7 @@ def test_public_docs_explain_hard_confidential_e2ee_filter(client: TestClient) -
     assert '<span class="title-full">TrustedRouter API Docs: Quickstart and SDKs</span></h1>' in docs.text
     assert '"min_privacy": "confidential"' in docs.text
     assert "<code>e2e</code> and <code>e2ee</code>" in docs.text
-    assert "Confidential requires all three on the same route" in docs.text
+    assert "Verified requires all three on the same route" in docs.text
     assert "end-to-end encryption and explicit zero data retention" in docs.text
     assert "Missing or false ZDR makes a route ineligible" in docs.text
     assert "Unsupported model/provider combinations fail closed" in docs.text

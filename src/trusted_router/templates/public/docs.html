@@ -59,13 +59,14 @@ const r = await client.chat.completions.create({
       <p>This is a hard minimum. If no endpoint for the selected model and provider filters has a tracked ZDR guarantee, the request fails before inference.</p>
     </div>
     <div class="marketing-card">
-      <h3 id="require-confidential-verified-compute-e2ee-zdr">{{ topic("require-confidential-verified-compute-e2ee-zdr", "Require Confidential: verified compute + E2EE + ZDR") }}</h3>
+      <h3 id="require-confidential-verified-compute-e2ee-zdr">{{ topic("require-confidential-verified-compute-e2ee-zdr", "Require Verified: attested compute + E2EE + ZDR") }}</h3>
       <pre><code>{
   "model": "your/model",
   "provider": {"min_privacy": "confidential"}
 }</code></pre>
-      <p>Confidential requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Confidential request never reaches it. <code>e2e</code> and <code>e2ee</code> are accepted value aliases. Unsupported model/provider combinations fail closed.</p>
-      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Confidential label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Verified requires all three on the same route: verified provider-side confidential compute, end-to-end encryption and explicit zero data retention. Missing or false ZDR makes a route ineligible even when its compute and encryption are verified. The model's own vendor never qualifies, so a Verified request never reaches it. On the ordinary API, <code>verified</code>, <code>confidential</code>, <code>e2e</code> and <code>e2ee</code> all request tier 3. Unsupported model/provider combinations fail closed.</p>
+      <p>Catalog fields <code>provider_confidential_compute</code> and <code>provider_e2ee</code> report individual technical properties. The Verified label and endpoint <code>privacy_tier: 3</code> additionally require <code>provider_zero_data_retention: true</code> for that exact route.</p>
+      <p>Attestation can also establish which model and quantization served a request when its evidence binds those details. A Verified badge alone does not establish either one. Trusted adds a separate review of the operator, including physical security.</p>
     </div>
   </div>
   <p class="muted" style="margin-top:14px"><code>trustedrouter/e2e</code> and <code>trustedrouter/confidential</code> select the same verified compute + E2EE + ZDR pool. A TR-funded ZDR agreement qualifies only the funded route, not BYOK. <code>provider.data_collection = "deny"</code> remains an OpenRouter-compatible routing preference; use <code>min_privacy</code> when the privacy floor must never be relaxed.</p>
@@ -73,8 +74,8 @@ const r = await client.chat.completions.create({
 
 <section style="margin-top:48px" id="trusted-tier">
   <h2 id="trusted-selected-operators-confidential-inference">{{ topic("trusted-tier", "Trusted: selected operators, confidential inference") }}</h2>
-  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Confidential endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Confidential, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
-  <p>Every eligible endpoint must also meet the Confidential requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
+  <p><a href="/models/trustedrouter/trusted"><code>trustedrouter/trusted</code></a> and <code>nyte/trusted</code> route only through eligible Verified endpoints from <a href="/providers/tinfoil">Tinfoil</a> and <a href="/providers/privatemode">Privatemode</a>. Maple's managed <a href="/models/dealignai/deepseek-v4.1-flash-1017-uncensored">DeepSeek V4.1 Flash Uncensored</a> route qualifies for Verified, not Trusted. TrustedRouter selects Trusted operators for their physical-security posture and history of reliability. This is our operator assessment, separate from hardware attestation or an independent certification.</p>
+  <p>Every eligible endpoint must also meet the Verified requirements: verified confidential compute, provider-side E2EE and explicit ZDR. Every fallback keeps those requirements and the same two-provider restriction. When no qualifying route remains, the request fails before inference.</p>
   <pre><code>{
   "model": "trustedrouter/trusted",
   "messages": [{"role": "user", "content": "Hello"}],
@@ -86,8 +87,8 @@ const r = await client.chat.completions.create({
 </section>
 
 <section style="margin-top:48px" id="confidential-api">
-  <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Confidential-only API hostname") }}</h2>
-  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> and explicitly include <code>"provider": {"min_privacy": "confidential"}</code> in every inference request. The hostname is an additional guard, not an implicit default: missing, weaker, or alias values such as <code>e2e</code> return <code>400 confidential_privacy_required</code> before inference.</p>
+  <h2 id="confidential-only-api-hostname">{{ topic("confidential-api", "Verified-only API hostname") }}</h2>
+  <p>Use <code>https://api.confidential.trustedrouter.com/v1</code> with <code>"provider": {"min_privacy": "confidential"}</code> in every inference request to require Verified routes. The hostname is an additional guard, not an implicit default: missing or weaker values, including Open, return <code>400 confidential_privacy_required</code> before inference.</p>
   <pre><code>from openai import OpenAI
 import os
 

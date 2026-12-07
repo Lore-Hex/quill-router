@@ -906,7 +906,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ("What is an uncensored AI model?", "An uncensored AI model is released with fewer content restrictions, so it answers requests that stock models decline. TrustedRouter lists each one by its exact model ID, with live prices and provider privacy."),
             ("Are uncensored and abliterated models the same?", "Uncensored is the broad name. Abliterated names one method: the weights are edited to change refusal behavior. dealignai publishes its DeepSeek release under both names."),
             ("Which uncensored model is best?", "It depends on the task. DeepSeek V4.1 Flash Uncensored is a good starting point for coding and security analysis, and Abliteration's Large models are a separate family worth comparing. One API key runs the same prompts on each."),
-            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Confidential routing on any request."),
+            ("Does uncensored mean private or encrypted?", "Privacy is a separate choice that you control. Each model shows its privacy tier, and you can require Verified routing on any request."),
         ),
     ),
     "abliterated-deepseek": PublicPage(
@@ -929,7 +929,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
              "No. The publisher describes a weight-level edit to refusal behavior, not a system-prompt wrapper. Evaluate the modified checkpoint separately for your own tasks; lower refusal rates do not prove better accuracy."),
             ("Which API features can I use?",
              "The current Maple integration supports text Chat Completions, streaming and non-streaming, and cached-input billing. Images, tools, structured-output schemas and BYOK are not currently advertised on this route. Check the model page for current availability and pricing."),
-            ("How do I keep the request on the Confidential route?",
+            ("How do I keep the request on the Verified route?",
              "Use provider.only=[\"maple\"], provider.allow_fallbacks=false and provider.min_privacy=\"confidential\". The request fails closed if no qualified route is available. Account and billing records are separate from prompt and output retention."),
         ),
     ),
@@ -947,7 +947,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Does using DeepSeek through TrustedRouter send data to China?",
-                f"Standard routing can include DeepSeek’s own API. {VENDOR_EXCLUSION_CLAIM} Confidential is a privacy requirement, not a geographic setting. For data-residency requirements, also review the selected provider’s inference location.",
+                f"Open routing can include DeepSeek’s own API. {VENDOR_EXCLUSION_CLAIM} Verified is a privacy requirement, not a geographic setting. For data-residency requirements, also review the selected provider’s inference location.",
             ),
             (
                 "How do I require DeepSeek zero data retention?",
@@ -970,7 +970,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Do my prompts go to Zhipu or z.ai?",
-                f"They can on Standard routing, where Z.AI's own API is one of the GLM routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available, and on TEE routes even the hosting provider cannot read the prompt. {CONTENT_HANDLING_CLAIM}",
+                f"They can on Open routing, where Z.AI's own API is one of the GLM routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available, and on TEE routes even the hosting provider cannot read the prompt. {CONTENT_HANDLING_CLAIM}",
             ),
             (
                 "Why does GLM answer more questions through TrustedRouter than on the vendor API?",
@@ -1008,11 +1008,11 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "chinese-ai-models-us-hosted": PublicPage(
         template="public/seo_chinese_ai_models_us_hosted.html",
         title="Qwen, GLM, Kimi & DeepSeek APIs Hosted on US Infrastructure",
-        description="Use Qwen, GLM, Kimi, and DeepSeek through US-hosted attested infrastructure. With Confidential privacy, prompts never reach the model vendor, and you can verify the gateway live.",
+        description="Use Qwen, GLM, Kimi, and DeepSeek through US-hosted attested infrastructure. With Verified privacy, prompts never reach the model vendor, and you can verify the gateway live.",
         faq_items=(
             (
                 "Do my prompts go to China when I use Qwen, GLM, or Kimi through TrustedRouter?",
-                f"They can on Standard routing, where the vendors' own APIs are among the routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available per route; on the TEE tier, end-to-end confidential compute means even the hosting provider cannot read your prompt. You can verify the gateway live through the attestation endpoint described on the security page.",
+                f"They can on Open routing, where the vendors' own APIs are among the routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention and TEE tiers are available per route; on the TEE tier, end-to-end confidential compute means even the hosting provider cannot read your prompt. You can verify the gateway live through the attestation endpoint described on the security page.",
             ),
             (
                 "Is the GLM served through TrustedRouter the same model as the vendor-hosted API?",
@@ -1043,7 +1043,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Do my prompts go to MiniMax when I use this API?",
-                f"They can on Standard routing, where MiniMax's own API is one of the M3 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes are available. {CONTENT_HANDLING_CLAIM} You can verify the gateway yourself: the attestation endpoint returns a JWT signed by the CPU vendor's root key, bound to your live TLS session.",
+                f"They can on Open routing, where MiniMax's own API is one of the M3 routes. {VENDOR_EXCLUSION_CLAIM} Zero-Data-Retention routes are available. {CONTENT_HANDLING_CLAIM} You can verify the gateway yourself: the attestation endpoint returns a JWT signed by the CPU vendor's root key, bound to your live TLS session.",
             ),
             (
                 "How do I switch from OpenRouter to TrustedRouter for MiniMax M3?",
@@ -1188,7 +1188,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Can we use open-weight models like DeepSeek or Qwen without sending data to the model vendor?",
-                f"Yes. {VENDOR_EXCLUSION_CLAIM} For legal work that means access to frontier open-weight models without adding the model vendor to your disclosure chain. Standard routing can include a vendor's own API, so set the Confidential tier for matters that require it.",
+                f"Yes. {VENDOR_EXCLUSION_CLAIM} For legal work that means access to frontier open-weight models without adding the model vendor to your disclosure chain. Open routing can include a vendor's own API, so set the Verified tier for matters that require it.",
             ),
         ),
     ),
@@ -1280,7 +1280,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
             ),
             (
                 "Can I use DeepSeek, Kimi, or GLM in Cline without sending code to the model vendor?",
-                f"Yes. {VENDOR_EXCLUSION_CLAIM} Standard routing can include a vendor's own API, so set the Confidential tier for code that must not reach it. With it, you get the capability of the open weights while your codebase stays inside infrastructure you can verify.",
+                f"Yes. {VENDOR_EXCLUSION_CLAIM} Open routing can include a vendor's own API, so set the Verified tier for code that must not reach it. With it, you get the capability of the open weights while your codebase stays inside infrastructure you can verify.",
             ),
         ),
     ),
@@ -2977,7 +2977,7 @@ def _provider_hero_figures(
         if view.get("zero_data_retention_scope_label") == "All routes":
             figures.append(("Zero retention", "All routes"))
         if view.get("confidential_inference_verified"):
-            figures.append(("Confidential", "Verified"))
+            figures.append(("Verified", "Attested"))
     return figures
 
 
@@ -4769,7 +4769,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
         models = [model for model in models if model.get("zdr_available")]
     elif normalized_filter == "trusted":
         models = [model for model in models if model.get("trusted_available")]
-    elif normalized_filter in {"e2e", "confidential"}:
+    elif normalized_filter in {"e2e", "e2ee", "verified", "confidential"}:
         normalized_filter = "e2e"
         models = [model for model in models if model.get("e2e_available")]
     else:
@@ -4808,7 +4808,7 @@ def public_models_html(settings: Settings, *, model_filter: str = "all") -> str:
             model_filters=[
                 {"id": "all", "label": "All", "href": "/models"},
                 {"id": "trusted", "label": "Trusted", "href": "/models?filter=trusted"},
-                {"id": "e2e", "label": "Confidential", "href": "/models?filter=e2e"},
+                {"id": "e2e", "label": "Verified", "href": "/models?filter=verified"},
                 {"id": "zdr", "label": "ZDR", "href": "/models?filter=zdr"},
                 {"id": "open", "label": "Open weights", "href": "/models?filter=open"},
                 {"id": "us", "label": "US providers", "href": "/models?filter=us"},
@@ -6938,7 +6938,7 @@ def _provider_privacy_tier(provider: Provider) -> str:
     if provider_confidential_inference(provider, prepaid=True):
         if provider.slug in TRUSTED_PROVIDER_SLUGS:
             return "Trusted"
-        return "Confidential"
+        return "Verified"
     if provider.provider_zero_data_retention:
         return "ZDR"
     if provider.prepaid_zero_data_retention:
@@ -8077,8 +8077,8 @@ def _comparison_board(
     )
     privacy_cells = []
     for summary in (comparison["left_privacy"], comparison["right_privacy"]):
-        if str(summary).startswith("has Confidential"):
-            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Confidential"))
+        if str(summary).startswith("has Verified"):
+            privacy_cells.append(cell("", "E2EE and zero retention route", badge="Verified"))
         elif summary == "has provider TEE claim":
             privacy_cells.append(cell("Provider TEE claim"))
         elif summary == "has ZDR route":
@@ -8333,7 +8333,7 @@ def _cheapest_total_microdollars(model: Model) -> int:
 def _privacy_summary(model: Model) -> str:
     endpoints = _credits_endpoints(endpoints_for_model(model.id))
     if any(endpoint_meets_privacy_requirement(endpoint, PRIVACY_TIER_CONFIDENTIAL) for endpoint in endpoints):
-        return "has Confidential route (E2EE + ZDR)"
+        return "has Verified route (E2EE + ZDR)"
     if any(endpoint_confidential_compute(endpoint) for endpoint in endpoints):
         return "has provider TEE claim"
     if any(endpoint_zero_data_retention(endpoint) is True for endpoint in endpoints):

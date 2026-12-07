@@ -147,7 +147,7 @@
     "card_version": 2,
     "model_count": 18,
     "name": "Chutes",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "chutes"
@@ -534,7 +534,7 @@
     "card_version": 2,
     "model_count": 3,
     "name": "Maple",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 3,
     "route_mode": "Prepaid",
     "slug": "maple"
@@ -597,7 +597,7 @@
     "card_version": 2,
     "model_count": 0,
     "name": "NEAR AI",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 0,
     "route_mode": "Catalog profile",
     "slug": "near-ai"
@@ -750,7 +750,7 @@
     "card_version": 2,
     "model_count": 7,
     "name": "Privatemode",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 7,
     "route_mode": "Prepaid",
     "slug": "privatemode"
@@ -921,7 +921,7 @@
     "card_version": 2,
     "model_count": 14,
     "name": "Tinfoil",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 23,
     "route_mode": "Prepaid + BYOK",
     "slug": "tinfoil"
@@ -939,7 +939,7 @@
     "card_version": 2,
     "model_count": 0,
     "name": "TrustedRouter",
-    "privacy": "Confidential + ZDR",
+    "privacy": "Verified",
     "route_count": 0,
     "route_mode": "Catalog profile",
     "slug": "trustedrouter"
@@ -973,10 +973,10 @@
   },
   "voyage": {
     "card_version": 2,
-    "model_count": 13,
+    "model_count": 24,
     "name": "Voyage AI",
     "privacy": "Zero retention",
-    "route_count": 18,
+    "route_count": 40,
     "route_mode": "Prepaid + BYOK",
     "slug": "voyage"
   },

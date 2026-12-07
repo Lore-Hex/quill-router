@@ -46,7 +46,7 @@
   const PRIVACY_COPY = {
     4: {
       title: "Trusted operators only",
-      body: "Confidential inference from operators selected by TrustedRouter for operator physical security and reliability history.",
+      body: "Verified inference from operators selected by TrustedRouter for operator physical security and reliability history.",
     },
     0: {
       title: "Open upstream routing",
@@ -57,7 +57,7 @@
       body: "Every displayed endpoint has an explicit zero-retention commitment in its provider-specific catalog policy.",
     },
     3: {
-      title: "Confidential provider compute only",
+      title: "Verified provider compute only",
       body: "Every displayed endpoint requires verified provider confidential compute, end-to-end encryption and explicit zero data retention.",
     },
   };
@@ -317,8 +317,9 @@
 
   function tierShortLabel(tier) {
     if (tier === 4) return "Trusted";
-    if (tier >= 3) return "TEE";
+    if (tier >= 3) return "Verified";
     if (tier >= 2) return "ZDR";
+    if (tier === 1) return "No-store";
     return "Open";
   }
 
@@ -574,7 +575,7 @@
       "",
       state.privacy
         ? "These aliases enforce the selected upstream privacy level in the gateway before provider authorization."
-        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or TEE when that guarantee is required.",
+        : "These aliases optimize routes without claiming an upstream privacy guarantee. Select ZDR or Verified when that guarantee is required.",
     ));
     for (const [index, route] of routes.entries()) {
       const card = htmlElement("div", `alias-card${index === 0 ? " primary" : ""}`);

@@ -293,7 +293,7 @@ MODELS: dict[str, Model] = {
     ),
     E2E_MODEL_ID: Model(
         id=E2E_MODEL_ID,
-        name="TrustedRouter E2E",
+        name="TrustedRouter Verified (E2EE)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -311,7 +311,7 @@ MODELS: dict[str, Model] = {
     ),
     CONFIDENTIAL_MODEL_ID: Model(
         id=CONFIDENTIAL_MODEL_ID,
-        name="TrustedRouter Confidential",
+        name="TrustedRouter Verified (Confidential alias)",
         provider="trustedrouter",
         context_length=128_000,
         supports_messages=False,
@@ -1495,7 +1495,7 @@ MODELS[POLYPHEMUS_MODEL_ID] = Model(
     documentation=ModelDocumentation(
         description=(
             "TrustedRouter selects a model for your task, then runs it. "
-            "Responses API only. Standard privacy, not ZDR or confidential. "
+            "Responses API only. Open privacy tier, not ZDR or Verified. "
             "$0.05 per million selector prompt tokens plus the selected model's "
             "normal token charges; generation is not free. Selector tokens are "
             "estimated from the serialized conversation and tools (UTF-8 bytes / 4, "

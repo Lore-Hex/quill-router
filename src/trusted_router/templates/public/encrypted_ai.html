@@ -94,7 +94,7 @@
   <header>
     <div>
       <h2>Verified encrypted</h2>
-      <p>Apps observed sending tokens to Confidential routes on the exchange: an attested gateway to attested provider hardware. Every one of these requests could carry a signed receipt.</p>
+      <p>Apps observed sending tokens to Verified routes on the exchange: an attested gateway to attested provider hardware. Every one of these requests could carry a signed receipt.</p>
     </div>
     <div class="eai-tabs" role="group" aria-label="Ranking window">
       {% for w in view.windows %}<button type="button" data-eai-window="{{ w.name }}" aria-pressed="{{ 'true' if w.name == view.default_window else 'false' }}">{{ w.label }}</button>{% endfor %}
@@ -124,7 +124,7 @@
     {% endif %}
   </div>
   {% endfor %}
-  <p class="eai-note">Ranked by tokens served on Confidential routes. App names and domains are self-reported in request headers, as on other AI routers; we never show a prompt, workspace, key or token count. Share encrypted is the app's encrypted tokens over all its tokens on the exchange in the window. Traffic that names a company listed below is ranked only after that company confirms it.</p>
+  <p class="eai-note">Ranked by tokens served on Verified routes. App names and domains are self-reported in request headers, as on other AI routers; we never show a prompt, workspace, key or token count. Share encrypted is the app's encrypted tokens over all its tokens on the exchange in the window. Traffic that names a company listed below is ranked only after that company confirms it.</p>
 </section>
 
 {% set tier_copy = {
@@ -160,7 +160,7 @@
 <section class="eai-section marketing-split" id="get-listed" aria-label="Get listed">
   <div class="marketing-copy">
     <h2>Get listed: two headers, no application.</h2>
-    <p>Send your requests through a Confidential route and name your app. <code>HTTP-Referer</code> is your app's unique id (its URL); <code>X-NYTE-Title</code> is the name we show. <code>X-OpenRouter-Title</code> and <code>X-Title</code> work too. Your app appears in the verified ranking within 15 minutes of its first encrypted request.</p>
+    <p>Send your requests through a Verified route and name your app. <code>HTTP-Referer</code> is your app's unique id (its URL); <code>X-NYTE-Title</code> is the name we show. <code>X-OpenRouter-Title</code> and <code>X-Title</code> work too. Your app appears in the verified ranking within 15 minutes of its first encrypted request.</p>
     <p>Already listed on the watchlist or as self-attested? Route through the exchange, then claim your listing and we will move it up to Verified encrypted. To hide your app from the ranking, or to claim and correct a listing, email <a href="mailto:help@trustedrouter.com?subject=Encrypted%20AI%20directory">help@trustedrouter.com</a>.</p>
   </div>
   <div class="copy-terminal">
@@ -177,7 +177,7 @@ X-NYTE-Title: Your App
   <header><div><h2>How a listing is verified</h2></div></header>
   <div class="eai-cards">
     <article class="eai-card"><h3>Attested gateway</h3><p>The request terminates in an enclave whose code measurement is published and checked by anyone at <a href="/trust">/trust</a>.</p></article>
-    <article class="eai-card"><h3>Attested provider</h3><p>Confidential routes run on provider hardware with its own attestation, never on a host that can read the prompt.</p></article>
+    <article class="eai-card"><h3>Attested provider</h3><p>Verified routes run on provider hardware with its own attestation, never on a host that can read the prompt.</p></article>
     <article class="eai-card"><h3>Signed receipts</h3><p>Any response can carry a receipt binding the request to both attestations. <a href="/docs/receipts#verify">Verify one yourself</a>.</p></article>
   </div>
 </section>

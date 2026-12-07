@@ -263,13 +263,15 @@ def _served_model_counts() -> dict[str, int]:
 
 
 def _provider_row(provider: Provider, *, model_count: int) -> dict[str, object]:
+    tier = provider_privacy_tier(provider)
     return {
         "slug": provider.slug,
         "name": provider.name,
         "detail_href": f"/providers/{provider.slug}",
         "country_code": provider.provider_headquarters_country,
         "country_label": country_label(provider.provider_headquarters_country),
-        "privacy_tier_label": PRIVACY_TIER_LABELS[provider_privacy_tier(provider)],
+        "privacy_tier": tier,
+        "privacy_tier_label": PRIVACY_TIER_LABELS[tier],
         "provider_zero_data_retention": provider.provider_zero_data_retention,
         "prepaid_zero_data_retention": provider.prepaid_zero_data_retention,
         "provider_confidential_compute": provider.provider_confidential_compute,
