@@ -7,12 +7,13 @@ that a refusal leaves nothing behind, is pinned in tests/conformance.
 """
 from __future__ import annotations
 
+import collections
 import dataclasses
 import datetime as dt
 import itertools
 import math
 import string
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ NEEDS_ID = "prepaid_generation_needs_id_and_workspace"
 KEY_HASH = "prepaid_generation_key_hash_must_be_text"
 TOO_LONG = "prepaid_generation_field_too_long"
 ID_CHARACTERS = "prepaid_generation_id_characters_not_allowed"
+NESTED = "prepaid_generation_nested_values_not_allowed"
 TEXT = "prepaid_generation_text_not_storable"
 COST = "prepaid_generation_cost_out_of_range"
 COUNTS = "prepaid_generation_counts_out_of_range"
@@ -36,7 +38,7 @@ MARKUP = "prepaid_generation_must_carry_no_markup"
 CREATED_AT = "prepaid_generation_created_at_invalid"
 #: The order the rules are checked in.
 ORDER = (
-    NEEDS_ID, KEY_HASH, TOO_LONG, ID_CHARACTERS, TEXT, COST, COUNTS, CREDITS, MARKUP,
+    NEEDS_ID, KEY_HASH, TOO_LONG, ID_CHARACTERS, NESTED, TEXT, COST, COUNTS, CREDITS, MARKUP,
     CREATED_AT,
 )
 
@@ -46,6 +48,8 @@ NOT_UTF8 = (chr(0xD800), chr(0xDFFF), chr(0xD83D) + chr(0xDE00))
 #: The fields held to the id character rule, and what an id may hold.
 ID_FIELDS = ("id", "workspace_id")
 ID_ALLOWED = frozenset(string.ascii_letters + string.digits + "._:-")
+#: The fields the nested-value rule is about.
+NESTED_FIELDS = ("tool_calls", "app_categories", "tags")
 
 #: One change per rule that breaks that rule and no other.
 BREAKS: dict[str, dict[str, Any]] = {
@@ -53,6 +57,7 @@ BREAKS: dict[str, dict[str, Any]] = {
     KEY_HASH: {"key_hash": None},
     TOO_LONG: {"key_hash": "k" * 129},
     ID_CHARACTERS: {"workspace_id": "ws#1"},
+    NESTED: {"tool_calls": []},
     TEXT: {"app": "a" + NUL + "b"},
     COST: {"total_cost_microdollars": -1},
     COUNTS: {"tokens_prompt": -1},
@@ -197,8 +202,9 @@ def test_the_character_rule_is_for_the_two_ids_only() -> None:
     "bad", [NUL, *NOT_UTF8], ids=["nul", "first-surrogate", "last-surrogate", "surrogate-pair"],
 )
 def test_text_no_store_can_hold_is_refused_in_any_field(field: str, bad: str) -> None:
-    # in the two ids the character rule, which is checked first, answers
-    expected = ID_CHARACTERS if field in ID_FIELDS else TEXT
+    # In the two ids the character rule, which is checked first, answers;
+    # and text is not what the three nested fields may hold at all.
+    expected = ID_CHARACTERS if field in ID_FIELDS else NESTED if field in NESTED_FIELDS else TEXT
     assert _refusal(**{field: "a" + bad + "b"}) == expected
 
 
@@ -207,13 +213,19 @@ def test_text_no_store_can_hold_is_refused_in_any_field(field: str, bad: str) ->
     [
         {"tags": {"k": "v" + NUL}},
         {"tags": {"k" + NUL: "v"}},
+        {"tags": {"k": "v", "last": NOT_UTF8[1]}},
+        {"tags": {"k": "v", NOT_UTF8[2]: "last"}},
         {"app_categories": ["ok", NOT_UTF8[0]]},
-        {"tool_calls": [{"function": {"arguments": "x" + NOT_UTF8[1]}}]},
-        {"tool_calls": [{"parts": ("ok", ["deep", {"key" + NUL: 1}])}]},
+        {"app_categories": [NUL, "ok"]},
     ],
-    ids=["map-value", "map-key", "list-item", "nested-map-value", "tuple-list-map-key"],
+    ids=[
+        "map-value", "map-key", "last-map-value", "last-map-key", "last-list-item",
+        "first-list-item",
+    ],
 )
-def test_nested_text_is_held_to_the_same_rule(change: dict[str, Any]) -> None:
+def test_text_in_the_list_and_the_mapping_is_held_to_the_same_rule(
+    change: dict[str, Any],
+) -> None:
     assert _refusal(**change) == TEXT
 
 
@@ -223,18 +235,77 @@ def test_any_other_text_is_accepted() -> None:
     text = "caf" + chr(0xE9) + " " + chr(0x1F600) + " # " + chr(0x1) + chr(0x7F) + chr(0xFFFF)
     generation = _generation(
         app=text, provider_name=text, model=text, key_hash="kh#" + chr(0xE9),
-        tags={text: text}, app_categories=[text], tool_calls=[{"name": text, "parts": (text,)}],
+        tags={text: text}, app_categories=[text],
     )
     assert validate_prepaid_generation(generation) is None
 
 
-def test_a_structure_that_holds_itself_is_walked_once() -> None:
-    clean: list[Any] = ["ok"]
-    clean.append(clean)
-    assert validate_prepaid_generation(_generation(app_categories=clean)) is None
-    bad: list[Any] = ["a" + NUL]
-    bad.append(bad)
-    assert _refusal(app_categories=bad) == TEXT
+@pytest.mark.parametrize(
+    "value",
+    [[], [{}], [{"function": {"name": "f", "arguments": "{}"}}], (), {}, "calls", 0, False],
+)
+def test_a_record_with_tool_calls_is_refused(value: Any) -> None:
+    # even an empty list: Spanner's generation records would read it back as None
+    assert _refusal(tool_calls=value) == NESTED
+
+
+@pytest.mark.parametrize("value", [[], ["a"], ["a", "b", ""]])
+def test_a_list_of_text_is_accepted_as_app_categories(value: Any) -> None:
+    assert validate_prepaid_generation(_generation(app_categories=value)) is None
+
+
+def _holds_itself() -> list[Any]:
+    value: list[Any] = ["a"]
+    value.append(value)
+    return value
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, ("a",), "a", {"a"}, {"a": "b"}, ["a", 1], [1, "a"], [None], [["a"]], [b"a"],
+        [("a",)], [{"a": "b"}], _holds_itself(),
+    ],
+    ids=[
+        "none", "tuple", "text", "set", "mapping", "last-item-a-number", "first-item-a-number",
+        "item-none", "item-a-list", "item-bytes", "item-a-tuple", "item-a-mapping",
+        "holds-itself",
+    ],
+)
+def test_app_categories_that_are_not_a_list_of_text_are_refused(value: Any) -> None:
+    assert _refusal(app_categories=value) == NESTED
+
+
+@pytest.mark.parametrize(
+    "value", [{}, {"k": "v"}, {"": ""}, {"k": "v", "other": "w"}, collections.OrderedDict(k="v")],
+)
+def test_a_dict_of_text_to_text_is_accepted_as_tags(value: Any) -> None:
+    assert validate_prepaid_generation(_generation(tags=value)) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None, [("k", "v")], (("k", "v"),), "k=v", {"k": 1}, {1: "v"}, {"k": None}, {None: "v"},
+        {"k": ["v"]}, {"k": {"n": "v"}}, {b"k": "v"}, {"k": b"v"}, {"k": "v", "last": 1},
+        {"k": "v", 2: "last"}, collections.UserDict({"k": "v"}), MappingProxyType({"k": "v"}),
+    ],
+    ids=[
+        "none", "list-of-pairs", "tuple-of-pairs", "text", "value-a-number", "key-a-number",
+        "value-none", "key-none", "value-a-list", "value-a-mapping", "key-bytes", "value-bytes",
+        "last-value-a-number", "last-key-a-number", "a-mapping-that-is-not-a-dict",
+        "a-read-only-view",
+    ],
+)
+def test_tags_that_are_not_a_dict_of_text_to_text_are_refused(value: Any) -> None:
+    assert _refusal(tags=value) == NESTED
+
+
+def test_text_hidden_in_a_mapping_that_is_not_a_dict_is_refused() -> None:
+    # no store is asked: the mapping itself is refused before its text is read
+    assert _refusal(tags=collections.UserDict({"k": "v" + NUL})) == NESTED
+    hidden = [{"function": collections.UserDict({"name": "f" + NUL})}]
+    assert _refusal(tool_calls=hidden) == NESTED
 
 
 @pytest.mark.parametrize("value", [0, 1, INT64_MAX])

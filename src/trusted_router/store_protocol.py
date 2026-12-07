@@ -1203,8 +1203,10 @@ class Store(Protocol):
         lists the rules and their order. In short: ``id`` (at most 128
         characters), ``workspace_id`` (64) and ``key_hash`` (128) must be
         text, and the two ids may hold only ASCII letters and digits and
-        ``. _ : -``; no text anywhere in the record may hold a NUL character
-        or a surrogate code point; the cost and the token counts must be
+        ``. _ : -``; ``tool_calls`` must be ``None``, ``app_categories`` a
+        list of text and ``tags`` a ``dict`` of text to text; no text
+        anywhere in the record may hold a NUL character or a surrogate code
+        point; the cost and the token counts must be
         whole numbers from zero to 2**63 - 1, and so must each duration
         that is known (``None`` says it is not); the speed must be a finite
         number of at least zero, and not so small that the generation time
@@ -1245,16 +1247,21 @@ class Store(Protocol):
         ``key_hash`` the buyer key's ``ApiKey.hash`` (the key id, not its
         ``lookup_hash``): per-key Activity filters match on it, and a scoped
         key reads through ``GET /generation`` only the generations it made;
-        ``streamed = False`` and ``usage_estimated = False``; and one
-        ``created_at`` that is the same on every replay. The method itself
-        does not require these values.
+        ``streamed = False`` and ``usage_estimated = False``; ``tool_calls``
+        left ``None``; and one ``created_at`` that is the same on every
+        replay. Apart from ``tool_calls``, the method itself does not
+        require these values.
 
         Known limits of this version. The usage is not added to any API
         key's usage counter. The credits page's own "used" total does not
         include it: the money left the balance earlier, as a hold. No
         provider benchmark sample is written, so the usage is in no provider
-        benchmark and no public leaderboard. Spanner's generation records do
-        not keep ``tool_calls``.
+        benchmark and in no ranking built from benchmarks. What is built
+        from the Activity rows does count it: the public app directory, for
+        one, adds its tokens to the app the record names, as usage that is
+        not confidential (``pool`` is no provider registry key). A record
+        carries no tool calls. No rule bounds the size of a record beyond
+        the three lengths above.
         """
         ...
     def record_client_events_batch(self, payload: dict[str, Any]) -> None: ...

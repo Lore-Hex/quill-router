@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import json
 import threading
@@ -507,6 +508,41 @@ def test_spanner_prepaid_generation_legacy_entities_writes_both_and_one_outbox_r
 
 
 @pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_stores_a_named_provider_as_given(
+    generation_records_enabled: bool,
+) -> None:
+    # The method does not require the Pool label: what the caller names is
+    # what the record and the Activity row carry.
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    gen = dataclasses.replace(
+        _prepaid_pool_generation("gen-spanner-named-1"),
+        provider="anthropic",
+        provider_name="Anthropic",
+    )
+    as_given = dataclasses.replace(gen)
+
+    assert store.record_prepaid_generation(gen) is True
+    assert store.record_prepaid_generation(gen) is False
+
+    loaded = store.get_generation(gen.id)
+    assert loaded == as_given
+    assert loaded is not None
+    assert loaded.provider == "anthropic"
+    assert loaded.provider_name == "Anthropic"
+    assert len(database.operational_analytics_outbox) == 1
+    event = database.operational_analytics_outbox[0]
+    assert event["event_kind"] == "activity"
+    assert event["event_id"] == gen.id
+    payload = json.loads(str(event["payload"]))
+    assert payload["provider"] == "anthropic"
+    assert payload["provider_name"] == "Anthropic"
+    assert payload == activity_payload(as_given)
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
 def test_spanner_prepaid_generation_with_the_direct_sink_publishes_one_pool_row(
     generation_records_enabled: bool,
 ) -> None:
@@ -614,6 +650,27 @@ def test_spanner_prepaid_generation_refusal_opens_no_transaction(
     accepted = _prepaid_pool_generation("gen-spanner-refused")
     assert store.record_prepaid_generation(accepted) is True
     assert len(database.operational_analytics_outbox) == 1
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_without_param_types_opens_no_transaction(
+    generation_records_enabled: bool,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    store.generation_store._param_types = None
+    gen = _prepaid_pool_generation("gen-spanner-no-types")
+    tags_before = list(database.transaction_tags)
+
+    with pytest.raises(RuntimeError, match="^Spanner param types are not configured$"):
+        store.record_prepaid_generation(gen)
+
+    assert database.transaction_tags == tags_before
+    assert database.generation_records == {}
+    assert ("generation", gen.id) not in database.rows
+    assert database.operational_analytics_outbox == []
 
 
 @pytest.mark.parametrize("generation_records_enabled", [True, False])

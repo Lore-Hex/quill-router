@@ -107,25 +107,33 @@ def _derived_time_fits(tokens_completion: int, speed: float) -> bool:
     return speed == 0 or 1000 * (tokens_completion / speed) <= _INT64_MAX
 
 
+def _is_text_list(value: object) -> bool:
+    """A list whose items are all text."""
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _is_text_mapping(value: object) -> bool:
+    """A ``dict`` whose keys and values are all text."""
+    return isinstance(value, dict) and all(
+        isinstance(key, str) and isinstance(item, str) for key, item in value.items()
+    )
+
+
 def _texts(generation: Generation) -> Iterator[str]:
-    """Every text value the record holds: its fields, and the keys and values
-    of the lists and mappings nested in them."""
-    pending: list[object] = [
-        getattr(generation, field.name) for field in dataclasses.fields(generation)
-    ]
-    seen: set[int] = set()
-    while pending:
-        value = pending.pop()
+    """Every text value the record holds: its text fields, the items of
+    ``app_categories`` and the keys and values of ``tags``.
+
+    Called once those two are known to be a list of text and a mapping of
+    text to text, and ``tool_calls`` to be ``None``: nothing else nests.
+    """
+    for field in dataclasses.fields(generation):
+        value = getattr(generation, field.name)
         if isinstance(value, str):
             yield value
-        elif isinstance(value, (dict, list, tuple)) and id(value) not in seen:
-            # each container once, so one that holds itself ends the walk
-            seen.add(id(value))
-            if isinstance(value, dict):
-                pending.extend(value.keys())
-                pending.extend(value.values())
-            else:
-                pending.extend(value)
+    yield from generation.app_categories
+    for key, item in generation.tags.items():
+        yield key
+        yield item
 
 
 def _is_storable_text(value: str) -> bool:
@@ -166,12 +174,20 @@ def validate_prepaid_generation(generation: Generation) -> None:
         legacy Spanner workspace index key, so with it in either id two
         different generations could share one key there. Both ids are
         held to the one set; every id the stores make fits it.
+    ``prepaid_generation_nested_values_not_allowed``
+        ``tool_calls`` is not ``None``, ``app_categories`` is not a list of
+        text, or ``tags`` is not a ``dict`` of text to text. A usage record
+        keeps no tool calls: they hold model output, Spanner's generation
+        records drop them, and what they may nest is not something every
+        store can take. The other two travel to typed analytics columns
+        (an array of text, a map of text to text).
     ``prepaid_generation_text_not_storable``
-        some text in the record (any field, and any key or value of the
-        lists and mappings nested in them) holds a NUL character or a
-        surrogate code point. PostgreSQL JSON has no NUL; a surrogate is
-        not UTF-8, and the analytics store's JSON parser refuses a lone one.
-        (In ``id`` and ``workspace_id`` the rule above answers first.)
+        some text in the record (any text field, any item of
+        ``app_categories``, any key or value of ``tags``) holds a NUL
+        character or a surrogate code point. PostgreSQL JSON has no NUL; a
+        surrogate is not UTF-8, and the analytics store's JSON parser
+        refuses a lone one. (In ``id`` and ``workspace_id`` the character
+        rule above answers first.)
     ``prepaid_generation_cost_out_of_range``
         ``total_cost_microdollars`` is not a whole number from 0 to 2**63 - 1.
     ``prepaid_generation_counts_out_of_range``
@@ -200,7 +216,9 @@ def validate_prepaid_generation(generation: Generation) -> None:
     refuses would hold back the whole batch, for every tenant. They also
     keep one store from refusing what another accepts. Every other field
     travels as given and must hold a value of its declared type, as for any
-    other store call.
+    other store call. No rule bounds the size of a record beyond the three
+    lengths above: one too large for a backend's row fails there, as an
+    oversized record of any other writer does.
     """
     if not (
         isinstance(generation.id, str)
@@ -222,6 +240,12 @@ def validate_prepaid_generation(generation: Generation) -> None:
         and _ID_FORM.fullmatch(generation.workspace_id)
     ):
         raise ValueError("prepaid_generation_id_characters_not_allowed")
+    if not (
+        generation.tool_calls is None
+        and _is_text_list(generation.app_categories)
+        and _is_text_mapping(generation.tags)
+    ):
+        raise ValueError("prepaid_generation_nested_values_not_allowed")
     if not all(_is_storable_text(text) for text in _texts(generation)):
         raise ValueError("prepaid_generation_text_not_storable")
     if not _is_count(generation.total_cost_microdollars):
