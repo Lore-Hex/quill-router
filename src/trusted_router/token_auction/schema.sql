@@ -221,8 +221,10 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- Buyer orders screen: one owner's orders newest first, with order_id
+-- breaking creation-time ties for keyset paging.
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
-    ON auction_orders (owner, created_at DESC);
+    ON auction_orders (owner, created_at DESC, order_id DESC);
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at

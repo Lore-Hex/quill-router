@@ -536,7 +536,7 @@ INDEXES = {
     "auction_offers_one_per_model": (True, ["provider", "model", "grade"]),
     "auction_offers_by_owner": (False, ["owner", "sequence"]),
     "auction_orders_book": (False, ["grade", "deadline"]),
-    "auction_orders_by_owner": (False, ["owner", "created_at DESC"]),
+    "auction_orders_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
     "auction_grants_offered_by_order": (False, ["order_id", "created_at", "grant_id"]),
     "auction_grants_leases": (False, ["lease_expires_at"]),

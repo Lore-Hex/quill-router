@@ -28,14 +28,14 @@ session's ``TimeZone`` setting.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from typing import Any
 
 import psycopg
 from psycopg import errors
-from psycopg_pool import ConnectionPool
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
 
 from trusted_router.token_auction.book import (
     MAX_IDENTIFIER_BYTES,
@@ -67,7 +67,23 @@ _MAX_BIGINT = (1 << 63) - 1
 
 
 class ViewTimeout(AuctionError):
-    """A read-only view query exceeded the configured PostgreSQL statement timeout."""
+    """A read-only view query exceeded PostgreSQL's ``statement_timeout``.
+
+    Raised when PostgreSQL cancels a view query (``QueryCanceled``) because
+    execution ran longer than ``statement_timeout_ms``. Distinct from
+    ``ViewUnavailable``, which reports that no pooled connection could be
+    acquired.
+    """
+
+
+class ViewUnavailable(AuctionError):
+    """No database connection could be obtained from the pool for a view query.
+
+    Raised when acquiring a connection fails because the pool is closed
+    (``PoolClosed``) or because no connection became free within the timeout
+    the pool was built with (``PoolTimeout``). ``AuctionViews`` adds no
+    connection-wait bound of its own.
+    """
 
 
 # --- Audience-scoped result types --------------------------------------------
@@ -363,7 +379,14 @@ def _tape_day_from_row(grade: str, row: tuple[Any, ...]) -> TapeDay:
 
 
 class AuctionViews:
-    """Read-only, audience-scoped query views over the token auction database."""
+    """Read-only, audience-scoped query views over the token auction database.
+
+    Query execution is bounded by ``statement_timeout_ms`` (raising
+    ``ViewTimeout`` when exceeded). Waiting for a free connection from
+    ``pool`` is bounded solely by the timeout the pool was built with (this
+    class adds no wait bound of its own); an exhausted or closed pool raises
+    ``ViewUnavailable``.
+    """
 
     def __init__(
         self,
@@ -385,23 +408,33 @@ class AuctionViews:
         """Open one read-only transaction with a transaction-local statement timeout.
 
         Sets ``REPEATABLE READ`` when ``repeatable_read`` is true so multi-query
-        views observe a single snapshot. Translates PostgreSQL ``QueryCanceled``
-        into ``ViewTimeout`` and leaves the pooled connection clean.
+        views observe a single snapshot. Waiting for a connection is bounded
+        only by the timeout the pool was built with; ``PoolTimeout`` and
+        ``PoolClosed`` during acquisition raise ``ViewUnavailable``. PostgreSQL
+        ``QueryCanceled`` during the transaction raises ``ViewTimeout`` and
+        leaves the pooled connection clean.
         """
-        try:
-            with self._pool.connection() as conn, conn.transaction():
-                if repeatable_read:
-                    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                conn.execute("SET TRANSACTION READ ONLY")
-                conn.execute(
-                    "SELECT set_config('statement_timeout', %s, true)",
-                    [f"{self._statement_timeout_ms}ms"],
-                )
-                yield conn
-        except errors.QueryCanceled as exc:
-            raise ViewTimeout(
-                f"view query exceeded statement_timeout of {self._statement_timeout_ms}ms"
-            ) from exc
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(self._pool.connection())
+            except (PoolTimeout, PoolClosed) as exc:
+                raise ViewUnavailable(
+                    "could not obtain a database connection from the pool"
+                ) from exc
+            try:
+                with conn.transaction():
+                    if repeatable_read:
+                        conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    conn.execute("SET TRANSACTION READ ONLY")
+                    conn.execute(
+                        "SELECT set_config('statement_timeout', %s, true)",
+                        [f"{self._statement_timeout_ms}ms"],
+                    )
+                    yield conn
+            except errors.QueryCanceled as exc:
+                raise ViewTimeout(
+                    f"view query exceeded statement_timeout of {self._statement_timeout_ms}ms"
+                ) from exc
 
     # --- Provider side -------------------------------------------------------
 
@@ -482,12 +515,16 @@ class AuctionViews:
                         ORDER BY created_at DESC, grant_id DESC
                         LIMIT %s
                     ) g
-                    JOIN auction_offers f ON f.offer_id = g.offer_id
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
+                    JOIN auction_offers f ON f.offer_id = g.offer_id AND f.owner = %s
+                    LEFT JOIN LATERAL (
+                        SELECT provider_microdollars, fee_microdollars
+                        FROM auction_ledger_outbox
+                        WHERE grant_id = g.grant_id AND kind = 'charge'
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY g.created_at DESC, g.grant_id DESC
                     """,
-                    [seller, limit],
+                    [seller, limit, seller],
                 ).fetchall()
             elif offer_id is None:
                 assert cursor is not None
@@ -510,12 +547,16 @@ class AuctionViews:
                         ORDER BY created_at DESC, grant_id DESC
                         LIMIT %s
                     ) g
-                    JOIN auction_offers f ON f.offer_id = g.offer_id
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
+                    JOIN auction_offers f ON f.offer_id = g.offer_id AND f.owner = %s
+                    LEFT JOIN LATERAL (
+                        SELECT provider_microdollars, fee_microdollars
+                        FROM auction_ledger_outbox
+                        WHERE grant_id = g.grant_id AND kind = 'charge'
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY g.created_at DESC, g.grant_id DESC
                     """,
-                    [seller, before_ts, before_grant_id, limit],
+                    [seller, before_ts, before_grant_id, limit, seller],
                 ).fetchall()
             elif cursor is None:
                 rows = conn.execute(
@@ -536,12 +577,16 @@ class AuctionViews:
                         ORDER BY created_at DESC, grant_id DESC
                         LIMIT %s
                     ) g
-                    JOIN auction_offers f ON f.offer_id = g.offer_id
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
+                    JOIN auction_offers f ON f.offer_id = g.offer_id AND f.owner = %s
+                    LEFT JOIN LATERAL (
+                        SELECT provider_microdollars, fee_microdollars
+                        FROM auction_ledger_outbox
+                        WHERE grant_id = g.grant_id AND kind = 'charge'
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY g.created_at DESC, g.grant_id DESC
                     """,
-                    [seller, offer_id, limit],
+                    [seller, offer_id, limit, seller],
                 ).fetchall()
             else:
                 before_ts, before_grant_id = cursor
@@ -564,12 +609,16 @@ class AuctionViews:
                         ORDER BY created_at DESC, grant_id DESC
                         LIMIT %s
                     ) g
-                    JOIN auction_offers f ON f.offer_id = g.offer_id
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
+                    JOIN auction_offers f ON f.offer_id = g.offer_id AND f.owner = %s
+                    LEFT JOIN LATERAL (
+                        SELECT provider_microdollars, fee_microdollars
+                        FROM auction_ledger_outbox
+                        WHERE grant_id = g.grant_id AND kind = 'charge'
+                        LIMIT 1
+                    ) o ON true
                     ORDER BY g.created_at DESC, g.grant_id DESC
                     """,
-                    [seller, offer_id, before_ts, before_grant_id, limit],
+                    [seller, offer_id, before_ts, before_grant_id, limit, seller],
                 ).fetchall()
             return tuple(_seller_fill_from_row(row) for row in rows)
 
@@ -596,8 +645,12 @@ class AuctionViews:
                        SUM(COALESCE(o.provider_microdollars, 0)) AS earned_microdollars,
                        SUM(COALESCE(o.fee_microdollars, 0)) AS fee_microdollars
                 FROM auction_grants g
-                LEFT JOIN auction_ledger_outbox o
-                    ON o.grant_id = g.grant_id AND o.kind = 'charge'
+                LEFT JOIN LATERAL (
+                    SELECT provider_microdollars, fee_microdollars
+                    FROM auction_ledger_outbox
+                    WHERE grant_id = g.grant_id AND kind = 'charge'
+                    LIMIT 1
+                ) o ON true
                 WHERE g.seller = %s
                   AND g.status = 'settled'
                   AND g.updated_at >= (((now() AT TIME ZONE 'UTC')::date - %s)::timestamp AT TIME ZONE 'UTC')
@@ -941,4 +994,5 @@ __all__ = [
     "TapeGrade",
     "TapeRound",
     "ViewTimeout",
+    "ViewUnavailable",
 ]
