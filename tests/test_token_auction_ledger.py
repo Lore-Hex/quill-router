@@ -3460,7 +3460,7 @@ def test_worker_rejects_invalid_book_id_and_reads_fresh_id_every_call() -> None:
     ]
 
 
-def test_k9_two_schemas_same_order_and_grant_ids_debit_and_pay_separately(
+def test_k9_two_schemas_same_order_id_and_grant_numbers_debit_and_pay_separately(
     pg_dsn: str,
     admin_conn: psycopg.Connection[Any],
 ) -> None:
