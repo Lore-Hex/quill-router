@@ -4105,12 +4105,12 @@ def test_k4_event_ids_fit_limit_at_order_id_bound() -> None:
     max_order_id = "o" * MAX_ORDER_ID_BYTES
     hold_id = hold_event_id(TEST_BOOK_ID, max_order_id)
     release_id = ledger_event_id(TEST_BOOK_ID, f"release:{max_order_id}")
-    max_grant_id = f"grant-{MAX_ROUND_TOTAL:019d}-{MAX_ORDER_REQUESTS:07d}-{'f' * 8}"
+    max_grant_id = f"grant-{MAX_ROUND_TOTAL:019d}-{MAX_ORDER_REQUESTS:07d}-{'f' * 32}"
     charge_id = ledger_event_id(TEST_BOOK_ID, f"charge:{max_grant_id}")
 
     assert len(hold_id) == 154
     assert len(release_id) == 157
-    assert len(charge_id) == 70
+    assert len(charge_id) == 94
     assert len(hold_id) <= MAX_LEDGER_EVENT_ID_CHARS
     assert len(release_id) <= MAX_LEDGER_EVENT_ID_CHARS
     assert len(charge_id) <= MAX_LEDGER_EVENT_ID_CHARS
@@ -4191,12 +4191,17 @@ def test_k4_oversized_event_id_refused_without_ledger_call(
             updated_at=now,
         )
 
-    # 1. Hold: 160-char event_id succeeds; 161-char event_id fails with event_id_too_long and no ledger call.
-    hold_prefix_len = len(f"{AUCTION_HOLD_KIND}:{TEST_BOOK_ID}:")  # 26
-    ok_hold_oid = "h" * (MAX_LEDGER_EVENT_ID_CHARS - hold_prefix_len)
-    long_hold_oid = "h" * (MAX_LEDGER_EVENT_ID_CHARS - hold_prefix_len + 1)
-    assert len(hold_event_id(TEST_BOOK_ID, ok_hold_oid)) == MAX_LEDGER_EVENT_ID_CHARS
-    assert len(hold_event_id(TEST_BOOK_ID, long_hold_oid)) == MAX_LEDGER_EVENT_ID_CHARS + 1
+    # 1. Hold: the order's release id is the longer of the two (a prefix of 29 characters
+    # against 26), so it sets the bound. An order whose release id is 160 characters is
+    # held; with one more character the hold fails with event_id_too_long and no ledger
+    # call, although the hold's own id (158 characters) would fit: a hold whose release
+    # could never be applied would leave the buyer debited.
+    release_prefix_len = len(f"{EVENT_ID_PREFIX}{TEST_BOOK_ID}:release:")  # 29
+    ok_hold_oid = "h" * (MAX_LEDGER_EVENT_ID_CHARS - release_prefix_len)
+    long_hold_oid = "h" * (MAX_LEDGER_EVENT_ID_CHARS - release_prefix_len + 1)
+    assert len(ledger_event_id(TEST_BOOK_ID, f"release:{ok_hold_oid}")) == MAX_LEDGER_EVENT_ID_CHARS
+    assert len(ledger_event_id(TEST_BOOK_ID, f"release:{long_hold_oid}")) == MAX_LEDGER_EVENT_ID_CHARS + 1
+    assert len(hold_event_id(TEST_BOOK_ID, long_hold_oid)) == MAX_LEDGER_EVENT_ID_CHARS - 2
 
     fake = FakeLedger(balances={"ws-buyer": 10_000, "ws-seller": 0})
     ok_hold_row = LedgerInstruction(1, OutboxKind.HOLD, ok_hold_oid, None, 1_000, 0, 0, f"hold:{ok_hold_oid}", now, None, False)
@@ -6660,7 +6665,7 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
     )
     # A grant id has a fixed width: the round number and the fill number are zero
     # padded and the random part is eight hexadecimal characters.
-    assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{8}", grant.grant_id)
+    assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{32}", grant.grant_id)
     settled = book.settle_grant(
         grant.grant_id,
         "gw-1",
@@ -6680,7 +6685,7 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
     assert hold_id == f"auction_hold:{book_id}:{order_id}"
     assert charge_id == f"auction:{book_id}:charge:{grant.grant_id}"
     assert release_id == f"auction:{book_id}:release:{order_id}"
-    assert (len(hold_id), len(charge_id), len(release_id)) == (154, 70, 157)
+    assert (len(hold_id), len(charge_id), len(release_id)) == (154, 94, 157)
 
     for event_id, columns in (
         (hold_id, _HOLD_ID_COLUMNS),
@@ -6774,3 +6779,96 @@ def test_a_restored_database_whose_round_counter_went_back_still_pays_its_new_gr
     finally:
         _destroy_env(before)
         _destroy_env(after)
+
+
+def test_an_order_that_existed_at_the_restored_moment_is_charged_again_and_released_once(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+) -> None:
+    """What a restored book does if it carries on without being reconciled, which it must not.
+
+    The second schema stands for the first one restored to the moment after an
+    order's hold was taken and before its first round: the same identity and
+    the same order. In the lost history the order was charged and the rest of
+    its hold returned. The restored order clears again. Its hold is answered
+    from the ledger's memory, so the buyer is not debited twice. Its new grant
+    has a new id, so that provider is paid as well. Its release has the event
+    id of the release the ledger already applied, so nothing moves, and the
+    row is marked applied all the same. The buyer is debited the hold once and
+    gets one release; both grants' providers are paid; the platform bears the
+    second charge; nothing is left pending. This is why the operating rule in
+    the design document exists: a restored book is reconciled with the ledger
+    by hand before the market is switched on again.
+    """
+    hold = 20_000
+    store = InMemoryStore()
+    ws = _make_store_workspaces(store, [("buyer", 200_000), ("seller", 0)])
+    recording = _RecordingStore(store)
+    ledger = StoreAuctionLedger(recording)
+
+    lost = _create_env(pg_dsn, admin_conn)
+    restored = _create_env(pg_dsn, admin_conn)
+    try:
+        book_id = lost.book.book_id()
+        with restored.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "ALTER TABLE auction_book_identity DISABLE TRIGGER auction_book_identity_immutable"
+            )
+            conn.execute("UPDATE auction_book_identity SET book_id = %s", [book_id])
+            conn.execute(
+                "ALTER TABLE auction_book_identity ENABLE TRIGGER auction_book_identity_immutable"
+            )
+        assert restored.book.book_id() == book_id
+
+        charges: list[int] = []
+        for cur_env, tokens in ((lost, (10_001, 1_001)), (restored, (20_001, 2_001))):
+            worker = AuctionLedgerWorker(cur_env.book, ledger)
+            # In the restored book this is the order's hold again: the ledger answers that
+            # it is already made, and the worker records it as accepted.
+            grant = _funded_order_with_one_claimed_grant(
+                cur_env,
+                worker,
+                order_id="ord-kept",
+                buyer=ws["buyer"],
+                seller=ws["seller"],
+                quantity=1,
+                hold_microdollars=hold,
+            )
+            settled = cur_env.book.settle_grant(
+                grant.grant_id,
+                "gw-1",
+                delivered_quantity=1,
+                input_tokens=tokens[0],
+                output_tokens=tokens[1],
+                fee_bps=550,
+            )
+            charges.append(settled.charged_microdollars)
+            assert worker.apply("ord-kept") == DrainReport(
+                charge=KindReport(applied=1), release=KindReport(applied=1)
+            )
+            assert cur_env.book.pending_ledger_instructions(order_id="ord-kept") == ()
+            cur_env.assert_invariants()
+
+        first_charge, second_charge = charges
+        assert 0 < first_charge < second_charge < hold
+        first_share, _ = split_fee(first_charge, 550)
+        second_share, _ = split_fee(second_charge, 550)
+        hold_id = f"auction_hold:{book_id}:ord-kept"
+        release_id = f"auction:{book_id}:release:ord-kept"
+        buyer_calls = [call for call in recording.calls if call[1] == ws["buyer"]]
+        assert buyer_calls == [
+            ("debit", ws["buyer"], hold, hold_id),
+            ("credit", ws["buyer"], hold - first_charge, release_id),
+            ("debit", ws["buyer"], hold, hold_id),
+            ("credit", ws["buyer"], hold - second_charge, release_id),
+        ]
+        # One debit and one release reached the buyer's balance: the first of each.
+        assert _available(store, ws["buyer"]) == 200_000 - first_charge
+        assert len(store.list_credit_movements(ws["buyer"])) == 1
+        # Both providers' proceeds were paid.
+        assert _available(store, ws["seller"]) == first_share + second_share
+        # So both charges and the first release left a hold that held less than their sum
+        # by the second charge: that is the platform's loss.
+    finally:
+        _destroy_env(lost)
+        _destroy_env(restored)

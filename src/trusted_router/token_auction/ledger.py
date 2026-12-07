@@ -206,9 +206,11 @@ class KindReport:
     * ``applied``: instructions this pass applied (an accepted hold recorded,
       a charge marked applied, or a release marked applied).
     * ``refused``: holds the ledger refused and the book recorded as refused.
-    * ``failed``: instructions this pass left pending (a foreseen ledger error,
-      an unanswered hold, an invariant failure, an answer conflict, or an
-      unforeseen exception while that instruction was in hand).
+    * ``failed``: instructions this pass could not apply (a foreseen ledger
+      error, an unanswered hold, an invariant failure, an answer that
+      conflicts with the one already recorded for a hold, or an unforeseen
+      exception while that instruction was in hand). All but the conflict
+      leave the row pending.
 
     When two workers apply the same row at the same moment, both workers may
     count it.
@@ -951,7 +953,11 @@ class AuctionLedgerWorker:
         assert order is not None
 
         event_id = hold_event_id(book_id, order_id)
-        if len(event_id) > MAX_LEDGER_EVENT_ID_CHARS:
+        # The order's release must fit as well, and its id is the longer one:
+        # a hold whose release could never be applied would leave the buyer
+        # debited with no way back.
+        release_event_id = ledger_event_id(book_id, f"release:{order_id}")
+        if max(len(event_id), len(release_event_id)) > MAX_LEDGER_EVENT_ID_CHARS:
             return self._record_invariant_failure(instr, "event_id_too_long", counts)
         if instr.amount_microdollars == 0:
             outcome = HoldOutcome.ACCEPTED

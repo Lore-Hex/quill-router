@@ -118,9 +118,10 @@ MAX_OUTBOX_LIMIT = 10_000
 MAX_IDENTIFIER_BYTES = 255
 MAX_FREE_TEXT_BYTES = 1_000
 # An order id is tighter than other identifiers: the ledger worker builds the
-# event ids of an order's hold and release from it (a prefix of at most 16
-# characters), and the narrowest ledger column that stores an event id holds
-# 160 characters. A UTF-8 byte bound is also a character bound.
+# event ids of an order's hold and release from it and from this database's
+# identity (prefixes of 26 and 29 characters), and the narrowest ledger column
+# that stores an event id holds 160 characters. A UTF-8 byte bound is also a
+# character bound.
 MAX_ORDER_ID_BYTES = 128
 # The lookup hash of the API key that placed an order: stored, never read by
 # the auction's rules.
@@ -1768,12 +1769,13 @@ class AuctionBook:
                     offer_in_flight.get(fill.offer_id, offer.in_flight) + fill.quantity
                 )
 
-                # The id ends in a random part. The credit ledger remembers a
-                # grant's payment by this id for ever, and the round number and
-                # the fill number alone would repeat if this database were
-                # restored to an earlier moment: its round counter goes back.
+                # The id ends in a random part of sixteen bytes. The credit
+                # ledger remembers a grant's payment by this id for ever, and
+                # the round number and the fill number alone would repeat if
+                # this database were restored to an earlier moment: its round
+                # counter goes back.
                 grant_id = (
-                    f"grant-{round_info.clear_id:019d}-{idx:07d}-{secrets.token_hex(4)}"
+                    f"grant-{round_info.clear_id:019d}-{idx:07d}-{secrets.token_hex(16)}"
                 )
                 grant_row = conn.execute(
                     """
@@ -1985,7 +1987,11 @@ class AuctionBook:
         *,
         lease_seconds: int = 300,
     ) -> Grant:
-        """Extend the lease on a grant currently claimed by ``gateway_id``.
+        """Reset the lease on a grant currently claimed by ``gateway_id``.
+
+        The lease now ends ``lease_seconds`` after the database clock's present
+        moment. That replaces the old end and can be earlier than it: a
+        renewal does not add to what was left.
 
         An expired lease makes the grant eligible for ``lapse_grants``; it does
         not by itself refuse a renewal from the gateway that holds the grant.

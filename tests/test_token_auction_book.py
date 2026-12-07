@@ -3025,10 +3025,13 @@ def test_text_arguments_at_exact_utf8_byte_bounds_are_accepted_and_stored(env: B
             lifetime_seconds=60,
         )
     assert book.get_order(over_order_id) is None
-    # The longest ledger event ids built from an order id (prefixes of 13 and
-    # 16 characters) fit a 160-character ledger column.
+    # The longest ledger event ids built from an order id fit a 160-character
+    # ledger column: the worker puts `auction_hold:<identity>:` (26 characters)
+    # before it for a hold and `auction:<identity>:release:` (29) for a release.
     assert MAX_ORDER_ID_BYTES == 128
-    assert len("auction:release:") + MAX_ORDER_ID_BYTES <= 160
+    identity = "0" * 12
+    assert len(f"auction_hold:{identity}:") + MAX_ORDER_ID_BYTES == 154
+    assert len(f"auction:{identity}:release:") + MAX_ORDER_ID_BYTES == 157
 
     halted = book.halt_grade(exact_id, exact_reason)
     assert halted.halted is True
@@ -3245,10 +3248,39 @@ def test_place_order_stores_and_returns_the_api_key_hash(env: BookEnv) -> None:
         book.place_order(order_id="ord-plain", batch_id="batch-plain", api_key_hash="another", **params)
 
     # Every later reader of the order carries the hash: the hold's answer, a
-    # cancel, and the order as a round reads it.
+    # cancel, and a plain read.
     assert book.record_hold_result("ord-key", refused=False).api_key_hash == longest
     assert book.cancel_order("ord-key").api_key_hash == longest
     assert book.get_order("ord-key").api_key_hash == longest  # type: ignore[union-attr]
+
+    # So does an order that a round fills and whose grant then lapses: the round and
+    # the sweep both rewrite the order's row.
+    book.place_offer(
+        offer_id="off-key",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=50,
+        max_concurrency=1,
+    )
+    book.resume_offer("off-key")
+    book.place_order(
+        order_id="ord-round", batch_id="batch-round", api_key_hash="hash-round", **params
+    )
+    book.record_hold_result("ord-round", refused=False)
+    cleared = book.run_round("pro")
+    assert [grant.order_id for grant in cleared.grants] == ["ord-round"]
+    filled = book.get_order("ord-round")
+    assert filled is not None and filled.state.granted == 1
+    assert filled.api_key_hash == "hash-round"
+    (claimed,) = book.claim_grants("gw-1", limit=1)
+    env.expire_grant_lease(claimed.grant_id)
+    lapsed = book.lapse_grants(offered_max_age_seconds=3600)
+    assert [grant.grant_id for grant in lapsed.grants] == [claimed.grant_id]
+    reopened = book.get_order("ord-round")
+    assert reopened is not None and reopened.state.granted == 0
+    assert reopened.api_key_hash == "hash-round"
 
     one_over = longest + "a"
     with pytest.raises(RuleError, match="api_key_hash must be at most 128 UTF-8 bytes"):
@@ -3587,6 +3619,9 @@ def test_claim_and_renew_lease_lengths_are_exact_seconds(
         renewed = env.book.renew_lease(g.grant_id, "gw-1", lease_seconds=45)
     assert renewed.updated_at == t_renew
     assert renewed.lease_expires_at == t_renew + timedelta(seconds=45)
+    # A renewal replaces the lease: this one ends twenty seconds before the old one did.
+    assert renewed.lease_expires_at == claimed[0].lease_expires_at - timedelta(seconds=20)
+    assert "can be earlier" in (inspect.getdoc(AuctionBook.renew_lease) or "")
 
     env.assert_invariants()
 
@@ -9840,17 +9875,17 @@ def test_a_grant_id_is_its_round_number_its_fill_number_and_a_random_part(
     """The two numbers repeat if the database is restored to an earlier moment; the last part does not.
 
     The credit ledger remembers a grant's payment by the grant's id for ever,
-    so the last part comes from the system's strong random source, four bytes
+    so the last part comes from the system's strong random source, sixteen bytes
     for each grant.
     """
     asked: list[int] = []
-    real_token_hex = book_mod.secrets.token_hex
+    parts = iter(["0123456789abcdef" * 2, "fedcba9876543210" * 2])
 
-    def recording_token_hex(nbytes: int) -> str:
+    def known_token_hex(nbytes: int) -> str:
         asked.append(nbytes)
-        return real_token_hex(nbytes)
+        return next(parts)
 
-    monkeypatch.setattr(book_mod.secrets, "token_hex", recording_token_hex)
+    monkeypatch.setattr(book_mod.secrets, "token_hex", known_token_hex)
     book = env.book
     book.add_grade("pro")
     book.place_offer(
@@ -9881,11 +9916,15 @@ def test_a_grant_id_is_its_round_number_its_fill_number_and_a_random_part(
     assert result.round is not None
     numbered = f"grant-{result.round.clear_id:019d}-"
     ids = sorted(grant.grant_id for grant in result.grants)
-    assert [grant_id[:33] for grant_id in ids] == [numbered + "0000000", numbered + "0000001"]
+    # Each fill's id carries the random value asked for it, in fill order.
+    assert ids == [
+        numbered + "0000000-" + "0123456789abcdef" * 2,
+        numbered + "0000001-" + "fedcba9876543210" * 2,
+    ]
     for grant_id in ids:
-        assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{8}", grant_id)
-        assert len(grant_id) == 42
-    assert asked == [4, 4]
+        assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{32}", grant_id)
+        assert len(grant_id) == 66
+    assert asked == [16, 16]
     # The ids the round returned are the ones the book stored.
     assert sorted(grant.grant_id for grant in book.claim_grants("gw-1", limit=10)) == ids
     env.assert_invariants()

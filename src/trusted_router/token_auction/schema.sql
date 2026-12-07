@@ -10,6 +10,10 @@
 -- the outbox is drained continuously.
 --
 -- Every statement is idempotent, so the file can be applied on every start.
+-- It is written for a database that has never held an earlier version of it:
+-- there are no upgrade statements, and CREATE ... IF NOT EXISTS leaves an
+-- object that already exists as it is. From the first production database on,
+-- every change to an existing table or index needs its own upgrade statement.
 -- docs/design/token-auction.md explains the rules these tables encode.
 --
 -- What the tables refuse by themselves: an order state the lifecycle model
