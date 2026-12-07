@@ -204,6 +204,30 @@ read_scheduler_after_update() {
   return 1
 }
 
+# After `scheduler jobs update http` is attempted, the cadence change may have
+# landed and resumed the schedule even if the update call failed or the
+# read-back could not confirm it. Because a later release leaves any schedule
+# already at the every-minute cadence alone, exiting without pausing first
+# could leave rounds running without the operator having started them. Try to
+# pause without knowing the state (Cloud Scheduler refuses to pause a job that
+# is not ENABLED, so a refusal is expected when all is well), then verify
+# PAUSED before deciding between ERROR and CRITICAL.
+fail_after_unconfirmed_scheduler_update() {
+  local what_failed="$1"
+
+  gc scheduler jobs pause "$POOL_ROUND_SCHEDULER_NAME" \
+    --location="$TR_POOL_REGION" \
+    --quiet >/dev/null 2>&1 || true
+
+  if wait_scheduler_paused; then
+    echo "ERROR: ${what_failed} for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the schedule is PAUSED. A later release finishes the creation if the cadence is still the placeholder (${POOL_PLACEHOLDER_SCHEDULE}) and leaves the schedule alone if it is already every minute (${POOL_REAL_SCHEDULE})." >&2
+    exit 1
+  fi
+
+  echo "CRITICAL: ${what_failed} for Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the schedule may be RUNNING without the operator having started it. Check it with: gcloud --project ${PROJECT_ID} scheduler jobs describe ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION} --format='value(state,schedule)' and pause it with: gcloud --project ${PROJECT_ID} scheduler jobs pause ${POOL_ROUND_SCHEDULER_NAME} --location=${TR_POOL_REGION}" >&2
+  exit 1
+}
+
 finish_scheduler_creation() {
   local needs_pause="$1"
 
@@ -224,13 +248,11 @@ finish_scheduler_creation() {
   if ! gc scheduler jobs update http "$POOL_ROUND_SCHEDULER_NAME" \
       --schedule="$POOL_REAL_SCHEDULE" \
       "${scheduler_common[@]}" >/dev/null; then
-    echo "ERROR: failed to update Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} to its every-minute cadence; the next release will finish the creation." >&2
-    exit 1
+    fail_after_unconfirmed_scheduler_update "failed to update cadence"
   fi
 
   if ! read_scheduler_after_update; then
-    echo "ERROR: failed to read back Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} after updating its cadence; the next release will finish the creation." >&2
-    exit 1
+    fail_after_unconfirmed_scheduler_update "failed to confirm cadence after updating"
   fi
 
   if [ "$SCHEDULER_STATE" = "PAUSED" ]; then

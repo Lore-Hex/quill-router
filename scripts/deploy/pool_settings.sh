@@ -88,8 +88,10 @@ pool_resolve_database() {
 
   local document=""
   local attempt
+  # Discard gcloud's stderr on every attempt: with HTTP logging enabled, gcloud
+  # writes the response body (including the private address and CA PEM) there.
   for attempt in 1 2 3; do
-    if document="$(gc sql instances describe "$TR_POOL_SQL_INSTANCE" --format=json)" && [ -n "$document" ]; then
+    if document="$(gc sql instances describe "$TR_POOL_SQL_INSTANCE" --format=json 2>/dev/null)" && [ -n "$document" ]; then
       break
     fi
     document=""
@@ -100,7 +102,7 @@ pool_resolve_database() {
     fi
   done
   if [ -z "$document" ]; then
-    echo "ERROR: Pool is switched on (TR_POOL_DEPLOY) but the release cannot read the Cloud SQL instance ${TR_POOL_SQL_INSTANCE} in project ${PROJECT_ID}. The identity that runs the release needs permission cloudsql.instances.get on it (roles/cloudsql.viewer). Nothing was changed." >&2
+    echo "ERROR: Pool is switched on (TR_POOL_DEPLOY) but the release cannot read the Cloud SQL instance ${TR_POOL_SQL_INSTANCE} in project ${PROJECT_ID}. The identity that runs the release needs permission cloudsql.instances.get on it (roles/cloudsql.viewer). Nothing was changed. To see gcloud's own error, run: gcloud sql instances describe ${TR_POOL_SQL_INSTANCE} --project ${PROJECT_ID}" >&2
     return 1
   fi
 
@@ -132,23 +134,61 @@ pool_resolve_database() {
   return 0
 }
 
-# Print a text with Pool's values replaced by [redacted]: first any whole
-# argument the caller names (a --set-env-vars value), then the certificate
-# authority, the connection string, the address inside it, and the
-# workspace list. For gcloud output that is about to be shown: its error
-# text can repeat an argument it refused.
+# Print a text with Pool's values replaced by [redacted], longest first: any
+# whole argument the caller passes (such as a --set-env-vars value), the whole
+# certificate authority, the connection string, the whole workspace list, every
+# non-empty line of the certificate authority on its own, the address inside
+# the connection string, and each workspace id on its own. For gcloud output
+# that is about to be shown: its error text can repeat a refused argument,
+# including with newlines escaped or with one workspace id alone.
+#
+# This is a filter on text: it removes these values wherever their own
+# characters appear, whatever surrounds them. A rendering that changes the
+# characters themselves (percent-encoding, base64) is outside its scope, and
+# gcloud does not render its arguments that way.
 pool_redact_text() {
   local text="${1-}"
   if [ "$#" -gt 0 ]; then
     shift
   fi
+
+  local whole_list="${POOL_ALLOWED_WORKSPACES-}"
+  if [ "$whole_list" = "*" ]; then
+    whole_list=""
+  fi
+
   local needle
-  for needle in "$@" "${POOL_DATABASE_CA_PEM-}" "${POOL_DATABASE_URL-}" \
-      "${POOL_DATABASE_HOST-}" "${POOL_ALLOWED_WORKSPACES-}"; do
+  for needle in "$@" "${POOL_DATABASE_CA_PEM-}" "${POOL_DATABASE_URL-}" "$whole_list"; do
     if [ -n "$needle" ]; then
       text="${text//"$needle"/[redacted]}"
     fi
   done
+
+  if [ -n "${POOL_DATABASE_CA_PEM-}" ]; then
+    local cert_line=""
+    while IFS= read -r cert_line || [ -n "$cert_line" ]; do
+      if [ -n "$cert_line" ]; then
+        text="${text//"$cert_line"/[redacted]}"
+      fi
+    done <<<"${POOL_DATABASE_CA_PEM}"
+  fi
+
+  if [ -n "${POOL_DATABASE_HOST-}" ]; then
+    text="${text//"${POOL_DATABASE_HOST}"/[redacted]}"
+  fi
+
+  if [ -n "$whole_list" ]; then
+    local remaining="${whole_list},"
+    local workspace_id=""
+    while [ -n "$remaining" ]; do
+      workspace_id="${remaining%%,*}"
+      remaining="${remaining#*,}"
+      if [ -n "$workspace_id" ]; then
+        text="${text//"$workspace_id"/[redacted]}"
+      fi
+    done
+  fi
+
   printf '%s' "$text"
 }
 

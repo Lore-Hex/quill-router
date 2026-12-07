@@ -172,6 +172,14 @@ jobs:
           workload_identity_provider: projects/44325983244/locations/global/workloadIdentityPools/github-actions/providers/github
           service_account: tr-deploy@quill-cloud-proxy.iam.gserviceaccount.com
       - uses: Lore-Hex/quill-router/.github/actions/setup-gcloud@b4a639784c65566218e0018ad1552d5fa1d85c60 # main 2026-11-23
+      - name: Pool preflight (opt-in)
+        # Check Pool's variable, allow-list, and exchange database before taking
+        # the production deployment mutex so a bad setting never strands the
+        # lease. When TR_POOL_DEPLOY is unset or 0, this makes no cloud call.
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+          TR_AUCTION_ALLOWED_WORKSPACES: ${{ secrets.TR_AUCTION_ALLOWED_WORKSPACES || '' }}
+        run: bash scripts/deploy/pool_preflight.sh
       - name: Acquire production deployment mutex
         id: acquire_mutex
         env:

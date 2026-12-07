@@ -2240,26 +2240,30 @@ service's account, the only identity with a login on the exchange:
 
 - `trusted-router-pool-schema` applies the schema. Nothing schedules it and
   no release runs it: you run it by hand (5 minute limit).
-- `trusted-router-pool-round` runs one minute's round: it waits for the top
-  of the minute, clears each grade, then lapses grants and drains the
-  exchange's ledger outbox inside a 40 second budget (150 second limit).
+- `trusted-router-pool-round` runs one minute's round: started up to about
+  20 seconds into a minute it runs at once, and later than that it waits
+  for the next minute. It clears each grade, then lapses grants and drains
+  the exchange's ledger outbox inside a 40 second budget (150 second
+  limit).
 - `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
   starts the round job every minute. A release creates it paused and after
   that never changes it, whatever its state: whether rounds run is your
   `resume` and `pause` below and nothing else. To change its definition,
-  delete it; the next release recreates it, paused.
+  delete it; the next release recreates it, paused. The cadence is one run
+  a minute and one round per grade per calendar minute, and the database
+  enforces the second: the book refuses another round for a grade inside
+  the same calendar minute of the database's clock, whatever started the
+  run (a retry, an overlap, a run by hand). No setting changes that, and no
+  release passes one.
 
-A round waits for its minute, so two executions are normally alive at once
-and a slow one can overlap the next. Nothing prevents that, and it is safe
-with the one exception the ledger worker names itself: a second matcher on a
-grade is refused by the grade's row lock, the sweep skips rows another run
-holds, one order's ledger work is done by one run at a time, and every
-ledger entry carries its own event id. The exception: a run that loses its
-database session while its `hold` call is in flight can have that hold
-recorded as refused by the next run, and then land anyway. The late run
-returns it at once (`auction_ledger.hold_returned`); if every attempt to
-return it fails, it logs `auction_ledger.hold_return_failed` and the buyer
-has to be credited by hand (under "What to watch").
+A run that starts late waits for the next minute, and a slow one can run
+into the next, so two executions can be alive at once. Nothing prevents
+that, and it is harmless: a second matcher on a grade is refused by the
+grade's row lock and, once the first has cleared, by the rule of one round
+per calendar minute; the sweep skips rows another run holds; and the
+ledger work takes no lock, because the credit ledger answers each event id
+once, so a second run's calls for the same order are replays that move no
+money.
 
 A release re-images the service first and the jobs some minutes later, so
 for those minutes the round job runs the previous image. A change the
@@ -2350,7 +2354,8 @@ role is lent only for the minutes between them.
 
    Proof: one line, `auction_schema.applied`, whose JSON says
    `"schema":"auction"`, `"schema_created":true` and lists the three grades
-   under `added_grades`.
+   under `added_grades`. It also carries the book's identity as `book_id`,
+   twelve hexadecimal characters: write it down for step 6.
 
    ```bash
    gcloud logging read \
@@ -2368,11 +2373,19 @@ role is lent only for the minutes between them.
    exchange-postgres module). Whatever the outcome, do step 5 before you
    look into it.
 
-   The schema job creates what is missing and never alters a table that
-   exists. On this first run that is everything, because the database is
-   empty, so nothing else is needed. A column added to `schema.sql` after
-   this first run does NOT reach production by running the job again: it
-   needs its own reviewed step.
+   `schema.sql` describes the finished schema and carries no upgrade
+   statements: the job creates what is missing and never alters a table
+   that exists. That is right only for a database that has never held the
+   schema, so this first production run must be against the empty
+   database. A database is never emptied and used again: a new book is a
+   new database, with an identity of its own. The identity is one row in
+   `auction_book_identity`, written by this first run and never changed
+   afterwards. Every ledger event id carries it and the credit ledger
+   remembers event ids for ever, so a book that started again under the
+   same identity would have its first holds and payments answered as
+   already made. A change to `schema.sql` after this first run does NOT
+   reach production by running the job again: it needs its own reviewed
+   step.
 
 5. Take the role back:
 
@@ -2384,9 +2397,9 @@ role is lent only for the minutes between them.
 
    Proof: the `describe` of step 3 no longer names `cloudsqlsuperuser`.
 
-6. Prove the first run worked. The four checks are the ones in the header
-   of the module that created the database (quill-cloud-infra,
-   `modules/gcp/exchange-postgres`):
+6. Prove the first run worked. The first four checks are the ones in the
+   header of the module that created the database (quill-cloud-infra,
+   `modules/gcp/exchange-postgres`); the fifth is the book's identity:
 
    - The login is no longer a member of `cloudsqlsuperuser`: the proof of
      step 5.
@@ -2408,9 +2421,10 @@ role is lent only for the minutes between them.
        --update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false
      ```
 
-     It waits for the top of the minute and logs one `auction_tick.report`
-     line with a round per grade (read it as in step 4, with the job name
-     `trusted-router-pool-round` and the text `"auction_tick."`). The
+     It logs one `auction_tick.report` line with a round per grade, after
+     waiting for the next minute if it started late in this one (read it
+     as in step 4, with the job name `trusted-router-pool-round` and the
+     text `"auction_tick."`). The
      override keeps this one execution from recording the heartbeat (it logs
      `heartbeat record failed` instead, which is the point): a recorded
      heartbeat starts the staleness clock under "What to watch", and the
@@ -2418,8 +2432,15 @@ role is lent only for the minutes between them.
 
      The execution should end well inside its 150 second limit (the list
      under "What to watch" shows how long it ran): starting up, the wait
-     for the minute (up to 55 seconds) and the round's 40 second budget
-     all have to fit.
+     for the next minute when it starts too late for this one (about 40
+     seconds at most) and the round's 40 second budget all have to fit.
+   - The identity row exists, and a second run of the schema job leaves it
+     unchanged: the `book_id` on the second run's `auction_schema.applied`
+     line (the second check above) is the one the first run printed in
+     step 4. A different value, or none, stops you here: do not go live.
+     The same twelve characters are the middle of every ledger event id of
+     this book (`auction_hold:<identity>:<order>`), for as long as it
+     exists.
 
 ### Going live
 
@@ -2505,6 +2526,44 @@ or the schedule, which stay as you left them (delete them by hand with
 `gcloud run jobs delete` and `gcloud scheduler jobs delete` if they are to
 go).
 
+### Before and after a restore of the exchange database
+
+This is a rule, not advice.
+
+**Before** the exchange database is restored to an earlier moment (from a
+backup, or to a point in time), switch the market off. Stop the rounds:
+
+```bash
+gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
+  --project=quill-cloud-proxy --location=us-central1
+```
+
+and close the service to orders, then let one release run:
+
+```bash
+gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
+```
+
+The service takes orders until that release has finished, so the restore
+waits for it. (`0` closes the service as well; `dark` keeps the jobs on
+the release image.) The stale-heartbeat page under "What to watch" fires
+while the schedule is paused; here that is expected.
+
+**After** the restore, the market stays off until the book has been
+reconciled with the credit ledger by hand. No command switches it back on
+before that: not the `resume` of the schedule, not `TR_POOL_DEPLOY=1`, and
+not a round run by hand. The credit ledger is not restored with the book,
+so after a restore the ledger is ahead of the book: charges it has already
+paid would be paid again for work that clears again, and holds taken in
+the lost interval stay debited with no order behind them.
+
+Nothing in the code detects a restored book. A fence that does is planned
+and not built, and there is no tool for the reconciliation yet, so this
+rule is the only protection.
+
+A failover of the database's regional pair is not a restore: it loses
+nothing, and none of this applies.
+
 ### What to watch
 
 - **The heartbeat.** A round that was not a total failure records
@@ -2532,21 +2591,31 @@ go).
 - **Instructions that did not apply.** A single instruction that fails does
   not raise `error_count`: the report stays at INFO and the heartbeat is
   recorded. It shows as `"failed"` above zero in the report's `ledger`
-  part, with one line naming the order (`auction_ledger.failed`,
-  `auction_ledger.order_error`, `auction_ledger.invariant_failed` or
-  `auction_ledger.hold_return_failed`). A failed instruction stays pending
-  and the next run tries it again, so a `"failed"` that clears by itself
-  was a passing ledger error. Two lines mean money needs a person:
+  part (beside `"applied"` and `"refused"`), with one line naming the
+  order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
+  `auction_ledger.hold_answer_conflict`, `auction_ledger.invariant_failed`
+  or `auction_ledger.order_error`. A failed instruction stays pending,
+  keeps the later instructions of its own order waiting (and of no other
+  order), and is tried again by the next run. Trying again moves no money
+  twice, because the credit ledger answers each event id once. So a
+  `"failed"` that clears by itself was a passing ledger error
+  (`auction_ledger.failed` with `reason=store_error`, or a hold the ledger
+  had not answered yet). These do not clear by themselves and need a
+  person:
+  - `auction_ledger.failed` with `reason=missing_credit_account`: the
+    workspace on the line has no credit account, so a provider's earnings
+    (`charge`) or a buyer's returned hold (`release`) cannot be paid. A
+    charge that waits keeps that order's release waiting behind it.
   - `auction_ledger.invariant_failed`: the worker refused an instruction
-    because the order's own numbers do not add up. It stays pending and
-    fails again every run until someone looks.
-  - `auction_ledger.hold_return_failed`: a late hold was taken from a buyer
-    and could not be given back (the overlap exception under "What a
-    release does"). Nothing pending will return it. Credit the buyer the
-    amount on the line (`amount_microdollars`) by hand
-    ([Credit ledger operations](#credit-ledger), "Grant credit"), under an
-    event id that names the order, so the same line is never credited
-    twice. The line carries the workspace, the order and the amount.
+    because the order's own numbers do not add up. It fails again every run
+    until someone looks.
+  - `auction_ledger.hold_answer_conflict`: the ledger's answer about a hold
+    contradicts the one the exchange already recorded for that order.
+  - `auction_ledger.order_error`: an exception nobody foresaw while one
+    order was being applied; the line names its type and where it was
+    raised. The drain counts the ones raised with no instruction in hand
+    as `order_errors`, which is part of `"failed"`. This line has an alert
+    (below).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
@@ -2554,10 +2623,16 @@ go).
   queue, not that everything in it was applied, so read `"failed"` beside
   it: the same count above zero minute after minute is a stuck instruction.
 
-Alerts owed, on the pattern of `scripts/deploy/gateway_reliability.sh` (one
-policy file each under `scripts/deploy/gateway-alerts/`, applied by the
-"Configure Gateway Reliability Alerts" workflow): a failed execution of the
+One alert is written, on the pattern of
+`scripts/deploy/gateway_reliability.sh` (one policy file each under
+`scripts/deploy/gateway-alerts/`, applied by the "Configure Gateway
+Reliability Alerts" workflow, which only you start):
+`scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml` fires on any
+`auction_ledger.order_error` line of the round job, that is on
+`order_errors` above zero and on the same exception raised with an
+instruction in hand. It pages only once that workflow has been run with
+`--apply` since the file landed. Still owed: a failed execution of the
 round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
-report's `ledger` part, and the two lines that need a person; and, once the
-exchange reports it, the age of the oldest unapplied ledger instruction.
-Only the heartbeat pages today.
+report's `ledger` part minute after minute; the other lines that need a
+person; and, once the exchange reports it, the age of the oldest unapplied
+ledger instruction. Until then only the heartbeat and that one alert page.

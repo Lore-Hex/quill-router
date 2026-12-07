@@ -7,6 +7,7 @@ import argparse
 import ipaddress
 import json
 import re
+import ssl
 import sys
 from collections.abc import Mapping
 from typing import Any, NoReturn
@@ -138,7 +139,14 @@ def resolve_ca_pem(instance: Mapping[str, Any]) -> str:
         raise ValueError(
             "serverCaCert.cert contains trailing text, a truncated block, or a non-certificate block"
         )
-    return "\n".join(blocks)
+    pem_text = "\n".join(blocks)
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem_text)
+    except (ssl.SSLError, ValueError) as exc:
+        raise ValueError(
+            "the server certificate authority is not a certificate that can be loaded"
+        ) from exc
+    return pem_text
 
 
 def _read_instance_document() -> Mapping[str, Any]:

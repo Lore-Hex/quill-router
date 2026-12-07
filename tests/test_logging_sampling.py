@@ -954,6 +954,14 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
         "billing-5xx.yaml": run_request(500, "0.4s", "https://x/internal/gateway/settle"),
         "client-invisible-outage.yaml": run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t"),
         "client-telemetry-stale.yaml": run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale"),
+        "pool-ledger-order-error.yaml": {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
+            "textPayload": (
+                "ERROR:trusted_router.token_auction.ledger:auction_ledger.order_error "
+                "order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1"
+            ),
+        },
     }
     assert sorted(alerts) == sorted(entries)
     for name, alert_filter in alerts.items():

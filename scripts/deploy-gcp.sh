@@ -20,6 +20,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/deploy/_lib.sh
 source "${SCRIPT_DIR}/deploy/_lib.sh"
 
+# Check Pool's variable, allow-list, and exchange database before mutating
+# infrastructure, migrations, images, or secrets; unset or 0 makes no cloud call.
+bash "${SCRIPT_DIR}/deploy/pool_preflight.sh"
+
 bash "${SCRIPT_DIR}/deploy/infra.sh"
 GCP_PROJECT_ID="$PROJECT_ID" \
 SPANNER_INSTANCE_ID="$SPANNER_INSTANCE_ID" \
