@@ -107,6 +107,7 @@ locals {
     "trustedrouter-openai-api-key",
     "trustedrouter-parasail-api-key",
     "trustedrouter-pearl-api-key",
+    "trustedrouter-perceptron-inc-api-key",
     "trustedrouter-perplexity-api-key",
     "trustedrouter-phala-confidential-api-key",
     "trustedrouter-privatemode-api-key",
@@ -156,6 +157,8 @@ resource "google_secret_manager_secret_iam_member" "direct_provider_secret_reade
   for_each = {
     for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :
     "${pair[0]}/${pair[1]}" => { reader = pair[0], secret_id = pair[1] }
+    # Mk1.5 is bootstrapped inside the measured workload; deploy needs no key bytes.
+    if !(pair[0] == "deploy" && pair[1] == "trustedrouter-perceptron-inc-api-key")
   }
 
   project   = local.gcp_project_id

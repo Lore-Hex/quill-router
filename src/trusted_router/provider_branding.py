@@ -96,6 +96,7 @@ PROVIDER_BRANDS: dict[str, ProviderBrand] = {
     "nextbit": ProviderBrand("https://nextbit256.com/"),
     "nextbit-eu": ProviderBrand("https://nextbit256.com/"),
     "perceptron": ProviderBrand("https://perceptron.cloud/"),
+    "perceptron-inc": ProviderBrand("https://www.perceptron.inc/"),
     "perplexity": ProviderBrand("https://www.perplexity.ai/"),
     "reka": ProviderBrand("https://www.reka.ai/"),
     "riverflow": ProviderBrand("https://www.riverflow.ai/"),

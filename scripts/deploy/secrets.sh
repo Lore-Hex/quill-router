@@ -242,6 +242,7 @@ ensure_secret_from_env_file "AION_LABS_API_KEY" "trustedrouter-aion-labs-api-key
 ensure_secret_from_env_file "SAMBANOVA_API_KEY" "trustedrouter-sambanova-api-key"
 ensure_secret_from_env_file "ARCEE_API_KEY" "trustedrouter-arcee-api-key"
 ensure_secret_from_env_file "INCEPTION_API_KEY" "trustedrouter-inception-api-key"
+ensure_secret_from_env_file "PERCEPTRON_INC_API_KEY" "trustedrouter-perceptron-inc-api-key"
 ensure_secret_from_env_file "IONET_API_KEY" "trustedrouter-io-net-api-key" "IO_NET_API_KEY"
 ensure_secret_from_env_file "SCALEWAY_SECRET_KEY" "trustedrouter-scaleway-api-key"
 ensure_secret_from_env_file "FEATHERLESS_API_KEY" "trustedrouter-featherless-api-key"
