@@ -1812,9 +1812,9 @@ PROVIDERS: dict[str, Provider] = {
         supports_byok=False,
         provider_policy=(
             "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Perplexity account. Sonar runs with "
-            "low search context and its first-party token and fixed successful-request "
-            "charges settle exactly. This route is Open."
+            "is tracked for TrustedRouter's Perplexity account. Sonar is held: "
+            "Perplexity now charges Agent API tool calls per invocation, not the "
+            "fixed per-request fee our Sonar integration supports."
         ),
         provider_policy_url="https://docs.perplexity.ai/",
     ),

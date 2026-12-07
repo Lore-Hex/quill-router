@@ -20,12 +20,14 @@ MANIFEST_PATH = (
 )
 MANIFEST_STALE_FALLBACK = True
 EXPLICIT_MODEL_MAP = {
+    "solar-mini-4-5": "upstage/solar-mini-4-5",
     "solar-pro2": "upstage/solar-pro2",
     "solar-pro3": "upstage/solar-pro3",
     "solar-pro4": "upstage/solar-pro4",
 }
 
 _DISPLAY_MODEL_MAP = {
+    "Solar Mini 4.5": "upstage/solar-mini-4-5",
     "Solar Pro 2": "upstage/solar-pro2",
     "Solar Pro 3": "upstage/solar-pro3",
     "Solar Pro 4": "upstage/solar-pro4",
@@ -209,6 +211,9 @@ CATALOG = DirectOpenAIProvider(
         api_key_env="UPSTAGE_API_KEY",
         explicit_model_map=EXPLICIT_MODEL_MAP,
         price_loader=_load_prices,
+        canary_max_tokens=96,
+        canary_require_visible_content=True,
+        canary_require_usage=True,
         expected_models=("upstage/solar-pro4",),
         pricing_source_url=PRICING_URL,
     ),
