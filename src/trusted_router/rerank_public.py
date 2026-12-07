@@ -12,7 +12,7 @@ _TEXT_DOCUMENT = {
 RERANK_OPENAPI: dict[str, Any] = {
     "summary": "Rerank text documents",
     "description": (
-        "Voyage rerank models on the GCP API hosts: the default api.trustedrouter.com "
+        "Text rerank models on the GCP API hosts: the default api.trustedrouter.com "
         "and EU regional api-europe-west4.quillrouter.com. Not yet served on the AWS "
         "or Azure API hosts. Synchronous, prepaid credits only, at the model's listed "
         "price per input token: the query is counted once per document plus every document. "

@@ -17,6 +17,7 @@ import pytest
 
 from tests.fakes.spanner import make_fake_store
 from trusted_router.receipt_keys import (
+    RECEIPT_KEY_GCP_NONCE_LABEL,
     b64url_encode,
     receipt_attestation_sha256,
     receipt_key_commitment,
@@ -40,9 +41,20 @@ def _kid(jwk: dict[str, str]) -> str:
 
 def _document(marker: str, *, seen: str = "2026-10-01T00:00:00Z") -> ReceiptKey:
     jwk = _jwk()
+    commitment_hex = receipt_key_commitment(jwk).hex()
     header = b64url_encode(json.dumps({"alg": "RS256"}).encode())
     payload = b64url_encode(
-        json.dumps({"eat_nonce": [receipt_key_commitment(jwk).hex()], "marker": marker}).encode()
+        json.dumps(
+            {
+                "eat_nonce": [
+                    "11" * 32,
+                    "22" * 32,
+                    commitment_hex,
+                    f"{RECEIPT_KEY_GCP_NONCE_LABEL}{commitment_hex}",
+                ],
+                "marker": marker,
+            }
+        ).encode()
     )
     return ReceiptKey(
         kid=_kid(jwk),

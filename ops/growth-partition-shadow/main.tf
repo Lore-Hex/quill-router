@@ -24,13 +24,15 @@ provider "google" {
   region  = local.region
 }
 
-variable "verified_image" {
-  type        = string
-  description = "Digest built by the green deploy-growth-sync workflow from a commit containing partition_shadow."
-  validation {
-    condition     = can(regex("^us-central1-docker[.]pkg[.]dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:[0-9a-f]{64}$", var.verified_image))
-    error_message = "A pinned growth-sync image digest, not a tag, is required."
-  }
+# The worker whose output this job checks. Both must run the same code, so the
+# image is always the worker's; deploy-growth-sync updates the two together.
+data "google_cloud_run_v2_job" "sync" {
+  name     = "trusted-router-growth-sync"
+  location = local.region
+}
+
+locals {
+  image = data.google_cloud_run_v2_job.sync.template[0].template[0].containers[0].image
 }
 
 resource "google_service_account" "worker" {
@@ -82,7 +84,7 @@ resource "google_cloud_run_v2_job" "shadow" {
       timeout         = "240s"
       max_retries     = 0
       containers {
-        image   = var.verified_image
+        image   = local.image
         command = ["python"]
         args    = ["-m", "scripts.axiom_growth.partition_shadow"]
         resources {
@@ -97,6 +99,14 @@ resource "google_cloud_run_v2_job" "shadow" {
           value = google_storage_bucket.shadow.name
         }
       }
+    }
+  }
+  lifecycle {
+    # Which tool last updated the job, as deploy-growth-sync does with gcloud.
+    ignore_changes = [client, client_version]
+    precondition {
+      condition     = can(regex("^us-central1-docker[.]pkg[.]dev/quill-cloud-proxy/trusted-router/growth-sync@sha256:[0-9a-f]{64}$", local.image))
+      error_message = "The growth worker must run a pinned growth-sync image digest, not a tag."
     }
   }
 }

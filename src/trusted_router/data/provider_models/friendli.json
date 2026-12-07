@@ -258,7 +258,8 @@
         "parallel-tool-calls",
         "structured-outputs",
         "reasoning"
-      ]
+      ],
+      "retirement_at": "2026-12-28T00:00:00Z"
     },
     {
       "display_name": "google/gemma-4-31B-it",

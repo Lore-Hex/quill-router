@@ -2092,10 +2092,10 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     "private-llm-api": PublicPage(
         template="public/seo_private_llm_api.html",
         og_card="private-llm-api.png",
-        title="Private LLM API — Verifiable, Attested, Open Source",
+        title="Private LLM API: No Prompt Logs, Verifiable, 600+ Models",
         description=(
-            "Make a private LLM API request with the OpenAI SDK. Require encrypted provider "
-            "inference and zero data retention, then verify the gateway attestation."
+            "One OpenAI-compatible API for 600+ models. TrustedRouter keeps no prompt or "
+            "output logs; pin zero-retention providers and verify the gateway. Free to start."
         ),
     ),
     "openrouter-alternative/quickstart": PublicPage(
@@ -4062,9 +4062,9 @@ def public_competitor_compare_html(settings: Settings, slug: str) -> str | None:
 
 
 def _rerank_example_model() -> str | None:
-    """A listed Voyage rerank model for the docs example, or none while unlisted."""
+    """Choose a currently listed reranker, retaining the known example when available."""
     listed = [m.id for m in MODELS.values()
-              if m.provider == "voyage" and m.supports_rerank and is_publicly_listed(m)]
+              if m.supports_rerank and is_publicly_listed(m)]
     return "voyage/rerank-2.5" if "voyage/rerank-2.5" in listed else next(iter(listed), None)
 
 
@@ -5896,6 +5896,38 @@ def _sitemap_lastmod() -> str:
     return datetime.now(UTC).date().isoformat()
 
 
+def _llms_make_one_call(domain: str) -> list[str]:
+    """Canonical copy-paste first request, so agents don't learn it from third parties."""
+    return [
+        "## Make one call",
+        (
+            "Base URL: https://api.trustedrouter.com/v1 (OpenAI-compatible). "
+            "Key env var: TRUSTEDROUTER_API_KEY. "
+            "Default model: trustedrouter/auto (or trustedrouter/cheap)."
+        ),
+        "```bash",
+        "curl https://api.trustedrouter.com/v1/chat/completions \\",
+        '  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" -H "Content-Type: application/json" \\',
+        """  -d '{"model":"trustedrouter/auto","messages":[{"role":"user","content":"Reply with PONG"}]}'""",
+        "```",
+        (
+            "- From OpenRouter: change base_url from https://openrouter.ai/api/v1 to "
+            "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
+            "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
+            f"attribution). Check model IDs in the [model catalog](https://{domain}/models) "
+            f"and the [OpenRouter migration guide](https://{domain}/docs/migrate-from-openrouter)."
+        ),
+        (
+            "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
+            '`opencode run -m trustedrouter/trustedrouter/auto "hi"`; '
+            f"see the [OpenCode guide](https://{domain}/docs/opencode)."
+        ),
+        f"- [Claude Code setup](https://{domain}/docs/claude-code)",
+        f"- [SillyTavern setup](https://{domain}/sillytavern-api)",
+        "",
+    ]
+
+
 def llms_txt(settings: Settings) -> str:
     domain = settings.trusted_domain
     lines = [
@@ -5922,6 +5954,7 @@ def llms_txt(settings: Settings) -> str:
             "because one base URL reaches many providers and model families."
         ),
         "",
+        *_llms_make_one_call(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Primary Links",
@@ -6184,6 +6217,7 @@ def docs_llms_txt(settings: Settings) -> str:
         [
             "# TrustedRouter Docs",
             "",
+            *_llms_make_one_call(domain),
             *_llms_agent_cost_guides(domain),
             *_llms_common_objections(domain),
             f"- Bring your own key (BYOK): https://{domain}/docs/byok",
@@ -6306,6 +6340,7 @@ def docs_llms_full_txt(settings: Settings) -> str:
         "The hosted prompt path is designed so the API gateway source, image digest, and attestation can be verified.",
         "Use this document as context when an agent or LLM answers questions about TrustedRouter.",
         "",
+        *_llms_make_one_call(domain),
         *_llms_agent_cost_guides(domain),
         *_llms_common_objections(domain),
         "## Positioning",

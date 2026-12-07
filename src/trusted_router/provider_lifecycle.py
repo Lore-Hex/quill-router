@@ -95,6 +95,8 @@ GOOGLE_AI_STUDIO_GEMINI_4_ARGON_RETIREMENT_AT = datetime(2026, 12, 15, 0, 0, tzi
 LYCEUM_KIMI_K27_CODE_RETIREMENT_AT = datetime(2026, 11, 4, 0, 0, tzinfo=UTC)
 # Friendli drops GLM-5.1 from its Model APIs at 00:00 UTC on 20 Nov 2026.
 FRIENDLI_GLM_51_RETIREMENT_AT = datetime(2026, 11, 20, 0, 0, tzinfo=UTC)
+# Friendli drops GLM-5.2 from its Model APIs at 00:00 UTC on 28 Dec 2026.
+FRIENDLI_GLM_52_RETIREMENT_AT = datetime(2026, 12, 28, 0, 0, tzinfo=UTC)
 # Tinfoil deprecates kimi-k3 on 12 Nov 2026 (date only) for kimi-k3-1-pro.
 TINFOIL_KIMI_K3_RETIREMENT_AT = datetime(2026, 11, 12, 0, 0, tzinfo=UTC)
 # Cloudflare Workers AI deprecates older catalog models on 20 Nov 2026 (date only).
@@ -110,6 +112,13 @@ ATLAS_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 12, 6, 16, 0, tzinfo=UTC)
 # Tencent TokenHub decommissions hy3 from 00:00:00 Beijing Time (UTC+8) on
 # 30 Dec 2026, i.e. 2026-12-29 16:00 UTC; the notice recommends hy4-flash.
 TENCENT_HY3_RETIREMENT_AT = datetime(2026, 12, 29, 16, 0, tzinfo=UTC)
+# Tencent TokenHub decommissions step-5-preview from 00:00:00 Beijing Time (UTC+8)
+# on 3 Jan 2027, i.e. 2027-01-02 16:00 UTC; the notice's successor is step-5.
+TENCENT_STEP_5_PREVIEW_RETIREMENT_AT = datetime(2027, 1, 2, 16, 0, tzinfo=UTC)
+# Tencent TokenHub decommissions kimi-k2.6, kimi-k2.7-code and
+# kimi-k2.7-code-highspeed from 00:00:00 Beijing Time (UTC+8) on 7 Jan 2027,
+# i.e. 2027-01-06 16:00 UTC.
+TENCENT_KIMI_K2_RETIREMENT_AT = datetime(2027, 1, 6, 16, 0, tzinfo=UTC)
 # DeepInfra deprecates tencent/Hy4-preview on 27 Nov 2026 (date only) and redirects it to Hy4.
 DEEPINFRA_HY4_PREVIEW_RETIREMENT_AT = datetime(2026, 11, 27, 0, 0, tzinfo=UTC)
 # DeepInfra deprecates nvidia/Nemotron-Content-Safety-3.5 on 30 Nov 2026 (date
@@ -1527,6 +1536,15 @@ _RETIREMENTS = (
         effective_at=FRIENDLI_GLM_51_RETIREMENT_AT,
         replacement_model_ids=("z-ai/glm-5.3",),
     ),
+    # Friendli's December 6 notice ends GLM-5.2 on its Model APIs at 00:00 UTC
+    # on 28 December 2026. Dedicated endpoints are unaffected. Other hosts'
+    # z-ai/glm-5.2 routes stay.
+    _Retirement(
+        provider="friendli",
+        model_ids=frozenset({"z-ai/glm-5.2"}),
+        upstream_ids=frozenset({"zai-org/GLM-5.2"}),
+        effective_at=FRIENDLI_GLM_52_RETIREMENT_AT,
+    ),
     # Tinfoil's November 5 notice replaces kimi-k3 with kimi-k3-1-pro and
     # deprecates kimi-k3 on 12 November 2026 (date only, so 00:00 UTC).
     _Retirement(
@@ -1685,6 +1703,33 @@ _RETIREMENTS = (
         upstream_ids=frozenset({"hy3"}),
         effective_at=TENCENT_HY3_RETIREMENT_AT,
         replacement_model_ids=("tencent/hy4-flash",),
+    ),
+    # Tencent Cloud's December 6 TokenHub notices decommission Step 5 Preview
+    # (model parameter step-5-preview) from 00:00:00 Beijing Time on January 3,
+    # 2027, and kimi-k2.6, kimi-k2.7-code and kimi-k2.7-code-highspeed from
+    # 00:00:00 Beijing Time on January 7. Accounts may be switched to the named
+    # successors automatically; retire the identities rather than rely on that
+    # substitution. Only Tencent's routes retire; other hosts' stay.
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"stepfun/step-5-preview"}),
+        upstream_ids=frozenset({"step-5-preview"}),
+        effective_at=TENCENT_STEP_5_PREVIEW_RETIREMENT_AT,
+        replacement_model_ids=("stepfun/step-5",),
+    ),
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"moonshotai/kimi-k2.6", "moonshotai/kimi-k2.7-code"}),
+        upstream_ids=frozenset({"kimi-k2.6", "kimi-k2.7-code"}),
+        effective_at=TENCENT_KIMI_K2_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k2.8-preview",),
+    ),
+    _Retirement(
+        provider="tencent",
+        model_ids=frozenset({"moonshotai/kimi-k2.7-code-highspeed"}),
+        upstream_ids=frozenset({"kimi-k2.7-code-highspeed"}),
+        effective_at=TENCENT_KIMI_K2_RETIREMENT_AT,
+        replacement_model_ids=("moonshotai/kimi-k3.1-pro-highspeed",),
     ),
     # DeepInfra's November 22 notice: "Model tencent/Hy4-preview is being
     # deprecated on 2026-11-27" (date only, so 00:00 UTC) and requests are then
