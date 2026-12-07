@@ -7,9 +7,10 @@ import json
 import logging
 import pathlib
 from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 import cbor2
 import dns.message
@@ -23,12 +24,19 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 
+from trusted_router import receipt_keys as receipt_keys_module
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 from trusted_router.receipt_keys import (
+    AWS_ATTESTATION_KIND,
+    AZURE_ATTESTATION_KIND,
+    GCP_ATTESTATION_KIND,
     GCP_AUDIENCE,
     GCP_ISSUER,
+    RECEIPT_KEY_GCP_NONCE_LABEL,
+    attestation_commits_to_jwk,
     b64url_encode,
+    gcp_attestation_image_digest,
     receipt_attestation_sha256,
     receipt_key_commitment,
     verify_gcp_attestation_chain,
@@ -154,6 +162,16 @@ def _signed_gcp_jwt(
     return f"{header_segment}.{payload_segment}.{b64url_encode(signature)}", jwks
 
 
+def _gcp_nonces(jwk: dict[str, str]) -> list[str]:
+    commitment_hex = receipt_key_commitment(jwk).hex()
+    return [
+        "11" * 32,
+        "22" * 32,
+        commitment_hex,
+        f"{RECEIPT_KEY_GCP_NONCE_LABEL}{commitment_hex}",
+    ]
+
+
 def _gcp_payload(
     jwk: dict[str, str],
     *,
@@ -161,7 +179,7 @@ def _gcp_payload(
     include_commitment: bool = True,
     marker: str | None = None,
 ) -> dict[str, object]:
-    nonces = [receipt_key_commitment(jwk).hex()] if include_commitment else ["00" * 32]
+    nonces = _gcp_nonces(jwk) if include_commitment else ["00" * 32]
     att_payload: dict[str, object] = {"eat_nonce": nonces}
     if marker is not None:
         att_payload["marker"] = marker
@@ -1285,7 +1303,7 @@ def test_collector_accepts_an_expired_but_authentic_history_document(
         "iat": now - 600,
         "nbf": now - 600,
         "dbgstat": "disabled-since-boot",
-        "eat_nonce": [receipt_key_commitment(jwk).hex()],
+        "eat_nonce": _gcp_nonces(jwk),
     }
     current_att, jwks = _signed_gcp_jwt(
         private_key, {**common_claims, "exp": now + 60}
@@ -2415,3 +2433,4047 @@ def test_a_page_read_past_its_time_bound_degrades_like_a_store_error(monkeypatch
         assert paged.status_code == 503
         assert paged.headers["x-trustedrouter-key-log-status"] == "degraded"
     assert bounds == [3.0] * 4
+
+
+def _labelled_gcp_commitment(jwk: dict[str, str]) -> str:
+    return RECEIPT_KEY_GCP_NONCE_LABEL + receipt_key_commitment(jwk).hex()
+
+
+def test_gcp_commitment_accepts_labelled_entry_last_in_four_entry_list() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, c_hex, _labelled_gcp_commitment(jwk)]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+
+
+def test_gcp_commitment_accepts_labelled_entry_last_in_five_entry_list() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt(
+        {"eat_nonce": ["11" * 32, "22" * 32, "33" * 32, c_hex, _labelled_gcp_commitment(jwk)]}
+    )
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+
+
+def test_gcp_commitment_accepts_labelled_entry_first_in_list() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": [_labelled_gcp_commitment(jwk), "11" * 32, "22" * 32, c_hex]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+
+
+def test_gcp_commitment_rejects_bare_hex_at_index_0() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": [c_hex, "11" * 32, "22" * 32, "33" * 32]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_bare_hex_at_index_2() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, c_hex, "33" * 32]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_bare_hex_at_last_index() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, "33" * 32, c_hex]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_labelled_entry_of_different_key() -> None:
+    jwk = _jwk(b"receipt-key-a")
+    other_jwk = _jwk(b"receipt-key-b")
+    token = _jwt({"eat_nonce": _gcp_nonces(other_jwk)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_top_level_nonces_claim() -> None:
+    jwk = _jwk()
+    token = _jwt({"nonces": _gcp_nonces(jwk)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_nested_eat_nonce_in_submods() -> None:
+    jwk = _jwk()
+    token = _jwt({"submods": {"x": {"eat_nonce": _gcp_nonces(jwk)}}})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_labelled_entry_inside_nested_list() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, [_labelled_gcp_commitment(jwk)]]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_eat_nonce_as_bare_labelled_string() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": _labelled_gcp_commitment(jwk)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_missing_eat_nonce() -> None:
+    jwk = _jwk()
+    token = _jwt({"iss": GCP_ISSUER})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_numeric_eat_nonce() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": 12345})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_object_eat_nonce() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": {"value": _labelled_gcp_commitment(jwk)}})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_uppercase_label_prefix() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, "RKV1" + c_hex]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_uppercase_commitment_hex() -> None:
+    jwk = _jwk()
+    c_hex = receipt_key_commitment(jwk).hex()
+    assert c_hex != c_hex.upper()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, RECEIPT_KEY_GCP_NONCE_LABEL + c_hex.upper()]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_leading_whitespace() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, " " + _labelled_gcp_commitment(jwk)]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_trailing_whitespace() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, _labelled_gcp_commitment(jwk) + " "]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_truncated_labelled_entry() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, _labelled_gcp_commitment(jwk)[:-1]]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_rejects_labelled_entry_with_extra_character() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": ["11" * 32, "22" * 32, _labelled_gcp_commitment(jwk) + "0"]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_numeric_list_element() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": [123, 456]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_null_list_element() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": [None]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_ignores_object_list_element_holding_labelled_string() -> None:
+    jwk = _jwk()
+    token = _jwt({"eat_nonce": [{"value": _labelled_gcp_commitment(jwk)}]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def _independent_commitment_hex(jwk: dict[str, str]) -> str:
+    raw_public_key = base64.urlsafe_b64decode(jwk["x"] + "=" * (-len(jwk["x"]) % 4))
+    return hashlib.sha256(b"inference-receipt-key-v1\x00" + raw_public_key).hexdigest()
+
+
+def _flip_hex_char(char: str) -> str:
+    return "0" if char != "0" else "1"
+
+
+def test_gcp_commitment_label_constant_is_literal_rkv1() -> None:
+    assert RECEIPT_KEY_GCP_NONCE_LABEL == "rkv1"
+
+
+@pytest.mark.parametrize(
+    "build_nonces",
+    [
+        pytest.param(lambda labelled: [labelled], id="alone-in-one-element-list"),
+        pytest.param(
+            lambda labelled: ["11" * 32, labelled, "22" * 32],
+            id="interior-index-without-bare-hex",
+        ),
+        pytest.param(
+            lambda labelled: ["11" * 32, labelled, "22" * 32, "33" * 32, "44" * 32, "55" * 32],
+            id="second-of-six-without-bare-hex",
+        ),
+        pytest.param(
+            lambda labelled: [123, None, ["nested"], {"a": 1}, labelled],
+            id="beside-non-string-elements",
+        ),
+        pytest.param(
+            lambda labelled: ["11" * 32, "22" * 32, labelled, "33" * 32],
+            id="third-of-four-without-bare-hex",
+        ),
+        pytest.param(
+            lambda labelled: ["11" * 32, "22" * 32, "33" * 32, labelled, "44" * 32, "55" * 32],
+            id="fourth-of-six-without-bare-hex",
+        ),
+    ],
+)
+def test_gcp_commitment_accepts_literal_rkv1_in_valid_list_shapes(build_nonces) -> None:
+    jwk = _jwk(b"f2-accept-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    token = _jwt({"eat_nonce": build_nonces(labelled)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+
+
+@pytest.mark.parametrize(
+    "build_payload",
+    [
+        pytest.param(lambda own, other: {"eat_nonce": [own, own]}, id="the-entry-twice"),
+        pytest.param(lambda own, other: {"eat_nonce": [own, own, own]}, id="the-entry-three-times"),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own, other]},
+            id="before-another-keys-labelled-entry",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [other, own]},
+            id="after-another-keys-labelled-entry",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [other, own, other]},
+            id="between-two-labelled-entries-of-another-key",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own, own + "0", own[:-1], "rkv1", own.upper()]},
+            id="beside-malformed-copies-of-itself",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own], "nonces": ["wrong"]},
+            id="beside-a-nonces-claim",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own], "nonces": [other]},
+            id="beside-a-nonces-claim-holding-another-keys-entry",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own], "nonce": "wrong"},
+            id="beside-a-singular-nonce-claim",
+        ),
+        pytest.param(
+            lambda own, other: {"eat_nonce": [own], "EAT_NONCE": [other]},
+            id="beside-a-differently-cased-claim",
+        ),
+        pytest.param(
+            lambda own, other: {
+                "eat_nonce": [own],
+                "submods": {"container": {"eat_nonce": [other], "nonces": [other]}},
+            },
+            id="beside-nested-claims-of-the-same-names",
+        ),
+    ],
+)
+def test_gcp_commitment_accepts_the_exact_entry_whatever_else_the_token_carries(
+    build_payload,
+) -> None:
+    # The rule is "some direct string element equals the labelled entry". It
+    # is not "exactly one", not "the last labelled entry", and no other claim
+    # in the token can turn the answer into a refusal.
+    jwk = _jwk(b"f3-accept-key")
+    other_jwk = _jwk(b"f3-other-key")
+    third_jwk = _jwk(b"f3-third-key")
+    own = "rkv1" + _independent_commitment_hex(jwk)
+    other = "rkv1" + _independent_commitment_hex(other_jwk)
+    assert own != other
+    payload = build_payload(own, other)
+    token = _jwt(payload)
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+    # The same token speaks for another key only if that key's own entry is a
+    # direct element of the top-level list, and never for a third key.
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, other_jwk) is (
+        other in payload["eat_nonce"]
+    )
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, third_jwk) is False
+
+
+@pytest.mark.parametrize(
+    "build_nonces",
+    [
+        pytest.param(lambda c_hex: ["aaaa" + c_hex], id="four-lowercase-hex-prefix"),
+        pytest.param(lambda c_hex: ["rkv2" + c_hex], id="rkv2-prefix"),
+        pytest.param(lambda c_hex: ["rkv" + c_hex], id="rkv-prefix"),
+        pytest.param(lambda c_hex: ["RKV1" + c_hex], id="uppercase-rkv1-prefix"),
+        pytest.param(
+            lambda c_hex: ["rkv1" + c_hex[:-1] + _flip_hex_char(c_hex[-1])],
+            id="last-hex-char-changed",
+        ),
+        pytest.param(
+            lambda c_hex: ["rkv1" + _flip_hex_char(c_hex[0]) + c_hex[1:]],
+            id="first-hex-char-changed",
+        ),
+        pytest.param(lambda c_hex: ["0" + "rkv1" + c_hex], id="leading-zero-prefix"),
+        pytest.param(lambda c_hex: ["rkv1" + c_hex + "0"], id="trailing-zero-suffix"),
+        pytest.param(
+            lambda c_hex: [c_hex, c_hex, c_hex, c_hex],
+            id="bare-hex-in-every-position",
+        ),
+        pytest.param(
+            lambda c_hex: [c_hex, "11" * 32, c_hex, "22" * 32, c_hex],
+            id="bare-hex-every-position-with-unrelated-hex",
+        ),
+        pytest.param(lambda c_hex: [], id="empty-list"),
+        pytest.param(
+            lambda c_hex: ["rkv1" + c_hex[:31] + _flip_hex_char(c_hex[31]) + c_hex[32:]],
+            id="interior-hex-char-changed",
+        ),
+        pytest.param(lambda c_hex: ["rxx1" + c_hex], id="label-middle-characters-changed"),
+        pytest.param(lambda c_hex: ["rkx1" + c_hex], id="label-third-character-changed"),
+        pytest.param(lambda c_hex: ["rxv1" + c_hex], id="label-second-character-changed"),
+        pytest.param(lambda c_hex: ["\trkv1" + c_hex], id="leading-tab"),
+        pytest.param(lambda c_hex: ["rkv1" + c_hex + "\t"], id="trailing-tab"),
+        pytest.param(lambda c_hex: ["\nrkv1" + c_hex], id="leading-newline"),
+        pytest.param(lambda c_hex: ["rkv1" + c_hex + "\n"], id="trailing-newline"),
+        pytest.param(lambda c_hex: ["rkv1" + c_hex + "\r\n"], id="trailing-crlf"),
+        pytest.param(lambda c_hex: ["rkv1" + c_hex + "\x00"], id="trailing-nul"),
+    ],
+)
+def test_gcp_commitment_rejects_malformed_literal_entries(build_nonces) -> None:
+    jwk = _jwk(b"f2-reject-entry-key")
+    c_hex = _independent_commitment_hex(jwk)
+    token = _jwt({"eat_nonce": build_nonces(c_hex)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+@pytest.mark.parametrize(
+    "claim_name",
+    [
+        pytest.param("nonce", id="nonce"),
+        pytest.param("nonces", id="nonces"),
+        pytest.param("EAT_NONCE", id="EAT_NONCE"),
+        pytest.param("Eat_Nonce", id="Eat_Nonce"),
+    ],
+)
+def test_gcp_commitment_rejects_wrong_top_level_claim_names(claim_name: str) -> None:
+    jwk = _jwk(b"f2-claim-name-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    token = _jwt({claim_name: [labelled]})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+@pytest.mark.parametrize(
+    "build_claim_value",
+    [
+        pytest.param(lambda _labelled: 1.5, id="float-1.5"),
+        pytest.param(lambda _labelled: True, id="bool-true"),
+        pytest.param(lambda _labelled: None, id="null-none"),
+        pytest.param(lambda labelled: labelled, id="bare-labelled-string"),
+        pytest.param(
+            lambda labelled: {"value": labelled},
+            id="object-holding-labelled-value",
+        ),
+        pytest.param(
+            lambda labelled: {labelled: True},
+            id="object-with-labelled-key",
+        ),
+    ],
+)
+def test_gcp_commitment_rejects_non_list_eat_nonce_types(build_claim_value) -> None:
+    jwk = _jwk(b"f2-claim-type-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    token = _jwt({"eat_nonce": build_claim_value(labelled)})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def test_gcp_commitment_accepts_the_labelled_entry_at_every_index() -> None:
+    # Position is not part of the rule: wherever the entry sits among the
+    # list's direct elements, and however long the list is, it counts.
+    jwk = _jwk(b"every-index-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    for length in range(1, 11):
+        for index in range(length):
+            nonces = [f"{filler:02x}" * 32 for filler in range(length)]
+            nonces[index] = labelled
+            token = _jwt({"eat_nonce": nonces})
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True, (
+                length,
+                index,
+            )
+            nonces[index] = labelled[4:]  # the bare hex in the same place
+            token = _jwt({"eat_nonce": nonces})
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, (
+                length,
+                index,
+            )
+
+
+# Lengths for lists far longer than any real token carries (Google's token
+# holds at most six nonces). They sit on both sides of ten, a hundred and a
+# thousand, so reading only part of a list shows whichever part is left out.
+_LONG_LIST_LENGTHS = (11, 12, 13, 17, 33, 100, 101, 257, 1_000, 1_001, 2_000, 10_000)
+
+
+def _long_list_indexes(length: int) -> list[int]:
+    """Places to try in a list of ``length`` entries: both ends, the middle,
+    odd and even places and, up to two thousand entries, the entries either
+    side of ten, a hundred and a thousand."""
+    wanted = {0, 1, length // 2, length - 2, length - 1}
+    if length <= 2_000:
+        wanted |= {2, 9, 10, 11, 99, 100, 101, 999, 1_000, 1_001, length - 3}
+    return sorted(index for index in wanted if 0 <= index < length)
+
+
+def test_long_list_indexes_cover_both_ends_and_each_boundary() -> None:
+    assert _long_list_indexes(11) == [0, 1, 2, 5, 8, 9, 10]
+    assert _long_list_indexes(2_000) == [
+        0, 1, 2, 9, 10, 11, 99, 100, 101, 999, 1_000, 1_001, 1_997, 1_998, 1_999,
+    ]  # fmt: skip
+    assert _long_list_indexes(10_000) == [0, 1, 5_000, 9_998, 9_999]
+    for length in _LONG_LIST_LENGTHS:
+        indexes = _long_list_indexes(length)
+        assert indexes[0] == 0 and indexes[-1] == length - 1
+        assert any(index % 2 for index in indexes) and any(not index % 2 for index in indexes)
+
+
+def test_gcp_commitment_accepts_the_labelled_entry_anywhere_in_a_long_list() -> None:
+    # Neither the place of the entry nor the length of the list is part of
+    # the rule: reading does not stop after ten entries, or a hundred, or a
+    # thousand, and it skips neither the first entry nor the last.
+    jwk = _jwk(b"long-list-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    for length in _LONG_LIST_LENGTHS:
+        fillers = [f"{filler:064x}" for filler in range(length)]
+        token = _jwt({"eat_nonce": fillers})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, length
+        for index in _long_list_indexes(length):
+            nonces = list(fillers)
+            nonces[index] = labelled
+            token = _jwt({"eat_nonce": nonces})
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True, (
+                length,
+                index,
+            )
+            nonces[index] = labelled[4:]  # the bare hex in the same place
+            token = _jwt({"eat_nonce": nonces})
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, (
+                length,
+                index,
+            )
+    # Entries that are not strings take up places like any other entry, and
+    # the label inside one of them is not a direct element of the list.
+    not_strings: list[object] = [5, None, True, 2.5, [labelled], {"eat_nonce": [labelled]}] * 4
+    token = _jwt({"eat_nonce": not_strings})
+    assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+    for index in (0, 11, len(not_strings)):
+        mixed = list(not_strings)
+        mixed.insert(index, labelled)
+        token = _jwt({"eat_nonce": mixed})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True, index
+    # The claim is found wherever it stands among the token's other claims.
+    for length in (11, 101, 1_001):
+        others = [(f"claim-{number}", "rkv1" + "0" * 64) for number in range(length)]
+        for index in _long_list_indexes(length):
+            claims = list(others)
+            claims[index] = ("eat_nonce", ["11" * 32, labelled])
+            token = _jwt(dict(claims))
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True, (
+                length,
+                index,
+            )
+        token = _jwt(dict(others))
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, length
+
+
+def test_gcp_commitment_rejects_every_single_character_change() -> None:
+    # The comparison is of the whole string: a change to any one of the 68
+    # characters (label or hex) makes it a different string.
+    jwk = _jwk(b"every-character-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    assert len(labelled) == 68
+    # Letters among the 68, so "the other letter case" below is a real change.
+    assert sum(1 for char in labelled if char.swapcase() != char) >= 4
+    for index, char in enumerate(labelled):
+        for replacement in ("0", "f", "r", "R", " ", char.swapcase()):
+            if replacement == char:
+                continue
+            changed = labelled[:index] + replacement + labelled[index + 1 :]
+            token = _jwt({"eat_nonce": ["11" * 32, changed, "22" * 32]})
+            assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, (
+                index,
+                replacement,
+            )
+        removed = labelled[:index] + labelled[index + 1 :]
+        token = _jwt({"eat_nonce": [removed]})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, index
+        doubled = labelled[:index] + char + labelled[index:]
+        token = _jwt({"eat_nonce": [doubled]})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False, index
+
+
+@pytest.mark.parametrize(
+    "padding_text",
+    [" ", "\t", "\n", "\r", "\r\n", "\x00", "\x0b", "\x0c", "\u00a0", "\u2028", "\ufeff"],
+    ids=[
+        "space",
+        "tab",
+        "newline",
+        "carriage-return",
+        "crlf",
+        "nul",
+        "vertical-tab",
+        "form-feed",
+        "no-break-space",
+        "line-separator",
+        "byte-order-mark",
+    ],
+)
+def test_gcp_commitment_rejects_any_character_around_the_entry(padding_text: str) -> None:
+    jwk = _jwk(b"padding-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    for padded in (
+        padding_text + labelled,
+        labelled + padding_text,
+        padding_text + labelled + padding_text,
+        labelled[:4] + padding_text + labelled[4:],
+    ):
+        token = _jwt({"eat_nonce": [padded]})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is False
+        # The exact entry beside it still counts; the padded copy changes nothing.
+        token = _jwt({"eat_nonce": [padded, labelled]})
+        assert attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk) is True
+
+
+@pytest.mark.parametrize(
+    "build_payload",
+    [
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": ["11" * 32], "nonces": [labelled]},
+            id="list-without-the-entry-beside-nonces-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": ["11" * 32], "nonce": labelled},
+            id="list-without-the-entry-beside-singular-nonce-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {
+                "eat_nonce": ["11" * 32],
+                "submods": {"x": {"eat_nonce": [labelled]}},
+            },
+            id="list-without-the-entry-beside-nested-eat-nonce-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {
+                "eat_nonce": ["11" * 32, "22" * 32, c_hex],
+                "nonces": [labelled],
+                "submods": {"container": {"eat_nonce": [labelled], "nonces": [labelled]}},
+            },
+            id="old-shape-list-beside-every-other-claim-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": [], "nonces": [labelled]},
+            id="empty-list-beside-nonces-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": [c_hex], "EAT_NONCE": [labelled]},
+            id="bare-hex-list-beside-differently-cased-claim-holding-it",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": [["11" * 32, labelled]], "nonces": [labelled]},
+            id="entry-inside-a-nested-list-and-in-nonces",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": [{"eat_nonce": [labelled]}]},
+            id="entry-inside-an-object-element-named-eat-nonce",
+        ),
+        pytest.param(
+            lambda labelled, c_hex: {"eat_nonce": [{labelled: labelled}, [labelled], [[labelled]]]},
+            id="entry-only-as-key-value-and-nested-elements",
+        ),
+    ],
+)
+def test_gcp_commitment_refuses_when_only_other_places_hold_the_labelled_entry(
+    build_payload,
+) -> None:
+    # A well-formed top-level eat_nonce list is present, so a verifier that
+    # checks the claim's type and then looks elsewhere for the entry (another
+    # claim, a nested claim, a nested element) would say yes. The rule reads
+    # the top-level list's direct string elements and nothing else.
+    jwk = _jwk(b"coexistence-key")
+    c_hex = _independent_commitment_hex(jwk)
+    labelled = "rkv1" + c_hex
+    payload = build_payload(labelled, c_hex)
+    assert isinstance(payload["eat_nonce"], list)
+    assert labelled not in [entry for entry in payload["eat_nonce"] if isinstance(entry, str)]
+    assert attestation_commits_to_jwk(_jwt(payload), GCP_ATTESTATION_KIND, jwk) is False
+    # Control: the same token with the entry added as a direct element is accepted.
+    payload["eat_nonce"] = [*payload["eat_nonce"], labelled]
+    assert attestation_commits_to_jwk(_jwt(payload), GCP_ATTESTATION_KIND, jwk) is True
+
+
+def _raw_jwt(payload: bytes, header: bytes = b'{"alg":"RS256","kid":"issuer-key"}') -> str:
+    """A compact JWT from literal header and payload bytes.
+
+    For shapes ``json.dumps`` cannot write: a payload that is not an object,
+    or one nested deeper than the encoder goes.
+    """
+    return f"{b64url_encode(header)}.{b64url_encode(payload)}.c2ln"
+
+
+def _characters_a_reader_might_drop() -> list[str]:
+    """Every character ``str.strip()`` removes, then four invisible ones it
+    does not: NUL, DEL, a zero-width space and a byte-order mark."""
+    whitespace = [chr(code) for code in range(0x3001) if chr(code).isspace()]
+    for code in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x1F, 0x20, 0x85, 0xA0, 0x2003, 0x2028, 0x3000):
+        assert chr(code) in whitespace, hex(code)
+    not_whitespace = [chr(code) for code in (0x00, 0x7F, 0x200B, 0xFEFF)]
+    assert not any(character.isspace() for character in not_whitespace)
+    return whitespace + not_whitespace
+
+
+def _shaped_for_base64(make: Callable[[int], bytes]) -> bytes:
+    """The first ``make(length)`` whose base64 takes two padding characters
+    and has both characters the two alphabets spell differently ("+" and
+    "/" in the standard one, "-" and "_" in the URL-safe one)."""
+    for length in range(1, 200):
+        value = make(length)
+        standard = base64.b64encode(value)
+        if standard.endswith(b"==") and b"+" in standard and b"/" in standard:
+            return value
+    raise AssertionError("no value with the wanted base64 form")
+
+
+def _base64_spellings(value: bytes) -> dict[str, str]:
+    """``value`` in both base64 alphabets, with none, one and both of the
+    two padding characters its length calls for."""
+    standard = base64.b64encode(value).decode("ascii")
+    url_safe = base64.urlsafe_b64encode(value).decode("ascii")
+    assert standard.endswith("==") and standard != url_safe
+    assert "+" in standard and "/" in standard and "-" in url_safe and "_" in url_safe
+    return {
+        "URL-safe, no padding": url_safe[:-2],
+        "URL-safe, one padding character of two": url_safe[:-1],
+        "URL-safe, both padding characters": url_safe,
+        "standard, no padding": standard[:-2],
+        "standard, one padding character of two": standard[:-1],
+        "standard, both padding characters": standard,
+    }
+
+
+def _nested(value: bytes, depth: int) -> bytes:
+    """``value`` wrapped in ``depth`` JSON lists."""
+    return b"[" * depth + value + b"]" * depth
+
+
+def _decoder_accepts(document: bytes) -> bool:
+    """Whether this interpreter's JSON decoder parses the document at all.
+
+    Its nesting limit is an interpreter detail (just under 10,000 levels on
+    CPython 3.12, far above Python's own call-stack limit of 1,000), so the
+    tests below ask instead of assuming.
+    """
+    try:
+        json.loads(document)
+    except RecursionError:
+        return False
+    return True
+
+
+def _without_recursing(call: Callable[[], Any]) -> Any:
+    """The call's result, with a RecursionError turned into a one-line failure.
+
+    Left to propagate, it makes pytest compare the locals of a thousand
+    frames, each holding a deeply nested list, to find where the recursion
+    repeats: about ten seconds for every failing case.
+    """
+    try:
+        return call()
+    except RecursionError:
+        pass
+    # Outside the handler, so the failure does not carry the RecursionError
+    # as its context (pytest would render that too).
+    pytest.fail("RecursionError: a deeply nested value was walked by recursion", pytrace=False)
+
+
+# Below Python's call-stack limit there is nothing to see. From about 1,000
+# levels up to the JSON decoder's own limit the document parses and a
+# recursive walk of the result overflows; past that limit the decoder refuses.
+_DEEP_NESTING_DEPTHS = (1_100, 1_500, 5_000, 100_000)
+
+
+@pytest.mark.parametrize("segment", ["payload", "header"])
+@pytest.mark.parametrize(
+    "document",
+    [b"[]", b'["eat_nonce"]', b'"text"', b"7", b"1.5", b"null", b"true"],
+    ids=["empty-list", "list", "string", "integer", "float", "null", "boolean"],
+)
+def test_token_whose_header_or_payload_is_not_an_object_is_refused(
+    segment: str, document: bytes
+) -> None:
+    jwk = _jwk(b"non-object-token")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    good_payload = json.dumps(
+        {"eat_nonce": [labelled], "image_digest": "sha256:" + "ab" * 32}
+    ).encode()
+    if segment == "payload":
+        token = _raw_jwt(document)
+    else:
+        token = _raw_jwt(good_payload, header=document)
+    message = "header and payload must be objects"
+    for kind in (GCP_ATTESTATION_KIND, AZURE_ATTESTATION_KIND):
+        with pytest.raises(ValueError, match=message):
+            attestation_commits_to_jwk(token, kind, jwk)
+    with pytest.raises(ValueError, match=message):
+        gcp_attestation_image_digest(token)
+    with pytest.raises(ValueError, match=message):
+        verify_gcp_attestation_chain(token, jwks={"keys": []})
+    # Control: with an object in that segment the same token is read.
+    control = _raw_jwt(good_payload)
+    assert attestation_commits_to_jwk(control, GCP_ATTESTATION_KIND, jwk) is True
+    assert gcp_attestation_image_digest(control) == "sha256:" + "ab" * 32
+
+
+def _kinds_near_a_known_one() -> list[str]:
+    known = (GCP_ATTESTATION_KIND, AWS_ATTESTATION_KIND, AZURE_ATTESTATION_KIND)
+    near = {"", "gcp", "azure", "aws", "aws-nitro", "x"}
+    for kind in known:
+        near |= {
+            kind + " ",
+            " " + kind,
+            "\t" + kind + "\n",
+            kind + "\u00a0",
+            kind + "x",
+            "x" + kind,
+            kind[:-1],
+            kind[1:],
+            kind + kind,
+            kind.upper(),
+            kind.title(),
+            kind.replace("-", "_"),
+        }
+    assert not near & set(known)
+    return sorted(near)
+
+
+@pytest.mark.parametrize("kind", _kinds_near_a_known_one())
+def test_commitment_check_refuses_an_attestation_kind_it_does_not_know(kind: str) -> None:
+    # An unknown kind is an error, never a fall-through to one cloud's rule:
+    # each document below is one its own cloud's rule accepts for this key.
+    jwk = _jwk(b"unknown-kind-key")
+    documents = {
+        GCP_ATTESTATION_KIND: _att(_gcp_payload(jwk)),
+        AWS_ATTESTATION_KIND: _att(_aws_payload(jwk)),
+        AZURE_ATTESTATION_KIND: _att(_azure_payload(jwk)),
+    }
+    for known_kind, document in documents.items():
+        assert attestation_commits_to_jwk(document, known_kind, jwk) is True
+        with pytest.raises(ValueError, match="unsupported receipt attestation kind"):
+            attestation_commits_to_jwk(document, kind, jwk)
+
+
+def _aws_att(user_data: object, *, claim: str = "user_data") -> str:
+    cose = cbor2.dumps([b"protected", {}, cbor2.dumps({claim: user_data}), b"signature"])
+    return b64url_encode(cose)
+
+
+def test_aws_commitment_needs_128_bytes_with_the_commitment_in_the_last_slot() -> None:
+    jwk = _jwk(b"aws-slot-key")
+    commitment = receipt_key_commitment(jwk)
+    assert len(commitment) == 32
+    accepted = {
+        "zeros before": bytes(96) + commitment,
+        "other bytes before": b"\x07" * 96 + commitment,
+        "the commitment in every slot": commitment * 4,
+    }
+    for name, user_data in accepted.items():
+        assert (
+            attestation_commits_to_jwk(_aws_att(user_data), AWS_ATTESTATION_KIND, jwk) is True
+        ), name
+    refused: dict[str, object] = {
+        "160 bytes, commitment at 96..128": bytes(96) + commitment + bytes(32),
+        "160 bytes, commitment last": bytes(128) + commitment,
+        "129 bytes, commitment at 96..128": bytes(96) + commitment + b"\x00",
+        "129 bytes, commitment last": bytes(97) + commitment,
+        "127 bytes, commitment last": bytes(95) + commitment,
+        "256 bytes, commitment at 96..128": bytes(96) + commitment + bytes(128),
+        "96 bytes": bytes(96),
+        "the commitment alone": commitment,
+        "empty": b"",
+        "first slot only": commitment + bytes(96),
+        "second slot only": bytes(32) + commitment + bytes(64),
+        "third slot only": bytes(64) + commitment + bytes(32),
+        "first three slots": commitment * 3 + bytes(32),
+        "one byte early": bytes(95) + commitment + b"\x00",
+        "first byte of the slot changed": bytes(96) + bytes([commitment[0] ^ 1]) + commitment[1:],
+        "middle byte of the slot changed": (
+            bytes(96) + commitment[:16] + bytes([commitment[16] ^ 1]) + commitment[17:]
+        ),
+        "last byte of the slot changed": bytes(96) + commitment[:-1] + bytes([commitment[-1] ^ 1]),
+        "text of the right length": "0" * 96 + "1" * 32,
+        "hex text of the bytes": (bytes(96) + commitment).hex(),
+        "a list of the byte values": list(bytes(96) + commitment),
+        "an integer": 128,
+        "null": None,
+        "an object": {"value": bytes(96) + commitment},
+    }
+    for name, user_data in refused.items():
+        assert (
+            attestation_commits_to_jwk(_aws_att(user_data), AWS_ATTESTATION_KIND, jwk) is False
+        ), name
+    # The claim is read by its exact name, and its absence is a refusal.
+    for claim in ("userdata", "USER_DATA", "public_key", "nonce"):
+        assert (
+            attestation_commits_to_jwk(
+                _aws_att(bytes(96) + commitment, claim=claim), AWS_ATTESTATION_KIND, jwk
+            )
+            is False
+        ), claim
+    # Nor is a name that only resembles it read: one with a space around it,
+    # with more before or after it, a letter short, spelled another way, or
+    # given as CBOR bytes in place of CBOR text.
+    near_names: tuple[object, ...] = (
+        " user_data", "user_data ", " user_data ", "user_data" + chr(10), chr(9) + "user_data",
+        "user_data_extra", "x_user_data", "user_dat", "ser_data", "user_data2", "user-data",
+        "userData", "User_Data", "user_data" + chr(0), b"user_data", b" user_data ",
+    )  # fmt: skip
+    for near in near_names:
+        cose = cbor2.dumps([b"protected", {}, cbor2.dumps({near: bytes(96) + commitment}), b"signature"])
+        assert attestation_commits_to_jwk(b64url_encode(cose), AWS_ATTESTATION_KIND, jwk) is False, near
+        # Beside the claim itself the near name changes nothing, either way.
+        both = cbor2.dumps(
+            [b"protected", {}, cbor2.dumps({near: bytes(96) + commitment, "user_data": bytes(128)}), b"signature"]
+        )
+        assert attestation_commits_to_jwk(b64url_encode(both), AWS_ATTESTATION_KIND, jwk) is False, near
+        both = cbor2.dumps(
+            [b"protected", {}, cbor2.dumps({near: bytes(128), "user_data": bytes(96) + commitment}), b"signature"]
+        )
+        assert attestation_commits_to_jwk(b64url_encode(both), AWS_ATTESTATION_KIND, jwk) is True, near
+
+
+def test_aws_document_is_a_four_part_array_whose_third_part_holds_an_object() -> None:
+    # Unchanged older behaviour, written down. The document is a COSE_Sign1
+    # structure: an array of four parts, bare or inside the COSE_Sign1 tag
+    # (18), whose third part is bytes that decode to an object. Anything
+    # else is refused with a ValueError and never with another exception.
+    jwk = _jwk(b"aws-document-shape-key")
+    commitment = receipt_key_commitment(jwk)
+    claims = {"user_data": bytes(96) + commitment}
+    payload = cbor2.dumps(claims)
+    empty = cbor2.dumps({})
+    parts: list[object] = [b"protected", {}, payload, b"signature"]
+
+    def with_third(third: object) -> list[object]:
+        return [b"protected", {}, third, b"signature"]
+
+    def answer(att: str) -> object:
+        try:
+            return attestation_commits_to_jwk(att, AWS_ATTESTATION_KIND, jwk)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    def document(value: object) -> str:
+        return b64url_encode(cbor2.dumps(value))
+
+    assert answer(document(parts)) is True
+    assert answer(document(cbor2.CBORTag(18, parts))) is True
+    # The tag's number is not looked at (older behaviour): the four parts
+    # inside one tag of any number the CBOR decoder gives no meaning of its
+    # own are read the same way. (55799 only says "this is CBOR"; the
+    # decoder removes it.)
+    for number in (16, 17, 19, 24, 61, 98, 99, 1_000, 55_799, 2**32):
+        assert answer(document(cbor2.CBORTag(number, parts))) is True, number
+        assert answer(document(cbor2.CBORTag(number, with_third(empty)))) is False, number
+    # The claims are read from the third part and from nowhere else.
+    elsewhere: dict[str, object] = {
+        "the claims in the first part": [payload, {}, empty, b"signature"],
+        "the claims in the second part": [b"protected", claims, empty, b"signature"],
+        "the claims in the fourth part": [b"protected", {}, empty, payload],
+        "an object without the claim": with_third(empty),
+        "the claim one object down": with_third(cbor2.dumps({"more": claims})),
+    }
+    for name, value in elsewhere.items():
+        assert answer(document(value)) is False, name
+        assert answer(document(cbor2.CBORTag(18, value))) is False, name
+    # Only the third part is read. Each of the other three may hold a value
+    # of any type, an empty one or null: no signature is checked here, so
+    # nothing is asked of the parts that carry one.
+    any_value: dict[str, object] = {
+        "null": None,
+        "true": True,
+        "false": False,
+        "a number": 1,
+        "a fraction": 1.5,
+        "text": "sig",
+        "empty text": "",
+        "bytes": b"other",
+        "empty bytes": b"",
+        "a list": [b"protected"],
+        "an empty list": [],
+        "an object": {"alg": -35},
+        "an empty object": {},
+    }
+    for name, value in any_value.items():
+        for place in (0, 1, 3):
+            changed = list(parts)
+            changed[place] = value
+            assert answer(document(changed)) is True, (name, place)
+            assert answer(document(cbor2.CBORTag(18, changed))) is True, (name, place)
+            changed[2] = empty
+            assert answer(document(changed)) is False, (name, place)
+        assert answer(document([value, value, payload, value])) is True, name
+        assert answer(document([value, value, empty, value])) is False, name
+    not_cose = "ValueError: AWS attestation is not valid COSE_Sign1"
+    not_an_object = "ValueError: AWS attestation payload is not an object"
+    refused: dict[str, tuple[object, str]] = {
+        "no parts": ([], not_cose),
+        "two parts": (parts[:2], not_cose),
+        "three parts": (parts[:3], not_cose),
+        "five parts": ([*parts, b"extra"], not_cose),
+        "eight parts": ([*parts, *parts], not_cose),
+        "an object, not an array": ({"parts": parts}, not_cose),
+        "the claims themselves": (claims, not_cose),
+        "a number": (4, not_cose),
+        "null": (None, not_cose),
+        "the payload bytes alone": (payload, not_cose),
+        "text": ("COSE_Sign1", not_cose),
+        "the tag around a tag": (cbor2.CBORTag(18, cbor2.CBORTag(18, parts)), not_cose),
+        "the tag around the claims": (cbor2.CBORTag(18, claims), not_cose),
+        "the tag around three parts": (cbor2.CBORTag(18, parts[:3]), not_cose),
+        "third part the claims object, not bytes": (with_third(claims), not_cose),
+        "third part text": (with_third("user_data"), not_cose),
+        "third part null": (with_third(None), not_cose),
+        "third part a number": (with_third(128), not_cose),
+        "third part a list of the byte values": (with_third(list(payload)), not_cose),
+        "third part a tag around the bytes": (with_third(cbor2.CBORTag(24, payload)), not_cose),
+        "third part empty": (with_third(b""), not_cose),
+        "third part not CBOR": (with_third(b"\xff\xff"), not_cose),
+        "third part cut short": (with_third(payload[:-1]), not_cose),
+        "payload a list": (with_third(cbor2.dumps([1, 2])), not_an_object),
+        "payload a list holding the claims": (with_third(cbor2.dumps([claims])), not_an_object),
+        "payload text": (with_third(cbor2.dumps("user_data")), not_an_object),
+        "payload a number": (with_third(cbor2.dumps(128)), not_an_object),
+        "payload null": (with_third(cbor2.dumps(None)), not_an_object),
+        "payload the user data itself": (
+            with_third(cbor2.dumps(bytes(96) + commitment)),
+            not_an_object,
+        ),
+        "payload a tag around the claims": (
+            with_third(cbor2.dumps(cbor2.CBORTag(18, claims))),
+            not_an_object,
+        ),
+    }
+    for name, (value, refusal) in refused.items():
+        assert answer(document(value)) == refusal, name
+    # Every other tag number as well. The reader looks at no number: what a
+    # number means is the CBOR decoder's business. Whatever the decoder
+    # leaves as a tag around the array, or removes so that the array is
+    # bare, is read; a number to which the decoder gives a meaning that an
+    # array of four parts does not fit is no document. (The decoder is
+    # asked here, not the reader under test.)
+    kept: list[int] = []
+    removed: list[int] = []
+    unfit: list[int] = []
+    for number in (*range(1_100), 43_000, 55_799, 65_535, 65_536, 2**32 - 1, 2**64 - 1):
+        tagged = cbor2.dumps(cbor2.CBORTag(number, parts))
+        try:
+            made = cbor2.loads(tagged)
+        except cbor2.CBORDecodeError:
+            made = None
+        if isinstance(made, cbor2.CBORTag):
+            kept.append(number)
+        elif isinstance(made, (list, tuple)):
+            removed.append(number)
+        else:
+            unfit.append(number)
+            assert answer(b64url_encode(tagged)) == not_cose, number
+            continue
+        assert answer(b64url_encode(tagged)) is True, number
+        assert answer(document(cbor2.CBORTag(number, with_third(empty)))) is False, number
+    # All three happen, and numbers on both sides of 16 are left as tags.
+    assert removed and unfit and 18 in kept
+    assert min(kept) < 16 < max(kept)
+    # A tag around the claims INSIDE the third part: again what the decoder
+    # makes of it decides. A plain object is read. Anything else is no
+    # payload: the tag left in place, or the decoder's read-only mapping
+    # (which is what it makes of the claims inside tag 55799 today).
+    plain = 0
+    for number in (6, 18, 24, 28, 256, 55_799, 2**32):
+        third = cbor2.dumps(cbor2.CBORTag(number, claims))
+        if isinstance(cbor2.loads(third), dict):
+            plain += 1
+            assert answer(document(with_third(third))) is True, number
+        else:
+            assert answer(document(with_third(third))) == not_an_object, number
+    assert 0 < plain < 7
+    whole = cbor2.dumps(parts)
+    not_documents = {
+        "empty": "",
+        "a space": " ",
+        "not base64": "!!!",
+        "base64 with a space in it": document(parts)[:8] + " " + document(parts)[8:],
+        # Nothing is trimmed from the text and no padding is dropped from it.
+        "a space before the document": " " + document(parts),
+        "a space after the document": document(parts) + " ",
+        "a tab before the document": "\t" + document(parts),
+        "a line end after the document": document(parts) + "\n",
+        "a line end before the document": "\n" + document(parts),
+        "three padding characters after the document": document(parts) + "===",
+        "four padding characters after the document": document(parts) + "====",
+        "not CBOR": b64url_encode(b"\xff\xff\xff"),
+        "cut short by one byte": b64url_encode(whole[:-1]),
+        "cut short by half": b64url_encode(whole[: len(whole) // 2]),
+        "arrays nested 1,500 deep": b64url_encode(b"\x81" * 1_500 + b"\x00"),
+        "arrays nested 100,000 deep": b64url_encode(b"\x81" * 100_000 + b"\x00"),
+        "a payload nested 100,000 deep": document(with_third(b"\x81" * 100_000 + b"\x00")),
+    }
+    for name, att in not_documents.items():
+        assert _without_recursing(lambda att=att: answer(att)) == not_cose, name
+    # Nor is anything dropped from either end of the document's text: not
+    # one of the characters str.strip() removes, and not an invisible one.
+    for character in _characters_a_reader_might_drop():
+        assert answer(character + document(parts)) == not_cose, hex(ord(character))
+        assert answer(document(parts) + character) == not_cose, hex(ord(character))
+
+
+def test_aws_document_is_read_as_the_cbor_decoder_reads_it_by_default() -> None:
+    # Unchanged older behaviour, written down. Both CBOR reads (the document,
+    # then the claims inside its third part) take the decoder as it comes,
+    # with none of its stricter options. So a length left open, a name given
+    # twice (the last one counts), a name that is neither text nor bytes, a
+    # value the document refers to instead of repeating, and nesting as deep
+    # as the decoder itself allows are all read. Text that is not UTF-8 is
+    # refused: nothing is dropped from it and nothing is put in its place.
+    jwk = _jwk(b"aws-decoder-defaults-key")
+    commitment = receipt_key_commitment(jwk)
+    user_data = bytes(96) + commitment
+    zeros = bytes(128)
+    enc = cbor2.dumps
+    claim_name = enc("user_data")
+    claim = claim_name + enc(user_data)
+    claims = b"\xa1" + claim
+    other_claims = b"\xa1" + claim_name + enc(zeros)
+    assert claims == enc({"user_data": user_data})
+    not_cose = "ValueError: AWS attestation is not valid COSE_Sign1"
+
+    def answer(raw: bytes) -> object:
+        try:
+            return attestation_commits_to_jwk(b64url_encode(raw), AWS_ATTESTATION_KIND, jwk)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    def document(
+        payload: bytes = claims,
+        *,
+        header: bytes = b"\xa0",
+        third: bytes | None = None,
+        fourth: bytes | None = None,
+    ) -> bytes:
+        # Four parts in an array of a stated length. `payload` is the claims'
+        # own CBOR, wrapped here as the third part's byte string unless the
+        # caller gives that part's encoding itself.
+        return (
+            b"\x84"
+            + enc(b"protected")
+            + header
+            + (enc(payload) if third is None else third)
+            + (enc(b"signature") if fourth is None else fourth)
+        )
+
+    def says_the_same(raw: bytes) -> bool:
+        # The decoder is asked, not the reader under test: four parts, the
+        # third of them bytes that decode to the plain claims.
+        made = cbor2.loads(raw)
+        return (
+            isinstance(made, list)
+            and len(made) == 4
+            and isinstance(made[2], bytes)
+            and cbor2.loads(made[2]) == {"user_data": user_data}
+        )
+
+    assert document() == enc([b"protected", {}, claims, b"signature"])
+    assert says_the_same(document())
+    assert answer(document()) is True
+    assert answer(document(other_claims)) is False
+
+    # A length left open (CBOR's "indefinite length"): an array, an object,
+    # bytes or text given in pieces up to a stop mark.
+    stop = b"\xff"
+    open_lengths: dict[str, bytes] = {
+        "the four parts in an array left open": b"\x9f" + document()[1:] + stop,
+        "the header an object left open": document(header=b"\xbf" + stop),
+        "the third part's bytes in two pieces": document(
+            third=b"\x5f" + enc(claims[:7]) + enc(claims[7:]) + stop
+        ),
+        "the third part's bytes in one piece, left open": document(
+            third=b"\x5f" + enc(claims) + stop
+        ),
+        "the fourth part's bytes in two pieces": document(
+            fourth=b"\x5f" + enc(b"sig") + enc(b"nature") + stop
+        ),
+        "the claims an object left open": document(b"\xbf" + claim + stop),
+        "the claim's name in two pieces": document(
+            b"\xa1" + b"\x7f" + enc("user_") + enc("data") + stop + enc(user_data)
+        ),
+        "the claim's value in two pieces": document(
+            b"\xa1" + claim_name + b"\x5f" + enc(user_data[:96]) + enc(user_data[96:]) + stop
+        ),
+        "the claim's value a byte at a time": document(
+            b"\xa1"
+            + claim_name
+            + b"\x5f"
+            + b"".join(enc(user_data[index : index + 1]) for index in range(128))
+            + stop
+        ),
+    }
+    for label, raw in open_lengths.items():
+        assert raw != document() and says_the_same(raw), label
+        assert answer(raw) is True, label
+    # The pieces are joined in the order given, and every one of them counts.
+    pieces: dict[str, bytes] = {
+        "the commitment's piece first": enc(user_data[96:]) + enc(user_data[:96]),
+        "the commitment's piece replaced": enc(user_data[:96]) + enc(bytes(32)),
+        "one piece too few": enc(user_data[:96]),
+        "one piece too many": enc(user_data[:96]) + enc(user_data[96:]) + enc(b"\x00"),
+    }
+    for label, value in pieces.items():
+        in_pieces = document(b"\xa1" + claim_name + b"\x5f" + value + stop)
+        assert answer(in_pieces) is False, label
+
+    # A name given twice: the last one counts, as in the JSON documents.
+    twice: dict[str, tuple[bytes, bool]] = {
+        "a header name twice": (
+            document(header=b"\xa2" + enc("x") + enc(0) + enc("x") + enc(1)),
+            True,
+        ),
+        "the claim twice, the commitment last": (
+            document(b"\xa2" + claim_name + enc(zeros) + claim),
+            True,
+        ),
+        "the claim twice, the commitment first": (
+            document(b"\xa2" + claim + claim_name + enc(zeros)),
+            False,
+        ),
+        "the claim twice, the commitment both times": (document(b"\xa2" + claim + claim), True),
+        "the claim three times, the commitment in the middle": (
+            document(b"\xa3" + claim_name + enc(zeros) + claim + claim_name + enc(zeros)),
+            False,
+        ),
+        "the claim three times, the commitment last": (
+            document(b"\xa3" + claim_name + enc(zeros) + claim_name + enc(zeros) + claim),
+            True,
+        ),
+        "another name twice beside the claim": (
+            document(b"\xa3" + enc("pcrs") + enc(0) + claim + enc("pcrs") + enc(1)),
+            True,
+        ),
+    }
+    for label, (raw, expected) in twice.items():
+        assert answer(raw) is expected, label
+
+    # Names that are neither text nor bytes. A real document has them: the
+    # measurements under `pcrs` are numbered, and so are COSE's header names.
+    odd_names: dict[str, bytes] = {
+        "numbered measurements beside the claim": document(
+            enc({"pcrs": {0: bytes(48), 1: bytes(48), 2: bytes(48)}, "user_data": user_data})
+        ),
+        "a number as a name beside the claim": document(b"\xa2" + enc(0) + enc(0) + claim),
+        "a negative number as a name": document(b"\xa2" + enc(-1) + enc(0) + claim),
+        "a fraction as a name": document(b"\xa2" + enc(1.5) + enc(0) + claim),
+        "null as a name": document(b"\xa2" + enc(None) + enc(0) + claim),
+        "true as a name": document(b"\xa2" + enc(True) + enc(0) + claim),
+        "a list as a name": document(b"\xa2" + enc([1, 2]) + enc(0) + claim),
+        "an object as a name": document(b"\xa2" + enc({"a": 1}) + enc(0) + claim),
+        "a number as a header name": document(header=enc({1: -35})),
+        "a list as a header name": document(header=b"\xa1" + enc([1, 2]) + enc(0)),
+        "an object as a header name": document(header=b"\xa1" + enc({"a": 1}) + enc(0)),
+    }
+    for label, raw in odd_names.items():
+        assert answer(raw) is True, label
+
+    def text(raw_text: bytes) -> bytes:
+        # A CBOR text string holding exactly these bytes, UTF-8 or not.
+        assert len(raw_text) < 24
+        return bytes([0x60 + len(raw_text)]) + raw_text
+
+    assert text(b"user_data") == claim_name
+    # Text that is not UTF-8, anywhere in either read, makes the document no
+    # document. Above all a name is not repaired into `user_data`.
+    not_utf8: dict[str, bytes] = {
+        "a stray byte after the claim's name": document(
+            b"\xa1" + text(b"user_data\xff") + enc(user_data)
+        ),
+        "a stray byte before the claim's name": document(
+            b"\xa1" + text(b"\xffuser_data") + enc(user_data)
+        ),
+        "a stray byte inside the claim's name": document(
+            b"\xa1" + text(b"user\xff_data") + enc(user_data)
+        ),
+        "half a character after the claim's name": document(
+            b"\xa1" + text(b"user_data\xc3") + enc(user_data)
+        ),
+        "half a surrogate pair after the claim's name": document(
+            b"\xa1" + text(b"user_data\xed\xa0\x80") + enc(user_data)
+        ),
+        "the name's first letter spelled in two bytes": document(
+            b"\xa1" + text(b"\xc1\xb5ser_data") + enc(user_data)
+        ),
+        "another name that is not UTF-8, beside the claim": document(
+            b"\xa2" + text(b"\xff") + enc(0) + claim
+        ),
+        "a value that is not UTF-8, beside the claim": document(
+            b"\xa2" + enc("note") + text(b"\xff\xfe") + claim
+        ),
+        "a header name that is not UTF-8": document(header=b"\xa1" + text(b"\xff") + enc(0)),
+        "a header value that is not UTF-8": document(
+            header=b"\xa1" + enc("k") + text(b"\xff\xfe")
+        ),
+    }
+    for label, raw in not_utf8.items():
+        assert answer(raw) == not_cose, label
+    # Text that is UTF-8 is read whatever its characters, and a longer name
+    # is another name.
+    accented = enc("user_data" + chr(0xE9))
+    assert answer(document(b"\xa1" + accented + enc(user_data))) is False
+    assert answer(document(b"\xa2" + accented + enc(zeros) + claim)) is True
+
+    # A value the document refers to instead of repeating (CBOR's tags 28
+    # and 29): the decoder puts the marked value in its place, and that is
+    # what is read. A document may even hold itself.
+    marked = b"\xd8\x1c"
+
+    def referred(index: int) -> bytes:
+        return b"\xd8\x1d" + enc(index)
+
+    by_reference: dict[str, tuple[bytes, object]] = {
+        "the fourth part refers to the first": (
+            b"\x84" + marked + enc(b"protected") + b"\xa0" + enc(claims) + referred(0),
+            True,
+        ),
+        "the third part refers to bytes kept in the header": (
+            document(header=b"\xa1" + enc(0) + marked + enc(claims), third=referred(0)),
+            True,
+        ),
+        "the third part refers to other bytes kept in the header": (
+            document(header=b"\xa1" + enc(0) + marked + enc(other_claims), third=referred(0)),
+            False,
+        ),
+        "the claim's value refers to bytes given earlier": (
+            document(b"\xa2" + enc("first") + marked + enc(user_data) + claim_name + referred(0)),
+            True,
+        ),
+        "the claim's value refers to other bytes given earlier": (
+            document(b"\xa2" + enc("first") + marked + enc(zeros) + claim_name + referred(0)),
+            False,
+        ),
+        "the document is its own fourth part": (
+            marked + b"\x84" + enc(b"protected") + b"\xa0" + enc(claims) + referred(0),
+            True,
+        ),
+        "the header holds itself": (
+            document(header=marked + b"\xa1" + enc(0) + referred(0)),
+            True,
+        ),
+        "a list in the header holds itself": (
+            document(header=marked + b"\x81" + referred(0)),
+            True,
+        ),
+        "the claims hold themselves": (
+            document(marked + b"\xa2" + claim + enc("self") + referred(0)),
+            True,
+        ),
+        "a list in the claims holds itself": (
+            document(b"\xa2" + claim + enc("loop") + marked + b"\x81" + referred(0)),
+            True,
+        ),
+        "the fourth part refers to a value never marked": (
+            document(fourth=referred(5)),
+            not_cose,
+        ),
+        "the claim's value refers to a value never marked": (
+            document(b"\xa1" + claim_name + referred(5)),
+            not_cose,
+        ),
+    }
+    for label, (raw, expected) in by_reference.items():
+        if isinstance(expected, bool):
+            assert answer(raw) is expected, label
+        else:
+            assert answer(raw) == expected, label
+
+    def nested(depth: int) -> bytes:
+        return b"\x81" * depth + b"\x00"
+
+    # Nesting is read as deep as the decoder itself goes and no deeper, in
+    # the claims and in the document alike. The decoder is asked where its
+    # own limit lies; the reader agrees with it at every depth.
+    for where in ("claims", "header"):
+        read: list[int] = []
+        too_deep: list[int] = []
+        for depth in range(1, 1_101):
+            if where == "claims":
+                asked = b"\xa2" + claim + enc("deep") + nested(depth)
+                raw = document(asked)
+            else:
+                raw = document(header=b"\xa1" + enc("deep") + nested(depth))
+                asked = raw
+            try:
+                cbor2.loads(asked)
+            except cbor2.CBORDecodeError:
+                too_deep.append(depth)
+                assert answer(raw) == not_cose, (where, depth)
+            else:
+                read.append(depth)
+                assert answer(raw) is True, (where, depth)
+        assert read and too_deep, where
+        assert read == list(range(1, min(too_deep))), where
+
+
+def test_azure_commitment_skips_a_runtime_value_the_json_decoder_refuses() -> None:
+    # An integer of 5,000 digits makes json.loads raise a plain ValueError,
+    # not a JSONDecodeError. That runtime value names no key, and a later
+    # runtime claim in the same token is still read.
+    jwk = _jwk(b"azure-big-int-runtime")
+    big_int_document = b'{"x":' + b"1" * 5_000 + b"}"
+    with pytest.raises(ValueError) as decoder_error:
+        json.loads(big_int_document)
+    assert not isinstance(decoder_error.value, json.JSONDecodeError)
+    big_int_runtime = base64.b64encode(big_int_document).decode("ascii")
+    assert (
+        attestation_commits_to_jwk(
+            _jwt({"x-ms-runtime": big_int_runtime}), AZURE_ATTESTATION_KIND, jwk
+        )
+        is False
+    )
+    token = _jwt(
+        {
+            "x-ms-runtime": big_int_runtime,
+            "runtime_data": {"receipt_key_fp": receipt_key_commitment(jwk).hex()},
+        }
+    )
+    assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True
+    other_jwk = _jwk(b"azure-big-int-runtime-other")
+    assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, other_jwk) is False
+
+
+def _azure_runtime_document(jwk: dict[str, str]) -> bytes:
+    """Runtime JSON naming ``jwk``'s commitment, padded so that its standard
+    base64 form has a ``+`` or ``/`` in it and ends with ``=``: the standard
+    and the URL-safe spelling then differ, with and without padding."""
+    commitment = receipt_key_commitment(jwk).hex()
+    for length in range(1, 64):
+        # "?" is 0x3F: as the third byte of a group it encodes to "/".
+        document = json.dumps({"filler": "?" * length, "receipt_key_fp": commitment}).encode()
+        standard = base64.b64encode(document)
+        if (b"+" in standard or b"/" in standard) and standard.endswith(b"="):
+            return document
+    raise AssertionError("no runtime document with the wanted base64 form")
+
+
+def test_azure_commitment_reads_each_spelling_of_the_runtime_claim() -> None:
+    jwk = _jwk(b"azure-runtime-spellings")
+    other_jwk = _jwk(b"azure-runtime-spellings-other")
+    document = _azure_runtime_document(jwk)
+    standard = base64.b64encode(document).decode("ascii")
+    url_safe = base64.urlsafe_b64encode(document).decode("ascii")
+    assert standard != url_safe and standard.endswith("=")
+    spellings: dict[str, object] = {
+        "an object": json.loads(document),
+        "standard base64 with padding": standard,
+        "URL-safe base64 with padding": url_safe,
+        "URL-safe base64 without padding": url_safe.rstrip("="),
+        # Older behaviour: the URL-safe reader takes "+" and "/" as well, so
+        # the standard spelling is read with its padding left off too.
+        "standard base64 without padding": standard.rstrip("="),
+    }
+    assert "+" in standard or "/" in standard
+    for claim in ("x-ms-runtime", "runtime_data", "runtimeData"):
+        for name, runtime in spellings.items():
+            token = _jwt({claim: runtime})
+            assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True, (
+                claim,
+                name,
+            )
+            assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, other_jwk) is False, (
+                claim,
+                name,
+            )
+
+
+def test_azure_commitment_ignores_a_runtime_claim_that_is_not_an_object() -> None:
+    # A runtime claim names a key only as a JSON object, given directly or
+    # as base64 of one. Anything else names no key and raises nothing, and a
+    # later runtime claim in the same token is still read.
+    jwk = _jwk(b"azure-runtime-not-an-object")
+    commitment = receipt_key_commitment(jwk).hex()
+    names_the_key = {"receipt_key_fp": commitment}
+
+    def encoded(value: object) -> str:
+        return base64.b64encode(json.dumps(value).encode()).decode("ascii")
+
+    not_objects: dict[str, object] = {
+        "a number": 5,
+        "true": True,
+        "null": None,
+        "a list": ["x"],
+        "a list holding the object": [names_the_key],
+        "text that is not base64": "receipt_key_fp " + commitment,
+        "the commitment itself": commitment,
+        # The object as JSON text is not the object and not base64 of it.
+        "the object as JSON text": json.dumps(names_the_key),
+        "the object as JSON text without spaces": json.dumps(
+            names_the_key, separators=(",", ":")
+        ),
+        "the object as JSON text with a line end": json.dumps(names_the_key) + "\n",
+        "base64 of a list holding the object": encoded([names_the_key]),
+        "base64 of a string": encoded(commitment),
+        "base64 of a number": encoded(5),
+        "base64 of null": encoded(None),
+        "base64 of base64 of the object": base64.b64encode(encoded(names_the_key).encode()).decode(
+            "ascii"
+        ),
+        # Base64 of the object is read only as exactly that: a decoder that
+        # skips what is not base64 would read each of these.
+        "base64 with whitespace and punctuation around it": (
+            " !@#\n" + encoded(names_the_key) + " !@#\n"
+        ),
+        "base64 with punctuation before it": "!" + encoded(names_the_key),
+        "base64 with punctuation after it": encoded(names_the_key) + "!",
+        "base64 with punctuation inside": (
+            encoded(names_the_key)[:16] + "!" + encoded(names_the_key)[16:]
+        ),
+        "base64 with a space before it": " " + encoded(names_the_key),
+        "base64 with a space after it": encoded(names_the_key) + " ",
+        "base64 without its padding and with a space after it": (
+            encoded(names_the_key).rstrip("=") + " "
+        ),
+        "base64 with three more padding characters": encoded(names_the_key) + "===",
+        "base64 without its padding and with four padding characters": (
+            encoded(names_the_key).rstrip("=") + "===="
+        ),
+        "base64 with a line end after it": encoded(names_the_key) + "\n",
+        "base64 broken into lines": (
+            encoded(names_the_key)[:16] + "\n" + encoded(names_the_key)[16:]
+        ),
+    }
+    for name, runtime in not_objects.items():
+        alone = _jwt({"x-ms-runtime": runtime})
+        assert attestation_commits_to_jwk(alone, AZURE_ATTESTATION_KIND, jwk) is False, name
+        followed = _jwt({"x-ms-runtime": runtime, "runtime_data": names_the_key})
+        assert attestation_commits_to_jwk(followed, AZURE_ATTESTATION_KIND, jwk) is True, name
+    # Nothing is dropped from either end of the text: not one of the
+    # characters str.strip() removes, and not an invisible one.
+    unpadded = base64.urlsafe_b64encode(json.dumps(names_the_key).encode()).decode("ascii").rstrip("=")
+    assert attestation_commits_to_jwk(_jwt({"x-ms-runtime": unpadded}), AZURE_ATTESTATION_KIND, jwk) is True
+    for character in _characters_a_reader_might_drop():
+        for text in (encoded(names_the_key), unpadded):
+            for runtime in (character + text, text + character):
+                how = (hex(ord(character)), runtime.startswith(character), text == unpadded)
+                alone = _jwt({"x-ms-runtime": runtime})
+                assert attestation_commits_to_jwk(alone, AZURE_ATTESTATION_KIND, jwk) is False, how
+                followed = _jwt({"x-ms-runtime": runtime, "runtime_data": names_the_key})
+                assert attestation_commits_to_jwk(followed, AZURE_ATTESTATION_KIND, jwk) is True, how
+    # Control: the same object, directly and as base64, does name the key.
+    for runtime in (names_the_key, encoded(names_the_key)):
+        token = _jwt({"x-ms-runtime": runtime})
+        assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True
+
+
+def test_azure_commitment_reads_only_strings_under_receipt_key_fp() -> None:
+    # The Azure field has always been read leniently: lists are flattened,
+    # and case and surrounding whitespace are ignored. That is unchanged.
+    # What is not a string is skipped, and an object's keys are not values.
+    jwk = _jwk(b"azure-receipt-key-fp-shapes")
+    commitment = receipt_key_commitment(jwk).hex()
+
+    def answer(value: object) -> bool:
+        token = _jwt({"x-ms-runtime": {"receipt_key_fp": value}})
+        return attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk)
+
+    accepted: dict[str, object] = {
+        "the commitment": commitment,
+        "in capitals": commitment.upper(),
+        "with surrounding whitespace": f" \t{commitment}\n",
+        # Whitespace of any kind is trimmed, not only the ASCII kind.
+        "with whitespace that is not ASCII around it": f"\u2003{commitment}\u00a0\u2028",
+        "in a list": [commitment],
+        "in a list beside values that are not strings": [5, None, True, {"x": 1}, commitment, 2.5],
+        "in a list inside a list": [[["other"], [commitment]]],
+        "after another key's commitment": ["0" * 64, commitment],
+    }
+    for name, value in accepted.items():
+        assert answer(value) is True, name
+
+    # Every character str.strip() removes is trimmed, at either end; an
+    # invisible character it does not remove stays part of the value.
+    for character in _characters_a_reader_might_drop():
+        trimmed = character.isspace()
+        for value in (character + commitment, commitment + character, character + commitment + character):
+            how = (hex(ord(character)), value.index(commitment), len(value))
+            assert answer(value) is trimmed, how
+            assert answer(["0" * 64, value]) is trimmed, how
+
+    refused: dict[str, object] = {
+        "a number": 5,
+        "true": True,
+        "null": None,
+        "an empty list": [],
+        "a list of values that are not strings": [5, None, True, 2.5, {"x": 1}],
+        "an object keyed by the commitment": {commitment: 1},
+        "a list holding an object keyed by the commitment": [{commitment: 1}],
+        "an object holding the commitment under another name": {"value": commitment},
+        "the commitment with a character inside changed": commitment[:32] + " " + commitment[33:],
+        "a longer string that contains the commitment": "x" + commitment,
+        "two commitments in one string": f"{commitment},{commitment}",
+        "another key's commitment": "0" * 64,
+    }
+    for name, value in refused.items():
+        assert answer(value) is False, name
+
+
+def test_azure_commitment_finds_the_value_anywhere_in_a_long_list() -> None:
+    # The Azure field is read whole: however many values it lists, however
+    # many lists they are spread over, the commitment counts wherever it is.
+    jwk = _jwk(b"azure-long-list-key")
+    commitment = receipt_key_commitment(jwk).hex()
+
+    def answer(value: object) -> bool:
+        token = _jwt({"x-ms-runtime": {"receipt_key_fp": value}})
+        return attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk)
+
+    for length in _LONG_LIST_LENGTHS:
+        fillers = [f"{filler:064x}" for filler in range(length)]
+        assert answer(fillers) is False, length
+        assert answer([[filler] for filler in fillers]) is False, length
+        for index in _long_list_indexes(length):
+            values = list(fillers)
+            values[index] = commitment
+            assert answer(values) is True, (length, index)
+            # One list of that many lists, each holding one value.
+            assert answer([[value] for value in values]) is True, (length, index)
+            # The whole list one level down, after and before another list.
+            assert answer([fillers, values]) is True, (length, index)
+            assert answer([values, fillers]) is True, (length, index)
+
+
+def test_azure_commitment_finds_the_claims_anywhere_among_many_others() -> None:
+    # The runtime claim and the field inside it are looked up by name
+    # through the whole token: after any number of other claims, before
+    # them, and inside any one of a long list of objects.
+    jwk = _jwk(b"azure-many-claims-key")
+    other_jwk = _jwk(b"azure-many-claims-other-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    names_the_key = {"receipt_key_fp": commitment}
+
+    def commits(payload: dict[str, object]) -> bool:
+        token = _jwt(payload)
+        assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, other_jwk) is False
+        return attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk)
+
+    for length in (11, 12, 101, 1_001, 2_000):
+        others = [(f"claim-{number}", number) for number in range(length)]
+        assert commits(dict(others)) is False, length
+        assert commits({"x-ms-runtime": dict(others)}) is False, length
+        objects: list[object] = [{"other": number} for number in range(length)]
+        assert commits({"list": objects}) is False, length
+        for index in _long_list_indexes(length):
+            where = (length, index)
+            # The runtime claim among that many top-level claims.
+            claims = list(others)
+            claims[index] = ("x-ms-runtime", names_the_key)
+            assert commits(dict(claims)) is True, where
+            # The field among that many fields of the runtime claim.
+            fields = list(others)
+            fields[index] = ("receipt_key_fp", commitment)
+            assert commits({"x-ms-runtime": dict(fields)}) is True, where
+            # The runtime claim inside one object of a long list of objects.
+            holders = list(objects)
+            holders[index] = {"x-ms-runtime": names_the_key}
+            assert commits({"list": holders}) is True, where
+            # The field inside one object of a long list in the runtime claim.
+            holders[index] = names_the_key
+            assert commits({"x-ms-runtime": {"list": holders}}) is True, where
+            # A runtime claim that is not an object in every other place: the
+            # one that is an object is still the one that is read.
+            unreadable: list[object] = [{"x-ms-runtime": number} for number in range(length)]
+            unreadable[index] = {"x-ms-runtime": names_the_key}
+            assert commits({"list": unreadable}) is True, where
+            # The field named that many times, the commitment under one name.
+            named: list[object] = [{"receipt_key_fp": f"{number:064x}"} for number in range(length)]
+            named[index] = names_the_key
+            assert commits({"x-ms-runtime": {"list": named}}) is True, where
+
+
+def test_azure_commitment_reads_the_first_runtime_claim_that_is_an_object() -> None:
+    # Unchanged older behaviour, written down: the three spellings are
+    # tried in a fixed order whatever order the token has them in, a
+    # spelling is taken from the first place it is an object, and what a
+    # later runtime claim says is not read.
+    jwk = _jwk(b"azure-first-runtime-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    names_the_key = {"receipt_key_fp": commitment}
+    names_another = {"receipt_key_fp": "0" * 64}
+
+    def commits(payload: dict[str, object]) -> bool:
+        return attestation_commits_to_jwk(_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    spellings = ("x-ms-runtime", "runtime_data", "runtimeData")
+    for first_index, first in enumerate(spellings):
+        for second in spellings[first_index + 1 :]:
+            for order in ((first, second), (second, first)):
+                payload_kept = {name: names_the_key if name == first else names_another for name in order}
+                assert commits(payload_kept) is True, order
+                payload_lost = {name: names_another if name == first else names_the_key for name in order}
+                assert commits(payload_lost) is False, order
+    for length in (2, 11, 12, 101, 1_001):
+        # The same spelling in every object of a list: the first one wins.
+        first_names_it: list[object] = [{"x-ms-runtime": names_another} for _ in range(length)]
+        first_names_it[0] = {"x-ms-runtime": names_the_key}
+        assert commits({"list": first_names_it}) is True, length
+        for index in _long_list_indexes(length)[1:]:
+            later_names_it: list[object] = [{"x-ms-runtime": names_another} for _ in range(length)]
+            later_names_it[index] = {"x-ms-runtime": names_the_key}
+            assert commits({"list": later_names_it}) is False, (length, index)
+    # An object with nothing in it is still the first object: it names no key,
+    # and a later runtime claim that does name one is not read. "e30=" and
+    # "e30" are base64 of "{}", with and without padding.
+    assert base64.b64decode("e30=") == b"{}"
+    empty_objects: tuple[object, ...] = ({}, "e30=", "e30")
+    for empty in empty_objects:
+        assert commits({"x-ms-runtime": empty}) is False, empty
+        for later in spellings[1:]:
+            assert commits({"x-ms-runtime": empty, later: names_the_key}) is False, (empty, later)
+            assert commits({later: names_the_key, "x-ms-runtime": empty}) is False, (empty, later)
+        assert commits({"runtime_data": empty, "runtimeData": names_the_key}) is False, empty
+        in_a_list: list[object] = [{"x-ms-runtime": empty}, {"x-ms-runtime": names_the_key}]
+        assert commits({"list": in_a_list}) is False, empty
+        # Control: the other way round, the claim that names the key is first.
+        assert commits({"list": list(reversed(in_a_list))}) is True, empty
+        assert commits({"x-ms-runtime": names_the_key, "runtime_data": empty}) is True, empty
+    # Control: what is not an object at all is passed over (the test above).
+    assert commits({"x-ms-runtime": "e3", "runtime_data": names_the_key}) is True
+    assert commits({"x-ms-runtime": None, "runtime_data": names_the_key}) is True
+    # Inside the runtime claim that is read, every place the field is named counts.
+    assert commits({"x-ms-runtime": {"receipt_key_fp": "0" * 64, "more": names_the_key}}) is True
+    assert commits({"x-ms-runtime": {"more": names_the_key, "receipt_key_fp": "0" * 64}}) is True
+    # "First" is first in the token's own order, depth first: a runtime
+    # claim inside an earlier member is read before a top-level one after it.
+    assert commits({"other": {"x-ms-runtime": names_another}, "x-ms-runtime": names_the_key}) is False
+    assert commits({"other": {"x-ms-runtime": names_the_key}, "x-ms-runtime": names_another}) is True
+    assert commits({"x-ms-runtime": names_the_key, "other": {"x-ms-runtime": names_another}}) is True
+    assert commits({"x-ms-runtime": names_another, "other": {"x-ms-runtime": names_the_key}}) is False
+    deeper: list[object] = [{"deeper": {"x-ms-runtime": names_another}}]
+    assert commits({"list": deeper, "x-ms-runtime": names_the_key}) is False
+    assert commits({"x-ms-runtime": names_the_key, "list": deeper}) is True
+
+
+def test_named_claims_are_read_twelve_objects_down_and_no_further() -> None:
+    # Unchanged older behaviour, written down: a claim is looked up by name
+    # down to twelve levels below the token's own claims, and what lies
+    # deeper is not read. A real token is three levels deep at most.
+    jwk = _jwk(b"walk-depth-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    digest = "sha256:" + "ab" * 32
+    other = "sha256:" + "cd" * 32
+
+    def under(levels: int, claims: dict[str, object], wrap: str = "object") -> dict[str, object]:
+        """``claims`` placed ``levels`` objects (or lists) below the token's claims."""
+        node: dict[str, object] = claims
+        for _ in range(levels):
+            node = {"inner": node} if wrap == "object" else {"inner": [node]}
+        return node
+
+    def commits(payload: dict[str, object]) -> bool:
+        return attestation_commits_to_jwk(_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    def digest_of(payload: dict[str, object]) -> str:
+        try:
+            return gcp_attestation_image_digest(_jwt(payload))
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    none = "ValueError: GCP attestation must carry exactly one image digest"
+    for levels in range(0, 13):
+        assert digest_of(under(levels, {"image_digest": digest})) == digest, levels
+        assert commits(under(levels, {"x-ms-runtime": {"receipt_key_fp": commitment}})) is True
+    for levels in range(1, 13):  # a second digest that deep is still a second digest
+        assert digest_of({"image_digest": digest, **under(levels, {"image_digest": other})}) == (
+            none
+        ), levels
+    for levels in (13, 14, 20):
+        assert digest_of(under(levels, {"image_digest": digest})) == none, levels
+        assert digest_of({"image_digest": digest, **under(levels, {"image_digest": other})}) == (
+            digest
+        ), levels
+        assert commits(under(levels, {"x-ms-runtime": {"receipt_key_fp": commitment}})) is False
+    # A list between two objects is a level like an object is.
+    for levels in range(0, 7):
+        assert digest_of(under(levels, {"image_digest": digest}, wrap="list")) == digest, levels
+    for levels in (7, 8, 12):
+        assert digest_of(under(levels, {"image_digest": digest}, wrap="list")) == none, levels
+    # The field is counted from the runtime claim, not from the token.
+    for levels in range(0, 13):
+        runtime = under(levels, {"receipt_key_fp": commitment})
+        assert commits({"x-ms-runtime": runtime}) is True, levels
+        assert commits(under(12, {"x-ms-runtime": runtime})) is True, levels
+    for levels in (13, 14, 20):
+        assert commits({"x-ms-runtime": under(levels, {"receipt_key_fp": commitment})}) is False
+
+
+def _other_letter_cases(name: str) -> list[str]:
+    cases = {name, name.upper(), name.lower(), name.title(), name.swapcase(), name.capitalize()}
+    assert len(cases) >= 3, name
+    # Letter case as Unicode case folding has it: a long s is an s and the
+    # Kelvin sign is a k.
+    cases |= {name.replace("s", "\u017f"), name.replace("k", "\u212a")}
+    for spelled in cases:
+        assert spelled.casefold() == name.casefold(), spelled
+    return sorted(cases)
+
+
+def _near_names(name: str) -> dict[str, str]:
+    """Names that are not ``name`` in any letter case, each one change away."""
+    near = {
+        "a character added after": name + "x",
+        "a character added before": "x" + name,
+        "the last character missing": name[:-1],
+        "the first character missing": name[1:],
+        "only its middle": name[1:-1],
+        "written twice": name + name,
+        "a space before": " " + name,
+        "a space after": name + " ",
+        "a tab before and a line end after": "\t" + name + "\n",
+        "a no-break space after": name + "\u00a0",
+        "a NUL after": name + "\x00",
+        "the empty name": "",
+        # Not the same letter under case folding, though it has the same capital.
+        "a dotless i in place of its first i": name.replace("i", "\u0131", 1),
+    }
+    assert near["a dotless i in place of its first i"].upper() == name.upper(), name
+    for how, other in near.items():
+        assert other.casefold() != name.casefold(), how
+    return near
+
+
+def test_named_claims_are_matched_by_their_whole_name_in_any_letter_case() -> None:
+    # Unchanged older behaviour, written down: a claim's name is compared
+    # whole, ignoring letter case and nothing else. A name that starts
+    # with, ends with, contains or is part of the wanted one, or has
+    # whitespace around it, is another claim: it is not read, and it does
+    # not stand in the way of the claim that is.
+    jwk = _jwk(b"claim-name-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    names_the_key = {"receipt_key_fp": commitment}
+    names_another = {"receipt_key_fp": "0" * 64}
+    digest = "sha256:" + "ab" * 32
+    other = "sha256:" + "cd" * 32
+    none = "ValueError: GCP attestation must carry exactly one image digest"
+
+    def commits(payload: dict[str, object]) -> bool:
+        return attestation_commits_to_jwk(_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    def digest_of(payload: dict[str, object]) -> str:
+        try:
+            return gcp_attestation_image_digest(_jwt(payload))
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    runtime_names = ("x-ms-runtime", "runtime_data", "runtimeData")
+    for runtime_name in runtime_names:
+        for spelled in _other_letter_cases(runtime_name):
+            assert commits({spelled: names_the_key}) is True, spelled
+            assert commits({"outer": [{"inner": {spelled: names_the_key}}]}) is True, spelled
+            assert commits({spelled: names_another}) is False, spelled
+        for how, near in _near_names(runtime_name).items():
+            where = (runtime_name, how)
+            assert near.casefold() not in {name.casefold() for name in runtime_names}, where
+            assert commits({near: names_the_key}) is False, where
+            assert commits({"outer": [{"inner": {near: names_the_key}}]}) is False, where
+            assert commits({near: names_another, runtime_name: names_the_key}) is True, where
+            assert commits({runtime_name: names_the_key, near: names_another}) is True, where
+            assert commits({near: names_the_key, runtime_name: names_another}) is False, where
+    # The field inside the runtime claim.
+    for spelled in _other_letter_cases("receipt_key_fp"):
+        assert commits({"x-ms-runtime": {spelled: commitment}}) is True, spelled
+        assert commits({"x-ms-runtime": {"more": [{spelled: commitment}]}}) is True, spelled
+        assert commits({"x-ms-runtime": {spelled: "0" * 64}}) is False, spelled
+    for how, near in _near_names("receipt_key_fp").items():
+        assert commits({"x-ms-runtime": {near: commitment}}) is False, how
+        assert commits({"x-ms-runtime": {"more": [{near: commitment}]}}) is False, how
+        assert commits({"x-ms-runtime": {near: commitment, "receipt_key_fp": "0" * 64}}) is False, how
+        assert commits({"x-ms-runtime": {near: "0" * 64, "receipt_key_fp": commitment}}) is True, how
+        assert commits({"x-ms-runtime": {"receipt_key_fp": commitment, near: "0" * 64}}) is True, how
+    # The image digest.
+    for spelled in _other_letter_cases("image_digest"):
+        assert digest_of({spelled: digest}) == digest, spelled
+        assert digest_of({"submods": {"container": {spelled: digest}}}) == digest, spelled
+        # Under any letter case a second digest is a second digest.
+        assert digest_of({"image_digest": digest, "submods": {spelled: other}}) == none, spelled
+    for how, near in _near_names("image_digest").items():
+        assert digest_of({near: digest}) == none, how
+        assert digest_of({"submods": {"container": {near: digest}}}) == none, how
+        assert digest_of({"image_digest": digest, near: other}) == digest, how
+        assert digest_of({near: other, "image_digest": digest}) == digest, how
+        assert (
+            digest_of({"submods": {"container": {near: other, "image_digest": digest}}}) == digest
+        ), how
+
+
+@pytest.mark.parametrize("depth", _DEEP_NESTING_DEPTHS)
+@pytest.mark.parametrize("form", ["base64-runtime", "inline-runtime"])
+@pytest.mark.parametrize("holds", ["the-commitment", "another-value", "nothing"])
+def test_azure_commitment_answers_a_deeply_nested_receipt_key_fp_without_recursing(
+    depth: int, form: str, holds: str
+) -> None:
+    # However deep, a nested list is still a list of strings to the Azure
+    # check: the answer is the one a shallow list gives, or a clean refusal
+    # where the JSON decoder itself gives up. Never a RecursionError.
+    jwk = _jwk(b"azure-deep-receipt-key-fp")
+    inner = {
+        "the-commitment": json.dumps(receipt_key_commitment(jwk).hex()).encode(),
+        "another-value": b'"x"',
+        "nothing": b"",
+    }[holds]
+    runtime = b'{"receipt_key_fp":' + _nested(inner, depth) + b"}"
+    if form == "base64-runtime":
+        payload = json.dumps(
+            {"x-ms-runtime": base64.b64encode(runtime).decode("ascii")}
+        ).encode()
+        decodable = _decoder_accepts(runtime)
+    else:
+        payload = b'{"x-ms-runtime":' + runtime + b"}"
+        decodable = _decoder_accepts(payload)
+    token = _raw_jwt(payload)
+    shallow_token = _raw_jwt(
+        b'{"x-ms-runtime":{"receipt_key_fp":' + _nested(inner, 3) + b"}}"
+    )
+    shallow_answer = attestation_commits_to_jwk(shallow_token, AZURE_ATTESTATION_KIND, jwk)
+    assert shallow_answer is (holds == "the-commitment")
+    def deep_answer() -> object:
+        try:
+            return attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    if decodable:
+        assert _without_recursing(deep_answer) is shallow_answer
+    elif form == "base64-runtime":
+        # The token parses, its runtime value does not: it names no key.
+        assert _without_recursing(deep_answer) is False
+    else:
+        assert _without_recursing(deep_answer) == (
+            "ValueError: attestation is not a valid compact JWT"
+        )
+
+
+@pytest.mark.parametrize("depth", _DEEP_NESTING_DEPTHS)
+@pytest.mark.parametrize("place", ["top-level", "container"])
+@pytest.mark.parametrize("holds", ["a-digest", "a-malformed-digest", "nothing"])
+def test_gcp_image_digest_reads_a_deeply_nested_claim_without_recursing(
+    depth: int, place: str, holds: str
+) -> None:
+    digest = "sha256:" + "ab" * 32
+    inner = {
+        "a-digest": json.dumps(digest).encode(),
+        "a-malformed-digest": b'"sha256:short"',
+        "nothing": b"",
+    }[holds]
+
+    def token_at(nesting: int) -> tuple[str, bytes]:
+        nested = _nested(inner, nesting)
+        if place == "top-level":
+            payload = b'{"image_digest":' + nested + b"}"
+        else:
+            payload = b'{"submods":{"container":{"image_digest":' + nested + b"}}}"
+        return _raw_jwt(payload), payload
+
+    def answer(token: str) -> str:
+        try:
+            return gcp_attestation_image_digest(token)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    shallow_token, _ = token_at(3)
+    shallow_answer = answer(shallow_token)
+    assert shallow_answer == {
+        "a-digest": digest,
+        "a-malformed-digest": "ValueError: GCP attestation image digest is malformed",
+        "nothing": "ValueError: GCP attestation must carry exactly one image digest",
+    }[holds]
+    token, payload = token_at(depth)
+    deep_answer = _without_recursing(lambda: answer(token))
+    if _decoder_accepts(payload):
+        assert deep_answer == shallow_answer
+    else:
+        assert deep_answer == "ValueError: attestation is not a valid compact JWT"
+
+
+def test_gcp_image_digest_reads_every_value_however_many_there_are() -> None:
+    # One digest named any number of times is that digest. A second one
+    # anywhere among them, however far down a list or however many claims
+    # away, is two digests, and the token is refused.
+    digest = "sha256:" + "ab" * 32
+    other = "sha256:" + "cd" * 32
+    refusal = "GCP attestation must carry exactly one image digest"
+
+    def refused(payload: dict[str, object]) -> bool:
+        with pytest.raises(ValueError) as raised:
+            gcp_attestation_image_digest(_jwt(payload))
+        return str(raised.value) == refusal
+
+    for length in _LONG_LIST_LENGTHS:
+        same = [digest] * length
+        objects: list[object] = [{"image_digest": digest} for _ in range(length)]
+        others = [(f"claim-{number}", number) for number in range(length)]
+        assert gcp_attestation_image_digest(_jwt({"image_digest": same})) == digest
+        assert gcp_attestation_image_digest(_jwt({"image_digest": [[value] for value in same]})) == (
+            digest
+        )
+        assert gcp_attestation_image_digest(_jwt({"submods": objects})) == digest
+        assert refused(dict(others)), length
+        for index in _long_list_indexes(length):
+            where = (length, index)
+            # The digest among that many other claims.
+            claims = list(others)
+            claims[index] = ("image_digest", digest)
+            assert gcp_attestation_image_digest(_jwt(dict(claims))) == digest, where
+            # A second digest among that many other claims, after or before the first.
+            claims[index] = ("submods", {"container": {"image_digest": other}})
+            assert refused({"image_digest": digest, **dict(claims)}), where
+            assert refused({**dict(claims), "image_digest": digest}), where
+            # A second digest in one place of a long list of the first.
+            values: list[object] = list(same)
+            values[index] = other
+            assert refused({"image_digest": values}), where
+            assert refused({"image_digest": [[value] for value in values]}), where
+            # A second digest in one object of a long list of objects.
+            holders = list(objects)
+            holders[index] = {"image_digest": other}
+            assert refused({"submods": holders}), where
+            # The only digest in one object of a long list of other objects.
+            holders = [{"other": number} for number in range(length)]
+            holders[index] = {"image_digest": digest}
+            assert gcp_attestation_image_digest(_jwt({"submods": holders})) == digest, where
+
+
+def test_aws_commitment_check_is_unchanged() -> None:
+    jwk = _jwk(b"aws-key")
+    other_jwk = _jwk(b"aws-other-key")
+    assert attestation_commits_to_jwk(_att(_aws_payload(jwk)), AWS_ATTESTATION_KIND, jwk) is True
+    assert (
+        attestation_commits_to_jwk(_att(_aws_payload(other_jwk)), AWS_ATTESTATION_KIND, jwk)
+        is False
+    )
+
+
+def test_azure_commitment_check_is_unchanged() -> None:
+    jwk = _jwk(b"azure-key")
+    other_jwk = _jwk(b"azure-other-key")
+    assert (
+        attestation_commits_to_jwk(_att(_azure_payload(jwk)), AZURE_ATTESTATION_KIND, jwk) is True
+    )
+    assert (
+        attestation_commits_to_jwk(_att(_azure_payload(other_jwk)), AZURE_ATTESTATION_KIND, jwk)
+        is False
+    )
+
+
+def test_collector_rejects_old_shape_current_document_while_keeping_new_shape_sibling(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    old_target = collector.ReceiptKeyTarget("api.example", "192.0.2.10")
+    new_target = collector.ReceiptKeyTarget("api.example", "192.0.2.11")
+    monkeypatch.setattr(
+        collector,
+        "discover_receipt_keys",
+        lambda _settings: collector.ReceiptKeyDiscovery([old_target, new_target]),
+    )
+    old_jwk = _jwk(b"old-shape-sibling")
+    new_jwk = _jwk(b"new-shape-sibling")
+    old_payload: dict[str, object] = {
+        "kid": _kid(old_jwk),
+        "jwk": old_jwk,
+        "att": _jwt({"eat_nonce": ["11" * 32, "22" * 32, receipt_key_commitment(old_jwk).hex()]}),
+        "att_kind": GCP_ATTESTATION_KIND,
+    }
+    new_payload = _gcp_payload(new_jwk, marker="new-shape-sibling")
+    payloads = {
+        old_target.connect_ip: old_payload,
+        new_target.connect_ip: new_payload,
+    }
+    monkeypatch.setattr(
+        collector,
+        "_fetch_receipt_key",
+        lambda target, **_kwargs: payloads[target.connect_ip],
+    )
+    monkeypatch.setattr(
+        collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None
+    )
+    store = InMemoryStore()
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = collector.collect_receipt_keys(
+            Settings(environment="test", api_base_url="https://api.example/v1"),
+            store=store,
+        )
+
+    assert result["discovered"] == 2
+    assert result["fetched"] == 2
+    assert result["errors"] == 1
+    assert result["appended"] == 1
+    assert [row.kid for row in store.list_receipt_keys()] == [_kid(new_jwk)]
+    assert store.list_receipt_keys(kid=_kid(old_jwk)) == []
+    assert "receipt_key_collection_failed" in caplog.text
+    assert old_target.connect_ip in caplog.text
+
+
+def test_collector_skips_old_shape_history_entry_while_storing_new_shape_and_current(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _one_target(monkeypatch)
+    jwk = _jwk(b"mixed-history-key")
+    current = _gcp_payload(jwk, marker="current")
+    old_history_att = _jwt(
+        {
+            "eat_nonce": ["11" * 32, "22" * 32, receipt_key_commitment(jwk).hex()],
+            "marker": "old-history",
+        }
+    )
+    new_history = _gcp_payload(jwk, marker="new-history")
+    current["att_history"] = [
+        {
+            "att": old_history_att,
+            "att_kind": GCP_ATTESTATION_KIND,
+            "att_sha256": receipt_attestation_sha256(old_history_att, GCP_ATTESTATION_KIND),
+        },
+        {
+            "att": _att(new_history),
+            "att_kind": new_history["att_kind"],
+            "att_sha256": receipt_attestation_sha256(
+                _att(new_history), str(new_history["att_kind"])
+            ),
+        },
+    ]
+    monkeypatch.setattr(collector, "_fetch_receipt_key", lambda *_args, **_kwargs: current)
+    monkeypatch.setattr(
+        collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None
+    )
+    store = InMemoryStore()
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = collector.collect_receipt_keys(
+            Settings(environment="test", api_base_url="https://api.example/v1"),
+            store=store,
+        )
+
+    assert result["appended"] == 2
+    assert result["skipped"] == 1
+    assert result["errors"] == 0
+    assert "receipt_key_history_skipped" in caplog.text
+    rows = store.list_receipt_keys(kid=_kid(jwk))
+    assert {row.att for row in rows} == {_att(current), _att(new_history)}
+    assert old_history_att not in {row.att for row in rows}
+
+
+def _deep_gcp_jwt(depth: int = 100_000) -> str:
+    header = b64url_encode(json.dumps({"alg": "RS256", "kid": "issuer-key"}).encode())
+    payload = b64url_encode(b'{"eat_nonce":' + b"[" * depth + b"]" * depth + b"}")
+    return f"{header}.{payload}.c2ln"
+
+
+@pytest.mark.parametrize("segment", ["payload", "header"])
+def test_gcp_commitment_raises_value_error_on_deeply_nested_token(segment: str) -> None:
+    jwk = _jwk()
+    if segment == "payload":
+        deep_token = _deep_gcp_jwt(100_000)
+    else:
+        deep_header = b64url_encode(b'{"alg":' + b"[" * 100_000 + b"]" * 100_000 + b"}")
+        payload = b64url_encode(b'{"eat_nonce":[]}')
+        deep_token = f"{deep_header}.{payload}.c2ln"
+    with pytest.raises(ValueError, match="valid compact JWT"):
+        attestation_commits_to_jwk(deep_token, GCP_ATTESTATION_KIND, jwk)
+
+
+def test_azure_commitment_returns_false_on_deeply_nested_runtime_value() -> None:
+    jwk = _jwk(b"azure-deep-runtime")
+    deep_runtime = base64.b64encode(
+        b'{"receipt_key_fp":' + b"[" * 100_000 + b"]" * 100_000 + b"}"
+    ).decode("ascii")
+    token = _jwt({"x-ms-runtime": deep_runtime})
+    assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is False
+
+
+def test_collector_skips_deeply_nested_history_entry_while_storing_surrounding_entries(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _one_target(monkeypatch)
+    jwk = _jwk(b"deep-history-key")
+    current = _gcp_payload(jwk, marker="current")
+    older_first = _gcp_payload(jwk, marker="older-first")
+    deep_history_att = _deep_gcp_jwt(100_000)
+    older_second = _gcp_payload(jwk, marker="older-second")
+    current["att_history"] = [
+        {
+            "att": _att(older_first),
+            "att_kind": older_first["att_kind"],
+            "att_sha256": receipt_attestation_sha256(
+                _att(older_first), str(older_first["att_kind"])
+            ),
+        },
+        {
+            "att": deep_history_att,
+            "att_kind": GCP_ATTESTATION_KIND,
+            "att_sha256": receipt_attestation_sha256(
+                deep_history_att, GCP_ATTESTATION_KIND
+            ),
+        },
+        {
+            "att": _att(older_second),
+            "att_kind": older_second["att_kind"],
+            "att_sha256": receipt_attestation_sha256(
+                _att(older_second), str(older_second["att_kind"])
+            ),
+        },
+    ]
+    monkeypatch.setattr(collector, "_fetch_receipt_key", lambda *_args, **_kwargs: current)
+    monkeypatch.setattr(
+        collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None
+    )
+    store = InMemoryStore()
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = collector.collect_receipt_keys(
+            Settings(environment="test", api_base_url="https://api.example/v1"),
+            store=store,
+        )
+
+    assert result["appended"] == 3
+    assert result["skipped"] == 1
+    assert result["errors"] == 0
+    assert "receipt_key_history_skipped" in caplog.text
+    rows = store.list_receipt_keys(kid=_kid(jwk))
+    assert {row.att for row in rows} == {
+        _att(current),
+        _att(older_first),
+        _att(older_second),
+    }
+    assert deep_history_att not in {row.att for row in rows}
+
+
+def _unreadable_documents(jwk: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """Documents no caller may crash on, by name: (attestation, attestation kind).
+
+    Each is refused by the commitment check, either with ``False`` or with a
+    ``ValueError``; none may surface as any other exception.
+    """
+    labelled = json.dumps("rkv1" + _independent_commitment_hex(jwk)).encode()
+    commitment_text = json.dumps(_independent_commitment_hex(jwk)).encode()
+    deep_runtime = b'{"receipt_key_fp":' + _nested(b'"x"', 1_500) + b"}"
+    aws_claims = {"user_data": bytes(96) + bytes.fromhex(_independent_commitment_hex(jwk))}
+    return {
+        "gcp-eat-nonce-100000-deep": (
+            _raw_jwt(b'{"eat_nonce":' + _nested(b"", 100_000) + b"}"),
+            GCP_ATTESTATION_KIND,
+        ),
+        "gcp-eat-nonce-1500-deep-holding-the-entry": (
+            _raw_jwt(b'{"eat_nonce":' + _nested(labelled, 1_500) + b"}"),
+            GCP_ATTESTATION_KIND,
+        ),
+        "gcp-payload-is-a-list": (
+            _raw_jwt(b"[" + labelled + b"]"),
+            GCP_ATTESTATION_KIND,
+        ),
+        "gcp-header-is-a-list": (
+            _raw_jwt(b'{"eat_nonce":[' + labelled + b"]}", header=b"[]"),
+            GCP_ATTESTATION_KIND,
+        ),
+        "azure-receipt-key-fp-1500-deep-inline": (
+            _raw_jwt(b'{"x-ms-runtime":' + deep_runtime + b"}"),
+            AZURE_ATTESTATION_KIND,
+        ),
+        "azure-receipt-key-fp-1500-deep-base64": (
+            _jwt({"x-ms-runtime": base64.b64encode(deep_runtime).decode("ascii")}),
+            AZURE_ATTESTATION_KIND,
+        ),
+        "azure-receipt-key-fp-100000-deep-base64": (
+            _jwt(
+                {
+                    "x-ms-runtime": base64.b64encode(
+                        b'{"receipt_key_fp":' + _nested(commitment_text, 100_000) + b"}"
+                    ).decode("ascii")
+                }
+            ),
+            AZURE_ATTESTATION_KIND,
+        ),
+        "azure-runtime-with-a-5000-digit-integer": (
+            _jwt(
+                {
+                    "x-ms-runtime": base64.b64encode(
+                        b'{"x":' + b"1" * 5_000 + b"}"
+                    ).decode("ascii")
+                }
+            ),
+            AZURE_ATTESTATION_KIND,
+        ),
+        "azure-payload-is-a-list": (
+            _raw_jwt(b"[" + commitment_text + b"]"),
+            AZURE_ATTESTATION_KIND,
+        ),
+        "aws-payload-is-a-list-holding-the-claims": (
+            b64url_encode(cbor2.dumps([b"protected", {}, cbor2.dumps([aws_claims]), b"signature"])),
+            AWS_ATTESTATION_KIND,
+        ),
+        "aws-third-part-is-the-claims-not-bytes": (
+            b64url_encode(cbor2.dumps([b"protected", {}, aws_claims, b"signature"])),
+            AWS_ATTESTATION_KIND,
+        ),
+        "aws-three-parts": (
+            b64url_encode(cbor2.dumps([b"protected", {}, cbor2.dumps(aws_claims)])),
+            AWS_ATTESTATION_KIND,
+        ),
+        "aws-document-cut-short": (
+            b64url_encode(
+                cbor2.dumps([b"protected", {}, cbor2.dumps(aws_claims), b"signature"])[:-1]
+            ),
+            AWS_ATTESTATION_KIND,
+        ),
+        "aws-arrays-100000-deep": (
+            b64url_encode(b"\x81" * 100_000 + b"\x00"),
+            AWS_ATTESTATION_KIND,
+        ),
+    }
+
+
+_UNREADABLE_DOCUMENT_NAMES = sorted(_unreadable_documents(_jwk(b"names-only")))
+
+
+@pytest.mark.parametrize("name", _UNREADABLE_DOCUMENT_NAMES)
+def test_commitment_check_refuses_an_unreadable_document_cleanly(name: str) -> None:
+    jwk = _jwk(b"unreadable-document-key")
+    att, att_kind = _unreadable_documents(jwk)[name]
+
+    def commitment_answer() -> object:
+        try:
+            return attestation_commits_to_jwk(att, att_kind, jwk)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    answer = _without_recursing(commitment_answer)
+    assert answer is False or str(answer).startswith(
+        ("ValueError: attestation", "ValueError: AWS attestation")
+    ), answer
+    # The store's own gate says "invalid" and keeps nothing.
+    store = InMemoryStore()
+    record = ReceiptKey(
+        kid=_kid(jwk),
+        jwk=jwk,
+        att=att,
+        att_kind=att_kind,
+        plane="api.example",
+        first_seen="2026-08-26T00:00:00Z",
+        last_seen="2026-08-26T00:00:00Z",
+        verified=False,
+    )
+    assert _without_recursing(lambda: store.observe_receipt_key(record)) == "invalid"
+    assert store.list_receipt_keys(kid=_kid(jwk)) == []
+
+
+@pytest.mark.parametrize("name", _UNREADABLE_DOCUMENT_NAMES)
+def test_collector_skips_an_unreadable_history_entry_and_stores_the_entries_after_it(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _one_target(monkeypatch)
+    jwk = _jwk(b"unreadable-history-key")
+    current = _gcp_payload(jwk, marker="current")
+    older_first = _gcp_payload(jwk, marker="older-first")
+    older_second = _gcp_payload(jwk, marker="older-second")
+    bad_att, bad_kind = _unreadable_documents(jwk)[name]
+
+    def entry(att: str, att_kind: str) -> dict[str, object]:
+        return {
+            "att": att,
+            "att_kind": att_kind,
+            "att_sha256": receipt_attestation_sha256(att, att_kind),
+        }
+
+    current["att_history"] = [
+        entry(_att(older_first), GCP_ATTESTATION_KIND),
+        entry(bad_att, bad_kind),
+        entry(_att(older_second), GCP_ATTESTATION_KIND),
+    ]
+    monkeypatch.setattr(collector, "_fetch_receipt_key", lambda *_args, **_kwargs: current)
+    monkeypatch.setattr(
+        collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None
+    )
+    store = InMemoryStore()
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = collector.collect_receipt_keys(
+            Settings(environment="test", api_base_url="https://api.example/v1"),
+            store=store,
+        )
+
+    assert result["appended"] == 3
+    assert result["skipped"] == 1
+    assert result["errors"] == 0
+    assert "receipt_key_history_skipped" in caplog.text
+    assert "index=1" in caplog.text
+    assert "receipt_key_collection_failed" not in caplog.text
+    rows = store.list_receipt_keys(kid=_kid(jwk))
+    assert {row.att for row in rows} == {
+        _att(current),
+        _att(older_first),
+        _att(older_second),
+    }
+
+
+@pytest.mark.parametrize("name", _UNREADABLE_DOCUMENT_NAMES)
+def test_collector_fails_one_instance_on_an_unreadable_current_document_and_keeps_its_sibling(
+    name: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    bad_target = collector.ReceiptKeyTarget("api.example", "192.0.2.10")
+    good_target = collector.ReceiptKeyTarget("api.example", "192.0.2.11")
+    monkeypatch.setattr(
+        collector,
+        "discover_receipt_keys",
+        lambda _settings: collector.ReceiptKeyDiscovery([bad_target, good_target]),
+    )
+    bad_jwk = _jwk(b"unreadable-current-key")
+    good_jwk = _jwk(b"readable-sibling-key")
+    bad_att, bad_kind = _unreadable_documents(bad_jwk)[name]
+    # The bad instance also offers a perfectly good history: none of it is
+    # read once its current document is refused.
+    bad_history = _gcp_payload(bad_jwk, marker="history-of-the-bad-instance")
+    payloads: dict[str, dict[str, object]] = {
+        bad_target.connect_ip: {
+            "kid": _kid(bad_jwk),
+            "jwk": bad_jwk,
+            "att": bad_att,
+            "att_kind": bad_kind,
+            "att_history": [
+                {
+                    "att": _att(bad_history),
+                    "att_kind": GCP_ATTESTATION_KIND,
+                    "att_sha256": receipt_attestation_sha256(
+                        _att(bad_history), GCP_ATTESTATION_KIND
+                    ),
+                }
+            ],
+        },
+        good_target.connect_ip: _gcp_payload(good_jwk, marker="sibling"),
+    }
+    monkeypatch.setattr(
+        collector,
+        "_fetch_receipt_key",
+        lambda target, **_kwargs: payloads[target.connect_ip],
+    )
+    monkeypatch.setattr(
+        collector, "verify_gcp_attestation_chain", lambda _att, **_kwargs: None
+    )
+    store = InMemoryStore()
+
+    with caplog.at_level(logging.WARNING, logger=collector.__name__):
+        result = collector.collect_receipt_keys(
+            Settings(environment="test", api_base_url="https://api.example/v1"),
+            store=store,
+        )
+
+    assert result["discovered"] == 2
+    assert result["fetched"] == 2
+    assert result["errors"] == 1
+    assert result["appended"] == 1
+    assert result["skipped"] == 0
+    assert [row.kid for row in store.list_receipt_keys()] == [_kid(good_jwk)]
+    assert store.list_receipt_keys(kid=_kid(bad_jwk)) == []
+    assert "receipt_key_collection_failed" in caplog.text
+    assert bad_target.connect_ip in caplog.text
+    assert "maximum recursion depth" not in caplog.text
+
+
+def test_older_claim_helpers_are_unchanged() -> None:
+    # Unchanged helpers, written down where a whole document cannot show it:
+    # the commitment check gathers what they yield into a set, so their order
+    # never reaches a verdict, and no JSON document holds a tuple.
+    flatten = receipt_keys_module._flatten_strings
+    assert list(flatten("a")) == ["a"]
+    assert list(flatten("")) == [""]
+    # Each string is yielded as it is: nothing is trimmed from it and no
+    # letter in it changes case.
+    tab_b_no_break_space = chr(9) + "B" + chr(0xA0)
+    long_s = chr(0x17F)
+    assert list(flatten([" A ", [tab_b_no_break_space, long_s], "Mixed Case "])) == [
+        " A ",
+        tab_b_no_break_space,
+        long_s,
+        "Mixed Case ",
+    ]
+    nested = ["a", ["b", ["c", 7, None, {"d": "e"}, True], "f"], [], "g"]
+    assert list(flatten(nested)) == ["a", "b", "c", "f", "g"]
+    assert list(flatten(("a", ["b", ("c", ["d"])], "e"))) == ["a", "b", "c", "d", "e"]
+    for not_text in (None, 7, 2.5, True, {"a": "b"}, b"bytes"):
+        assert list(flatten(not_text)) == []
+    many = [str(number) for number in range(1_200)]
+    assert list(flatten(many)) == many
+    assert list(flatten([many, [many]])) == many + many
+
+    walk = receipt_keys_module._walk_named_values
+    document = {"n": 1, "other": {"N": 2, "list": [{"n": 3}, [{"n": 4}]]}}
+    assert list(walk(document, "n")) == [1, 2, 3, 4]
+    # Depth first, in the document's own order: what is inside an earlier
+    # member comes before a later member, whatever their depths.
+    assert list(walk({"other": {"n": 1}, "n": 2}, "n")) == [1, 2]
+    assert list(walk({"a": [{"b": {"n": 1}}], "n": 2, "c": {"n": 3}, "N": 4}, "n")) == [1, 2, 3, 4]
+    assert list(walk(({"n": 1}, [({"N": 2},)], {"m": ({"n": 3},)}), "n")) == [1, 2, 3]
+    assert list(walk("n", "n")) == []
+    assert list(walk({"m": "n"}, "n")) == []
+    # A name is matched whole, spaces included: nothing is trimmed from the
+    # name in the document or from the wanted one.
+    assert list(walk({"n": 1}, " n ")) == []
+    assert list(walk({" n ": 1}, "n")) == []
+    assert list(walk({" n ": 1}, " n ")) == [1]
+    assert list(walk({"n" + chr(0xA0): 1, chr(9) + "n": 2, "n ": 3}, "n")) == []
+    # A claim of the wanted name is yielded before what is inside it.
+    inner = {"n": "inner"}
+    assert list(walk({"n": inner}, "n")) == [inner, "inner"]
+    # More of them than any short list: 1,200 inside one claim, in order.
+    assert list(walk({"holder": [{"n": number} for number in range(1_200)]}, "n")) == list(range(1_200))
+    assert list(walk([[{"n": number} for number in range(1_200)]], "n")) == list(range(1_200))
+    # A key that is not text is matched by its text form. (No JSON document
+    # has such a key.)
+    assert list(walk({1: "one", "n": "ok"}, "n")) == ["ok"]
+    assert list(walk({1: "one", "n": "ok"}, "1")) == ["one"]
+    assert list(walk({None: "nothing", True: "yes"}, "none")) == ["nothing"]
+    assert list(walk({None: "nothing", True: "yes"}, "true")) == ["yes"]
+    assert list(walk({None: "nothing", False: "no"}, "false")) == ["no"]
+    assert list(walk({1.5: "a fraction", 2: "two"}, "1.5")) == ["a fraction"]
+    assert list(walk({1.5: "a fraction", 2: "two"}, "2")) == ["two"]
+    # Both names are case-folded, the wanted one as well: a long s folds to "s".
+    assert "\u017f".casefold() == "s" and "\u017f".lower() == "\u017f"
+    assert list(walk({"s": 1}, "\u017f")) == [1]
+    assert list(walk({"S": 1}, "\u017f")) == [1]
+    assert list(walk({"\u017f": 1}, "s")) == [1]
+    assert list(walk({"\u017f": 1}, "S")) == [1]
+    # Every container on the way down is one level, a tuple as much as a
+    # list or an object: a claim under twelve of any of them is read, under
+    # thirteen it is not, and under a mixture the levels add up.
+    def under(levels: int, wrap: Callable[[object], object]) -> object:
+        node: object = {"n": 1}
+        for _ in range(levels):
+            node = wrap(node)
+        return node
+
+    wraps: dict[str, Callable[[object], object]] = {
+        "tuples": lambda inner: (inner,),
+        "lists": lambda inner: [inner],
+        "objects": lambda inner: {"m": inner},
+    }
+    for kind, wrap in wraps.items():
+        for levels in range(13):
+            assert list(walk(under(levels, wrap), "n")) == [1], (kind, levels)
+        for levels in (13, 14, 20):
+            assert list(walk(under(levels, wrap), "n")) == [], (kind, levels)
+        for other_kind, other_wrap in wraps.items():
+            assert list(walk(other_wrap(under(11, wrap)), "n")) == [1], (kind, other_kind)
+            assert list(walk(other_wrap(under(12, wrap)), "n")) == [], (kind, other_kind)
+            assert list(walk(under(6, lambda inner, a=wrap, b=other_wrap: a(b(inner))), "n")) == [1]
+            assert list(walk(under(7, lambda inner, a=wrap, b=other_wrap: a(b(inner))), "n")) == []
+    # Started from further down than twelve levels, nothing is read.
+    assert list(walk({"n": 1}, "n", depth=12)) == [1]
+    for too_deep in (13, 14, 15, 100, 1_000):
+        assert list(walk({"n": 1}, "n", depth=too_deep)) == [], too_deep
+
+    runtime = receipt_keys_module._azure_runtime
+    assert runtime({}) is None
+    assert runtime({"x-ms-runtime": "not base64 of JSON", "runtime_data": 7, "runtimeData": [1]}) is None
+    assert runtime({"x-ms-runtime": {"a": 1}}) == {"a": 1}
+    # An object with nothing in it is an object, given directly or as base64.
+    for empty in ({}, "e30=", "e30"):
+        assert runtime({"x-ms-runtime": empty}) == {}, empty
+        assert runtime({"x-ms-runtime": empty, "runtime_data": {"a": 1}}) == {}, empty
+        assert runtime({"runtime_data": {"a": 1}, "x-ms-runtime": empty}) == {}, empty
+    decode = receipt_keys_module._decode_json_runtime_value
+    assert decode({}) == {} and decode("e30=") == {} and decode("e30") == {}
+    assert decode("") is None and decode("{}") is None and decode(None) is None
+
+
+@pytest.mark.parametrize("kind", [GCP_ATTESTATION_KIND, AZURE_ATTESTATION_KIND])
+def test_a_token_that_is_not_three_base64url_json_parts_is_refused_by_one_name(kind: str) -> None:
+    jwk = _jwk(b"token-shape-key")
+    good = _att(_gcp_payload(jwk)) if kind == GCP_ATTESTATION_KIND else _att(_azure_payload(jwk))
+    assert attestation_commits_to_jwk(good, kind, jwk) is True
+    header, payload, signature = good.split(".")
+    shapes = {
+        "nothing": "",
+        "only dots": "..",
+        "one part": header,
+        "two parts": f"{header}.{payload}",
+        "four parts": f"{good}.extra",
+        "an empty header": f".{payload}.{signature}",
+        "an empty payload": f"{header}..{signature}",
+        "an empty signature": f"{header}.{payload}.",
+        "a space inside the payload": f"{header}.{payload[:4]} {payload[4:]}.{signature}",
+        "a line end after the token": good + "\n",
+        "a character outside base64url in the header": f"{header[:-1]}*.{payload}.{signature}",
+        "a character outside base64url in the payload": f"{header}.{payload[:-1]}!.{signature}",
+        "a character outside base64url in the signature": f"{header}.{payload}.{signature[:-1]}$",
+        "a payload that is not JSON": f"{header}.{b64url_encode(b'not json')}.{signature}",
+        "a payload that is not UTF-8": f"{header}.{b64url_encode(bytes([0x80, 0x81]))}.{signature}",
+        "a header that is not UTF-8": f"{b64url_encode(bytes([0x80, 0x81]))}.{payload}.{signature}",
+        "a payload that is only a UTF-16 byte-order mark": (
+            f"{header}.{b64url_encode(bytes([0xFF, 0xFE]))}.{signature}"
+        ),
+        "five parts": f"{good}.extra.more",
+        "a fourth part that is empty": f"{good}.",
+        "an empty part before the token": f".{good}",
+        "a space before the token": " " + good,
+        "a space after the header": f"{header} .{payload}.{signature}",
+        "a line end after the payload": f"{header}.{payload}\n.{signature}",
+        "a header that is not JSON": f"{b64url_encode(b'{')}.{payload}.{signature}",
+        "a space after the token": good + " ",
+        "a tab after the token": good + "\t",
+        "a space after the payload": f"{header}.{payload} .{signature}",
+        "a space before the payload": f"{header}. {payload}.{signature}",
+        "three padding characters after the signature": good + "===",
+        "three padding characters after the payload": f"{header}.{payload}===.{signature}",
+        "three padding characters after the header": f"{header}===.{payload}.{signature}",
+        "four padding characters after the signature": good + "====",
+    }
+    # The two cases named for it do fail in the UTF-8 decoder, not in the JSON one.
+    with pytest.raises(UnicodeDecodeError):
+        json.loads(bytes([0x80, 0x81]))
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(bytes([0xFF, 0xFE]))
+    for name, token in shapes.items():
+        with pytest.raises(ValueError) as refusal:
+            attestation_commits_to_jwk(token, kind, jwk)
+        assert str(refusal.value) == "attestation is not a valid compact JWT", name
+        if kind == GCP_ATTESTATION_KIND:
+            with pytest.raises(ValueError) as refusal:
+                gcp_attestation_image_digest(token)
+            assert str(refusal.value) == "attestation is not a valid compact JWT", name
+    # Nothing is dropped from either end of the token or of a part: not one
+    # of the characters str.strip() removes, and not an invisible one.
+    for character in _characters_a_reader_might_drop():
+        around = {
+            "before the header": f"{character}{header}.{payload}.{signature}",
+            "after the header": f"{header}{character}.{payload}.{signature}",
+            "before the payload": f"{header}.{character}{payload}.{signature}",
+            "after the payload": f"{header}.{payload}{character}.{signature}",
+            "before the signature": f"{header}.{payload}.{character}{signature}",
+            "after the signature": f"{header}.{payload}.{signature}{character}",
+        }
+        for where, token in around.items():
+            how = (hex(ord(character)), where)
+            with pytest.raises(ValueError) as refusal:
+                attestation_commits_to_jwk(token, kind, jwk)
+            assert str(refusal.value) == "attestation is not a valid compact JWT", how
+            if kind == GCP_ATTESTATION_KIND:
+                with pytest.raises(ValueError) as refusal:
+                    gcp_attestation_image_digest(token)
+                assert str(refusal.value) == "attestation is not a valid compact JWT", how
+
+
+def _two_members(name: str, first: object, second: object) -> bytes:
+    """A JSON object that holds one name twice, in this order."""
+    quoted = json.dumps(name).encode()
+    return b"{" + quoted + b":" + json.dumps(first).encode() + b"," + quoted + b":" + json.dumps(second).encode() + b"}"
+
+
+def test_of_two_json_members_with_one_name_the_last_is_the_one_read() -> None:
+    # Unchanged older behaviour, written down: the JSON decoder keeps the
+    # last of two members that share a name, in a token's payload and in an
+    # Azure runtime document alike. No issuer writes such a document; the
+    # point is that the verdict comes from one known member, never from
+    # whichever a reader happens to prefer.
+    assert json.loads(b'{"a":1,"a":2}') == {"a": 2}
+    assert _two_members("a", 1, [2]) == b'{"a":1,"a":[2]}'
+    jwk = _jwk(b"two-members-key")
+    other = receipt_key_commitment(_jwk(b"two-members-other")).hex()
+    commitment = receipt_key_commitment(jwk).hex()
+    label = "rkv1" + commitment
+
+    def gcp(first: object, second: object) -> bool:
+        token = _raw_jwt(_two_members("eat_nonce", first, second))
+        return attestation_commits_to_jwk(token, GCP_ATTESTATION_KIND, jwk)
+
+    assert gcp([label], [commitment]) is False
+    assert gcp([commitment], [label]) is True
+    assert gcp([label], []) is False
+    assert gcp([], [label]) is True
+    assert gcp([label], ["rkv1" + other]) is False
+    assert gcp(["rkv1" + other], [label]) is True
+    assert gcp([label], label) is False
+    assert gcp(label, [label]) is True
+
+    def azure(payload: bytes) -> bool:
+        return attestation_commits_to_jwk(_raw_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    names, names_other = {"receipt_key_fp": commitment}, {"receipt_key_fp": other}
+    # The runtime claim twice in the payload.
+    assert azure(_two_members("x-ms-runtime", names, names_other)) is False
+    assert azure(_two_members("x-ms-runtime", names_other, names)) is True
+    # The field twice in a runtime object given directly.
+    assert azure(b'{"x-ms-runtime":' + _two_members("receipt_key_fp", commitment, other) + b"}") is False
+    assert azure(b'{"x-ms-runtime":' + _two_members("receipt_key_fp", other, commitment) + b"}") is True
+
+    # The field twice in a runtime document given as base64.
+    def as_base64(document: bytes) -> bytes:
+        return json.dumps(base64.b64encode(document).decode("ascii")).encode()
+
+    first_ours = as_base64(_two_members("receipt_key_fp", commitment, other))
+    last_ours = as_base64(_two_members("receipt_key_fp", other, commitment))
+    assert azure(b'{"x-ms-runtime":' + first_ours + b"}") is False
+    assert azure(b'{"x-ms-runtime":' + last_ours + b"}") is True
+
+    # The image digest twice.
+    one, two = "sha256:" + "ab" * 32, "sha256:" + "cd" * 32
+    assert gcp_attestation_image_digest(_raw_jwt(_two_members("image_digest", one, two))) == two
+    assert gcp_attestation_image_digest(_raw_jwt(_two_members("image_digest", two, one))) == one
+
+
+def test_of_two_header_members_with_one_name_the_last_is_the_one_read() -> None:
+    # Unchanged older behaviour, written down: in a token's header too the
+    # JSON decoder keeps the last of two members that share a name. The
+    # header names the algorithm and the issuer's key, so this is shown
+    # through the chain verifier with a real signature: the same signed
+    # token verifies or not by which member comes last.
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = 1_777_000_000
+    claims: dict[str, object] = {
+        "iss": GCP_ISSUER,
+        "aud": GCP_AUDIENCE,
+        "iat": now - 10,
+        "nbf": now - 10,
+        "exp": now + 60,
+        "dbgstat": "disabled-since-boot",
+    }
+    _plain, jwks = _signed_gcp_jwt(private_key, claims)
+
+    def signed(header: bytes) -> str:
+        header_segment = b64url_encode(header)
+        payload_segment = b64url_encode(json.dumps(claims).encode())
+        signing_input = f"{header_segment}.{payload_segment}".encode()
+        signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+        return f"{header_segment}.{payload_segment}.{b64url_encode(signature)}"
+
+    def header_with(first: bytes, second: bytes, rest: bytes) -> bytes:
+        return b"{" + first + b"," + second + b"," + rest + b"}"
+
+    kid, alg = b'"kid":"issuer-key"', b'"alg":"RS256"'
+    verify_gcp_attestation_chain(signed(b"{" + alg + b"," + kid + b"}"), now=now, jwks=jwks)
+    accepted = {
+        "the algorithm, the right one last": header_with(b'"alg":"none"', alg, kid),
+        "the algorithm twice the same": header_with(alg, alg, kid),
+        "the key, the right one last": header_with(b'"kid":"another-key"', kid, alg),
+        "the key, an empty one first": header_with(b'"kid":""', kid, alg),
+        "the key, a number first": header_with(b'"kid":7', kid, alg),
+    }
+    for name, header in accepted.items():
+        assert json.loads(header) == {"alg": "RS256", "kid": "issuer-key"}, name
+        parsed_header, _payload, _signing_input, _signature = receipt_keys_module._parse_jwt(signed(header))
+        assert parsed_header == {"alg": "RS256", "kid": "issuer-key"}, name
+        verify_gcp_attestation_chain(signed(header), now=now, jwks=jwks)
+    refused = {
+        "the algorithm, another one last": (header_with(alg, b'"alg":"none"', kid), "algorithm is not RS256"),
+        "the algorithm, a number last": (header_with(alg, b'"alg":256', kid), "algorithm is not RS256"),
+        "the key, another one last": (
+            header_with(kid, b'"kid":"another-key"', alg),
+            "kid is absent from issuer JWKS",
+        ),
+        "the key, an empty one last": (header_with(kid, b'"kid":""', alg), "has no kid"),
+        "the key, a number last": (header_with(kid, b'"kid":7', alg), "has no kid"),
+    }
+    for name, (header, message) in refused.items():
+        with pytest.raises(ValueError) as refusal:
+            verify_gcp_attestation_chain(signed(header), now=now, jwks=jwks)
+        assert message in str(refusal.value), name
+
+
+def test_json_numbers_in_a_token_or_a_runtime_document_are_read_as_python_reads_them() -> None:
+    # Unchanged older behaviour, written down: a number in a claim the rule
+    # does not look at is read by Python's JSON decoder and changes nothing.
+    # A fraction, an exponent, a number too large for a float and the three
+    # constants the decoder takes (NaN and the infinities) are all read. An
+    # INTEGER with more digits than Python turns into a number is not: the
+    # decoder refuses it, so a token that holds one is no token, and an
+    # Azure runtime document that holds one names no key.
+    import sys as _sys
+
+    limit = _sys.get_int_max_str_digits()
+    assert limit, "this interpreter reads integers of any length: the refusals below would pin nothing"
+    huge = b"9" * (limit + 700)
+    under = b"9" * (limit - 300)
+    with pytest.raises(ValueError):
+        json.loads(b'{"n":' + huge + b"}")
+    assert isinstance(json.loads(b'{"n":' + under + b"}")["n"], int)
+    assert json.loads(b'{"n":' + huge + b".5}")["n"] == float("inf")
+
+    jwk = _jwk(b"json-numbers-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    label = "rkv1" + commitment
+    read = (
+        b"0", b"-1", b"1.5", b"-0.0", b"1e3", b"1E-3", b"1.5e300", b"1e999", b"-1e999",
+        b"NaN", b"Infinity", b"-Infinity", under, b"-" + under, huge + b".5", huge + b"e0",
+    )
+    not_read = (huge, b"-" + huge)
+    plain_header = b'{"alg":"RS256","kid":"issuer-key"}'
+
+    def header_with(number: bytes) -> bytes:
+        return b'{"alg":"RS256","kid":"issuer-key","unrelated":' + number + b"}"
+
+    def gcp_payload(number: bytes) -> bytes:
+        entries = json.dumps([commitment, label]).encode()
+        return b'{"unrelated":' + number + b',"eat_nonce":' + entries + b',"image_digest":"sha256:' + b"ab" * 32 + b'"}'
+
+    def gcp(payload: bytes, header: bytes) -> bool:
+        return attestation_commits_to_jwk(_raw_jwt(payload, header=header), GCP_ATTESTATION_KIND, jwk)
+
+    for number in read:
+        assert gcp(gcp_payload(number), plain_header) is True, number[:24]
+        assert gcp(gcp_payload(b"0"), header_with(number)) is True, number[:24]
+        digest = gcp_attestation_image_digest(_raw_jwt(gcp_payload(number), header=header_with(number)))
+        assert digest == "sha256:" + "ab" * 32, number[:24]
+    for number in not_read:
+        for payload, header in (
+            (gcp_payload(number), plain_header),
+            (gcp_payload(b"0"), header_with(number)),
+        ):
+            with pytest.raises(ValueError) as refusal:
+                gcp(payload, header)
+            assert str(refusal.value) == "attestation is not a valid compact JWT", number[:24]
+            with pytest.raises(ValueError) as refusal:
+                gcp_attestation_image_digest(_raw_jwt(payload, header=header))
+            assert str(refusal.value) == "attestation is not a valid compact JWT", number[:24]
+
+    # Azure: the runtime document given as base64 is decoded on its own, and
+    # the same holds for it. A document that holds such an integer names no
+    # key, and a later runtime claim in the same token is still read.
+    def runtime_document(number: bytes) -> bytes:
+        return b'{"unrelated":' + number + b',"receipt_key_fp":"' + commitment.encode() + b'"}'
+
+    def azure(payload: bytes) -> bool:
+        return attestation_commits_to_jwk(_raw_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    def quoted_base64(document: bytes) -> bytes:
+        return json.dumps(base64.b64encode(document).decode("ascii")).encode()
+
+    for number in read:
+        assert azure(b'{"x-ms-runtime":' + quoted_base64(runtime_document(number)) + b"}") is True, number[:24]
+        assert azure(b'{"x-ms-runtime":' + runtime_document(number) + b"}") is True, number[:24]
+    for number in not_read:
+        refused_document = quoted_base64(runtime_document(number))
+        assert azure(b'{"x-ms-runtime":' + refused_document + b"}") is False, number[:24]
+        later = quoted_base64(runtime_document(b"0"))
+        assert azure(b'{"x-ms-runtime":' + refused_document + b',"runtime_data":' + later + b"}") is True
+        # Given inline, the integer is in the token's own payload: no token.
+        with pytest.raises(ValueError) as refusal:
+            azure(b'{"x-ms-runtime":' + runtime_document(number) + b"}")
+        assert str(refusal.value) == "attestation is not a valid compact JWT", number[:24]
+
+    # The value and the type each of those numbers is read as, pinned
+    # directly: every answer above would stay the same if a number were read
+    # as text or as another kind of number, so the answers do not show it.
+    # `repr` tells NaN from a number and -0.0 from 0.0.
+    def read_as(value: object) -> tuple[type, str]:
+        return type(value), repr(value)
+
+    expected_as: dict[bytes, tuple[type, str]] = {
+        b"0": (int, "0"),
+        b"-1": (int, "-1"),
+        b"1.5": (float, "1.5"),
+        b"-0.0": (float, "-0.0"),
+        b"1e3": (float, "1000.0"),
+        b"1E-3": (float, "0.001"),
+        b"1.5e300": (float, "1.5e+300"),
+        b"1e999": (float, "inf"),
+        b"-1e999": (float, "-inf"),
+        b"NaN": (float, "nan"),
+        b"Infinity": (float, "inf"),
+        b"-Infinity": (float, "-inf"),
+        under: (int, under.decode("ascii")),
+        b"-" + under: (int, "-" + under.decode("ascii")),
+        huge + b".5": (float, "inf"),
+        huge + b"e0": (float, "inf"),
+    }
+    assert set(expected_as) == set(read)
+    for number, expected in expected_as.items():
+        parsed_header, parsed_payload, _signing_input, _signature = receipt_keys_module._parse_jwt(
+            _raw_jwt(gcp_payload(number), header=header_with(number))
+        )
+        assert read_as(parsed_header["unrelated"]) == expected, number[:24]
+        assert read_as(parsed_payload["unrelated"]) == expected, number[:24]
+        # Azure: the runtime document, decoded on its own from base64 text.
+        for text in (
+            base64.b64encode(runtime_document(number)).decode("ascii"),
+            b64url_encode(runtime_document(number)),
+        ):
+            document = receipt_keys_module._decode_json_runtime_value(text)
+            assert read_as(document["unrelated"]) == expected, number[:24]
+            assert document["receipt_key_fp"] == commitment, number[:24]
+    # One short token spelled out: its payload is {"n":1.5}.
+    spelled = receipt_keys_module._parse_jwt("e30.eyJuIjoxLjV9.c2ln")
+    assert spelled[0] == {} and read_as(spelled[1]["n"]) == (float, "1.5") and list(spelled[1]) == ["n"]
+
+
+def test_a_signed_token_may_give_its_times_as_fractions_and_they_are_read_as_fractions() -> None:
+    # Unchanged older behaviour, written down, with real signatures: the
+    # chain verifier takes `exp`, `nbf` and `iat` as JSON numbers, a fraction
+    # included, and compares the fraction as it stands: it is not cut off,
+    # not rounded and not read as text. Each refusal below sits half a second
+    # past its limit, each acceptance half a second inside it.
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    now = 1_777_000_000
+    skew = receipt_keys_module.GCP_CLOCK_SKEW_SECONDS
+    assert isinstance(skew, int) and skew > 1
+    # Five minutes each way, written down: a longer allowance keeps an
+    # expired token acceptable for longer.
+    assert type(skew) is int and skew == 300
+
+    def verify(
+        at: float = now,
+        *,
+        allow_expired: bool = False,
+        without: tuple[str, ...] = (),
+        **times: object,
+    ) -> None:
+        claims: dict[str, object] = {
+            "iss": GCP_ISSUER,
+            "aud": GCP_AUDIENCE,
+            "iat": now - 10,
+            "nbf": now - 10,
+            "exp": now + 60,
+            "dbgstat": "disabled-since-boot",
+        }
+        claims.update(times)
+        for name in without:
+            del claims[name]
+        token, jwks = _signed_gcp_jwt(private_key, claims)
+        _header, payload, _signing_input, _signature = receipt_keys_module._parse_jwt(token)
+        for name in without:
+            assert name not in payload, name
+        for name, value in times.items():
+            # By `repr`, which tells NaN from a number.
+            assert type(payload[name]) is type(value) and repr(payload[name]) == repr(value), name
+        verify_gcp_attestation_chain(token, now=at, jwks=jwks, allow_expired=allow_expired)
+
+    verify()
+    verify(exp=now + 60.5, nbf=now - 10.5, iat=now - 10.25)
+    verify(exp=now - skew + 0.5)
+    verify(exp=float(now - skew))
+    verify(nbf=now + skew - 0.5)
+    verify(nbf=float(now + skew))
+    verify(iat=now + skew - 0.5)
+    verify(iat=float(now + skew))
+    # `nbf` and `iat` may be null: that is read as the claim being absent.
+    verify(nbf=None)
+    verify(iat=None)
+    verify(nbf=None, iat=None)
+    # A token that does not have the claim at all is read the same way,
+    # whichever way the verifier is called. `exp` is the one time a token
+    # must have.
+    for allow in (False, True):
+        verify(allow_expired=allow, without=("nbf",))
+        verify(allow_expired=allow, without=("iat",))
+        verify(allow_expired=allow, without=("nbf", "iat"))
+        for missing in (("exp",), ("exp", "nbf", "iat")):
+            with pytest.raises(ValueError) as no_exp:
+                verify(allow_expired=allow, without=missing)
+            assert str(no_exp.value) == "GCP attestation JWT has no numeric exp", (allow, missing)
+    # Nought and one are numbers here; false and true (below) are not.
+    verify(nbf=0)
+    verify(iat=0)
+    verify(nbf=1, iat=1)
+    refused: dict[str, tuple[dict[str, object], str]] = {
+        "expired by half a second": ({"exp": now - skew - 0.5}, "GCP attestation JWT is expired"),
+        "valid from half a second later": ({"nbf": now + skew + 0.5}, "GCP attestation JWT is not valid yet"),
+        "issued half a second later": ({"iat": now + skew + 0.5}, "GCP attestation JWT was issued in the future"),
+        "a time given as text": ({"exp": str(now + 60)}, "GCP attestation JWT has no numeric exp"),
+        "a fraction given as text": ({"exp": str(now + 60.5)}, "GCP attestation JWT has no numeric exp"),
+        "nbf given as text": ({"nbf": str(now - 10.5)}, "GCP attestation JWT has a non-numeric nbf"),
+        "iat given as text": ({"iat": str(now - 10.25)}, "GCP attestation JWT has a non-numeric iat"),
+        # True and false are no numbers here, and `exp` may not be null.
+        "exp given as true": ({"exp": True}, "GCP attestation JWT has no numeric exp"),
+        "exp given as false": ({"exp": False}, "GCP attestation JWT has no numeric exp"),
+        "exp given as null": ({"exp": None}, "GCP attestation JWT has no numeric exp"),
+        "nbf given as true": ({"nbf": True}, "GCP attestation JWT has a non-numeric nbf"),
+        "nbf given as false": ({"nbf": False}, "GCP attestation JWT has a non-numeric nbf"),
+        "iat given as true": ({"iat": True}, "GCP attestation JWT has a non-numeric iat"),
+        "iat given as false": ({"iat": False}, "GCP attestation JWT has a non-numeric iat"),
+        # Nought and one are numbers: a time long past, not a missing one.
+        "exp given as nought": ({"exp": 0}, "GCP attestation JWT is expired"),
+        "exp given as one": ({"exp": 1}, "GCP attestation JWT is expired"),
+    }
+    for name, (times, message) in refused.items():
+        with pytest.raises(ValueError) as refusal:
+            verify(**times)
+        assert str(refusal.value) == message, name
+
+    # The collector's way of calling (`allow_expired=True`) lifts the expiry
+    # limit and nothing else. A token that ran out half a second or half a
+    # century before the allowance is then accepted, and so is `exp` nought
+    # or one; every other refusal above stands word for word, the ones about
+    # what `exp` is included (false is not nought and true is not one).
+    verify(allow_expired=True)
+    verify(allow_expired=True, exp=now - 50 * 365 * 86_400)
+    lifted: list[str] = []
+    for name, (times, message) in refused.items():
+        if message == "GCP attestation JWT is expired":
+            lifted.append(name)
+            verify(allow_expired=True, **times)
+            continue
+        with pytest.raises(ValueError) as refusal:
+            verify(allow_expired=True, **times)
+        assert str(refusal.value) == message, name
+    assert lifted == ["expired by half a second", "exp given as nought", "exp given as one"]
+
+    # Not rules to lean on, only what the code does today with numbers no
+    # real token carries (JSON as Python reads it has NaN and the two
+    # infinities). Each time is made a float and then compared:
+    # - NaN is neither earlier nor later than anything, so a token whose
+    #   `exp`, `nbf` or `iat` is NaN is accepted, and one whose `exp` is NaN
+    #   never runs out;
+    # - an endless `exp` never runs out, and an `nbf` or `iat` endlessly far
+    #   back is in the past; the other way round each is refused like any
+    #   other time on that side of the limit.
+    nan, endless = float("nan"), float("inf")
+    for allow in (False, True):
+        verify(allow_expired=allow, exp=nan)
+        verify(allow_expired=allow, nbf=nan)
+        verify(allow_expired=allow, iat=nan)
+        verify(allow_expired=allow, exp=nan, nbf=nan, iat=nan)
+        verify(allow_expired=allow, exp=endless)
+        verify(allow_expired=allow, nbf=-endless)
+        verify(allow_expired=allow, iat=-endless)
+        verify(allow_expired=allow, exp=endless, nbf=-endless, iat=-endless)
+        endless_refusals: dict[str, tuple[dict[str, object], str]] = {
+            "valid from never": ({"nbf": endless}, "GCP attestation JWT is not valid yet"),
+            "issued never": ({"iat": endless}, "GCP attestation JWT was issued in the future"),
+        }
+        for name, (times, message) in endless_refusals.items():
+            with pytest.raises(ValueError) as refusal:
+                verify(allow_expired=allow, **times)
+            assert str(refusal.value) == message, (name, allow)
+    with pytest.raises(ValueError) as refusal:
+        verify(exp=-endless)
+    assert str(refusal.value) == "GCP attestation JWT is expired"
+    verify(allow_expired=True, exp=-endless)
+    # - a whole number too large for a float is not refused with a
+    #   ValueError: making it a float raises OverflowError. `exp` is made a
+    #   float only where expiry is checked, so the collector's way of
+    #   calling takes such an `exp`, and never such an `nbf` or `iat`. The
+    #   largest power of two a float holds is read like any other time.
+    fits, too_large = 2**1023, 2**1024
+    assert float(fits) == fits
+    with pytest.raises(OverflowError):
+        float(too_large)
+    for allow in (False, True):
+        verify(allow_expired=allow, exp=fits)
+        verify(allow_expired=allow, nbf=-fits, iat=-fits)
+        for name, message in (
+            ("nbf", "GCP attestation JWT is not valid yet"),
+            ("iat", "GCP attestation JWT was issued in the future"),
+        ):
+            with pytest.raises(ValueError) as refusal:
+                verify(allow_expired=allow, **{name: fits})
+            assert str(refusal.value) == message, (name, allow)
+            for number in (too_large, -too_large, 10**400, -(10**400)):
+                with pytest.raises(OverflowError):
+                    verify(allow_expired=allow, **{name: number})
+    for number in (too_large, -too_large, 10**400, -(10**400)):
+        with pytest.raises(OverflowError):
+            verify(exp=number)
+        verify(allow_expired=True, exp=number)
+    with pytest.raises(ValueError) as refusal:
+        verify(exp=-fits)
+    assert str(refusal.value) == "GCP attestation JWT is expired"
+
+    # The clock is a fraction too (it is the machine's own time when none
+    # is given), and it is compared as one: a quarter of a second past the
+    # whole second decides each of these.
+    clock = now + 0.25
+    verify(clock, exp=now - skew + 0.5)
+    verify(clock, exp=now - skew + 0.25)
+    verify(clock, nbf=now + skew + 0.125)
+    verify(clock, nbf=now + skew + 0.25)
+    verify(clock, iat=now + skew + 0.125)
+    verify(clock, iat=now + skew + 0.25)
+    by_the_clock: dict[str, tuple[dict[str, object], str]] = {
+        "expired an eighth of a second ago": ({"exp": now - skew + 0.125}, "GCP attestation JWT is expired"),
+        "expired on a whole second": ({"exp": now - skew}, "GCP attestation JWT is expired"),
+        "valid from a quarter of a second later": ({"nbf": now + skew + 0.5}, "GCP attestation JWT is not valid yet"),
+        "valid from the next whole second": ({"nbf": now + skew + 1}, "GCP attestation JWT is not valid yet"),
+        "issued a quarter of a second later": ({"iat": now + skew + 0.5}, "GCP attestation JWT was issued in the future"),
+        "issued in the next whole second": ({"iat": now + skew + 1}, "GCP attestation JWT was issued in the future"),
+    }
+    for name, (times, message) in by_the_clock.items():
+        with pytest.raises(ValueError) as refusal:
+            verify(clock, **times)
+        assert str(refusal.value) == message, name
+
+
+def test_base64_reader_names_whitespace_and_reads_both_alphabets_in_one_text() -> None:
+    # Unchanged older behaviour, written down, for the one reader every
+    # base64 text here goes through. It refuses an empty text, and a text
+    # with whitespace anywhere in it, under one message; every other text it
+    # cannot read, under another. A key's `x` shows which (the token and
+    # document readers put their own message over both).
+    read = receipt_keys_module.b64url_decode
+    whitespace = "ValueError: empty or whitespace-bearing base64url value"
+    invalid = "ValueError: invalid base64url value"
+
+    def answer(text: str) -> bytes | str:
+        try:
+            return read(text)
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    three = bytes([0xFB, 0xFF, 0xBF])
+    assert answer("-_-_") == three and answer("-_-_" * 3) == three * 3
+    assert answer("") == whitespace
+    key = _jwk(b"base64-reader-key")
+    x = str(key["x"])
+    assert len(x) == 43 and answer(x) == base64.urlsafe_b64decode(x + "=")
+    for character in _characters_a_reader_might_drop():
+        code = hex(ord(character))
+        expected = whitespace if character.isspace() else invalid
+        places = {
+            "alone": character,
+            "three of it": character * 3,
+            "first": character + "-_-_",
+            "last": "-_-_" + character,
+            "second": "-" + character + "_-_",
+            "in the middle": "-_" + character + "-_",
+            "last but one": "-_-" + character + "_",
+            "deep in a long text": "-_-_" * 40 + character + "-_-_" * 40,
+            "first of a key": character + x,
+            "last of a key": x + character,
+            "in the middle of a key": x[:21] + character + x[21:],
+        }
+        for place, text in places.items():
+            assert answer(text) == expected, (code, place)
+        # The key readers hand the reader's message on as it is.
+        for text in (character + x, x + character, x[:21] + character + x[21:]):
+            with pytest.raises(ValueError) as refusal:
+                receipt_key_commitment({**key, "x": text})
+            assert f"ValueError: {refusal.value}" == expected, code
+    # Padding belongs at the end and nowhere else: before the text or
+    # inside it, it is not passed over.
+    for text in ("=", "==", "===", "====", "=-_-_", "==-_-_", "-=_-_", "-_=-_", "-_-=_", "-_-_=-_-_", "=" + x, x[:21] + "=" + x[21:]):
+        assert answer(text) == invalid, text
+    # The two alphabets may be mixed in one text: at each place either
+    # spelling of the character is read.
+    spellings = [a + b + c + d for a in "-+" for b in "_/" for c in "-+" for d in "_/"]
+    assert len(set(spellings)) == 16 and "-_-_" in spellings and "+/+/" in spellings
+    for spelling in spellings:
+        assert answer(spelling) == three, spelling
+        assert answer(spelling + "-_-_") == three * 2 and answer("+/+/" + spelling) == three * 2, spelling
+    # Not a rule to lean on, only what the reader does today: where a
+    # text's last character carries more bits than its bytes need, the bits
+    # left over are not looked at, so sixteen two-character texts read as
+    # one byte and four three-character texts as two.
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    assert len(alphabet) == 64 and all(b64url_encode(bytes([place << 2]))[0] == alphabet[place] for place in range(64))
+    assert b64url_encode(b"a") == "YQ" and b64url_encode(b"ab") == "YWI"
+    one_byte = ["Y" + alphabet[alphabet.index("Q") + spare] for spare in range(16)]
+    two_bytes = ["YW" + alphabet[alphabet.index("I") + spare] for spare in range(4)]
+    assert one_byte[0] == "YQ" and one_byte[1] == "YR" and len(set(one_byte)) == 16
+    assert two_bytes[0] == "YWI" and len(set(two_bytes)) == 4
+    for text in one_byte:
+        assert answer(text) == b"a" and answer(text + "==") == b"a" and answer(text + "=") == b"a", text
+    for text in two_bytes:
+        assert answer(text) == b"ab" and answer(text + "=") == b"ab", text
+    # A character more is another text: the next one on from the sixteen
+    # (or the four) is another byte.
+    assert answer("Y" + alphabet[alphabet.index("Q") + 16]) == b"b"
+    assert answer("YW" + alphabet[alphabet.index("I") + 4]) == b"ac"
+
+
+def test_base64_is_read_in_either_alphabet_with_all_some_or_none_of_its_padding() -> None:
+    # Unchanged older behaviour, written down. Wherever base64 is read (the
+    # three parts of a token, an AWS document, an Azure runtime value given
+    # as text) the text may be in the URL-safe or in the standard alphabet,
+    # and may carry all, some or none of the padding its length calls for.
+    # (More padding than that is refused: the shape tests have it.)
+    jwk = _jwk(b"base64-spellings-key")
+    other_jwk = _jwk(b"base64-spellings-other")
+    commitment = receipt_key_commitment(jwk)
+    digest = "sha256:" + "ab" * 32
+    # As the third byte of a group ">" (0x3E) encodes to "+" ("-") and "?"
+    # (0x3F) to "/" ("_"): a run of the two puts both characters, in either
+    # alphabet, into every text below.
+    header_bytes = _shaped_for_base64(
+        lambda length: json.dumps({"alg": "RS256", "kid": "issuer-key", "pad": ">?" * length}).encode()
+    )
+    signature_bytes = _shaped_for_base64(lambda length: bytes([0xFB, 0xFF, 0xBF]) * length + bytes([0xFB]))
+    payloads = {
+        GCP_ATTESTATION_KIND: _shaped_for_base64(
+            lambda length: json.dumps(
+                {"pad": ">?" * length, "eat_nonce": ["rkv1" + commitment.hex()], "image_digest": digest}
+            ).encode()
+        ),
+        AZURE_ATTESTATION_KIND: _shaped_for_base64(
+            lambda length: json.dumps(
+                {"pad": ">?" * length, "x-ms-runtime": {"receipt_key_fp": commitment.hex()}}
+            ).encode()
+        ),
+    }
+    for kind, payload_bytes in payloads.items():
+        for header_name, header in _base64_spellings(header_bytes).items():
+            for payload_name, payload in _base64_spellings(payload_bytes).items():
+                for signature_name, signature in _base64_spellings(signature_bytes).items():
+                    how = (kind, header_name, payload_name, signature_name)
+                    token = f"{header}.{payload}.{signature}"
+                    assert attestation_commits_to_jwk(token, kind, jwk) is True, how
+                    assert attestation_commits_to_jwk(token, kind, other_jwk) is False, how
+                    if kind == GCP_ATTESTATION_KIND:
+                        assert gcp_attestation_image_digest(token) == digest, how
+                    # The parts are decoded, and the signed bytes are the
+                    # first two parts exactly as they were given.
+                    assert receipt_keys_module._parse_jwt(token) == (
+                        json.loads(header_bytes),
+                        json.loads(payload_bytes),
+                        f"{header}.{payload}".encode("ascii"),
+                        signature_bytes,
+                    ), how
+
+    # An AWS document.
+    aws_bytes = _shaped_for_base64(
+        lambda length: cbor2.dumps(
+            [b"protected", {}, cbor2.dumps({"user_data": bytes(96) + commitment}), b">?" * length]
+        )
+    )
+    for name, document in _base64_spellings(aws_bytes).items():
+        assert attestation_commits_to_jwk(document, AWS_ATTESTATION_KIND, jwk) is True, name
+        assert attestation_commits_to_jwk(document, AWS_ATTESTATION_KIND, other_jwk) is False, name
+
+    # An Azure runtime value given as text.
+    runtime_bytes = _shaped_for_base64(
+        lambda length: json.dumps({"pad": ">?" * length, "receipt_key_fp": commitment.hex()}).encode()
+    )
+    for claim in ("x-ms-runtime", "runtime_data", "runtimeData"):
+        for name, runtime in _base64_spellings(runtime_bytes).items():
+            token = _jwt({claim: runtime})
+            assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True, (claim, name)
+            assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, other_jwk) is False, (claim, name)
+
+    # More padding than the length calls for is refused, by one character as
+    # by eight, in either alphabet, whatever the length calls for (none, one
+    # or two), wherever base64 is read.
+    def needing(make: Callable[[int], bytes], called_for: int) -> bytes:
+        for length in range(1, 200):
+            value = make(length)
+            if (-len(value)) % 3 == called_for:
+                return value
+        raise AssertionError("no value with the wanted length")
+
+    def over_padded(value: bytes) -> dict[str, str]:
+        called_for = (-len(value)) % 3
+        spellings: dict[str, str] = {}
+        for alphabet, encode in (("URL-safe", base64.urlsafe_b64encode), ("standard", base64.b64encode)):
+            unpadded = encode(value).decode("ascii").rstrip("=")
+            assert len(unpadded) % 4 == (0, 3, 2)[called_for]
+            for extra in range(1, 9):
+                spellings[f"{alphabet}, {called_for} called for, {extra} more"] = unpadded + "=" * (called_for + extra)
+        assert len(spellings) == 16
+        return spellings
+
+    not_compact = "attestation is not a valid compact JWT"
+    for called_for in (0, 1, 2):
+        plain_header = b64url_encode(header_bytes)
+        plain_signature = b64url_encode(signature_bytes)
+        gcp_bytes = needing(
+            lambda length: json.dumps(
+                {"pad": "?" * length, "eat_nonce": ["rkv1" + commitment.hex()], "image_digest": digest}
+            ).encode(),
+            called_for,
+        )
+        azure_bytes = needing(
+            lambda length: json.dumps(
+                {"pad": "?" * length, "x-ms-runtime": {"receipt_key_fp": commitment.hex()}}
+            ).encode(),
+            called_for,
+        )
+        for kind, payload_bytes in ((GCP_ATTESTATION_KIND, gcp_bytes), (AZURE_ATTESTATION_KIND, azure_bytes)):
+            plain_payload = b64url_encode(payload_bytes)
+            assert attestation_commits_to_jwk(f"{plain_header}.{plain_payload}.{plain_signature}", kind, jwk) is True
+            tokens: dict[str, str] = {}
+            for name, header in over_padded(
+                needing(lambda length: json.dumps({"alg": "RS256", "kid": "issuer-key", "pad": "?" * length}).encode(), called_for)
+            ).items():
+                tokens[f"header: {name}"] = f"{header}.{plain_payload}.{plain_signature}"
+            for name, payload in over_padded(payload_bytes).items():
+                tokens[f"payload: {name}"] = f"{plain_header}.{payload}.{plain_signature}"
+            for name, signature in over_padded(needing(lambda length: bytes([0xFB, 0xFF, 0xBF]) * 2 + b"s" * length, called_for)).items():
+                tokens[f"signature: {name}"] = f"{plain_header}.{plain_payload}.{signature}"
+            assert len(tokens) == 48
+            for name, token in tokens.items():
+                with pytest.raises(ValueError) as refusal:
+                    attestation_commits_to_jwk(token, kind, jwk)
+                assert str(refusal.value) == not_compact, (kind, name)
+                with pytest.raises(ValueError) as refusal:
+                    receipt_keys_module._parse_jwt(token)
+                assert str(refusal.value) == not_compact, (kind, name)
+                if kind == GCP_ATTESTATION_KIND:
+                    with pytest.raises(ValueError) as refusal:
+                        gcp_attestation_image_digest(token)
+                    assert str(refusal.value) == not_compact, name
+        # An AWS document.
+        aws_document = needing(
+            lambda length: cbor2.dumps(
+                [b"protected", {}, cbor2.dumps({"user_data": bytes(96) + commitment}), b"?" * length]
+            ),
+            called_for,
+        )
+        assert attestation_commits_to_jwk(b64url_encode(aws_document), AWS_ATTESTATION_KIND, jwk) is True
+        for name, document in over_padded(aws_document).items():
+            with pytest.raises(ValueError) as refusal:
+                attestation_commits_to_jwk(document, AWS_ATTESTATION_KIND, jwk)
+            assert str(refusal.value) == "AWS attestation is not valid COSE_Sign1", name
+        # An Azure runtime value given as text: it names no key, and a later
+        # runtime claim in the same token is still read.
+        runtime_document = needing(
+            lambda length: json.dumps({"pad": "?" * length, "receipt_key_fp": commitment.hex()}).encode(), called_for
+        )
+        assert attestation_commits_to_jwk(
+            _jwt({"x-ms-runtime": b64url_encode(runtime_document)}), AZURE_ATTESTATION_KIND, jwk
+        ) is True
+        for name, runtime in over_padded(runtime_document).items():
+            assert receipt_keys_module._decode_json_runtime_value(runtime) is None, name
+            for claim in ("x-ms-runtime", "runtime_data", "runtimeData"):
+                assert attestation_commits_to_jwk(_jwt({claim: runtime}), AZURE_ATTESTATION_KIND, jwk) is False, (claim, name)
+            later = _jwt({"x-ms-runtime": runtime, "runtime_data": {"receipt_key_fp": commitment.hex()}})
+            assert attestation_commits_to_jwk(later, AZURE_ATTESTATION_KIND, jwk) is True, name
+
+
+_RAW_CONTROL_CHARACTERS = (0x00, 0x09, 0x0A, 0x0D, 0x1F)
+
+
+@pytest.mark.parametrize("kind", [GCP_ATTESTATION_KIND, AZURE_ATTESTATION_KIND])
+def test_a_raw_control_character_inside_json_text_makes_the_token_no_token(kind: str) -> None:
+    # Unchanged older behaviour, written down: JSON text holds a control
+    # character only as an escape. A raw one, in the payload or in the
+    # header, makes the whole token malformed, whatever else it says.
+    jwk = _jwk(b"raw-control-character-key")
+    commitment = receipt_key_commitment(jwk).hex()
+    claims: dict[str, object] = (
+        {"eat_nonce": ["rkv1" + commitment]}
+        if kind == GCP_ATTESTATION_KIND
+        else {"x-ms-runtime": {"receipt_key_fp": commitment}}
+    )
+    payload_text = json.dumps({**claims, "note": "a@@b"}).encode()
+    header_text = json.dumps({"alg": "RS256", "kid": "issuer-key", "note": "a@@b"}).encode()
+    digest = "sha256:" + "ab" * 32
+    digest_text = json.dumps({"image_digest": digest, "note": "a@@b"}).encode()
+    assert payload_text.count(b"@@") == 1 and header_text.count(b"@@") == 1 and digest_text.count(b"@@") == 1
+    for code in _RAW_CONTROL_CHARACTERS:
+        raw = bytes([code])
+        escaped = json.dumps(chr(code)).encode()[1:-1]
+        assert len(escaped) > 1 and escaped[:1] == bytes([0x5C]), code
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(payload_text.replace(b"@@", raw))
+        # Control: with the escape in the same place the token is read.
+        good = _raw_jwt(payload_text.replace(b"@@", escaped), header=header_text.replace(b"@@", escaped))
+        assert attestation_commits_to_jwk(good, kind, jwk) is True, code
+        tokens = {
+            "in the payload": _raw_jwt(payload_text.replace(b"@@", raw)),
+            "in the header": _raw_jwt(payload_text.replace(b"@@", escaped), header=header_text.replace(b"@@", raw)),
+        }
+        for where, token in tokens.items():
+            with pytest.raises(ValueError) as refusal:
+                attestation_commits_to_jwk(token, kind, jwk)
+            assert str(refusal.value) == "attestation is not a valid compact JWT", (code, where)
+        if kind == GCP_ATTESTATION_KIND:
+            assert gcp_attestation_image_digest(_raw_jwt(digest_text.replace(b"@@", escaped))) == digest
+            with pytest.raises(ValueError) as refusal:
+                gcp_attestation_image_digest(_raw_jwt(digest_text.replace(b"@@", raw)))
+            assert str(refusal.value) == "attestation is not a valid compact JWT", code
+
+
+def test_azure_runtime_document_with_a_raw_control_character_names_no_key() -> None:
+    # The same rule one level down: base64 of a runtime document with a raw
+    # control character in its text is not a runtime document. It names no
+    # key and raises nothing, and a later runtime claim is still read.
+    jwk = _jwk(b"raw-control-character-runtime")
+    commitment = receipt_key_commitment(jwk).hex()
+    beside = b'{"note":"a@@b","receipt_key_fp":"' + commitment.encode() + b'"}'
+    before = b'{"receipt_key_fp":"@@' + commitment.encode() + b'"}'
+    after = b'{"receipt_key_fp":"' + commitment.encode() + b'@@"}'
+
+    def runtime(document: bytes) -> str:
+        return base64.b64encode(document).decode("ascii")
+
+    def commits(payload: dict[str, object]) -> bool:
+        return attestation_commits_to_jwk(_jwt(payload), AZURE_ATTESTATION_KIND, jwk)
+
+    for code in _RAW_CONTROL_CHARACTERS:
+        raw = bytes([code])
+        escaped = json.dumps(chr(code)).encode()[1:-1]
+        # Control: with the escape beside the field, the document names the key.
+        assert commits({"x-ms-runtime": runtime(beside.replace(b"@@", escaped))}) is True, code
+        for where, document in {"beside": beside, "before": before, "after": after}.items():
+            broken = runtime(document.replace(b"@@", raw))
+            assert commits({"x-ms-runtime": broken}) is False, (code, where)
+            assert commits({"x-ms-runtime": broken, "runtime_data": {"receipt_key_fp": commitment}}) is True, (code, where)
+
+
+_JSON_ENCODINGS = ("utf-8-sig", "utf-16", "utf-16-le", "utf-16-be", "utf-32", "utf-32-le", "utf-32-be")
+
+
+def test_a_json_document_in_utf_16_or_utf_32_is_read_like_one_in_utf_8() -> None:
+    # Unchanged older behaviour, written down: the JSON decoder is handed the
+    # decoded bytes and works out their encoding itself, so a header, a
+    # payload or an Azure runtime document in UTF-16 or UTF-32, with or
+    # without a byte-order mark, or in UTF-8 after one, is read like plain
+    # UTF-8.
+    jwk = _jwk(b"json-encodings-key")
+    other_jwk = _jwk(b"json-encodings-other")
+    commitment = receipt_key_commitment(jwk).hex()
+    claims_of: dict[str, dict[str, object]] = {
+        GCP_ATTESTATION_KIND: {"eat_nonce": ["rkv1" + commitment]},
+        AZURE_ATTESTATION_KIND: {"x-ms-runtime": {"receipt_key_fp": commitment}},
+    }
+    header = {"alg": "RS256", "kid": "issuer-key"}
+    digest = "sha256:" + "ab" * 32
+    for encoding in _JSON_ENCODINGS:
+        for kind, claims in claims_of.items():
+            plain = json.dumps(claims).encode()
+            encoded = json.dumps(claims).encode(encoding)
+            assert encoded != plain and json.loads(encoded) == claims, encoding
+            for token in (
+                _raw_jwt(encoded),
+                _raw_jwt(plain, header=json.dumps(header).encode(encoding)),
+                _raw_jwt(encoded, header=json.dumps(header).encode(encoding)),
+            ):
+                assert attestation_commits_to_jwk(token, kind, jwk) is True, (encoding, kind)
+                assert attestation_commits_to_jwk(token, kind, other_jwk) is False, (encoding, kind)
+        runtime = base64.b64encode(json.dumps({"receipt_key_fp": commitment}).encode(encoding)).decode("ascii")
+        token = _jwt({"x-ms-runtime": runtime})
+        assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True, encoding
+        assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, other_jwk) is False, encoding
+        in_encoding = _raw_jwt(json.dumps({"image_digest": digest}).encode(encoding))
+        assert gcp_attestation_image_digest(in_encoding) == digest, encoding
+
+
+class _PrintsAs:
+    """A value that is not text and whose text form is the given text."""
+
+    def __init__(self, text: str) -> None:
+        self._text = text
+
+    def __str__(self) -> str:
+        return self._text
+
+
+def test_commitment_is_computed_only_for_a_well_formed_ed25519_key() -> None:
+    # The key is checked before anything is hashed: a key of another type,
+    # of another curve, of another length, or with no usable `x` has no
+    # commitment, whatever a document says.
+    good = _jwk(b"well-formed-key")
+    assert receipt_key_commitment(good).hex() == _independent_commitment_hex(good)
+    not_ed25519 = "receipt JWK must be an OKP Ed25519 public key"
+    malformed: dict[str, tuple[dict[str, object], str]] = {
+        "another key type": ({**good, "kty": "RSA"}, not_ed25519),
+        "a key type in small letters": ({**good, "kty": "okp"}, not_ed25519),
+        "no key type": ({name: value for name, value in good.items() if name != "kty"}, not_ed25519),
+        "another curve": ({**good, "crv": "X25519"}, not_ed25519),
+        "no curve": ({name: value for name, value in good.items() if name != "crv"}, not_ed25519),
+        # The type and the curve are compared as they stand, letter for
+        # letter: no case is folded, nothing is trimmed, and nothing before
+        # or after the name is passed over.
+        "a key type in mixed case": ({**good, "kty": "Okp"}, not_ed25519),
+        "a curve in small letters": ({**good, "crv": "ed25519"}, not_ed25519),
+        "a curve in capitals": ({**good, "crv": "ED25519"}, not_ed25519),
+        "a key type with a space before it": ({**good, "kty": " OKP"}, not_ed25519),
+        "a key type with a space after it": ({**good, "kty": "OKP "}, not_ed25519),
+        "a key type with a line end after it": ({**good, "kty": "OKP" + chr(10)}, not_ed25519),
+        "a key type with a no-break space before it": ({**good, "kty": chr(0xA0) + "OKP"}, not_ed25519),
+        "a curve with a space before it": ({**good, "crv": " Ed25519"}, not_ed25519),
+        "a curve with a space after it": ({**good, "crv": "Ed25519 "}, not_ed25519),
+        "a curve with a tab before it": ({**good, "crv": chr(9) + "Ed25519"}, not_ed25519),
+        "a curve with a no-break space after it": ({**good, "crv": "Ed25519" + chr(0xA0)}, not_ed25519),
+        "a key type with more after it": ({**good, "kty": "OKPx"}, not_ed25519),
+        "a key type with more before it": ({**good, "kty": "xOKP"}, not_ed25519),
+        "a curve with more after it": ({**good, "crv": "Ed25519x"}, not_ed25519),
+        "a curve with more before it": ({**good, "crv": "xEd25519"}, not_ed25519),
+        "an empty key type": ({**good, "kty": ""}, not_ed25519),
+        "an empty curve": ({**good, "crv": ""}, not_ed25519),
+        "a key type that is null": ({**good, "kty": None}, not_ed25519),
+        "a curve that is null": ({**good, "crv": None}, not_ed25519),
+        "a key type in a list": ({**good, "kty": ["OKP"]}, not_ed25519),
+        "a curve in a list": ({**good, "crv": ["Ed25519"]}, not_ed25519),
+        # Nor are they read through a text form: a value that is not text
+        # is not the name it would print as.
+        "a key type that only prints as OKP": ({**good, "kty": _PrintsAs("OKP")}, not_ed25519),
+        "a curve that only prints as Ed25519": ({**good, "crv": _PrintsAs("Ed25519")}, not_ed25519),
+        "a key of 16 bytes": ({**good, "x": b64url_encode(b"\x01" * 16)}, "receipt JWK x must decode to 32 bytes"),
+        "a key of 31 bytes": ({**good, "x": b64url_encode(b"\x01" * 31)}, "receipt JWK x must decode to 32 bytes"),
+        "a key of 33 bytes": ({**good, "x": b64url_encode(b"\x01" * 33)}, "receipt JWK x must decode to 32 bytes"),
+        "an empty key": ({**good, "x": ""}, "empty or whitespace-bearing base64url value"),
+        "a key with a space in it": ({**good, "x": " " + str(good["x"])}, "empty or whitespace-bearing base64url value"),
+        "x that is a number": ({**good, "x": 7}, "receipt JWK x must be a string"),
+        "x that is a list": ({**good, "x": [good["x"]]}, "receipt JWK x must be a string"),
+        "no x": ({name: value for name, value in good.items() if name != "x"}, "receipt JWK x must be a string"),
+        "x that is not base64url": ({**good, "x": str(good["x"])[:-1] + "*"}, "invalid base64url value"),
+    }
+    for name, (jwk, why) in malformed.items():
+        with pytest.raises(ValueError) as refusal:
+            receipt_key_commitment(jwk)
+        assert str(refusal.value) == why, name
+        # What an unchecked key would hash to, when its `x` decodes at all:
+        # documents that carry exactly that are refused with the key.
+        x = jwk.get("x")
+        try:
+            raw = base64.urlsafe_b64decode(x + "=" * (-len(x) % 4)) if isinstance(x, str) else None
+        except ValueError:
+            raw = None
+        unchecked = hashlib.sha256(b"inference-receipt-key-v1\x00" + raw).digest() if raw is not None else b"\x00" * 32
+        documents = {
+            GCP_ATTESTATION_KIND: _jwt({"eat_nonce": ["rkv1" + unchecked.hex()]}),
+            AZURE_ATTESTATION_KIND: _jwt({"x-ms-runtime": {"receipt_key_fp": unchecked.hex()}}),
+            AWS_ATTESTATION_KIND: _aws_att(bytes(96) + unchecked),
+        }
+        for kind, document in documents.items():
+            with pytest.raises(ValueError) as refusal:
+                attestation_commits_to_jwk(document, kind, jwk)
+            assert str(refusal.value) == why, (name, kind)
+        # The key is looked at first: with a kind the check does not know as
+        # well, it is still the key that is refused.
+        for kind in ("", "unknown", GCP_ATTESTATION_KIND + " "):
+            with pytest.raises(ValueError) as refusal:
+                attestation_commits_to_jwk(documents[GCP_ATTESTATION_KIND], kind, jwk)
+            assert str(refusal.value) == why, (name, kind)
+    # Control: the same documents built for the well-formed key are accepted.
+    commitment = receipt_key_commitment(good)
+    assert attestation_commits_to_jwk(_jwt({"eat_nonce": ["rkv1" + commitment.hex()]}), GCP_ATTESTATION_KIND, good)
+    assert attestation_commits_to_jwk(
+        _jwt({"x-ms-runtime": {"receipt_key_fp": commitment.hex()}}), AZURE_ATTESTATION_KIND, good
+    )
+    assert attestation_commits_to_jwk(_aws_att(bytes(96) + commitment), AWS_ATTESTATION_KIND, good)
+    # Members of the key other than these three are not part of it.
+    assert receipt_key_commitment({**good, "kid": "anything", "use": "sig"}) == commitment
+    # Unchanged older behaviour, written down: `x` is read like any other
+    # base64 here, in either alphabet and with or without its padding, and
+    # every spelling of one key has that key's one commitment and one id.
+    raw_key = bytes([0xFB, 0xFF, 0xBF]) * 10 + bytes([0xFB, 0xFF])
+    assert len(raw_key) == 32
+    url_safe = base64.urlsafe_b64encode(raw_key).decode("ascii")
+    standard = base64.b64encode(raw_key).decode("ascii")
+    assert url_safe.endswith("=") and not url_safe.endswith("==") and "-" in url_safe and "_" in url_safe
+    assert "+" in standard and "/" in standard and standard != url_safe
+    one_commitment = hashlib.sha256(b"inference-receipt-key-v1" + bytes(1) + raw_key).digest()
+    one_kid = b64url_encode(hashlib.sha256(raw_key).digest())
+    for spelling in (url_safe[:-1], url_safe, standard[:-1], standard):
+        spelled = {"kty": "OKP", "crv": "Ed25519", "x": spelling}
+        assert receipt_key_commitment(spelled) == one_commitment, spelling
+        assert receipt_keys_module.receipt_kid(spelled) == one_kid, spelling
+        # The key is handed on as it was spelled.
+        assert receipt_keys_module.normalize_receipt_jwk(spelled) == spelled, spelling
+        assert attestation_commits_to_jwk(
+            _jwt({"eat_nonce": ["rkv1" + one_commitment.hex()]}), GCP_ATTESTATION_KIND, spelled
+        ), spelling
+    # More padding than the length calls for is no spelling: the key check
+    # itself refuses it, and so do the id and the commitment, which run that
+    # check first.
+    readers = (
+        receipt_keys_module.normalize_receipt_jwk,
+        receipt_keys_module.receipt_kid,
+        receipt_key_commitment,
+    )
+    for spelling in (url_safe + "=", standard + "=", url_safe + "==", url_safe[:-1] + "===="):
+        over = {"kty": "OKP", "crv": "Ed25519", "x": spelling}
+        for reader in readers:
+            with pytest.raises(ValueError) as refusal:
+                reader(over)
+            assert str(refusal.value) == "invalid base64url value", spelling
+    # The padding is judged before the length: a 31-byte value with one
+    # padding character too many is refused for its padding, and with the
+    # padding it calls for, for its length.
+    short = base64.urlsafe_b64encode(raw_key[:31]).decode("ascii")
+    assert short.endswith("==") and not short.endswith("===")
+    for reader in readers:
+        with pytest.raises(ValueError) as refusal:
+            reader({"kty": "OKP", "crv": "Ed25519", "x": short + "="})
+        assert str(refusal.value) == "invalid base64url value"
+        with pytest.raises(ValueError) as refusal:
+            reader({"kty": "OKP", "crv": "Ed25519", "x": short})
+        assert str(refusal.value) == "receipt JWK x must decode to 32 bytes"
+
+
+def test_gcp_commitment_reads_no_claim_whose_name_is_near_eat_nonce() -> None:
+    # The claim is `eat_nonce`, top level, in exactly these letters. A name
+    # one change away is another claim: it is not read, and it hides nothing.
+    jwk = _jwk(b"near-claim-name-key")
+    labelled = "rkv1" + _independent_commitment_hex(jwk)
+    near = {
+        "capitals": "EAT_NONCE",
+        "a capital first letter": "Eat_nonce",
+        "capitals after the underscore": "eat_Nonce",
+        "a character added after": "eat_noncex",
+        "a character added before": "xeat_nonce",
+        "the last character missing": "eat_nonc",
+        "the first character missing": "at_nonce",
+        "written twice": "eat_nonceeat_nonce",
+        "a space before": " eat_nonce",
+        "a space after": "eat_nonce ",
+        "a tab before and a line end after": "\teat_nonce\n",
+        "a no-break space after": "eat_nonce ",
+        "a NUL after": "eat_nonce\x00",
+        "a hyphen for the underscore": "eat-nonce",
+        "no underscore": "eatnonce",
+        "the plural": "eat_nonces",
+        "nonce alone": "nonce",
+        "nonces alone": "nonces",
+        "the empty name": "",
+    }
+    for how, name in near.items():
+        assert attestation_commits_to_jwk(_jwt({name: [labelled]}), GCP_ATTESTATION_KIND, jwk) is False, how
+        both = _jwt({name: ["another entry"], "eat_nonce": [labelled]})
+        assert attestation_commits_to_jwk(both, GCP_ATTESTATION_KIND, jwk) is True, how
+        both = _jwt({"eat_nonce": [labelled], name: ["another entry"]})
+        assert attestation_commits_to_jwk(both, GCP_ATTESTATION_KIND, jwk) is True, how
+
+
+def test_a_token_with_an_empty_header_or_no_claims_is_still_a_token() -> None:
+    # An object with nothing in it is an object. A token whose header is
+    # `{}` is read like any other (nothing here reads the header), and a
+    # token with no claims commits to no key: it is answered, not refused.
+    jwk = _jwk(b"empty-objects-key")
+    good = _att(_gcp_payload(jwk))
+    _header, payload, signature = good.split(".")
+    empty = b64url_encode(b"{}")
+    assert attestation_commits_to_jwk(f"{empty}.{payload}.{signature}", GCP_ATTESTATION_KIND, jwk) is True
+    parsed = receipt_keys_module._parse_jwt(f"{empty}.{empty}.{signature}")
+    assert parsed[0] == {} and parsed[1] == {}
+    assert parsed[2] == f"{empty}.{empty}".encode("ascii")
+    for kind in (GCP_ATTESTATION_KIND, AZURE_ATTESTATION_KIND):
+        assert attestation_commits_to_jwk(f"{empty}.{empty}.{signature}", kind, jwk) is False, kind
+        assert attestation_commits_to_jwk(_jwt({}), kind, jwk) is False, kind
+    with pytest.raises(ValueError) as refusal:
+        gcp_attestation_image_digest(_jwt({}))
+    assert str(refusal.value) == "GCP attestation must carry exactly one image digest"
+    # The bytes the signature is checked over are the first two parts as received.
+    header_part, payload_part, _signature_part = good.split(".")
+    assert receipt_keys_module._parse_jwt(good)[2] == f"{header_part}.{payload_part}".encode("ascii")
+
+
+def test_azure_field_is_case_folded() -> None:
+    # Unchanged older behaviour, written down: the Azure field's value is
+    # case-folded, not only lowered, so the ff ligature is read as "ff".
+    for number in range(200):
+        jwk = _jwk(f"azure-folded-{number}".encode())
+        commitment = receipt_key_commitment(jwk).hex()
+        if "ff" in commitment:
+            break
+    else:
+        raise AssertionError("no commitment with ff in it among 200 keys")
+    folded = commitment.replace("ff", "ﬀ", 1)
+    assert folded != commitment and folded.casefold() == commitment and folded.lower() != commitment
+    for value in (commitment, commitment.upper(), folded, f" {folded}\n", [folded], ["x", [folded]]):
+        token = _jwt({"x-ms-runtime": {"receipt_key_fp": value}})
+        assert attestation_commits_to_jwk(token, AZURE_ATTESTATION_KIND, jwk) is True, value
+    # Control: the GCP entry is compared as it is, never folded.
+    gcp = _jwt({"eat_nonce": ["rkv1" + folded]})
+    assert attestation_commits_to_jwk(gcp, GCP_ATTESTATION_KIND, jwk) is False
+
+
+def _pre_label_gcp_receipt_key(seed: bytes = b"pre-label-gcp-key") -> ReceiptKey:
+    jwk = _jwk(seed)
+    c_hex = _independent_commitment_hex(jwk)
+    att = _jwt(
+        {
+            "iss": GCP_ISSUER,
+            "aud": GCP_AUDIENCE,
+            "iat": 1_750_000_000,
+            "nbf": 1_750_000_000,
+            "exp": 1_750_003_600,
+            "dbgstat": "disabled-since-boot",
+            "eat_nonce": ["11" * 32, "22" * 32, c_hex],
+        }
+    )
+    return ReceiptKey(
+        kid=_kid(jwk),
+        jwk=jwk,
+        att=att,
+        att_kind=GCP_ATTESTATION_KIND,
+        plane="api.example",
+        first_seen="2026-08-26T00:00:00Z",
+        last_seen="2026-08-26T00:05:00Z",
+        verified=True,
+    )
+
+
+def _legacy_tr_entity_row(record: ReceiptKey) -> dict[str, object]:
+    body = dataclasses.asdict(record)
+    body.pop("att_sha256")
+    return {
+        "kind": "receipt_key",
+        "id": record.kid,
+        "body": json.dumps(body),
+        "kid": None,
+        "att_sha256": None,
+    }
+
+
+def test_pre_label_bare_hex_gcp_row_remains_readable_served_and_backfillable() -> None:
+    legacy = _pre_label_gcp_receipt_key()
+    expected_sha256 = receipt_attestation_sha256(legacy.att, legacy.att_kind)
+    expected = dataclasses.replace(legacy, att_sha256=expected_sha256)
+
+    assert attestation_commits_to_jwk(legacy.att, GCP_ATTESTATION_KIND, legacy.jwk) is False
+    assert InMemoryStore().observe_receipt_key(legacy) == "invalid"
+
+    # (a) list_receipt_keys on InMemoryStore returns the already-stored pre-label row.
+    memory_store = InMemoryStore()
+    memory_store.receipt_keys[legacy.kid] = legacy
+    assert memory_store.list_receipt_keys() == [expected]
+    assert memory_store.list_receipt_keys(kid=legacy.kid) == [expected]
+
+    # (b) GET /.well-known/inference-receipt-keys still serves the pre-label row.
+    endpoint_store = InMemoryStore()
+    endpoint_store.receipt_keys[legacy.kid] = legacy
+    configure_store(endpoint_store)
+    try:
+        client = TestClient(
+            create_app(
+                Settings(environment="test"),
+                configure_store_arg=False,
+                init_observability=False,
+            )
+        )
+        unfiltered = client.get("/.well-known/inference-receipt-keys")
+        filtered = client.get(
+            "/.well-known/inference-receipt-keys", params={"kid": legacy.kid}
+        )
+    finally:
+        configure_store(InMemoryStore())
+
+    for response in (unfiltered, filtered):
+        assert response.status_code == 200
+        body = response.json()
+        assert body["degraded"] is False
+        assert len(body["keys"]) == 1
+        assert body["keys"][0]["kid"] == legacy.kid
+        assert body["keys"][0]["att"] == legacy.att
+        assert body["keys"][0]["att_sha256"] == expected_sha256
+        assert body["keys"][0]["att_kind"] == GCP_ATTESTATION_KIND
+        assert body["keys"][0]["jwk"] == legacy.jwk
+        assert body["keys"][0]["verified"] is True
+
+    # (a) + (c) Durable stores return the pre-label row before and after
+    # backfill_receipt_key_versions_page runs.
+    spanner_rows: dict[str, dict[str, object]] = {legacy.kid: _legacy_tr_entity_row(legacy)}
+
+    class SpannerSession:
+        def execute_sql(self, query: str, *, params, param_types, **_kwargs):
+            del param_types
+            if "SELECT id, body FROM tr_entities" in query:
+                ids = sorted(
+                    entity_id
+                    for entity_id, row in spanner_rows.items()
+                    if entity_id > str(params["after"])
+                    and (row["kid"] is None or row["att_sha256"] is None)
+                )[: int(params["limit"])]
+                return [(entity_id, str(spanner_rows[entity_id]["body"])) for entity_id in ids]
+            if "UNION ALL" not in query and "id>@legacy_after" in query:
+                # phase "l": rows the backfill has not projected yet.
+                return [
+                    (str(row["body"]),)
+                    for row in spanner_rows.values()
+                    if (row["kid"] is None or row["att_sha256"] is None)
+                    and str(row["id"]) > str(params["legacy_after"])
+                ]
+            if "UNION ALL" not in query:
+                # phase "v": projected versions only, read through their index.
+                assert "tr_receipt_key_versions" in query
+                return [
+                    (str(row["body"]),)
+                    for row in spanner_rows.values()
+                    if row["kid"] is not None and row["att_sha256"] is not None
+                ]
+            kid_filter = params.get("kid")
+            return [
+                (str(row["body"]),)
+                for row in spanner_rows.values()
+                if kid_filter is None or row["kid"] == kid_filter or row["id"] == kid_filter
+            ]
+
+        def insert_or_update(self, *, table: str, columns, values) -> None:
+            assert table == "tr_entities"
+            update = dict(zip(columns, values[0], strict=True))
+            spanner_rows[str(update["id"])].update(update)
+
+    class SpannerDatabase:
+        @contextmanager
+        def snapshot(self):
+            yield SpannerSession()
+
+    spanner = SpannerStore.__new__(SpannerStore)
+    spanner._database = SpannerDatabase()
+    spanner._param_types = SimpleNamespace(STRING="STRING", INT64="INT64")
+    spanner._spanner = SimpleNamespace(COMMIT_TIMESTAMP="commit-timestamp")
+    spanner._run_in_transaction = lambda operation: operation(SpannerSession())  # type: ignore[method-assign]
+
+    assert spanner.list_receipt_keys() == [expected]
+    assert spanner.list_receipt_keys(kid=legacy.kid) == [expected]
+    # The two paged reads the public route makes when no kid is given: before
+    # the backfill the pre-label row is a legacy row, after it a version.
+    assert spanner.list_receipt_keys(phase="v") == []
+    assert spanner.list_receipt_keys(phase="l") == [expected]
+    assert spanner.backfill_receipt_key_versions_page(limit=10) == [legacy.kid]
+    assert spanner_rows[legacy.kid]["kid"] == legacy.kid
+    assert spanner_rows[legacy.kid]["att_sha256"] == expected_sha256
+    assert spanner.backfill_receipt_key_versions_page(limit=10) == []
+    assert spanner.list_receipt_keys() == [expected]
+    assert spanner.list_receipt_keys(kid=legacy.kid) == [expected]
+    assert spanner.list_receipt_keys(phase="v") == [expected]
+    assert spanner.list_receipt_keys(phase="l") == []
+
+    pg_rows: dict[str, dict[str, object]] = {legacy.kid: _legacy_tr_entity_row(legacy)}
+
+    class PgCursor:
+        def __init__(self, rows: list[tuple[object, ...]]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[tuple[object, ...]]:
+            return self._rows
+
+    class PgConn:
+        def execute(self, query: str, params: tuple[object, ...]) -> PgCursor:
+            if "SELECT id, body FROM tr_entities" in query:
+                after_id = str(params[1])
+                limit = int(cast(int, params[2]))
+                ids = sorted(
+                    entity_id
+                    for entity_id, row in pg_rows.items()
+                    if entity_id > after_id
+                    and (row["kid"] is None or row["att_sha256"] is None)
+                )[:limit]
+                return PgCursor([(entity_id, str(pg_rows[entity_id]["body"])) for entity_id in ids])
+            if query.startswith("INSERT INTO tr_entities"):
+                _kind, entity_id, body_json, row_kid, row_sha = params
+                pg_rows[str(entity_id)].update(
+                    {
+                        "body": str(body_json),
+                        "kid": str(row_kid),
+                        "att_sha256": str(row_sha),
+                    }
+                )
+                return PgCursor([])
+            if "UNION ALL" not in query and "AND id > %s" in query:
+                # phase "l": rows the backfill has not projected yet.
+                _kind, legacy_after, _limit = params
+                return PgCursor(
+                    [
+                        (str(row["body"]),)
+                        for row in pg_rows.values()
+                        if (row["kid"] is None or row["att_sha256"] is None)
+                        and str(row["id"]) > str(legacy_after)
+                    ]
+                )
+            if "UNION ALL" not in query:
+                # phase "v": projected versions only.
+                assert query.startswith("SELECT body FROM tr_entities WHERE kid IS NOT NULL")
+                return PgCursor(
+                    [
+                        (str(row["body"]),)
+                        for row in pg_rows.values()
+                        if row["kid"] is not None and row["att_sha256"] is not None
+                    ]
+                )
+            kid_filter = str(params[0]) if "WHERE kid = %s" in query else None
+            return PgCursor(
+                [
+                    (str(row["body"]),)
+                    for row in pg_rows.values()
+                    if kid_filter is None or row["kid"] == kid_filter or row["id"] == kid_filter
+                ]
+            )
+
+    pg = PostgresStore.__new__(PostgresStore)
+    pg._run_transaction = lambda operation: operation(PgConn())  # type: ignore[method-assign]
+
+    assert pg.list_receipt_keys() == [expected]
+    assert pg.list_receipt_keys(kid=legacy.kid) == [expected]
+    assert pg.list_receipt_keys(phase="v") == []
+    assert pg.list_receipt_keys(phase="l") == [expected]
+    assert pg.backfill_receipt_key_versions_page(limit=10) == [legacy.kid]
+    assert pg_rows[legacy.kid]["kid"] == legacy.kid
+    assert pg_rows[legacy.kid]["att_sha256"] == expected_sha256
+    assert pg.backfill_receipt_key_versions_page(limit=10) == []
+    assert pg.list_receipt_keys() == [expected]
+    assert pg.list_receipt_keys(kid=legacy.kid) == [expected]
+    assert pg.list_receipt_keys(phase="v") == [expected]
+    assert pg.list_receipt_keys(phase="l") == []
+
+
+def test_in_memory_list_receipt_keys_deduplicates_pre_label_dual_representations() -> None:
+    legacy = _pre_label_gcp_receipt_key(b"pre-label-dual-key")
+    expected_sha256 = receipt_attestation_sha256(legacy.att, legacy.att_kind)
+    versioned = dataclasses.replace(legacy, att_sha256=expected_sha256)
+    versioned_id = f"{legacy.kid}#{expected_sha256}"
+
+    store = InMemoryStore()
+    store.receipt_keys[legacy.kid] = legacy
+    store.receipt_keys[versioned_id] = versioned
+
+    rows = store.list_receipt_keys()
+
+    assert rows == [versioned]
+    assert store.list_receipt_keys(kid=legacy.kid) == [versioned]
+    assert list(store.receipt_keys) == [versioned_id]
+
+
+def test_gcp_image_digest_is_trimmed_lowercased_and_shaped_sha256_and_64_hex() -> None:
+    # Unchanged older behaviour, written down.
+    digest = "sha256:" + "ab" * 32
+
+    def answer(value: object, **more: object) -> str:
+        try:
+            return gcp_attestation_image_digest(_jwt({"image_digest": value, **more}))
+        except ValueError as exc:
+            return f"ValueError: {exc}"
+
+    # Whitespace around the value and its letter case are not part of it.
+    for spelling in (
+        digest,
+        digest.upper(),
+        "SHA256:" + "ab" * 32,
+        "sha256:" + "AB" * 32,
+        f"  {digest}",
+        f"{digest}\n",
+        f"\t{digest.upper()} \u00a0",
+    ):
+        assert answer(spelling) == digest, spelling
+    # Whitespace is whatever str.strip() removes, at either end: a no-break
+    # space, an em space, an ideographic space, a next-line character, a
+    # vertical tab, a form feed, a file separator.
+    for code in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x1C, 0x20, 0x85, 0xA0, 0x2003, 0x3000):
+        assert chr(code).isspace(), hex(code)
+        assert answer(chr(code) + digest) == digest, hex(code)
+        assert answer(digest + chr(code)) == digest, hex(code)
+        assert answer(chr(code) + digest.upper() + chr(code)) == digest, hex(code)
+    # Two spellings of one digest are one digest.
+    assert answer([digest, digest.upper(), f" {digest} "]) == digest
+    # The case is folded, not only lowered: a letter that folds to ASCII
+    # letters is read as them (a long s as "s", the ff ligature as "ff").
+    assert answer("\u017fha256:" + "ab" * 32) == digest
+    assert answer("\u017fHA256:" + "AB" * 32) == digest
+    assert answer("sha256:\ufb00" + "ab" * 31) == "sha256:ff" + "ab" * 31
+    assert answer([digest, "\u017fha256:" + "ab" * 32]) == digest
+    # An empty value, or one of only whitespace, names no image and is passed over.
+    none = "ValueError: GCP attestation must carry exactly one image digest"
+    for blank in ("", " ", "\n\t", "\u00a0"):
+        assert answer([blank, digest]) == digest, repr(blank)
+        assert answer(digest, submods={"container": {"image_digest": blank}}) == digest, repr(blank)
+        assert answer(blank) == none, repr(blank)
+    # The one value must be "sha256:" and 64 hex characters.
+    malformed = "ValueError: GCP attestation image digest is malformed"
+    for name, value in {
+        "62 hex characters": "sha256:" + "ab" * 31,
+        "66 hex characters": "sha256:" + "ab" * 33,
+        "no hex characters": "sha256:",
+        "64 hex characters without the prefix": "ab" * 32,
+        "70 hex characters around a space, without the prefix": "ab" * 17 + " " + "ab" * 18,
+        "another prefix of the same length": "sha512:" + "ab" * 32,
+        "the prefix twice": "sha256:sha256:" + "ab" * 32,
+        "64 characters that are not hex": "sha256:" + "zz" * 32,
+        "one character that is not hex": "sha256:" + "ab" * 31 + "ag",
+        "a full stop for the colon": "sha256." + "ab" * 32,
+        # Every one of the 64 places is looked at, not some of them.
+        "hex only in the last two places": "sha256:" + "zz" * 31 + "ab",
+        "hex only after the first two places": "sha256:zz" + "ab" * 31,
+        "hex only in the first two places": "sha256:ab" + "zz" * 31,
+        "hex only before the last two places": "sha256:" + "ab" * 31 + "zz",
+        "hex only in the first half": "sha256:" + "ab" * 16 + "zz" * 16,
+        "hex only in the second half": "sha256:" + "zz" * 16 + "ab" * 16,
+        "hex only at the even places": "sha256:" + "az" * 32,
+        "hex only at the odd places": "sha256:" + "za" * 32,
+        # It is 64 hex characters, not a number written in hex.
+        "a minus sign first": "sha256:-" + "a" * 63,
+        "a plus sign first": "sha256:+" + "a" * 63,
+        "0x first": "sha256:0x" + "a" * 62,
+        "an underscore between the digits": "sha256:" + "a" * 31 + "_" + "a" * 32,
+        "a full stop between the digits": "sha256:" + "a" * 31 + "." + "a" * 32,
+    }.items():
+        assert answer(value) == malformed, name
+        assert answer(digest, submods={"container": {"image_digest": value}}) == none, name
+    for place in range(64):
+        one_wrong = "sha256:" + "ab" * 32
+        one_wrong = one_wrong[: 7 + place] + "g" + one_wrong[8 + place :]
+        assert len(one_wrong) == 71 and answer(one_wrong) == malformed, place
+    # Every character str.strip() removes is trimmed at either end, and a
+    # value of nothing else is no value. An invisible character it does not
+    # remove stays in the value, and alone it is a value.
+    for character in _characters_a_reader_might_drop():
+        code = hex(ord(character))
+        if character.isspace():
+            assert answer(character + digest) == digest, code
+            assert answer(digest + character) == digest, code
+            for blank in (character, character * 2, " " + character):
+                assert answer([blank, digest]) == digest, code
+                assert answer(blank) == none, code
+        else:
+            assert answer(character + digest) == malformed, code
+            assert answer(digest + character) == malformed, code
+            assert answer([character, digest]) == none, code
+            assert answer(character) == malformed, code
+    # Not a rule to lean on, only what the reader does today: the hex is
+    # read with bytes.fromhex, which passes over ASCII whitespace between
+    # pairs of digits, so 71 characters with spaces among them are returned
+    # as they are, though they hold fewer than 64 digits.
+    spaced = "sha256:" + "ab " * 20 + "abab"
+    assert len(spaced) == 71 and answer(spaced) == spaced
+    assert answer("sha256:" + "ab" * 20 + chr(9) * 24) == malformed  # stripped first: 47 characters
+    assert answer("sha256:" + "a b" * 21 + "a") == malformed  # a space inside a pair of digits
+    # bytes.fromhex passes over the six ASCII whitespace characters between
+    # pairs of digits and over nothing else.
+    passed_over = _ASCII_WHITESPACE_BYTES.decode("ascii")
+    assert len(passed_over) == 6
+    for character in _characters_a_reader_might_drop():
+        between = "sha256:" + ("ab" + character) * 20 + "abab"
+        assert len(between) == 71
+        if character in passed_over:
+            assert answer(between) == between, hex(ord(character))
+        else:
+            assert answer(between) == malformed, hex(ord(character))
+    # All sixteen hex digits are digits, in either case.
+    every_digit = "sha256:" + "0123456789abcdef" * 4
+    assert answer(every_digit) == every_digit
+    assert answer("sha256:" + "0123456789ABCDEF" * 4) == every_digit
+    assert answer("sha256:" + "fedcba9876543210" * 4) == "sha256:" + "fedcba9876543210" * 4
+    for hex_digit in "0123456789abcdef":
+        assert answer("sha256:" + hex_digit * 64) == "sha256:" + hex_digit * 64, hex_digit
+    # Only text names an image. A value of another JSON type is passed over
+    # like an empty one: it is not read through its text form, and beside a
+    # digest it changes nothing.
+    not_text: dict[str, object] = {
+        "a number": 123,
+        "a fraction": 1.5,
+        "true": True,
+        "false": False,
+        "null": None,
+        "an object": {"other": 1},
+        "an empty object": {},
+        "an empty list": [],
+        "a list of numbers": [1, 2],
+        "a list of null": [None],
+    }
+    for name, value in not_text.items():
+        assert answer(value) == none, name
+        assert answer(digest, submods={"container": {"image_digest": value}}) == digest, name
+        assert answer(value, submods={"container": {"image_digest": digest}}) == digest, name
+        assert answer([value, digest]) == digest, name
+        assert answer([digest, value]) == digest, name
+    # ASCII whitespace right after the prefix is passed over like whitespace
+    # between pairs of digits (see the note above: not a rule to lean on).
+    # Any other character there is not hex, whitespace or invisible as it
+    # may be.
+    for character in _characters_a_reader_might_drop():
+        code = hex(ord(character))
+        after_prefix = "sha256:" + character * 2 + "ab" * 31
+        assert len(after_prefix) == 71
+        assert answer(after_prefix) == (after_prefix if character in passed_over else malformed), code
+        one_after_prefix = "sha256:" + character + "ab" * 31 + "a"
+        assert len(one_after_prefix) == 71 and answer(one_after_prefix) == malformed, code
+    # Inside a pair of digits nothing is passed over, ASCII whitespace
+    # included, even where taking it out would leave whole pairs (44 digits
+    # here, 22 pairs).
+    for character in _characters_a_reader_might_drop():
+        inside_pairs = "sha256:" + ("a" + character + "b") * 20 + "abab"
+        assert len(inside_pairs) == 71 and answer(inside_pairs) == malformed, hex(ord(character))
+
+
+_ASCII_WHITESPACE_BYTES = b" \t\n\r\x0b\x0c"
+
+
+def test_aws_commitment_slot_is_compared_byte_for_byte() -> None:
+    # The slot holds 32 raw bytes. A byte that is the other letter case of
+    # the commitment's byte, read as ASCII, is another byte, and a
+    # whitespace byte at either end is part of the value.
+    tried = {"letter bytes": 0, "a whitespace byte first": 0, "a whitespace byte last": 0}
+    for number in range(4_000):
+        jwk = _jwk(f"aws-bytes-{number}".encode())
+        commitment = receipt_key_commitment(jwk)
+        letters = [
+            index
+            for index, byte in enumerate(commitment)
+            if 0x41 <= byte <= 0x5A or 0x61 <= byte <= 0x7A
+        ]
+        with_letters = bool(letters) and tried["letter bytes"] < 6
+        first = commitment[0] in _ASCII_WHITESPACE_BYTES and tried["a whitespace byte first"] < 3
+        last = commitment[-1] in _ASCII_WHITESPACE_BYTES and tried["a whitespace byte last"] < 3
+        if not (with_letters or first or last):
+            continue
+
+        def commits(slot: bytes, jwk: dict[str, str] = jwk) -> bool:
+            return attestation_commits_to_jwk(_aws_att(bytes(96) + slot), AWS_ATTESTATION_KIND, jwk)
+
+        assert commits(commitment) is True, number
+        slots: dict[str, bytes] = {}
+        if with_letters:
+            tried["letter bytes"] += 1
+            for index in letters:
+                slots[f"byte {index} in the other letter case"] = (
+                    commitment[:index] + bytes([commitment[index] ^ 0x20]) + commitment[index + 1 :]
+                )
+            slots["every letter byte in the other case"] = commitment.swapcase()
+            slots["every letter byte a small letter"] = commitment.lower()
+            slots["every letter byte a capital"] = commitment.upper()
+        if first or last:
+            tried["a whitespace byte first"] += 1 if first else 0
+            tried["a whitespace byte last"] += 1 if last else 0
+            trimmed = commitment.strip()
+            assert len(trimmed) < 32
+            slots["the first byte moved to the end"] = commitment[1:] + commitment[:1]
+            slots["the last byte moved to the front"] = commitment[-1:] + commitment[:-1]
+            slots["trimmed, then zeros after"] = trimmed.ljust(32, b"\x00")
+            slots["trimmed, then zeros before"] = trimmed.rjust(32, b"\x00")
+            slots["trimmed, then spaces after"] = trimmed.ljust(32, b" ")
+            slots["trimmed, then spaces before"] = trimmed.rjust(32, b" ")
+        for name, slot in slots.items():
+            if slot != commitment:
+                assert len(slot) == 32
+                assert commits(slot) is False, (number, name)
+        if tried == {"letter bytes": 6, "a whitespace byte first": 3, "a whitespace byte last": 3}:
+            break
+    assert tried == {"letter bytes": 6, "a whitespace byte first": 3, "a whitespace byte last": 3}
+
+
+def test_azure_commitment_needs_the_whole_value() -> None:
+    jwk = _jwk(b"azure-whole-value")
+    hex_c = receipt_key_commitment(jwk).hex()
+
+    def commits(value: object) -> bool:
+        return attestation_commits_to_jwk(
+            _jwt({"x-ms-runtime": {"receipt_key_fp": value}}), AZURE_ATTESTATION_KIND, jwk
+        )
+
+    assert commits(hex_c) is True
+    assert commits([hex_c]) is True
+    for name, value in {
+        "empty": "",
+        "only whitespace": " \t\u00a0",
+        "its first half": hex_c[:32],
+        "its last half": hex_c[32:],
+        "all but its last character": hex_c[:-1],
+        "all but its first character": hex_c[1:],
+        "one character of it": hex_c[0],
+        "itself twice": hex_c * 2,
+        "itself and more": hex_c + "00",
+        "its halves as two values": [hex_c[:32], hex_c[32:]],
+        "an empty string in a list": [""],
+        "an empty string and another commitment": ["", "0" * 64],
+    }.items():
+        assert commits(value) is False, name

@@ -724,9 +724,33 @@ gcloud scheduler jobs create http trusted-router-receipt-key-collect \
   --headers "x-trustedrouter-internal-token=<internal gateway token>"
 ```
 
-The collector verifies every key before append (kid derivation, commitment
-set membership, GCP attestation chain); a kid observed with a different key
-logs `ALERT receipt_key_kid_collision` and never replaces the stored key.
+The collector verifies every key before append (kid derivation, the key
+commitment in its cloud's defined place, GCP attestation chain); a kid
+observed with a different key logs `ALERT receipt_key_kid_collision` and
+never replaces the stored key. A Google Cloud document without the labelled
+entry (`rkv1` followed by the 64-character lowercase hex commitment in top-level
+`eat_nonce`) is refused. A gateway image older than the labelled-entry release
+cannot register a boot (boot registration answers 400), and the collector fails
+on that instance's current document: it logs `receipt_key_collection_failed`,
+still stores the valid documents of other instances, answers 503 from the
+collect endpoint (logging `receipt_key.collection_incomplete`), and does not
+record the `job:receipt-key-collector` heartbeat, so once that heartbeat ages
+past `HEARTBEAT_STALE_SECONDS` (11 minutes in `synthetic/fleet.py`) the
+remediator pages via `heartbeat-stale`. An instance whose boot is not
+registered still has its requests authorized, as requests from an unverified
+boot: they are left out of the Stage D cohort (eligibility reason
+`boot_not_accepted`), a heartbeat it sends is refused with 401
+`boot_not_accepted`, the fast-path admission pilot passes them over, and a
+synthetic probe run with `--expect-stage-d` against it fails. An instance's
+`att_history` holds only
+its own earlier documents; `receipt_key_history_skipped` is what an old-shape
+entry inside an instance's own history produces when that instance's current
+document is valid (skipped without counting as an error). Release the gateway
+image that emits the labelled entry everywhere before deploying this check; if
+a gateway ever has to be rolled back below that release, expect the 400
+boot-registration failures (and with them the Stage D, fast-path and probe
+effects above), 503 collect passes, and stale-heartbeat page above until it is
+rolled forward again or this check is reverted.
 
 On GCP the collector reads the gateways from
 `_gateway-vms.api.trustedrouter.com`, the attested membership quill-cloud-proxy's
