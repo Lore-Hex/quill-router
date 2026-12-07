@@ -7787,6 +7787,12 @@ class PostgresStore(OperationalAnalyticsReads):
         self._not_implemented("add_generation")
 
     def record_prepaid_generation(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` on PostgreSQL.
+
+        The insert-once of the generation entity decides: only when it
+        inserted is the Activity row queued, in the same transaction, so a
+        replay queues nothing even after the drain deleted the first row.
+        """
         validate_prepaid_generation(generation)
 
         def operation(conn: Any) -> bool:
