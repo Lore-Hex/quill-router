@@ -41,10 +41,10 @@ def _audit_log(level: int, message: str, *args: Any) -> None:
 _ACTIVITY_REPAIR_MAX_AGE_SECONDS = 6 * 60 * 60
 _REAP_BURST_ALERT_THRESHOLD = 20
 # The counter of holds the reaper gave back at their expiry with nothing
-# booked: no settle and no refund came from the gateway for two hours. Our own
-# synthetic monitor's are counted under the second name, which no policy reads.
-# infra/hold_release_alerts.tf reads these names, and a test holds the places
-# they are written equal.
+# booked: no settle and no refund came from the gateway for two hours. Those
+# tagged as our synthetic monitor's go under the second name, which no policy
+# reads. infra/hold_release_alerts.tf reads these names, and a test holds the
+# places they are written equal.
 _RELEASED_EXPIRED_METRIC = "gateway_hold_released_expired_total"
 _RELEASED_EXPIRED_SYNTHETIC_METRIC = "gateway_hold_released_expired_synthetic_total"
 
@@ -229,12 +229,17 @@ def _count_released_holds(metric: str, count: int) -> None:
 
 
 def _released_at_expiry(reap_result: ReapPassResult) -> dict[str, int]:
-    """The holds a reaper pass gave back with nothing booked, by counter: our
-    own monitor's, and all others as customers'. A stream the reaper ended at
-    its last heartbeat's snapshot is charged that snapshot: it is not a
-    release, and the reaper's own line counts it (snapshot_bookings)."""
+    """The holds a reaper pass gave back with nothing booked, by counter: those
+    tagged as our monitor's, and all others as customers'. A stream the reaper
+    ended at its last heartbeat's snapshot is charged that snapshot: it is not
+    a release, and the reaper's own line counts it (snapshot_bookings).
+
+    A count of the monitor's that is missing, not a whole number, or outside
+    the holds released reads as none, so every hold notifies."""
     released = max(0, int(reap_result.count) - int(reap_result.snapshot_bookings))
-    synthetic = min(released, int(reap_result.synthetic_refunded))
+    synthetic = getattr(reap_result, "synthetic_refunded", 0)
+    if type(synthetic) is not int or not 0 <= synthetic <= released:
+        synthetic = 0
     return {
         _RELEASED_EXPIRED_METRIC: released - synthetic,
         _RELEASED_EXPIRED_SYNTHETIC_METRIC: synthetic,

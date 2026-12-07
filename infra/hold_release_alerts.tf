@@ -15,10 +15,13 @@
 # today, and the policy notifies on them on purpose: each is a hold a
 # customer waited two hours for.
 #
-# Not notified: a hold our own synthetic monitor made. No customer waited for
-# it, and the monitor's checks report its failed call. The drain writes it
-# under a second counter's name, which has a metric and no policy. A hold the
-# reaper cannot tell is the monitor's is written as a customer's.
+# Not notified: a hold tagged purpose=synthetic_monitoring. Our own synthetic
+# monitor's calls carry the tag: no customer waited, and the monitor's checks
+# report a failed call. A customer who sets the tag on their own calls
+# silences the email for their own holds only. The drain writes a tagged hold
+# under a second counter's name, which has a metric and no policy;
+# gateway.reaped and the burst alert count it as any other. A hold whose tag
+# cannot be read is written as a customer's.
 #
 # Not counted: a stream that had started and then lost its gateway. The
 # reaper ends it at its last heartbeat's snapshot and charges that snapshot;
@@ -41,12 +44,12 @@ locals {
       title    = "TR Holds: released at expiry"
       severity = "WARNING"
       period   = "3600s"
-      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Holds our own synthetic monitor made are not notified; the metric `logging.googleapis.com/user/gateway_hold_release_expired_synthetic` counts them."
+      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Not notified: holds tagged `purpose=synthetic_monitoring`, as our own synthetic monitor's are. A customer who sets that tag on their own calls silences this email for their own holds only. Tagged holds still count in `logging.googleapis.com/user/gateway_hold_release_expired_synthetic`, in `gateway.reaped` and toward the burst alert."
     }
     expired_synthetic = {
       payload = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_synthetic_total "
       notify  = false
-      what    = "The reaper released a hold our own synthetic monitor made, at its reservation's expiry. Counted only: no customer waited for it."
+      what    = "The reaper released a hold tagged `purpose=synthetic_monitoring` at its reservation's expiry: our own synthetic monitor's, or a customer's who set the tag on their own calls. Counted, not notified."
     }
   }
   hold_release_filters = {

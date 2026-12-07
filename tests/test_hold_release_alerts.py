@@ -4,14 +4,15 @@ the filter's textPayload substring is read from the Terraform and matched
 against the line the drain writes, rendered by the formatter Cloud Run's
 textPayload carries, on an API service and behind the settle drain worker's
 output boundary. Also what is counted: holds given back with nothing booked,
-one line each, and nothing a customer could be told from. A hold our own
-synthetic monitor made is counted under its own name, which no policy reads."""
+one line each, and nothing a customer could be told from. A hold tagged as our
+synthetic monitor's is counted under its own name, which no policy reads."""
 
 from __future__ import annotations
 
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -111,7 +112,6 @@ def test_one_line_a_hold_and_none_for_nothing(rendered: _Rendered) -> None:
         # Each released hold is counted once: the monitor's under its own name.
         (ReapPassResult(count=5, refunded=3, snapshot_bookings=2, synthetic_refunded=1), 2, 1),
         (ReapPassResult(count=2, refunded=2, synthetic_refunded=2), 0, 2),
-        (ReapPassResult(count=1, synthetic_refunded=3), 0, 1),
     ],
 )
 def test_what_is_counted_is_holds_given_back_with_nothing_booked(
@@ -120,6 +120,17 @@ def test_what_is_counted_is_holds_given_back_with_nothing_booked(
     assert drain._released_at_expiry(result) == {
         drain._RELEASED_EXPIRED_METRIC: customers,
         drain._RELEASED_EXPIRED_SYNTHETIC_METRIC: monitors,
+    }
+
+
+@pytest.mark.parametrize("unreadable", ["missing", None, -1, 3, "1", "one", 1.0, True])
+def test_every_hold_notifies_when_the_monitors_count_cannot_be_right(unreadable: Any) -> None:
+    result = SimpleNamespace(count=3, snapshot_bookings=1, synthetic_refunded=unreadable)
+    if unreadable == "missing":
+        del result.synthetic_refunded
+    assert drain._released_at_expiry(cast(Any, result)) == {
+        drain._RELEASED_EXPIRED_METRIC: 2,
+        drain._RELEASED_EXPIRED_SYNTHETIC_METRIC: 0,
     }
 
 
@@ -141,8 +152,9 @@ def test_the_settle_drain_workers_boundary_keeps_the_counter(rendered: _Rendered
     assert rendered.lines == [_payloads()[kind] + tail]
 
 
+@pytest.mark.parametrize(("synthetic", "customers", "monitors"), [(1, 2, 1), (None, 3, 0)])
 def test_the_drain_counts_what_the_reaper_released_after_its_pass(
-    rendered: _Rendered, monkeypatch: pytest.MonkeyPatch
+    rendered: _Rendered, monkeypatch: pytest.MonkeyPatch, synthetic: Any, customers: int, monitors: int
 ) -> None:
     """The drain as it runs: after the reaper's pass it writes one line for
     each hold the pass released, the monitor's under its own name, and none
@@ -167,7 +179,7 @@ def test_the_drain_counts_what_the_reaper_released_after_its_pass(
     monkeypatch.setattr(
         type(cast(Any, STORE).target), "reap_expired_reservations_result",
         lambda _self, **_kwargs: ReapPassResult(
-            count=4, refunded=3, synthetic_refunded=1, snapshot_bookings=1, released_hold_micro=9),
+            count=4, refunded=3, synthetic_refunded=synthetic, snapshot_bookings=1, released_hold_micro=9),
         raising=False,
     )
 
@@ -176,7 +188,8 @@ def test_the_drain_counts_what_the_reaper_released_after_its_pass(
     assert answer["reaped"] == 4
     counted = [line for line in rendered.lines if "metric=gateway_hold_released_expired" in line]
     payloads = _payloads()
-    assert counted == [payloads["expired"] + "value=1"] * 2 + [payloads["expired_synthetic"] + "value=1"]
+    assert counted == ([payloads["expired"] + "value=1"] * customers
+                       + [payloads["expired_synthetic"] + "value=1"] * monitors)
     assert any(" gateway.reaped count=4 " in line and " snapshot_bookings=1 " in line for line in rendered.lines)
 
 
@@ -241,7 +254,7 @@ def test_the_metric_and_the_policy_read_one_filter_and_notify_hourly() -> None:
     assert re.findall(r'severity = "(\w+)"', tf)[0] == "WARNING"
     # The policy says the background is expected, and why it still notifies.
     assert "Expect tens a week" in tf
-    # Every line has a metric; only a customer's notifies.
+    # Every line has a metric; only an untagged hold's notifies.
     metric, policy = tf.split('resource "google_monitoring_alert_policy" "hold_release" {\n')
     assert "  for_each = local.hold_release_lines\n" in metric
     assert policy.startswith(
@@ -262,7 +275,13 @@ def test_the_runbook_names_the_policy_its_line_and_what_is_counted() -> None:
     section = runbook.split('<a id="holds-released-without-a-terminal"></a>', 1)[1].split("## <a id=", 1)[0]
     assert "snapshot_bookings" in section
     assert f"`metric={drain._RELEASED_EXPIRED_SYNTHETIC_METRIC}`" in section
-    assert "gateway_hold_release_expired_synthetic" in section and "gateway_hold_release_expired_synthetic" in tf
+    # Both say whose holds the tag silences, and where they still count.
+    for text in (section, re.findall(r'\n      what += "(.*)"', tf)[0]):
+        words = " ".join(text.split())
+        assert "silences" in words and "email for their own holds only" in words
+        for counted in ("purpose=synthetic_monitoring", "gateway_hold_release_expired_synthetic",
+                        "`gateway.reaped`", "burst alert"):
+            assert counted in words
     # The read the runbook gives is by an index, aggregate only, at low priority.
     assert section.count("FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_terminal}") == 1
     assert "--priority=low" in section and "GROUP BY 1,2" in section

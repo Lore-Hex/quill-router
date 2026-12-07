@@ -1036,7 +1036,7 @@ class ReapPassResult:
     guard_lost: int = 0
     errors: int = 0
     refunded: int = 0
-    # Of refunded, our own synthetic monitor's: no customer waited for one.
+    # Of refunded, those tagged as our own synthetic monitor's.
     synthetic_refunded: int = 0
     orphans_closed: int = 0
     # The heartbeated leased rows the pass left to their leases: the

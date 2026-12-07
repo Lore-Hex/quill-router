@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import re
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,7 @@ from starlette.requests import Request
 from tests.fakes.spanner import (
     FakeSpannerDatabase,
     _evaluate_authorization_json,
+    _FakeSnapshot,
     _FakeTransaction,
     _ParamTypes,
     _validate_json_arguments,
@@ -164,7 +166,7 @@ def _seed(
 
     db.run_in_transaction(seed)
     if settled:
-        db.reservations["reservation"]["settled"] = True
+        db.reservations[f"reservation{suffix}"]["settled"] = True
     return db, authorization
 
 
@@ -1264,7 +1266,7 @@ def test_reaper_counts_the_monitors_released_hold_apart_from_a_customers() -> No
 
 @pytest.mark.parametrize(
     "row",
-    ["no tags", "another purpose", "a list", "a string", "null", "no payload", "no typed row"],
+    ["no tags", "empty tags", "another purpose", "a list", "a string", "null", "no payload", "no typed row"],
 )
 def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row: str) -> None:
     db, authorization = _seed(tags=MONITOR_TAGS)
@@ -1275,9 +1277,13 @@ def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row:
         del db.gateway_authorizations[authorization.id]
     elif row == "no payload":
         stored["payload"] = None
+    elif row == "no tags":
+        payload = json.loads(stored["payload"])
+        del payload["tags"]
+        stored["payload"] = json.dumps(payload)
     else:
         tags = {
-            "no tags": {},
+            "empty tags": {},
             "another purpose": {"purpose": "synthetic"},
             "a list": ["purpose", "synthetic_monitoring"],
             "a string": "synthetic_monitoring",
@@ -1295,31 +1301,135 @@ def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row:
     }
 
 
-def test_reaper_runs_and_books_the_monitors_hold_as_any_other(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("tags", [MONITOR_TAGS, {"purpose": "checkout"}], ids=["monitor", "customer"])
+@pytest.mark.parametrize(
+    ("started", "charge", "outcome"),
+    [(False, 0, "refunded"), (True, 120, "reaped_snapshot")],
+    ids=["released", "snapshot"],
+)
+def test_reaper_runs_and_books_for_either_kind_what_it_did_before_it_told_them_apart(
+    monkeypatch: pytest.MonkeyPatch, tags: dict[str, str], started: bool, charge: int, outcome: str,
 ) -> None:
-    """Telling the monitor's hold adds no read and no write."""
+    """Telling the monitor's hold adds no read and no write, and moves no money.
+    reaper_one_hold_statements.json is every statement of a pass over one
+    started hold, recorded on main before the reaper told the kinds apart; a
+    hold with nothing booked runs the same less the generation's insert."""
+    db, authorization = _seed(tags=tags)
+    _seed_reaper_counters(db)
+    if started:
+        assert _heartbeat(db).accepted
+    statements: list[Any] = []
+    for owner, call in (
+        (_FakeSnapshot, "snapshot.execute_sql"),
+        (_FakeTransaction, "transaction.execute_sql"),
+        (_FakeTransaction, "transaction.execute_update"),
+        (_FakeTransaction, "transaction.batch_update"),
+    ):
+        name = call.split(".")[1]
 
-    def reap(tags: dict[str, str]) -> Any:
-        db, _authorization = _seed(tags=tags)
-        _seed_reaper_counters(db)
-        statements: list[Any] = []
-        with monkeypatch.context() as patch:
-            for name in ("execute_sql", "execute_update", "batch_update"):
-                real = getattr(_FakeTransaction, name)
+        def record(
+            self: Any, sql: Any, *args: Any,
+            _call: str = call, _real: Any = getattr(owner, name), **kwargs: Any,
+        ) -> Any:
+            # The fake runs execute_sql's THEN RETURN by its own execute_update.
+            if _call != "transaction.execute_update" or "THEN RETURN" not in sql:
+                statements.append([_call, sql if isinstance(sql, str) else [entry[0] for entry in sql]])
+            return _real(self, sql, *args, **kwargs)
 
-                def record(self: Any, sql: Any, *args: Any, _real: Any = real, **kwargs: Any) -> Any:
-                    statements.append(sql if isinstance(sql, str) else [entry[0] for entry in sql])
-                    return _real(self, sql, *args, **kwargs)
+        monkeypatch.setattr(owner, name, record)
+    transactions = len(db.transaction_tags)
+    reap_now = NOW + timedelta(seconds=301)
 
-                patch.setattr(_FakeTransaction, name, record)
-            result = reap_expired_reservations_result(
-                db, _ParamTypes, now=NOW + timedelta(seconds=31)
-            )
-        assert statements
-        return statements, db.reservations, db.typed, replace(result, synthetic_refunded=0)
+    result = reap_expired_reservations_result(
+        db, _ParamTypes, now=reap_now, snapshot_booking_enabled=True
+    )
 
-    assert reap(MONITOR_TAGS) == reap({"purpose": "checkout"})
+    assert statements == [
+        entry for entry in _json("reaper_one_hold_statements.json")
+        if started or not entry[1].startswith("INSERT INTO tr_generation ")
+    ]
+    assert db.transaction_tags[transactions:] == ["tr_reap_snapshot_finalize"]
+    assert (result.count, result.released_hold_micro, result.errors) == (1, 300, 0)
+    reservation = db.reservations["reservation"]
+    assert {name: reservation[name] for name in (
+        "settled", "settled_usage_type", "actual_micro", "terminal_at",
+        "credit_reserved_micro", "key_reserved_micro",
+    )} == {
+        "settled": True, "settled_usage_type": "Credits", "actual_micro": charge, "terminal_at": reap_now,
+        "credit_reserved_micro": 300, "key_reserved_micro": 300,
+    }
+    credit = db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]
+    assert (credit["total_credits"], credit["total_usage"], credit["reserved"]) == (1_000, charge, 0)
+    key = db.typed[KEY_LIMIT_TABLE][("key", 0)]
+    assert [key[name] for name in ("usage", "day_usage", "week_usage", "month_usage")] == [charge] * 4
+    assert (key["byok_usage"], key["reserved"]) == (0, 0)
+    stored = db.gateway_authorizations[authorization.id]
+    assert (stored["settled"], stored["finalization_outcome"], stored["finalized_cost_microdollars"]) == (
+        True, outcome, charge)
+    assert stored["terminal_at"] == reap_now
+    booked = [json.loads(record["payload"]) for record in db.generation_records.values()]
+    assert [(g["total_cost_microdollars"], g["settled_from"], g["synthetic"]) for g in booked] == (
+        [(charge, "heartbeat", False)] if started else [])
+    assert (db.settle_outbox, db.analytics_outbox, db.operational_analytics_outbox) == ({}, [], [])
+
+
+def test_the_drain_counts_each_hold_once_through_a_retry_and_a_row_that_fails_part_way(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """One pass over both kinds. A transaction aborted at its commit runs again
+    and its hold is counted once; a row that fails with writes pending is
+    rolled back and counted only by the later pass that releases it."""
+    store, db = make_fake_store()
+    configure_store(store)
+    for suffix, tags in (
+        ("-monitor-failed", MONITOR_TAGS),
+        ("-customer-failed", {}),
+        ("-monitor-retried", MONITOR_TAGS),
+        ("-customer-retried", {}),
+        ("-customer", {}),
+    ):
+        _seed(database=db, suffix=suffix, tags=tags)
+    _seed_reaper_counters(db, hold=1_500)
+    real_commit, real_retention = FakeSpannerDatabase._try_commit, authorize_mod.complete_gateway_authorization_retention
+    aborted: list[str] = []
+    failed: list[str] = []
+
+    def abort_once(self: Any, transaction: Any) -> bool:
+        for write in transaction.pending_writes:
+            if write[0] == "update_reservation" and write[1].endswith("-retried") and write[1] not in aborted:
+                aborted.append(write[1])
+                return False
+        return real_commit(self, transaction)
+
+    def fail_part_way(transaction: Any, param_types: Any, authorization_id: str, **kwargs: Any) -> int:
+        if authorization_id.endswith("-failed"):
+            # The claim and the finalization are already pending.
+            assert transaction.pending_writes
+            failed.append(authorization_id)
+            raise RuntimeError("the row fails part way")
+        return real_retention(transaction, param_types, authorization_id, **kwargs)
+
+    def drained() -> tuple[int, list[str]]:
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger=settle_outbox_drain.__name__):
+            reaped = settle_outbox_drain.drain_settle_outbox(10)["reaped"]
+        return reaped, [line for line in caplog.messages if line.startswith("metric=gateway_hold_released")]
+
+    customers = "metric=gateway_hold_released_expired_total value=1"
+    monitors = "metric=gateway_hold_released_expired_synthetic_total value=1"
+    monkeypatch.setattr(FakeSpannerDatabase, "_try_commit", abort_once)
+    with monkeypatch.context() as patch:
+        patch.setattr(authorize_mod, "complete_gateway_authorization_retention", fail_part_way)
+        assert drained() == (3, [customers, customers, monitors])
+    assert sorted(aborted) == ["reservation-customer-retried", "reservation-monitor-retried"]
+    assert sorted(failed) == ["gwa-stage-d-fixture-customer-failed", "gwa-stage-d-fixture-monitor-failed"]
+    assert [rid for rid, row in db.reservations.items() if not row["settled"]] == [
+        "reservation-monitor-failed", "reservation-customer-failed"]
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 600
+
+    assert drained() == (2, [customers, monitors])
+    assert drained() == (0, [])
+    assert db.typed[CREDIT_BALANCE_TABLE][("workspace", 0)]["reserved"] == 0
 
 
 @pytest.mark.parametrize(
