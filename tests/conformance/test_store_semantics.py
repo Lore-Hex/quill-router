@@ -3019,12 +3019,17 @@ def test_record_prepaid_generation_moves_no_money_and_touches_no_key_counters(
     movements_before = store.list_credit_movements(workspace_id)
     key_snapshots_before = store.list_api_keys_with_usage(workspace_id)
     key_before = store.get_key_by_hash(api_key.hash)
+    earnings_before = store.earnings_summary(user_id)
 
+    # A model no other test names, so the benchmark read below can only
+    # see what these calls wrote.
+    model = f"pool-conformance/{unique}"
     generation = _prepaid_generation(
         f"gen-prepaid-nomoney-{unique}",
         workspace_id,
         api_key.hash,
         cost=25_000,
+        model=model,
     )
     assert store.record_prepaid_generation(generation) is True
     assert store.record_prepaid_generation(generation) is False
@@ -3033,6 +3038,8 @@ def test_record_prepaid_generation_moves_no_money_and_touches_no_key_counters(
     assert store.list_credit_movements(workspace_id) == movements_before == []
     assert store.list_api_keys_with_usage(workspace_id) == key_snapshots_before
     assert store.get_key_by_hash(api_key.hash) == key_before
+    assert store.provider_benchmark_samples(provider="pool", model=model, limit=10) == []
+    assert store.earnings_summary(user_id) == earnings_before
 
 
 def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
@@ -3107,12 +3114,22 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
         )
     assert store.get_generation(refused_id) is None
 
-    # The index separator in either id, then text no store can hold, precede the numbers.
-    for separator_ids in ((f"{refused_id}#x", workspace_id), (refused_id, f"{workspace_id}#x")):
-        with pytest.raises(ValueError, match="^prepaid_generation_id_has_separator$"):
+    # A character an id may not hold, in either id, then text no store can
+    # hold, precede the numbers.
+    accented = "caf" + chr(0xE9)
+    for refused_ids in (
+        (f"{refused_id}#x", workspace_id),
+        (refused_id, f"{workspace_id}#x"),
+        (f"{refused_id} x", workspace_id),
+        (f"{refused_id}-{accented}", workspace_id),
+        (refused_id, f"{workspace_id}/x"),
+    ):
+        with pytest.raises(
+            ValueError, match="^prepaid_generation_id_characters_not_allowed$"
+        ):
             store.record_prepaid_generation(
                 _prepaid_generation(
-                    *separator_ids, key_hash, cost=-1, created_at="not-a-timestamp",
+                    *refused_ids, key_hash, cost=-1, created_at="not-a-timestamp",
                 )
             )
     for unstorable_text in ("a" + chr(0) + "b", "a" + chr(0xD800) + "b"):
@@ -3124,6 +3141,7 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
             store.record_prepaid_generation(unstorable)
     assert store.get_generation(refused_id) is None
     assert store.get_generation(f"{refused_id}#x") is None
+    assert store.get_generation(f"{refused_id} x") is None
 
     # 3. Cost: a whole number of at least zero (not a bool), before usage_type, markup, and created_at.
     for bad_cost in (-1, True, False):
@@ -3197,11 +3215,13 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
             )
     assert store.get_generation(refused_id) is None
 
-    # 6. The time must be written the way iso_now() writes it.
-    with pytest.raises(ValueError, match="^prepaid_generation_created_at_invalid$"):
-        store.record_prepaid_generation(
-            _prepaid_generation(refused_id, workspace_id, key_hash, created_at="not-a-timestamp")
-        )
+    # 6. The time must be written the way iso_now() writes it, in a year
+    # the analytics store holds.
+    for bad_time in ("not-a-timestamp", "1899-12-31T23:59:59Z", "2300-01-01T00:00:00Z"):
+        with pytest.raises(ValueError, match="^prepaid_generation_created_at_invalid$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(refused_id, workspace_id, key_hash, created_at=bad_time)
+            )
     assert store.get_generation(refused_id) is None
 
     # A previously refused id left no trace and can be recorded cleanly afterward.
@@ -3225,7 +3245,7 @@ def test_record_prepaid_generation_concurrent_first_calls_record_once(
 ) -> None:
     generation_id = f"gen-prepaid-race-{unique}"
     barrier = threading.Barrier(2)
-    outcomes: list[bool] = []
+    outcomes: list[tuple[int, bool]] = []
     errors: list[BaseException] = []
     lock = threading.Lock()
 
@@ -3235,7 +3255,7 @@ def test_record_prepaid_generation_concurrent_first_calls_record_once(
             barrier.wait(timeout=60)
             recorded = store.record_prepaid_generation(gen)
             with lock:
-                outcomes.append(recorded)
+                outcomes.append((cost, recorded))
         except BaseException as exc:  # pragma: no cover - surfaced by assertion below
             with lock:
                 errors.append(exc)
@@ -3251,10 +3271,12 @@ def test_record_prepaid_generation_concurrent_first_calls_record_once(
         assert not thread.is_alive()
 
     assert errors == []
-    assert sorted(outcomes) == [False, True]
+    assert sorted(recorded for _cost, recorded in outcomes) == [False, True]
+    # the stored record is the one the call that answered True carried
+    [winning_cost] = [cost for cost, recorded in outcomes if recorded]
     loaded = store.get_generation(generation_id)
     assert loaded is not None
-    assert loaded.total_cost_microdollars in (10_000, 20_000)
+    assert loaded.total_cost_microdollars == winning_cost
 
 
 def test_record_prepaid_generation_appears_in_activity_and_usage_series(

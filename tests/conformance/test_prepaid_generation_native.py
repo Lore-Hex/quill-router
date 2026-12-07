@@ -56,7 +56,11 @@ def _generation(suffix: str, **changes: Any) -> Generation:
 
 
 def _left_behind(database: Any, generation: Generation) -> dict[str, Any]:
-    """Every row a call for this generation can have written, read by key."""
+    """Every row a call for this generation can have written.
+
+    The record and the two legacy entities are read by primary key; the
+    Activity outbox rows are found by their event kind and event id.
+    """
     from google.cloud.spanner_v1 import KeySet
     from google.cloud.spanner_v1 import param_types as pt
 
@@ -145,11 +149,10 @@ def test_concurrent_first_prepaid_calls_record_once_natively(
         def call(cost: int) -> None:
             try:
                 barrier.wait(timeout=60)
-                answers.append(
-                    store.record_prepaid_generation(_generation(suffix, total_cost_microdollars=cost))
-                )
+                raced = _generation(suffix, total_cost_microdollars=cost)
+                answers.append((cost, store.record_prepaid_generation(raced)))
             except BaseException as exc:  # reported by the assertion below
-                answers.append(exc)
+                answers.append((cost, exc))
 
         threads = [threading.Thread(target=call, args=(cost,)) for cost in (4321, 8765)]
         for thread in threads:
@@ -158,8 +161,11 @@ def test_concurrent_first_prepaid_calls_record_once_natively(
             thread.join(timeout=120)
         assert all(not thread.is_alive() for thread in threads)
         loaded = store.get_generation(f"gen-prepaid-{suffix}")
-    assert sorted(answers, key=repr) == [False, True], answers
+    assert sorted((answer for _cost, answer in answers), key=repr) == [False, True], answers
     assert loaded is not None
+    # the stored record is the one the call that answered True carried
+    [winning_cost] = [cost for cost, answer in answers if answer is True]
+    assert loaded.total_cost_microdollars == winning_cost
 
     left = _left_behind(database, loaded)
     assert len(left["outbox"]) == 1

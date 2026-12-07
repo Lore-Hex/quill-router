@@ -6,6 +6,8 @@ what every backend stores is in tests/conformance.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
@@ -179,6 +181,58 @@ def test_pool_label_shapes_for_hidden_and_revealed_sellers() -> None:
     assert sum(int(bucket["byok_micro"]) for bucket in series["buckets"]) == 0
 
 
+@pytest.mark.parametrize(
+    ("revealed", "shown"), [(None, "Pool"), ("Acme AI", "Acme AI via Pool")],
+)
+def test_the_analytics_row_of_a_pool_fill_keeps_the_label(
+    revealed: str | None, shown: str
+) -> None:
+    # The Spanner and PostgreSQL stores serve Activity from the analytics
+    # store: the Activity payload goes through the ingest into a row, and
+    # the reader makes a generation of that row again.
+    import datetime as dt
+
+    from clickhouse.ingest_operational_outbox import (
+        OperationalOutboxRow,
+        normalise_operational_event,
+    )
+    from trusted_router.operational_analytics import _generation as generation_from_row
+    from trusted_router.storage_operational_analytics import activity_payload
+
+    fill = _valid_pool_generation(provider_name=pool_provider_name(revealed))
+    [event] = normalise_operational_event(
+        OperationalOutboxRow(
+            shard=0,
+            commit_ts=dt.datetime.now(dt.UTC),
+            event_kind="activity",
+            event_id=fill.id,
+            payload=json.dumps(activity_payload(fill)),
+        )
+    )
+    assert event.row["generation_id"] == fill.id
+    assert (event.row["provider"], event.row["provider_name"]) == ("pool", shown)
+    assert event.row["model"] == fill.model
+
+    restored = generation_from_row(event.row, tenant_id=event.row["tenant_id"])
+    assert (restored.id, restored.provider, restored.provider_name) == (fill.id, "pool", shown)
+    assert (restored.model, restored.requested_model) == (fill.model, fill.requested_model)
+    assert restored.total_cost_microdollars == fill.total_cost_microdollars
+    assert restored.usage_type == UsageType.CREDITS
+    assert restored.created_at == fill.created_at
+    assert restored.to_openrouter_generation()["provider_name"] == shown
+
+
+@pytest.fixture
+def clean_usage_cache() -> Iterator[None]:
+    """The console's usage cache, empty before the test and after it."""
+    from trusted_router.routes.console.activity import _USAGE_CACHE
+
+    _USAGE_CACHE.clear()
+    yield
+    _USAGE_CACHE.clear()
+
+
+@pytest.mark.usefixtures("clean_usage_cache")
 def test_console_activity_page_and_generation_endpoint_show_pool_fills() -> None:
     import datetime as dt
 
@@ -186,11 +240,9 @@ def test_console_activity_page_and_generation_endpoint_show_pool_fills() -> None
 
     from trusted_router.config import Settings
     from trusted_router.main import create_app
-    from trusted_router.routes.console.activity import _USAGE_CACHE
     from trusted_router.scopes import SCOPE_INFERENCE
     from trusted_router.storage import STORE
 
-    _USAGE_CACHE.clear()
     app = create_app(Settings(environment="test"), init_observability=False)
     client = TestClient(app, raise_server_exceptions=False)
 

@@ -1135,13 +1135,17 @@ class Store(Protocol):
         same on every backend; ``prepaid_usage.validate_prepaid_generation``
         lists the rules and their order. In short: ``id`` (at most 128
         characters), ``workspace_id`` (64) and ``key_hash`` (128) must be
-        text, and neither id may hold ``#``; no text anywhere in the record
-        may hold a NUL character or a surrogate code point; the cost, the
-        token counts and the durations must be whole numbers from zero to
-        2**63 - 1; the speed must be a finite number of at least zero, and
-        not so small that the generation time readers derive from it leaves
-        that range; ``usage_type`` must be Credits; no markup;
-        ``created_at`` must be a UTC time in the form ``iso_now()`` writes.
+        text, and the two ids may hold only ASCII letters and digits and
+        ``. _ : -``; no text anywhere in the record may hold a NUL character
+        or a surrogate code point; the cost and the token counts must be
+        whole numbers from zero to 2**63 - 1, and so must each duration
+        that is known (``None`` says it is not); the speed must be a finite
+        number of at least zero, and not so small that the generation time
+        readers derive from it leaves that range; ``usage_type`` must be
+        Credits; no markup; ``created_at`` must be a UTC time written
+        ``YYYY-MM-DDTHH:MM:SSZ`` or with milliseconds,
+        ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (the two forms ``iso_now()`` and the
+        gateway write), in a year from 1900 to 2299.
         The rules run on every call, so a replay that breaks one is refused
         too, whether or not its id is recorded. A refused generation leaves
         nothing behind and does not use up its id.
@@ -1152,8 +1156,11 @@ class Store(Protocol):
         no writer configured the generation is still recorded, ``True`` is
         still returned and nothing is queued. The direct sink does not ride
         the transaction, by design: there a call that loses a race, or whose
-        transaction is retried, may publish its row again, and the analytics
-        table collapses rows that share an id and a ``created_at``.
+        transaction is retried, may publish its own row as well. The
+        analytics table collapses rows that share a workspace, a
+        ``created_at`` and an id, so concurrent calls for one id should
+        carry the same content: with the direct sink Activity can otherwise
+        show the content of a call that answered ``False``.
 
         How long ``False`` is answered: for as long as the backend holds the
         record. Spanner with generation records deletes the row 30 days after

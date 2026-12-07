@@ -10,12 +10,15 @@ import pytest
 
 from tests.fakes.spanner import FakeAlreadyExists, _FakeTransaction, make_fake_store
 from tests.fakes.spanner_order import record_statements
+from trusted_router.operational_analytics import _generation as _generation_from_row
+from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
 from trusted_router.prepaid_usage import POOL_PROVIDER, pool_provider_name
 from trusted_router.storage import CreditAccount, create_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
 from trusted_router.storage_gcp_codec import generation_workspace_id
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import Generation
+from trusted_router.storage_operational_analytics import activity_payload
 from trusted_router.types import UsageType
 
 
@@ -346,6 +349,8 @@ def test_spanner_prepaid_generation_records_once_with_pool_outbox_and_no_billing
     assert payload["model"] == "anthropic/claude-haiku-4.5"
     assert payload["requested_model"] == "nyte/fast"
     assert payload["total_cost_microdollars"] == 24_000
+    # the whole row is the Activity payload of the generation first given
+    assert payload == activity_payload(gen)
     assert database.analytics_outbox == []
 
 
@@ -413,7 +418,7 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
         generation_records_enabled=generation_records_enabled,
     )
     generation_id = f"gen-spanner-race-{int(generation_records_enabled)}"
-    results: list[bool] = []
+    results: list[tuple[int, bool]] = []
     errors: list[BaseException] = []
     lock = threading.Lock()
 
@@ -423,7 +428,7 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
                 _prepaid_pool_generation(generation_id, cost=cost)
             )
             with lock:
-                results.append(recorded)
+                results.append((cost, recorded))
         except BaseException as exc:  # pragma: no cover - surfaced by assertion below
             with lock:
                 errors.append(exc)
@@ -439,9 +444,17 @@ def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
         assert not thread.is_alive()
 
     assert errors == []
-    assert sorted(results) == [False, True]
+    assert sorted(recorded for _cost, recorded in results) == [False, True]
     assert database.aborts >= 1
+    # The stored record and the one queued Activity row are those of the
+    # call that answered True, not of the one that lost.
+    [winning_cost] = [cost for cost, recorded in results if recorded]
+    loaded = store.get_generation(generation_id)
+    assert loaded is not None
+    assert loaded.total_cost_microdollars == winning_cost
     assert len(database.operational_analytics_outbox) == 1
+    queued = json.loads(str(database.operational_analytics_outbox[0]["payload"]))
+    assert queued["total_cost_microdollars"] == winning_cost
     if generation_records_enabled:
         assert list(database.generation_records) == [generation_id]
     else:
@@ -490,6 +503,59 @@ def test_spanner_prepaid_generation_legacy_entities_writes_both_and_one_outbox_r
     payload = json.loads(str(database.operational_analytics_outbox[0]["payload"]))
     assert payload["provider"] == "pool"
     assert payload["provider_name"] == "Pool"
+    assert payload == activity_payload(gen)
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_with_the_direct_sink_publishes_one_pool_row(
+    generation_records_enabled: bool,
+) -> None:
+    posted: list[tuple[str, bytes]] = []
+    sink = DirectOperationalAnalyticsSink(
+        url="http://clickhouse.internal:8123",
+        database="tr",
+        user="tr",
+        password="pw",  # noqa: S106
+        post=lambda url, body, _headers: posted.append((url, body)),
+        start_thread=False,
+    )
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=False,
+        generation_records_enabled=generation_records_enabled,
+    )
+    # where SpannerStore puts the sink when the sink setting is "direct"
+    store.generation_store._operational_analytics_outbox = sink
+    gen = _prepaid_pool_generation(f"gen-spanner-direct-{int(generation_records_enabled)}")
+
+    assert store.record_prepaid_generation(gen) is True
+    assert sink.stats.published == 1
+    assert sink.stats.quarantined == 0
+    assert sink.flush() == 1
+    [(url, body)] = posted
+    assert "INSERT%20INTO%20tr.activity_generations%20" in url
+    [row] = [json.loads(line) for line in body.decode().splitlines()]
+    assert row["generation_id"] == gen.id
+    assert (row["provider"], row["provider_name"]) == ("pool", "Pool")
+    assert row["model"] == "anthropic/claude-haiku-4.5"
+    assert row["total_cost_microdollars"] == 24_000
+    # and what the Activity reader restores from that row is still the Pool fill
+    restored = _generation_from_row(row, tenant_id=row["tenant_id"])
+    assert (restored.id, restored.provider, restored.provider_name) == (gen.id, "pool", "Pool")
+    assert (restored.model, restored.requested_model) == (gen.model, gen.requested_model)
+    assert restored.total_cost_microdollars == 24_000
+    assert restored.usage_type == UsageType.CREDITS
+    assert restored.created_at == gen.created_at
+    # the record itself is in Spanner, and nothing went to the durable outbox
+    assert store.get_generation(gen.id) is not None
+    assert database.operational_analytics_outbox == []
+
+    # A replay finds the record before anything is published.
+    different = _prepaid_pool_generation(gen.id, cost=99_000, provider_name="Acme AI")
+    assert store.record_prepaid_generation(different) is False
+    assert store.record_prepaid_generation(gen) is False
+    assert sink.stats.published == 1
+    assert sink.flush() == 0
+    assert posted == [(url, body)]
 
 
 def test_spanner_prepaid_generation_legacy_outbox_failure_rolls_back_entities(
