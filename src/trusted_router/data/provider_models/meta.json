@@ -2,9 +2,9 @@
   "_about": "Direct Meta Model API Standard-tier chat models. Contributor variants are excluded. No-training is not a ZDR or confidential-compute guarantee.",
   "provider": "meta",
   "source": "https://api.meta.ai/v1/models",
-  "generated_at": "2026-12-07T01:33:09Z",
+  "generated_at": "2026-12-07T04:05:42Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 3,
+  "model_count": 5,
   "models": [
     {
       "id": "meta/muse-spark-1.1",
@@ -70,6 +70,66 @@
       "input_token_price_per_m": 1250000,
       "output_token_price_per_m": 4250000,
       "cached_input_token_price_per_m": 150000
+    },
+    {
+      "display_name": "muse-ember-1.0",
+      "title": "muse-ember-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-ember",
+      "upstream_id": "muse-ember-1.0",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 100000,
+      "output_token_price_per_m": 500000,
+      "cached_input_token_price_per_m": 4000,
+      "price_tiers": [
+        {
+          "max_prompt_tokens": 200000,
+          "input_token_price_per_m": 100000,
+          "output_token_price_per_m": 500000,
+          "cached_input_token_price_per_m": 4000
+        },
+        {
+          "max_prompt_tokens": null,
+          "input_token_price_per_m": 300000,
+          "output_token_price_per_m": 1500000,
+          "cached_input_token_price_per_m": 12000
+        }
+      ]
+    },
+    {
+      "display_name": "muse-wonder-1.0",
+      "title": "muse-wonder-1.0",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "meta/muse-wonder",
+      "upstream_id": "muse-wonder-1.0",
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 4000000,
+      "output_token_price_per_m": 20000000,
+      "cached_input_token_price_per_m": 200000
     }
   ],
   "pricing_source": "https://dev.meta.ai/docs/pricing-rate-limits"
