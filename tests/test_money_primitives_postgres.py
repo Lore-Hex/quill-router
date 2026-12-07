@@ -105,6 +105,108 @@ def test_postgres_guarded_debit_runs_real_conditional_sql_once() -> None:
     assert conn.balance(workspace_id) == (40, 0, 0)
 
 
+def test_postgres_guarded_debit_remembered_refusal_marker_body_and_replay() -> None:
+    """F5g: Postgres writes outcome/workspace_id/created_at on the stripe_event marker."""
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    workspace_id = "ws-pg-refuse-body"
+    event_id = "auction_hold:pg-refuse-body"
+    _seed_workspace(store, conn, workspace_id)
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        100,
+        "evt-pg-refuse-fund",
+        provenance=CreditProvenance.system_grant(),
+    )
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "refused"
+    )
+
+    marker = store._read_entity_tx(conn, "stripe_event", event_id, dict)
+    assert marker is not None
+    assert marker["outcome"] == "refused"
+    assert marker["workspace_id"] == workspace_id
+    assert marker["created_at"]
+    assert set(marker) == {"created_at", "workspace_id", "outcome"}
+    assert conn.balance(workspace_id) == (100, 0, 0)
+    assert store.list_credit_movements(workspace_id) == []
+
+    # After a top-up, replays with either flag value still return "refused".
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        500,
+        "evt-pg-refuse-topup",
+        provenance=CreditProvenance.system_grant(),
+    )
+    for remember in (True, False):
+        assert (
+            store.debit_workspace_guarded(
+                workspace_id,
+                101,
+                event_id,
+                kind="auction_hold",
+                remember_refusal=remember,
+            )
+            == "refused"
+        )
+    assert conn.balance(workspace_id) == (600, 0, 0)
+    assert store.list_credit_movements(workspace_id) == []
+
+
+def test_postgres_guarded_debit_refusal_write_failure_rolls_back_initial_marker() -> None:
+    """F5g: failing when upgrading the marker to a refusal rolls back the whole txn."""
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    workspace_id = "ws-pg-refuse-rollback"
+    event_id = "auction_hold:pg-refuse-rollback"
+    _seed_workspace(store, conn, workspace_id)
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        100,
+        "evt-pg-refuse-rollback-fund",
+        provenance=CreditProvenance.system_grant(),
+    )
+
+    # debit_workspace_guarded first inserts the marker via ON CONFLICT DO NOTHING,
+    # runs the conditional UPDATE, and then overwrites the marker with outcome="refused"
+    # via _write_entity_tx (ON CONFLICT (kind, id) DO UPDATE). Fail on that second write.
+    conn.fail_on = "ON CONFLICT (kind, id) DO UPDATE"
+    with pytest.raises(RuntimeError, match="connection reset"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            101,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+    conn.fail_on = None
+
+    assert not conn.has_entity("stripe_event", event_id)
+    assert conn.balance(workspace_id) == (100, 0, 0)
+    assert store.list_credit_movements(workspace_id) == []
+
+    # The id is still fresh after rollback and can now succeed for an affordable debit.
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            60,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+    assert conn.balance(workspace_id) == (40, 0, 0)
+
+
 def test_postgres_earnings_transfer_moves_money_atomically() -> None:
     conn = sqlite_postgres_conn()
     store = postgres_store_on(conn)

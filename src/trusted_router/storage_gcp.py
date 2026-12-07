@@ -28,7 +28,11 @@ from trusted_router.custom_model_markup_billing import (
 )
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    check_auto_refill_settings,
+    require_kind_prefixed_event_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_DIRECT,
     BACKEND_SPANNER,
@@ -3898,15 +3902,43 @@ class SpannerStore(OperationalAnalyticsReads):
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if remember_refusal:
+            require_kind_prefixed_event_id(event_id, kind)
 
-        def txn(transaction: Any) -> tuple[str, int]:
-            if self._read_entity_tx(transaction, "stripe_event", event_id, dict) is not None:
-                return "duplicate", 1
+        class _GuardedDebitInvariantError(RuntimeError):
+            """Rollback if shard zero still rejects after an in-transaction rebalance."""
+
+        def attempt(transaction: Any, *, final: bool) -> tuple[str, int]:
+            marker = self._read_entity_tx(transaction, "stripe_event", event_id, dict)
+            if marker is not None:
+                # A remembered refusal answers "refused" for ever; any other
+                # marker means the id was already used by a completed operation.
+                refused = marker.get("outcome") == "refused"
+                return ("refused" if refused else "duplicate"), 1
             account = self._read_entity_tx(transaction, "credit", workspace_id, CreditAccount)
             shard_count = 1 if account is None else credit_shard_count(account)
             now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+
+            def record_refusal() -> tuple[str, int]:
+                insert_entity_dml_at(
+                    transaction,
+                    self._param_types,
+                    "stripe_event",
+                    event_id,
+                    _json_body(
+                        {
+                            "created_at": _iso_timestamp(now),
+                            "workspace_id": workspace_id,
+                            "outcome": "refused",
+                        }
+                    ),
+                    now,
+                )
+                return "refused", shard_count
+
             if not debit_workspace_credit(
                 transaction,
                 self._param_types,
@@ -3914,7 +3946,54 @@ class SpannerStore(OperationalAnalyticsReads):
                 amount,
                 now=now,
             ):
-                return "insufficient", shard_count
+                # Shard zero is short. Without remember_refusal, keep the old
+                # behaviour (never record anything). With remember_refusal on a
+                # single-shard or absent account, shard zero is the whole
+                # balance so the first attempt can record the refusal. On a
+                # multi-shard account the first attempt lets the caller move
+                # headroom in a separate transaction; if shard zero is STILL
+                # short in the final attempt, read and rebalance every shard
+                # inside this same transaction before deciding.
+                if remember_refusal and final and shard_count > 1:
+                    from trusted_router import (
+                        storage_gcp_credit_rebalance as rebalance_mod,
+                    )
+
+                    rebalance = rebalance_mod.rebalance_credit_tx(
+                        transaction,
+                        self._param_types,
+                        workspace_id=workspace_id,
+                        shard_count=shard_count,
+                        target_shard=0,
+                        estimate=amount,
+                    )
+                    outcome = rebalance["outcome"]
+                    if outcome == rebalance_mod.RebalanceOutcome.INSUFFICIENT:
+                        return record_refusal()
+                    if outcome == rebalance_mod.RebalanceOutcome.INCOMPLETE:
+                        return "insufficient", shard_count
+                    if outcome in (
+                        rebalance_mod.RebalanceOutcome.MOVED,
+                        rebalance_mod.RebalanceOutcome.NOT_NEEDED,
+                    ):
+                        if not debit_workspace_credit(
+                            transaction,
+                            self._param_types,
+                            workspace_id,
+                            amount,
+                            now=now,
+                        ):
+                            raise _GuardedDebitInvariantError(
+                                "shard zero rejected debit after in-transaction rebalance"
+                            )
+                    else:  # pragma: no cover - closed outcome set
+                        raise _GuardedDebitInvariantError(
+                            f"unexpected rebalance outcome: {outcome!r}"
+                        )
+                elif remember_refusal and (final or shard_count <= 1):
+                    return record_refusal()
+                else:
+                    return "insufficient", shard_count
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,
@@ -3935,6 +4014,12 @@ class SpannerStore(OperationalAnalyticsReads):
             )
             return "accepted", shard_count
 
+        def txn(transaction: Any) -> tuple[str, int]:
+            return attempt(transaction, final=False)
+
+        def txn_last(transaction: Any) -> tuple[str, int]:
+            return attempt(transaction, final=True)
+
         status, shard_count = self._run_in_transaction(txn)
         if status == "insufficient" and shard_count > 1:
             from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
@@ -3947,7 +4032,7 @@ class SpannerStore(OperationalAnalyticsReads):
                 target_shard=0,
                 estimate=amount,
             )
-            status, _ = self._run_in_transaction(txn)
+            status, _ = self._run_in_transaction(txn_last)
         return status
 
     def credit_user_earnings(

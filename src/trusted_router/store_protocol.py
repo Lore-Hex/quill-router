@@ -873,7 +873,65 @@ class Store(Protocol):
         kind: str,
         custom_model_id: str | None = ...,
         authorization_id: str | None = ...,
-    ) -> str: ...
+        remember_refusal: bool = ...,
+    ) -> str:
+        """Conditionally debit a workspace once per ``event_id``.
+
+        Returns one of four strings:
+
+        - ``"accepted"``: debited now, with one credit movement recorded.
+        - ``"duplicate"``: ``event_id`` was already used by an accepted debit
+          or by another operation in the shared once-only namespace; nothing
+          moves. Do not read ``"duplicate"`` as "my debit happened" unless the
+          caller owns the id's namespace.
+        - ``"insufficient"``: nothing moved and nothing was recorded, so the
+          same ``event_id`` may be retried later. Returned on a short balance
+          when ``remember_refusal=False``, and in one case when
+          ``remember_refusal=True``: when the backend could not read the
+          workspace's whole balance (ask again later).
+        - ``"refused"``: with ``remember_refusal=True``, the workspace's whole
+          available balance (credits minus usage minus reserved; no credit
+          account counts as short) was short and the refusal was recorded under
+          ``event_id`` in the same transaction as that balance read, with no
+          money moved and no credit movement written; or ``event_id`` was
+          previously remembered as refused.
+
+        Once refused, every later valid call with that ``event_id`` returns
+        ``"refused"`` and moves nothing regardless of balance,
+        ``remember_refusal``, amount, workspace, or kind. Once accepted, every
+        later valid call returns ``"duplicate"`` with either flag value.
+        Concurrent calls for one ``event_id`` resolve to one first outcome
+        (never an acceptance after a remembered refusal, never two debits). A
+        remembered refusal consumes ``event_id`` across the shared once-only
+        namespace (``credit_workspace_once``, ``credit_workspace_typed_direct``,
+        ``credit_user_earnings``, ``transfer_earnings_to_workspace``,
+        ``add_lifetime_topup``): each answers as for an already-used id and
+        moves nothing.
+
+        All callers should use a caller-owned prefix disjoint from payment
+        evidence ids (payment reconciliation treats any marker under a payment
+        evidence id as credited). With ``remember_refusal=True``, ``event_id``
+        must start with a non-empty ``kind + ":"`` followed by at least one
+        character; without the flag there is no prefix rule.
+
+        On a backend that spreads one balance over several shard rows, debits
+        target shard zero; if shard zero is short, idle headroom is moved to
+        shard zero in a separate transaction and the debit is tried once more.
+        With ``remember_refusal=True``, if shard zero is still short in that
+        last transaction, that transaction reads every shard: if the whole
+        balance covers the amount it moves the shortfall to shard zero and
+        debits in the same transaction (``"accepted"``); if the whole balance
+        is short it records the refusal (``"refused"``); if it cannot read
+        every shard row it records nothing and returns ``"insufficient"``.
+
+        Validation runs before ``event_id`` is looked at on every backend,
+        including for already-accepted and already-refused ids: a zero or
+        negative amount raises ``ValueError("amount_must_be_positive")`` first,
+        then with ``remember_refusal=True`` a non-matching prefix raises
+        ``ValueError("event_id_must_start_with_kind")``.
+        """
+        ...
+
     def credit_user_earnings(
         self,
         user_id: str,

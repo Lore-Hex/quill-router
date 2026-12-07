@@ -55,6 +55,19 @@ def check_auto_refill_settings(
         )
 
 
+def require_kind_prefixed_event_id(event_id: str, kind: str) -> None:
+    """Require ``event_id`` to start with ``<kind>:`` plus at least one character.
+
+    Remembered guarded-debit refusals live in the shared ``stripe_event``
+    marker namespace alongside payment evidence ids. Requiring a non-empty
+    movement-kind prefix keeps remembered refusals disjoint from payment
+    evidence ids.
+    """
+    prefix = f"{kind}:"
+    if not kind or not event_id.startswith(prefix) or len(event_id) == len(prefix):
+        raise ValueError("event_id_must_start_with_kind")
+
+
 def money_pair(name: str, microdollars: int) -> dict[str, object]:
     """Return both the float-dollar field and the integer-microdollars field
     for a money value, so response shapes don't have to repeat the conversion.
