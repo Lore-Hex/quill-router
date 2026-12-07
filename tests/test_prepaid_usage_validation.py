@@ -277,7 +277,7 @@ def test_app_categories_that_are_not_a_list_of_text_are_refused(value: Any) -> N
 
 
 @pytest.mark.parametrize(
-    "value", [{}, {"k": "v"}, {"": ""}, {"k": "v", "other": "w"}, collections.OrderedDict(k="v")],
+    "value", [{}, {"k": "v"}, {"": ""}, {"k": "v", "other": "w"}],
 )
 def test_a_dict_of_text_to_text_is_accepted_as_tags(value: Any) -> None:
     assert validate_prepaid_generation(_generation(tags=value)) is None
@@ -289,16 +289,39 @@ def test_a_dict_of_text_to_text_is_accepted_as_tags(value: Any) -> None:
         None, [("k", "v")], (("k", "v"),), "k=v", {"k": 1}, {1: "v"}, {"k": None}, {None: "v"},
         {"k": ["v"]}, {"k": {"n": "v"}}, {b"k": "v"}, {"k": b"v"}, {"k": "v", "last": 1},
         {"k": "v", 2: "last"}, collections.UserDict({"k": "v"}), MappingProxyType({"k": "v"}),
+        collections.OrderedDict(k="v"), collections.Counter({"k": "v"}),
+        collections.defaultdict(str, {"k": "v"}), collections.OrderedDict(),
     ],
     ids=[
         "none", "list-of-pairs", "tuple-of-pairs", "text", "value-a-number", "key-a-number",
         "value-none", "key-none", "value-a-list", "value-a-mapping", "key-bytes", "value-bytes",
         "last-value-a-number", "last-key-a-number", "a-mapping-that-is-not-a-dict",
-        "a-read-only-view",
+        "a-read-only-view", "an-ordered-dict", "a-counter", "a-default-dict",
+        "an-empty-ordered-dict",
     ],
 )
 def test_tags_that_are_not_a_dict_of_text_to_text_are_refused(value: Any) -> None:
     assert _refusal(tags=value) == NESTED
+
+
+class _ListSubclass(list):  # type: ignore[type-arg]
+    pass
+
+
+@pytest.mark.parametrize("value", [_ListSubclass(), _ListSubclass(["a"])])
+def test_a_subclass_of_list_is_refused_as_app_categories(value: Any) -> None:
+    assert _refusal(app_categories=value) == NESTED
+
+
+def test_a_dict_subclass_would_not_survive_the_writer_of_the_stores() -> None:
+    # Why a subclass is refused: the stores write a record through
+    # dataclasses.asdict, which rebuilds a subclass through its own
+    # constructor. A Counter comes back counting pairs, not holding tags.
+    counter = collections.Counter({"team": "demo"})
+    generation = _generation()
+    generation.tags = counter
+    assert dataclasses.asdict(generation)["tags"] != {"team": "demo"}
+    assert _refusal(tags=counter) == NESTED
 
 
 def test_text_hidden_in_a_mapping_that_is_not_a_dict_is_refused() -> None:
@@ -320,6 +343,8 @@ def test_cost_out_of_range_is_refused(value: Any) -> None:
 
 COUNT_FIELDS = ("tokens_prompt", "tokens_completion", "cached_input_tokens", "reasoning_tokens")
 DURATION_FIELDS = ("elapsed_milliseconds", "first_token_milliseconds", "ttfb_milliseconds")
+#: Whole numbers that travel only in the stored record; they may be unknown.
+RECORD_ONLY_FIELDS = ("operator_cost_microdollars", "video_duration_seconds")
 #: Client-telemetry numbers and the largest value their analytics column holds.
 CLIENT_LIMITS = {
     "client_timeout_ms": 2**32 - 1,
@@ -329,13 +354,13 @@ CLIENT_LIMITS = {
 }
 
 
-@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS)
+@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS)
 @pytest.mark.parametrize("value", [0, 1, INT64_MAX])
 def test_counts_and_durations_in_range_are_accepted(field: str, value: int) -> None:
     assert validate_prepaid_generation(_generation(**{field: value})) is None
 
 
-@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS)
+@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS)
 @pytest.mark.parametrize("value", [-1, INT64_MAX + 1, True, False, 1.0, "1"])
 def test_counts_and_durations_out_of_range_are_refused(field: str, value: Any) -> None:
     assert _refusal(**{field: value}) == COUNTS
@@ -346,9 +371,33 @@ def test_a_token_count_is_required(field: str) -> None:
     assert _refusal(**{field: None}) == COUNTS
 
 
-@pytest.mark.parametrize("field", DURATION_FIELDS + tuple(CLIENT_LIMITS))
+@pytest.mark.parametrize("field", DURATION_FIELDS + tuple(CLIENT_LIMITS) + RECORD_ONLY_FIELDS)
 def test_a_duration_or_client_number_may_be_unknown(field: str) -> None:
     assert validate_prepaid_generation(_generation(**{field: None})) is None
+
+
+def _fields_declared(kind: str) -> list[str]:
+    return [field.name for field in dataclasses.fields(Generation) if kind in str(field.type)]
+
+
+def test_the_number_fields_of_the_record_are_the_ones_the_rules_name() -> None:
+    # A new number field needs a rule before a prepaid record may carry it:
+    # this fails until the field is named here and, by the next test, bounded.
+    assert sorted(_fields_declared("int")) == sorted(
+        COUNT_FIELDS + DURATION_FIELDS + RECORD_ONLY_FIELDS + tuple(CLIENT_LIMITS) + (
+            "total_cost_microdollars", "app_markup_microdollars",
+            "custom_model_markup_microdollars", "rampart_byok_reference_microdollars",
+        )
+    )
+    assert _fields_declared("float") == ["speed_tokens_per_second"]
+
+
+@pytest.mark.parametrize("field", _fields_declared("int"))
+def test_every_whole_number_field_of_the_record_is_bounded(field: str) -> None:
+    # The stores write the record as JSON, whose writer refuses a number of
+    # several thousand digits that the in-memory store would keep.
+    for value in (INT64_MAX + 1, 10**5000, -(10**5000)):
+        assert _refusal(**{field: value}) in (COST, COUNTS, MARKUP)
 
 
 @pytest.mark.parametrize(("field", "limit"), sorted(CLIENT_LIMITS.items()))

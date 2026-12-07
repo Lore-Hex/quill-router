@@ -80,8 +80,13 @@ def _counts_fit(generation: Generation) -> bool:
     client-telemetry number may be unknown; the largest accepted value is
     2**63 - 1 for a duration (what every store and reader takes; its
     analytics column alone would hold more) and the range of its analytics
-    column for a client-telemetry number. The fields are read by name:
-    this module reads no attribute through a computed name.
+    column for a client-telemetry number. The operator's cost and the
+    video duration travel only in the stored record; they may be unknown
+    and are held to 2**63 - 1 as well, so that no whole number of the
+    record is left without a bound: the stores write the record as JSON,
+    whose writer refuses a number of several thousand digits that the
+    in-memory store would keep. The fields are read by name: this module
+    reads no attribute through a computed name.
     """
     return (
         _is_count(generation.tokens_prompt)
@@ -95,6 +100,8 @@ def _counts_fit(generation: Generation) -> bool:
         and _is_known_count(generation.client_attempt, _UINT8_MAX)
         and _is_known_count(generation.client_prev_elapsed_ms, _UINT32_MAX)
         and _is_known_count(generation.client_since_first_ms, _UINT32_MAX)
+        and _is_known_count(generation.operator_cost_microdollars, _INT64_MAX)
+        and _is_known_count(generation.video_duration_seconds, _INT64_MAX)
     )
 
 
@@ -124,13 +131,19 @@ def _derived_time_fits(tokens_completion: int, speed: float) -> bool:
 
 
 def _is_text_list(value: object) -> bool:
-    """A list whose items are all text."""
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+    """Exactly a ``list``, with items that are all text.
+
+    A subclass of ``list`` is refused, and of ``dict`` below: the stores
+    write a record through ``dataclasses.asdict``, which rebuilds a
+    subclass through its own constructor, and that need not keep the
+    contents (a ``collections.Counter`` comes back counting pairs).
+    """
+    return type(value) is list and all(isinstance(item, str) for item in value)
 
 
 def _is_text_mapping(value: object) -> bool:
-    """A ``dict`` whose keys and values are all text."""
-    return isinstance(value, dict) and all(
+    """Exactly a ``dict``, with keys and values that are all text."""
+    return type(value) is dict and all(
         isinstance(key, str) and isinstance(item, str) for key, item in value.items()
     )
 
@@ -191,7 +204,10 @@ def validate_prepaid_generation(generation: Generation) -> None:
         held to the one set; every id the stores make fits it.
     ``prepaid_generation_nested_values_not_allowed``
         ``tool_calls`` is not ``None``, ``app_categories`` is not a list of
-        text, or ``tags`` is not a ``dict`` of text to text. A usage record
+        text, or ``tags`` is not a ``dict`` of text to text (exactly a
+        ``list`` and a ``dict``: a subclass of either is refused, because
+        the stores' writer rebuilds it through its own constructor). A
+        usage record
         keeps no tool calls: they hold model output, Spanner's generation
         records drop them, and what they may nest is not something every
         store can take. The other two travel to typed analytics columns
@@ -210,7 +226,9 @@ def validate_prepaid_generation(generation: Generation) -> None:
         such a number; a duration (elapsed, first token, first byte) is
         neither ``None`` nor such a number; a client-telemetry number
         (timeout, attempt, previous elapsed, since first) is neither
-        ``None`` nor a whole number its analytics column holds; the speed is
+        ``None`` nor a whole number its analytics column holds; the
+        operator's cost or the video duration is neither ``None`` nor a
+        whole number from 0 to 2**63 - 1; the speed is
         not a finite number of at least zero (written as a whole number, at
         most 2**63 - 1; negative zero is refused); or the speed is above
         zero and so small that the
