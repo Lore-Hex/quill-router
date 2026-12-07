@@ -394,7 +394,7 @@ def test_novita_july_2026_retirements_and_replacements_are_routable() -> None:
             assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
 
 
-def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
+def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_53() -> None:
     deprecated = _PROVIDER_DEPRECATED_UPSTREAM_MODELS["friendli"]
     built = catalog_vehicles.registry_endpoints()
     friendli_endpoints = [
@@ -407,11 +407,11 @@ def test_friendli_july_2026_glm_5_deprecation_does_not_remove_glm_52() -> None:
 
     assert "z-ai/glm-5@friendli/prepaid" not in built
     assert "z-ai/glm-5@friendli/byok" not in built
-    # Provider-scoped deprecation: GLM 5.2 on Friendli and other GLM-5 routes
+    # Provider-scoped deprecation: GLM 5.3 on Friendli and other GLM-5 routes
     # remain available if their providers still serve them.
     for endpoint_id in (
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
     ):
         assert endpoint_id in built or _delisted(endpoint_id), endpoint_id
@@ -588,8 +588,8 @@ def test_novita_supplemental_prices_apply_manifest_scale(
         "anthropic/claude-fable-5@anthropic/prepaid",
         "z-ai/glm-5.3-flash@fireworks/prepaid",
         "z-ai/glm-5.3-fast@fireworks/prepaid",
-        "z-ai/glm-5.2@friendli/prepaid",
-        "z-ai/glm-5.2@friendli/byok",
+        "z-ai/glm-5.3@friendli/prepaid",
+        "z-ai/glm-5.3@friendli/byok",
         "z-ai/glm-5@zai/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/prepaid",
         "google/gemini-3.6-flash@google-ai-studio/byok",
