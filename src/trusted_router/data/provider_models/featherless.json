@@ -2548,7 +2548,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000
     },
@@ -4636,7 +4636,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
     },
@@ -5049,10 +5049,9 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "delisted-upstream",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 320000,
-      "missing_since": "2026-12-07"
+      "output_token_price_per_m": 320000
     },
     {
       "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
@@ -5224,8 +5223,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 480000,
       "output_token_price_per_m": 960000
     },
@@ -5256,7 +5254,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-07T07:28:47Z",
+  "generated_at": "2026-12-07T08:59:48Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }
