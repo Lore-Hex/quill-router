@@ -41,11 +41,14 @@ are v2 contracts; they do not change v1's existing publication ordering.
    then updates both jobs on every release. **They must run the same code:**
    the shadow recomputes the worker's rows, so on another version it reports
    rows the two label differently as mismatches.
+   Before the shadow job exists, that workflow's last step fails with the worker
+   already released: go on to step 2.
 2. Use the isolated Terraform root in `ops/growth-partition-shadow`:
    `terraform init`, `terraform plan -out=shadow.plan`.
    Inspect the saved plan; no IAM policy replacement or changes to the live
    worker, its token, its scheduler, or its retention are expected. Apply only
-   the reviewed plan using a deployment-capable identity.
+   the reviewed plan using a deployment-capable identity. Plan again if the
+   worker was released since: a saved plan holds the image it read.
 3. Verify advancing `growth.partition_shadow_verified` receipts with nonzero
    checked rows, source generation, and component projection count. Startup
    after a long gap or a new ISO week bootstraps a hash-only namespace.
@@ -293,7 +296,8 @@ scratch space counts toward the container memory limit. It is not persistent
 state or an alternative to measuring production memory.
 # Independent writer qualification
 
-The existing five-minute component schedule keeps its original digest. The
+The existing five-minute component schedule runs the worker's image. A worker
+release changes it, so start again any observation window that crosses one. The
 production writer emits a hash-only reference after both the delivery ACK and
 checkpoint CAS. Neither event starts the independent 12-hour clock.
 

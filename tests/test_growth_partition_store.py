@@ -262,6 +262,32 @@ def test_shadow_on_code_that_lacks_a_page_mismatches_and_logs_only_where(store, 
     assert [at.rsplit(' ', 1)[1] for at in logged['failed_at']] == ['day'] and visitor not in json.dumps(logged)
 
 
+@pytest.mark.parametrize('unprintable', [False, True])
+def test_a_failed_run_exits_1_and_prints_only_where_it_failed(monkeypatch, capsys, unprintable):
+    import runpy
+    import sys
+    import traceback
+
+    import google.auth
+
+    def default(**_):
+        raise ValueError('row data')
+
+    monkeypatch.setattr(google.auth, 'default', default)
+    if unprintable:
+        monkeypatch.setattr(traceback, 'walk_tb', default)
+    monkeypatch.delitem(sys.modules, shadow.__name__)
+    with pytest.raises(SystemExit) as ended:
+        runpy.run_module(shadow.__name__, run_name='__main__')
+    assert ended.value.code == 1 and ended.value.__suppress_context__
+    out, err = capsys.readouterr()
+    assert 'row data' not in out + err
+    if not unprintable:
+        logged = json.loads(out)
+        assert (logged['severity'], logged['error_type']) == ('ERROR', 'ValueError')
+        assert [at.rsplit(' ', 1)[1] for at in logged['failed_at']] == ['<module>', 'main']
+
+
 def test_broad_dirty_identity_fanout_is_packed_without_raising_io_guard(store):
     import datetime as dt
 
