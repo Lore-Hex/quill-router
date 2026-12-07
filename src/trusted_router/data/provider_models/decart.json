@@ -115,7 +115,7 @@
   ],
   "source": "https://api.decart.ai/v1/models/resolve",
   "pricing_source": "https://docs.platform.decart.ai/getting-started/pricing",
-  "generated_at": "2026-12-07T01:33:09Z",
+  "generated_at": "2026-12-07T03:33:22Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }
