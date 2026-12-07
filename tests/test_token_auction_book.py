@@ -9727,3 +9727,105 @@ def test_lapse_grants_release_row_created_at_matches_lapse_clock(
     assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.RELEASE]
     assert outbox[1].created_at == t_lapse
     env.assert_invariants()
+
+
+# --- Settlements with delivered requests and no tokens ------------------------
+
+
+def _one_claimed_grant(book: AuctionBook, *, quantity: int, hold_microdollars: int = 1_000) -> Grant:
+    """One live offer, one funded order of ``quantity`` requests, one claimed grant for all of it."""
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=100_000_000,
+        max_concurrency=quantity,
+    )
+    book.resume_offer("off-1")
+    book.place_order(
+        order_id="ord-1",
+        grade="pro",
+        owner="buyer",
+        batch_id="b-1",
+        limit_price=100_000_000,
+        quantity=quantity,
+        hold_microdollars=hold_microdollars,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-1", refused=False)
+    book.run_round("pro")
+    (grant,) = book.claim_grants("gw-1", limit=10)
+    assert grant.quantity == quantity
+    return grant
+
+
+def test_settling_delivered_requests_with_no_tokens_charges_nothing_and_releases_the_whole_hold(
+    env: BookEnv,
+) -> None:
+    """Requests a provider refused as invalid are delivered work with no tokens.
+
+    The settlement is accepted, the delivered requests are done, the charge is
+    zero and no charge row is written; the order, now final, releases its whole
+    hold; a replay returns the same grant and writes nothing.
+    """
+    book = env.book
+    grant = _one_claimed_grant(book, quantity=3)
+
+    settled = book.settle_grant(
+        grant.grant_id, "gw-1", delivered_quantity=3, input_tokens=0, output_tokens=0, cached_tokens=0, fee_bps=550
+    )
+
+    assert settled.status is GrantStatus.SETTLED
+    assert (settled.delivered_quantity, settled.weighted_tokens, settled.charged_microdollars) == (3, 0, 0)
+    order = book.get_order("ord-1")
+    assert order is not None
+    assert order.state.status is OrderStatus.FILLED
+    assert (order.state.open, order.state.granted, order.state.done) == (0, 0, 3)
+    assert order.charged_microdollars == 0
+    outbox = book.list_order_outbox("ord-1")
+    assert [(row.kind, row.amount_microdollars, row.idempotency_key) for row in outbox] == [
+        (OutboxKind.HOLD, 1_000, "hold:ord-1"),
+        (OutboxKind.RELEASE, 1_000, "release:ord-1"),
+    ]
+
+    replay = book.settle_grant(
+        grant.grant_id, "gw-1", delivered_quantity=3, input_tokens=0, output_tokens=0, cached_tokens=0, fee_bps=550
+    )
+    assert replay == settled
+    # A zero charge has no split to compare, so another fee is the same settlement.
+    assert (
+        book.settle_grant(grant.grant_id, "gw-1", delivered_quantity=3, input_tokens=0, output_tokens=0, fee_bps=0)
+        == settled
+    )
+    assert book.list_order_outbox("ord-1") == outbox
+    with pytest.raises(ConflictError, match="different results"):
+        book.settle_grant(grant.grant_id, "gw-1", delivered_quantity=2, input_tokens=0, output_tokens=0, fee_bps=550)
+    with pytest.raises(ConflictError, match="different results"):
+        book.settle_grant(grant.grant_id, "gw-1", delivered_quantity=3, input_tokens=1, output_tokens=0, fee_bps=550)
+    env.assert_invariants()
+
+
+def test_settling_part_of_a_grant_with_no_tokens_hands_the_rest_back_and_charges_nothing(env: BookEnv) -> None:
+    """Two of three requests delivered with no tokens: two are done, one is open again, nothing is owed."""
+    book = env.book
+    grant = _one_claimed_grant(book, quantity=3)
+
+    settled = book.settle_grant(
+        grant.grant_id, "gw-1", delivered_quantity=2, input_tokens=0, output_tokens=0, fee_bps=550
+    )
+
+    assert (settled.delivered_quantity, settled.weighted_tokens, settled.charged_microdollars) == (2, 0, 0)
+    order = book.get_order("ord-1")
+    assert order is not None
+    assert order.state.status is OrderStatus.PARTIALLY_FILLED
+    assert (order.state.open, order.state.granted, order.state.done) == (1, 0, 2)
+    assert order.charged_microdollars == 0
+    # The order is not final, so the hold is still its only instruction.
+    assert [row.kind for row in book.list_order_outbox("ord-1")] == [OutboxKind.HOLD]
+    offer = book.get_offer("off-1")
+    assert offer is not None
+    assert offer.in_flight == 0
+    env.assert_invariants()
