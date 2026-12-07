@@ -65,6 +65,7 @@ HEARTBEAT_STALE_SECONDS = 11 * 60
 # name here; ``record_heartbeat`` also registers local extension names.
 BUILTIN_HEARTBEAT_TARGETS = frozenset(
     {
+        "job:auction-tick",
         "job:settle-outbox-drain",
         "job:receipt-key-collector",
         "scheduler:auto-refill-outbox",
