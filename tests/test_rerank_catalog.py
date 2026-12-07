@@ -68,11 +68,11 @@ def _manifest(path: Path, rows: list[dict]) -> None:
     }))
 
 
-def test_rerank_flags_only_voyage_enabled(monkeypatch, tmp_path) -> None:
+def test_rerank_flags_only_qualified_providers_enabled(monkeypatch, tmp_path) -> None:
     install_public_rerank_models(monkeypatch, tmp_path)
-    assert {p.slug for p in catalog_data.PROVIDERS.values() if p.supports_rerank} == {"voyage"}
+    assert {p.slug for p in catalog_data.PROVIDERS.values() if p.supports_rerank} == {"voyage", "cohere"}
     assert not Model("example/model", "Model", "voyage", 8192).supports_rerank
-    assert {model.provider for model in catalog_registry.MODELS.values() if model.supports_rerank} == {"voyage"}
+    assert {model.provider for model in catalog_registry.MODELS.values() if model.supports_rerank} == {"voyage", "cohere"}
 
 
 def test_rerank_manifest_requires_provider_opt_in(tmp_path, monkeypatch) -> None:
@@ -213,9 +213,9 @@ def test_rerank_parser_to_manifest(provider, fixture, expected, manifest_state, 
             assert row["context_length"] == voyage.RERANK_CONTEXT_LIMITS[row["upstream_id"]]
         assert row["pricing_source"] == provider.URL
         assert provider_manifest_row_price_is_valid(row)
-    assert catalog_data.PROVIDERS[provider.SLUG].supports_rerank == (provider is voyage)
+    assert catalog_data.PROVIDERS[provider.SLUG].supports_rerank
     monkeypatch.setattr(catalog_ingest, "_PROVIDER_MODELS_DIR", tmp_path)
-    assert set(catalog_ingest._rerank_models()) == (set(expected) if provider is voyage else set())
+    assert set(catalog_ingest._rerank_models()) == set(expected)
     with monkeypatch.context() as patch:
         patch.setitem(catalog_data.PROVIDERS, provider.SLUG,
                       replace(catalog_data.PROVIDERS[provider.SLUG], supports_rerank=False))

@@ -127,10 +127,10 @@
   },
   "byteplus": {
     "card_version": 2,
-    "model_count": 11,
+    "model_count": 12,
     "name": "BytePlus ModelArk",
     "privacy": "Policy documented",
-    "route_count": 11,
+    "route_count": 12,
     "route_mode": "Prepaid",
     "slug": "byteplus"
   },
@@ -163,10 +163,10 @@
   },
   "cohere": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 7,
     "name": "Cohere",
-    "privacy": "Zero retention",
-    "route_count": 6,
+    "privacy": "TR-funded ZDR",
+    "route_count": 12,
     "route_mode": "Prepaid + BYOK",
     "slug": "cohere"
   },
@@ -298,19 +298,19 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 127,
+    "model_count": 130,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 127,
+    "route_count": 130,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
   "fireworks": {
     "card_version": 2,
-    "model_count": 17,
+    "model_count": 18,
     "name": "Fireworks AI",
     "privacy": "Policy documented",
-    "route_count": 34,
+    "route_count": 36,
     "route_mode": "Prepaid + BYOK",
     "slug": "fireworks"
   },
@@ -541,10 +541,10 @@
   },
   "meta": {
     "card_version": 2,
-    "model_count": 3,
+    "model_count": 5,
     "name": "Meta",
     "privacy": "Policy documented",
-    "route_count": 3,
+    "route_count": 5,
     "route_mode": "Prepaid",
     "slug": "meta"
   },
@@ -713,7 +713,7 @@
   "perceptron": {
     "card_version": 2,
     "model_count": 0,
-    "name": "Perceptron",
+    "name": "Perceptron Cloud (perceptron.cloud)",
     "privacy": "Policy documented",
     "route_count": 0,
     "route_mode": "Catalog profile",
@@ -955,10 +955,10 @@
   },
   "upstage": {
     "card_version": 2,
-    "model_count": 1,
+    "model_count": 2,
     "name": "Upstage",
     "privacy": "Policy documented",
-    "route_count": 1,
+    "route_count": 2,
     "route_mode": "Prepaid",
     "slug": "upstage"
   },

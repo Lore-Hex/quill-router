@@ -12,11 +12,19 @@ def _microdollars_per_million(value: str) -> int:
 
 
 def parse_rerank(html: str) -> dict[str, dict[str, int]]:
-    """Read token prices from individual Rerank records."""
+    return _token_records(html, r'"modelName":"(Rerank [^"]+)"')
+
+
+def parse_embed5(html: str) -> dict[str, dict[str, int]]:
+    return _token_records(html, r'"modelName":"(Embed 5 (?:Fast|Pro))"')
+
+
+def _token_records(html: str, pattern: str) -> dict[str, dict[str, int]]:
+    """Read a token cost from its own model record, not a neighboring price."""
     text = html.replace(r'\"', '"')
     prices: dict[str, dict[str, int]] = {}
     decoder = json.JSONDecoder(parse_float=Decimal)
-    for match in re.finditer(r'"modelName":"(Rerank [^"]+)"', text):
+    for match in re.finditer(pattern, text):
         # Stop before the next model even if this record is incomplete.
         # Decoding the object also stops at its own closing brace, so a
         # neighbouring price cannot supply a missing pricings member.
@@ -29,6 +37,8 @@ def parse_rerank(html: str) -> dict[str, dict[str, int]]:
         if record.get("per") != "1M tokens" or "overridePer" in record:
             continue
         rows = record.get("pricings")
+        if match.group(1).startswith("Embed 5") and (not isinstance(rows, list) or len(rows) != 1):
+            continue
         if not isinstance(rows, list) or any(
             not isinstance(row, dict) or "overridePer" in row for row in rows
         ):
@@ -40,6 +50,8 @@ def parse_rerank(html: str) -> dict[str, dict[str, int]]:
             amount = _microdollars_per_million(str(cost))
             if amount > 0:
                 model_id = "cohere/" + match.group(1).lower().replace(" ", "-")
+                if model_id in prices and prices[model_id]["prompt_micro_per_m"] != amount:
+                    raise ValueError(f"cohere: conflicting token prices for {model_id}")
                 prices[model_id] = {"prompt_micro_per_m": amount, "completion_micro_per_m": 0}
             break
     return prices

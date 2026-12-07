@@ -367,8 +367,12 @@ def discover(payload: object, md: str) -> tuple[dict[str, ModelPrice], dict[str,
             else:
                 row["routable"] = True
         elif source.get("domain") in {"LLM", "VLM"}:
-            price = tariffs.get(PRICE_ALIASES.get(native, native))
-            if price is None:
+            exact = tariffs.get(native)
+            alias = tariffs.get(PRICE_ALIASES.get(native, ""))
+            price = exact or alias
+            if exact is not None and alias is not None and exact != alias:
+                reason = "conflicting-standard-price"
+            elif price is None:
                 reason = "time-dependent-pricing-unsupported" if native == "deepseek-v4-1-flash-260910" else "awaiting-price"
             else:
                 limits = source.get("token_limits", {})
@@ -423,6 +427,7 @@ def fetch() -> ProviderPricingResult:
     prices, rows = discover(fetch_json(URL, extra_headers={"Authorization": f"Bearer {key}"}), pricing_markdown(fetch_html(PRICING_URL)))
     chats = {key for key in prices if rows[key].get("model_type") == "chat"}
     needs_canary = models_requiring_canary(MANIFEST_PATH, chats)
+    needs_canary |= models_requiring_canary(MANIFEST_PATH, chats, failure_reason="conflicting-standard-price")
     if NATIVE_ROUTES_DEPLOYED:
         needs_canary |= models_requiring_canary(
             MANIFEST_PATH, chats, failure_reason="gateway-upgrade-required",
@@ -430,7 +435,8 @@ def fetch() -> ProviderPricingResult:
     checked = sorted(needs_canary)
     def probe(model_id: str) -> bool:
         return probe_openai_chat(base_url=BASE_URL, api_key=key, model=rows[model_id]["upstream_id"],
-                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.")
+                                 max_tokens=512, expected_content="PONG", prompt="Reply with exactly PONG and nothing else.",
+                                 require_model_match=True, require_usage=True, require_visible_content=True)
     with ThreadPoolExecutor(max_workers=3) as pool:
         healthy = {model_id for model_id, passed in zip(checked, pool.map(probe, checked), strict=True) if passed}
     apply_canary_results(rows, checked_model_ids=checked, healthy_model_ids=healthy)

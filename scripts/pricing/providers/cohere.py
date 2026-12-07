@@ -29,6 +29,10 @@ RERANK_UPSTREAM_IDS = {
     "cohere/" + label.lower().replace(" ", "-"): api_id
     for label, api_id in RERANK_API_IDS.items()
 }
+EMBED5_UPSTREAM_IDS = {
+    "cohere/embed-5-fast": "embed-v5.0-fast",
+    "cohere/embed-5-pro": "embed-v5.0-pro",
+}
 MANIFEST_PATH = (
     Path(__file__).resolve().parents[3]
     / "src"
@@ -79,6 +83,8 @@ def fetch() -> ProviderPricingResult:
         )
     else:
         result = fetch_provider(slug=SLUG, url=URL, expected_models=EXPECTED_MODELS)
+    for model_id, values in parser.parse_embed5(html).items():
+        result.prices[model_id] = ModelPrice(values["prompt_micro_per_m"], 0)
     for model_id in list(result.prices):
         if model_id.startswith("cohere/rerank-") and model_id not in RERANK_UPSTREAM_IDS:
             del result.prices[model_id]
@@ -105,11 +111,38 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     )
     notes.extend(f"skipped {key}: no documented API id for pricing label" for key in sorted(unknown))
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    by_id = {r.get("id"): r for r in raw["models"] if isinstance(r, dict)}
+    for model_id, native in EMBED5_UPSTREAM_IDS.items():
+        existing = by_id.get(model_id)
+        price = result.prices.get(model_id)
+        if price is None:
+            if existing is not None and existing.get("routable", True):
+                existing.update(routable=False, routable_reason="price-unavailable")
+            continue
+        if len(price.tiers) != 1 or price.completion_micro_per_m or price.prompt_micro_per_m <= 0:
+            raise ValueError(f"invalid text embedding tariff for {model_id}")
+        if existing is None:
+            existing = {"id": model_id}
+            raw["models"].append(existing)
+        # Only text is transported and billed. Do not advertise multimodal support.
+        existing.update(upstream_id=native, display_name="Cohere Embed 5 " + native.rsplit("-", 1)[1].title(),
+                        context_length=128_000, model_type="embedding", endpoints=["embeddings"],
+                        input_modalities=["text"], output_modalities=["embeddings"],
+                        input_token_price_per_m=price.prompt_micro_per_m, output_token_price_per_m=0,
+                        pricing_source=result.fetched_url)
+        if existing.get("routable_reason") == "price-unavailable":
+            existing.pop("routable_reason")
+            existing.pop("routable", None)
+    raw["model_count"] = len(raw["models"])
     for row in raw["models"]:
         if not isinstance(row, dict):
             continue
         if row.get("model_type") == "rerank" and row.get("id") in RERANK_UPSTREAM_IDS:
             row["upstream_id"] = RERANK_UPSTREAM_IDS[row["id"]]
+            row["context_length"] = 32_768
+            if row["id"] in result.prices and row.get("routable_reason") == "price-unavailable":
+                row.pop("routable_reason")
+                row.pop("routable", None)
         if result.source == PINNED_SOURCE and row.get("id") == EMBED_V4_MODEL_ID:
             row["pricing_source"] = PINNED_PRICING_SOURCE
     MANIFEST_PATH.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

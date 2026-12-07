@@ -225,7 +225,7 @@ GET /v1/models/changes?upcoming=true</code></pre>
 
 <section class="marketing-section" id="rerank">
   <h2>{{ topic("rerank", "Rerank") }}</h2>
-  <p>Use <code>POST /v1/rerank</code> with Voyage rerank models from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
+  <p>Use <code>POST /v1/rerank</code> with a model from <code>GET /v1/rerank/models</code> to rank text documents for a query.</p>
   <p>Rerank is served on the GCP API hosts: the default <code>{{ api_base_url }}</code> and EU regional <code>https://api-europe-west4.quillrouter.com/v1</code>. It is not yet served on the AWS API host <code>https://api-aws.trustedrouter.com/v1</code> or Azure API host <code>https://api-azure.trustedrouter.com/v1</code>.</p>
   <p>Send a non-empty <code>query</code> and 1 to 1,000 <code>documents</code>, each a string or an object containing only a string <code>text</code>; image documents are refused. Optional <code>top_n</code> is a positive integer capped at the document count, and <code>return_documents</code> is a boolean defaulting to <code>true</code>. Optional <code>user</code>, <code>session_id</code>, and <code>provider</code> preferences work as for embeddings, limited to prepaid.</p>
   {% if rerank_example_model %}<pre><code>curl {{ api_base_url }}/rerank \

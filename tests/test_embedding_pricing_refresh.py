@@ -62,6 +62,8 @@ def test_cohere_refresh_renews_embed4_at_its_pinned_rate(
     result = cohere.fetch()
     assert result.source == "legacy_pinned"
     assert result.prices == {
+        **({"cohere/embed-5-fast": ModelPrice(80_000, 0)} if fixture.endswith("11-07.html") else {}),
+        "cohere/embed-5-pro": ModelPrice(120_000, 0),
         "cohere/embed-v4.0": ModelPrice(120_000, 0),
         "cohere/rerank-5-fast": ModelPrice(20_000, 0),
         "cohere/rerank-5-pro": ModelPrice(50_000, 0),
@@ -86,6 +88,10 @@ def test_cohere_refresh_renews_embed4_at_its_pinned_rate(
     assert rows["cohere/embed-v4.0"]["input_token_price_per_m"] == 120_000
     assert rows["cohere/embed-v4.0"]["pricing_source"] == "legacy-pinned"
     assert rows["cohere/embed-english-v3.0"] == legacy_row
+    assert rows["cohere/embed-5-pro"]["upstream_id"] == "embed-v5.0-pro"
+    assert rows["cohere/embed-5-pro"]["input_modalities"] == ["text"]
+    assert rows["cohere/embed-5-pro"]["input_token_price_per_m"] == 120_000
+    assert raw["model_count"] == len(rows)
     assert raw["generated_at"] != initial["generated_at"]
 
 
@@ -93,6 +99,17 @@ def test_cohere_pin_matches_the_committed_rate() -> None:
     committed = json.loads(cohere.MANIFEST_PATH.read_text(encoding="utf-8"))
     row = next(row for row in committed["models"] if row["id"] == "cohere/embed-v4.0")
     assert row["input_token_price_per_m"] == cohere.EMBED_V4_PINNED_MICRO_PER_M
+
+
+def test_cohere_embed5_conflicting_or_non_token_quotes_cannot_be_enabled():
+    record = {"modelName": "Embed 5 Fast", "per": "1M tokens", "pricings": [{"inputLabel": "Cost", "inputPrice": 0.08}]}
+    def encode(row):
+        return json.dumps(row, separators=(",", ":"))
+    assert not cohere_parser.parse_embed5(encode({**record, "per": "1K searches"}))
+    assert not cohere_parser.parse_embed5(encode({**record, "pricings": [*record["pricings"], {"overridePer": "1K images"}]}))
+    second = encode({**record, "pricings": [{"inputLabel": "Cost", "inputPrice": 0.80}]})
+    with pytest.raises(ValueError, match="conflicting token prices"):
+        cohere_parser.parse_embed5(encode(record) + second)
 
 
 def test_cohere_published_embed4_rate_wins_over_the_pin(monkeypatch) -> None:  # noqa: ANN001

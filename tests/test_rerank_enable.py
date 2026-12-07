@@ -47,7 +47,11 @@ def test_rerank_ids_and_contexts(monkeypatch, tmp_path):
         assert row.get("routable") is not False
         model = MODELS[row["id"]]
         assert model.supports_rerank and model.context_length == context
-    assert not PROVIDERS["cohere"].supports_rerank
+    assert PROVIDERS["cohere"].supports_rerank
+    for model_id, upstream in COHERE_IDS.items():
+        assert MODELS[model_id].supports_rerank
+        assert not MODELS[model_id].supports_chat
+        assert MODELS[model_id].upstream_id == upstream
     rows = json.loads((tmp_path / "cohere.json").read_text())["models"]
     assert {row["id"]: row["upstream_id"] for row in rows
             if row.get("model_type") == "rerank"} == COHERE_IDS
