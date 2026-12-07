@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"cloud.google.com/go/spanner"
 )
@@ -210,13 +211,16 @@ func (s *Store) ReadKeyContext(ctx context.Context, lookupHash string) (KeyConte
 // how many shards, whether any is marked in debt, paused or latched, the
 // least trust tier (a latched shard's counted as zero), and the refusal the
 // rows alone give a grant before its amount is weighed ("" for none).
+// Snapshot is the read's timestamp, by Spanner's clock: the rows are as they
+// stood then (zero when the client names none). Nothing is decided on it.
 type CreditState struct {
-	Shards  int
-	InDebt  bool
-	Paused  bool
-	Latched bool
-	Tier    int64
-	Refused Refusal
+	Shards   int
+	InDebt   bool
+	Paused   bool
+	Latched  bool
+	Tier     int64
+	Refused  Refusal
+	Snapshot time.Time
 }
 
 // ReadCreditState reads the workspace's credit rows in one strong
@@ -236,5 +240,6 @@ func (s *Store) ReadCreditState(ctx context.Context, workspace string) (CreditSt
 	out := CreditState{Shards: len(rows.headroom), InDebt: rows.marked(), Paused: anyTrue(rows.paused),
 		Latched: anyTrue(rows.latched)}
 	_, out.Tier, out.Refused = s.rowsRefuse(rows)
+	out.Snapshot, _ = readTimestamp(ro)
 	return out, nil
 }

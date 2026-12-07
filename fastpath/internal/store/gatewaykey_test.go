@@ -325,6 +325,7 @@ func TestTheCreditStateIsWhatAGrantReads(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		got.Snapshot = time.Time{}
 		return got
 	}
 	if got := state(seedWorkspace(t, 50, 30)); got != (CreditState{Shards: 2, Tier: 3}) {
@@ -361,5 +362,30 @@ func TestTheCreditStateIsWhatAGrantReads(t *testing.T) {
 	}
 	if _, err := s.ReadCreditState(ctx, ""); err == nil {
 		t.Fatal("an empty workspace")
+	}
+}
+
+// TestACreditStatesSnapshotIsTheRowsItRead: read again at its Snapshot, the
+// rows are those it read, the mark set after it not among them. It is one
+// strong read, so a mark committed before it began is in it: the decide
+// shadow's account of a lag rests on both (edge, funding.go).
+func TestACreditStatesSnapshotIsTheRowsItRead(t *testing.T) {
+	source := funcSource(t, "gatewaykey.go", "func (s *Store) ReadCreditState(")
+	if strings.Count(source, "s.client.") != 1 || !strings.Contains(source, "ro := s.client.Single()\n") ||
+		strings.Contains(source, "TimestampBound") || !strings.Contains(source, "readTimestamp(ro)") {
+		t.Fatal("ReadCreditState must be one strong single-use read, and name its timestamp")
+	}
+	s := spikeStore(t)
+	ctx := context.Background()
+	ws := seedWorkspace(t, 50)
+	for _, marked := range []bool{false, true} {
+		state, err := s.ReadCreditState(ctx, ws)
+		if err != nil || state.InDebt != marked || state.Snapshot.IsZero() {
+			t.Fatalf("marked %v: read %+v, %v", marked, state, err)
+		}
+		setRows(t, ws, map[string]any{"in_debt": !marked, "total_usage": int64(60)})
+		if got, err := s.ReadCreditStandingAt(ctx, ws, state.Snapshot); err != nil || got.Marked != marked {
+			t.Fatalf("marked %v: at its snapshot %+v, %v", marked, got, err)
+		}
 	}
 }

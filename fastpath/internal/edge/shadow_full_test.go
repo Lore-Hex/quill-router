@@ -289,7 +289,7 @@ func newFullEdge(t *testing.T, f authorizeFile, c authorizeCase, py *fakePython,
 	}
 	keys := []SnapshotKey{{Kid: "routing-snapshot-1", PublicKey: public}}
 	p := policyOf(t, f, c)
-	w := &fakeWorld{c: c}
+	w := &fakeWorld{c: c, snapshot: c.at()}
 	h.cache = &recordingCache{KeyCache: warmCache(t, w, lookupHashOf(c.body()), c.at())}
 	cfg := DecideShadowConfig{Cache: h.cache, Decides: &fakeDecides{}, Rows: h.rows, SampleEvery: 1,
 		ReadsPerSecond: 1e9}
