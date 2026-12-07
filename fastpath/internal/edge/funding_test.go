@@ -1511,9 +1511,9 @@ func TestTheShadowsStopEndsTheWaits(t *testing.T) {
 }
 
 // TestTheStoppedShadowBeginsNoReadWithTokens: the same stop with tokens in
-// the bucket. A shared read under way ends, its rows covering the hold: its
-// refusals are not re-read. A refusal that comes afterwards is not read. Each
-// says limiter, and pages.
+// the bucket. Two refusals' strong reads are under way, one each, and end
+// with rows that cover the hold: neither refusal is re-read. A refusal that
+// comes afterwards is not read. Each says limiter, and pages.
 func TestTheStoppedShadowBeginsNoReadWithTokens(t *testing.T) {
 	const ws, hold = "ws-made-up-covered", 1000
 	synctest.Test(t, func(t *testing.T) {
@@ -1610,79 +1610,80 @@ func TestACreditReadThatPanicsPages(t *testing.T) {
 }
 
 // TestAFollowedBurstIsSettledNotPaged: through the edge, at the default five
-// reads a second, thirty requests at once that Python refuses for credit,
-// with the rows short, are each followed to a read, shared or their own, and
-// counted funding_unchecked; none pages.
+// reads a second, thirty requests that Python refuses for credit, all at one
+// instant of the bubble's clock, with the rows short, are each followed to a
+// read, shared or their own, and counted funding_unchecked; none pages.
 func TestAFollowedBurstIsSettledNotPaged(t *testing.T) {
 	const n = 30
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
-	taken := &alerts{}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond = keptCache{cfg.Cache}, credit, taken.raise, 0
-	})
-	h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
-	var sent sync.WaitGroup
-	for range n {
-		sent.Go(func() {
+	synctest.Test(t, func(t *testing.T) {
+		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
+		taken := &alerts{}
+		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+			cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond = keptCache{cfg.Cache}, credit, taken.raise, 0
+		})
+		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+		for range n {
 			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
 			req.Header = c.header()
 			h.edge.ServeHTTP(httptest.NewRecorder(), req)
-		})
-	}
-	sent.Wait()
-	h.compared()
-	if got := h.edge.DecideShadowCounts(); got.Classes[burstShort] != n || len(got.Classes) != 1 {
-		t.Errorf("classes %v", got.Classes)
-	}
-	if paged := taken.taken(); len(paged) != 0 {
-		t.Errorf("paged %q", paged)
-	}
-	if reads := len(credit.reads()); reads >= n {
-		t.Errorf("%d reads for %d refusals", reads, n)
-	}
+		}
+		h.compared()
+		if got := h.edge.DecideShadowCounts(); got.Classes[burstShort] != n || len(got.Classes) != 1 {
+			t.Errorf("classes %v", got.Classes)
+		}
+		if paged := taken.taken(); len(paged) != 0 {
+			t.Errorf("paged %q", paged)
+		}
+		if reads := len(credit.reads()); reads >= n {
+			t.Errorf("%d reads for %d refusals", reads, n)
+		}
+	})
 }
 
 // TestAWaitingRefusalHoldsNoJobAndNoBytes: through the edge, refusals that
 // wait for a read that does not come leave the shadow every job and every
 // byte of its budget: with one job, the next request is followed all the
 // same, and none is dropped. The stop then settles them all, and they page.
+// In the bubble nothing sleeps, so no wait runs out, however slow the machine.
 func TestAWaitingRefusalHoldsNoJobAndNoBytes(t *testing.T) {
 	const n = 10
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	taken := &alerts{}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond, cfg.Jobs = keptCache{cfg.Cache}, &fakeCredit{}, taken.raise,
-			1e-9, 1
-	})
-	h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
-	sh := h.edge.full
-	for i := range n {
-		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-		req.Header = c.header()
-		h.edge.ServeHTTP(httptest.NewRecorder(), req)
-		sh.wg.Wait()
-		sh.funding.mu.Lock()
-		held := sh.funding.held
-		sh.funding.mu.Unlock()
-		if held != i+1 || len(sh.jobs) != 0 || sh.bytes.Load() != 0 {
-			t.Fatalf("request %d: %d refusal(s) wait, holding %d job(s) and %d byte(s)", i, held, len(sh.jobs),
-				sh.bytes.Load())
+	synctest.Test(t, func(t *testing.T) {
+		taken := &alerts{}
+		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+			cfg.Cache, cfg.Credit, cfg.Alert, cfg.ReadsPerSecond, cfg.Jobs = keptCache{cfg.Cache}, &fakeCredit{}, taken.raise,
+				1e-9, 1
+		})
+		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+		sh := h.edge.full
+		for i := range n {
+			req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+			req.Header = c.header()
+			h.edge.ServeHTTP(httptest.NewRecorder(), req)
+			sh.wg.Wait()
+			sh.funding.mu.Lock()
+			held := sh.funding.held
+			sh.funding.mu.Unlock()
+			if held != i+1 || len(sh.jobs) != 0 || sh.bytes.Load() != 0 {
+				t.Fatalf("request %d: %d refusal(s) wait, holding %d job(s) and %d byte(s)", i, held, len(sh.jobs),
+					sh.bytes.Load())
+			}
 		}
-	}
-	if got := h.edge.DecideShadowCounts(); got.Dropped != 0 || len(got.Classes) != 0 {
-		t.Fatalf("before the stop: %+v", got)
-	}
-	h.edge.WaitDecideShadow()
-	if got := h.edge.DecideShadowCounts().Classes; got[fundingCandidate] != n || len(got) != 1 {
-		t.Errorf("classes %v", got)
-	}
-	paged := taken.taken()[AlertWouldAdmit]
-	if len(paged) != n || slices.ContainsFunc(paged, func(p string) bool { return !strings.HasSuffix(p, " funding=limiter") }) {
-		t.Errorf("alerts %q", paged)
-	}
+		if got := h.edge.DecideShadowCounts(); got.Dropped != 0 || len(got.Classes) != 0 {
+			t.Fatalf("before the stop: %+v", got)
+		}
+		h.edge.WaitDecideShadow()
+		if got := h.edge.DecideShadowCounts().Classes; got[fundingCandidate] != n || len(got) != 1 {
+			t.Errorf("classes %v", got)
+		}
+		paged := taken.taken()[AlertWouldAdmit]
+		if len(paged) != n || slices.ContainsFunc(paged, func(p string) bool { return !strings.HasSuffix(p, " funding=limiter") }) {
+			t.Errorf("alerts %q", paged)
+		}
+	})
 }
 
 // heldCache is a KeyCache whose evictions wait for let.
@@ -1701,24 +1702,31 @@ func (c heldCache) EvictWorkspace(string) { <-c.let }
 func TestTheStopReadsTheRefusalsStillCompared(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
-	let, taken := make(chan struct{}), &alerts{}
-	h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
-		cfg.Cache, cfg.Alert = heldCache{cfg.Cache, let}, taken.raise
-		cfg.Credit = &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
+	synctest.Test(t, func(t *testing.T) {
+		let, taken := make(chan struct{}), &alerts{}
+		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
+			cfg.Cache, cfg.Alert = heldCache{cfg.Cache, let}, taken.raise
+			cfg.Credit = &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}}}
+		})
+		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
+		req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
+		req.Header = c.header()
+		h.edge.ServeHTTP(httptest.NewRecorder(), req)
+		var stopped sync.WaitGroup
+		stopped.Go(h.edge.WaitDecideShadow)
+		// The comparison waits in its eviction, and the stop, as far as it goes
+		// without it, for the comparison.
+		synctest.Wait()
+		if got := h.edge.DecideShadowCounts().Classes; len(got) != 0 {
+			t.Fatalf("the comparison did not wait: %v", got)
+		}
+		close(let)
+		stopped.Wait()
+		if got := h.edge.DecideShadowCounts().Classes; got[burstShort] != 1 || len(got) != 1 {
+			t.Errorf("classes %v", got)
+		}
+		if paged := taken.taken(); len(paged) != 0 {
+			t.Errorf("paged %q", paged)
+		}
 	})
-	h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
-	req := httptest.NewRequest(http.MethodPost, c.Request.Path, bytes.NewReader(c.body()))
-	req.Header = c.header()
-	h.edge.ServeHTTP(httptest.NewRecorder(), req)
-	var stopped sync.WaitGroup
-	stopped.Go(h.edge.WaitDecideShadow)
-	time.Sleep(50 * time.Millisecond) // a stop that did not wait would be past it
-	close(let)
-	stopped.Wait()
-	if got := h.edge.DecideShadowCounts().Classes; got[burstShort] != 1 || len(got) != 1 {
-		t.Errorf("classes %v", got)
-	}
-	if paged := taken.taken(); len(paged) != 0 {
-		t.Errorf("paged %q", paged)
-	}
 }

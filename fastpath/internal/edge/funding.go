@@ -480,7 +480,7 @@ type fundingQueue struct {
 	unsettled sync.WaitGroup
 
 	mu sync.Mutex
-	// bucket is taken from under mu alone.
+	// bucket is taken from under mu alone (takeAt), not under its own lock.
 	bucket readLimiter
 	// lanes are the workspaces with an unsettled refusal, held how many
 	// refusals those are; turns are the lanes with one that waits for a
@@ -546,7 +546,7 @@ func (q *fundingQueue) add(workspace string, p *fundingRefusal) {
 // wait puts refusals among those of their lane that wait for one of its
 // reads, and the lane, if none did, in turn; mu is held.
 func (q *fundingQueue) wait(l *fundingLane, list *[]*fundingRefusal, ps ...*fundingRefusal) {
-	if len(ps) > 0 && !l.waits() {
+	if !l.waits() {
 		q.turns = append(q.turns, l)
 	}
 	*list = append(*list, ps...)
@@ -573,8 +573,8 @@ func (q *fundingQueue) end(ended func(p *fundingRefusal) bool) (out []*fundingRe
 
 // dispatch ends the waits that are over, gives their refusals for settle,
 // begins the reads the bucket has tokens for, one a lane's turn, and sets the
-// timer for the refusals that still wait; mu is held. A timer that goes off
-// late finds a full bucket at most.
+// timer for the refusals that still wait, all as of one instant; mu is held.
+// A timer that goes off late finds a full bucket at most.
 func (q *fundingQueue) dispatch() (late []*fundingRefusal) {
 	if q.timer != nil {
 		q.timer.Stop()
@@ -582,15 +582,15 @@ func (q *fundingQueue) dispatch() (late []*fundingRefusal) {
 	}
 	now := time.Now()
 	late = q.end(func(p *fundingRefusal) bool { return !now.Before(p.until) })
-	for len(q.turns) > 0 && q.bucket.take(q.rate) {
+	for len(q.turns) > 0 && q.bucket.takeAt(q.rate, now) {
 		l := q.turns[0]
-		q.turns = q.turns[1:]
+		q.turns[0], q.turns = nil, q.turns[1:]
 		if l.strong = len(l.covered) == 0 || (len(l.fresh) > 0 && !l.strong); l.strong {
 			go q.read(l, l.fresh)
 			l.fresh = nil
 		} else {
 			go q.reread(l, l.covered[0])
-			l.covered = l.covered[1:]
+			l.covered[0], l.covered = nil, l.covered[1:]
 		}
 		if l.waits() {
 			q.turns = append(q.turns, l)
@@ -635,13 +635,19 @@ func (q *fundingQueue) read(l *fundingLane, ps []*fundingRefusal) {
 			covered = append(covered, p)
 		}
 	}
-	q.mu.Lock()
-	q.wait(l, &l.covered, covered...)
-	if q.stopped {
-		settled = append(settled, q.end(func(*fundingRefusal) bool { return true })...)
+	if len(covered) > 0 {
+		q.mu.Lock()
+		if q.stopped {
+			for _, p := range covered {
+				p.limited()
+			}
+			settled = append(settled, covered...)
+		} else {
+			q.wait(l, &l.covered, covered...)
+			settled = append(settled, q.dispatch()...)
+		}
+		q.mu.Unlock()
 	}
-	settled = append(settled, q.dispatch()...)
-	q.mu.Unlock()
 	q.settle(settled...)
 }
 

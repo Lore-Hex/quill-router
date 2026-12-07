@@ -194,7 +194,7 @@ func storedRows(t *testing.T, c authorizeCase) store.AuthorizationForCompare {
 // share.
 type fakePython struct {
 	server    *httptest.Server
-	transport *http.Transport
+	transport http.RoundTripper
 	respond   atomic.Pointer[func(http.ResponseWriter)]
 	// hits counts the requests that reached it.
 	hits atomic.Int64
@@ -202,15 +202,36 @@ type fakePython struct {
 
 func newFakePython(t *testing.T) *fakePython {
 	t.Helper()
-	py := &fakePython{transport: &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4}}
+	transport := &http.Transport{DisableCompression: true, MaxIdleConnsPerHost: 4}
+	py := &fakePython{transport: transport}
 	py.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)
 		py.hits.Add(1)
 		(*py.respond.Load())(w)
 	}))
 	t.Cleanup(func() {
-		py.transport.CloseIdleConnections()
+		transport.CloseIdleConnections()
 		py.server.Close()
+	})
+	return py
+}
+
+// newLocalPython is a fakePython that answers in the request's own goroutine,
+// with no server: an edge in front of it can run in a synctest bubble, whose
+// clock a connection's goroutines would hold still. In a bubble, send one
+// request at a time: each starts the proxy's flush timer, due at once, and
+// with -race go1.26 crashes when a bubble's goroutines start such timers
+// together (they run on one race context).
+func newLocalPython() *fakePython {
+	py := &fakePython{server: &httptest.Server{URL: "http://python.invalid"}}
+	py.transport = ticketTransport(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		py.hits.Add(1)
+		rec := httptest.NewRecorder()
+		(*py.respond.Load())(rec)
+		resp := rec.Result()
+		resp.Request = r
+		return resp, nil
 	})
 	return py
 }
