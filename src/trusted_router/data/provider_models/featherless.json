@@ -3960,7 +3960,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "delisted-upstream",
       "input_token_price_per_m": 400000,
       "output_token_price_per_m": 800000,
       "missing_since": "2026-12-07"
@@ -5257,7 +5257,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-07T01:33:09Z",
+  "generated_at": "2026-12-07T03:33:22Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }
