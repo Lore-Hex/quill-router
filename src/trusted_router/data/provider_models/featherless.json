@@ -1816,7 +1816,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
@@ -2450,7 +2451,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2-Math-1.5B-Instruct",
@@ -2475,7 +2477,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2-Math-72B",
@@ -2500,7 +2503,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
-      "output_token_price_per_m": 20000000
+      "output_token_price_per_m": 20000000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2-Math-72B-Instruct",
@@ -2525,7 +2529,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 12000000,
-      "output_token_price_per_m": 20000000
+      "output_token_price_per_m": 20000000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2-Math-7B",
@@ -2550,7 +2555,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2-Math-7B-Instruct",
@@ -2647,7 +2653,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2.5-1.5B-Instruct",
@@ -2864,7 +2871,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 1480000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Qwen/Qwen2.5-72B-Instruct",
@@ -3394,8 +3402,7 @@
       "context_length": 32768,
       "max_output_tokens": 32768,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 1060000,
       "output_token_price_per_m": 2600000
     },
@@ -3960,10 +3967,9 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "delisted-upstream",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000,
-      "missing_since": "2026-12-07"
+      "output_token_price_per_m": 800000
     },
     {
       "display_name": "Qwen/Qwen3Guard-Gen-4B",
@@ -4420,7 +4426,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
-      "output_token_price_per_m": 1600000
+      "output_token_price_per_m": 1600000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "google/gemma-3-12b-it",
@@ -4441,7 +4448,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 150000
     },
@@ -4660,7 +4667,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 600000
     },
@@ -4757,7 +4764,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 720000,
-      "output_token_price_per_m": 720000
+      "output_token_price_per_m": 720000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "microsoft/Phi-3-mini-4k-instruct",
@@ -4805,7 +4813,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000
+      "output_token_price_per_m": 800000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "microsoft/Phi-4-mini-instruct",
@@ -4978,7 +4987,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 80000
+      "output_token_price_per_m": 80000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "nvidia/AceMath-72B-Instruct",
@@ -5053,7 +5063,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 320000
+      "output_token_price_per_m": 320000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
@@ -5257,7 +5268,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-07T03:33:22Z",
+  "generated_at": "2026-12-07T05:28:17Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }

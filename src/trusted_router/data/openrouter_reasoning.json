@@ -428,7 +428,7 @@
       ],
       "default_effort": "high"
     },
-    "baidu/ernie-5.5-flash-preview:free": {
+    "baidu/ernie-5.5-flash-preview": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
