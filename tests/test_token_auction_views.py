@@ -13,6 +13,7 @@ import inspect
 import os
 import re
 import threading
+import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -23,7 +24,7 @@ from typing import Any
 import psycopg
 import pytest
 from psycopg import errors
-from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 import trusted_router.token_auction.views as views_mod
 from trusted_router.token_auction.book import (
@@ -494,8 +495,8 @@ class ViewsEnv:
     ) -> None:
         """Adjust timestamps on an existing row for boundary and tie-break tests.
 
-        Temporarily disables the final-grant immutability trigger only when
-        shifting timestamps on a settled or lapsed grant row.
+        For a grant row, whatever its status, the trigger that keeps finished
+        grants unchanged is switched off for the length of the update.
         """
         with self.pool.connection() as conn, conn.transaction():
             if table == "auction_grants":
@@ -1021,6 +1022,53 @@ def test_every_public_method_and_branch_runs_inside_read_tx(env: ViewsEnv) -> No
         obs_pool.reset_trace()
         case.call(obs_views)
         _assert_read_tx_trace(obs_pool.trace, timeout_ms=4321, label=case.label)
+        if case.method == "seller_fills":
+            # Every branch filters the joined offer by the provider in the SQL itself;
+            # the foreign key alone would hide a missing predicate.
+            offer_sql = [sql for _, sql, _ in obs_pool.trace.statements if "auction_offers" in sql]
+            assert len(offer_sql) == 1, case.label
+            assert re.search(r"f\.owner\s*=\s*%s", offer_sql[0]), case.label
+
+
+class _CancelingConn(_ExplainConn):
+    """A connection whose data query is canceled as a statement timeout would cancel it."""
+
+    def execute(self, query: Any, params: Any = None) -> Any:
+        if isinstance(query, str):
+            stripped = query.lstrip()
+            if stripped.startswith("SELECT") and "set_config(" not in stripped:
+                raise errors.QueryCanceled("canceling statement due to statement timeout")
+        return super().execute(query, params)
+
+
+class _CancelingPool(_ExplainPool):
+    @contextmanager
+    def connection(self) -> Iterator[_ExplainConn]:
+        self.trace.conn_count += 1
+        with self._pool.connection() as conn:
+            yield _CancelingConn(conn, self.recorded, self.trace)
+
+
+def test_a_canceled_statement_raises_view_timeout_from_every_public_method(env: ViewsEnv) -> None:
+    """QueryCanceled on the data query of every public method and branch becomes
+    ViewTimeout, and the pool underneath works afterwards."""
+    env.book.add_grade("pro")
+    cases = _all_view_call_cases(
+        seller="seller-1",
+        offer_id="off-1",
+        buyer="buyer-1",
+        order_id="ord-1",
+        batch_id="batch-1",
+        grade="pro",
+        before_ts=datetime.now(UTC) + timedelta(minutes=1),
+    )
+    assert {c.method for c in cases} == _public_view_callables()
+    canceling_views = AuctionViews(_CancelingPool(env.pool))  # type: ignore[arg-type]
+    for case in cases:
+        with pytest.raises(ViewTimeout) as exc_info:
+            case.call(canceling_views)
+        assert isinstance(exc_info.value.__cause__, errors.QueryCanceled), case.label
+    assert [g.grade for g in env.views.list_grades()] == ["pro"]
 
 
 def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None:
@@ -1059,6 +1107,45 @@ def test_pool_exhausted_and_closed_raise_view_unavailable(env: ViewsEnv) -> None
         with pytest.raises(ViewUnavailable) as exc_info:
             case.call(closed_views)
         assert isinstance(exc_info.value.__cause__, PoolClosed), case.label
+
+    # A pool whose queue of waiting callers is full refuses the next caller at once
+    # (TooManyRequests); that is ViewUnavailable too, and the pool works again after.
+    queue_pool = ConnectionPool(
+        conninfo=env.dsn,
+        kwargs={"options": f"-c search_path={env.schema}"},
+        min_size=1,
+        max_size=1,
+        max_waiting=1,
+        timeout=60.0,
+        open=True,
+    )
+    try:
+        queue_pool.wait(timeout=10.0)
+        queue_views = AuctionViews(queue_pool)
+        waiter_got_a_connection = threading.Event()
+
+        def wait_for_a_connection() -> None:
+            with queue_pool.connection(timeout=60.0):
+                waiter_got_a_connection.set()
+
+        waiter = threading.Thread(target=wait_for_a_connection, daemon=True)
+        with queue_pool.connection(timeout=10.0):
+            waiter.start()
+            deadline = time.monotonic() + 30.0
+            while queue_pool.get_stats().get("requests_waiting", 0) < 1:
+                assert waiter.is_alive(), "the waiter ended before it queued"
+                assert time.monotonic() < deadline, "the waiter never queued"
+                time.sleep(0.005)
+            for case in cases:
+                with pytest.raises(ViewUnavailable) as exc_info:
+                    case.call(queue_views)
+                assert isinstance(exc_info.value.__cause__, TooManyRequests), case.label
+            assert not waiter_got_a_connection.is_set()
+        waiter.join(timeout=30.0)
+        assert waiter_got_a_connection.is_set()
+        assert [g.grade for g in queue_views.list_grades()] == ["pro"]
+    finally:
+        queue_pool.close()
 
 
 # --- Step 1: Transaction helper tests (read-only, timeout, repeatable read) --
@@ -1457,6 +1544,14 @@ def test_seller_fills_visibility_money_offer_filter_and_paging_with_ties(env: Vi
     assert paid_fill.earned_microdollars + paid_fill.fee_microdollars == paid_fill.charged_microdollars
     assert type(paid_fill.earned_microdollars) is int
     assert type(paid_fill.fee_microdollars) is int
+    # The offer-filtered branches return the same paid fill, money included, with and
+    # without a cursor.
+    assert paid_fill in env.views.seller_fills("seller-1", offer_id=g_settled_paid.offer_id)
+    assert paid_fill in env.views.seller_fills(
+        "seller-1",
+        offer_id=g_settled_paid.offer_id,
+        before=(paid_fill.created_at + timedelta(microseconds=1), "a"),
+    )
 
     # Zero-charge settled fill has 0 for charged, earned, and fee.
     zero_fill = by_id[g_zero_charge.grant_id]
@@ -1888,7 +1983,8 @@ def test_list_orders_visibility_status_filter_and_paging_with_ties(env: ViewsEnv
     )
     env.book.resume_offer("s1-o1")
 
-    # Buyer 1 creates 5 orders covering pending_new, new, canceled, rejected, filled.
+    # Buyer 1 creates 5 orders: pending_new, filled, new, canceled and a second new
+    # (none rejected).
     o_pending = env.book.place_order(
         order_id="b1-ord-a",
         grade="pro",
@@ -1933,7 +2029,7 @@ def test_list_orders_visibility_status_filter_and_paging_with_ties(env: ViewsEnv
     o_new_2 = env.book.get_order("b1-ord-e")
     assert o_new_2 is not None and o_new_2.state.status is OrderStatus.NEW
 
-    # Buyer 2 places orders in the same statuses.
+    # Buyer 2 places orders of its own; one of them is rejected.
     _place_funded_order(
         env.book, order_id="b2-ord-1", grade="pro", owner="buyer-2", limit_price=10_000_000, quantity=2
     )
@@ -3208,10 +3304,14 @@ def test_explain_plans_use_indexes_for_every_public_method(env: ViewsEnv) -> Non
                         f"(max allowed {max_grants_needed}):\n{full_plan}"
                     )
 
-        if case.method == "list_orders" and case.has_cursor:
+        if case.method == "list_orders":
+            # Neither the first page nor a later one may sort: the index gives the order.
             for node in nodes:
-                if node.get("Node Type") == "Incremental Sort":
-                    failures.append(f"{case.label} used Incremental Sort:\n{full_plan}")
+                if node.get("Node Type") in ("Sort", "Incremental Sort"):
+                    failures.append(
+                        f"{case.label} sorted ({node.get('Node Type')}):\n{full_plan}"
+                    )
+        if case.method == "list_orders" and case.has_cursor:
             order_nodes = [n for n in nodes if n.get("Relation Name") == "auction_orders"]
             if not order_nodes:
                 failures.append(f"{case.label} did not scan auction_orders:\n{full_plan}")

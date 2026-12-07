@@ -35,7 +35,7 @@ from typing import Any
 
 import psycopg
 from psycopg import errors
-from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout
+from psycopg_pool import ConnectionPool, PoolClosed, PoolTimeout, TooManyRequests
 
 from trusted_router.token_auction.book import (
     MAX_IDENTIFIER_BYTES,
@@ -80,9 +80,10 @@ class ViewUnavailable(AuctionError):
     """No database connection could be obtained from the pool for a view query.
 
     Raised when acquiring a connection fails because the pool is closed
-    (``PoolClosed``) or because no connection became free within the timeout
-    the pool was built with (``PoolTimeout``). ``AuctionViews`` adds no
-    connection-wait bound of its own.
+    (``PoolClosed``), because no connection became free within the timeout
+    the pool was built with (``PoolTimeout``), or because the pool's queue
+    of waiting callers is full (``TooManyRequests``). ``AuctionViews`` adds
+    no connection-wait bound of its own.
     """
 
 
@@ -384,8 +385,8 @@ class AuctionViews:
     Query execution is bounded by ``statement_timeout_ms`` (raising
     ``ViewTimeout`` when exceeded). Waiting for a free connection from
     ``pool`` is bounded solely by the timeout the pool was built with (this
-    class adds no wait bound of its own); an exhausted or closed pool raises
-    ``ViewUnavailable``.
+    class adds no wait bound of its own); a pool that is exhausted, closed, or
+    has a full queue of waiting callers raises ``ViewUnavailable``.
     """
 
     def __init__(
@@ -409,15 +410,16 @@ class AuctionViews:
 
         Sets ``REPEATABLE READ`` when ``repeatable_read`` is true so multi-query
         views observe a single snapshot. Waiting for a connection is bounded
-        only by the timeout the pool was built with; ``PoolTimeout`` and
-        ``PoolClosed`` during acquisition raise ``ViewUnavailable``. PostgreSQL
+        only by the timeout the pool was built with; ``PoolTimeout``,
+        ``PoolClosed`` and ``TooManyRequests`` during acquisition raise
+        ``ViewUnavailable``. PostgreSQL
         ``QueryCanceled`` during the transaction raises ``ViewTimeout`` and
         leaves the pooled connection clean.
         """
         with ExitStack() as stack:
             try:
                 conn = stack.enter_context(self._pool.connection())
-            except (PoolTimeout, PoolClosed) as exc:
+            except (PoolTimeout, PoolClosed, TooManyRequests) as exc:
                 raise ViewUnavailable(
                     "could not obtain a database connection from the pool"
                 ) from exc
