@@ -27,6 +27,8 @@ DECISIONS = (
     "decision-models/baseten-elephant-9b-latest",
     "decision-models/baseten-mammoth-27b-latest",
     "decision-models/baseten-joey-2b-latest",
+    "decision-models/baseten-bison-latest",
+    "decision-models/baseten-groundhog-latest",
 )
 MAMMOTH = "decision-models/baseten-mammoth-27b-latest"
 
@@ -191,6 +193,21 @@ def test_systemone_canary_checks_identity_answer_and_usage(httpx_mock, change):
     payload = json.loads(sent.content)
     assert payload["model"] == MAMMOTH
     assert payload["questions"]["color"]["type"] == "choice"
+
+
+@pytest.mark.parametrize(("requested", "returned"), [
+    ("bison-latest", "bison-31b-latest"),
+    ("groundhog-latest", "groundhog-26b-latest"),
+    ("joey-2b-latest", "joey-latest"),
+])
+def test_systemone_canary_accepts_only_paired_serving_identity(httpx_mock, requested, returned):
+    prefix = "decision-models/baseten-"
+    for actual, valid in [(returned, True), ("mammoth-27b-latest", False), (returned+"-new", False)]:
+        httpx_mock.add_response(url=baseten.SYSTEMONE_URL, json={
+            "model": prefix + actual, "answers": {"color": {"choice": "red"}},
+            "usage": {"input_tokens": 90, "output_tokens": 1},
+        })
+        assert baseten.probe_systemone("test-token", prefix + requested) is valid
 
 
 def _manifest_row(model=MAMMOTH, **changes):
