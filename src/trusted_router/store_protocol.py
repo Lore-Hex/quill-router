@@ -910,9 +910,11 @@ class Store(Protocol):
 
         All callers should use a caller-owned prefix disjoint from payment
         evidence ids (payment reconciliation treats any marker under a payment
-        evidence id as credited). With ``remember_refusal=True``, ``event_id``
-        must start with a non-empty ``kind + ":"`` followed by at least one
-        character; without the flag there is no prefix rule.
+        evidence id as credited). With ``remember_refusal=True`` the store
+        checks it: ``kind`` must be one of ``money.REMEMBERED_REFUSAL_KINDS``
+        (kinds whose id family no payment, grant or transfer uses) and
+        ``event_id`` must be ``kind + ":"`` followed by at least one
+        character. Without the flag there is no rule on either.
 
         On a backend that spreads one balance over several shard rows, debits
         target shard zero; if shard zero is short, idle headroom is moved to
@@ -927,7 +929,9 @@ class Store(Protocol):
         Validation runs before ``event_id`` is looked at on every backend,
         including for already-accepted and already-refused ids: a zero or
         negative amount raises ``ValueError("amount_must_be_positive")`` first,
-        then with ``remember_refusal=True`` a non-matching prefix raises
+        then with ``remember_refusal=True`` a kind outside that set raises
+        ``ValueError("kind_cannot_remember_refusal")`` and, for a kind in it,
+        a non-matching prefix raises
         ``ValueError("event_id_must_start_with_kind")``.
         """
         ...

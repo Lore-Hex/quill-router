@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -12,6 +13,7 @@ from trusted_router.storage_gcp_authorize import (
     authorize_atomic,
     settle_atomic,
 )
+from trusted_router.storage_gcp_counter_dml import transfer_credit_budget
 from trusted_router.storage_gcp_counter_reconcile import audit_typed_invariants
 from trusted_router.storage_gcp_counters import (
     CREDIT_BALANCE_TABLE,
@@ -702,6 +704,151 @@ def test_guarded_debit_remember_refusal_sequence4_reshard_grows_shard_count(
     assert "outcome" not in marker
 
 
+@pytest.mark.parametrize(
+    ("totals", "answer"),
+    [
+        # One shard holds 40 after the merge: short of 80, and remembered.
+        ([10, 30], "refused"),
+        # One shard holds 100 after the merge: the last attempt takes 80 of it.
+        ([10, 90], "accepted"),
+    ],
+)
+def test_guarded_debit_remember_refusal_sequence5_reshard_merges_to_one_shard(
+    monkeypatch: pytest.MonkeyPatch,
+    totals: list[int],
+    answer: str,
+) -> None:
+    """Sequence (5): the shards are merged into one between attempt one and the rebalance.
+
+    The last attempt then finds a single-shard account, whose shard zero is the
+    whole balance, and decides on it as a first attempt on one shard would.
+    """
+    from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+
+    store, database = make_fake_store()
+    workspace_id = f"ws-debit-seq5-{answer}"
+    event_id = f"auction_hold:seq5-{answer}"
+    store._write_entity(
+        "workspace",
+        workspace_id,
+        Workspace(
+            id=workspace_id,
+            name="seq5",
+            owner_user_id="owner",
+            billing_paused=True,
+        ),
+    )
+    _seed_sharded_credit(store, database, workspace_id, totals)
+    rows = database.typed[CREDIT_BALANCE_TABLE]
+    real_rebalance = rebalance_mod.rebalance_credit_for_estimate
+    real_rebalance_tx = rebalance_mod.rebalance_credit_tx
+    rebalance_outcomes: list[str] = []
+    rebalance_tx_shard_counts: list[object] = []
+
+    def spy_rebalance_tx(*args: object, **kwargs: object) -> dict[str, int | str]:
+        rebalance_tx_shard_counts.append(kwargs["shard_count"])
+        return real_rebalance_tx(*args, **kwargs)  # type: ignore[arg-type]
+
+    def reshard_before_rebalance(*args: object, **kwargs: object) -> dict[str, int | str]:
+        if not rebalance_outcomes:
+            reshard = reshard_credit_account(store, workspace_id, 1, apply=True)
+            assert reshard.applied
+            assert rows[(workspace_id, 0)]["total_credits"] == sum(totals)
+            assert (workspace_id, 1) not in rows
+        result = real_rebalance(*args, **kwargs)  # type: ignore[arg-type]
+        rebalance_outcomes.append(str(result["outcome"]))
+        return result
+
+    monkeypatch.setattr(rebalance_mod, "rebalance_credit_tx", spy_rebalance_tx)
+    monkeypatch.setattr(rebalance_mod, "rebalance_credit_for_estimate", reshard_before_rebalance)
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            80,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=True,
+        )
+        == answer
+    )
+
+    # The separate rebalance still asked for the two shards attempt one saw and
+    # found one of them gone. The last attempt read no other shard: it asked
+    # for no rebalance of its own.
+    assert rebalance_outcomes == [rebalance_mod.RebalanceOutcome.INCOMPLETE]
+    assert rebalance_tx_shard_counts == [2]
+    marker = _guarded_debit_marker(database, event_id)
+    assert marker is not None
+    if answer == "refused":
+        assert marker["outcome"] == "refused"
+        assert rows[(workspace_id, 0)]["total_credits"] == sum(totals)
+        assert store.list_credit_movements(workspace_id) == []
+    else:
+        assert "outcome" not in marker
+        assert rows[(workspace_id, 0)]["total_credits"] == sum(totals) - 80
+        assert [
+            (m.movement_id, m.amount_microdollars)
+            for m in store.list_credit_movements(workspace_id)
+        ] == [(event_id, -80)]
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_guarded_debit_on_one_shard_decides_in_one_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+    remember: bool,
+) -> None:
+    """A single-shard account's shard zero is its whole balance.
+
+    A short debit is answered by the first transaction, with or without the
+    flag: no rebalance is asked for and there is no second attempt.
+    """
+    from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
+
+    store, database = make_fake_store()
+    workspace_id = f"ws-debit-one-shard-{remember}"
+    event_id = f"auction_hold:one-shard-{remember}"
+    _seed_sharded_credit(store, database, workspace_id, [40])
+    rows = database.typed[CREDIT_BALANCE_TABLE]
+    rebalances: list[str] = []
+    real_rebalance = rebalance_mod.rebalance_credit_for_estimate
+    real_rebalance_tx = rebalance_mod.rebalance_credit_tx
+
+    def spy_rebalance(*args: object, **kwargs: object) -> dict[str, int | str]:
+        rebalances.append("for_estimate")
+        return real_rebalance(*args, **kwargs)  # type: ignore[arg-type]
+
+    def spy_rebalance_tx(*args: object, **kwargs: object) -> dict[str, int | str]:
+        rebalances.append("tx")
+        return real_rebalance_tx(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(rebalance_mod, "rebalance_credit_for_estimate", spy_rebalance)
+    monkeypatch.setattr(rebalance_mod, "rebalance_credit_tx", spy_rebalance_tx)
+
+    tags_before = len(database.transaction_tags)
+    answer = store.debit_workspace_guarded(
+        workspace_id,
+        80,
+        event_id,
+        kind="auction_hold",
+        remember_refusal=remember,
+    )
+
+    assert answer == ("refused" if remember else "insufficient")
+    assert database.transaction_tags[tags_before:] == [
+        "auto:SpannerStore.debit_workspace_guarded.txn"
+    ]
+    assert rebalances == []
+    assert rows[(workspace_id, 0)]["total_credits"] == 40
+    assert store.list_credit_movements(workspace_id) == []
+    marker = _guarded_debit_marker(database, event_id)
+    if remember:
+        assert marker is not None
+        assert marker["outcome"] == "refused"
+    else:
+        assert marker is None
+
+
 def test_guarded_debit_remember_refusal_truly_short_across_all_shards_at_last_attempt(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -749,7 +896,10 @@ def test_guarded_debit_remember_refusal_truly_short_across_all_shards_at_last_at
     assert marker is not None
     assert marker["outcome"] == "refused"
     assert marker["workspace_id"] == workspace_id
-    assert marker["created_at"]
+    # Whole seconds, like the marker of an accepted debit.
+    assert re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", str(marker["created_at"])
+    )
     assert set(marker) == {"created_at", "workspace_id", "outcome"}
     assert [
         m.movement_id for m in store.list_credit_movements(workspace_id)
@@ -1044,11 +1194,23 @@ def test_guarded_debit_remember_refusal_raises_runtime_error_subclass_on_impossi
         "rebalance_credit_for_estimate",
         lambda *_a, **_kw: {"outcome": rebalance_mod.RebalanceOutcome.INSUFFICIENT},
     )
-    monkeypatch.setattr(
-        rebalance_mod,
-        "rebalance_credit_tx",
-        lambda *_a, **_kw: {"outcome": reported_outcome, "moved_micro": 0, "target_shard": 0},
-    )
+    rows = database.typed[CREDIT_BALANCE_TABLE]
+    moved_inside: list[int] = []
+
+    def lying_rebalance_tx(
+        transaction: object, param_types: object, **kwargs: object
+    ) -> dict[str, int | str]:
+        if reported_outcome == "moved":
+            # Really move 50 of shard one's 90 inside the open transaction:
+            # shard zero then holds 60, still short of 80. The error below has
+            # to take this write back.
+            assert transfer_credit_budget(
+                transaction, param_types, workspace_id, 50, donor_shard=1, target_shard=0
+            )
+            moved_inside.append(50)
+        return {"outcome": reported_outcome, "moved_micro": 0, "target_shard": 0}
+
+    monkeypatch.setattr(rebalance_mod, "rebalance_credit_tx", lying_rebalance_tx)
 
     with pytest.raises(RuntimeError, match="shard zero rejected debit") as exc_info:
         store.debit_workspace_guarded(
@@ -1060,10 +1222,46 @@ def test_guarded_debit_remember_refusal_raises_runtime_error_subclass_on_impossi
         )
 
     assert type(exc_info.value) is not RuntimeError
+    assert moved_inside == ([50] if reported_outcome == "moved" else [])
     assert _guarded_debit_marker(database, event_id) is None
     assert store.list_credit_movements(workspace_id) == []
-    rows = database.typed[CREDIT_BALANCE_TABLE]
-    assert sum(rows[(workspace_id, shard)]["total_credits"] for shard in range(2)) == 100
+    assert [rows[(workspace_id, shard)]["total_credits"] for shard in range(2)] == [10, 90]
+
+
+@pytest.mark.parametrize("remember", [True, False])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": "other"},
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": "REFUSED"},
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": True},
+        {"created_at": "2026-01-01T00:00:00Z", "refused": True},
+    ],
+)
+def test_guarded_debit_takes_only_the_outcome_refused_for_a_remembered_refusal(
+    remember: bool,
+    body: dict[str, object],
+) -> None:
+    """Any other marker under the id stands for a completed operation: "duplicate"."""
+    store, database = make_fake_store()
+    workspace_id = "ws-debit-other-outcome"
+    event_id = "auction_hold:other-outcome"
+    _seed_sharded_credit(store, database, workspace_id, [100])
+    store._write_entity("stripe_event", event_id, body)
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            80,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=remember,
+        )
+        == "duplicate"
+    )
+    assert database.typed[CREDIT_BALANCE_TABLE][(workspace_id, 0)]["total_credits"] == 100
+    assert store.list_credit_movements(workspace_id) == []
+    assert _guarded_debit_marker(database, event_id) == body
 
 
 def test_typed_credit_snapshot_sums_only_configured_shards() -> None:

@@ -30,7 +30,7 @@ from trusted_router.gateway_boot import GatewayBoot
 from trusted_router.money import (
     DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
     check_auto_refill_settings,
-    require_kind_prefixed_event_id,
+    require_remembered_refusal_id,
 )
 from trusted_router.operational_analytics_freshness import (
     BACKEND_MEMORY,
@@ -2570,7 +2570,7 @@ class InMemoryStore:
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
         if remember_refusal:
-            require_kind_prefixed_event_id(event_id, kind)
+            require_remembered_refusal_id(event_id, kind)
         with self._lock:
             if event_id in self.stripe_events:
                 return "refused" if event_id in self.refused_debit_events else "duplicate"

@@ -35,6 +35,7 @@ import pytest
 from psycopg.types.numeric import Int8
 
 from tests.fakes.credit_hold import reserve_for_transfer
+from trusted_router import money
 from trusted_router.routable_payouts import (
     payout_idempotency_entity_id,
     payout_request_fingerprint,
@@ -882,16 +883,24 @@ def test_guarded_debit_remember_refusal_enforces_kind_prefix_namespace(
     store: Store,
     workspace_id: str,
     unique: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """C10: with remember_refusal=True, event_id must start with '<kind>:' + non-empty.
 
     Checked right after the positive-amount check and before the event id is
     looked at, for fresh, already-accepted, and already-refused ids alike.
     Without the flag, the same ids remain accepted as before.
+
+    The test lists two kinds of its own as kinds that may remember a refusal,
+    so that every id it invents is new on a database that is never reset. The
+    list itself is the subject of the next test.
     """
     assert store.credit_workspace_once(workspace_id, 200, f"evt-fund-c10-{unique}")
     debit_kind = f"auction_hold_{unique}"
     other_kind = f"other_kind_{unique}"
+    monkeypatch.setattr(
+        money, "REMEMBERED_REFUSAL_KINDS", frozenset({debit_kind, other_kind})
+    )
 
     # Fresh invalid ids: bare, other kind's prefix, exact "<kind>:", and kind without colon.
     # Use an unaffordable amount (500) so a missing guard would record a refusal.
@@ -926,8 +935,8 @@ def test_guarded_debit_remember_refusal_enforces_kind_prefix_namespace(
             remember_refusal=True,
         )
 
-    # Empty kind cannot be bypassed with a leading colon.
-    with pytest.raises(ValueError, match="event_id_must_start_with_kind"):
+    # An empty kind is not a listed kind, whatever the id looks like.
+    with pytest.raises(ValueError, match="kind_cannot_remember_refusal"):
         store.debit_workspace_guarded(
             workspace_id,
             10,
@@ -1005,13 +1014,103 @@ def test_guarded_debit_remember_refusal_enforces_kind_prefix_namespace(
         == "refused"
     )
 
+    # One character after the colon is enough.
+    shortest = f"{debit_kind}:x"
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            10,
+            shortest,
+            kind=debit_kind,
+            remember_refusal=True,
+        )
+        == "accepted"
+    )
+
     summary = live_credit_summary(workspace_id, store=store)
     assert summary is not None
-    # Ten each for the ids accepted without the flag, and for accepted_other.
-    accepted = len(fresh_bad_ids) + 1
-    assert accepted == 8
+    # Ten each for the ids accepted without the flag, for accepted_other and
+    # for the shortest id.
+    accepted = len(fresh_bad_ids) + 2
+    assert accepted == 9
     assert summary["available"] == 200 - 10 * accepted
     assert len(store.list_credit_movements(workspace_id)) == accepted
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "stripe_checkout",
+        "paypal_capture",
+        "adyen_checkout",
+        "x402",
+        "lifetime_backfill",
+        "trust-backfill",
+        "verification_fee",
+        "AUCTION_HOLD",
+        "auction_hold ",
+        "auction_hold:",
+        "auction_hol",
+    ],
+)
+def test_guarded_debit_remembers_refusals_only_for_listed_kinds(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+    kind: str,
+) -> None:
+    """Only a kind in ``money.REMEMBERED_REFUSAL_KINDS`` may remember a refusal.
+
+    Payment reconciliation reads a marker under a payment's evidence id
+    (``stripe_checkout:<id>``, ``paypal_capture:<id>``, ``x402:<id>`` and the
+    like) as "credited". If a guarded debit of such a kind could remember a
+    refusal under such an id, the payment's own credit would later be turned
+    away as a replay. So the kind is refused before the event id is looked at,
+    nothing is recorded, and the id stays new for the operation that owns it.
+    """
+    assert kind not in money.REMEMBERED_REFUSAL_KINDS
+    assert store.credit_workspace_once(workspace_id, 100, f"evt-fund-kinds-{unique}")
+    evidence_id = f"{kind}:{unique}"
+    listed_kind_id = f"auction_hold:wrong-kind-{unique}"
+
+    # The id has this kind's prefix, the amount is not affordable: without the
+    # rule this call would remember a refusal under ``evidence_id``.
+    for event_id, amount in ((evidence_id, 101), (evidence_id, 60), (listed_kind_id, 101)):
+        with pytest.raises(ValueError, match="kind_cannot_remember_refusal"):
+            store.debit_workspace_guarded(
+                workspace_id,
+                amount,
+                event_id,
+                kind=kind,
+                remember_refusal=True,
+            )
+    # The amount is still judged first.
+    with pytest.raises(ValueError, match="amount_must_be_positive"):
+        store.debit_workspace_guarded(
+            workspace_id,
+            0,
+            evidence_id,
+            kind=kind,
+            remember_refusal=True,
+        )
+    assert store.list_credit_movements(workspace_id) == []
+    before = live_credit_summary(workspace_id, store=store)
+    assert before is not None
+    assert before["available"] == 100
+
+    # Without the flag the kind is as free as before, and a short balance
+    # records nothing.
+    assert (
+        store.debit_workspace_guarded(workspace_id, 101, evidence_id, kind=kind)
+        == "insufficient"
+    )
+
+    # The payment's credit under that id is new, and is granted once.
+    assert store.credit_workspace_once(workspace_id, 100, evidence_id) is True
+    assert store.credit_workspace_once(workspace_id, 100, evidence_id) is False
+    after = live_credit_summary(workspace_id, store=store)
+    assert after is not None
+    assert after["available"] == 200
 
 
 def test_guarded_debit_without_flag_missing_credit_account_answers_insufficient(

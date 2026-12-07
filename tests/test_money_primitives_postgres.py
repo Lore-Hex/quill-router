@@ -207,6 +207,123 @@ def test_postgres_guarded_debit_refusal_write_failure_rolls_back_initial_marker(
     assert conn.balance(workspace_id) == (40, 0, 0)
 
 
+@pytest.mark.parametrize("remember", [True, False])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": "other"},
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": "REFUSED"},
+        {"created_at": "2026-01-01T00:00:00Z", "outcome": True},
+        {"created_at": "2026-01-01T00:00:00Z", "refused": True},
+    ],
+)
+def test_postgres_guarded_debit_takes_only_the_outcome_refused_for_a_remembered_refusal(
+    remember: bool,
+    body: dict[str, object],
+) -> None:
+    """Any other marker under the id stands for a completed operation: "duplicate"."""
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    workspace_id = "ws-pg-other-outcome"
+    event_id = "auction_hold:pg-other-outcome"
+    _seed_workspace(store, conn, workspace_id)
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        100,
+        "evt-pg-other-outcome-fund",
+        provenance=CreditProvenance.system_grant(),
+    )
+    store._write_entity_tx(conn, "stripe_event", event_id, body)
+
+    assert (
+        store.debit_workspace_guarded(
+            workspace_id,
+            80,
+            event_id,
+            kind="auction_hold",
+            remember_refusal=remember,
+        )
+        == "duplicate"
+    )
+    assert conn.balance(workspace_id) == (100, 0, 0)
+    assert store.list_credit_movements(workspace_id) == []
+    assert store._read_entity_tx(conn, "stripe_event", event_id, dict) == body
+
+
+def test_postgres_guarded_debit_replay_reads_the_marker_it_lost_to() -> None:
+    """A replay runs one statement more than before refusals could be remembered.
+
+    The insert that claims the event id cannot say what the marker already
+    there stands for, and an id with a remembered refusal answers "refused"
+    with either flag value. So a call that loses the insert reads the marker
+    by its primary key, flag or no flag. A first call runs what it always ran.
+    """
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    workspace_id = "ws-pg-replay-sql"
+    _seed_workspace(store, conn, workspace_id)
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        100,
+        "evt-pg-replay-fund",
+        provenance=CreditProvenance.system_grant(),
+    )
+    claim = (
+        "INSERT INTO tr_entities (kind, id, body, updated_at) "
+        "VALUES (%s, %s, %s::jsonb, CURRENT_TIMESTAMP) ON CONFLICT (kind, id) DO NOTHING"
+    )
+    read_marker = "SELECT body FROM tr_entities WHERE kind = %s AND id = %s"
+
+    def run(amount: int, event_id: str, **flags: bool) -> tuple[str, list[tuple[str, tuple[object, ...]]]]:
+        start = len(conn.statements)
+        answer = store.debit_workspace_guarded(
+            workspace_id, amount, event_id, kind="auction_hold", **flags
+        )
+        return answer, conn.statements[start:]
+
+    def first_words(ran: list[tuple[str, tuple[object, ...]]]) -> list[str]:
+        return [" ".join(sql.split()[:3]) for sql, _ in ran]
+
+    # First calls: accepted, short without the flag, short with it.
+    answer, ran = run(60, "auction_hold:pg-replay-accepted")
+    assert answer == "accepted"
+    assert ran[0][0] == claim
+    assert first_words(ran) == [
+        "INSERT INTO tr_entities",
+        "UPDATE tr_credit_balance SET",
+        "INSERT INTO tr_credit_movement",
+    ]
+    answer, ran = run(41, "auction_hold:pg-replay-short")
+    assert answer == "insufficient"
+    assert ran[0][0] == claim
+    assert first_words(ran) == [
+        "INSERT INTO tr_entities",
+        "UPDATE tr_credit_balance SET",
+        "DELETE FROM tr_entities",
+    ]
+    answer, ran = run(41, "auction_hold:pg-replay-refused", remember_refusal=True)
+    assert answer == "refused"
+    assert ran[0][0] == claim
+    assert first_words(ran) == [
+        "INSERT INTO tr_entities",
+        "UPDATE tr_credit_balance SET",
+        "INSERT INTO tr_entities",
+    ]
+    assert "ON CONFLICT (kind, id) DO UPDATE" in ran[2][0]
+
+    # Replays: the claim loses, then one read of the marker by its key.
+    for event_id, expected in (
+        ("auction_hold:pg-replay-accepted", "duplicate"),
+        ("auction_hold:pg-replay-refused", "refused"),
+    ):
+        for flags in ({}, {"remember_refusal": True}):
+            answer, ran = run(60, event_id, **flags)
+            assert answer == expected
+            assert [sql for sql, _ in ran] == [claim, read_marker]
+            assert ran[1][1] == ("stripe_event", event_id)
+    assert conn.balance(workspace_id) == (40, 0, 0)
+
+
 def test_postgres_earnings_transfer_moves_money_atomically() -> None:
     conn = sqlite_postgres_conn()
     store = postgres_store_on(conn)

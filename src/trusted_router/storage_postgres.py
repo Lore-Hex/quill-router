@@ -50,7 +50,7 @@ from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
 from trusted_router.money import (
     DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
-    require_kind_prefixed_event_id,
+    require_remembered_refusal_id,
 )
 from trusted_router.operational_analytics_freshness import (
     BACKEND_DIRECT,
@@ -5701,7 +5701,7 @@ class PostgresStore(OperationalAnalyticsReads):
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
         if remember_refusal:
-            require_kind_prefixed_event_id(event_id, kind)
+            require_remembered_refusal_id(event_id, kind)
 
         def debit(conn: Any) -> str:
             created_at = iso_now()
