@@ -368,7 +368,30 @@ locals {
   # a cap; one whose cap was later removed would be passed to Python by
   # c53e80e2b and could be answered by e76361dbd. Going further back
   # follows e76361dbd's notes above.
-  fastpath_release        = "c53e80e2b5a39bcd0b33d3ef0576e7f7e0ed6f4a"
+  # 94b6c4c62: main after #3259. Its fastpath/ changes since c53e80e2b:
+  #   - #3259: the decide shadow queues a credit refusal of Python's that Go
+  #     would have admitted, for up to 2 s, until a credit read settles it:
+  #     still five reads a second, but one read settles every refusal its
+  #     workspace has waiting, and workspaces take turns. On c53e80e2b a
+  #     refusal that found no read left paged at once
+  #     (edge_would_admit_python_refused, funding=limiter), so a burst of
+  #     refusals of one workspace out of credit paged falsely. One that no
+  #     read settles in time pages as before. A credit read that panics
+  #     pages (unread), where c53e80e2b's process ended. The shadow answers
+  #     nothing. Live once a node runs it.
+  #   - #3254: the refusal of an unknown provider.min_privacy names the
+  #     tiers as Python's does since #3254 (open, verified), and the
+  #     provider-choice log line records those two. Which spellings are
+  #     accepted comes from the routing snapshot, as before.
+  #   - tests and test vectors (#3257, #3255, #3256, the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced.
+  # Off switch: pin c53e80e2b again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows c53e80e2b's notes above.
+  fastpath_release        = "94b6c4c62eb4c2d56c679433c8929ae884806e60"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -386,6 +409,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "94b6c4c62eb4c2d56c679433c8929ae884806e60" = {
+      fastpath   = "c1fd8e46a443c83a83e13753b6389ea54f9d4cac03bb2091ecd8772e32691886"
+      sha256sums = "ccdc546912765463ef732ad0aecd2d200271995d0f785b5237e4ad39f820dea1"
+    }
     "c53e80e2b5a39bcd0b33d3ef0576e7f7e0ed6f4a" = {
       fastpath   = "d6c5cbbcc1003d84064fb9f4ed04bfdf1af8f533670ff92cce54d80c7c90c043"
       sha256sums = "5c33c4658861066ca4b0704d5c1b95922bde807ea538e922eb7eb3aefd94fac0"
@@ -704,10 +731,10 @@ resource "google_pubsub_subscription" "fastpath_archive" {
   project = local.gcp_project_id
   name    = "${each.key}-archive"
   topic   = each.value
-  # A Cloud Storage subscription's max_duration must not exceed its
-  # deadline, and the live subscriptions report 300: so says this, and a
-  # plan is clean.
-  ack_deadline_seconds       = 300
+  # Pub/Sub keeps a Cloud Storage subscription's deadline at its
+  # max_duration whatever is asked for, so this says the same, and a plan is
+  # clean. At 300 every apply asked again.
+  ack_deadline_seconds       = 60
   message_retention_duration = "604800s"
 
   expiration_policy {
