@@ -25,6 +25,7 @@ Known limits of this suite — read before trusting it
 
 from __future__ import annotations
 
+import collections
 import copy
 import dataclasses
 import datetime as dt
@@ -4404,6 +4405,9 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
         ("app_categories", ["coding", 1]),
         ("tags", {"team": 1}),
         ("tags", [("team", "a")]),
+        # a dict subclass: the stores' writer would rebuild it as something else
+        ("tags", collections.Counter({"team": "a"})),
+        ("tags", collections.OrderedDict(team="a")),
     ):
         nested = _prepaid_generation(
             refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
@@ -4454,6 +4458,20 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
                 created_at="not-a-timestamp",
             )
         )
+    assert store.get_generation(refused_id) is None
+
+    # A whole number that travels only in the stored record is bounded too:
+    # one of thousands of digits would be kept in memory and refused by the
+    # JSON writer of the other stores.
+    for record_only_field in ("operator_cost_microdollars", "video_duration_seconds"):
+        for too_large in (2**63, 10**4300):
+            oversized = _prepaid_generation(
+                refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK,
+                created_at="not-a-timestamp",
+            )
+            setattr(oversized, record_only_field, too_large)
+            with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+                store.record_prepaid_generation(oversized)
     assert store.get_generation(refused_id) is None
 
     # A speed too small for the generation time readers derive from it.

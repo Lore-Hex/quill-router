@@ -228,6 +228,7 @@ def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_bench
 
     gen = _generation("gen-prepaid-mem", workspace.id, key.hash, "Credits", 4_200)
     gen.tags = {"origin": "pool"}
+    gen.app_categories = ["coding"]
     assert store.record_prepaid_generation(gen) is True
 
     stored = store.get_generation(gen.id)
@@ -236,12 +237,14 @@ def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_bench
     gen.model = "mutated/model"
     gen.total_cost_microdollars = 999_999
     gen.tags["origin"] = "mutated"
+    gen.app_categories.append("mutated")
 
     refetched = store.get_generation(gen.id)
     assert refetched is not None
     assert refetched.model == "openai/gpt-5.4-nano"
     assert refetched.total_cost_microdollars == 4_200
     assert refetched.tags == {"origin": "pool"}
+    assert refetched.app_categories == ["coding"]
     assert usage_calls == []
     assert store.generation_store.provider_benchmarks == []
     assert key.usage_microdollars == 0
