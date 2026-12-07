@@ -647,6 +647,7 @@ class Settings(BaseSettings):
     # Token auction ("Pool"): exchange database connection and minute-tick
     # parameters. Disabled by default until an environment opts in.
     auction_enabled: bool = False
+    auction_docs_enabled: bool = False
     auction_database_url: str | None = Field(default=None, repr=False)
     auction_database_auth: Literal["password", "gcp-iam"] = "password"
     auction_database_schema: str = "auction"
@@ -3286,6 +3287,10 @@ class Settings(BaseSettings):
     @property
     def auction_grade_list(self) -> tuple[str, ...]:
         return parse_auction_grades(self.auction_grades)
+
+    @property
+    def auction_docs_visible(self) -> bool:
+        return self.auction_enabled or self.auction_docs_enabled
 
     @property
     def ses_enabled(self) -> bool:

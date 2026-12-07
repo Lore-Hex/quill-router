@@ -1,0 +1,201 @@
+{% extends "public/_base.html" %}
+{% block body_attributes %}data-docs-code{% endblock %}
+
+{% block body %}
+<section class="marketing-split" aria-label="Pool overview and Python quickstart">
+  <div class="marketing-copy">
+    <span class="eyebrow">Minute-cadence batch auction</span>
+    <h2>What Pool is</h2>
+    <p>Pool is an auction that runs once a minute. You send a batch, name a capability grade instead of a model, the highest price you will pay, and how long you can wait.</p>
+    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route, and each result names the model that ran.</p>
+  </div>
+  <div class="copy-terminal">
+    <div class="code-head"><span>Create and poll</span><span>Python</span></div>
+    <pre><code>import os
+import time
+import requests
+
+root = "{{ api_base_url|replace('/v1', '') }}"
+headers = {
+    "Authorization": f"Bearer {os.environ['TRUSTEDROUTER_API_KEY']}",
+    "Content-Type": "application/json",
+}
+
+created = requests.post(
+    f"{root}/api/beta/batches",
+    headers=headers,
+    json={
+        "endpoint": "/v1/chat/completions",
+        "model": "professional",
+        "pool": {
+            "max_price": "85%",
+            "finish_within": "4h",
+            "on_deadline": "spot",
+        },
+        "requests": [
+            {
+                "custom_id": "summary-001",
+                "body": {
+                    "messages": [{
+                        "role": "user",
+                        "content": "Summarize the main risks in this contract in three bullets.",
+                    }],
+                    "max_tokens": 512,
+                },
+            }
+        ],
+    },
+    timeout=30,
+)
+created.raise_for_status()
+batch = created.json()
+
+while batch["status"] not in {
+    "completed", "failed", "expired", "cancelled"
+}:
+    time.sleep(30)
+    response = requests.get(
+        f"{root}/api/beta/batches/{batch['id']}",
+        headers=headers,
+        timeout=30,
+    )
+    response.raise_for_status()
+    batch = response.json()
+
+print(batch["results"])</code></pre>
+  </div>
+</section>
+
+<section class="public-section docs-section">
+  <div class="copy-terminal">
+    <div class="code-head"><span>Create a Pool batch</span><span>curl</span></div>
+    <pre><code>curl -X POST "{{ api_base_url|replace('/v1', '') }}/api/beta/batches" \
+  -H "Authorization: Bearer $TRUSTEDROUTER_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{
+  "endpoint": "/v1/chat/completions",
+  "model": "professional",
+  "pool": {"max_price": "85%", "finish_within": "4h", "on_deadline": "spot"},
+  "requests": [
+    {
+      "custom_id": "summary-001",
+      "body": {
+        "messages": [{"role": "user", "content": "Summarize the main risks in this contract in three bullets."}],
+        "max_tokens": 512
+      }
+    }
+  ]
+}'</code></pre>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Request fields</h2></div>
+    <div class="panel-body">
+      <div class="model-table-wrap">
+        <table data-reference-table>
+          <thead>
+            <tr>
+              <th>Field</th>
+              <th>What it means</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>model</code></td>
+              <td>The grade: <code>advanced</code>, <code>professional</code>, or <code>efficient</code>. A batch may name its grade either as <code>professional</code> or as <code>trustedrouter/professional</code> (likewise for the other two). A grade is a floor on capability; any model on the grade's list may run a request.</td>
+            </tr>
+            <tr>
+              <td><code>pool.max_price</code></td>
+              <td>The most you pay, as a percent of the grade's index, written as text with a percent sign: <code>"85%"</code>. From <code>"0.01%"</code> to <code>"10000%"</code>. It may be above 100%: when capacity is short, higher bids are filled first.</td>
+            </tr>
+            <tr>
+              <td><code>pool.finish_within</code></td>
+              <td>How long the order may wait: a whole number and a unit (<code>s</code>, <code>m</code>, <code>h</code>, or <code>d</code>), for example <code>"60s"</code>, <code>"5m"</code>, <code>"15m"</code>, <code>"4h"</code>, <code>"2d"</code>, or <code>"7d"</code>. From 60 seconds to 28 days. A longer wait lets you bid lower; it is not a promise that your price is met.</td>
+            </tr>
+            <tr>
+              <td><code>pool.on_deadline</code></td>
+              <td><code>"spot"</code> or <code>"cancel"</code>. <code>on_deadline</code> defaults to "spot". Requests still open at the deadline then run at the ordinary price: each is sent to the router's ordinary alias for the grade (<code>trustedrouter/&lt;grade&gt;</code>, for example <code>trustedrouter/professional</code>), with confidential providers only unless <code>min_privacy</code> is "open", and is charged at the ordinary price of the model that runs it, which can be above your bid. With "cancel" the open requests are not run and not charged.</td>
+            </tr>
+            <tr>
+              <td><code>pool.min_privacy</code></td>
+              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. During the auction every order is served by confidential providers only, whatever this field says. The field decides the run at the ordinary price after a missed deadline: with "confidential" that run is limited to confidential providers of the grade's alias; with "open" it may use any provider of the alias (more capacity, no confidentiality promise for that run). Any other value is refused with HTTP 400.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>What a Pool batch may contain</h2></div>
+    <div class="panel-body">
+      <ul class="check-list">
+        <li>Text only: no image, audio, or file parts.</li>
+        <li>Endpoints: <code>/v1/chat/completions</code>, <code>/v1/responses</code>, and <code>/v1/messages</code> (not embeddings).</li>
+        <li>No <code>provider</code>, <code>models</code>, web search, orchestration tools, or <code>n</code> above 1.</li>
+        <li>At most 50,000 requests per batch.</li>
+        <li>A request that names no output cap gets 4096 output tokens.</li>
+      </ul>
+      <p>Send Pool batches to the default API host shown in the example (<span class="mono">{{ api_base_url|replace('/v1', '') }}</span>); other API hosts may not run Pool yet.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Money, holds, and status codes</h2></div>
+    <div class="panel-body">
+      <p>When the batch is accepted, its worst case at your limit is held from your credits (each request's input is counted by the bytes of its body, its output by its cap). You are charged for the tokens that ran, at the price of the round that ran them; what is left of the hold is released when the order is final.</p>
+      <ul class="check-list">
+        <li><strong>HTTP 402</strong>: your credits do not cover the hold, so the batch is refused.</li>
+        <li><strong>HTTP 403</strong>: API keys that carry a spend cap are refused for now.</li>
+        <li><strong>HTTP 503</strong>: Pool or its index is not available right now. Try again later, or send the batch without the <code>pool</code> block.</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Rate card</h2></div>
+    <div class="panel-body">
+      <p>One price covers every kind of token: an output token costs four times an input token, and a cached input token one tenth of one.</p>
+      <p class="muted">{% if pool_index_as_of %}Index as of {{ pool_index_as_of }}.{% else %}Index date not published.{% endif %} Rates below are at 100% of each grade's index.</p>
+      <div class="model-table-wrap">
+        <table data-reference-table>
+          <thead>
+            <tr>
+              <th>Grade</th>
+              <th>Index ($/1B tokens)</th>
+              <th>Input ($/1M)</th>
+              <th>Output ($/1M)</th>
+              <th>Cached input ($/1M)</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in pool_rate_card %}
+            <tr>
+              <td>{{ row.label }} (<code>{{ row.grade }}</code>)</td>
+              {% if row.published %}
+              <td class="mono">{{ row.index }}</td>
+              <td class="mono">{{ row.input }}</td>
+              <td class="mono">{{ row.output }}</td>
+              <td class="mono">{{ row.cached_input }}</td>
+              {% else %}
+              <td colspan="4">not published</td>
+              {% endif %}
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p>At a <code>max_price</code> of 85% the rates are 85% of these.</p>
+      <p>A bid is a percent of the grade's index, not a discount on one model's list price, so compare these rates with the ordinary price of the model you would otherwise call. See the <a href="/index">token index</a> for grade definitions and published index levels.</p>
+    </div>
+  </div>
+
+  <div class="panel">
+    <div class="panel-head"><h2>Results and batch lifecycle</h2></div>
+    <div class="panel-body">
+      <p>Each result names the model that ran, and the provider is named only where it has chosen to be.</p>
+      <p>See the <a href="/docs/batch">Batch API documentation</a> for polling, results, storage, and retention of batches.</p>
+    </div>
+  </div>
+</section>
+{% endblock %}

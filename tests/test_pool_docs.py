@@ -1,0 +1,498 @@
+from __future__ import annotations
+
+import ast
+import json
+import re
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
+
+from trusted_router.config import Settings
+from trusted_router.content import token_index
+from trusted_router.dashboard import (
+    PUBLIC_PAGES,
+    format_pool_dollars,
+    pool_rate_card_rows,
+)
+from trusted_router.main import create_app
+from trusted_router.seo_meta import SEO_DESCRIPTION_MAX_LENGTH, SEO_DESCRIPTION_MIN_LENGTH
+
+
+def _settings(**overrides: Any) -> Settings:
+    base: dict[str, Any] = {
+        "environment": "test",
+        "sentry_dsn": None,
+        "internal_gateway_token": None,
+        "stripe_secret_key": None,
+        "stripe_webhook_secret": None,
+        "google_client_id": None,
+        "google_client_secret": None,
+        "google_oauth_redirect_url": None,
+        "github_client_id": None,
+        "github_client_secret": None,
+        "github_oauth_redirect_url": None,
+        "email_signup_enabled": True,
+        "wallet_signup_enabled": True,
+    }
+    base.update(overrides)
+    return Settings(**base)
+
+
+def _client(**overrides: Any) -> TestClient:
+    return TestClient(create_app(_settings(**overrides), init_observability=False))
+
+
+@pytest.fixture(scope="module")
+def pool_client() -> TestClient:
+    return _client(auction_docs_enabled=True)
+
+
+def _collapsed_text(node: Any) -> str:
+    return " ".join(node.get_text(" ").split())
+
+
+def test_auction_docs_switch_default_truth_table_and_read_only() -> None:
+    default = _settings()
+    assert default.auction_enabled is False
+    assert default.auction_docs_enabled is False
+    assert default.auction_docs_visible is False
+
+    docs_only = _settings(auction_docs_enabled=True)
+    assert docs_only.auction_enabled is False
+    assert docs_only.auction_docs_enabled is True
+    assert docs_only.auction_docs_visible is True
+
+    auction_only = _settings(
+        auction_enabled=True,
+        auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        auction_docs_enabled=False,
+    )
+    assert auction_only.auction_enabled is True
+    assert auction_only.auction_docs_enabled is False
+    assert auction_only.auction_docs_visible is True
+
+    both = _settings(
+        auction_enabled=True,
+        auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        auction_docs_enabled=True,
+    )
+    assert both.auction_docs_visible is True
+
+    with pytest.raises((AttributeError, ValueError)):
+        default.auction_docs_visible = True  # type: ignore[misc]
+
+
+def test_pool_docs_hidden_by_default(client: TestClient) -> None:
+    assert "docs/pool" not in PUBLIC_PAGES
+
+    for path in ("/docs/pool", "/docs/pool/"):
+        assert client.get(path).status_code == 404
+        assert client.head(path).status_code == 404
+
+    for path in (
+        "/llms.txt",
+        "/.well-known/llms.txt",
+        "/docs/llms.txt",
+        "/docs/llms-full.txt",
+        "/llms-full.txt",
+        "/sitemap.xml",
+        "/sitemap-core.xml",
+        "/docs",
+    ):
+        resp = client.get(path)
+        assert resp.status_code == 200, path
+        assert "/docs/pool" not in resp.text, path
+
+
+def test_agent_listings_and_sitemap_diff_exactly_when_visible(
+    client: TestClient,
+    pool_client: TestClient,
+) -> None:
+    # /llms.txt and /.well-known/llms.txt
+    off_llms = client.get("/llms.txt").text
+    on_llms = pool_client.get("/llms.txt").text
+    assert client.get("/.well-known/llms.txt").text == off_llms
+    assert pool_client.get("/.well-known/llms.txt").text == on_llms
+
+    expected_llms_line = (
+        "- [Pool: batch inference at auction prices](https://trustedrouter.com/docs/pool)"
+    )
+    on_llms_lines = on_llms.splitlines()
+    batch_idx = on_llms_lines.index("- [Batch API](https://trustedrouter.com/docs/batch)")
+    assert on_llms_lines[batch_idx + 1] == expected_llms_line
+    del on_llms_lines[batch_idx + 1]
+    assert "\n".join(on_llms_lines) + ("\n" if on_llms.endswith("\n") else "") == off_llms
+
+    # /docs/llms.txt
+    expected_docs_line = (
+        '- Pool (batch inference at the minute auction\'s price; add a "pool" block '
+        "to POST /api/beta/batches): https://trustedrouter.com/docs/pool"
+    )
+    off_docs_llms = client.get("/docs/llms.txt").text
+    on_docs_llms = pool_client.get("/docs/llms.txt").text
+    on_docs_lines = on_docs_llms.splitlines()
+    batch_idx = on_docs_lines.index("- Batch API: https://trustedrouter.com/docs/batch")
+    assert on_docs_lines[batch_idx + 1] == expected_docs_line
+    del on_docs_lines[batch_idx + 1]
+    assert (
+        "\n".join(on_docs_lines) + ("\n" if on_docs_llms.endswith("\n") else "")
+        == off_docs_llms
+    )
+
+    # /docs/llms-full.txt and /llms-full.txt
+    off_full = client.get("/docs/llms-full.txt").text
+    on_full = pool_client.get("/docs/llms-full.txt").text
+    assert client.get("/llms-full.txt").text == off_full
+    assert pool_client.get("/llms-full.txt").text == on_full
+
+    on_full_lines = on_full.splitlines()
+    batch_idx = on_full_lines.index("- Batch API: https://trustedrouter.com/docs/batch")
+    assert on_full_lines[batch_idx + 1] == expected_docs_line
+    del on_full_lines[batch_idx + 1]
+    assert "\n".join(on_full_lines) + ("\n" if on_full.endswith("\n") else "") == off_full
+
+    # Sitemap includes /docs/pool when on, and /docs navigation stays untouched.
+    assert (
+        "<loc>https://trustedrouter.com/docs/pool</loc>"
+        in pool_client.get("/sitemap-core.xml").text
+    )
+    assert "/docs/pool" not in pool_client.get("/docs").text
+
+
+def test_pool_docs_visible_with_docs_flag_metadata_and_headers(
+    pool_client: TestClient,
+) -> None:
+    for path in ("/docs/pool", "/docs/pool/"):
+        assert pool_client.get(path).status_code == 200
+        assert pool_client.head(path).status_code == 200
+
+    pool_resp = pool_client.get("/docs/pool")
+    batch_resp = pool_client.get("/docs/batch")
+
+    soup = BeautifulSoup(pool_resp.text, "html.parser")
+    canonical = soup.find("link", rel="canonical")
+    assert canonical is not None
+    assert canonical.get("href") == "https://trustedrouter.com/docs/pool"
+
+    title_tag = soup.find("title")
+    assert title_tag is not None
+    assert title_tag.get_text() == "Pool: Batch Inference at Auction Prices | TrustedRouter"
+    assert len(title_tag.get_text()) <= 60
+
+    desc_tag = soup.find("meta", attrs={"name": "description"})
+    assert desc_tag is not None
+    desc = str(desc_tag.get("content") or "")
+    assert SEO_DESCRIPTION_MIN_LENGTH <= len(desc) <= SEO_DESCRIPTION_MAX_LENGTH
+    assert not desc.endswith("...")
+
+    assert len(soup.find_all("h1")) == 1
+
+    # Baseline security headers match other public docs pages.
+    for header in (
+        "content-type",
+        "strict-transport-security",
+        "x-content-type-options",
+        "x-frame-options",
+        "referrer-policy",
+        "vary",
+    ):
+        assert pool_resp.headers.get(header) == batch_resp.headers.get(header), header
+    assert pool_resp.headers.get("x-content-type-options") == "nosniff"
+    assert pool_resp.headers.get("x-frame-options") == "SAMEORIGIN"
+    assert pool_resp.headers.get("referrer-policy") == "strict-origin-when-cross-origin"
+    assert (
+        "content-security-policy" in pool_resp.headers
+        or "content-security-policy-report-only" in pool_resp.headers
+    )
+    assert set(pool_resp.headers.keys()) == set(batch_resp.headers.keys())
+
+
+def test_pool_docs_visible_with_auction_enabled_without_db_connection() -> None:
+    auction_client = _client(
+        auction_enabled=True,
+        auction_database_url="postgresql://unused@127.0.0.1:9/unused",
+        auction_docs_enabled=False,
+    )
+
+    resp = auction_client.get("/docs/pool")
+    assert resp.status_code == 200
+    assert "Pool: Batch Inference at Auction Prices" in resp.text
+    assert "/docs/pool" in auction_client.get("/llms.txt").text
+    assert "/docs/pool" in auction_client.get("/docs/llms.txt").text
+    assert "/docs/pool" in auction_client.get("/docs/llms-full.txt").text
+    assert (
+        "<loc>https://trustedrouter.com/docs/pool</loc>"
+        in auction_client.get("/sitemap-core.xml").text
+    )
+
+
+def test_pool_docs_content_examples_wording_and_hygiene(
+    pool_client: TestClient,
+) -> None:
+    resp = pool_client.get("/docs/pool")
+    assert resp.status_code == 200
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    main = soup.find("main")
+    assert main is not None
+
+    # Security / template hygiene in the page's own content block.
+    for script in main.find_all("script"):
+        assert script.get("src"), "inline <script> found in <main>"
+    assert main.find("style") is None
+    for tag in main.find_all(True):
+        for attr in tag.attrs:
+            assert not attr.lower().startswith("on"), f"inline handler {attr} on <{tag.name}>"
+
+    code_blocks = [block.get_text() for block in main.find_all("code")]
+    pre_blocks = [pre.get_text() for pre in main.find_all("pre")]
+    assert len(pre_blocks) >= 2
+    python_example = pre_blocks[0]
+    curl_example = pre_blocks[1]
+
+    # Exact Python example checks.
+    for needle in (
+        'root = "https://api.trustedrouter.com"',
+        'f"{root}/api/beta/batches"',
+        '"endpoint": "/v1/chat/completions"',
+        '"model": "professional"',
+        '"max_price": "85%"',
+        '"finish_within": "4h"',
+        '"on_deadline": "spot"',
+        '"custom_id"',
+        '"max_tokens": 512',
+        "time.sleep(30)",
+    ):
+        assert needle in python_example, needle
+    py_pool_match = re.search(r'"pool":\s*(\{[^}]*\})', python_example)
+    assert py_pool_match is not None
+    assert ast.literal_eval(py_pool_match.group(1)) == {
+        "max_price": "85%",
+        "finish_within": "4h",
+        "on_deadline": "spot",
+    }
+    assert "min_privacy" not in python_example
+
+    # Exact one-line pool JSON block in curl example, and valid JSON payload.
+    assert (
+        '"pool": {"max_price": "85%", "finish_within": "4h", "on_deadline": "spot"}'
+        in curl_example
+    )
+    assert "min_privacy" not in curl_example
+    match = re.search(r"-d '(\{.*\})'", curl_example, re.DOTALL)
+    assert match is not None
+    curl_payload = json.loads(match.group(1))
+    assert curl_payload["endpoint"] == "/v1/chat/completions"
+    assert curl_payload["model"] == "professional"
+    assert curl_payload["pool"] == {
+        "max_price": "85%",
+        "finish_within": "4h",
+        "on_deadline": "spot",
+    }
+    assert len(curl_payload["requests"]) == 1
+    assert curl_payload["requests"][0]["body"]["max_tokens"] == 512
+    assert any("pool" in block for block in code_blocks)
+
+    # Reference table of request fields, including pool.min_privacy after pool.on_deadline.
+    tables = main.find_all("table", attrs={"data-reference-table": True})
+    assert len(tables) == 2
+    fields_tbody = tables[0].find("tbody")
+    assert fields_tbody is not None
+    field_rows = fields_tbody.find_all("tr")
+    field_names = [_collapsed_text(tr.find_all("td")[0]) for tr in field_rows]
+    assert field_names == [
+        "model",
+        "pool.max_price",
+        "pool.finish_within",
+        "pool.on_deadline",
+        "pool.min_privacy",
+    ]
+    on_deadline_text = _collapsed_text(field_rows[3].find_all("td")[1])
+    assert 'with confidential providers only unless min_privacy is "open"' in on_deadline_text
+    min_privacy_text = _collapsed_text(field_rows[4].find_all("td")[1])
+    for phrase in (
+        '"confidential"',
+        '"open"',
+        "the default",
+        "whatever this field says",
+        "any provider of the alias",
+        "no confidentiality promise",
+        "HTTP 400",
+    ):
+        assert phrase in min_privacy_text, phrase
+
+    # Key phrases across D4 c, d, e, f, g in collapsed text.
+    main_text = _collapsed_text(main)
+    for phrase in (
+        "In the auction every request runs on a confidential-compute route",
+        'defaults to "spot"',
+        "trustedrouter/professional",
+        "with confidential providers only unless",
+        "which can be above your bid",
+        "not run and not charged",
+        "above 100%",
+        "60 seconds to 28 days",
+        "4096",
+        "50,000",
+        "other API hosts may not run Pool yet",
+        "402",
+        "403",
+        "503",
+        "names the model that ran",
+        "provider is named only where it has chosen to be",
+        "At a max_price of 85% the rates are 85% of these.",
+        "A bid is a percent of the grade's index, not a discount on one model's list price",
+    ):
+        assert phrase in main_text, phrase
+    assert (
+        "Send Pool batches to the default API host shown in the example "
+        "(https://api.trustedrouter.com); other API hosts may not run Pool yet."
+        in " ".join(main.get_text().split())
+    )
+
+    # Links to /index and /docs/batch inside main.
+    hrefs = {a.get("href") for a in main.find_all("a")}
+    assert "/index" in hrefs
+    assert "/docs/batch" in hrefs
+
+    # Forbidden and removed wording across visible page text.
+    # Strip <script> and <style> before extracting visible text across the whole page.
+    visible_soup = BeautifulSoup(resp.text, "html.parser")
+    for non_visible in visible_soup.find_all(["script", "style"]):
+        non_visible.decompose()
+    visible_text = _collapsed_text(visible_soup)
+    assert re.search(r"\b(?:sell\w*|sold\w*|resell\w*)\b", visible_text, re.IGNORECASE) is None
+    assert re.search(r"\b(?:lowest|best)\b", main_text, re.IGNORECASE) is None
+    assert "non-confidential" not in visible_text.lower()
+    assert "Every Pool request runs" not in visible_text
+    assert "regional hosts" not in visible_text.lower()
+
+
+@pytest.mark.parametrize(
+    ("amount", "expected"),
+    [
+        (Decimal(35_945_945) / Decimal(100_000_000), "$0.3595"),
+        (Decimal(35_945_945) / Decimal(25_000_000), "$1.438"),
+        (Decimal(35_945_945) / Decimal(1_000_000_000), "$0.03595"),
+        (Decimal("0.10"), "$0.10"),
+        (Decimal("12.5"), "$12.50"),
+        (Decimal("0.008648648"), "$0.008649"),
+        (Decimal("1234.56"), "$1,234.56"),
+        (Decimal("1500"), "$1,500.00"),
+        (Decimal("0.000012345"), "$0.00001235"),
+        (Decimal("0.99996"), "$1.00"),
+    ],
+)
+def test_format_pool_dollars(amount: Decimal, expected: str) -> None:
+    rendered = format_pool_dollars(amount)
+    assert rendered == expected
+    assert "e" not in rendered.lower()
+
+
+def test_pool_rate_card_worked_example_and_row_order() -> None:
+    rows = pool_rate_card_rows({"B": {"value": 133}})
+    assert [row["grade"] for row in rows] == ["advanced", "professional", "efficient"]
+
+    adv, pro, eff = rows
+    assert adv["published"] is False
+    assert adv["input"] == "not published"
+    assert eff["published"] is False
+    assert eff["input"] == "not published"
+
+    assert pro["published"] is True
+    assert pro["index_level"] == 133_000_000
+    assert pro["price_at_100"] == 35_945_945
+    assert pro["index"] == "$133"
+    assert pro["input"] == "$0.3595"
+    assert pro["output"] == "$1.438"
+    assert pro["cached_input"] == "$0.03595"
+
+
+@pytest.mark.parametrize(
+    "bad_quotes",
+    [
+        {"A": {"value": 963}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": None}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": True}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": False}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": "133"}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": 0}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": -10}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": float("nan")}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": float("inf")}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": float("-inf")}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": 133, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": 10**12}, "C": {"value": 32}},
+        {"A": {"value": 963}, "B": {"value": 1e-12}, "C": {"value": 32}},
+    ],
+)
+def test_pool_rate_card_malformed_quotes_degrade_safely(
+    monkeypatch: pytest.MonkeyPatch,
+    pool_client: TestClient,
+    bad_quotes: dict[str, object],
+) -> None:
+    rows = pool_rate_card_rows(bad_quotes)
+    adv, pro, eff = rows
+    assert adv["published"] is True
+    assert eff["published"] is True
+    assert pro["published"] is False
+    assert pro["index"] == "not published"
+    assert pro["input"] == "not published"
+    assert pro["output"] == "not published"
+    assert pro["cached_input"] == "not published"
+
+    monkeypatch.setattr(token_index, "QUOTES", bad_quotes)
+    resp = pool_client.get("/docs/pool")
+    assert resp.status_code == 200
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    tables = soup.find_all("table", attrs={"data-reference-table": True})
+    assert len(tables) == 2
+    rate_rows = tables[1].find("tbody").find_all("tr")  # type: ignore[union-attr]
+    assert len(rate_rows) == 3
+    assert str(adv["input"]) in _collapsed_text(rate_rows[0])
+    assert "not published" in _collapsed_text(rate_rows[1])
+    assert str(eff["input"]) in _collapsed_text(rate_rows[2])
+
+
+def test_pool_docs_renders_real_index_data(pool_client: TestClient) -> None:
+    expected_rows = pool_rate_card_rows(token_index.QUOTES)
+    assert all(row["published"] is True for row in expected_rows)
+
+    resp = pool_client.get("/docs/pool")
+    assert resp.status_code == 200
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    main_text = _collapsed_text(soup.find("main"))
+    assert f"Index as of {token_index.AS_OF}" in main_text
+
+    tables = soup.find_all("table", attrs={"data-reference-table": True})
+    assert len(tables) == 2
+    tbody = tables[1].find("tbody")
+    assert tbody is not None
+    rendered_rows = tbody.find_all("tr")
+    assert len(rendered_rows) == 3
+
+    for tr, expected in zip(rendered_rows, expected_rows, strict=True):
+        cells = [" ".join(td.get_text().split()) for td in tr.find_all("td")]
+        assert cells == [
+            f"{expected['label']} ({expected['grade']})",
+            expected["index"],
+            expected["input"],
+            expected["output"],
+            expected["cached_input"],
+        ]
+
+
+def test_pool_docs_service_surface_isolation() -> None:
+    control_client = _client(service_surface="control", auction_docs_enabled=True)
+    assert control_client.get("/docs/pool").status_code == 404
+    assert control_client.get("/docs/pool/").status_code == 404
+
+    public_client = _client(service_surface="public", auction_docs_enabled=True)
+    assert public_client.get("/docs/pool").status_code == 200
+    assert public_client.get("/docs/pool/").status_code == 200

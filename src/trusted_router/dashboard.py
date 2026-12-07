@@ -11,7 +11,7 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import lru_cache
 from itertools import combinations
 from pathlib import Path
@@ -96,6 +96,7 @@ from trusted_router.competitor_comparisons import (
     VERIFIED_ON as COMPETITOR_COMPARISONS_VERIFIED_ON,
 )
 from trusted_router.config import Settings
+from trusted_router.content import token_index as _token_index
 from trusted_router.content.blog import (
     FEATURED_SLUGS,
     BlogPost,
@@ -169,6 +170,8 @@ from trusted_router.seo_meta import (
 )
 from trusted_router.speech import SPEECH_MODELS, speech_metadata
 from trusted_router.storage_models import BedrockGroupBuyPledge
+from trusted_router.token_auction import GRADE_INDEX_CODES
+from trusted_router.token_auction.pricing import price_at
 from trusted_router.transcription import TRANSCRIPTION_MODELS, transcription_metadata
 from trusted_router.web_fetch import FETCH_MODEL_ID, fetch_metadata, fetch_price_label
 
@@ -2621,6 +2624,101 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
     ),
 }
 
+# Pool documentation stays out of PUBLIC_PAGES while feature-flagged so the
+# sitemap and other listings cannot pick it up when auction_docs_visible is off.
+_POOL_DOCS_PAGE = PublicPage(
+    template="public/pool_docs.html",
+    title="Pool: Batch Inference at Auction Prices",
+    description=(
+        "Send a batch with a capability grade, highest price and deadline. "
+        "Pool runs it in confidential compute when the minute auction price "
+        "is at or below your limit."
+    ),
+)
+
+_POOL_RATE_CARD_GRADES: tuple[tuple[str, str], ...] = (
+    ("advanced", "Advanced"),
+    ("professional", "Professional"),
+    ("efficient", "Efficient"),
+)
+
+
+def format_pool_dollars(amount: Decimal) -> str:
+    """Format a positive USD amount with 4 significant figures and at least 2 decimal places."""
+    if not amount.is_finite() or amount <= 0:
+        raise ValueError("amount must be a finite positive Decimal")
+    decimals = max(2, 3 - amount.adjusted())
+    rounded = amount.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    if decimals > 2:
+        new_decimals = max(2, 3 - rounded.adjusted())
+        if new_decimals < decimals:
+            decimals = new_decimals
+            rounded = rounded.quantize(Decimal(1).scaleb(-decimals), rounding=ROUND_HALF_UP)
+    fixed = f"{rounded:,.{decimals}f}"
+    integer_part, frac_part = fixed.split(".")
+    trimmed_frac = frac_part.rstrip("0")
+    if len(trimmed_frac) < 2:
+        trimmed_frac = frac_part[:2]
+    return f"${integer_part}.{trimmed_frac}"
+
+
+def pool_rate_card_rows(quotes: Mapping[str, object]) -> list[dict[str, object]]:
+    """Compute the 100%-of-index Pool rate card rows for Advanced, Professional, Efficient."""
+    rows: list[dict[str, object]] = []
+    for grade, label in _POOL_RATE_CARD_GRADES:
+        code = GRADE_INDEX_CODES[grade]
+        entry = quotes.get(code) if isinstance(quotes, Mapping) else None
+        raw_value = entry.get("value") if isinstance(entry, Mapping) else None
+        index_level: int | None = None
+        price_at_100: int | None = None
+        index_display = "not published"
+        input_display = "not published"
+        output_display = "not published"
+        cached_display = "not published"
+        if (
+            not isinstance(raw_value, bool)
+            and isinstance(raw_value, int | float)
+            and math.isfinite(raw_value)
+            and raw_value > 0
+        ):
+            try:
+                quote_dollars = Decimal(str(raw_value))
+                candidate_level = int(
+                    (quote_dollars * Decimal(MICRODOLLARS_PER_DOLLAR)).to_integral_value(
+                        rounding=ROUND_HALF_UP
+                    )
+                )
+                if candidate_level > 0:
+                    candidate_price = price_at(candidate_level, 10_000)
+                    price_dec = Decimal(candidate_price)
+                    index_level = candidate_level
+                    price_at_100 = candidate_price
+                    index_display = (
+                        f"${int(quote_dollars):,}"
+                        if quote_dollars == quote_dollars.to_integral_value()
+                        else format_pool_dollars(quote_dollars)
+                    )
+                    input_display = format_pool_dollars(price_dec / Decimal(100_000_000))
+                    output_display = format_pool_dollars(price_dec / Decimal(25_000_000))
+                    cached_display = format_pool_dollars(price_dec / Decimal(1_000_000_000))
+            except (InvalidOperation, ValueError, OverflowError):
+                pass
+        rows.append(
+            {
+                "grade": grade,
+                "label": label,
+                "code": code,
+                "published": price_at_100 is not None,
+                "index_level": index_level,
+                "price_at_100": price_at_100,
+                "index": index_display,
+                "input": input_display,
+                "output": output_display,
+                "cached_input": cached_display,
+            }
+        )
+    return rows
+
 
 def _format_uptime(value: float | None, decimals: int = 4) -> str:
     """Render an uptime percentage. Caps display at "99.99%" — claiming
@@ -3769,6 +3867,24 @@ def public_page_html(
             else free_api if free_api is not None
             else None
         ),
+    )
+
+
+def pool_docs_html(settings: Settings) -> str:
+    as_of = (
+        _token_index.AS_OF
+        if isinstance(_token_index.AS_OF, str) and _token_index.AS_OF.strip()
+        else None
+    )
+    quotes = _token_index.QUOTES if isinstance(_token_index.QUOTES, Mapping) else {}
+    return _render_public_page(
+        settings,
+        _POOL_DOCS_PAGE,
+        path="/docs/pool",
+        extra_context={
+            "pool_index_as_of": as_of,
+            "pool_rate_card": pool_rate_card_rows(quotes),
+        },
     )
 
 
@@ -5825,7 +5941,9 @@ def sitemap_core_xml(settings: Settings) -> str:
     paths: list[tuple[str, str, str]] = []
     # Published docs are registered with their page metadata. Derive their
     # sitemap entries here so a new guide cannot be lost in a second manual list.
-    doc_paths = (f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/"))
+    doc_paths = [f"/{slug}" for slug in PUBLIC_PAGES if slug == "docs" or slug.startswith("docs/")]
+    if settings.auction_docs_visible:
+        doc_paths.append("/docs/pool")
     for path in dict.fromkeys((*SEO_CORE_PATHS, *doc_paths)):
         paths.append((path, "daily" if path in {"/models", "/providers"} else "weekly", "0.9"))
     for post in published_posts():
@@ -5999,6 +6117,11 @@ def llms_txt(settings: Settings) -> str:
         f"- [API key spend controls](https://{domain}/docs/spend-controls)",
         f"- [Model precision metadata](https://{domain}/docs/model-precision)",
         f"- [Batch API](https://{domain}/docs/batch)",
+        *(
+            (f"- [Pool: batch inference at auction prices](https://{domain}/docs/pool)",)
+            if settings.auction_docs_visible
+            else ()
+        ),
         f"- [Decision models](https://{domain}/docs/decide)",
         f"- [Video generation](https://{domain}/docs/video)",
         f"- [Request tagging and cost allocation](https://{domain}/docs/tagging)",
@@ -6246,6 +6369,13 @@ def docs_llms_txt(settings: Settings) -> str:
             f"- API key spend controls: https://{domain}/docs/spend-controls",
             f"- Model precision metadata: https://{domain}/docs/model-precision",
             f"- Batch API: https://{domain}/docs/batch",
+            *(
+                (
+                    f'- Pool (batch inference at the minute auction\'s price; add a "pool" block to POST /api/beta/batches): https://{domain}/docs/pool',
+                )
+                if settings.auction_docs_visible
+                else ()
+            ),
             f"- Decision models (POST {DECIDE_PATH}): https://{domain}/docs/decide",
             f"- Video generation: https://{domain}/docs/video",
             f"- AI gateway comparison directory: https://{domain}/compare",
@@ -6386,6 +6516,13 @@ def docs_llms_full_txt(settings: Settings) -> str:
         f"- API key spend controls: https://{domain}/docs/spend-controls",
         f"- Model precision metadata: https://{domain}/docs/model-precision",
         f"- Batch API: https://{domain}/docs/batch",
+        *(
+            (
+                f'- Pool (batch inference at the minute auction\'s price; add a "pool" block to POST /api/beta/batches): https://{domain}/docs/pool',
+            )
+            if settings.auction_docs_visible
+            else ()
+        ),
         f"- Decision models (POST {DECIDE_PATH}): https://{domain}/docs/decide",
         f"- Video generation: https://{domain}/docs/video",
         f"- Blog: https://{domain}/blog",
