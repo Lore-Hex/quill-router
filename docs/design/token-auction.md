@@ -399,7 +399,10 @@ The exchange asks the ledger for three things: one hold per order, one
 charge per grant that cost anything, and one release per order. It writes
 them as rows in `auction_ledger_outbox`, each with an idempotency key, and a
 worker (`ledger.py`) applies them. A grant whose charge rounds to zero gets
-no charge row. Requests in an auction order do not go through per-request
+no charge row. Neither does a grant whose requests were delivered with no
+tokens at all, which is how requests the provider refused as invalid are
+reported: the work counts as done and nothing is charged. Requests in an
+auction order do not go through per-request
 authorize and settle. A grant usually covers many requests, but a round can
 split an order into grants as small as one request, so the charges are
 bounded by the order's requests and not by a constant.
@@ -411,7 +414,9 @@ ledger already has, and no reservation:
   taken out of the buyer's balance with the ledger's guarded debit, the
   call that takes the identity-check fee. It refuses to overdraw, it is
   applied once for its event id, and it leaves a movement of kind
-  `auction_hold`. A debit the ledger refuses is a refused hold.
+  `auction_hold`. A debit the ledger refuses is a refused hold, and the
+  ledger remembers the refusal under the same event id: every later
+  attempt at that hold is refused, whatever the balance has become.
 - **A charge pays the provider.** The buyer's money left with the hold, so
   nothing moves on the buyer's side. The provider's share, which is the
   charge less the exchange's fee, is credited once to the balance of the
@@ -438,16 +443,18 @@ outlive a request's reservation. What this choice costs:
   provider's proceeds arrive as an ordinary credit. Activity, statements
   and the provider's earnings screen come from the requests' own records
   and from the charge rows; in the ledger these movements are told apart
-  only by their event ids, which all begin `auction:`.
+  only by their event ids, which begin `auction_hold:` for a hold and
+  `auction:` for a provider's proceeds and for a returned hold.
 - A returned hold or a provider's proceeds are incoming money to the
   ledger, so like any credit they first repay a negative balance or a
   reversed payment.
-- The ledger does not remember a debit it refused: the same hold could be
-  refused once and accepted on a retry after a top-up. So a refused hold is
-  never retried, and only one worker at a time acts on an order's rows (an
-  advisory lock per order, taken without waiting). A hold that lands after
-  its order was already rejected is returned at once, under its own event
-  id.
+- The first answer to a hold is the only one. The ledger answers a hold
+  once for its event id, accepted or refused, and gives every later
+  attempt the same answer, so a hold refused for a short balance cannot
+  become a debit after a top-up. Any number of workers may therefore act
+  on an order's rows at once: a second worker's calls are replays that
+  move nothing. When the ledger cannot read the whole balance it records
+  nothing and the hold waits for a later pass.
 - A provider's proceeds can be spent as soon as they land. Before a
   balance can be paid out, proceeds from work that was bought with money
   later reversed need a rule: a waiting period, or a claw-back.
@@ -464,6 +471,37 @@ delivered work can be charged. Triggers keep it that way over time: a settled
 or lapsed grant never changes, and an outbox row is never deleted and changes
 once at most, when it is marked applied. So a grant cannot be charged again
 by removing its charge or requeueing it under another key.
+
+**Event ids name their database.** The ledger remembers every event id
+for ever. An order's id is chosen by its caller, and a grant's id starts
+with a round number that counts up inside the exchange database. A
+database that was dropped and created again would count from the start
+and, without more, repeat the ids of its first grants; the ledger would
+take their payments for ones already made. Two things prevent that. The
+schema writes one random identity when it is first applied
+(`auction_book_identity`, twelve hexadecimal characters from the
+server's strong random source, never changed afterwards), and the worker
+puts it in every event id: `auction_hold:<identity>:<order id>` for a
+hold, `auction:<identity>:charge:<grant id>` for a provider's proceeds,
+`auction:<identity>:release:<order id>` for a returned hold. And every
+grant id ends in a random part of its own, because an identity does not
+help a database that is restored to an earlier moment: it keeps its
+identity, its round counter goes back, and later rounds would otherwise
+give new grants the ids of grants from the lost rounds.
+
+A database restored from a backup keeps its identity, by design: the
+ledger already holds the events of the restored rows, and applying them
+again moves nothing. A copy of a database that already holds the row
+keeps it too, which is right only while the copy carries on the same
+book: a new book is always a new database with the schema applied to
+it, never a copy that was emptied. A database created empty gets a new
+identity when the schema is first applied. What no identity can do is
+make a caller's order id new: an order id must never be used twice,
+before or after a restore.
+
+A new order's id is at most 128 bytes, which keeps the longest event id
+at 157 characters; the narrowest ledger column that stores one holds
+160, and the worker checks the length again before every ledger call.
 
 ## The exchange database
 
@@ -486,7 +524,7 @@ by removing its charge or requeueing it under another key.
   so that window stays seconds wide, and holds that name their order so that
   they can be found and released from the ledger's side.
 
-`schema.sql`, seven tables:
+`schema.sql`, eight tables:
 
 | Table | Holds |
 | --- | --- |
@@ -497,6 +535,7 @@ by removing its charge or requeueing it under another key.
 | `auction_grants` | Fills waiting to be run, claimed under a lease, then settled with what was delivered. Each carries its round's grade and price and both parties by foreign key. |
 | `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, at most one charge per grant, and whether a hold was refused. |
 | `auction_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
+| `auction_book_identity` | One row: this database's identity, written when the schema is first applied. A trigger refuses UPDATE, DELETE and TRUNCATE. |
 
 What the tables refuse by themselves: an order state the lifecycle model
 cannot reach; a deadline that is not after the order arrived, or is more
@@ -592,7 +631,8 @@ gives its work back to the order.
 **Bounds.** Every count, limit and duration has a bound that is checked
 before any SQL runs. Text has to be text the database can store and index:
 valid UTF-8 with no NUL, at most 255 bytes for an identifier and 1,000 for a
-reason. So a bad argument is a rule error and never a database error. A
+reason; a new order's id and the API key hash it carries are at most 128
+bytes each. So a bad argument is a rule error and never a database error. A
 lease is at most an hour and can be renewed. A claim takes at most 1,000
 grants. A lapse sweep takes at most 1,000 (500 unless asked) and says
 whether more are waiting.
@@ -607,11 +647,18 @@ whether more are waiting.
   token ceilings when it runs them (reasoning output included), and reports
   only what was delivered. Otherwise delivered work cannot be charged, the
   grant lapses, and the work is run again unpaid.
-- *One order's ledger instructions are applied one at a time, in order.*
-  Reading the pending instructions claims nothing, so two workers can read
-  the same row. The book refuses to mark one applied ahead of an earlier
-  one, but that cannot undo a ledger call already made. The worker has to
-  keep each order to one worker at a time.
+- *One order's ledger instructions are applied in order, and each ledger
+  call is made once for its event id.* Reading the pending instructions
+  claims nothing, so two workers can read the same row. The book refuses
+  to mark one applied ahead of an earlier one, and answering a hold or
+  marking a row a second time with the same result is a replay. What
+  keeps the money right is the ledger: it applies an event id once and
+  remembers a refused hold, so a second worker's call moves nothing.
+- *The cursor over pending instructions is a place inside one pass.* An
+  instruction's id is allotted when its row is written, not when its
+  transaction commits, so a lower id can appear after a reader has
+  passed it. A reader starts every pass from the beginning and uses the
+  cursor only to continue that pass.
 - *A hold is answered, not marked.* The pending instructions include
   holds. A hold is closed by recording the ledger's answer
   (`record_hold_result`); marking it applied is refused.
