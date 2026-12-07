@@ -48,6 +48,7 @@ so instructions appearing behind the previous pass's cursor are never missed.
 
 from __future__ import annotations
 
+import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -1767,7 +1768,13 @@ class AuctionBook:
                     offer_in_flight.get(fill.offer_id, offer.in_flight) + fill.quantity
                 )
 
-                grant_id = f"grant-{round_info.clear_id:019d}-{idx:07d}"
+                # The id ends in a random part. The credit ledger remembers a
+                # grant's payment by this id for ever, and the round number and
+                # the fill number alone would repeat if this database were
+                # restored to an earlier moment: its round counter goes back.
+                grant_id = (
+                    f"grant-{round_info.clear_id:019d}-{idx:07d}-{secrets.token_hex(4)}"
+                )
                 grant_row = conn.execute(
                     """
                     INSERT INTO auction_grants (

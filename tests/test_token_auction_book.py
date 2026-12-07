@@ -9829,3 +9829,63 @@ def test_settling_part_of_a_grant_with_no_tokens_hands_the_rest_back_and_charges
     assert offer is not None
     assert offer.in_flight == 0
     env.assert_invariants()
+
+
+# --- A grant's id --------------------------------------------------------------
+
+
+def test_a_grant_id_is_its_round_number_its_fill_number_and_a_random_part(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The two numbers repeat if the database is restored to an earlier moment; the last part does not.
+
+    The credit ledger remembers a grant's payment by the grant's id for ever,
+    so the last part comes from the system's strong random source, four bytes
+    for each grant.
+    """
+    asked: list[int] = []
+    real_token_hex = book_mod.secrets.token_hex
+
+    def recording_token_hex(nbytes: int) -> str:
+        asked.append(nbytes)
+        return real_token_hex(nbytes)
+
+    monkeypatch.setattr(book_mod.secrets, "token_hex", recording_token_hex)
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=100_000_000,
+        max_concurrency=4,
+    )
+    book.resume_offer("off-1")
+    for n in (1, 2):
+        book.place_order(
+            order_id=f"ord-{n}",
+            grade="pro",
+            owner="buyer",
+            batch_id=f"b-{n}",
+            limit_price=100_000_000,
+            quantity=1,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+        book.record_hold_result(f"ord-{n}", refused=False)
+
+    result = book.run_round("pro")
+
+    assert result.round is not None
+    numbered = f"grant-{result.round.clear_id:019d}-"
+    ids = sorted(grant.grant_id for grant in result.grants)
+    assert [grant_id[:33] for grant_id in ids] == [numbered + "0000000", numbered + "0000001"]
+    for grant_id in ids:
+        assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{8}", grant_id)
+        assert len(grant_id) == 42
+    assert asked == [4, 4]
+    # The ids the round returned are the ones the book stored.
+    assert sorted(grant.grant_id for grant in book.claim_grants("gw-1", limit=10)) == ids
+    env.assert_invariants()

@@ -3465,7 +3465,8 @@ def test_k9_two_schemas_same_order_and_grant_ids_debit_and_pay_separately(
     admin_conn: psycopg.Connection[Any],
 ) -> None:
     """Two independent exchange schemas sharing one credit ledger must debit and
-    pay separately even when both produce the exact same order_id and grant_id."""
+    pay separately even when both hold the same order id and their first grants
+    carry the same round number and fill number."""
     store = InMemoryStore()
     u_buyer = store.ensure_user("k9-buyer", "k9-buyer@example.com")
     ws_buyer = str(
@@ -3527,8 +3528,9 @@ def test_k9_two_schemas_same_order_and_grant_ids_debit_and_pay_separately(
             )
             cur_env.assert_invariants()
 
-        # Both fresh schemas generated the exact same grant_id from their own identity sequence.
-        assert grant_ids[0] == grant_ids[1]
+        # Both fresh schemas numbered their first grant alike; only the random part differs.
+        assert grant_ids[0][:33] == grant_ids[1][:33] == "grant-0000000000000000001-0000000"
+        assert grant_ids[0] != grant_ids[1]
         # Two distinct hold movements recorded on the shared store.
         movements = store.list_credit_movements(ws_buyer)
         assert len(movements) == 2
@@ -4103,12 +4105,12 @@ def test_k4_event_ids_fit_limit_at_order_id_bound() -> None:
     max_order_id = "o" * MAX_ORDER_ID_BYTES
     hold_id = hold_event_id(TEST_BOOK_ID, max_order_id)
     release_id = ledger_event_id(TEST_BOOK_ID, f"release:{max_order_id}")
-    max_grant_id = f"grant-{MAX_ROUND_TOTAL:019d}-{MAX_ORDER_REQUESTS:07d}"
+    max_grant_id = f"grant-{MAX_ROUND_TOTAL:019d}-{MAX_ORDER_REQUESTS:07d}-{'f' * 8}"
     charge_id = ledger_event_id(TEST_BOOK_ID, f"charge:{max_grant_id}")
 
     assert len(hold_id) == 154
     assert len(release_id) == 157
-    assert len(charge_id) == 61
+    assert len(charge_id) == 70
     assert len(hold_id) <= MAX_LEDGER_EVENT_ID_CHARS
     assert len(release_id) <= MAX_LEDGER_EVENT_ID_CHARS
     assert len(charge_id) <= MAX_LEDGER_EVENT_ID_CHARS
@@ -6656,8 +6658,9 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
         quantity=1,
         hold_microdollars=50_000,
     )
-    # A grant id has a fixed width: the round number and the fill number are zero padded.
-    assert re.fullmatch(r"grant-\d{19}-\d{7}", grant.grant_id)
+    # A grant id has a fixed width: the round number and the fill number are zero
+    # padded and the random part is eight hexadecimal characters.
+    assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{8}", grant.grant_id)
     settled = book.settle_grant(
         grant.grant_id,
         "gw-1",
@@ -6677,7 +6680,7 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
     assert hold_id == f"auction_hold:{book_id}:{order_id}"
     assert charge_id == f"auction:{book_id}:charge:{grant.grant_id}"
     assert release_id == f"auction:{book_id}:release:{order_id}"
-    assert (len(hold_id), len(charge_id), len(release_id)) == (154, 61, 157)
+    assert (len(hold_id), len(charge_id), len(release_id)) == (154, 70, 157)
 
     for event_id, columns in (
         (hold_id, _HOLD_ID_COLUMNS),
@@ -6688,3 +6691,86 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
         for table, column in columns:
             assert len(event_id) <= _spanner_string_width(table, column), (event_id, table, column)
             assert _postgres_column_type(table, column) == "TEXT"
+
+
+def test_a_restored_database_whose_round_counter_went_back_still_pays_its_new_grants(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+) -> None:
+    """A database restored to an earlier moment keeps its identity and numbers its rounds again.
+
+    The second schema stands for the first one restored to a moment before its
+    first round. It is made to carry the first schema's identity (the trigger
+    that forbids that is switched off for one statement, which only a test
+    does), so its first grant gets the round number and the fill number of a
+    grant the ledger has already paid. Its order is a new one, as a caller's
+    order id always must be. The new grant's provider is paid all the same: the
+    random part of the grant's id keeps its payment's event id apart from the
+    lost grant's.
+    """
+    store = InMemoryStore()
+    ws = _make_store_workspaces(store, [("buyer", 200_000), ("seller", 0)])
+    recording = _RecordingStore(store)
+    ledger = StoreAuctionLedger(recording)
+
+    before = _create_env(pg_dsn, admin_conn)
+    after = _create_env(pg_dsn, admin_conn)
+    try:
+        book_id = before.book.book_id()
+        assert after.book.book_id() != book_id
+        with after.pool.connection() as conn, conn.transaction():
+            conn.execute(
+                "ALTER TABLE auction_book_identity DISABLE TRIGGER auction_book_identity_immutable"
+            )
+            conn.execute("UPDATE auction_book_identity SET book_id = %s", [book_id])
+            conn.execute(
+                "ALTER TABLE auction_book_identity ENABLE TRIGGER auction_book_identity_immutable"
+            )
+        assert after.book.book_id() == book_id
+
+        grant_ids: list[str] = []
+        charges: list[int] = []
+        for cur_env, order_id in ((before, "ord-before"), (after, "ord-after")):
+            worker = AuctionLedgerWorker(cur_env.book, ledger)
+            grant = _funded_order_with_one_claimed_grant(
+                cur_env,
+                worker,
+                order_id=order_id,
+                buyer=ws["buyer"],
+                seller=ws["seller"],
+                quantity=1,
+                hold_microdollars=20_000,
+            )
+            grant_ids.append(grant.grant_id)
+            settled = cur_env.book.settle_grant(
+                grant.grant_id,
+                "gw-1",
+                delivered_quantity=1,
+                input_tokens=10_001,
+                output_tokens=1_001,
+                fee_bps=550,
+            )
+            assert 0 < settled.charged_microdollars < 20_000
+            charges.append(settled.charged_microdollars)
+            assert worker.apply(order_id) == DrainReport(
+                charge=KindReport(applied=1), release=KindReport(applied=1)
+            )
+            cur_env.assert_invariants()
+
+        # The same round number and fill number in both, under one identity.
+        assert grant_ids[0][:33] == grant_ids[1][:33] == "grant-0000000000000000001-0000000"
+        assert grant_ids[0] != grant_ids[1]
+        assert charges[0] == charges[1]
+        provider_share, _fee = split_fee(charges[0], 550)
+        assert provider_share > 0
+        payments = [call for call in recording.calls if call[1] == ws["seller"]]
+        assert payments == [
+            ("credit", ws["seller"], provider_share, f"auction:{book_id}:charge:{grant_ids[0]}"),
+            ("credit", ws["seller"], provider_share, f"auction:{book_id}:charge:{grant_ids[1]}"),
+        ]
+        # Both providers' payments reached the balance; neither was taken for the other.
+        assert _available(store, ws["seller"]) == 2 * provider_share
+        assert _available(store, ws["buyer"]) == 200_000 - charges[0] - charges[1]
+    finally:
+        _destroy_env(before)
+        _destroy_env(after)
