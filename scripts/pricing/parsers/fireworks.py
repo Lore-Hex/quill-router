@@ -67,20 +67,6 @@ _LINKED_PRICE_ROW = re.compile(
     flags=re.I,
 )
 
-# Fallback pricing for Fireworks-native models not itemized in the pricing
-# table (they fall under the "More than 16B parameters" size-based rate).
-_SIZE_BASED_FALLBACK = {
-    "fireworks/ember-1": {
-        "prompt_micro_per_m": 900_000,
-        "completion_micro_per_m": 900_000,
-    },
-    "meta/muse-spark-open": {
-        "prompt_micro_per_m": 900_000,
-        "completion_micro_per_m": 900_000,
-    },
-}
-
-
 def _money_to_micro(raw: str) -> int:
     return int((Decimal(raw) * Decimal(1_000_000)).to_integral_value())
 
@@ -141,11 +127,4 @@ def parse(html: str) -> dict:
             "prompt_cached_micro_per_m": _money_to_micro(match.group("cached")),
             "completion_micro_per_m": _money_to_micro(match.group("completion")),
         }
-    # Apply size-based fallback pricing for Fireworks-native models that
-    # aren't listed in the itemized pricing table but are documented as
-    # falling under the "$0.90 per 1M tokens" tier for >16B dense models.
-    for model_id, prices in _SIZE_BASED_FALLBACK.items():
-        if model_id in out:
-            continue
-        out[model_id] = dict(prices)
     return out
