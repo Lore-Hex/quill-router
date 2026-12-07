@@ -709,6 +709,16 @@ class AuctionBook:
         with self._pool.connection() as conn, conn.transaction():
             conn.execute(_SCHEMA_SQL)
 
+    def book_id(self) -> str:
+        """Return this exchange database's 12-hex-character identity."""
+        with self._pool.connection() as conn, conn.transaction():
+            row = conn.execute(
+                "SELECT book_id FROM auction_book_identity WHERE singleton"
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("auction_book_identity row is missing")
+            return str(row[0])
+
     def add_grade(self, grade: str) -> Grade:
         """Register a tradable capability grade."""
         _require_identifier(grade, "grade")

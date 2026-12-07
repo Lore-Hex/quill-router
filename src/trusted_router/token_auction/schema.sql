@@ -480,3 +480,31 @@ $$;
 CREATE OR REPLACE TRIGGER auction_events_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_events
     FOR EACH STATEMENT EXECUTE FUNCTION auction_events_refuse_change();
+
+-- This exchange database's identity. The credit ledger remembers event ids for
+-- ever, while grant ids are built from a sequence inside this database; naming
+-- the database in every ledger event id keeps a freshly created exchange
+-- database from colliding with an earlier one's payments or holds. One row
+-- only, filled on first apply and never changed or removed afterwards.
+CREATE TABLE IF NOT EXISTS auction_book_identity (
+    singleton  boolean PRIMARY KEY DEFAULT true,
+    book_id    text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT auction_book_identity_singleton CHECK (singleton),
+    CONSTRAINT auction_book_identity_book_id CHECK (book_id ~ '^[0-9a-f]{12}$')
+);
+
+INSERT INTO auction_book_identity (book_id)
+VALUES (left(replace(gen_random_uuid()::text, '-', ''), 12))
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION auction_book_identity_refuse_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'auction_book_identity cannot be changed' USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_book_identity_immutable
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_book_identity
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_book_identity_refuse_change();
