@@ -311,8 +311,17 @@ func (h *fullEdge) send(t *testing.T, c authorizeCase) *httptest.ResponseRecorde
 	req.Header = c.header()
 	rec := httptest.NewRecorder()
 	h.edge.ServeHTTP(rec, req)
-	h.edge.WaitDecideShadow()
+	h.compared()
 	return rec
+}
+
+// compared waits for the requests sent so far to be compared and logs the
+// period's counts, as WaitDecideShadow does, without stopping the shadow:
+// the edge serves on.
+func (h *fullEdge) compared() {
+	h.edge.full.wg.Wait()
+	h.edge.full.funding.unsettled.Wait()
+	h.edge.full.flush()
 }
 
 func answerWith(status int, body []byte, headers ...string) func(http.ResponseWriter) {
@@ -2414,7 +2423,7 @@ func TestAPinnedReReadPagesAnUndercountAndNotARace(t *testing.T) {
 		if len(calls) != x.requests+wantPinned || pinned != wantPinned {
 			t.Errorf("%s: %d reads, %d at a timestamp, for %d requests", x.name, len(calls), pinned, x.requests)
 		}
-		// Each send is its own period (WaitDecideShadow logs it), so no
+		// Each send is its own period (compared logs it), so no
 		// page is lost to the period's bound.
 		if x.paged && paged != x.requests {
 			t.Errorf("%s: %d pages for %d would-admits", x.name, paged, x.requests)
