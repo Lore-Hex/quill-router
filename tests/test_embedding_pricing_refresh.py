@@ -62,6 +62,8 @@ def test_cohere_refresh_renews_embed4_at_its_pinned_rate(
     result = cohere.fetch()
     assert result.source == "legacy_pinned"
     assert result.prices == {
+        **({"cohere/embed-5-fast": ModelPrice(80_000, 0)} if fixture.endswith("11-07.html") else {}),
+        "cohere/embed-5-pro": ModelPrice(120_000, 0),
         "cohere/embed-v4.0": ModelPrice(120_000, 0),
         "cohere/rerank-5-fast": ModelPrice(20_000, 0),
         "cohere/rerank-5-pro": ModelPrice(50_000, 0),
@@ -86,6 +88,10 @@ def test_cohere_refresh_renews_embed4_at_its_pinned_rate(
     assert rows["cohere/embed-v4.0"]["input_token_price_per_m"] == 120_000
     assert rows["cohere/embed-v4.0"]["pricing_source"] == "legacy-pinned"
     assert rows["cohere/embed-english-v3.0"] == legacy_row
+    assert rows["cohere/embed-5-pro"]["upstream_id"] == "embed-v5.0-pro"
+    assert rows["cohere/embed-5-pro"]["input_modalities"] == ["text"]
+    assert rows["cohere/embed-5-pro"]["input_token_price_per_m"] == 120_000
+    assert raw["model_count"] == len(rows)
     assert raw["generated_at"] != initial["generated_at"]
 
 

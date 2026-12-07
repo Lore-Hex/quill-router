@@ -4062,9 +4062,9 @@ def public_competitor_compare_html(settings: Settings, slug: str) -> str | None:
 
 
 def _rerank_example_model() -> str | None:
-    """A listed Voyage rerank model for the docs example, or none while unlisted."""
+    """Choose a currently listed reranker, retaining the known example when available."""
     listed = [m.id for m in MODELS.values()
-              if m.provider == "voyage" and m.supports_rerank and is_publicly_listed(m)]
+              if m.supports_rerank and is_publicly_listed(m)]
     return "voyage/rerank-2.5" if "voyage/rerank-2.5" in listed else next(iter(listed), None)
 
 

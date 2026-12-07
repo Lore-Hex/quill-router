@@ -2483,6 +2483,7 @@ PROVIDERS: dict[str, Provider] = {
         slug="cohere",
         name="Cohere",
         supports_embeddings=True,
+        supports_rerank=True,
         supports_prepaid=True,
         stores_content=False,
         provider_zero_data_retention=True,

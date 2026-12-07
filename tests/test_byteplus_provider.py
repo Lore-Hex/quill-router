@@ -159,6 +159,25 @@ def html(md=MD):
     return '<script>window._ROUTER_DATA=' + json.dumps(data) + ';</script>'
 
 
+@pytest.mark.parametrize("conflict", [False, True])
+def test_seed_turbo_dated_standard_tariff(conflict):
+    native = "dola-seed-2-1-turbo-260628"
+    model_id = byteplus.canonical_model_id(native)
+    original = "|ByteDance |`dola-seed-2-1-turbo` |[0, 256] |$0.5 |$0.1 |$0.0083 |$2.5 |"
+    dated = original.replace("turbo`", "turbo-260628`")
+    md = MODERN_MD.replace(original, dated + ("\n" + original.replace("$2.5", "$1.25") if conflict else ""))
+    prices, rows = byteplus.discover(catalog(), md)
+    if conflict:
+        assert model_id not in prices
+        assert rows[model_id]["routable_reason"] == "conflicting-standard-price"
+        assert byteplus.canonical_model_id("seed-2-0-pro-260328") in prices
+    else:
+        tier = prices[model_id].tiers[0]
+        assert (tier.prompt_micro_per_m, tier.prompt_cached_micro_per_m, tier.completion_micro_per_m) == (
+            500_000, 100_000, 2_500_000,
+        )
+
+
 def test_exact_standard_context_cache_and_video_tariffs():
     prices = byteplus.parse_prices(byteplus.pricing_markdown(html()))
     assert prices["dola-seed-2-1-turbo"].prompt_micro_per_m == 500_000

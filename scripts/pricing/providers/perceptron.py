@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
@@ -43,7 +44,16 @@ def _normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return normalized
 
 
-CATALOG = DirectOpenAIProvider(
+class PerceptronCloudCatalog(DirectOpenAIProvider):
+    def _api_key(self) -> str | None:
+        key = super()._api_key()
+        # The unrelated Mk1.5 issuer (perceptron.inc) also calls its key PERCEPTRON_API_KEY.
+        if key and not re.fullmatch(r"pct-[0-9a-fA-F]{64}", key):
+            raise RuntimeError("perceptron.cloud requires a scoped pct- client key; not sending credential")
+        return key
+
+
+CATALOG = PerceptronCloudCatalog(
     DirectOpenAIProviderSpec(
         slug=SLUG,
         base_url=BASE_URL,
