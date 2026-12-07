@@ -2233,7 +2233,7 @@ it afresh:
 | unset or `0` | No Pool setting and no extra cloud call: the release as it was before Pool. | Nothing: the script makes no cloud call at all. |
 | `dark` | The database settings, with `TR_AUCTION_ENABLED=false`: Pool stays closed. | Both jobs are created or re-imaged. The schedule is created PAUSED if it does not exist. |
 | `1` | The database settings with `TR_AUCTION_ENABLED=true`, and the workspaces Pool is open to. | As `dark`. |
-| anything else | The release stops before it changes anything. | The script stops before any cloud call. |
+| anything else | The release is refused before it takes the deploy lock: nothing changes. | The script stops before any cloud call. |
 
 The jobs are in `us-central1`, the database's region, and run as the control
 service's account, the only identity with a login on the exchange:
@@ -2250,10 +2250,16 @@ service's account, the only identity with a login on the exchange:
   delete it; the next release recreates it, paused.
 
 A round waits for its minute, so two executions are normally alive at once
-and a slow one can overlap the next. That is safe and nothing prevents it:
-a second matcher on a grade is refused by the grade's row lock, the sweep
-skips rows another run holds, and every ledger entry carries its own event
-id.
+and a slow one can overlap the next. Nothing prevents that, and it is safe
+with the one exception the ledger worker names itself: a second matcher on a
+grade is refused by the grade's row lock, the sweep skips rows another run
+holds, one order's ledger work is done by one run at a time, and every
+ledger entry carries its own event id. The exception: a run that loses its
+database session while its `hold` call is in flight can have that hold
+recorded as refused by the next run, and then land anyway. The late run
+returns it at once (`auction_ledger.hold_returned`); if every attempt to
+return it fails, it logs `auction_ledger.hold_return_failed` and the buyer
+has to be credited by hand (under "What to watch").
 
 A release re-images the service first and the jobs some minutes later, so
 for those minutes the round job runs the previous image. A change the
@@ -2262,15 +2268,28 @@ schedule is paused across that release.
 
 A release reads the database's address and its server certificate authority
 from the instance itself (`gcloud sql instances describe exchange-pg`), each
-time, so neither is kept in this repository or in its variables, and a
-rotated certificate authority reaches the service and the jobs with the next
-release. The release identity needs `cloudsql.instances.get` for that, which
-its project-wide `roles/viewer` includes
-([ci-identities](runbooks/ci-identities.md)). If the read is refused, or the
-instance has no single private address or no certificate authority, the
-release stops before it changes anything and says which. It stops at its
-warm step, before anything is deployed, and so does every release after it,
-until the read works or the variable is back at `0`.
+time, so neither is kept in this repository or in its variables. It reads
+the certificate authority in force at that moment and no other: rotating
+the instance's server certificate authority needs a release right after it,
+and until that release the service and the jobs still trust the old one and
+cannot connect. The release identity needs `cloudsql.instances.get` for the
+read, which its project-wide `roles/viewer` includes
+([ci-identities](runbooks/ci-identities.md)).
+
+Everything a release with Pool switched on can refuse is checked first, by
+`scripts/deploy/pool_preflight.sh`: in the release's `admit-cloud` job,
+before the release takes the deploy lock, and at the top of
+`scripts/deploy-gcp.sh`. It refuses an unknown value of the variable, `1`
+without the list of workspaces, a read of the instance that fails, an
+instance with no single private address, and one with no usable certificate
+authority. A refusal there says which, changes nothing and leaves nothing
+to recover, and every release after it is refused the same way until the
+cause is gone or the variable is back at `0`. The same checks run again
+where the values are used (the warm step and the Pool jobs step). A refusal
+there needs the instance to have changed while the release was running; it
+stops the release before that step deploys anything, and the deploy lock is
+then recovered as after any failed release
+([Production deployment mutex](#deployment-mutex)).
 
 Nothing is inherited from the serving revision. A release path that does not
 carry the variable (a break-glass run, or `scripts/deploy-gcp.sh` from a
@@ -2397,6 +2416,11 @@ role is lent only for the minutes between them.
      heartbeat starts the staleness clock under "What to watch", and the
      schedule is still paused.
 
+     The execution should end well inside its 150 second limit (the list
+     under "What to watch" shows how long it ran): starting up, the wait
+     for the minute (up to 55 seconds) and the round's 40 second budget
+     all have to fit.
+
 ### Going live
 
 1. Say who Pool is open to. The list is a repository secret, not a
@@ -2429,8 +2453,10 @@ role is lent only for the minutes between them.
      --project=quill-cloud-proxy --location=us-central1
    ```
 
-   An order placed between steps 2 and 3 waits unmatched until the first
-   round.
+   An order placed between steps 2 and 3 waits with no hold taken. The
+   first run after the resume takes its hold (a run does its ledger work
+   after its matching), so it can be matched from the next run, a minute
+   later.
 
 ### Stopping
 
@@ -2447,27 +2473,30 @@ work:
 
 - No matching. Open orders and offers stay in the book as they are.
 - No expiry. Only a round expires an order, so an order past its deadline
-  stays open, and its hold stays held, until the first round after you
-  resume: that round expires it and writes the release of what is left of
-  its hold.
+  stays open, and its hold stays held, until a round after you resume
+  expires it. What is left of its hold is released once none of its granted
+  work is outstanding: at once if it has none, otherwise when its last
+  grant finishes or lapses.
 - No lapse of grants that were offered and never claimed, or claimed and
   never finished.
 - No ledger work. Every money movement of the exchange is an instruction in
   its ledger outbox (`hold`, `charge`, `release`), and the round job is the
-  only thing that applies them today. So money already held stays held; a
-  cancel is recorded and, once the order has no granted work left, its
-  release is written, but the refund reaches the account only when the
+  only thing that applies them today. So money already held stays held; an
+  order placed now gets no hold and cannot be matched until a run has taken
+  it; a cancel is recorded and, once the order has no granted work left,
+  its release is written, but the refund reaches the account only when the
   instruction is applied; a provider's earnings for delivered work wait the
   same way.
 
-Nothing is lost and nothing is applied twice. Instructions are applied in
-the order they were written for each order, each under its own event id, so
-the first round after `resume` carries on where the last one stopped.
+A pause loses nothing and applies nothing twice. Instructions are applied
+in the order they were written for each order, each under its own event id,
+so the first run after `resume` carries on where the last one stopped.
 
 Pausing is the stop for when the rounds themselves are the problem. To close
 Pool to new orders and let it run down, set `TR_POOL_DEPLOY` back to `dark`,
 release, and leave the schedule running: rounds keep expiring orders at
-their deadlines and returning what is left of their holds.
+their deadlines and, as their granted work finishes or lapses, returning
+what is left of their holds.
 
 To stop everything, do both: `dark`, a release, and once the book has run
 down, the pause. Setting the variable to `0` afterwards takes Pool's
@@ -2483,7 +2512,8 @@ go).
   newest one is older than 11 minutes: the schedule is not running the job,
   or every run is failing. That includes a schedule you paused yourself:
   after the first recorded heartbeat, a pause longer than 11 minutes pages
-  until you resume.
+  until you resume. The heartbeat says the job ran; it does not say that
+  every instruction was applied.
 - **Failed executions.**
 
   ```bash
@@ -2492,19 +2522,40 @@ go).
   ```
 
 - **Each minute's report.** `auction_tick.report` is one JSON line per run
-  (rounds, sweep, ledger, `error_count`), logged at ERROR when any part
-  failed. A partly failed round still records its heartbeat, so this line,
-  not the heartbeat, is where a failing grade or a failing drain shows. An
-  `auction_ledger.invariant_failed` line beside it means money needs a
-  person.
+  (rounds, sweep, ledger, `error_count`). `error_count` counts whole parts
+  that failed (a grade's round, the sweep, the drain), and the line is
+  logged at ERROR when it is above zero. A partly failed run still records
+  its heartbeat, so this line, not the heartbeat, is where a failing grade
+  or a failing drain shows.
+- **Instructions that did not apply.** A single instruction that fails does
+  not raise `error_count`: the report stays at INFO and the heartbeat is
+  recorded. It shows as `"failed"` above zero in the report's `ledger`
+  part, with one line naming the order (`auction_ledger.failed`,
+  `auction_ledger.order_error`, `auction_ledger.invariant_failed` or
+  `auction_ledger.hold_return_failed`). A failed instruction stays pending
+  and the next run tries it again, so a `"failed"` that clears by itself
+  was a passing ledger error. Two lines mean money needs a person:
+  - `auction_ledger.invariant_failed`: the worker refused an instruction
+    because the order's own numbers do not add up. It stays pending and
+    fails again every run until someone looks.
+  - `auction_ledger.hold_return_failed`: a late hold was taken from a buyer
+    and could not be given back (the overlap exception under "What a
+    release does"). Nothing pending will return it. Credit the buyer the
+    amount on the line (`amount_microdollars`) by hand
+    ([Credit ledger operations](#credit-ledger), "Grant credit"), under an
+    event id that names the order, so the same line is never credited
+    twice. The line carries the workspace, the order and the amount.
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
-  Until something does, the sign of a backlog is the report's `ledger` part
-  saying `"reached_end":false` minute after minute.
+  Until something does: `"reached_end":false` minute after minute means the
+  drain is not getting through the queue inside its budget.
+  `"reached_end":true` means only that the drain read to the end of the
+  queue, not that everything in it was applied, so read `"failed"` beside
+  it: the same count above zero minute after minute is a stuck instruction.
 
 Alerts owed, on the pattern of `scripts/deploy/gateway_reliability.sh` (one
 policy file each under `scripts/deploy/gateway-alerts/`, applied by the
 "Configure Gateway Reliability Alerts" workflow): a failed execution of the
-round job; `auction_tick.report` at ERROR; the drain's count of orders it
-could not apply, once the report carries one; and, once the exchange reports
-it, the age of the oldest unapplied ledger instruction. Only the heartbeat
-pages today.
+round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
+report's `ledger` part, and the two lines that need a person; and, once the
+exchange reports it, the age of the oldest unapplied ledger instruction.
+Only the heartbeat pages today.
