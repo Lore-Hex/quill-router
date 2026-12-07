@@ -6,6 +6,7 @@ import pytest
 from psycopg.types.numeric import Int8
 
 from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+from trusted_router.storage_errors import StoreConflict
 from trusted_router.storage_models import (
     CreditAccount,
     CreditMovement,
@@ -322,6 +323,36 @@ def test_postgres_guarded_debit_replay_reads_the_marker_it_lost_to() -> None:
             assert [sql for sql, _ in ran] == [claim, read_marker]
             assert ran[1][1] == ("stripe_event", event_id)
     assert conn.balance(workspace_id) == (40, 0, 0)
+
+
+@pytest.mark.parametrize("remember", [True, False])
+def test_postgres_guarded_debit_does_not_guess_when_the_marker_it_lost_to_is_gone(
+    remember: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing deletes a committed marker. If the read finds none, raise: no answer is safe."""
+    conn = sqlite_postgres_conn()
+    store = postgres_store_on(conn)
+    workspace_id = "ws-pg-lost-marker"
+    event_id = "auction_hold:pg-lost-marker"
+    _seed_workspace(store, conn, workspace_id)
+    assert store.credit_workspace_typed_direct(
+        workspace_id,
+        100,
+        "evt-pg-lost-marker-fund",
+        provenance=CreditProvenance.system_grant(),
+    )
+    store._write_entity_tx(
+        conn, "stripe_event", event_id, {"created_at": "2026-01-01T00:00:00Z"}
+    )
+    monkeypatch.setattr(store, "_read_entity_tx", lambda *args, **kwargs: None)
+
+    with pytest.raises(StoreConflict, match="guarded debit lost the marker it conflicted with"):
+        store.debit_workspace_guarded(
+            workspace_id, 60, event_id, kind="auction_hold", remember_refusal=remember
+        )
+    assert conn.balance(workspace_id) == (100, 0, 0)
+    assert store.list_credit_movements(workspace_id) == []
 
 
 def test_postgres_earnings_transfer_moves_money_atomically() -> None:

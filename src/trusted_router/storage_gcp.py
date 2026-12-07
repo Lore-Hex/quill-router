@@ -3946,54 +3946,60 @@ class SpannerStore(OperationalAnalyticsReads):
                 amount,
                 now=now,
             ):
-                # Shard zero is short. Without remember_refusal, keep the old
-                # behaviour (never record anything). With remember_refusal on a
-                # single-shard or absent account, shard zero is the whole
-                # balance so the first attempt can record the refusal. On a
-                # multi-shard account the first attempt lets the caller move
-                # headroom in a separate transaction; if shard zero is STILL
-                # short in the final attempt, read and rebalance every shard
-                # inside this same transaction before deciding.
-                if remember_refusal and final and shard_count > 1:
-                    from trusted_router import (
-                        storage_gcp_credit_rebalance as rebalance_mod,
-                    )
+                # The conditional debit of shard zero changed no row (short or
+                # absent). Without remember_refusal, keep the old behaviour
+                # (never record anything). With remember_refusal and no credit
+                # account entity, record the refusal at once. On a multi-shard
+                # account, the first attempt returns "insufficient" so the outer
+                # code can rebalance in a separate transaction and retry. When a
+                # credit account exists and either it has one shard or this is
+                # the final attempt, read every configured shard row via
+                # rebalance_credit_tx in this same transaction before deciding:
+                # INSUFFICIENT records the refusal, INCOMPLETE returns
+                # "insufficient" without recording, and MOVED/NOT_NEEDED retries
+                # the shard-zero debit in this transaction.
+                if not remember_refusal:
+                    return "insufficient", shard_count
+                if account is None:
+                    return record_refusal()
+                if not final and shard_count > 1:
+                    return "insufficient", shard_count
 
-                    rebalance = rebalance_mod.rebalance_credit_tx(
+                from trusted_router import (
+                    storage_gcp_credit_rebalance as rebalance_mod,
+                )
+
+                rebalance = rebalance_mod.rebalance_credit_tx(
+                    transaction,
+                    self._param_types,
+                    workspace_id=workspace_id,
+                    shard_count=shard_count,
+                    target_shard=0,
+                    estimate=amount,
+                )
+                outcome = rebalance["outcome"]
+                if outcome == rebalance_mod.RebalanceOutcome.INSUFFICIENT:
+                    return record_refusal()
+                if outcome == rebalance_mod.RebalanceOutcome.INCOMPLETE:
+                    return "insufficient", shard_count
+                if outcome in (
+                    rebalance_mod.RebalanceOutcome.MOVED,
+                    rebalance_mod.RebalanceOutcome.NOT_NEEDED,
+                ):
+                    if not debit_workspace_credit(
                         transaction,
                         self._param_types,
-                        workspace_id=workspace_id,
-                        shard_count=shard_count,
-                        target_shard=0,
-                        estimate=amount,
-                    )
-                    outcome = rebalance["outcome"]
-                    if outcome == rebalance_mod.RebalanceOutcome.INSUFFICIENT:
-                        return record_refusal()
-                    if outcome == rebalance_mod.RebalanceOutcome.INCOMPLETE:
-                        return "insufficient", shard_count
-                    if outcome in (
-                        rebalance_mod.RebalanceOutcome.MOVED,
-                        rebalance_mod.RebalanceOutcome.NOT_NEEDED,
+                        workspace_id,
+                        amount,
+                        now=now,
                     ):
-                        if not debit_workspace_credit(
-                            transaction,
-                            self._param_types,
-                            workspace_id,
-                            amount,
-                            now=now,
-                        ):
-                            raise _GuardedDebitInvariantError(
-                                "shard zero rejected debit after in-transaction rebalance"
-                            )
-                    else:  # pragma: no cover - closed outcome set
                         raise _GuardedDebitInvariantError(
-                            f"unexpected rebalance outcome: {outcome!r}"
+                            "shard zero rejected debit after in-transaction rebalance"
                         )
-                elif remember_refusal and (final or shard_count <= 1):
-                    return record_refusal()
-                else:
-                    return "insufficient", shard_count
+                else:  # pragma: no cover - closed outcome set
+                    raise _GuardedDebitInvariantError(
+                        f"unexpected rebalance outcome: {outcome!r}"
+                    )
             self._insert_credit_movement_tx(
                 transaction,
                 account_id=workspace_id,

@@ -916,15 +916,20 @@ class Store(Protocol):
         ``event_id`` must be ``kind + ":"`` followed by at least one
         character. Without the flag there is no rule on either.
 
-        On a backend that spreads one balance over several shard rows, debits
-        target shard zero; if shard zero is short, idle headroom is moved to
-        shard zero in a separate transaction and the debit is tried once more.
-        With ``remember_refusal=True``, if shard zero is still short in that
-        last transaction, that transaction reads every shard: if the whole
-        balance covers the amount it moves the shortfall to shard zero and
-        debits in the same transaction (``"accepted"``); if the whole balance
-        is short it records the refusal (``"refused"``); if it cannot read
-        every shard row it records nothing and returns ``"insufficient"``.
+        On a backend that can spread one balance over several shard rows
+        (Spanner), debits target shard zero. An account with one shard row is
+        decided in one transaction. With several, if shard zero is short, a
+        separate transaction moves idle headroom to shard zero and the debit
+        is tried once more. With ``remember_refusal=True`` and an existing
+        credit account, the transaction that would otherwise answer for a
+        short shard zero (the only one on one shard row, the last one on
+        several) first reads every shard row the account is configured with:
+        if the whole balance covers the amount it moves the shortfall to shard
+        zero and debits in the same transaction (``"accepted"``); if the whole
+        balance is short it records the refusal (``"refused"``); if a
+        configured row is missing it records nothing and returns
+        ``"insufficient"``. With no credit account it records the refusal
+        without that read.
 
         Validation runs before ``event_id`` is looked at on every backend,
         including for already-accepted and already-refused ids: a zero or
