@@ -317,9 +317,21 @@ CREATE INDEX IF NOT EXISTS auction_grants_to_claim
     ON auction_grants (created_at, grant_id)
     WHERE status = 'offered';
 
+-- Offered grants by order for per-order claims and ready-order discovery,
+-- so neither walks claimed, settled, or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_offered_by_order
+    ON auction_grants (order_id, created_at, grant_id)
+    WHERE status = 'offered';
+
 CREATE INDEX IF NOT EXISTS auction_grants_leases
     ON auction_grants (lease_expires_at)
     WHERE status = 'claimed';
+
+-- Unfinished grants in grant_id order for the lapse sweep and its remaining-work
+-- probe, so neither walks settled or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_unfinished
+    ON auction_grants (grant_id)
+    WHERE status IN ('offered', 'claimed');
 
 CREATE INDEX IF NOT EXISTS auction_grants_by_order
     ON auction_grants (order_id);
@@ -404,6 +416,16 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_ledger_outbox_one_hold_one_release
 
 CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending
     ON auction_ledger_outbox (outbox_id)
+    WHERE applied_at IS NULL;
+
+-- Per-order outbox history.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_by_order
+    ON auction_ledger_outbox (order_id, outbox_id);
+
+-- Per-order pending reads and earlier-pending checks, so neither walks
+-- applied instructions on a large order.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending_by_order
+    ON auction_ledger_outbox (order_id, outbox_id)
     WHERE applied_at IS NULL;
 
 -- The audit trail: every order, offer, round and grant event, in order.

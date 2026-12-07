@@ -1,8 +1,9 @@
 # Pool, the token auction: bids and offers for confidential inference
 
-Status: design, plus the first piece of code. `src/trusted_router/token_auction/`
-holds the rules as pure functions (the auction, an order's life, prices and
-charges) and the schema of the exchange database. Nothing calls them yet: no
+Status: design, plus the first pieces of code.
+`src/trusted_router/token_auction/` holds the rules as pure functions (the
+auction, an order's life, prices and charges), the schema of the exchange
+database, and the order book that writes to it. Nothing calls them yet: no
 route, no service, no table in any deployed database. The sections marked
 "planned" describe what is not built.
 
@@ -385,11 +386,12 @@ where a rule below says so.
   and supply at its price) are sums over the book, at most a million for
   each order or offer, and are stored as 64-bit integers. So they fit while
   a side of the book has fewer than about nine trillion entries (2^63
-  divided by a million). Nothing checks that today. A larger book would
-  corrupt nothing, because the insert of the round would fail, but the
-  round would not be written. Building the book inside these bounds, and
-  refusing one too large, is the job of the transaction that writes a
-  round, which is not built yet.
+  divided by a million). The transaction that writes a round checks it.
+  It first closes the orders past their deadline, then adds up both sides.
+  If either total is too large it writes no round and no grants, records a
+  `round_refused` event with the totals, and returns a refused result. The
+  closed orders and their releases stay committed, so a book too large to
+  clear still lets go of the money it holds.
 
 The exchange asks the ledger for three things: one hold per order, one
 charge per grant that cost anything, and one release per order. It writes
@@ -464,8 +466,8 @@ only where an empty value means something (no peg, nothing traded, not yet
 claimed, not yet applied), every other column is NOT NULL, and a test lists
 the ones that may be empty.
 
-What they leave to the transaction that writes a round (step 2 below, to be
-tested against the pure model): that an offer enters the round with its
+What they leave to the order book (the next section), which is tested
+against the pure model: that an offer enters the round with its
 free capacity, and not at all when it has none; that a deadline is at
 least a minute away when the order arrives (the service's clock and the
 database's differ by a little, so the table checks only that it is after
@@ -484,6 +486,94 @@ instead of `LISTEN/NOTIFY`, and move finished rows out by partition before
 the tables grow (planned: settled grants and ledger instructions are never
 deleted, so they leave by detaching a partition; which key to partition on
 is under Open problems).
+
+## The order book
+
+`book.py` is the only code that writes to the exchange database. Each of its
+public methods is one transaction. It decides nothing itself: who trades, at
+what price, what an order's state becomes and what a grant costs all come
+from `clearing.py`, `lifecycle.py` and `pricing.py`. The book reads rows,
+calls the rules, and writes what they say.
+
+- **Offers:** place (an offer starts paused), resume, pause, withdraw,
+  change the limit or the capacity, and the exchange's own suspension.
+- **Orders:** place (the same order id with the same values is a replay, and
+  a batch has one order), record the ledger's answer to the hold, cancel.
+- **Rounds:** `run_round` closes the orders past their deadline, builds the
+  book, calls `clear`, and writes the round, its grants and its events. On a
+  halted grade it only closes orders.
+- **Grants:** claim under a lease, renew the lease, settle with what was
+  delivered, and lapse the ones whose lease ran out or that nobody claimed.
+- **Ledger instructions:** read the ones not applied yet, a page at a time
+  after a given instruction, and mark one applied.
+
+**Locks.** Always taken in one order: the grade, then grants, orders, offers
+and outbox rows, and within a table by ascending id. Claims are the one
+exception: they take grants oldest first. That is safe because a claim, like
+a lapse sweep, skips any grant another transaction holds, so it never waits
+for one. A round takes its grade's row without waiting, so a second round for
+the same grade is refused, not queued.
+
+**One clock.** Every stored time is the database's, and every decision that
+depends on the time reads the clock when it is made, not when its
+transaction began. A round reads the clock once, after it holds the grade's
+lock, and uses that reading for the deadline cutoff, the round's time, its
+grants and its events. So a round whose transaction began early and was then
+delayed cannot record a time before a round that finished ahead of it, and
+it is refused if the clock has not passed the grade's last round. A claim
+and a lease renewal read the clock after they hold the grant, so a lease
+runs its full length from the moment it is given. An order's life starts
+when the order is written: a placement that stalls still gets its whole
+lifetime, and cannot take an earlier deadline than an order that arrived
+before it. A lapse sweep reads the clock when it picks its grants and again
+when it reports whether more are waiting.
+
+**Leases.** A lease that has run out makes a grant eligible for the lapse
+sweep. It does not by itself refuse the gateway that holds the grant: until
+the sweep takes the grant, that gateway can still settle it or renew it, and
+whichever of the two locks the grant first decides. This is deliberate. Work
+that finished a moment after its lease ran out is still paid for, and no
+other gateway can have claimed the grant in between, because only a lapse
+gives its work back to the order.
+
+**Bounds.** Every count, limit and duration has a bound that is checked
+before any SQL runs. Text has to be text the database can store and index:
+valid UTF-8 with no NUL, at most 255 bytes for an identifier and 1,000 for a
+reason. So a bad argument is a rule error and never a database error. A
+lease is at most an hour and can be renewed. A claim takes at most 1,000
+grants. A lapse sweep takes at most 1,000 (500 unless asked) and says
+whether more are waiting.
+
+**What the book leaves to its callers.**
+
+- *The hold has to cover the work.* `settle_grant` refuses a charge larger
+  than what is left of the order's hold. It cannot shrink the charge, because
+  the table requires a charge to be exactly the grant's weighted tokens at
+  its price. So the caller sizes the hold from the order's actual requests at
+  its limit (`pricing.order_hold_microdollars`), enforces each request's
+  token ceilings when it runs them (reasoning output included), and reports
+  only what was delivered. Otherwise delivered work cannot be charged, the
+  grant lapses, and the work is run again unpaid.
+- *One order's ledger instructions are applied one at a time, in order.*
+  Reading the pending instructions claims nothing, so two workers can read
+  the same row. The book refuses to mark one applied ahead of an earlier
+  one, but that cannot undo a ledger call already made. The worker has to
+  keep each order to one worker at a time.
+- *A hold is answered, not marked.* The pending instructions include
+  holds. A hold is closed by recording the ledger's answer
+  (`record_hold_result`); marking it applied is refused.
+- *A refused hold's release moves no money.* An order whose hold the ledger
+  refused still gets a release, and that row carries the whole hold as its
+  amount, because a release is always the hold less the charges. Nothing was
+  taken, so the worker marks that release applied without sending it to the
+  ledger.
+- *A sweep repeats while more is waiting.* Lapsing is batched, so whoever
+  schedules it calls again when the result says more remain. The result
+  counts only grants that no other transaction held at that moment; the next
+  scheduled sweep takes the rest.
+- *A canceled order's granted work still finishes.* Cancelling closes the
+  open work at once. Work already granted is settled or lapses as usual, and
+  the release is written when the last of it does.
 
 ## How it runs (planned)
 
@@ -585,21 +675,28 @@ every batch, not only auction orders: text, image and video jobs are all to
 be sealed this way. The protocol and the client change belong to the
 gateway repository's design.
 
-## What this change contains
+## What is built
 
 - `clearing.py`: one round. `lifecycle.py`: an order's life, the status
   enums and an offer's free capacity. `pricing.py`: weighted tokens, pegs,
   charges, holds, the fee split. `schema.sql`: the exchange database.
+  `book.py`: the order book, the transactions that write to it.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI
-  sets it).
+  sets it). The order book's tests run against the same PostgreSQL: each
+  method's refusals, races between two connections, and seeded random
+  sequences of operations whose every result is compared with what the pure
+  rules predict.
+- Nothing calls any of it yet. No route, job or setting refers to the
+  package.
 
 ## Steps
 
-1. This change: the rules and the schema.
+1. The rules and the schema (done).
 2. The book on PostgreSQL: place, cancel, run a round, claim, report, expire,
-   each one transaction, tested against the pure model.
+   each one transaction, tested against the pure model (done). The worker
+   that applies the ledger instructions is next.
 3. The service and the internal routes; the `auction` block on batches and
    on single requests; the run at the spot price at a missed deadline; the
    grant claim in the gateway worker (quill-cloud-proxy); the pause on
@@ -612,7 +709,7 @@ gateway repository's design.
 
 Review turned these up. None is settled. Each belongs to the step that
 builds the part it concerns, except the first, which decides how much of
-the ledger has to change and so comes before step 2.
+the ledger has to change and so comes before the worker that applies them.
 
 - **How the rows reach the ledger.** The ledger's reservation was made for
   a request. It is taken for a workspace and an API key and it settles
@@ -669,14 +766,14 @@ the ledger has to change and so comes before step 2.
   at the price of a ledger call on the way in.
 - **Locks.** A round locks its grade row `FOR NO KEY UPDATE`, which keeps
   a second matcher out and lets new orders and offers in. A test shows
-  both, and that `FOR UPDATE` would keep new orders out. The transactions
-  of step 2 need one lock order to stay clear of deadlocks: grants, then
-  the order, then the offer. An offer's count of granted work is one row
-  that every round, every settlement and every lapse for that offer
-  updates: capacity is taken when the round grants it, not when a gateway
-  claims it, or a second round would grant the same slot again. If a busy
-  offer makes the row a bottleneck, the count can be derived from the
-  offer's grants that are offered or claimed.
+  both, and that `FOR UPDATE` would keep new orders out. The order book
+  takes its locks in one order to stay clear of deadlocks: the grade, then
+  grants, orders, offers and outbox rows. An offer's count of granted work
+  is one row that every round, every settlement and every lapse for that
+  offer updates: capacity is taken when the round grants it, not when a
+  gateway claims it, or a second round would grant the same slot again. If
+  a busy offer makes the row a bottleneck, the count can be derived from
+  the offer's grants that are offered or claimed.
 - **Retention.** Settled grants and ledger rows are to leave by partition.
   PostgreSQL requires the partition key in every unique key, and the
   outbox's limits (one hold and one release per order, one charge per
@@ -689,8 +786,8 @@ the ledger has to change and so comes before step 2.
   rows elsewhere still reference. How the archive handles them (the order
   in which partitions leave, or dropping the keys on a partition before it
   goes) is still to be designed.
-- **Which grant runs first.** Nothing orders a claim unless the claim asks:
-  the query has to say `ORDER BY created_at, grant_id` with `FOR UPDATE
+- **Which grant runs first.** Nothing orders a claim unless the claim asks,
+  so the claim says `ORDER BY created_at, grant_id` with `FOR UPDATE
   SKIP LOCKED`, and the index on unclaimed grants serves that order. A
   round's grants share one creation time, so within a round they then go
   in id order, apart from any that another gateway has locked. If

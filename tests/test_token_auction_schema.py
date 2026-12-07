@@ -80,10 +80,13 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_offers_one_per_model": f"status <> '{OfferStatus.WITHDRAWN.value}'",
         "auction_orders_book": f"status IN ({book})",
         "auction_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
+        "auction_grants_offered_by_order": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_leases": f"status = '{GrantStatus.CLAIMED.value}'",
+        "auction_grants_unfinished": f"status IN ('{GrantStatus.OFFERED.value}', '{GrantStatus.CLAIMED.value}')",
         "auction_ledger_outbox_one_charge_per_grant": "kind = 'charge'",
         "auction_ledger_outbox_one_hold_one_release": "kind <> 'charge'",
         "auction_ledger_outbox_pending": "applied_at IS NULL",
+        "auction_ledger_outbox_pending_by_order": "applied_at IS NULL",
         "auction_events_by_order": "order_id IS NOT NULL",
     }
 
@@ -527,11 +530,15 @@ INDEXES = {
     "auction_orders_book": (False, ["grade", "deadline"]),
     "auction_orders_by_owner": (False, ["owner", "created_at DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
+    "auction_grants_offered_by_order": (False, ["order_id", "created_at", "grant_id"]),
     "auction_grants_leases": (False, ["lease_expires_at"]),
+    "auction_grants_unfinished": (False, ["grant_id"]),
     "auction_grants_by_order": (False, ["order_id"]),
     "auction_ledger_outbox_one_charge_per_grant": (True, ["grant_id"]),
     "auction_ledger_outbox_one_hold_one_release": (True, ["order_id", "kind"]),
     "auction_ledger_outbox_pending": (False, ["outbox_id"]),
+    "auction_ledger_outbox_by_order": (False, ["order_id", "outbox_id"]),
+    "auction_ledger_outbox_pending_by_order": (False, ["order_id", "outbox_id"]),
     "auction_events_by_order": (False, ["order_id", "event_id"]),
 }
 
@@ -1160,6 +1167,7 @@ def test_a_settled_grant_is_charged_exactly_what_the_pricing_function_says(
     [
         (None, 3, 3, 3),
         (None, 1, 0, 0),
+        (None, -1, 0, 0),
         (None, 0, 1, 0),
         (None, 0, 0, 1),
         (None, 0, -1, 0),
