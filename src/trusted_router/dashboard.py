@@ -2095,8 +2095,7 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         title="Private LLM API: No Prompt Logs, Verifiable, 600+ Models",
         description=(
             "One OpenAI-compatible API for 600+ models. TrustedRouter keeps no prompt or "
-            "output logs; pin zero-retention providers and verify the attested gateway "
-            "yourself. Free to start."
+            "output logs; pin zero-retention providers and verify the gateway. Free to start."
         ),
     ),
     "openrouter-alternative/quickstart": PublicPage(
@@ -5915,18 +5914,16 @@ def _llms_make_one_call(domain: str) -> list[str]:
             "- From OpenRouter: change base_url from https://openrouter.ai/api/v1 to "
             "https://api.trustedrouter.com/v1 and swap OPENROUTER_API_KEY for "
             "TRUSTEDROUTER_API_KEY. HTTP-Referer and X-Title work the same way (app "
-            f"attribution). Check model IDs at https://{domain}/models; see "
-            f"https://{domain}/docs/migrate-from-openrouter."
+            f"attribution). Check model IDs at https://{domain}/models and see "
+            f"https://{domain}/docs/migrate-from-openrouter"
         ),
         (
             "- OpenCode: built-in provider. Set TRUSTEDROUTER_API_KEY and run "
             '`opencode run -m trustedrouter/trustedrouter/auto "hi"`; '
-            f"see https://{domain}/docs/opencode."
+            f"see https://{domain}/docs/opencode"
         ),
-        (
-            f"- Claude Code: https://{domain}/docs/claude-code. "
-            f"SillyTavern: https://{domain}/sillytavern-api."
-        ),
+        f"- Claude Code: https://{domain}/docs/claude-code",
+        f"- SillyTavern: https://{domain}/sillytavern-api",
         "",
     ]
 
