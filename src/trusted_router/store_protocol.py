@@ -1135,11 +1135,16 @@ class Store(Protocol):
         same on every backend; ``prepaid_usage.validate_prepaid_generation``
         lists the rules and their order. In short: ``id`` (at most 128
         characters), ``workspace_id`` (64) and ``key_hash`` (128) must be
-        text; the cost, the token counts and the durations must be whole
-        numbers of at least zero; ``usage_type`` must be Credits; no markup;
+        text, and neither id may hold ``#``; no text anywhere in the record
+        may hold a NUL character or a surrogate code point; the cost, the
+        token counts and the durations must be whole numbers from zero to
+        2**63 - 1; the speed must be a finite number of at least zero, and
+        not so small that the generation time readers derive from it leaves
+        that range; ``usage_type`` must be Credits; no markup;
         ``created_at`` must be a UTC time in the form ``iso_now()`` writes.
-        A refused generation leaves nothing behind and does not use up its
-        id.
+        The rules run on every call, so a replay that breaks one is refused
+        too, whether or not its id is recorded. A refused generation leaves
+        nothing behind and does not use up its id.
 
         Activity delivery. The Activity row goes to the backend's
         operational-analytics writer. With the durable outbox (what

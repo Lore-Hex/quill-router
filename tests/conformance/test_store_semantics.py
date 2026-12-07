@@ -25,6 +25,7 @@ Known limits of this suite — read before trusting it
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import json
 import threading
@@ -2952,6 +2953,7 @@ def test_record_prepaid_generation_is_exactly_once_and_immutable(
     )
 
     assert store.record_prepaid_generation(original) is True
+    as_first_given = copy.deepcopy(original)
 
     # Mutate the caller's object after the first write: stored record must stay intact.
     original.total_cost_microdollars = 999_999
@@ -2974,9 +2976,13 @@ def test_record_prepaid_generation_is_exactly_once_and_immutable(
         created_at="2026-08-02T11:11:11Z",
     )
     assert store.record_prepaid_generation(replay) is False
+    # The id alone decides: under another workspace and key it is a replay too.
+    elsewhere = _prepaid_generation(first_id, f"ws-other-{unique}", f"key-other-{unique}", cost=1)
+    assert store.record_prepaid_generation(elsewhere) is False
 
     loaded = store.get_generation(first_id)
     assert loaded is not None
+    assert loaded == as_first_given
     assert loaded.id == first_id
     assert loaded.workspace_id == workspace_id
     assert loaded.total_cost_microdollars == 15_000
@@ -2986,12 +2992,14 @@ def test_record_prepaid_generation_is_exactly_once_and_immutable(
     assert loaded.tokens_completion == 50
     assert loaded.created_at == first_created_at
 
-    # A second distinct generation id is recorded independently.
-    second = _prepaid_generation(second_id, workspace_id, f"key-{unique}", cost=0)
+    # A second distinct generation id is recorded independently; a key hash
+    # may be empty.
+    second = _prepaid_generation(second_id, workspace_id, "", cost=0)
     assert store.record_prepaid_generation(second) is True
     loaded_second = store.get_generation(second_id)
     assert loaded_second is not None
     assert loaded_second.id == second_id
+    assert loaded_second.key_hash == ""
     assert loaded_second.total_cost_microdollars == 0
 
 
@@ -3099,6 +3107,24 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
         )
     assert store.get_generation(refused_id) is None
 
+    # The index separator in either id, then text no store can hold, precede the numbers.
+    for separator_ids in ((f"{refused_id}#x", workspace_id), (refused_id, f"{workspace_id}#x")):
+        with pytest.raises(ValueError, match="^prepaid_generation_id_has_separator$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    *separator_ids, key_hash, cost=-1, created_at="not-a-timestamp",
+                )
+            )
+    for unstorable_text in ("a" + chr(0) + "b", "a" + chr(0xD800) + "b"):
+        unstorable = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        unstorable.app = unstorable_text
+        with pytest.raises(ValueError, match="^prepaid_generation_text_not_storable$"):
+            store.record_prepaid_generation(unstorable)
+    assert store.get_generation(refused_id) is None
+    assert store.get_generation(f"{refused_id}#x") is None
+
     # 3. Cost: a whole number of at least zero (not a bool), before usage_type, markup, and created_at.
     for bad_cost in (-1, True, False):
         with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
@@ -3128,6 +3154,15 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
                 created_at="not-a-timestamp",
             )
         )
+    assert store.get_generation(refused_id) is None
+
+    # A speed too small for the generation time readers derive from it.
+    too_slow = _prepaid_generation(
+        refused_id, workspace_id, key_hash, usage_type=UsageType.BYOK, created_at="not-a-timestamp",
+    )
+    too_slow.speed_tokens_per_second = 5e-324
+    with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+        store.record_prepaid_generation(too_slow)
     assert store.get_generation(refused_id) is None
 
     # 4. UsageType.CREDITS required, precedes markup and created_at.
@@ -3175,6 +3210,14 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
     loaded = store.get_generation(refused_id)
     assert loaded is not None
     assert loaded.total_cost_microdollars == 5_000
+
+    # The rules run on every call: a replay that breaks one is refused, not
+    # answered False, and the stored record stays as it was.
+    broken_replay = _prepaid_generation(refused_id, workspace_id, key_hash, cost=6_000)
+    broken_replay.app = "a" + chr(0) + "b"
+    with pytest.raises(ValueError, match="^prepaid_generation_text_not_storable$"):
+        store.record_prepaid_generation(broken_replay)
+    assert store.get_generation(refused_id) == loaded
 
 
 def test_record_prepaid_generation_concurrent_first_calls_record_once(

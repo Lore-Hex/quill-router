@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 
 from trusted_router.storage import Generation, InMemoryStore
+from trusted_router.typed_balance import live_credit_summary
 
 
 def test_delete_key_removes_raw_lookup_path() -> None:
@@ -214,6 +215,12 @@ def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_bench
         name="prepaid-key",
         creator_user_id=user.id,
     )
+    # An outstanding hold: a call that released or dropped reservations would show.
+    assert store.credit_workspace_once(workspace.id, 100_000, "evt-prepaid-mem-fund")
+    funded = live_credit_summary(workspace.id, store=store)
+    reservation = store.reserve(workspace.id, key.hash, 10_000)
+    held = live_credit_summary(workspace.id, store=store)
+    assert held != funded
     usage_calls: list[tuple[str, int, bool]] = []
     store.generation_store._add_usage_to_key = (  # type: ignore[assignment]
         lambda key_hash, cost, *, is_byok: usage_calls.append((key_hash, cost, is_byok))
@@ -240,6 +247,10 @@ def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_bench
     assert key.usage_microdollars == 0
     assert key.byok_usage_microdollars == 0
     assert key.reserved_microdollars == 0
+    # the hold taken before the call is untouched, and can still be settled
+    assert live_credit_summary(workspace.id, store=store) == held
+    store.settle(reservation.id, 4_000)
+    assert live_credit_summary(workspace.id, store=store) not in (held, funded)
 
 
 def _generation(

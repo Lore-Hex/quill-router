@@ -7,6 +7,7 @@ that a refusal leaves nothing behind, is pinned in tests/conformance.
 """
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import itertools
 import math
@@ -25,19 +26,29 @@ INT64_MAX = 2**63 - 1
 NEEDS_ID = "prepaid_generation_needs_id_and_workspace"
 KEY_HASH = "prepaid_generation_key_hash_must_be_text"
 TOO_LONG = "prepaid_generation_field_too_long"
+SEPARATOR = "prepaid_generation_id_has_separator"
+TEXT = "prepaid_generation_text_not_storable"
 COST = "prepaid_generation_cost_out_of_range"
 COUNTS = "prepaid_generation_counts_out_of_range"
 CREDITS = "prepaid_generation_must_be_credits"
 MARKUP = "prepaid_generation_must_carry_no_markup"
 CREATED_AT = "prepaid_generation_created_at_invalid"
 #: The order the rules are checked in.
-ORDER = (NEEDS_ID, KEY_HASH, TOO_LONG, COST, COUNTS, CREDITS, MARKUP, CREATED_AT)
+ORDER = (
+    NEEDS_ID, KEY_HASH, TOO_LONG, SEPARATOR, TEXT, COST, COUNTS, CREDITS, MARKUP, CREATED_AT,
+)
+
+NUL = chr(0)
+#: Not text: the first and the last surrogate, and a pair of them.
+NOT_UTF8 = (chr(0xD800), chr(0xDFFF), chr(0xD83D) + chr(0xDE00))
 
 #: One change per rule that breaks that rule and no other.
 BREAKS: dict[str, dict[str, Any]] = {
     NEEDS_ID: {"id": ""},
     KEY_HASH: {"key_hash": None},
-    TOO_LONG: {"workspace_id": "w" * 65},
+    TOO_LONG: {"key_hash": "k" * 129},
+    SEPARATOR: {"workspace_id": "ws#1"},
+    TEXT: {"app": "a" + NUL + "b"},
     COST: {"total_cost_microdollars": -1},
     COUNTS: {"tokens_prompt": -1},
     CREDITS: {"usage_type": UsageType.BYOK},
@@ -119,6 +130,64 @@ def test_each_length_limit_is_the_column_width(field: str, limit: int) -> None:
     assert _refusal(**{field: "x" * (limit + 1)}) == TOO_LONG
 
 
+def test_a_key_hash_that_is_not_text_answers_before_a_length_limit() -> None:
+    assert _refusal(key_hash=None, id="g" * 129) == KEY_HASH
+
+
+@pytest.mark.parametrize("field", ["id", "workspace_id"])
+@pytest.mark.parametrize("value", ["#", "a#b", "#a", "a#", "a#b#c"])
+def test_neither_id_may_hold_the_index_separator(field: str, value: str) -> None:
+    assert _refusal(**{field: value}) == SEPARATOR
+
+
+def test_the_separator_is_refused_in_the_two_ids_only() -> None:
+    generation = _generation(key_hash="kh#1", app="a#b", model="m#1", request_id="req#1")
+    assert validate_prepaid_generation(generation) is None
+
+
+@pytest.mark.parametrize("field", [field.name for field in dataclasses.fields(Generation)])
+@pytest.mark.parametrize(
+    "bad", [NUL, *NOT_UTF8], ids=["nul", "first-surrogate", "last-surrogate", "surrogate-pair"],
+)
+def test_text_no_store_can_hold_is_refused_in_any_field(field: str, bad: str) -> None:
+    assert _refusal(**{field: "a" + bad + "b"}) == TEXT
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"tags": {"k": "v" + NUL}},
+        {"tags": {"k" + NUL: "v"}},
+        {"app_categories": ["ok", NOT_UTF8[0]]},
+        {"tool_calls": [{"function": {"arguments": "x" + NOT_UTF8[1]}}]},
+        {"tool_calls": [{"parts": ("ok", ["deep", {"key" + NUL: 1}])}]},
+    ],
+    ids=["map-value", "map-key", "list-item", "nested-map-value", "tuple-list-map-key"],
+)
+def test_nested_text_is_held_to_the_same_rule(change: dict[str, Any]) -> None:
+    assert _refusal(**change) == TEXT
+
+
+def test_any_other_text_is_accepted() -> None:
+    # an accent, a character outside the basic plane, controls other than
+    # NUL, the last code point of the basic plane, and "#" outside the two ids
+    text = "caf" + chr(0xE9) + " " + chr(0x1F600) + " # " + chr(0x1) + chr(0x7F) + chr(0xFFFF)
+    generation = _generation(
+        app=text, provider_name=text, model=text, key_hash="kh#" + chr(0xE9),
+        tags={text: text}, app_categories=[text], tool_calls=[{"name": text, "parts": (text,)}],
+    )
+    assert validate_prepaid_generation(generation) is None
+
+
+def test_a_structure_that_holds_itself_is_walked_once() -> None:
+    clean: list[Any] = ["ok"]
+    clean.append(clean)
+    assert validate_prepaid_generation(_generation(app_categories=clean)) is None
+    bad: list[Any] = ["a" + NUL]
+    bad.append(bad)
+    assert _refusal(app_categories=bad) == TEXT
+
+
 @pytest.mark.parametrize("value", [0, 1, INT64_MAX])
 def test_cost_in_range_is_accepted(value: int) -> None:
     assert validate_prepaid_generation(_generation(total_cost_microdollars=value)) is None
@@ -170,16 +239,46 @@ def test_a_client_number_must_fit_its_analytics_column(field: str, limit: int) -
         assert _refusal(**{field: refused}) == COUNTS
 
 
-@pytest.mark.parametrize("value", [0, 0.0, 3, 12.5, 1e300])
+@pytest.mark.parametrize("value", [0, 0.0, 3, 12.5, 1e300, 1.7976931348623157e308, INT64_MAX])
 def test_a_finite_speed_of_at_least_zero_is_accepted(value: Any) -> None:
     assert validate_prepaid_generation(_generation(speed_tokens_per_second=value)) is None
 
 
 @pytest.mark.parametrize(
-    "value", [-0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None],
+    "value",
+    [-0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None, INT64_MAX + 1, 10**400],
 )
 def test_any_other_speed_is_refused(value: Any) -> None:
     assert _refusal(speed_tokens_per_second=value) == COUNTS
+
+
+def test_a_speed_too_small_for_the_derived_generation_time_is_refused() -> None:
+    # Readers answer int(1000 * (tokens_completion / speed)) when no elapsed
+    # time is given, and 2**63 - 1 is about 9.2234e18.
+    in_range = _generation(tokens_completion=9223, speed_tokens_per_second=1e-12)
+    assert validate_prepaid_generation(in_range) is None
+    assert _refusal(tokens_completion=9224, speed_tokens_per_second=1e-12) == COUNTS
+    # the smallest float above zero: the derived time is infinite
+    assert _refusal(tokens_completion=1, speed_tokens_per_second=5e-324) == COUNTS
+    # with no completion tokens there is no derived time to overflow
+    no_tokens = _generation(tokens_completion=0, speed_tokens_per_second=5e-324)
+    assert validate_prepaid_generation(no_tokens) is None
+    # and an elapsed time that is given does not lift the rule
+    assert _refusal(
+        tokens_completion=1, speed_tokens_per_second=5e-324, elapsed_milliseconds=12,
+    ) == COUNTS
+
+
+@pytest.mark.parametrize(
+    ("tokens", "speed"),
+    [(9223, 1e-12), (0, 5e-324), (340, 0.0), (340, 0), (INT64_MAX, 1e300), (1, 3)],
+)
+def test_the_generation_time_derived_from_an_accepted_speed_is_in_range(
+    tokens: int, speed: Any,
+) -> None:
+    generation = _generation(tokens_completion=tokens, speed_tokens_per_second=speed)
+    validate_prepaid_generation(generation)
+    assert 0 <= generation.to_openrouter_generation()["generation_time"] <= INT64_MAX
 
 
 @pytest.mark.parametrize("value", [UsageType.BYOK, "Credits", "BYOK", None])
@@ -277,8 +376,19 @@ def test_any_other_time_text_is_refused(value: str) -> None:
     assert _refusal(created_at=value) == CREATED_AT
 
 
+class _PrintsAsATime:
+    """Not text, though it prints as an accepted time."""
+
+    def __str__(self) -> str:
+        return "2026-12-01T10:11:12Z"
+
+
 @pytest.mark.parametrize(
-    "value", [None, 1764583872, 1764583872.5, b"2026-12-01T10:11:12Z", dt.datetime(2026, 12, 1, tzinfo=dt.UTC)],
+    "value",
+    [
+        None, 1764583872, 1764583872.5, b"2026-12-01T10:11:12Z",
+        dt.datetime(2026, 12, 1, tzinfo=dt.UTC), _PrintsAsATime(),
+    ],
 )
 def test_a_time_that_is_not_text_is_refused(value: Any) -> None:
     assert _refusal(created_at=value) == CREATED_AT

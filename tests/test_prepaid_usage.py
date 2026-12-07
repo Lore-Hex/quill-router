@@ -54,6 +54,7 @@ def _valid_pool_generation(**overrides: Any) -> Generation:
         ("  ", "Pool"),
         ("Acme AI", "Acme AI via Pool"),
         ("  Acme AI  ", "Acme AI via Pool"),
+        ("Caf" + chr(0xE9) + " " + chr(0x4E91), "Caf" + chr(0xE9) + " " + chr(0x4E91) + " via Pool"),
     ],
 )
 def test_pool_provider_name_formats_hidden_and_revealed_sellers(
