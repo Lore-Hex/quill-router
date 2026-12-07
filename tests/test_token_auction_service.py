@@ -177,7 +177,7 @@ def test_auction_settings_defaults() -> None:
     assert cfg.auction_offered_grant_max_age_seconds == 180
     assert cfg.auction_round_min_interval_seconds == 45
     assert cfg.auction_pool_max_size == 4
-    assert cfg.auction_lock_pool_max_size == 2
+    assert not hasattr(cfg, "auction_lock_pool_max_size")
     assert SERVICE_SURFACE_SECRET_OWNERS["auction_database_url"] == frozenset(
         {"control", "internal"}
     )
@@ -203,7 +203,6 @@ def test_auction_database_url_is_hidden_from_repr() -> None:
         ),
         ("auction_round_min_interval_seconds", (0, 45, 3600), (-1, 3601)),
         ("auction_pool_max_size", (1, 4, 50), (0, -1, 51)),
-        ("auction_lock_pool_max_size", (1, 2, 10), (0, -1, 11)),
         ("auction_database_auth", ("password", "gcp-iam"), ("", "aws-dsql", "iam")),
     ],
 )
@@ -511,17 +510,12 @@ def test_auction_ca_pem_writes_one_private_tempfile_passes_sslrootcert_and_remov
     ca_path: str | None = None
     try:
         assert service._book_pool is not None
-        assert service._lock_pool is not None
+        assert not hasattr(service, "_lock_pool")
         assert isinstance(service._book_pool.kwargs, dict)
-        assert isinstance(service._lock_pool.kwargs, dict)
         book_cert = service._book_pool.kwargs.get("sslrootcert")
-        lock_cert = service._lock_pool.kwargs.get("sslrootcert")
         assert isinstance(book_cert, str) and book_cert
-        # Created ONCE and shared by both pools, never injected into stored conninfo.
-        assert book_cert == lock_cert
         ca_path = book_cert
         assert ca_path not in service._book_pool.conninfo
-        assert ca_path not in service._lock_pool.conninfo
         assert cfg.auction_database_url == dsn
         assert ca_path not in cfg.auction_database_url
 
@@ -657,7 +651,7 @@ def test_build_and_get_auction_service_raise_when_disabled_or_unconfigured() -> 
         build_auction_service(unconfigured, store=InMemoryStore())
 
 
-def test_build_auction_service_creates_two_separate_lazy_pools_without_connecting() -> None:
+def test_build_auction_service_creates_lazy_book_pool_without_connecting() -> None:
     cfg = Settings(
         _env_file=None,
         environment="test",
@@ -666,7 +660,6 @@ def test_build_auction_service_creates_two_separate_lazy_pools_without_connectin
         auction_fee_bps=600,
         auction_grades="frontier,efficient",
         auction_pool_max_size=7,
-        auction_lock_pool_max_size=3,
     )
     service = build_auction_service(cfg, store=InMemoryStore())
     try:
@@ -675,18 +668,13 @@ def test_build_auction_service_creates_two_separate_lazy_pools_without_connectin
         assert service.fee_bps == 600
         assert service.grades == ("frontier", "efficient")
         assert service._book_pool is not None
-        assert service._lock_pool is not None
-        assert service._book_pool is not service._lock_pool
-        # Ordinary ConnectionPool instances, never subclasses reaching into internals.
+        assert not hasattr(service, "_lock_pool")
+        # Ordinary ConnectionPool instance, never a subclass reaching into internals.
         assert type(service._book_pool) is ConnectionPool
-        assert type(service._lock_pool) is ConnectionPool
         assert service._book_pool.closed is True
-        assert service._lock_pool.closed is True
         assert service._book_pool.max_size == 7
-        assert service._lock_pool.max_size == 3
         assert service.book._pool is service._book_pool
         assert service.worker._book is service.book
-        assert service.worker._lock_pool is service._lock_pool
     finally:
         service.close()
         service.close()  # idempotent
@@ -733,9 +721,7 @@ def test_build_auction_service_gcp_iam_uses_iam_pool_and_injectable_provider(
         )
         try:
             assert type(service._book_pool) is _IamTokenConnectionPool
-            assert type(service._lock_pool) is _IamTokenConnectionPool
             assert service._book_pool.closed is True
-            assert service._lock_pool.closed is True
             assert calls == []
 
             # Verify _connect invokes token_provider and sets password without real DB I/O.
@@ -863,9 +849,7 @@ def test_service_opens_lazily_sets_utc_and_applies_schema_idempotently(
     try:
         # Building made no connection and did not create or apply the schema.
         assert service._book_pool is not None
-        assert service._lock_pool is not None
         assert service._book_pool.closed is True
-        assert service._lock_pool.closed is True
         exists_before = admin_conn.execute(
             "SELECT 1 FROM pg_catalog.pg_namespace WHERE nspname = %s",
             [scratch_schema],
@@ -879,8 +863,6 @@ def test_service_opens_lazily_sets_utc_and_applies_schema_idempotently(
             added_grades=("advanced", "professional", "efficient"),
         )
         assert service._book_pool.closed is False
-        # Lock pool stays closed until the worker actually uses it.
-        assert service._lock_pool.closed is True
 
         # Tables land in the configured schema and never in public.
         expected_tables = {
@@ -891,6 +873,7 @@ def test_service_opens_lazily_sets_utc_and_applies_schema_idempotently(
             "auction_grants",
             "auction_ledger_outbox",
             "auction_events",
+            "auction_book_identity",
         }
         in_schema = {
             row[0]
@@ -952,60 +935,6 @@ def test_service_opens_lazily_sets_utc_and_applies_schema_idempotently(
         service2.close()
 
 
-def test_lock_pool_resolves_auction_orders_to_configured_schema(
-    pg_dsn: str,
-    admin_conn: psycopg.Connection[Any],
-    scratch_schema: str,
-) -> None:
-    cfg = Settings(
-        _env_file=None,
-        environment="test",
-        auction_enabled=True,
-        auction_database_url=pg_dsn,
-        auction_database_schema=scratch_schema,
-    )
-    service = build_auction_service(cfg, store=InMemoryStore())
-    try:
-        service.apply_schema()
-        expected_oid_row = admin_conn.execute(
-            """
-            SELECT c.oid
-            FROM pg_catalog.pg_class c
-            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-            WHERE n.nspname = %s AND c.relname = 'auction_orders'
-            """,
-            [scratch_schema],
-        ).fetchone()
-        assert expected_oid_row is not None
-        expected_oid = int(expected_oid_row[0])
-
-        assert service._lock_pool is not None
-        # Still closed after apply_schema; first tick opens the lock pool for ledger drain.
-        assert service._lock_pool.closed is True
-        report = service.tick(budget_seconds=40.0, clock=_FakeClock())
-        assert report.error_count == 0
-        assert service._lock_pool.closed is False
-
-        with service._lock_pool.connection() as conn:
-            row = conn.execute(
-                """
-                SELECT 'auction_orders'::regclass::oid,
-                       c.relnamespace::regnamespace::text,
-                       current_schemas(false),
-                       current_setting('TIMEZONE')
-                FROM pg_catalog.pg_class c
-                WHERE c.oid = 'auction_orders'::regclass
-                """
-            ).fetchone()
-            assert row is not None
-            assert int(row[0]) == expected_oid
-            assert row[1] == scratch_schema
-            assert row[2] == [scratch_schema]
-            assert row[3] == "UTC"
-    finally:
-        service.close()
-
-
 def test_closed_service_after_real_use_refuses_further_calls_with_auction_unavailable(
     pg_dsn: str,
     scratch_schema: str,
@@ -1021,19 +950,15 @@ def test_closed_service_after_real_use_refuses_further_calls_with_auction_unavai
     service = build_auction_service(cfg, store=InMemoryStore())
     try:
         assert service._book_pool is not None and service._book_pool.closed is True
-        assert service._lock_pool is not None and service._lock_pool.closed is True
         service.apply_schema()
         assert service._book_pool.closed is False
-        assert service._lock_pool.closed is True
         report = service.tick(budget_seconds=40.0, clock=_FakeClock())
         assert report.error_count == 0
-        assert service._lock_pool.closed is False
     finally:
         service.close()
         service.close()  # idempotent
 
     assert service._book_pool is not None and service._book_pool.closed is True
-    assert service._lock_pool is not None and service._lock_pool.closed is True
     with pytest.raises(AuctionUnavailable):
         service.apply_schema()
     with pytest.raises(AuctionUnavailable):
@@ -1304,7 +1229,6 @@ def test_index_level_returns_none_and_logs_one_warning_for_every_bad_input(
 class _FakeDrainPass:
     applied: int = 0
     refused: int = 0
-    skipped: int = 0
     failed: int = 0
     next_after_outbox_id: int | None = None
 
@@ -1431,7 +1355,7 @@ def test_tick_clears_round_reports_price_and_volume_without_leaking_identities(
         ),
     )
     worker = _FakeDrainWorker(
-        [_FakeDrainPass(applied=2, refused=1, skipped=0, failed=0, next_after_outbox_id=None)]
+        [_FakeDrainPass(applied=2, refused=1, failed=0, next_after_outbox_id=None)]
     )
     service = _make_tick_service(book, worker, grades=("advanced", "professional"))
     service.apply_schema()
@@ -1669,9 +1593,9 @@ def test_tick_drain_follows_cursor_to_end_and_stops_at_budget(
     # Case 1: drain follows cursor 0 -> 10 -> 25 -> None.
     worker_full = _FakeDrainWorker(
         [
-            _FakeDrainPass(applied=3, refused=1, skipped=0, failed=0, next_after_outbox_id=10),
-            _FakeDrainPass(applied=4, refused=0, skipped=2, failed=1, next_after_outbox_id=25),
-            _FakeDrainPass(applied=1, refused=0, skipped=0, failed=0, next_after_outbox_id=None),
+            _FakeDrainPass(applied=3, refused=1, failed=0, next_after_outbox_id=10),
+            _FakeDrainPass(applied=4, refused=0, failed=1, next_after_outbox_id=25),
+            _FakeDrainPass(applied=1, refused=0, failed=0, next_after_outbox_id=None),
         ]
     )
     svc = _make_tick_service(book, worker_full, grades=("advanced",))
@@ -1681,8 +1605,8 @@ def test_tick_drain_follows_cursor_to_end_and_stops_at_budget(
     assert worker_full.calls == [(100, 0), (100, 10), (100, 25)]
     assert report_full.ledger.applied == 8
     assert report_full.ledger.refused == 1
-    assert report_full.ledger.skipped == 2
     assert report_full.ledger.failed == 1
+    assert "skipped" not in report_full.as_dict()["ledger"]
     assert report_full.ledger.calls == 3
     assert report_full.ledger.reached_end is True
     assert report_full.ledger.budget_exhausted is False
@@ -2027,9 +1951,9 @@ def test_end_to_end_money_path_with_real_book_worker_and_credit_store(
         assert tick_noop.sweep.lapsed_grants == 0
         assert tick_noop.ledger.applied == 0
         assert tick_noop.ledger.refused == 0
-        assert tick_noop.ledger.skipped == 0
         assert tick_noop.ledger.failed == 0
         assert tick_noop.ledger.reached_end is True
+        assert "skipped" not in tick_noop.as_dict()["ledger"]
 
         buyer_final = live_credit_summary(buyer_id, store=store)
         seller_final = live_credit_summary(seller_id, store=store)
@@ -2079,7 +2003,7 @@ def test_tick_passes_round_min_interval_seconds_and_reports_refused_reason() -> 
             _ = (offered_max_age_seconds, limit)
             return LapseResult(grants=(), has_more=False)
 
-    # Default min interval (45s) is forwarded on every run_round call.
+    # The default guard (45 seconds) is forwarded on every run_round call.
     spy_default = _SpyBook(refused_grade="professional")
     svc_default = AuctionService(
         book=spy_default,  # type: ignore[arg-type]
@@ -2111,7 +2035,6 @@ def test_tick_passes_round_min_interval_seconds_and_reports_refused_reason() -> 
         built._book = spy_custom  # type: ignore[assignment]
         built._worker = _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)])
         built._book_pool = None
-        built._lock_pool = None
         built.tick(budget_seconds=40.0, clock=_FakeClock())
         assert [(g, mi) for g, _idx, mi in spy_custom.calls] == [
             ("frontier", 120),
@@ -2164,7 +2087,6 @@ def _sample_tick_report(
     ledger = LedgerDrainReport(
         applied=0,
         refused=0,
-        skipped=0,
         failed=0,
         calls=0 if ledger_error else 1,
         reached_end=ledger_error is None,
@@ -2678,7 +2600,6 @@ def test_tick_report_omits_schema_dsn_and_ca_path_and_docstring_explains_heartbe
                 return LapseResult(grants=(), has_more=False)
 
         service._book_pool = None
-        service._lock_pool = None
 
         # Clean tick report never contains schema name, DSN, password, or CA path.
         service._book = _CleanBook()  # type: ignore[assignment]

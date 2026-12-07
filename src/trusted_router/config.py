@@ -645,9 +645,12 @@ class Settings(BaseSettings):
         ge=60,
         le=AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     )
+    # A guard, not the cadence. The minute tick decides when rounds run (one a
+    # minute for each grade); this only makes the book refuse a round for a
+    # grade that starts less than this many seconds after that grade's last
+    # one, as when a tick is retried or two ticks overlap.
     auction_round_min_interval_seconds: int = Field(default=45, ge=0, le=3600)
     auction_pool_max_size: int = Field(default=4, ge=1, le=50)
-    auction_lock_pool_max_size: int = Field(default=2, ge=1, le=10)
     gcp_project_id: str = "quill-cloud-proxy"
     spanner_instance_id: str | None = None
     spanner_database_id: str | None = None

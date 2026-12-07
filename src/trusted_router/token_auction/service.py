@@ -1,9 +1,8 @@
 """Service wiring for the token auction ("Pool").
 
-Builds the exchange database connection pools (one for ``AuctionBook`` and a
-separate one for ``AuctionLedgerWorker`` advisory locks), resolves grade index
-levels, runs the once-a-minute market tick, and provides a process-wide lazy
-singleton via ``get_auction_service``.
+Builds the exchange database connection pool for ``AuctionBook``, resolves
+grade index levels, runs the once-a-minute market tick, and provides a
+process-wide lazy singleton via ``get_auction_service``.
 
 Schema application is never automatic: only ``AuctionService.apply_schema``
 calls ``AuctionBook.apply_schema``, invoked explicitly by ``schema_cli``.
@@ -93,9 +92,6 @@ class DrainPassReport(Protocol):
     def refused(self) -> int: ...
 
     @property
-    def skipped(self) -> int: ...
-
-    @property
     def failed(self) -> int: ...
 
     @property
@@ -158,7 +154,6 @@ class LedgerDrainReport:
 
     applied: int
     refused: int
-    skipped: int
     failed: int
     calls: int
     reached_end: bool
@@ -234,7 +229,6 @@ class TickReport:
             "ledger": {
                 "applied": self.ledger.applied,
                 "refused": self.ledger.refused,
-                "skipped": self.ledger.skipped,
                 "failed": self.ledger.failed,
                 "calls": self.ledger.calls,
                 "reached_end": self.ledger.reached_end,
@@ -375,7 +369,7 @@ def _make_pool(
 
 
 class AuctionService:
-    """Owns the exchange book, ledger worker, pools, and market tick."""
+    """Owns the exchange book, ledger worker, connection pool, and market tick."""
 
     def __init__(
         self,
@@ -389,7 +383,6 @@ class AuctionService:
         offered_grant_max_age_seconds: int = 180,
         round_min_interval_seconds: int = 45,
         book_pool: ConnectionPool[Any] | None = None,
-        lock_pool: ConnectionPool[Any] | None = None,
         ca_cert_path: str | None = None,
     ) -> None:
         self._book = book
@@ -401,7 +394,6 @@ class AuctionService:
         self._offered_grant_max_age_seconds = offered_grant_max_age_seconds
         self._round_min_interval_seconds = round_min_interval_seconds
         self._book_pool = book_pool
-        self._lock_pool = lock_pool
         self._ca_cert_path = ca_cert_path
         self._pool_lock = threading.Lock()
         self._closed = False
@@ -429,13 +421,12 @@ class AuctionService:
         return self._worker
 
     def open(self) -> None:
-        """Open both exchange connection pools. Idempotent; raises if closed."""
+        """Open the exchange connection pool. Idempotent; raises if closed."""
         with self._pool_lock:
             if self._closed:
                 raise AuctionUnavailable("token auction service is closed")
-            for pool in (self._book_pool, self._lock_pool):
-                if pool is not None and pool.closed:
-                    pool.open()
+            if self._book_pool is not None and self._book_pool.closed:
+                self._book_pool.open()
 
     def index_level(self, grade: str, today: date | None = None) -> int | None:
         """Return ``grade``'s index level in microdollars per billion tokens, or None.
@@ -845,7 +836,6 @@ class AuctionService:
         start = clock()
         applied = 0
         refused = 0
-        skipped = 0
         failed = 0
         calls = 0
         reached_end = False
@@ -857,7 +847,6 @@ class AuctionService:
                 if clock() - tick_start >= budget_seconds:
                     budget_exhausted = True
                     break
-                self._ensure_pool_open(self._lock_pool)
                 pass_report = self._worker.drain(
                     limit=DEFAULT_DRAIN_LIMIT,
                     after_outbox_id=cursor,
@@ -865,7 +854,6 @@ class AuctionService:
                 calls += 1
                 applied += pass_report.applied
                 refused += pass_report.refused
-                skipped += pass_report.skipped
                 failed += pass_report.failed
                 next_cursor = pass_report.next_after_outbox_id
                 if next_cursor is None:
@@ -882,7 +870,6 @@ class AuctionService:
         return LedgerDrainReport(
             applied=applied,
             refused=refused,
-            skipped=skipped,
             failed=failed,
             calls=calls,
             reached_end=reached_end,
@@ -892,24 +879,21 @@ class AuctionService:
         )
 
     def close(self) -> None:
-        """Close both exchange connection pools and remove any CA temp file. Idempotent."""
+        """Close the exchange connection pool and remove any CA temp file. Idempotent."""
         with self._pool_lock:
             if self._closed:
                 return
             self._closed = True
             ca_path = self._ca_cert_path
             self._ca_cert_path = None
-            pools = (self._book_pool, self._lock_pool)
+            pool = self._book_pool
         first_error: Exception | None = None
         try:
-            for pool in pools:
-                if pool is None or pool.closed:
-                    continue
+            if pool is not None and not pool.closed:
                 try:
                     pool.close()
                 except Exception as exc:
-                    if first_error is None:
-                        first_error = exc
+                    first_error = exc
                     logger.warning(
                         "auction_service.pool_close_error error_type=%s",
                         type(exc).__name__,
@@ -937,7 +921,7 @@ def build_auction_service(
     store: CreditStore,
     token_provider: Callable[[], str] | None = None,
 ) -> AuctionService:
-    """Construct an ``AuctionService`` with two separate lazy-opening pools."""
+    """Construct an ``AuctionService`` with a lazy-opening exchange connection pool."""
     if not settings.auction_enabled:
         raise AuctionUnavailable("token auction is disabled")
     dsn = (settings.auction_database_url or "").strip()
@@ -962,17 +946,8 @@ def build_auction_service(
             token_provider=shared_token_provider,
             ca_cert_path=ca_cert_path,
         )
-        lock_pool = _make_pool(
-            dsn=dsn,
-            auth=settings.auction_database_auth,
-            schema=schema,
-            max_size=settings.auction_lock_pool_max_size,
-            name="auction-lock",
-            token_provider=shared_token_provider,
-            ca_cert_path=ca_cert_path,
-        )
         book = AuctionBook(book_pool)
-        worker = AuctionLedgerWorker(book, lock_pool, StoreAuctionLedger(store))
+        worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
         return AuctionService(
             book=book,
             worker=worker,
@@ -983,7 +958,6 @@ def build_auction_service(
             offered_grant_max_age_seconds=settings.auction_offered_grant_max_age_seconds,
             round_min_interval_seconds=settings.auction_round_min_interval_seconds,
             book_pool=book_pool,
-            lock_pool=lock_pool,
             ca_cert_path=ca_cert_path,
         )
     except BaseException:
