@@ -9,6 +9,7 @@ from trusted_router.catalog_data import Model, ModelEndpoint
 from trusted_router.provider_contracts import (
     BEDROCK_RUNTIME_PROFILES,
     MISTRAL_TYPED_MODELS,
+    PHALA_QWEN4_UNCENSORED,
     TINFOIL_INKLING_SMALL,
     maple_managed_endpoint,
     provider_model_available_from_gateway_region,
@@ -49,6 +50,9 @@ def unavailable_gateway_routes() -> frozenset[tuple[str, str]]:
 
 
 def _runtime_catalog_available(endpoint: ModelEndpoint, control_plane_region: str) -> bool:
+    if ((endpoint.provider, endpoint.model_id) == ("phala", PHALA_QWEN4_UNCENSORED)
+            and (endpoint.usage_type != "Credits" or endpoint.upstream_id != PHALA_QWEN4_UNCENSORED)):
+        return False
     if (endpoint.provider == "tinfoil" and endpoint.model_id == TINFOIL_INKLING_SMALL
             and (endpoint.usage_type != "Credits" or endpoint.upstream_id != "inkling-2-small")):
         return False
@@ -93,8 +97,10 @@ def apply_gateway_admission_holds(
         google_decision = (endpoint.provider, endpoint.model_id) == ("google-ai-studio", "google/gemini-decision-1")
         mistral_typed = endpoint.provider == "mistral" and endpoint.model_id in MISTRAL_TYPED_MODELS
         tinfoil_inkling = (endpoint.provider, endpoint.model_id) == ("tinfoil", TINFOIL_INKLING_SMALL)
+        phala_qwen = (endpoint.provider, endpoint.model_id) == ("phala", PHALA_QWEN4_UNCENSORED)
         runtime_unavailable = (
-            (endpoint.provider == "maple" or bedrock_runtime or google_decision or tinfoil_inkling or mistral_typed)
+            (endpoint.provider == "maple" or bedrock_runtime or google_decision
+             or tinfoil_inkling or mistral_typed or phala_qwen)
             and not _runtime_catalog_available(endpoint, region)
         )
         mantle_unavailable = endpoint.provider == "amazon-bedrock" and not bedrock_runtime and legacy_bedrock_unavailable

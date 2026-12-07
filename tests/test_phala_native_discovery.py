@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -11,9 +12,14 @@ import pytest
 
 from scripts import check_price_coverage
 from scripts.pricing.providers import phala
+from trusted_router.catalog_data import PRIVACY_TIER_CONFIDENTIAL, ModelEndpoint
+from trusted_router.catalog_deployment import apply_gateway_admission_holds
+from trusted_router.catalog_privacy import endpoint_privacy_tier
+from trusted_router.provider_contracts import provider_model_available_from_gateway_region
 
 CATALOG_URL = "https://inference.phala.com/v1/models"
 MODEL_ID = "z-ai/glm-5.3"
+QWEN = "phala/qwen4-35b-a3b-uncensored"
 CATALOG = {
     "data": [
         {
@@ -132,3 +138,40 @@ def test_phala_audit_and_committed_manifest_use_same_first_party_source() -> Non
     assert json.loads(phala.MANIFEST_PATH.read_text())["source"] == CATALOG_URL
     workflow = Path(".github/workflows/refresh-prices.yml").read_text()
     assert "PHALA_CONFIDENTIAL_API_KEY:trustedrouter-phala-confidential-api-key" not in workflow
+
+
+def test_refresh_discovers_exact_priced_qwen_derivative(monkeypatch, tmp_path):
+    row = {"id": QWEN, "providers": ["phala"], "is_tee": True, "context_length": 1048576,
+           "pricing": {"prompt": "0.00000006", "completion": "0.00000036", "input_cache_read": "0.000000003"}}
+    others = ["qwen/qwen4-35b-a3b", "lyber/qwen4-35b-a3b-abliterated", "phala/qwen4-max-uncensored"]
+    mock_catalog(monkeypatch, payload={"data": [row, *[dict(row, id=i) for i in others]]})
+    result = phala.fetch()
+    assert set(result.prices) == {QWEN}
+    manifest = tmp_path / "phala.json"
+    monkeypatch.setattr(phala, "MANIFEST_PATH", manifest)
+    phala.write_provider_manifest(result)
+    saved, = json.loads(manifest.read_text())["models"]
+    assert saved["id"] == saved["upstream_id"] == QWEN
+    assert saved["context_length"] == 1048576
+    assert (saved["input_token_price_per_m"], saved["output_token_price_per_m"],
+            saved["cached_input_token_price_per_m"]) == (60000, 360000, 3000)
+    for changed in ({"is_tee": False}, {"providers": ["phala", "other"]}, {"pricing": {}}):
+        assert phala._discoverable_rows([row | changed]) == ([], {})
+
+
+@pytest.mark.parametrize(("region", "origin", "published", "routable"), [
+    ("us-central1", "us-central1", True, True), ("us-east4", "us-east4", True, True),
+    ("europe-west4", "europe-west4", True, True), ("us-west1", "us-west1", True, True),
+    ("southamerica-east1", "southamerica-east1", True, False),
+    ("eu-west-1", "aws-eu-west-1", False, False), ("uaenorth", "azure-uaenorth", False, False),
+    ("unknown", "unknown", False, False),
+])
+def test_qwen_credits_admission_is_exact_and_regional(monkeypatch, region, origin, published, routable):
+    monkeypatch.setenv("TR_SERVING_REGION", region)
+    ep = ModelEndpoint(id="credits", provider="phala", model_id=QWEN, upstream_id=QWEN, usage_type="Credits")
+    endpoints = {e.id: e for e in (ep, replace(ep, id="byok", usage_type="BYOK"),
+                                    replace(ep, id="stock", upstream_id="qwen/qwen4-35b-a3b"))}
+    apply_gateway_admission_holds({}, endpoints)
+    assert set(endpoints) == ({"credits"} if published else set())
+    assert provider_model_available_from_gateway_region("phala", QWEN, origin) is routable
+    assert endpoint_privacy_tier(ep) < PRIVACY_TIER_CONFIDENTIAL

@@ -399,6 +399,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
                     ("tinfoil", "thinkingmachines/inkling-2-small"),
+                    ("phala", "phala/qwen4-35b-a3b-uncensored"),
                     ("mistral", "mistralai/codestral-embed"),
                     ("mistral", "mistralai/mistral-embed"),
                     ("mistral", "mistralai/voxtral-mini-tts-3"),
