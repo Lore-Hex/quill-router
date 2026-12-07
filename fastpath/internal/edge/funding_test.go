@@ -18,6 +18,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/Lore-Hex/quill-router/fastpath/internal/gwstate"
 	"github.com/Lore-Hex/quill-router/fastpath/internal/store"
 )
 
@@ -121,9 +122,17 @@ func fundingShadow(t *testing.T, credit ShadowCreditReader, readsPerSecond float
 	return sh, a, logs
 }
 
-// settle settles and counts a comparison as follow does, and waits for it.
+// settle settles and counts a comparison as follow does, of a request decided
+// just now on facts a second old, and waits for it.
 func settle(sh *fullShadow, dec *Decision, header string, r *fullResult) {
-	p := sh.confirmFunding("digest", dec, header, *r)
+	now := time.Now()
+	settleOn(sh, dec, now, now.Add(-time.Second), header, r)
+}
+
+// settleOn is settle of a request decided at the instant at, on facts the
+// cache read at the instant facts.
+func settleOn(sh *fullShadow, dec *Decision, at, facts time.Time, header string, r *fullResult) {
+	p := sh.confirmFunding("digest", dec, at, gwstate.Read{CreditReadAt: facts}, header, *r)
 	if p == nil {
 		sh.record("digest", *r)
 		return
@@ -137,11 +146,12 @@ func settle(sh *fullShadow, dec *Decision, header string, r *fullResult) {
 // would-admit until the workspace's credit rows, read once after the
 // refusal, show no debt mark and neither a row nor their sum at the hold
 // Go's decision takes: then it is funding_unchecked, counted and not paged,
-// since Go checks no balance (the lease does). A marked row is the refusal
-// Go's in-debt gate should have made, so it pages whatever the amounts;
-// rows that cover the hold, a failed read, the limiter and no reader leave
-// it the would-admit too, each named in the alert. The read is of the
-// decision's workspace, against the decision's own hold, with a deadline.
+// since Go checks no balance (the lease does). A row marked, and marked when
+// Go read its facts, is the refusal Go's in-debt gate should have made, so it
+// pages whatever the amounts; rows that cover the hold, a failed read, the
+// limiter and no reader leave it the would-admit too, each named in the
+// alert. Each read is of the decision's workspace, against the decision's own
+// hold, with a deadline.
 func TestACreditRefusalIsSettledByTheWorkspacesRows(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
@@ -173,15 +183,16 @@ func TestACreditRefusalIsSettledByTheWorkspacesRows(t *testing.T) {
 			fundingShort, 1},
 		{"unmarked, one row at the hold", []int64{0, hold}, false, nil, false, false, wouldAdmit, fundingCovered, 1},
 		{"unmarked, the sum at the hold", []int64{hold - 1, 1}, false, nil, false, false, wouldAdmit, fundingCovered, 1},
-		{"marked, the rows owing", []int64{-5, -9}, true, nil, false, false, wouldAdmit, fundingMarked, 1},
-		{"marked, the rows short of the hold", []int64{hold - 1}, true, nil, false, false, wouldAdmit, fundingMarked, 1},
-		{"marked, the rows covering the hold", []int64{hold}, true, nil, false, false, wouldAdmit, fundingMarked, 1},
+		{"marked, the rows owing", []int64{-5, -9}, true, nil, false, false, wouldAdmit, fundingMarked, 2},
+		{"marked, the rows short of the hold", []int64{hold - 1}, true, nil, false, false, wouldAdmit, fundingMarked, 2},
+		{"marked, the rows covering the hold", []int64{hold}, true, nil, false, false, wouldAdmit, fundingMarked, 2},
 		{"the read failed", nil, false, failed, false, false, wouldAdmit, fundingUnread, 1},
 		{"the limiter refused the read", []int64{0}, false, nil, false, true, wouldAdmit, fundingLimiter, 0},
 		{"no reader", []int64{0}, false, nil, true, false, wouldAdmit, fundingNoReader, 0},
 	} {
 		synctest.Test(t, func(t *testing.T) {
-			credit := &fakeCredit{standing: store.CreditStanding{Headroom: x.rows, Marked: x.marked}, err: x.err}
+			rows := store.CreditStanding{Headroom: x.rows, Marked: x.marked}
+			credit := &fakeCredit{standing: rows, standingAt: rows, err: x.err}
 			var reader ShadowCreditReader
 			if !x.noReader {
 				reader = credit
@@ -198,7 +209,7 @@ func TestACreditRefusalIsSettledByTheWorkspacesRows(t *testing.T) {
 			settle(sh, dec, "", &r)
 			reads := credit.reads()
 			if r.class != x.class || r.funding == nil || r.funding.outcome != x.outcome || r.funding.hold != hold ||
-				len(reads) != x.reads || (x.reads == 1 && reads[0] != dec.Workspace) {
+				len(reads) != x.reads || slices.ContainsFunc(reads, func(ws string) bool { return ws != dec.Workspace }) {
 				t.Errorf("%s: class %s funding %+v reads %q; want %s %s and %d read(s) of the workspace", x.name, r.class,
 					r.funding, reads, x.class, x.outcome, x.reads)
 				return
@@ -209,6 +220,11 @@ func TestACreditRefusalIsSettledByTheWorkspacesRows(t *testing.T) {
 				// Rows that cover are settled by the read Python's refusal
 				// names, and this one names none.
 				want += " race=" + raceNone
+			}
+			if x.outcome == fundingMarked {
+				// Marked rows are re-read as Go's facts read them, and these
+				// were marked then too.
+				want += " lag=" + lagRereadMarked
 			}
 			if x.class == settled && len(paged) != 0 {
 				t.Errorf("%s: a settled refusal paged: %q", x.name, paged)
@@ -329,24 +345,28 @@ func TestOnlyACreditRefusalReadThroughIsSettled(t *testing.T) {
 // TestTheFollowedCreditRefusalIsSettledBeforeItPages: through the edge, a
 // request Python refuses for credit is followed to the credit read. Rows
 // that are unmarked and short of the hold count it funding_unchecked with
-// no alert and no CRITICAL line; marked rows page it as the would-admit,
-// the reason in the alert. Either way the key and its workspace are
-// evicted, as after any refusal of Python's.
+// no alert and no CRITICAL line, and so do rows marked since Go read its
+// facts, funding_lag; rows marked then too page it as the would-admit, the
+// reason in the alert. Either way the key and its workspace are evicted, as
+// after any refusal of Python's.
 func TestTheFollowedCreditRefusalIsSettledBeforeItPages(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	wouldAdmit := ClassWouldAdmit + ".402." + creditRefusal
 	settled := ClassFundingUnchecked + ".402." + creditRefusal
 	for _, x := range []struct {
-		name   string
-		marked bool
-		class  string
-		alerts int
+		name        string
+		marked, was bool
+		class       string
+		alerts      int
+		reads       int
 	}{
-		{"the balance ran out", false, settled, 0},
-		{"the workspace is marked in debt", true, wouldAdmit, 1},
+		{"the balance ran out", false, false, settled, 0, 1},
+		{"the workspace was marked in debt since", true, false, burstLag, 0, 2},
+		{"the workspace is marked in debt", true, true, wouldAdmit, 1, 2},
 	} {
-		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.marked}}
+		credit := &fakeCredit{standing: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.marked},
+			standingAt: store.CreditStanding{Headroom: []int64{0, 0}, Marked: x.was}}
 		taken := &alerts{}
 		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {
 			cfg.Credit = credit
@@ -365,11 +385,11 @@ func TestTheFollowedCreditRefusalIsSettledBeforeItPages(t *testing.T) {
 		got := h.edge.DecideShadowCounts()
 		paged := taken.taken()[AlertWouldAdmit]
 		reads := credit.reads()
-		if got.Classes[x.class] != 1 || len(got.Classes) != 1 || len(paged) != x.alerts || len(reads) != 1 ||
-			reads[0] != c.Facts.Key.WorkspaceID {
+		if got.Classes[x.class] != 1 || len(got.Classes) != 1 || len(paged) != x.alerts || len(reads) != x.reads ||
+			slices.ContainsFunc(reads, func(ws string) bool { return ws != c.Facts.Key.WorkspaceID }) {
 			t.Errorf("%s: classes %v alerts %q reads %q", x.name, got.Classes, paged, reads)
 		}
-		if x.alerts == 1 && !strings.HasSuffix(paged[0], wouldAdmit+" funding="+fundingMarked) {
+		if x.alerts == 1 && !strings.HasSuffix(paged[0], wouldAdmit+" funding="+fundingMarked+" lag="+lagRereadMarked) {
 			t.Errorf("%s: the alert %q", x.name, paged[0])
 		}
 		if strings.Contains(h.logs.all(), "CRITICAL") {
@@ -601,10 +621,11 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 
 // TestOnlyCoveringRowsConsultPythonsRead: the read Python's 402 names
 // settles nothing but rows that cover the hold: rows short of it are the
-// balance (funding_unchecked) and marked rows page, whatever Python's read
-// says, with no read at its timestamp.
+// balance (funding_unchecked) and rows marked when Go read its facts page,
+// whatever Python's read says, with no read at its timestamp.
 func TestOnlyCoveringRowsConsultPythonsRead(t *testing.T) {
-	header := "read=remembered read_at=2026-11-18T07:42:14.000000007Z hold=1000 rows=2 sum=1500 most=1000"
+	pythonAt := time.Date(2026, 11, 18, 7, 42, 14, 7, time.UTC)
+	header := "read=remembered read_at=" + pythonAt.Format(readAtLayout) + " hold=1000 rows=2 sum=1500 most=1000"
 	for _, x := range []struct {
 		name     string
 		standing store.CreditStanding
@@ -616,11 +637,13 @@ func TestOnlyCoveringRowsConsultPythonsRead(t *testing.T) {
 		{"marked rows that cover", store.CreditStanding{Headroom: []int64{1000, 500}, Marked: true},
 			fundingCandidate, fundingMarked},
 	} {
-		credit := &fakeCredit{standing: x.standing, standingAt: store.CreditStanding{Headroom: []int64{1}}}
+		credit := &fakeCredit{standing: x.standing,
+			standingAt: store.CreditStanding{Headroom: []int64{1}, Marked: x.standing.Marked}}
 		sh, _, _ := fundingShadow(t, credit, 1e9)
 		r := fullResult{class: fundingCandidate}
 		settle(sh, &Decision{Workspace: "ws-made-up", Reservation: 1000}, header, &r)
-		if r.class != x.class || r.funding.outcome != x.outcome || r.funding.race != "" || len(credit.readsAt()) != 0 {
+		if r.class != x.class || r.funding.outcome != x.outcome || r.funding.race != "" || r.funding.python != nil ||
+			slices.ContainsFunc(credit.readsAt(), pythonAt.Equal) {
 			t.Errorf("%s: class %s funding %+v re-reads %v", x.name, r.class, r.funding, credit.readsAt())
 		}
 	}
@@ -886,11 +909,11 @@ type burst struct {
 // burstRefusal is one refusal of a burst: its workspace, when Python's
 // answer was in and when it was settled, and what it was settled as.
 type burstRefusal struct {
-	p             *fundingRefusal
-	workspace     string
-	asked, done   time.Time
-	class         string
-	outcome, race string
+	p                  *fundingRefusal
+	workspace          string
+	asked, done        time.Time
+	class              string
+	outcome, race, lag string
 }
 
 func newBurst(t *testing.T, sh *fullShadow) *burst {
@@ -908,10 +931,18 @@ func newBurst(t *testing.T, sh *fullShadow) *burst {
 	return b
 }
 
+// refuse sends one, of a request decided just now on facts a second old.
 func (b *burst) refuse(workspace string, hold int64, header string) {
+	now := time.Now()
+	b.refuseOn(workspace, hold, header, now, now.Add(-time.Second))
+}
+
+// refuseOn sends one, of a request decided at the instant at, on facts the
+// cache read at the instant facts.
+func (b *burst) refuseOn(workspace string, hold int64, header string, at, facts time.Time) {
 	r := &burstRefusal{workspace: workspace, asked: time.Now()}
-	r.p = b.sh.confirmFunding("digest", &Decision{Workspace: workspace, Reservation: hold}, header,
-		fullResult{class: fundingCandidate})
+	r.p = b.sh.confirmFunding("digest", &Decision{Workspace: workspace, Reservation: hold}, at,
+		gwstate.Read{CreditReadAt: facts}, header, fullResult{class: fundingCandidate})
 	b.refusals = append(b.refusals, r)
 }
 
@@ -936,7 +967,7 @@ func (b *burst) wait(workspace string) (out []*burstRefusal) {
 			continue
 		}
 		f := r.p.r.funding
-		r.done, r.class, r.outcome, r.race = b.counted[f], r.p.r.class, f.outcome, f.race
+		r.done, r.class, r.outcome, r.race, r.lag = b.counted[f], r.p.r.class, f.outcome, f.race, f.lag
 		out = append(out, r)
 	}
 	return out
@@ -953,6 +984,7 @@ func (b *burst) tokens(n float64) {
 const (
 	burstShort = ClassFundingUnchecked + ".402." + creditRefusal
 	burstRace  = ClassFundingRace + ".402." + creditRefusal
+	burstLag   = ClassFundingLag + ".402." + creditRefusal
 )
 
 // pythonReadOf is the header of Python's 402 whose snapshot, at read_at i
@@ -1026,10 +1058,10 @@ func TestABurstOfCreditRefusalsIsSettledNotPaged(t *testing.T) {
 }
 
 // TestABurstTheRowsDoNotExplainPages: a burst settles nothing one refusal
-// does not. Marked rows, rows that cover the hold with no read of Python's
-// to make them a race, and a read that fails leave every refusal of the
-// burst the would-admit, counted each, the page of each naming why, however
-// many share the read.
+// does not. Rows marked now and when Go read its facts, rows that cover the
+// hold with no read of Python's to make them a race, and a read that fails
+// leave every refusal of the burst the would-admit, counted each, the page of
+// each naming why, however many share the read.
 func TestABurstTheRowsDoNotExplainPages(t *testing.T) {
 	const ws, n = "ws-made-up-burst", 40
 	for _, x := range []struct {
@@ -1038,13 +1070,14 @@ func TestABurstTheRowsDoNotExplainPages(t *testing.T) {
 		err  error
 		note string
 	}{
-		{"marked rows", store.CreditStanding{Headroom: []int64{7}, Marked: true}, nil, "funding=marked"},
+		{"marked rows", store.CreditStanding{Headroom: []int64{7}, Marked: true}, nil,
+			"funding=marked lag=reread_marked"},
 		{"rows that cover", store.CreditStanding{Headroom: []int64{1000}}, nil, "funding=covered race=none"},
 		{"a failed read", store.CreditStanding{}, errors.New("synthetic credit read failure"), "funding=unread"},
 	} {
 		synctest.Test(t, func(t *testing.T) {
 			credit := &timedCredit{takes: 10 * time.Millisecond, err: x.err,
-				standing: map[string]store.CreditStanding{ws: x.rows}}
+				standing: map[string]store.CreditStanding{ws: x.rows}, standingAt: map[string]store.CreditStanding{ws: x.rows}}
 			sh, alerts, _ := fundingShadow(t, credit, 5)
 			b := newBurst(t, sh)
 			for range n {
@@ -1095,13 +1128,15 @@ func TestASharedReadHoldsEachRefusalToItsOwnHold(t *testing.T) {
 // TestARefusalSharesNoReadBegunBeforeIt: a refusal is settled by a read that
 // waits for its token, never by one that has begun, which may miss what
 // Python refused on. Here the rows are marked while the first read runs; the
-// refusal that comes then is settled by a read of its own, finds the mark
-// and pages, while the two the first read was made for find none.
+// refusal that comes then is settled by a read of its own, finds the mark,
+// which Go's facts had too, and pages, while the two the first read was made
+// for find none.
 func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
 	const ws = "ws-made-up-burst"
 	synctest.Test(t, func(t *testing.T) {
 		credit := &timedCredit{takes: 100 * time.Millisecond,
-			standing: map[string]store.CreditStanding{ws: {Headroom: []int64{7}}}}
+			standing:   map[string]store.CreditStanding{ws: {Headroom: []int64{7}}},
+			standingAt: map[string]store.CreditStanding{ws: {Headroom: []int64{7}, Marked: true}}}
 		sh, alerts, _ := fundingShadow(t, credit, 5)
 		b, began := newBurst(t, sh), time.Now()
 		b.tokens(0)
@@ -1114,8 +1149,9 @@ func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
 		b.refuse(ws, 1000, "")
 		got := b.wait(ws)
 		made := credit.reads()
-		if len(made) != 2 || made[0].began.Sub(began).Round(time.Millisecond) != 200*time.Millisecond ||
-			made[1].began.Sub(began).Round(time.Millisecond) != 400*time.Millisecond {
+		if len(made) != 3 || made[0].began.Sub(began).Round(time.Millisecond) != 200*time.Millisecond ||
+			made[1].began.Sub(began).Round(time.Millisecond) != 400*time.Millisecond ||
+			!made[0].at.IsZero() || !made[1].at.IsZero() || made[2].at.IsZero() {
 			t.Fatalf("the reads: %v", made)
 		}
 		for i, want := range []string{fundingShort, fundingShort, fundingMarked} {
@@ -1123,7 +1159,8 @@ func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
 				t.Errorf("refusal %d: %+v, want %s", i, got[i], want)
 			}
 		}
-		if paged := alerts.taken()[AlertWouldAdmit]; len(paged) != 1 || !strings.HasSuffix(paged[0], "funding=marked") {
+		if paged := alerts.taken()[AlertWouldAdmit]; len(paged) != 1 ||
+			!strings.HasSuffix(paged[0], "funding=marked lag=reread_marked") {
 			t.Errorf("alerts %q", paged)
 		}
 	})
@@ -1133,7 +1170,8 @@ func TestARefusalSharesNoReadBegunBeforeIt(t *testing.T) {
 // two's, come 128 at once and then a hundred a second each, another's, one
 // each second and a half, are settled by its own rows, each read within the
 // one token of each bursting workspace ahead and its own. The bursting rows
-// are marked, and each refusal pages; or cover the hold, each refusal naming
+// are marked, as they were when Go read its facts, and each refusal pages; or
+// cover the hold, each refusal naming
 // a read of Python's to be re-read, far more of them than the bucket reaches.
 // The other's rows are short; or cover the hold too, its race confirmed. The
 // other never pages, and the reads stay within the bucket.
@@ -1163,6 +1201,9 @@ func TestNoWorkspacesBurstStarvesAnothers(t *testing.T) {
 				standingAt: map[string]store.CreditStanding{other: short}}
 			for _, hot := range x.hots {
 				credit.standing[hot], credit.standingAt[hot] = x.hotRows, short
+				if x.hotRows.Marked {
+					credit.standingAt[hot] = marked
+				}
 			}
 			sh, _, _ := fundingShadow(t, credit, rate)
 			b, at := newBurst(t, sh), 0
@@ -1555,12 +1596,13 @@ func (keptCache) EvictKey(string)       {}
 func (keptCache) EvictWorkspace(string) {}
 
 // panickingCredit is a ShadowCreditReader whose reads panic: the strong read,
-// or, past a strong read of rows that cover any hold, the re-read.
-type panickingCredit struct{ rereadOnly bool }
+// or, past a strong read of rows that cover any hold, or are marked, the
+// re-read.
+type panickingCredit struct{ rereadOnly, marked bool }
 
 func (c panickingCredit) ReadCreditStanding(context.Context, string) (store.CreditStanding, error) {
 	if c.rereadOnly {
-		return store.CreditStanding{Headroom: []int64{math.MaxInt64, 0}}, nil
+		return store.CreditStanding{Headroom: []int64{math.MaxInt64, 0}, Marked: c.marked}, nil
 	}
 	panic("synthetic credit read panic")
 }
@@ -1570,9 +1612,9 @@ func (panickingCredit) ReadCreditStandingAt(context.Context, string, time.Time) 
 }
 
 // TestACreditReadThatPanicsPages: through the edge, a credit read that
-// panics, the strong one or the re-read, is one that failed: its refusal is
-// counted and pages funding=unread, or race=unread, the edge serves on, and
-// the next is settled the same way.
+// panics, the strong one or either re-read, is one that failed: its refusal
+// is counted and pages funding=unread, race=unread or lag=unread, the edge
+// serves on, and the next is settled the same way.
 func TestACreditReadThatPanicsPages(t *testing.T) {
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
@@ -1587,6 +1629,7 @@ func TestACreditReadThatPanicsPages(t *testing.T) {
 	}{
 		{panickingCredit{}, " funding=unread"},
 		{panickingCredit{rereadOnly: true}, " funding=covered race=unread"},
+		{panickingCredit{rereadOnly: true, marked: true}, " funding=marked lag=unread"},
 	} {
 		taken := &alerts{}
 		h := newFullEdge(t, f, c, nil, func(cfg *DecideShadowConfig) {

@@ -162,8 +162,9 @@ type Read struct {
 	// Credit is the status of the key's workspace's credit entry; unless
 	// Cold or Unneeded, CreditRows is whether the workspace has complete
 	// credit rows (false: store.ErrCreditRowsIncomplete, which a grant
-	// refuses), CreditState what they say, and CreditReadAt when the read
-	// began.
+	// refuses), CreditState what they say, and CreditReadAt when the read,
+	// a strong one, began: every debt mark committed by then is in them,
+	// which the decide shadow holds a refusal to (edge, funding.go).
 	Credit       Status
 	CreditRows   bool
 	CreditState  store.CreditState

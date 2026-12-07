@@ -734,10 +734,11 @@ func (sh *fullShadow) follow(job *fullJob) {
 	r.key = decided.LookupHash
 	// Python's credit refusal of a request Go would have answered: the
 	// workspace's rows say whether its balance ran out or a debt mark was
-	// missed, and the read Python's refusal names whether rows that cover
-	// now were short when Python read them. It is counted then: those reads
-	// may wait, and neither this job nor its bytes wait for them.
-	if sh.confirmFunding(job.digest, decided.ForShadow(), a.creditRead, r) == nil {
+	// missed, those at Go's own read of its facts whether a mark was there
+	// for it to see, and the read Python's refusal names whether rows that
+	// cover now were short when Python read them. It is counted then: those
+	// reads may wait, and neither this job nor its bytes wait for them.
+	if sh.confirmFunding(job.digest, decided.ForShadow(), job.in.Request.At, decided.Read, a.creditRead, r) == nil {
 		if r.rows && sh.sample() {
 			d := decided.ForShadow()
 			if r.warm != nil {
