@@ -56,8 +56,9 @@ DEPRECATED_NATIVE_IDS = {
     "zai-org/GLM-5",
 }
 
+# GLM-5.2 leaves Friendli's Model APIs on 2026-12-28.
 EXPECTED_MODELS = [
-    "z-ai/glm-5.2",
+    "z-ai/glm-5.3",
 ]
 
 _NATIVE_TO_OR_ID = {

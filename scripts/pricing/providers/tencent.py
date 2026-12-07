@@ -17,12 +17,12 @@ from scripts.pricing.model_ids import canonicalize_unqualified_model_id
 from scripts.pricing.providers import tencent_cloud_api
 from scripts.pricing.providers._direct_openai import DirectOpenAIProvider, DirectOpenAIProviderSpec
 from trusted_router.provider_lifecycle import (
-    TENCENT_HY3_RETIREMENT_AT,
     TENCENT_HY4_LIST_PRICE,
     TENCENT_HY4_PROMOTION_END_AT,
     TENCENT_HY4_PROMOTION_PRICE,
     TENCENT_HY4_PROMOTION_START_AT,
     TENCENT_OFF_PEAK_PRICES,
+    provider_retirements,
 )
 
 SLUG = "tencent"
@@ -265,7 +265,14 @@ def _now() -> datetime:
 
 
 def _pre_offline_ids() -> frozenset[str]:
-    return frozenset({"hy3"}) if _now() < TENCENT_HY3_RETIREMENT_AT else frozenset()
+    """Native IDs TokenHub may list as pre-offline yet still serve: the announced
+    retirements whose cutover has not come. An unannounced pre-offline row stays out."""
+    now = _now()
+    return frozenset(
+        native_id for entry in provider_retirements()
+        if entry.provider == SLUG and now < entry.effective_at
+        for native_id in entry.upstream_ids
+    )
 
 
 def _hy4_list_price(price: ModelPrice) -> ModelPrice:
