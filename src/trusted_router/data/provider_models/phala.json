@@ -2,8 +2,8 @@
   "_about": "Provider-native supplement for Phala routes live ahead of the shared snapshot. phala/* upstream IDs select the Confidential AI tier. Upstream-author pass-through routes are separately classified and must not inherit the confidential or ZDR posture of phala/* routes.",
   "provider": "phala",
   "source": "https://inference.phala.com/v1/models",
-  "generated_at": "2026-12-07T17:29:04Z",
-  "model_count": 7,
+  "generated_at": "2026-12-07T19:55:32Z",
+  "model_count": 8,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -316,6 +316,51 @@
       "output_token_price_per_m": 4400000,
       "cached_input_token_price_per_m": 260000,
       "routable": true
+    },
+    {
+      "display_name": "Phala: Qwen4 35B A3B Uncensored",
+      "title": "phala/qwen4-35b-a3b-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "phala/qwen4-35b-a3b-uncensored",
+      "upstream_id": "phala/qwen4-35b-a3b-uncensored",
+      "context_length": 1048576,
+      "max_output_tokens": 131072,
+      "supported_features": [
+        "json_mode",
+        "logprobs",
+        "reasoning",
+        "structured_outputs",
+        "tools"
+      ],
+      "supported_sampling_parameters": [
+        "frequency_penalty",
+        "logit_bias",
+        "max_tokens",
+        "min_p",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed",
+        "stop",
+        "temperature",
+        "top_k",
+        "top_p"
+      ],
+      "provider_route_class": "confidential_ai",
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "price_scale": "microdollars_per_million"

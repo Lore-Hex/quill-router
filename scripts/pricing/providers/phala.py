@@ -52,6 +52,7 @@ from scripts.pricing.openai_catalog import (
     discover_openai_chat_catalog,
     openai_model_price,
 )
+from trusted_router.provider_contracts import PHALA_QWEN4_UNCENSORED
 from trusted_router.provider_lifecycle import (
     provider_model_retired,
     provider_price_microdollars,
@@ -85,6 +86,8 @@ EXPECTED_MODELS = [
 # against the OR snapshot. Add entries when Phala publishes new
 # `phala/<bare>` aliases for OR-known models.
 _NATIVE_TO_OR_ID = {
+    # A distinct Phala-published model, not stock Qwen or Lyber's derivative.
+    PHALA_QWEN4_UNCENSORED: PHALA_QWEN4_UNCENSORED,
     "phala/gpt-oss-120b": "openai/gpt-oss-120b",
     "phala/gpt-oss-20b": "openai/gpt-oss-20b",
     "phala/deepseek-v3.2": "deepseek/deepseek-v3.2",
@@ -155,6 +158,10 @@ def _discoverable_rows(
     for row in rows:
         native_id = row.get("id")
         if not isinstance(native_id, str) or openai_model_price(row) is None:
+            continue
+        if native_id == PHALA_QWEN4_UNCENSORED and (
+            row.get("providers") != [SLUG] or row.get("is_tee") is not True
+        ):
             continue
         model_id = _canonical_discovered_model_id(native_id)
         if model_id is None:

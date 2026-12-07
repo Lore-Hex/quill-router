@@ -306,6 +306,7 @@ MISTRAL_TYPED_MODELS = frozenset({
     "mistralai/voxtral-mini-transcribe-3", "mistralai/voxtral-small-transcribe-3",
 })
 TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
+PHALA_QWEN4_UNCENSORED = "phala/qwen4-35b-a3b-uncensored"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
@@ -314,6 +315,8 @@ EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER_MODEL = {
+    # Only publish where the gateway admits this exact Phala derivative.
+    ("phala", PHALA_QWEN4_UNCENSORED): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"}),
     **{("mistral", model): frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
        for model in MISTRAL_TYPED_MODELS},
     # QCP #1025 admits this managed identity. A control-plane rollout
