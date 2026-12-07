@@ -2004,8 +2004,11 @@ class _FakeTransaction:
                 ):
                     raise FakeAborted()
                 raise FakeAlreadyExists(generation_id)
-            if version_key not in self.read_versions:
-                self.read_versions[version_key] = 0
+            # A blind insert records no read: only a transaction that read the
+            # row first is validated at commit. Tests restore
+            # ``generation_records`` by name between runs, so an absent row can
+            # still have a version; a literal "absent is version 0" here would
+            # abort every later insert of that id.
             self.pending_writes.append(("insert_generation", generation_id, dict(p)))
             return 1
         if sql.startswith("INSERT OR UPDATE INTO tr_generation"):

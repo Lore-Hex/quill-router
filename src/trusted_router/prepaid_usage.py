@@ -10,9 +10,11 @@ is labelled; the store method's docstring states the whole field contract.
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import math
 import re
+from collections.abc import Iterator
 
 from trusted_router.storage_models import Generation
 from trusted_router.types import UsageType
@@ -29,17 +31,24 @@ POOL_PROVIDER_NAME = "Pool"
 MAX_GENERATION_ID_LEN = 128
 MAX_WORKSPACE_ID_LEN = 64
 MAX_KEY_HASH_LEN = 128
+#: The legacy Spanner workspace index key is workspace, day, time and id
+#: joined by this character. Neither id may hold it: two different
+#: generations could otherwise share one key there.
+GENERATION_ID_SEPARATOR = "#"
 
 _INT64_MAX = 2**63 - 1
 _UINT32_MAX = 2**32 - 1
 _UINT8_MAX = 2**8 - 1
+_NUL = chr(0)
 _CREATED_AT_FORM = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{3})?Z"
 )
 #: Token counts: required whole numbers.
 _COUNT_FIELDS = ("tokens_prompt", "tokens_completion", "cached_input_tokens", "reasoning_tokens")
-#: Whole numbers that may be unknown (``None``), each with the largest value
-#: its analytics column holds.
+#: Whole numbers that may be unknown (``None``), each with its largest
+#: accepted value: 2**63 - 1 for a duration (what every store and reader
+#: takes; its analytics column alone would hold more) and the range of its
+#: analytics column for a client-telemetry number.
 _OPTIONAL_COUNT_LIMITS = {
     "elapsed_milliseconds": _INT64_MAX,
     "first_token_milliseconds": _INT64_MAX,
@@ -68,6 +77,66 @@ def _is_count(value: object, limit: int = _INT64_MAX) -> bool:
     return type(value) is int and 0 <= value <= limit
 
 
+def _is_speed(value: object) -> bool:
+    """A finite number of at least zero; ``True`` and ``False`` are not speeds.
+
+    A speed written as a whole number must be a count: it travels digit by
+    digit, and its analytics column is a float.
+    """
+    if type(value) is float:
+        return math.isfinite(value) and value >= 0
+    return _is_count(value)
+
+
+def _derived_time_fits(tokens_completion: int, speed: float) -> bool:
+    """Whether the generation time a reader derives from the speed is in range.
+
+    With no elapsed time given, ``Generation.to_openrouter_generation``
+    answers ``int(1000 * (tokens_completion / speed))`` for a speed above
+    zero. A speed small enough takes that to infinity, which ``int``
+    refuses, so the derived time is held to the 2**63 - 1 of a duration
+    that is given.
+    """
+    return speed == 0 or 1000 * (tokens_completion / speed) <= _INT64_MAX
+
+
+def _texts(generation: Generation) -> Iterator[str]:
+    """Every text value the record holds: its fields, and the keys and values
+    of the lists and mappings nested in them."""
+    pending: list[object] = [
+        getattr(generation, field.name) for field in dataclasses.fields(generation)
+    ]
+    seen: set[int] = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, (dict, list, tuple)) and id(value) not in seen:
+            # each container once, so one that holds itself ends the walk
+            seen.add(id(value))
+            if isinstance(value, dict):
+                pending.extend(value.keys())
+                pending.extend(value.values())
+            else:
+                pending.extend(value)
+
+
+def _is_storable_text(value: str) -> bool:
+    """Text every store and the analytics pipeline can hold.
+
+    No NUL character (PostgreSQL JSON has none) and no surrogate code point
+    (it is not UTF-8, and the analytics store's JSON parser refuses a lone
+    one).
+    """
+    if _NUL in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def validate_prepaid_generation(generation: Generation) -> None:
     """Refuse a generation ``record_prepaid_generation`` must not store.
 
@@ -82,14 +151,27 @@ def validate_prepaid_generation(generation: Generation) -> None:
     ``prepaid_generation_field_too_long``
         ``id`` longer than 128 characters, ``workspace_id`` longer than 64 or
         ``key_hash`` longer than 128.
+    ``prepaid_generation_id_has_separator``
+        ``id`` or ``workspace_id`` holds ``#``. The legacy Spanner workspace
+        index key is workspace, day, time and id joined by it, so two
+        different generations could otherwise share one key there.
+    ``prepaid_generation_text_not_storable``
+        some text in the record (any field, and any key or value of the
+        lists and mappings nested in them) holds a NUL character or a
+        surrogate code point. PostgreSQL JSON has no NUL; a surrogate is
+        not UTF-8, and the analytics store's JSON parser refuses a lone one.
     ``prepaid_generation_cost_out_of_range``
         ``total_cost_microdollars`` is not a whole number from 0 to 2**63 - 1.
     ``prepaid_generation_counts_out_of_range``
         a token count (prompt, completion, cached input, reasoning) is not
-        such a number; a duration (elapsed, first token, first byte) or a
-        client-telemetry number (timeout, attempt, previous elapsed, since
-        first) is neither ``None`` nor a whole number its analytics column
-        holds; or the speed is not a finite number of at least zero.
+        such a number; a duration (elapsed, first token, first byte) is
+        neither ``None`` nor such a number; a client-telemetry number
+        (timeout, attempt, previous elapsed, since first) is neither
+        ``None`` nor a whole number its analytics column holds; the speed is
+        not a finite number of at least zero (written as a whole number, at
+        most 2**63 - 1); or the speed is above zero and so small that the
+        generation time readers derive from it,
+        ``1000 * tokens_completion / speed``, is more than 2**63 - 1.
     ``prepaid_generation_must_be_credits``
         ``usage_type`` is not ``UsageType.CREDITS``.
     ``prepaid_generation_must_carry_no_markup``
@@ -100,10 +182,12 @@ def validate_prepaid_generation(generation: Generation) -> None:
         or ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (what ``iso_now()`` and the gateway
         write).
 
-    The numeric and time rules exist because the Activity row travels to the
-    analytics store in a batch: a value its column refuses would hold back
-    the whole batch, for every tenant. Every other field travels as given and
-    must hold a value of its declared type, as for any other store call.
+    The numeric, text and time rules exist because the Activity row travels
+    to the analytics store in a batch: a value its column or its parser
+    refuses would hold back the whole batch, for every tenant. They also
+    keep one store from refusing what another accepts. Every other field
+    travels as given and must hold a value of its declared type, as for any
+    other store call.
     """
     if not (
         isinstance(generation.id, str)
@@ -120,6 +204,13 @@ def validate_prepaid_generation(generation: Generation) -> None:
         or len(generation.key_hash) > MAX_KEY_HASH_LEN
     ):
         raise ValueError("prepaid_generation_field_too_long")
+    if (
+        GENERATION_ID_SEPARATOR in generation.id
+        or GENERATION_ID_SEPARATOR in generation.workspace_id
+    ):
+        raise ValueError("prepaid_generation_id_has_separator")
+    if not all(_is_storable_text(text) for text in _texts(generation)):
+        raise ValueError("prepaid_generation_text_not_storable")
     if not _is_count(generation.total_cost_microdollars):
         raise ValueError("prepaid_generation_cost_out_of_range")
     speed = generation.speed_tokens_per_second
@@ -129,9 +220,8 @@ def validate_prepaid_generation(generation: Generation) -> None:
             getattr(generation, name) is None or _is_count(getattr(generation, name), limit)
             for name, limit in _OPTIONAL_COUNT_LIMITS.items()
         )
-        and type(speed) in (int, float)
-        and math.isfinite(speed)
-        and speed >= 0
+        and _is_speed(speed)
+        and _derived_time_fits(generation.tokens_completion, speed)
     ):
         raise ValueError("prepaid_generation_counts_out_of_range")
     if generation.usage_type is not UsageType.CREDITS:
