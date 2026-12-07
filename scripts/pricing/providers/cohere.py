@@ -140,6 +140,9 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
         if row.get("model_type") == "rerank" and row.get("id") in RERANK_UPSTREAM_IDS:
             row["upstream_id"] = RERANK_UPSTREAM_IDS[row["id"]]
             row["context_length"] = 32_768
+            if row["id"] in result.prices and row.get("routable_reason") == "price-unavailable":
+                row.pop("routable_reason")
+                row.pop("routable", None)
         if result.source == PINNED_SOURCE and row.get("id") == EMBED_V4_MODEL_ID:
             row["pricing_source"] = PINNED_PRICING_SOURCE
     MANIFEST_PATH.write_text(json.dumps(raw, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

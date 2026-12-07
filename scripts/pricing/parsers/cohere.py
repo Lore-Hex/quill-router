@@ -50,6 +50,8 @@ def _token_records(html: str, pattern: str) -> dict[str, dict[str, int]]:
             amount = _microdollars_per_million(str(cost))
             if amount > 0:
                 model_id = "cohere/" + match.group(1).lower().replace(" ", "-")
+                if model_id in prices and prices[model_id]["prompt_micro_per_m"] != amount:
+                    raise ValueError(f"cohere: conflicting token prices for {model_id}")
                 prices[model_id] = {"prompt_micro_per_m": amount, "completion_micro_per_m": 0}
             break
     return prices

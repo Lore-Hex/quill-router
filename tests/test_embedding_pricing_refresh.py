@@ -101,6 +101,17 @@ def test_cohere_pin_matches_the_committed_rate() -> None:
     assert row["input_token_price_per_m"] == cohere.EMBED_V4_PINNED_MICRO_PER_M
 
 
+def test_cohere_embed5_conflicting_or_non_token_quotes_cannot_be_enabled():
+    record = {"modelName": "Embed 5 Fast", "per": "1M tokens", "pricings": [{"inputLabel": "Cost", "inputPrice": 0.08}]}
+    def encode(row):
+        return json.dumps(row, separators=(",", ":"))
+    assert not cohere_parser.parse_embed5(encode({**record, "per": "1K searches"}))
+    assert not cohere_parser.parse_embed5(encode({**record, "pricings": [*record["pricings"], {"overridePer": "1K images"}]}))
+    second = encode({**record, "pricings": [{"inputLabel": "Cost", "inputPrice": 0.80}]})
+    with pytest.raises(ValueError, match="conflicting token prices"):
+        cohere_parser.parse_embed5(encode(record) + second)
+
+
 def test_cohere_published_embed4_rate_wins_over_the_pin(monkeypatch) -> None:  # noqa: ANN001
     page = (FIXTURE_DIR / "cohere.html").read_text(encoding="utf-8")
     import scripts.pricing.base as base
