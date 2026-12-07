@@ -30,7 +30,7 @@ from tests.fixture_routes import bypass_catalog_caches, drop_routes, serve_on_fi
 from tests.rerank_manifest_fixtures import install_public_rerank_models
 from tests.test_sitemap_seo_hygiene import _SeoParser
 from trusted_router import dashboard
-from trusted_router.catalog import MODELS, Model, is_publicly_listed
+from trusted_router.catalog import Model, is_publicly_listed
 from trusted_router.fortanix_launch import LaunchOfferFacts
 from trusted_router.seo_meta import (
     SEO_DESCRIPTION_MAX_LENGTH,
@@ -1041,19 +1041,21 @@ RERANK_TAIL_FACTS: PageFacts = {
 
 
 @pytest.mark.parametrize(
-    ("section", "tails", "emitted"),
+    ("model_id", "section", "tails", "emitted"),
     [
-        ("pricing", dashboard._RERANK_PRICING_DESCRIPTION_TAILS, 2),
-        ("api", dashboard._RERANK_API_DESCRIPTION_TAILS, 1),
+        ("voyage/rerank-3", "pricing", dashboard._RERANK_PRICING_DESCRIPTION_TAILS, 2),
+        ("voyage/rerank-3", "api", dashboard._RERANK_API_DESCRIPTION_TAILS, 1),
+        ("cohere/rerank-5-fast", "pricing", dashboard._RERANK_PRICING_DESCRIPTION_TAILS, 1),
+        ("cohere/rerank-5-fast", "api", dashboard._RERANK_API_DESCRIPTION_TAILS, 1),
     ],
 )
 def test_rerank_section_snippet_tails_are_true_on_its_page(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
-    section: str, tails: tuple[str, ...], emitted: int,
+    model_id: str, section: str, tails: tuple[str, ...], emitted: int,
 ) -> None:
     bypass_catalog_caches(monkeypatch)
-    install_public_rerank_models(monkeypatch, tmp_path)
-    model = next(model for model in MODELS.values() if model.supports_rerank and is_publicly_listed(model))
+    model = install_public_rerank_models(monkeypatch, tmp_path)[model_id]
+    assert model.supports_rerank and is_publicly_listed(model)
     description, soup = _rendered(client, f"/models/{model.id}/{section}")
     _assert_tails_are_facts(
         description, soup, tails, {tail: RERANK_TAIL_FACTS[tail] for tail in tails}, emitted=emitted,
