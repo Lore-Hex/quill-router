@@ -473,7 +473,12 @@ type readLimiter struct {
 func (l *readLimiter) take(rate float64) bool {
 	l.Lock()
 	defer l.Unlock()
-	now := time.Now()
+	return l.takeAt(rate, time.Now())
+}
+
+// takeAt is take as of now, for a caller that holds the lock or alone has
+// the bucket.
+func (l *readLimiter) takeAt(rate float64, now time.Time) bool {
 	if !l.at.IsZero() {
 		l.tokens = min(rate, l.tokens+now.Sub(l.at).Seconds()*rate)
 	}
