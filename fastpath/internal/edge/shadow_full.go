@@ -291,9 +291,9 @@ type fullShadow struct {
 		tokens float64
 		at     time.Time
 	}
-	// funding bounds the credit reads (confirmFunding) at the same rate, a
-	// refusal that finds no token waiting for one (fundingReads).
-	funding *fundingReads
+	// funding makes the credit reads (confirmFunding) at the same rate, for
+	// the refusals queued in it.
+	funding *fundingQueue
 	// capLimiter bounds the cap checks' reads (checkCap) and capRaceLimiter
 	// the re-reads that settle a cap race (confirmCapRace), each the same
 	// way and apart from the window reads': a capped key's traffic takes no
@@ -454,7 +454,7 @@ func newFullShadow(cfg DecideShadowConfig, logf func(string, ...any), clock func
 	}
 	sh.limiter.tokens = cfg.ReadsPerSecond
 	sh.windowLimiter.tokens = cfg.ReadsPerSecond
-	sh.funding = newFundingReads(cfg.ReadsPerSecond, cfg.Jobs)
+	sh.funding = newFundingQueue(cfg.Credit, cfg.ReadsPerSecond, sh.record)
 	sh.capLimiter.tokens = cfg.ReadsPerSecond
 	sh.capRaceLimiter.tokens = cfg.ReadsPerSecond
 	return sh, nil
@@ -682,7 +682,8 @@ func (sh *fullShadow) decode(encoding string, raw []byte) (out []byte, held int6
 
 // follow decides the request, waits for Python's answer, compares, evicts
 // what Python's refusal says is behind, and reads back the rows when
-// sampled; then gives back its job and its bytes.
+// sampled, or queues Python's credit refusal for the read that settles it;
+// then gives back its job and its bytes.
 func (sh *fullShadow) follow(job *fullJob) {
 	defer sh.wg.Done()
 	defer func() { <-sh.jobs }()
@@ -725,20 +726,22 @@ func (sh *fullShadow) follow(job *fullJob) {
 	// The eviction first: it shares its cache with the decide path and
 	// waits on no read.
 	sh.evict(decided, a, job.in.Request.Body)
+	r.key = decided.LookupHash
 	// Python's credit refusal of a request Go would have answered: the
 	// workspace's rows say whether its balance ran out or a debt mark was
 	// missed, and the read Python's refusal names whether rows that cover
-	// now were short when Python read them.
-	sh.confirmFunding(decided.ForShadow(), a.creditRead, &r)
-	if r.rows && sh.sample() {
-		d := decided.ForShadow()
-		if r.warm != nil {
-			d = r.warm
+	// now were short when Python read them. It is counted then: those reads
+	// may wait, and neither this job nor its bytes wait for them.
+	if sh.confirmFunding(job.digest, decided.ForShadow(), a.creditRead, r) == nil {
+		if r.rows && sh.sample() {
+			d := decided.ForShadow()
+			if r.warm != nil {
+				d = r.warm
+			}
+			sh.readRows(d, &r, a.latency)
 		}
-		sh.readRows(d, &r, a.latency)
+		sh.record(job.digest, r)
 	}
-	r.key = decided.LookupHash
-	sh.record(job.digest, r)
 	sh.release(job.held + decodedHeld + job.finished())
 }
 
@@ -2016,12 +2019,12 @@ func (e *Edge) DecideShadowOn() bool { return e.full != nil }
 //
 // It is called only once no handler can begin following a request: the
 // WaitGroup it waits on is the handlers' to add to. A credit refusal that
-// waits for its read's token waits no longer, and pages (fundingReads). It
+// still waits for a read then waits no longer, and pages (fundingQueue). It
 // then logs the period's last counts.
 func (e *Edge) WaitDecideShadow() {
 	if e.full != nil {
-		e.full.funding.stop()
 		e.full.wg.Wait()
+		e.full.funding.stop()
 		e.full.flush()
 	}
 }

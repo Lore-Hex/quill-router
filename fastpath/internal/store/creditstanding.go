@@ -39,7 +39,7 @@ func (s *Store) ReadCreditStanding(ctx context.Context, workspace string) (Credi
 // stood at exactly at: the read timestamp of the snapshot Python's credit
 // refusal stands on (its authorize's X-TR-Credit-Refusal-Read), for the
 // decide shadow's confirmation that a hold released between Python's read
-// and its own (edge, confirmFundingRace). Rows as of Python's instant are
+// and its own (edge, fundingRefusal.reread). Rows as of Python's instant are
 // the rows Python's refusal read. A timestamp older than the database's
 // version retention fails (FailedPrecondition), as does any read error; the
 // caller then confirms nothing.

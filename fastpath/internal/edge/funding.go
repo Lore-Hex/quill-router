@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,7 +27,7 @@ import (
 // with the same 402, though, and that one Go's workspace.in_debt gate should
 // have stopped within the facts' age (decision 17): a would-admit. The body
 // cannot tell the two apart, so the shadow reads the workspace's credit rows
-// once more, after Python's answer (fundingReads: within its limiter, one
+// once more, after Python's answer (fundingQueue: within its limiter, one
 // read for the refusals of a burst that came before it began), and settles
 // it as an operator would by hand (docs/runbooks/fastpath-alerts.md):
 //
@@ -62,8 +63,8 @@ import (
 // near the end of its credit and busy swings by tens of thousands of
 // microdollars a second. So Python's 402 names the read its refusal stands
 // on (CreditRefusalReadHeader), and rows that cover are settled by it
-// (confirmFundingRace): Python's own read short of the hold and, when it was
-// a snapshot, the same rows re-read at its exact read timestamp short and
+// (fundingRefusal.covered): Python's own read short of the hold and, when it
+// was a snapshot, the same rows re-read at its exact read timestamp short and
 // unmarked too, is ClassFundingRace, counted and never paged; anything else
 // still pages, the reason beside it.
 
@@ -195,8 +196,8 @@ const (
 	// sum, and it refused all the same.
 	racePythonCovers = "python_covers"
 	// raceLimiter, raceUnread: no re-read at Python's read timestamp (no
-	// token of the funding limiter in time, a failed or late read, a
-	// timestamp past the version retention).
+	// token of the funding limiter in time, or the shadow stopping; a failed
+	// or late read, a timestamp past the version retention).
 	raceLimiter = "limiter"
 	raceUnread  = "unread"
 	// raceRereadMarked, raceRereadCovers: the rows re-read at Python's read
@@ -225,7 +226,7 @@ const (
 // decision takes, and of the rows read their count, their sum and the
 // largest row (zero with no read, or a sum past int64). For rows that
 // covered the hold, race is why the refusal is or is not a race
-// (confirmFundingRace), python the read Python's refusal named, and reread
+// (fundingRefusal.covered), python the read Python's refusal named, and reread
 // the rows re-read at its read timestamp (nil for none).
 type fundingRead struct {
 	outcome         string
@@ -296,41 +297,55 @@ func creditCovers(headroom []int64, hold int64) (covers bool, sum, most int64) {
 	return most >= hold || sum >= hold, sum, most
 }
 
-// confirmFunding settles Python's credit refusal of a request Go would have
-// answered (fundingCandidate) with one strong read of the workspace's credit
-// rows, begun after the refusal, within the funding limiter (fundingReads)
-// and rowReadTimeout: no row marked and the rows short of the hold Go's
-// decision takes (Decision.Reservation, the hold Python refused) is
-// ClassFundingUnchecked; rows unmarked that cover the hold are settled by
-// the read Python's refusal names (readHeader, its CreditRefusalReadHeader;
-// confirmFundingRace); anything else, no reader and no read among them,
-// leaves the would-admit, which pages. The read may be one the workspace's
-// other refusals share, each held to its own hold.
-func (sh *fullShadow) confirmFunding(dec *Decision, readHeader string, r *fullResult) {
+// fundingRefusal is one credit refusal being settled: its comparison (r,
+// whose funding is what its reads find) and the digest it is counted under,
+// the lane of its workspace (nil for one not queued), the read Python's 402
+// names (python, or why there is none), and when its wait for a token ends
+// (until). It keeps nothing of the request's or the answer's bytes.
+type fundingRefusal struct {
+	digest string
+	r      fullResult
+	lane   *fundingLane
+	python *creditRefusalRead
+	why    string
+	until  time.Time
+}
+
+// confirmFunding takes over Python's credit refusal of a request Go would
+// have answered (fundingCandidate), to be counted once it is settled, and is
+// nil for any other comparison, which its caller counts. It is settled by one
+// strong read of the workspace's credit rows, begun after the refusal, within
+// the funding limiter (fundingQueue) and rowReadTimeout: no row marked and
+// the rows short of the hold Go's decision takes (Decision.Reservation, the
+// hold Python refused) is ClassFundingUnchecked; rows unmarked that cover the
+// hold are settled by the read Python's refusal names (readHeader, its
+// CreditRefusalReadHeader; fundingRefusal.covered); anything else, no reader
+// and no read among them, leaves the would-admit, which pages. It waits for
+// nothing.
+func (sh *fullShadow) confirmFunding(digest string, dec *Decision, readHeader string, r fullResult) *fundingRefusal {
 	if r.class != fundingCandidate || dec == nil {
-		return
+		return nil
 	}
-	f := &fundingRead{hold: dec.Reservation}
-	r.funding = f
+	p := &fundingRefusal{digest: digest, r: r}
+	p.r.funding = &fundingRead{hold: dec.Reservation}
 	if sh.cfg.Credit == nil || dec.Workspace == "" {
-		f.outcome = fundingNoReader
-		return
+		p.r.funding.outcome = fundingNoReader
+		sh.record(digest, p.r)
+		return p
 	}
-	lane := sh.funding.enter(dec.Workspace)
-	if lane == nil {
-		f.outcome = fundingLimiter
-		return
-	}
-	defer sh.funding.leave(dec.Workspace, lane)
-	until := time.Now().Add(fundingWait)
-	standing, why := sh.funding.shared(lane, until, func() (store.CreditStanding, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), rowReadTimeout)
-		defer cancel()
-		return sh.cfg.Credit.ReadCreditStanding(ctx, dec.Workspace)
-	})
-	if why != "" {
-		f.outcome = why
-		return
+	p.python, p.why = parseCreditRefusalRead(readHeader)
+	sh.funding.add(dec.Workspace, p)
+	return p
+}
+
+// read settles the refusal by the workspace's credit rows as the strong read
+// after it found them; false when they cover the hold and only those at
+// Python's read timestamp can settle it (reread).
+func (p *fundingRefusal) read(standing store.CreditStanding, err error) bool {
+	f := p.r.funding
+	if err != nil {
+		f.outcome = fundingUnread
+		return true
 	}
 	var covers bool
 	covers, f.sum, f.most = creditCovers(standing.Headroom, f.hold)
@@ -340,242 +355,345 @@ func (sh *fullShadow) confirmFunding(dec *Decision, readHeader string, r *fullRe
 		f.outcome = fundingMarked
 	case covers:
 		f.outcome = fundingCovered
-		if sh.confirmFundingRace(dec, readHeader, lane, until, f) {
-			r.class = ClassFundingRace + "." + strconv.Itoa(402) + "." + creditRefusal
-		}
+		return p.covered()
 	default:
 		f.outcome = fundingShort
-		r.class = ClassFundingUnchecked + "." + strconv.Itoa(402) + "." + creditRefusal
+		p.r.class = ClassFundingUnchecked + "." + strconv.Itoa(402) + "." + creditRefusal
+	}
+	return true
+}
+
+// covered settles a credit refusal whose rows, read after it, were unmarked
+// and covered the hold, by the read Python's refusal names: the race is
+// confirmed when Python's read counted the rows the shadow's read found,
+// Python held it to Go's hold and neither a row nor the sum Python read
+// reached it, and, when the read was a snapshot, the same rows re-read at its
+// exact read timestamp (reread: false here) are as many, unmarked and short
+// of the hold too. The rebalance's locked read (no read timestamp, inside a
+// read-write transaction) is confirmed on Python's figures alone; it does not
+// read the debt mark, which the shadow's own read found unset. Anything else
+// leaves the would-admit, with the reason in race. A read of fewer rows than
+// there are is how a cached shard count behind the rows shows: Python's
+// headroom and rebalance reads cover rows 0 to n-1 of the count it holds.
+func (p *fundingRefusal) covered() bool {
+	f, py := p.r.funding, p.python
+	f.python = py
+	switch {
+	case p.why != "":
+		p.race(p.why)
+	case py.rows != f.rows:
+		p.race(raceRows)
+	case py.hold != f.hold:
+		p.race(raceHold)
+	case py.most >= f.hold || py.sum >= f.hold:
+		p.race(racePythonCovers)
+	case py.at.IsZero():
+		p.race(raceConfirmed)
+	default:
+		return false
+	}
+	return true
+}
+
+// reread settles a covered refusal by the workspace's rows as they stood at
+// the read timestamp Python's 402 names.
+func (p *fundingRefusal) reread(standing store.CreditStanding, err error) {
+	if err != nil {
+		p.race(raceUnread)
+		return
+	}
+	f := p.r.funding
+	covers, sum, most := creditCovers(standing.Headroom, f.hold)
+	f.reread = &creditTotals{rows: len(standing.Headroom), sum: sum, most: most}
+	switch {
+	case len(standing.Headroom) != p.python.rows:
+		p.race(raceRows)
+	case standing.Marked:
+		p.race(raceRereadMarked)
+	case covers:
+		p.race(raceRereadCovers)
+	default:
+		p.race(raceConfirmed)
 	}
 }
 
-// confirmFundingRace settles a credit refusal whose rows, read after it,
-// were unmarked and covered the hold (f), by the read Python's refusal names
-// (header): the race is confirmed when Python's read counted the rows the
-// shadow's read found, Python held it to Go's hold and neither a row nor the
-// sum Python read reached it, and, when the read was a snapshot, the same
-// rows re-read at its exact read timestamp (within the funding limiter, a
-// token of its own in the workspace's lane by until, and rowReadTimeout) are
-// as many, unmarked and short of the hold too. The rebalance's locked read
-// (no read timestamp, inside a read-write transaction) is confirmed on
-// Python's figures alone; it does not read the debt mark, which the shadow's
-// own read found unset. Anything else leaves the would-admit, with the
-// reason in f.race. A read of fewer rows than there are is how a cached
-// shard count behind the rows shows: Python's headroom and rebalance reads
-// cover rows 0 to n-1 of the count it holds.
-func (sh *fullShadow) confirmFundingRace(dec *Decision, header string, lane *fundingLane, until time.Time,
-	f *fundingRead) bool {
-	py, why := parseCreditRefusalRead(header)
-	f.python = py
-	switch {
-	case why != "":
-		f.race = why
-	case py.rows != f.rows:
-		f.race = raceRows
-	case py.hold != f.hold:
-		f.race = raceHold
-	case py.most >= f.hold || py.sum >= f.hold:
-		f.race = racePythonCovers
-	case py.at.IsZero():
-		f.race = raceConfirmed
-	case !sh.funding.alone(lane, until):
-		f.race = raceLimiter
-	default:
-		ctx, cancel := context.WithTimeout(context.Background(), rowReadTimeout)
-		standing, err := sh.cfg.Credit.ReadCreditStandingAt(ctx, dec.Workspace, py.at)
-		cancel()
-		if err != nil {
-			f.race = raceUnread
-			break
-		}
-		covers, sum, most := creditCovers(standing.Headroom, f.hold)
-		f.reread = &creditTotals{rows: len(standing.Headroom), sum: sum, most: most}
-		switch {
-		case len(standing.Headroom) != py.rows:
-			f.race = raceRows
-		case standing.Marked:
-			f.race = raceRereadMarked
-		case covers:
-			f.race = raceRereadCovers
-		default:
-			f.race = raceConfirmed
-		}
+// race is why a covered refusal is or is not a race.
+func (p *fundingRefusal) race(why string) {
+	p.r.funding.race = why
+	if why == raceConfirmed {
+		p.r.class = ClassFundingRace + "." + strconv.Itoa(402) + "." + creditRefusal
 	}
-	return f.race == raceConfirmed
+}
+
+// limited settles a refusal no read was made for.
+func (p *fundingRefusal) limited() {
+	if f := p.r.funding; f.outcome == fundingCovered {
+		p.race(raceLimiter)
+	} else {
+		f.outcome = fundingLimiter
+	}
 }
 
 // fundingWait bounds how long a credit refusal waits, in all, for the tokens
-// of the reads that settle it: a read whose token comes later is not made,
-// and the refusal pages (fundingLimiter, raceLimiter). At the default five
-// reads a second, ten reads may wait.
+// of the reads that settle it: past it no read is begun for the refusal, and
+// it pages (fundingLimiter, raceLimiter).
 const fundingWait = 2 * time.Second
 
-// fundingJobs bounds the credit refusals being settled to one in fundingJobs
-// of the shadow's jobs (256 of the default 512), one workspace's to half of
-// those (128): each keeps its job, and its bytes of the budget, while it
-// waits, so past them a refusal does not wait and pages (fundingLimiter),
-// and the other comparisons, and the other workspaces' refusals, keep the
-// rest. One workspace's burst waits one token's time (0.2 s) for its shared
-// read, so it holds 128 only past 600 refusals a second.
-const fundingJobs = 2
+// fundingHeld bounds the credit refusals not yet settled, and
+// fundingHeldEach one workspace's: past them a refusal is not queued, and
+// pages (fundingLimiter). Each holds about a kilobyte, so all of them about
+// four megabytes, and none a job of the shadow's or any of its byte budget.
+// What waits is one workspace's refusals between its shared reads, so at a
+// fifth of a second apart (the only workspace refused, its rows short, its
+// reads quick) it reaches its bound at some 2,500 refusals a second. Covered
+// refusals, which each wait for a re-read of their own, reach it sooner: at
+// some 250 a second, where nearly all of them page for want of a token.
+const (
+	fundingHeld     = 4096
+	fundingHeldEach = 512
+)
 
-// fundingReads makes the credit reads that settle credit refusals, within
-// ReadsPerSecond: a bucket of that many tokens refilled at that rate, apart
-// from the row read-backs' and the window reads'. A refusal that finds no
-// token waits for the next, at most fundingWait, and the workspace's
-// refusals that come before that read begins share it, since a strong read
-// sees all that stood when it began: a burst of one workspace is settled by
-// the bucket's reads, each refusal by a read begun after it. On 2026-12-06
-// at 22:36Z, before a refusal waited, one workspace out of credit paged 17
-// times in a third of a second.
+// fundingQueue settles the credit refusals the shadow follows, with at most
+// ReadsPerSecond credit reads a second (a bucket of that many tokens refilled
+// at that rate, apart from the row read-backs' and the window reads'). A
+// refusal is queued in its workspace's lane and its job ends; the queue makes
+// the reads, each from a token taken as the read begins, the lanes in turn.
 //
-// Tokens go in the order they are asked for, and a workspace waits for at
-// most two: its strong read's, which its refusals share, and one re-read's
-// (fundingLane.turn). So a read waits behind at most two of each other
-// workspace's, and one workspace's burst does not starve another's read.
-type fundingReads struct {
-	rate float64
-	// most is how many refusals may be settled at once, and half of it one
-	// workspace's (fundingJobs).
-	most int
-	// stopped ends every wait once stop is called.
-	stopped chan struct{}
-	stop    func()
+// A lane's turn is one strong read for every refusal it holds, all of which
+// came before the read began, so it sees all that Python refused on: a burst
+// of one workspace is settled by the bucket's reads, each refusal by a read
+// begun after it. Or it is one re-read, at the read timestamp one covered
+// refusal's 402 names, which no other can use: a lane that has both to make
+// alternates. So a lane waits for at most one read of each other lane at each
+// of its turns, and no workspace's burst starves another's.
+//
+// A refusal still waiting at its until, at the shadow's stop, or past
+// fundingHeld or fundingHeldEach is settled without a read and pages. Before
+// the queue a refusal that found no token paged at once, as a burst of one
+// workspace out of credit did on 2026-12-06 at 22:36Z.
+type fundingQueue struct {
+	credit ShadowCreditReader
+	rate   float64
+	// count counts a settled refusal's comparison (fullShadow.record).
+	count func(digest string, r fullResult)
+	// unsettled are the refusals queued and not yet counted.
+	unsettled sync.WaitGroup
 
 	mu sync.Mutex
-	// tokens, as of at; below zero by the reads that wait for theirs.
-	tokens float64
-	at     time.Time
-	// refusals are those being settled; lanes are theirs by workspace, each
-	// gone with its last refusal.
-	refusals int
-	lanes    map[string]*fundingLane
+	// bucket is taken from under mu alone.
+	bucket readLimiter
+	// lanes are the workspaces with an unsettled refusal, held how many
+	// refusals those are; turns are the lanes with one that waits for a
+	// token, each once, the next to read first.
+	lanes map[string]*fundingLane
+	turns []*fundingLane
+	held  int
+	// timer is set while a refusal waits: for the next token, or the first
+	// until if that is sooner.
+	timer   *time.Timer
+	stopped bool
 }
 
-// fundingLane is one workspace's refusals being settled: how many, the
-// strong read that has not begun (nil for none), which a refusal joins, and
-// the turn of the re-read that waits for its token.
+// fundingLane is one workspace's unsettled refusals: how many (held), those
+// that wait for a strong read (fresh) and those that wait each for a re-read
+// (covered); a re-read is the lane's next when both wait and its last turn
+// was a strong read (strong).
 type fundingLane struct {
-	refusals int
-	next     *sharedRead
-	turn     chan struct{}
+	workspace      string
+	held           int
+	fresh, covered []*fundingRefusal
+	strong         bool
 }
 
-// sharedRead is a strong read of a workspace's credit rows that its refusals
-// share: once done is closed, the rows, or why there are none (why).
-type sharedRead struct {
-	done     chan struct{}
-	standing store.CreditStanding
-	why      string
+func (l *fundingLane) waits() bool { return len(l.fresh)+len(l.covered) > 0 }
+
+func newFundingQueue(credit ShadowCreditReader, rate float64, count func(string, fullResult)) *fundingQueue {
+	q := &fundingQueue{credit: credit, rate: rate, count: count, lanes: map[string]*fundingLane{}}
+	q.bucket.tokens = rate
+	return q
 }
 
-func newFundingReads(rate float64, jobs int) *fundingReads {
-	stopped := make(chan struct{})
-	return &fundingReads{rate: rate, most: max(1, jobs/fundingJobs), tokens: rate, stopped: stopped,
-		stop: sync.OnceFunc(func() { close(stopped) }), lanes: map[string]*fundingLane{}}
-}
-
-// enter is the workspace's lane, with one refusal more in it until leave;
-// nil when as many as may be, in all or of the workspace, are being settled.
-func (q *fundingReads) enter(workspace string) *fundingLane {
+// add queues a refusal of the workspace, or settles it without a read when
+// no more may be queued.
+func (q *fundingQueue) add(workspace string, p *fundingRefusal) {
 	q.mu.Lock()
-	defer q.mu.Unlock()
 	l := q.lanes[workspace]
-	if q.refusals >= q.most || (l != nil && l.refusals >= max(1, q.most/2)) {
-		return nil
+	if q.stopped || q.held >= fundingHeld || (l != nil && l.held >= fundingHeldEach) {
+		q.mu.Unlock()
+		p.limited()
+		q.count(p.digest, p.r)
+		return
 	}
 	if l == nil {
-		l = &fundingLane{turn: make(chan struct{}, 1)}
+		l = &fundingLane{workspace: workspace}
 		q.lanes[workspace] = l
 	}
-	q.refusals++
-	l.refusals++
-	return l
-}
-
-// leave takes the refusal out of its lane, and the lane away with its last.
-func (q *fundingReads) leave(workspace string, l *fundingLane) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	q.refusals--
-	if l.refusals--; l.refusals == 0 {
-		delete(q.lanes, workspace)
-	}
-}
-
-// shared is the workspace's rows by a strong read begun after the call: the
-// lane's read that has not begun, or, with none, read once its token comes;
-// or why there are none, fundingLimiter for no token by until (or a stop
-// first) and fundingUnread for a read that failed.
-func (q *fundingReads) shared(l *fundingLane, until time.Time, read func() (store.CreditStanding, error)) (
-	store.CreditStanding, string) {
-	q.mu.Lock()
-	r := l.next
-	joins := r != nil
-	if !joins {
-		r = &sharedRead{done: make(chan struct{}), why: fundingLimiter}
-		l.next = r
+	q.unsettled.Add(1)
+	q.held++
+	l.held++
+	p.lane, p.until = l, time.Now().Add(fundingWait)
+	q.wait(l, &l.fresh, p)
+	// With the timer set there is no token, and none of those that wait, nor
+	// this one after them, ends its wait before it goes off.
+	var late []*fundingRefusal
+	if q.timer == nil {
+		late = q.dispatch()
 	}
 	q.mu.Unlock()
-	if joins {
-		// The refusal that makes the read came first, so its wait ends by
-		// until too, and the read within its own timeout.
-		<-r.done
-		return r.standing, r.why
+	q.settle(late...)
+}
+
+// wait puts refusals among those of their lane that wait for one of its
+// reads, and the lane, if none did, in turn; mu is held.
+func (q *fundingQueue) wait(l *fundingLane, list *[]*fundingRefusal, ps ...*fundingRefusal) {
+	if len(ps) > 0 && !l.waits() {
+		q.turns = append(q.turns, l)
 	}
-	defer close(r.done)
-	took := q.take(until)
-	// The read begins: a refusal from here on is not one it may settle.
-	q.mu.Lock()
-	l.next = nil
-	q.mu.Unlock()
-	if took {
-		r.why = fundingUnread
-		if standing, err := read(); err == nil {
-			r.standing, r.why = standing, ""
+	*list = append(*list, ps...)
+}
+
+// end ends the wait of the refusals that ended says, settled without a read,
+// and gives them for settle; mu is held.
+func (q *fundingQueue) end(ended func(p *fundingRefusal) bool) (out []*fundingRefusal) {
+	limited := func(p *fundingRefusal) bool {
+		if !ended(p) {
+			return false
+		}
+		p.limited()
+		out = append(out, p)
+		return true
+	}
+	q.turns = slices.DeleteFunc(q.turns, func(l *fundingLane) bool {
+		l.fresh = slices.DeleteFunc(l.fresh, limited)
+		l.covered = slices.DeleteFunc(l.covered, limited)
+		return !l.waits()
+	})
+	return out
+}
+
+// dispatch ends the waits that are over, gives their refusals for settle,
+// begins the reads the bucket has tokens for, one a lane's turn, and sets the
+// timer for the refusals that still wait; mu is held. A timer that goes off
+// late finds a full bucket at most.
+func (q *fundingQueue) dispatch() (late []*fundingRefusal) {
+	if q.timer != nil {
+		q.timer.Stop()
+		q.timer = nil
+	}
+	now := time.Now()
+	late = q.end(func(p *fundingRefusal) bool { return !now.Before(p.until) })
+	for len(q.turns) > 0 && q.bucket.take(q.rate) {
+		l := q.turns[0]
+		q.turns = q.turns[1:]
+		if l.strong = len(l.covered) == 0 || (len(l.fresh) > 0 && !l.strong); l.strong {
+			go q.read(l, l.fresh)
+			l.fresh = nil
+		} else {
+			go q.reread(l, l.covered[0])
+			l.covered = l.covered[1:]
+		}
+		if l.waits() {
+			q.turns = append(q.turns, l)
 		}
 	}
-	return r.standing, r.why
+	if len(q.turns) == 0 {
+		return late
+	}
+	next := fundingWait
+	for _, l := range q.turns {
+		for _, waiting := range [][]*fundingRefusal{l.fresh, l.covered} {
+			for _, p := range waiting {
+				next = min(next, p.until.Sub(now))
+			}
+		}
+	}
+	if token := (1 - q.bucket.tokens) / q.rate * float64(time.Second); token < float64(next) {
+		next = time.Duration(math.Ceil(token))
+	}
+	q.timer = time.AfterFunc(next, q.wake)
+	return late
 }
 
-// alone is a token, by until, for a read one refusal alone can use (the rows
-// at the read timestamp its 402 names): the lane's others wait their turn to
-// ask for theirs, each ahead holding it until its own until at most, and no
-// longer once the shadow stops.
-func (q *fundingReads) alone(l *fundingLane, until time.Time) bool {
-	l.turn <- struct{}{}
-	defer func() { <-l.turn }()
-	return q.take(until)
-}
-
-// take takes the bucket's next token, and waits until it is there: false, and
-// none taken, when that would be after until; false too when the shadow
-// stops first.
-func (q *fundingReads) take(until time.Time) bool {
+// wake is the timer's.
+func (q *fundingQueue) wake() {
 	q.mu.Lock()
-	now := time.Now()
-	if !q.at.IsZero() {
-		q.tokens = min(q.rate, q.tokens+now.Sub(q.at).Seconds()*q.rate)
-	}
-	q.at = now
-	seconds := (1 - q.tokens) / q.rate
-	if seconds > 0 && seconds > until.Sub(now).Seconds() {
-		q.mu.Unlock()
-		return false
-	}
-	q.tokens--
+	late := q.dispatch()
 	q.mu.Unlock()
-	if seconds <= 0 {
-		return true
+	q.settle(late...)
+}
+
+// read makes the strong read of a lane's turn for the refusals it held.
+func (q *fundingQueue) read(l *fundingLane, ps []*fundingRefusal) {
+	standing, err := creditRead(func(ctx context.Context) (store.CreditStanding, error) {
+		return q.credit.ReadCreditStanding(ctx, l.workspace)
+	})
+	var settled, covered []*fundingRefusal
+	for _, p := range ps {
+		if p.read(standing, err) {
+			settled = append(settled, p)
+		} else {
+			covered = append(covered, p)
+		}
 	}
-	due := time.NewTimer(time.Duration(seconds * float64(time.Second)))
-	defer due.Stop()
-	select {
-	case <-due.C:
-		return true
-	case <-q.stopped:
-		return false
+	q.mu.Lock()
+	q.wait(l, &l.covered, covered...)
+	if q.stopped {
+		settled = append(settled, q.end(func(*fundingRefusal) bool { return true })...)
 	}
+	settled = append(settled, q.dispatch()...)
+	q.mu.Unlock()
+	q.settle(settled...)
+}
+
+// reread makes the read of a lane's turn for one covered refusal, at the
+// read timestamp its 402 names.
+func (q *fundingQueue) reread(l *fundingLane, p *fundingRefusal) {
+	p.reread(creditRead(func(ctx context.Context) (store.CreditStanding, error) {
+		return q.credit.ReadCreditStandingAt(ctx, l.workspace, p.python.at)
+	}))
+	q.settle(p)
+}
+
+// creditRead is one credit read, within rowReadTimeout; one that panics has
+// failed.
+func creditRead(read func(context.Context) (store.CreditStanding, error)) (standing store.CreditStanding, err error) {
+	defer func() {
+		if recover() != nil {
+			standing, err = store.CreditStanding{}, errors.New("edge: the credit read panicked")
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), rowReadTimeout)
+	defer cancel()
+	return read(ctx)
+}
+
+// settle counts settled refusals, each once, and takes them out of their
+// lanes.
+func (q *fundingQueue) settle(ps ...*fundingRefusal) {
+	for _, p := range ps {
+		q.count(p.digest, p.r)
+		q.mu.Lock()
+		q.held--
+		if p.lane.held--; p.lane.held == 0 {
+			delete(q.lanes, p.lane.workspace)
+		}
+		q.mu.Unlock()
+		q.unsettled.Done()
+	}
+}
+
+// stop settles without a read every refusal that waits or comes later, and
+// waits for the reads that have begun; none begins after it.
+func (q *fundingQueue) stop() {
+	q.mu.Lock()
+	q.stopped = true
+	late := q.end(func(*fundingRefusal) bool { return true })
+	if q.timer != nil {
+		q.timer.Stop()
+	}
+	q.mu.Unlock()
+	q.settle(late...)
+	q.unsettled.Wait()
 }
 
 // AlertFundingRace is the alert kind of funding races past what a race
