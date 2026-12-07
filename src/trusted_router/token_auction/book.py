@@ -116,6 +116,11 @@ MAX_OUTBOX_LIMIT = 10_000
 # free-text reasons before any SQL runs.
 MAX_IDENTIFIER_BYTES = 255
 MAX_FREE_TEXT_BYTES = 1_000
+# An order id is tighter than other identifiers: the ledger worker builds the
+# event ids of an order's hold and release from it (a prefix of at most 16
+# characters), and the narrowest ledger column that stores an event id holds
+# 160 characters. A UTF-8 byte bound is also a character bound.
+MAX_ORDER_ID_BYTES = 128
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SCHEMA_SQL = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
@@ -305,6 +310,13 @@ def _require_identifier(value: object, name: str) -> str:
     text = _require_text(value, name, max_bytes=MAX_IDENTIFIER_BYTES)
     if not text:
         raise RuleError(f"{name} must be a non-empty string")
+    return text
+
+
+def _require_new_order_id(value: object) -> str:
+    text = _require_text(value, "order_id", max_bytes=MAX_ORDER_ID_BYTES)
+    if not text:
+        raise RuleError("order_id must be a non-empty string")
     return text
 
 
@@ -1101,6 +1113,8 @@ class AuctionBook:
 
         Idempotent on identical replays of ``order_id``; refuses different values
         for an existing ``order_id`` or a second order for the same ``batch_id``.
+        ``order_id`` is at most ``MAX_ORDER_ID_BYTES`` UTF-8 bytes, so that the
+        ledger event ids built from it fit the ledger's id columns.
 
         Caller obligation: ``settle_grant`` refuses any charge that would exceed
         what is left of the order's hold (clamping the charge would break the
@@ -1111,7 +1125,7 @@ class AuctionBook:
         and report only delivered usage; otherwise delivered work cannot be
         charged, the grant lapses, and the work is run again unpaid.
         """
-        _require_identifier(order_id, "order_id")
+        _require_new_order_id(order_id)
         _require_identifier(grade, "grade")
         _require_identifier(owner, "owner")
         _require_identifier(batch_id, "batch_id")

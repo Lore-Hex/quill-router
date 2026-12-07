@@ -35,6 +35,7 @@ from trusted_router.token_auction.book import (
     MAX_LAPSE_LIMIT,
     MAX_LEASE_SECONDS,
     MAX_OFFERED_AGE_SECONDS,
+    MAX_ORDER_ID_BYTES,
     MAX_OUTBOX_LIMIT,
     MAX_READY_LIMIT,
     MAX_ROUND_MIN_INTERVAL_SECONDS,
@@ -249,11 +250,33 @@ _NO_SQL_BOOK = AuctionBook(_ForbidSqlPool())  # type: ignore[arg-type]
         lambda b: b.settle_grant(
             "gr-1", "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, cached_tokens=MAX_WEIGHTED_TOKENS + 1, fee_bps=0
         ),
+        # A new order's id one byte over its own bound (a legal identifier elsewhere).
+        lambda b: _place_order_with_id(b, "a" * (MAX_ORDER_ID_BYTES + 1)),
     ],
 )
 def test_bad_text_limit_and_duration_inputs_fail_before_sql(call: Callable[[AuctionBook], object]) -> None:
     with pytest.raises(RuleError):
         call(_NO_SQL_BOOK)
+
+
+def _place_order_with_id(book: AuctionBook, order_id: str) -> object:
+    return book.place_order(
+        order_id=order_id,
+        grade="pro",
+        owner="buyer",
+        batch_id="batch-1",
+        limit_price=50,
+        quantity=1,
+        hold_microdollars=100,
+        lifetime_seconds=60,
+    )
+
+
+def test_an_order_id_at_its_bound_passes_validation_and_reaches_sql() -> None:
+    """The control for the over-long order id above: the same call at exactly the
+    bound is not refused by validation, so it goes on to ask for a connection."""
+    with pytest.raises(AssertionError, match="SQL"):
+        _place_order_with_id(_NO_SQL_BOOK, "a" * MAX_ORDER_ID_BYTES)
 
 
 def test_every_text_argument_of_every_public_method_is_validated_before_sql() -> None:
@@ -2860,19 +2883,22 @@ def test_place_order_uses_clock_timestamp_after_transaction_stall(env: BookEnv) 
 
 
 def test_text_arguments_at_exact_utf8_byte_bounds_are_accepted_and_stored(env: BookEnv) -> None:
-    """G3: exact UTF-8 byte bounds (255 for identifiers, 1000 for free text) succeed
-    against PostgreSQL; surrogates and oversized values fail as RuleError."""
+    """G3: exact UTF-8 byte bounds (255 for identifiers, 128 for a new order's id,
+    1000 for free text) succeed against PostgreSQL; surrogates and oversized
+    values fail as RuleError."""
     book = env.book
     exact_id = "é" * 127 + "a"  # 128 chars, 255 UTF-8 bytes
+    exact_order_id = "é" * 64  # 64 chars, 128 UTF-8 bytes
     exact_reason = "é" * 500  # 500 chars, 1,000 UTF-8 bytes
     assert len(exact_id.encode("utf-8")) == MAX_IDENTIFIER_BYTES
+    assert len(exact_order_id.encode("utf-8")) == MAX_ORDER_ID_BYTES
     assert len(exact_reason.encode("utf-8")) == MAX_FREE_TEXT_BYTES
 
     grade = book.add_grade(exact_id)
     assert grade.grade == exact_id
 
     order = book.place_order(
-        order_id=exact_id,
+        order_id=exact_order_id,
         grade=exact_id,
         owner=exact_id,
         batch_id=exact_id,
@@ -2881,8 +2907,29 @@ def test_text_arguments_at_exact_utf8_byte_bounds_are_accepted_and_stored(env: B
         hold_microdollars=100,
         lifetime_seconds=60,
     )
-    assert order.order_id == exact_id
-    assert book.get_order(exact_id) == order
+    assert order.order_id == exact_order_id
+    assert book.get_order(exact_order_id) == order
+
+    # One byte over the order-id bound is refused although it is a legal
+    # identifier everywhere else, and nothing is written for it.
+    over_order_id = exact_order_id + "a"
+    assert len(over_order_id.encode("utf-8")) == MAX_ORDER_ID_BYTES + 1
+    with pytest.raises(RuleError, match="order_id must be at most 128 UTF-8 bytes"):
+        book.place_order(
+            order_id=over_order_id,
+            grade=exact_id,
+            owner=exact_id,
+            batch_id="batch-over",
+            limit_price=50,
+            quantity=1,
+            hold_microdollars=100,
+            lifetime_seconds=60,
+        )
+    assert book.get_order(over_order_id) is None
+    # The longest ledger event ids built from an order id (prefixes of 13 and
+    # 16 characters) fit a 160-character ledger column.
+    assert MAX_ORDER_ID_BYTES == 128
+    assert len("auction:release:") + MAX_ORDER_ID_BYTES <= 160
 
     halted = book.halt_grade(exact_id, exact_reason)
     assert halted.halted is True
