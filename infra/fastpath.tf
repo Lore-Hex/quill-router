@@ -395,11 +395,14 @@ locals {
   #   - #3263: when Python refuses for credit a request Go would have
   #     admitted, and the shadow's credit read finds the workspace's debt
   #     mark, the shadow reads the same rows again as of the moment Go's own
-  #     facts were read (they may be 15 s old). A mark that was not there yet
-  #     is counted (funding_lag.402.insufficient_credits) and does not page;
-  #     94b6c4c62 pages on it (edge_would_admit_python_refused). A mark that
-  #     was already there, or a second read that cannot tell, pages as
-  #     before, and the line says why (lag=). To know that moment, the
+  #     facts were read (they may be 15 s old). Refusals of one workspace
+  #     that wait together may share that read, at the moment of any facts
+  #     read in the 15 s before each was decided. No mark then is counted
+  #     (funding_lag.402.insufficient_credits) and does not page; 94b6c4c62
+  #     pages on it (edge_would_admit_python_refused). A mark then, facts
+  #     older than that, or a second read that fails or is not made in time
+  #     pages as before, and the line says why (lag=). So a mark that stood
+  #     for the 15 s before a decision always pages. To know the moment, the
   #     facts' own read (store.ReadCreditState) also keeps its Spanner
   #     timestamp; it reads nothing more and nothing is decided on it. The
   #     shadow answers nothing. Live once a node runs it.
