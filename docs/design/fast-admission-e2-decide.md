@@ -1938,22 +1938,25 @@ counts, per snapshot and policy digest:
 - `funding_lag.402.insufficient_credits`: the same refusal whose rows,
   read by the shadow after it, carry a debt mark they did not carry when
   Go read the facts it decided on (`fundingRefusal.marked`): the lag
-  decision 17 allows. The shadow re-reads them (`store.ReadCreditStandingAt`,
-  within the funding limiter and the same two seconds) as they stood when
-  the cache's strong read of those facts began
-  (`gwstate.Read.CreditReadAt`), at most 15 s before the request's clock
-  reading. Every mark committed by that instant was in the facts, so a
-  mark in the re-read is one the gate missed, and a mark that stood for
-  the whole 15 s before a decision always pages. The refusals of a burst
-  that wait together share one re-read, at the earliest of their facts,
-  when each was decided within 15 s of it: an instant of each one's own
-  15 s, and one at which a gate that works read no mark. Counted, never
-  paged. Anything else stays the would-admit and pages with `lag=<why>`:
-  rows marked then too (`reread_marked`), facts more than 15 s older than
-  the decision (`facts_aged`), or no re-read (`limiter`, `unread`). The
-  rate of lags needs no alert: a gate that misses a mark has at most its
-  first 15 s called a lag, and the refusals after them page. Before the
-  re-read every mark paged, as one 3.8 s old did on 2026-12-07 at 01:43Z.
+  decision 17 allows. The shadow re-reads them
+  (`store.ReadCreditStandingAt`, within the funding limiter and the same
+  two seconds) as they stood when the cache's strong read of those facts
+  began (`gwstate.Read.CreditReadAt`). Every mark committed by that
+  instant was in the facts, so a mark in the re-read is one the gate
+  missed. Facts over 15 s old once Go had decided page with no re-read:
+  the gate judges their age at the request's arrival (decision 15), and
+  a body may come slowly. So a mark that stood for the whole 15 s before
+  a decision always pages. The refusals of a burst that wait together
+  share one re-read, at the earliest of their facts, when each was
+  decided within 15 s of it: an instant of each one's own 15 s, and one
+  at which a gate that works read no mark. Counted, never paged.
+  Anything else stays the would-admit and pages with `lag=<why>`: rows
+  marked then too (`reread_marked`), facts that old, or read after the
+  decision or at no known time (`facts_aged`), or no re-read (`limiter`,
+  `unread`). The rate of lags needs no alert: a gate that misses a mark
+  has at most its first 15 s called a lag, and the refusals after them
+  page. Before the re-read every mark paged, as one 3.8 s old did on
+  2026-12-07 at 01:43Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.

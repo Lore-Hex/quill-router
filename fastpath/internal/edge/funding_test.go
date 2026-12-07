@@ -621,8 +621,9 @@ func TestACoveredCreditRefusalIsSettledByPythonsRead(t *testing.T) {
 
 // TestOnlyCoveringRowsConsultPythonsRead: the read Python's 402 names
 // settles nothing but rows that cover the hold: rows short of it are the
-// balance (funding_unchecked) and rows marked when Go read its facts page,
-// whatever Python's read says, with no read at its timestamp.
+// balance (funding_unchecked), with no re-read, and rows marked when Go read
+// its facts page, by one re-read that is not at Python's timestamp, whatever
+// Python's read says.
 func TestOnlyCoveringRowsConsultPythonsRead(t *testing.T) {
 	pythonAt := time.Date(2026, 11, 18, 7, 42, 14, 7, time.UTC)
 	header := "read=remembered read_at=" + pythonAt.Format(readAtLayout) + " hold=1000 rows=2 sum=1500 most=1000"
@@ -631,11 +632,12 @@ func TestOnlyCoveringRowsConsultPythonsRead(t *testing.T) {
 		standing store.CreditStanding
 		class    string
 		outcome  string
+		rereads  int
 	}{
 		{"rows short of the hold", store.CreditStanding{Headroom: []int64{600, 300}},
-			ClassFundingUnchecked + ".402." + creditRefusal, fundingShort},
+			ClassFundingUnchecked + ".402." + creditRefusal, fundingShort, 0},
 		{"marked rows that cover", store.CreditStanding{Headroom: []int64{1000, 500}, Marked: true},
-			fundingCandidate, fundingMarked},
+			fundingCandidate, fundingMarked, 1},
 	} {
 		credit := &fakeCredit{standing: x.standing,
 			standingAt: store.CreditStanding{Headroom: []int64{1}, Marked: x.standing.Marked}}
@@ -643,7 +645,7 @@ func TestOnlyCoveringRowsConsultPythonsRead(t *testing.T) {
 		r := fullResult{class: fundingCandidate}
 		settle(sh, &Decision{Workspace: "ws-made-up", Reservation: 1000}, header, &r)
 		if r.class != x.class || r.funding.outcome != x.outcome || r.funding.race != "" || r.funding.python != nil ||
-			slices.ContainsFunc(credit.readsAt(), pythonAt.Equal) {
+			len(credit.readsAt()) != x.rereads || slices.ContainsFunc(credit.readsAt(), pythonAt.Equal) {
 			t.Errorf("%s: class %s funding %+v re-reads %v", x.name, r.class, r.funding, credit.readsAt())
 		}
 	}

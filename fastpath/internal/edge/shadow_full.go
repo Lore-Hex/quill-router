@@ -693,6 +693,9 @@ func (sh *fullShadow) follow(job *fullJob) {
 	defer sh.wg.Done()
 	defer func() { <-sh.jobs }()
 	decided := sh.safeDecide(job.in)
+	// When Go had decided, which may be long after Request.At: that is the
+	// request's arrival, before its body.
+	decidedAt := sh.clock()
 	// An enforcing windowed key's window check, at about the instant
 	// Python makes its own, before its answer is awaited.
 	windows := sh.checkWindows(decided, job.in.Request.At)
@@ -738,7 +741,7 @@ func (sh *fullShadow) follow(job *fullJob) {
 	// for it to see, and the read Python's refusal names whether rows that
 	// cover now were short when Python read them. It is counted then: those
 	// reads may wait, and neither this job nor its bytes wait for them.
-	if sh.confirmFunding(job.digest, decided.ForShadow(), job.in.Request.At, decided.Read, a.creditRead, r) == nil {
+	if sh.confirmFunding(job.digest, decided.ForShadow(), decidedAt, decided.Read, a.creditRead, r) == nil {
 		if r.rows && sh.sample() {
 			d := decided.ForShadow()
 			if r.warm != nil {

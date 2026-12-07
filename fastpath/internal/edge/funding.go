@@ -59,12 +59,13 @@ import (
 //
 // A mark is one Go's gate missed only if it was there when Go read the facts
 // it decided on: a strong read, begun at an instant the cache keeps
-// (gwstate.Read.CreditReadAt) and at most factsAge before the request's one
-// clock reading. So marked rows are re-read as they stood at that instant,
-// which is neither Python's refusal nor the re-read's own time, both later
-// (fundingRefusal.marked). With no mark then, the gate had none to stop at. A
-// mark then, one committed at that very instant included, was in the facts,
-// and pages. So a mark that stood for the whole factsAge before a decision
+// (gwstate.Read.CreditReadAt). So marked rows are re-read as they stood at
+// that instant, which is neither Python's refusal nor the re-read's own time,
+// both later (fundingRefusal.marked). With no mark then, the gate had none to
+// stop at. A mark then, one committed at that very instant included, was in
+// the facts, and pages. So do facts older than factsAge when Go decided: the
+// gate judges their age at the request's arrival, and its body may come
+// slowly. So a mark that stood for the whole factsAge before a decision
 // always pages: a gate that misses marks passes as a lag for a mark's first
 // factsAge at most, and the workspace's refusals after that page.
 //
@@ -239,7 +240,7 @@ const (
 const (
 	lagConfirmed = "confirmed"
 	// lagFactsAged: the facts Go decided on were read more than factsAge
-	// before the decision, or at no instant the cache names.
+	// before it decided, after it, or at no instant the cache names.
 	lagFactsAged = "facts_aged"
 	// lagRereadMarked: the rows re-read carried a mark too, one Go's gate
 	// should have seen.
@@ -380,19 +381,15 @@ type fundingRefusal struct {
 // hold Python refused) is ClassFundingUnchecked; rows unmarked that cover the
 // hold are settled by the read Python's refusal names (readHeader, its
 // CreditRefusalReadHeader; fundingRefusal.covered), and marked rows by those
-// Go read the facts of its decision from (read, at the request's clock
-// reading at; fundingRefusal.marked); anything else, no reader and no read
-// among them, leaves the would-admit, which pages. It waits for nothing.
-func (sh *fullShadow) confirmFunding(digest string, dec *Decision, at time.Time, read gwstate.Read, readHeader string,
-	r fullResult) *fundingRefusal {
+// Go read the facts of its decision from (read, when it had decided by the
+// instant decided; fundingRefusal.marked); anything else, no reader and no
+// read among them, leaves the would-admit, which pages. It waits for nothing.
+func (sh *fullShadow) confirmFunding(digest string, dec *Decision, decided time.Time, read gwstate.Read,
+	readHeader string, r fullResult) *fundingRefusal {
 	if r.class != fundingCandidate || dec == nil {
 		return nil
 	}
-	p := &fundingRefusal{digest: digest, r: r, facts: read.CreditReadAt, decided: at}
-	if p.facts.After(at) {
-		// The shadow decides after the clock reading, on facts read since.
-		p.decided = p.facts
-	}
+	p := &fundingRefusal{digest: digest, r: r, facts: read.CreditReadAt, decided: decided}
 	p.r.funding = &fundingRead{hold: dec.Reservation}
 	if sh.cfg.Credit == nil || dec.Workspace == "" {
 		p.r.funding.outcome = fundingNoReader
@@ -496,10 +493,10 @@ func (p *fundingRefusal) race(why string) {
 
 // marked settles a credit refusal whose rows, read after it, were marked:
 // not by them (false), but by the same rows as Go read the facts it decided
-// on (rereadFacts), or, when those were older than it may decide on, as the
-// would-admit.
+// on (rereadFacts), or, when those were not read in the factsAge before it
+// decided, as the would-admit.
 func (p *fundingRefusal) marked() bool {
-	if p.decided.Sub(p.facts) > factsAge {
+	if p.facts.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
 		p.lag(lagFactsAged)
 		return true
 	}
@@ -514,7 +511,7 @@ func (p *fundingRefusal) marked() bool {
 func (p *fundingRefusal) rereadFacts(at time.Time, standing store.CreditStanding, err error) {
 	f := p.r.funding
 	f.lagAt = at
-	if err != nil {
+	if err != nil || len(standing.Headroom) == 0 {
 		p.lag(lagUnread)
 		return
 	}
@@ -640,15 +637,15 @@ func (l *fundingLane) waits() bool {
 // turn takes out the refusals the lane's next read settles, with the instant
 // it reads the rows at (zero: as they stand); some refusal waits.
 //
-// Marked refusals share a re-read, at the earliest of their facts, with those
-// decided from then to factsAge later: all of them, but for decisions further
-// apart. That instant is in the last factsAge before each one's decision, so
-// a mark that stood for the whole of that is in the rows, and the refusal
-// pages. And one of them was decided on facts read then, so a gate that works
-// pages none. An instant later than a decision would show neither: the mark
-// may have gone by then. A refusal whose own facts, read later than the first
-// ones, had the mark is a lag here if the first ones had not; alone, or
-// decided factsAge after the mark, it pages.
+// Marked refusals share a re-read: at the earliest of the facts read within
+// factsAge of the first refusal's decision, for every refusal whose own facts
+// are no earlier and which was decided within factsAge of them. In a burst
+// that is all of them. The instant is in the factsAge before each one's
+// decision, so a mark that stood for the whole of that is in the rows, and
+// the refusal pages. And one of them was decided on facts read then, so a
+// gate that works pages none. A refusal whose own facts, read later, had a
+// mark the earliest had not is a lag here; alone, or decided factsAge after
+// the mark, it pages.
 func (l *fundingLane) turn() (need fundingNeed, at time.Time, ps []*fundingRefusal) {
 	for need = l.next; len(l.waiting[need]) == 0; {
 		need = (need + 1) % fundingNeeds
@@ -669,7 +666,7 @@ func (l *fundingLane) turn() (need fundingNeed, at time.Time, ps []*fundingRefus
 		}
 		var others []*fundingRefusal
 		for _, p := range waiting {
-			if p.decided.Before(at) || p.decided.Sub(at) > factsAge {
+			if p.facts.Before(at) || p.decided.Sub(at) > factsAge {
 				others = append(others, p)
 			} else {
 				ps = append(ps, p)
