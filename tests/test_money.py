@@ -76,6 +76,8 @@ def test_only_auction_holds_may_remember_a_refusal() -> None:
     turn that operation away as a replay. Change this test with the list.
     """
     assert frozenset({"auction_hold"}) == REMEMBERED_REFUSAL_KINDS
+    # Frozen: no caller can add a kind to it at run time.
+    assert isinstance(REMEMBERED_REFUSAL_KINDS, frozenset)
 
 
 def test_remembered_refusal_id_is_the_kind_a_colon_and_something() -> None:

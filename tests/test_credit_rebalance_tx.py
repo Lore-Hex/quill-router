@@ -15,7 +15,7 @@ import pytest
 
 from tests.fakes.spanner import make_fake_store
 from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
-from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
+from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE, MAX_CREDIT_SHARDS
 from trusted_router.storage_gcp_credit_rebalance import (
     RebalanceOutcome,
     rebalance_credit_for_estimate,
@@ -145,6 +145,9 @@ def _rebalance(
             60,
             [(70, 0, 0), (60, 35, 25), (10, 0, 0)],
         ),
+        # An overdrawn target (10 of credits against 20 of usage): the move
+        # covers its debt of 10 as well as the estimate.
+        ([(10, 20, 0), (110, 0, 0)], 0, 80, 90, [(100, 20, 0), (20, 0, 0)]),
     ],
 )
 def test_moves_the_shortfall_to_the_target_after_one_read(
@@ -254,6 +257,46 @@ def test_refuses_a_target_outside_the_account_before_reading(target_shard: int) 
             workspace_id="ws-rebalance-tx-target",
             shard_count=2,
             target_shard=target_shard,
+            estimate=80,
+        )
+
+
+_BAD_SHARD_COUNTS = [
+    (0, "credit shard_count must be a positive integer"),
+    (-1, "credit shard_count must be a positive integer"),
+    (True, "credit shard_count must be a positive integer"),
+    (MAX_CREDIT_SHARDS + 1, f"credit shard_count must not exceed {MAX_CREDIT_SHARDS}"),
+]
+
+
+@pytest.mark.parametrize(("shard_count", "message"), _BAD_SHARD_COUNTS)
+def test_refuses_a_shard_count_no_account_can_have_before_reading(
+    shard_count: int,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        rebalance_credit_tx(
+            _Untouchable(),
+            None,
+            workspace_id="ws-rebalance-tx-count",
+            shard_count=shard_count,
+            target_shard=0,
+            estimate=80,
+        )
+
+
+@pytest.mark.parametrize(("shard_count", "message"), _BAD_SHARD_COUNTS)
+def test_wrapper_refuses_a_shard_count_no_account_can_have_before_any_transaction(
+    shard_count: int,
+    message: str,
+) -> None:
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        rebalance_credit_for_estimate(
+            _Untouchable(),
+            None,
+            workspace_id="ws-rebalance-wrapper-count",
+            shard_count=shard_count,
+            target_shard=0,
             estimate=80,
         )
 

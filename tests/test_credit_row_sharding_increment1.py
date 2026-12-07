@@ -477,15 +477,27 @@ def test_guarded_debit_second_attempt_obeys_an_outcome_recorded_during_the_rebal
     assert sum(rows[(workspace_id, shard)]["total_credits"] for shard in range(2)) == total_after
 
 
+@pytest.mark.parametrize(
+    ("totals", "left"),
+    [
+        # Shard one still holds 120 at the last attempt: 40 are left.
+        ([10, 190], 40),
+        # Shard one holds exactly the 80 asked for: a balance equal to the
+        # amount covers it, and nothing is left.
+        ([10, 150], 0),
+    ],
+)
 def test_guarded_debit_remember_refusal_sequence1_competing_debit_drains_shard_zero(
     monkeypatch: pytest.MonkeyPatch,
+    totals: list[int],
+    left: int,
 ) -> None:
     """Sequence (1): a peer debit drains shard zero after rebalance while shard one can cover."""
     from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
 
     store, database = make_fake_store()
-    workspace_id = "ws-debit-seq1"
-    _seed_sharded_credit(store, database, workspace_id, [10, 190])
+    workspace_id = f"ws-debit-seq1-{left}"
+    _seed_sharded_credit(store, database, workspace_id, totals)
     rows = database.typed[CREDIT_BALANCE_TABLE]
     real_rebalance = rebalance_mod.rebalance_credit_for_estimate
     second_rebalance_outcomes: list[str] = []
@@ -494,8 +506,9 @@ def test_guarded_debit_remember_refusal_sequence1_competing_debit_drains_shard_z
     def interleaved_rebalance(*args: object, **kwargs: object) -> dict[str, int | str]:
         first_result = real_rebalance(*args, **kwargs)  # type: ignore[arg-type]
         if not competitor_answers:
-            # Peer's rebalance moves 70 -> [80, 120]; our rebalance sees shard zero at 80
-            # and moves nothing; then the peer debits 80 -> [0, 120] before our last attempt.
+            # Peer's rebalance moves 70 -> [80, 120] (or [80, 80]); our rebalance sees
+            # shard zero at 80 and moves nothing; then the peer debits 80 -> [0, 120]
+            # (or [0, 80]) before our last attempt.
             second_result = real_rebalance(*args, **kwargs)  # type: ignore[arg-type]
             second_rebalance_outcomes.append(str(second_result["outcome"]))
             competitor_answers.append("running")
@@ -522,7 +535,8 @@ def test_guarded_debit_remember_refusal_sequence1_competing_debit_drains_shard_z
     assert second_rebalance_outcomes == [rebalance_mod.RebalanceOutcome.NOT_NEEDED]
     assert competitor_answers == ["accepted"]
     assert answer == "accepted"
-    assert sum(rows[(workspace_id, shard)]["total_credits"] for shard in range(2)) == 40
+    # The last attempt moved 80 from shard one to shard zero and took them.
+    assert [rows[(workspace_id, shard)]["total_credits"] for shard in range(2)] == [0, left]
     movements = [
         (m.movement_id, m.amount_microdollars)
         for m in store.list_credit_movements(workspace_id)
@@ -1084,15 +1098,21 @@ def test_guarded_debit_remember_refusal_one_shard_short_reads_and_refuses_in_sam
     ]
 
 
-def test_guarded_debit_remember_refusal_no_credit_account_refuses_without_rebalance(
+@pytest.mark.parametrize("remember", [True, False])
+def test_guarded_debit_without_a_credit_account_decides_in_one_transaction(
     monkeypatch: pytest.MonkeyPatch,
+    remember: bool,
 ) -> None:
-    """An absent credit account counts as short and refuses in one txn without rebalance_credit_tx."""
+    """No credit account counts as short and as one shard: one transaction, no shard read.
+
+    With remember_refusal the refusal is recorded at once. Without it nothing
+    is recorded, no rebalance is asked for and there is no second attempt.
+    """
     from trusted_router import storage_gcp_credit_rebalance as rebalance_mod
 
     store, database = make_fake_store()
-    workspace_id = "ws-debit-no-credit-account"
-    event_id = "auction_hold:no-credit-account"
+    workspace_id = f"ws-debit-no-credit-account-{remember}"
+    event_id = f"auction_hold:no-credit-account-{remember}"
     rebalances: list[str] = []
     real_rebalance = rebalance_mod.rebalance_credit_for_estimate
     real_rebalance_tx = rebalance_mod.rebalance_credit_tx
@@ -1115,19 +1135,22 @@ def test_guarded_debit_remember_refusal_no_credit_account_refuses_without_rebala
         80,
         event_id,
         kind="auction_hold",
-        remember_refusal=True,
+        remember_refusal=remember,
     )
 
-    assert answer == "refused"
+    assert answer == ("refused" if remember else "insufficient")
     assert database.transaction_tags[tags_before:] == [
         "auto:SpannerStore.debit_workspace_guarded.txn"
     ]
     assert database.commits == commits_before + 1
     assert rebalances == []
     marker = _guarded_debit_marker(database, event_id)
-    assert marker is not None
-    assert marker["outcome"] == "refused"
-    assert marker["workspace_id"] == workspace_id
+    if remember:
+        assert marker is not None
+        assert marker["outcome"] == "refused"
+        assert marker["workspace_id"] == workspace_id
+    else:
+        assert marker is None
     assert store.list_credit_movements(workspace_id) == []
 
 
