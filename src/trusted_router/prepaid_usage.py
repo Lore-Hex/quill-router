@@ -88,10 +88,12 @@ def _is_speed(value: object) -> bool:
     """A finite number of at least zero; ``True`` and ``False`` are not speeds.
 
     A speed written as a whole number must be a count: it travels digit by
-    digit, and its analytics column is a float.
+    digit, and its analytics column is a float. Negative zero is not a
+    speed: the analytics store answers it back as zero, and the delivery
+    verification would then see a row that changed.
     """
     if type(value) is float:
-        return math.isfinite(value) and value >= 0
+        return math.isfinite(value) and math.copysign(1.0, value) > 0
     return _is_count(value)
 
 
@@ -197,7 +199,8 @@ def validate_prepaid_generation(generation: Generation) -> None:
         (timeout, attempt, previous elapsed, since first) is neither
         ``None`` nor a whole number its analytics column holds; the speed is
         not a finite number of at least zero (written as a whole number, at
-        most 2**63 - 1); or the speed is above zero and so small that the
+        most 2**63 - 1; negative zero is refused); or the speed is above
+        zero and so small that the
         generation time readers derive from it,
         ``1000 * tokens_completion / speed``, is more than 2**63 - 1.
     ``prepaid_generation_must_be_credits``

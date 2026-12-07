@@ -368,11 +368,21 @@ def test_a_finite_speed_of_at_least_zero_is_accepted(value: Any) -> None:
     "value",
     [
         -0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None, INT64_MAX + 1,
-        10**400, -(10**400),
+        10**400, -(10**400), -5e-324,
     ],
 )
 def test_any_other_speed_is_refused(value: Any) -> None:
     assert _refusal(speed_tokens_per_second=value) == COUNTS
+
+
+def test_negative_zero_is_not_a_speed() -> None:
+    # The analytics store answers -0.0 back as 0, which the delivery
+    # verification would read as a changed row. Zero itself is a speed.
+    assert _refusal(speed_tokens_per_second=-0.0) == COUNTS
+    assert _refusal(speed_tokens_per_second=float("-0")) == COUNTS
+    assert validate_prepaid_generation(_generation(speed_tokens_per_second=0.0)) is None
+    assert validate_prepaid_generation(_generation(speed_tokens_per_second=5e-324,
+                                                   tokens_completion=0)) is None
 
 
 def test_a_speed_too_small_for_the_derived_generation_time_is_refused() -> None:

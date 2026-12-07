@@ -1186,7 +1186,7 @@ class Store(Protocol):
         replay carries, and no second Activity row is queued. Concurrent
         first calls resolve to one ``True``; the others answer ``False`` and
         none raises because another won. The existence check, the record and
-        the Activity row commit in one transaction: on Spanner a read by
+        the Activity row commit in one transaction: on Spanner reads by
         primary key followed by inserts; on PostgreSQL an insert-once of the
         generation entity that gates the outbox insert; in memory under the
         store lock, where the store keeps its own copy. Like any write the
@@ -1200,18 +1200,22 @@ class Store(Protocol):
 
         Refusals. A ``ValueError`` before anything is read or written, the
         same on every backend; ``prepaid_usage.validate_prepaid_generation``
-        lists the rules and their order. In short: ``id`` (at most 128
-        characters), ``workspace_id`` (64) and ``key_hash`` (128) must be
-        text, and the two ids may hold only ASCII letters and digits and
+        lists every rule and their order; what follows is a summary.
+        ``id`` (at most 128 characters), ``workspace_id`` (64) and
+        ``key_hash`` (128) must be text, the two ids not empty, and the two
+        ids may hold only ASCII letters and digits and
         ``. _ : -``; ``tool_calls`` must be ``None``, ``app_categories`` a
         list of text and ``tags`` a ``dict`` of text to text; no text
         anywhere in the record may hold a NUL character or a surrogate code
         point; the cost and the token counts must be
         whole numbers from zero to 2**63 - 1, and so must each duration
-        that is known (``None`` says it is not); the speed must be a finite
-        number of at least zero, and not so small that the generation time
-        readers derive from it leaves that range; ``usage_type`` must be
-        Credits; no markup; ``created_at`` must be a UTC time written
+        that is known (``None`` says it is not); each client-telemetry
+        number that is known must fit its analytics column; the speed must
+        be a finite number of at least zero (a whole number at most
+        2**63 - 1; negative zero is refused), and not so small that the
+        generation time readers derive from it leaves that range;
+        ``usage_type`` must be Credits; no markup and no BYOK reference
+        amount; ``created_at`` must be a UTC time written
         ``YYYY-MM-DDTHH:MM:SSZ`` or with milliseconds,
         ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (the two forms ``iso_now()`` and the
         gateway write), in a year from 1900 to 2299.
@@ -1234,7 +1238,12 @@ class Store(Protocol):
         How long ``False`` is answered: for as long as the backend holds the
         record. Spanner with generation records deletes the row 30 days after
         it was written, so a replay later than that records again; a caller
-        that may replay that late needs its own applied marker.
+        that may replay that late needs its own applied marker. Spanner
+        looks where ``get_generation`` reads: with generation records on, in
+        the record and then in the older generation entity, so an id either
+        holds is recorded already; with them off, in the older entity only.
+        Turning generation records off after prepaid generations were
+        recorded therefore lets their ids be recorded again.
 
         What a Pool fill sets (the constants are in ``prepaid_usage``):
         ``provider = "pool"``, the marker analytics queries filter on, which

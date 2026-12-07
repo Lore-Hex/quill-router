@@ -108,9 +108,12 @@ class SpannerGenerations:
     def record_prepaid(self, generation: Generation) -> bool:
         """``Store.record_prepaid_generation`` on Spanner.
 
-        One read-write transaction: read by primary key, insert, queue the
-        Activity row. It touches no balance, no reservation and no key
-        counter, which is why it shares nothing with ``add``.
+        One read-write transaction: check by primary key, insert, and queue
+        the Activity row, touching no balance, reservation, or key counter
+        (which is why it shares nothing with ``add``). With typed generation
+        records enabled, it reads ``tr_generation`` and, on a miss, the legacy
+        ``generation`` entity in ``tr_entities``. That matches ``get`` so any
+        id ``get_generation`` returns is treated as already recorded.
         """
         validate_prepaid_generation(generation)
         if self._param_types is None:
@@ -122,6 +125,11 @@ class SpannerGenerations:
         def txn(transaction: Any) -> bool:
             if self._generation_records_enabled:
                 if read_generation_record(transaction, param_types, generation.id) is not None:
+                    return False
+                if (
+                    self._io.read_entity_tx(transaction, "generation", generation.id, Generation)
+                    is not None
+                ):
                     return False
                 insert_generation_record(
                     transaction,

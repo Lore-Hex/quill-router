@@ -188,3 +188,48 @@ def test_a_refused_prepaid_generation_leaves_nothing_natively(
         with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
             store.record_prepaid_generation(refused)
     assert _left_behind(database, refused) == {"typed": [], "entities": [], "outbox": []}
+
+
+@pytest.mark.parametrize("backend", ["spanner-emulator"])
+def test_prepaid_generation_replay_after_cutover_sees_legacy_entity_natively(
+    native_emulator_resources, backend,
+):
+    database, instance_id = native_emulator_resources
+    first_suffix = uuid4().hex
+    first = _generation(first_suffix)
+    different = _generation(
+        first_suffix, total_cost_microdollars=999_999, model="other/model",
+        provider_name="Acme AI via Pool", tokens_prompt=1, tokens_completion=2,
+    )
+    second = _generation(uuid4().hex, total_cost_microdollars=7654)
+    with emulator_store(instance_id) as store:
+        _use_mode(store, False)
+        assert store.record_prepaid_generation(first) is True
+        _use_mode(store, True)
+        assert store.record_prepaid_generation(different) is False
+        loaded_first = store.get_generation(first.id)
+        assert store.record_prepaid_generation(second) is True
+        loaded_second = store.get_generation(second.id)
+    assert loaded_first == first
+    assert loaded_second == second
+
+    left_first = _left_behind(database, first)
+    assert left_first["typed"] == []
+    assert left_first["entities"] == ["generation", "generation_by_workspace"]
+    assert len(left_first["outbox"]) == 1
+    payload = left_first["outbox"][0]
+    assert payload["generation_id"] == first.id
+    assert payload["provider"] == POOL_PROVIDER
+    assert payload["provider_name"] == POOL_PROVIDER_NAME
+    assert payload["model"] == "openai/gpt-5.4-nano"
+    assert payload["requested_model"] == "pool/standard"
+    assert payload["total_cost_microdollars"] == 4321
+    assert payload["created_at"] == "2026-12-01T10:11:12Z"
+
+    left_second = _left_behind(database, second)
+    assert left_second["entities"] == []
+    assert len(left_second["typed"]) == 1
+    assert left_second["typed"][0]["total_cost_microdollars"] == 7654
+    assert len(left_second["outbox"]) == 1
+    assert left_second["outbox"][0]["generation_id"] == second.id
+    assert left_second["outbox"][0]["total_cost_microdollars"] == 7654
