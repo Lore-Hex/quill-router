@@ -290,6 +290,8 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
     "decision-models/baseten-elephant-9b-latest",
     "decision-models/baseten-mammoth-27b-latest",
     "decision-models/baseten-joey-2b-latest",
+    "decision-models/baseten-bison-latest",
+    "decision-models/baseten-groundhog-latest",
 })
 # The gateway's Baseten System One adapter (quill-cloud-proxy) must be deployed
 # to a fleet before it can serve these. Older gateways send hosted decisions to

@@ -105,6 +105,14 @@ def _held_systemone_ids(rows: dict[str, dict[str, Any]]) -> dict[str, str]:
 
 def probe_systemone(api_key: str, upstream_id: str) -> bool:
     """One tiny System One decision; checks identity, the answer and usage."""
+    if not baseten_systemone_model_reviewed(upstream_id, upstream_id):
+        return False
+    # Same exact serving identities as the measured gateway (QCP #1035).
+    returned_alias = {
+        "decision-models/baseten-bison-latest": "decision-models/baseten-bison-31b-latest",
+        "decision-models/baseten-groundhog-latest": "decision-models/baseten-groundhog-26b-latest",
+        "decision-models/baseten-joey-2b-latest": "decision-models/baseten-joey-latest",
+    }.get(upstream_id, upstream_id)
     try:
         response = httpx.post(
             SYSTEMONE_URL,
@@ -116,7 +124,7 @@ def probe_systemone(api_key: str, upstream_id: str) -> bool:
         body = response.json()
         usage = body["usage"]
         return bool(
-            body["model"] == upstream_id
+            body["model"] in (upstream_id, returned_alias)
             and body["answers"]["color"]["choice"] == "red"
             and type(usage["input_tokens"]) is int
             and usage["input_tokens"] > 0
