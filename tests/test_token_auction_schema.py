@@ -302,7 +302,7 @@ COLUMN_TYPES = {
     "text": {
         "auction_grades": "grade halted_reason",
         "auction_offers": "offer_id grade owner provider model status paused_for",
-        "auction_orders": "order_id grade owner batch_id status on_deadline",
+        "auction_orders": "order_id grade owner batch_id api_key_hash status on_deadline",
         "auction_clears": "grade",
         "auction_grants": "grant_id grade order_id buyer offer_id seller status claimed_by",
         "auction_ledger_outbox": "kind order_id grant_id idempotency_key",

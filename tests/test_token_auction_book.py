@@ -29,6 +29,7 @@ from psycopg_pool import ConnectionPool
 import trusted_router.token_auction.book as book_mod
 from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
+    MAX_API_KEY_HASH_BYTES,
     MAX_CLAIM_LIMIT,
     MAX_FREE_TEXT_BYTES,
     MAX_IDENTIFIER_BYTES,
@@ -252,6 +253,8 @@ _NO_SQL_BOOK = AuctionBook(_ForbidSqlPool())  # type: ignore[arg-type]
         ),
         # A new order's id one byte over its own bound (a legal identifier elsewhere).
         lambda b: _place_order_with_id(b, "a" * (MAX_ORDER_ID_BYTES + 1)),
+        # An API key hash one byte over its bound.
+        lambda b: _place_order_with_id(b, "o1", api_key_hash="a" * (MAX_API_KEY_HASH_BYTES + 1)),
     ],
 )
 def test_bad_text_limit_and_duration_inputs_fail_before_sql(call: Callable[[AuctionBook], object]) -> None:
@@ -259,7 +262,7 @@ def test_bad_text_limit_and_duration_inputs_fail_before_sql(call: Callable[[Auct
         call(_NO_SQL_BOOK)
 
 
-def _place_order_with_id(book: AuctionBook, order_id: str) -> object:
+def _place_order_with_id(book: AuctionBook, order_id: str, *, api_key_hash: str = "") -> object:
     return book.place_order(
         order_id=order_id,
         grade="pro",
@@ -269,6 +272,7 @@ def _place_order_with_id(book: AuctionBook, order_id: str) -> object:
         quantity=1,
         hold_microdollars=100,
         lifetime_seconds=60,
+        api_key_hash=api_key_hash,
     )
 
 
@@ -277,6 +281,8 @@ def test_an_order_id_at_its_bound_passes_validation_and_reaches_sql() -> None:
     bound is not refused by validation, so it goes on to ask for a connection."""
     with pytest.raises(AssertionError, match="SQL"):
         _place_order_with_id(_NO_SQL_BOOK, "a" * MAX_ORDER_ID_BYTES)
+    with pytest.raises(AssertionError, match="SQL"):
+        _place_order_with_id(_NO_SQL_BOOK, "o1", api_key_hash="a" * MAX_API_KEY_HASH_BYTES)
 
 
 def test_every_text_argument_of_every_public_method_is_validated_before_sql() -> None:
@@ -413,6 +419,23 @@ def test_every_text_argument_of_every_public_method_is_validated_before_sql() ->
                 quantity=1,
                 hold_microdollars=10,
                 lifetime_seconds=60,
+            ),
+        ),
+        # Not an identifier (it may be empty), but its bound is below over_id's 256 bytes.
+        ("place_order", "api_key_hash"): (
+            True,
+            False,
+            True,
+            lambda b, v: b.place_order(
+                order_id="o1",
+                grade="pro",
+                owner="b",
+                batch_id="ba",
+                limit_price=10,
+                quantity=1,
+                hold_microdollars=10,
+                lifetime_seconds=60,
+                api_key_hash=v,
             ),
         ),
         ("record_hold_result", "order_id"): (True, False, False, lambda b, v: b.record_hold_result(v)),
@@ -2097,6 +2120,7 @@ def test_idempotent_replays_and_conflict_refusals(env: BookEnv) -> None:
         ("hold_microdollars", 2_000_000),
         ("lifetime_seconds", 7200),
         ("on_deadline", OnDeadline.CANCEL),
+        ("api_key_hash", "key-hash-other"),
     ):
         with pytest.raises(ConflictError):
             book.place_order(**(params | {field: alt}))
@@ -3103,6 +3127,58 @@ def test_settle_grant_replay_refuses_different_weighted_tokens_with_same_zero_ch
             cached_tokens=2,
             fee_bps=0,
         )
+
+    env.assert_invariants()
+
+
+def test_place_order_stores_and_returns_the_api_key_hash(env: BookEnv) -> None:
+    """The API key hash is stored with the order, returned by every reader of the
+    order, empty when not given, and one of the parameters a replay must repeat."""
+    book = env.book
+    book.add_grade("pro")
+    params: dict[str, Any] = {
+        "grade": "pro",
+        "owner": "buyer",
+        "limit_price": 50,
+        "quantity": 1,
+        "hold_microdollars": 100,
+        "lifetime_seconds": 60,
+    }
+    longest = "é" * 64  # 64 characters, 128 UTF-8 bytes
+    assert len(longest.encode("utf-8")) == MAX_API_KEY_HASH_BYTES == 128
+
+    keyed = book.place_order(order_id="ord-key", batch_id="batch-key", api_key_hash=longest, **params)
+    assert keyed.api_key_hash == longest
+    assert book.get_order("ord-key") == keyed
+    with env.open_raw_connection(autocommit=True) as raw:
+        stored = raw.execute("SELECT api_key_hash FROM auction_orders WHERE order_id = 'ord-key'").fetchone()
+    assert stored == (longest,)
+    # The same call again is the same order; the same order without the hash,
+    # or with another, is a conflict.
+    assert book.place_order(order_id="ord-key", batch_id="batch-key", api_key_hash=longest, **params) == keyed
+    with pytest.raises(ConflictError, match="different parameters"):
+        book.place_order(order_id="ord-key", batch_id="batch-key", **params)
+    with pytest.raises(ConflictError, match="different parameters"):
+        book.place_order(order_id="ord-key", batch_id="batch-key", api_key_hash="another", **params)
+
+    plain = book.place_order(order_id="ord-plain", batch_id="batch-plain", **params)
+    assert plain.api_key_hash == ""
+    with env.open_raw_connection(autocommit=True) as raw:
+        stored = raw.execute("SELECT api_key_hash FROM auction_orders WHERE order_id = 'ord-plain'").fetchone()
+    assert stored == ("",)
+    with pytest.raises(ConflictError, match="different parameters"):
+        book.place_order(order_id="ord-plain", batch_id="batch-plain", api_key_hash="another", **params)
+
+    # Every later reader of the order carries the hash: the hold's answer, a
+    # cancel, and the order as a round reads it.
+    assert book.record_hold_result("ord-key", refused=False).api_key_hash == longest
+    assert book.cancel_order("ord-key").api_key_hash == longest
+    assert book.get_order("ord-key").api_key_hash == longest  # type: ignore[union-attr]
+
+    one_over = longest + "a"
+    with pytest.raises(RuleError, match="api_key_hash must be at most 128 UTF-8 bytes"):
+        book.place_order(order_id="ord-over", batch_id="batch-over", api_key_hash=one_over, **params)
+    assert book.get_order("ord-over") is None
 
     env.assert_invariants()
 

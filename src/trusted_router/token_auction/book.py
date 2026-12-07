@@ -121,6 +121,9 @@ MAX_FREE_TEXT_BYTES = 1_000
 # characters), and the narrowest ledger column that stores an event id holds
 # 160 characters. A UTF-8 byte bound is also a character bound.
 MAX_ORDER_ID_BYTES = 128
+# The lookup hash of the API key that placed an order: stored, never read by
+# the auction's rules.
+MAX_API_KEY_HASH_BYTES = 128
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 _SCHEMA_SQL = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
@@ -198,6 +201,7 @@ class Order:
     grade: str
     owner: str
     batch_id: str
+    api_key_hash: str
     state: OrderState
     limit_price: int
     limit_bps: int | None
@@ -446,6 +450,7 @@ def _order_from_row(row: tuple[Any, ...]) -> Order:
         grade=row[1],
         owner=row[2],
         batch_id=row[3],
+        api_key_hash=row[18],
         state=state,
         limit_price=row[5],
         limit_bps=row[6],
@@ -611,7 +616,7 @@ def _lock_order(conn: psycopg.Connection[Any], order_id: str) -> Order:
         SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                deadline, on_deadline, quantity, open_quantity, granted_quantity,
                done_quantity, hold_microdollars, charged_microdollars, sequence,
-               created_at, updated_at
+               created_at, updated_at, api_key_hash
         FROM auction_orders
         WHERE order_id = %s
         FOR NO KEY UPDATE
@@ -629,7 +634,7 @@ def _select_order(conn: psycopg.Connection[Any], order_id: str) -> Order | None:
         SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                deadline, on_deadline, quantity, open_quantity, granted_quantity,
                done_quantity, hold_microdollars, charged_microdollars, sequence,
-               created_at, updated_at
+               created_at, updated_at, api_key_hash
         FROM auction_orders
         WHERE order_id = %s
         """,
@@ -650,11 +655,13 @@ def _check_idempotent_order(
     on_deadline: OnDeadline,
     quantity: int,
     hold_microdollars: int,
+    api_key_hash: str,
 ) -> Order:
     expected = (
         grade,
         owner,
         batch_id,
+        api_key_hash,
         limit_price,
         limit_bps,
         timedelta(seconds=lifetime_seconds),
@@ -666,6 +673,7 @@ def _check_idempotent_order(
         existing.grade,
         existing.owner,
         existing.batch_id,
+        existing.api_key_hash,
         existing.limit_price,
         existing.limit_bps,
         existing.deadline - existing.created_at,
@@ -1108,6 +1116,7 @@ class AuctionBook:
         lifetime_seconds: int,
         limit_bps: int | None = None,
         on_deadline: OnDeadline = OnDeadline.SPOT,
+        api_key_hash: str = "",
     ) -> Order:
         """Place a new order in ``pending_new`` and enqueue its hold instruction.
 
@@ -1115,6 +1124,12 @@ class AuctionBook:
         for an existing ``order_id`` or a second order for the same ``batch_id``.
         ``order_id`` is at most ``MAX_ORDER_ID_BYTES`` UTF-8 bytes, so that the
         ledger event ids built from it fit the ledger's id columns.
+
+        ``api_key_hash`` is the lookup hash of the API key that placed the
+        order (``""`` when there is none): text of at most
+        ``MAX_API_KEY_HASH_BYTES`` UTF-8 bytes, stored on the order and returned
+        with it. No rule of the auction reads it, but it is one of the order's
+        parameters: a replay with a different value is a conflict.
 
         Caller obligation: ``settle_grant`` refuses any charge that would exceed
         what is left of the order's hold (clamping the charge would break the
@@ -1129,6 +1144,7 @@ class AuctionBook:
         _require_identifier(grade, "grade")
         _require_identifier(owner, "owner")
         _require_identifier(batch_id, "batch_id")
+        _require_text(api_key_hash, "api_key_hash", max_bytes=MAX_API_KEY_HASH_BYTES)
         try:
             state = OrderState.received(quantity)
         except LifecycleError as exc:
@@ -1165,6 +1181,7 @@ class AuctionBook:
                     on_deadline=on_deadline,
                     quantity=quantity,
                     hold_microdollars=hold_microdollars,
+                    api_key_hash=api_key_hash,
                 )
 
             grade_row = conn.execute(
@@ -1184,19 +1201,19 @@ class AuctionBook:
                     order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                     deadline, on_deadline, quantity, open_quantity, granted_quantity,
                     done_quantity, hold_microdollars, charged_microdollars,
-                    created_at, updated_at
+                    created_at, updated_at, api_key_hash
                 )
                 VALUES (
                     %s, %s, %s, %s, %s, %s, %s,
                     %s + (%s * interval '1 second'), %s, %s, %s, %s,
                     %s, %s, 0,
-                    %s, %s
+                    %s, %s, %s
                 )
                 ON CONFLICT DO NOTHING
                 RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
                           done_quantity, hold_microdollars, charged_microdollars, sequence,
-                          created_at, updated_at
+                          created_at, updated_at, api_key_hash
                 """,
                 [
                     order_id,
@@ -1216,6 +1233,7 @@ class AuctionBook:
                     hold_microdollars,
                     order_now,
                     order_now,
+                    api_key_hash,
                 ],
             ).fetchone()
             if row is None:
@@ -1232,6 +1250,7 @@ class AuctionBook:
                         on_deadline=on_deadline,
                         quantity=quantity,
                         hold_microdollars=hold_microdollars,
+                        api_key_hash=api_key_hash,
                     )
                 raise ConflictError(f"batch {batch_id!r} already has an order")
 
@@ -1320,7 +1339,7 @@ class AuctionBook:
                     RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                               deadline, on_deadline, quantity, open_quantity, granted_quantity,
                               done_quantity, hold_microdollars, charged_microdollars, sequence,
-                              created_at, updated_at
+                              created_at, updated_at, api_key_hash
                     """,
                     [
                         new_state.status.value,
@@ -1383,7 +1402,7 @@ class AuctionBook:
                 RETURNING order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                           deadline, on_deadline, quantity, open_quantity, granted_quantity,
                           done_quantity, hold_microdollars, charged_microdollars, sequence,
-                          created_at, updated_at
+                          created_at, updated_at, api_key_hash
                 """,
                 [
                     new_state.status.value,
@@ -1505,7 +1524,7 @@ class AuctionBook:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at, true AS is_expired
+                           created_at, updated_at, api_key_hash, true AS is_expired
                     FROM auction_orders
                     WHERE grade = %s
                       AND status IN ('new', 'partially_filled')
@@ -1521,7 +1540,7 @@ class AuctionBook:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at, (deadline <= %s) AS is_expired
+                           created_at, updated_at, api_key_hash, (deadline <= %s) AS is_expired
                     FROM auction_orders
                     WHERE grade = %s
                       AND status IN ('new', 'partially_filled')
@@ -2302,7 +2321,7 @@ class AuctionBook:
                         SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                                deadline, on_deadline, quantity, open_quantity, granted_quantity,
                                done_quantity, hold_microdollars, charged_microdollars, sequence,
-                               created_at, updated_at
+                               created_at, updated_at, api_key_hash
                         FROM auction_orders
                         WHERE order_id = ANY(%s)
                         ORDER BY order_id ASC

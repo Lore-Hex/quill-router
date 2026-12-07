@@ -159,11 +159,15 @@ CREATE INDEX IF NOT EXISTS auction_offers_by_owner
 -- for every unit: open (in the book), granted (matched to a provider), done
 -- (delivered), and the rest closed unfilled. charged can never pass the hold
 -- taken at entry, and is nothing until some of the order's work is done.
+-- api_key_hash is the lookup hash of the API key that placed the order, or ''
+-- when none was given. It is kept for the buyer's usage record; no rule of the
+-- auction reads it.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,
     owner                text NOT NULL,
     batch_id             text NOT NULL,
+    api_key_hash         text NOT NULL DEFAULT '',
     status               text NOT NULL DEFAULT 'pending_new',
     limit_price          bigint NOT NULL,
     limit_bps            integer,

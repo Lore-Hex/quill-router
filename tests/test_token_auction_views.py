@@ -1446,6 +1446,46 @@ def test_get_order_for_and_get_order_for_batch_indistinguishable_for_foreign_ids
     assert str(foreign_fills_exc.value) == str(foreign_order_exc.value)
 
 
+def test_buyer_order_readers_return_the_api_key_hash_the_book_stored(env: ViewsEnv) -> None:
+    """Each reader of a buyer's order returns the order the book stored, with
+    the API key hash it was placed with (and an empty one when none was given)."""
+    env.book.add_grade("pro")
+    keyed = env.book.place_order(
+        order_id="ord-keyed",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-keyed",
+        limit_price=10_000_000,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=600,
+        api_key_hash="hash-of-key-1",
+    )
+    plain = env.book.place_order(
+        order_id="ord-plain",
+        grade="pro",
+        owner="buyer-1",
+        batch_id="batch-plain",
+        limit_price=10_000_000,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=600,
+    )
+    assert keyed.api_key_hash == "hash-of-key-1"
+    assert plain.api_key_hash == ""
+
+    assert env.views.get_order_for("buyer-1", "ord-keyed") == keyed
+    assert env.views.get_order_for_batch("buyer-1", "batch-keyed") == keyed
+    assert env.views.get_order_for("buyer-1", "ord-plain") == plain
+    listed = {order.order_id: order for order in env.views.list_orders("buyer-1")}
+    assert listed == {"ord-keyed": keyed, "ord-plain": plain}
+    by_status = env.views.list_orders("buyer-1", status=OrderStatus.PENDING_NEW)
+    assert {order.order_id: order.api_key_hash for order in by_status} == {
+        "ord-keyed": "hash-of-key-1",
+        "ord-plain": "",
+    }
+
+
 def test_order_fills_reveal_provider_mixed_offers_ordering_and_live_toggle(env: ViewsEnv) -> None:
     """Two providers (one revealing, one hidden) and two buyers: an order filled
     by both offers reveals only the opted-in provider, orders oldest first by

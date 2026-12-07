@@ -260,6 +260,7 @@ def _order_from_row(row: tuple[Any, ...]) -> Order:
         grade=row[1],
         owner=row[2],
         batch_id=row[3],
+        api_key_hash=row[18],
         state=state,
         limit_price=row[5],
         limit_bps=row[6],
@@ -638,7 +639,7 @@ class AuctionViews:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at
+                           created_at, updated_at, api_key_hash
                     FROM auction_orders
                     WHERE owner = %s
                     ORDER BY created_at DESC, order_id DESC
@@ -654,7 +655,7 @@ class AuctionViews:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at
+                           created_at, updated_at, api_key_hash
                     FROM auction_orders
                     WHERE owner = %s
                       AND (created_at, order_id) < (%s, %s)
@@ -669,7 +670,7 @@ class AuctionViews:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at
+                           created_at, updated_at, api_key_hash
                     FROM auction_orders
                     WHERE owner = %s
                       AND status = %s
@@ -685,7 +686,7 @@ class AuctionViews:
                     SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                            deadline, on_deadline, quantity, open_quantity, granted_quantity,
                            done_quantity, hold_microdollars, charged_microdollars, sequence,
-                           created_at, updated_at
+                           created_at, updated_at, api_key_hash
                     FROM auction_orders
                     WHERE owner = %s
                       AND status = %s
@@ -713,7 +714,7 @@ class AuctionViews:
                 SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                        deadline, on_deadline, quantity, open_quantity, granted_quantity,
                        done_quantity, hold_microdollars, charged_microdollars, sequence,
-                       created_at, updated_at
+                       created_at, updated_at, api_key_hash
                 FROM auction_orders
                 WHERE order_id = %s AND owner = %s
                 """,
@@ -739,7 +740,7 @@ class AuctionViews:
                 SELECT order_id, grade, owner, batch_id, status, limit_price, limit_bps,
                        deadline, on_deadline, quantity, open_quantity, granted_quantity,
                        done_quantity, hold_microdollars, charged_microdollars, sequence,
-                       created_at, updated_at
+                       created_at, updated_at, api_key_hash
                 FROM auction_orders
                 WHERE batch_id = %s AND owner = %s
                 """,
