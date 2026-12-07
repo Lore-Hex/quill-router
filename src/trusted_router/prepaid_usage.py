@@ -31,10 +31,17 @@ POOL_PROVIDER_NAME = "Pool"
 MAX_GENERATION_ID_LEN = 128
 MAX_WORKSPACE_ID_LEN = 64
 MAX_KEY_HASH_LEN = 128
-#: The legacy Spanner workspace index key is workspace, day, time and id
-#: joined by this character. Neither id may hold it: two different
-#: generations could otherwise share one key there.
-GENERATION_ID_SEPARATOR = "#"
+#: The only characters ``id`` and ``workspace_id`` may hold: ASCII letters
+#: and digits, and ``. _ : -``. Two readers need that. The delivery
+#: verification of the Activity rows refuses a generation id with any other
+#: character, and stops there for every record. And the legacy Spanner
+#: workspace index key is workspace, day, time and id joined by ``#``: with
+#: it in either id, two different generations could share one key there.
+#: Both ids are held to the one set; every id the stores make fits it.
+_ID_FORM = re.compile(r"[A-Za-z0-9._:-]+")
+#: The years the time column of the analytics store holds.
+_FIRST_YEAR = 1900
+_LAST_YEAR = 2299
 
 _INT64_MAX = 2**63 - 1
 _UINT32_MAX = 2**32 - 1
@@ -151,15 +158,20 @@ def validate_prepaid_generation(generation: Generation) -> None:
     ``prepaid_generation_field_too_long``
         ``id`` longer than 128 characters, ``workspace_id`` longer than 64 or
         ``key_hash`` longer than 128.
-    ``prepaid_generation_id_has_separator``
-        ``id`` or ``workspace_id`` holds ``#``. The legacy Spanner workspace
-        index key is workspace, day, time and id joined by it, so two
-        different generations could otherwise share one key there.
+    ``prepaid_generation_id_characters_not_allowed``
+        ``id`` or ``workspace_id`` holds a character other than an ASCII
+        letter, an ASCII digit, ``.``, ``_``, ``:`` or ``-``. The delivery
+        verification of the Activity rows refuses any other generation id
+        and stops there for every record; and ``#`` joins the parts of the
+        legacy Spanner workspace index key, so with it in either id two
+        different generations could share one key there. Both ids are
+        held to the one set; every id the stores make fits it.
     ``prepaid_generation_text_not_storable``
         some text in the record (any field, and any key or value of the
         lists and mappings nested in them) holds a NUL character or a
         surrogate code point. PostgreSQL JSON has no NUL; a surrogate is
         not UTF-8, and the analytics store's JSON parser refuses a lone one.
+        (In ``id`` and ``workspace_id`` the rule above answers first.)
     ``prepaid_generation_cost_out_of_range``
         ``total_cost_microdollars`` is not a whole number from 0 to 2**63 - 1.
     ``prepaid_generation_counts_out_of_range``
@@ -180,7 +192,8 @@ def validate_prepaid_generation(generation: Generation) -> None:
     ``prepaid_generation_created_at_invalid``
         ``created_at`` is not a real UTC time written ``YYYY-MM-DDTHH:MM:SSZ``
         or ``YYYY-MM-DDTHH:MM:SS.mmmZ`` (what ``iso_now()`` and the gateway
-        write).
+        write), or its year is not from 1900 to 2299, which is what the
+        time column of the analytics store holds.
 
     The numeric, text and time rules exist because the Activity row travels
     to the analytics store in a batch: a value its column or its parser
@@ -204,11 +217,11 @@ def validate_prepaid_generation(generation: Generation) -> None:
         or len(generation.key_hash) > MAX_KEY_HASH_LEN
     ):
         raise ValueError("prepaid_generation_field_too_long")
-    if (
-        GENERATION_ID_SEPARATOR in generation.id
-        or GENERATION_ID_SEPARATOR in generation.workspace_id
+    if not (
+        _ID_FORM.fullmatch(generation.id)
+        and _ID_FORM.fullmatch(generation.workspace_id)
     ):
-        raise ValueError("prepaid_generation_id_has_separator")
+        raise ValueError("prepaid_generation_id_characters_not_allowed")
     if not all(_is_storable_text(text) for text in _texts(generation)):
         raise ValueError("prepaid_generation_text_not_storable")
     if not _is_count(generation.total_cost_microdollars):
@@ -239,6 +252,8 @@ def validate_prepaid_generation(generation: Generation) -> None:
     if form is None:
         raise ValueError("prepaid_generation_created_at_invalid")
     year, month, day, hour, minute, second = (int(part) for part in form.groups())
+    if not _FIRST_YEAR <= year <= _LAST_YEAR:
+        raise ValueError("prepaid_generation_created_at_invalid")
     try:
         # Built from the parts, not parsed: what a parser accepts (hour 24,
         # for one) differs between interpreter versions.

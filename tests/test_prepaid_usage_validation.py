@@ -11,6 +11,7 @@ import dataclasses
 import datetime as dt
 import itertools
 import math
+import string
 from types import SimpleNamespace
 from typing import Any
 
@@ -26,7 +27,7 @@ INT64_MAX = 2**63 - 1
 NEEDS_ID = "prepaid_generation_needs_id_and_workspace"
 KEY_HASH = "prepaid_generation_key_hash_must_be_text"
 TOO_LONG = "prepaid_generation_field_too_long"
-SEPARATOR = "prepaid_generation_id_has_separator"
+ID_CHARACTERS = "prepaid_generation_id_characters_not_allowed"
 TEXT = "prepaid_generation_text_not_storable"
 COST = "prepaid_generation_cost_out_of_range"
 COUNTS = "prepaid_generation_counts_out_of_range"
@@ -35,19 +36,23 @@ MARKUP = "prepaid_generation_must_carry_no_markup"
 CREATED_AT = "prepaid_generation_created_at_invalid"
 #: The order the rules are checked in.
 ORDER = (
-    NEEDS_ID, KEY_HASH, TOO_LONG, SEPARATOR, TEXT, COST, COUNTS, CREDITS, MARKUP, CREATED_AT,
+    NEEDS_ID, KEY_HASH, TOO_LONG, ID_CHARACTERS, TEXT, COST, COUNTS, CREDITS, MARKUP,
+    CREATED_AT,
 )
 
 NUL = chr(0)
 #: Not text: the first and the last surrogate, and a pair of them.
 NOT_UTF8 = (chr(0xD800), chr(0xDFFF), chr(0xD83D) + chr(0xDE00))
+#: The fields held to the id character rule, and what an id may hold.
+ID_FIELDS = ("id", "workspace_id")
+ID_ALLOWED = frozenset(string.ascii_letters + string.digits + "._:-")
 
 #: One change per rule that breaks that rule and no other.
 BREAKS: dict[str, dict[str, Any]] = {
     NEEDS_ID: {"id": ""},
     KEY_HASH: {"key_hash": None},
     TOO_LONG: {"key_hash": "k" * 129},
-    SEPARATOR: {"workspace_id": "ws#1"},
+    ID_CHARACTERS: {"workspace_id": "ws#1"},
     TEXT: {"app": "a" + NUL + "b"},
     COST: {"total_cost_microdollars": -1},
     COUNTS: {"tokens_prompt": -1},
@@ -134,14 +139,56 @@ def test_a_key_hash_that_is_not_text_answers_before_a_length_limit() -> None:
     assert _refusal(key_hash=None, id="g" * 129) == KEY_HASH
 
 
-@pytest.mark.parametrize("field", ["id", "workspace_id"])
+@pytest.mark.parametrize("field", ID_FIELDS)
 @pytest.mark.parametrize("value", ["#", "a#b", "#a", "a#", "a#b#c"])
 def test_neither_id_may_hold_the_index_separator(field: str, value: str) -> None:
-    assert _refusal(**{field: value}) == SEPARATOR
+    assert _refusal(**{field: value}) == ID_CHARACTERS
 
 
-def test_the_separator_is_refused_in_the_two_ids_only() -> None:
-    generation = _generation(key_hash="kh#1", app="a#b", model="m#1", request_id="req#1")
+@pytest.mark.parametrize("field", ID_FIELDS)
+def test_an_id_holds_ascii_letters_digits_and_four_marks_only(field: str) -> None:
+    assert len(ID_ALLOWED) == 26 + 26 + 10 + 4
+    for code in range(128):
+        character = chr(code)
+        placed = (character, character + "ab", "a" + character + "b", "ab" + character)
+        for value in placed:
+            if character in ID_ALLOWED:
+                assert validate_prepaid_generation(_generation(**{field: value})) is None, code
+            else:
+                assert _refusal(**{field: value}) == ID_CHARACTERS, (code, value)
+
+
+@pytest.mark.parametrize("field", ID_FIELDS)
+@pytest.mark.parametrize(
+    "character",
+    [
+        chr(0x80), chr(0xE9), chr(0x661), chr(0x430), chr(0xFF21), chr(0x212A), chr(0x1F600),
+        chr(0xD800),
+    ],
+    ids=[
+        "first-after-ascii", "accented-letter", "arabic-indic-digit", "cyrillic-a",
+        "fullwidth-a", "kelvin-sign", "outside-the-basic-plane", "surrogate",
+    ],
+)
+def test_an_id_holds_no_character_outside_ascii(field: str, character: str) -> None:
+    for value in (character, character + "ab", "a" + character + "b", "ab" + character):
+        assert _refusal(**{field: value}) == ID_CHARACTERS
+
+
+def test_the_ids_other_writers_make_are_accepted() -> None:
+    generation = _generation(
+        id="gen-0123456789abcdef0123456789abcdef",
+        workspace_id="6f1e2d3c-4b5a-4978-8a6b-5c4d3e2f1a0b",
+    )
+    assert validate_prepaid_generation(generation) is None
+    pool_fill = _generation(id="pool-" + "b" * 32 + "-" + "c" * 32, workspace_id="A.b_c:d-9")
+    assert validate_prepaid_generation(pool_fill) is None
+
+
+def test_the_character_rule_is_for_the_two_ids_only() -> None:
+    generation = _generation(
+        key_hash="kh#1 /+=", app="a#b c", model="m#1 (x)", request_id="req#1 2",
+    )
     assert validate_prepaid_generation(generation) is None
 
 
@@ -150,7 +197,9 @@ def test_the_separator_is_refused_in_the_two_ids_only() -> None:
     "bad", [NUL, *NOT_UTF8], ids=["nul", "first-surrogate", "last-surrogate", "surrogate-pair"],
 )
 def test_text_no_store_can_hold_is_refused_in_any_field(field: str, bad: str) -> None:
-    assert _refusal(**{field: "a" + bad + "b"}) == TEXT
+    # in the two ids the character rule, which is checked first, answers
+    expected = ID_CHARACTERS if field in ID_FIELDS else TEXT
+    assert _refusal(**{field: "a" + bad + "b"}) == expected
 
 
 @pytest.mark.parametrize(
@@ -246,7 +295,10 @@ def test_a_finite_speed_of_at_least_zero_is_accepted(value: Any) -> None:
 
 @pytest.mark.parametrize(
     "value",
-    [-0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None, INT64_MAX + 1, 10**400],
+    [
+        -0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None, INT64_MAX + 1,
+        10**400, -(10**400),
+    ],
 )
 def test_any_other_speed_is_refused(value: Any) -> None:
     assert _refusal(speed_tokens_per_second=value) == COUNTS
@@ -315,8 +367,11 @@ ACCEPTED_TIMES = [
     "2026-12-01T00:00:00Z",
     "2026-12-01T23:59:59.999Z",
     "2028-02-29T12:00:00Z",
-    "0001-01-01T00:00:00Z",
-    "9999-12-31T23:59:59Z",
+    # the first and the last instant the analytics store's time column holds
+    "1900-01-01T00:00:00Z",
+    "1900-01-01T00:00:00.000Z",
+    "2299-12-31T23:59:59Z",
+    "2299-12-31T23:59:59.999Z",
 ]
 
 REFUSED_TIMES = [
@@ -351,6 +406,13 @@ REFUSED_TIMES = [
     "2026-12-01T10:60:00Z",
     "2026-12-01T10:11:60Z",
     "0000-01-01T00:00:00Z",
+    # real times in years the analytics store's time column does not hold
+    "0001-01-01T00:00:00Z",
+    "1899-12-31T23:59:59Z",
+    "1899-12-31T23:59:59.999Z",
+    "2300-01-01T00:00:00Z",
+    "2300-01-01T00:00:00.000Z",
+    "9999-12-31T23:59:59Z",
     # a digit that is not ASCII (ARABIC-INDIC DIGIT ONE) in the day
     "2026-12-0" + chr(0x661) + "T10:11:12Z",
 ]

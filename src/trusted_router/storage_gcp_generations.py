@@ -163,9 +163,9 @@ class SpannerGenerations:
             # transaction is rolled back before the error reaches here. The
             # record exists, so the answer is False. That holds whichever of
             # the two legacy entities raised: they are only ever written
-            # together and never deleted, and no validated id holds the "#"
-            # that joins the parts of the index key, so two different
-            # generations never share one.
+            # together and never deleted, and the characters a validated id
+            # may hold leave out the "#" that joins the parts of the index
+            # key, so two different generations never share one.
             if is_duplicate_key_error(exc):
                 return False
             raise

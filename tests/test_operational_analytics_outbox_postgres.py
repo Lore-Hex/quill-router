@@ -1655,12 +1655,10 @@ def test_postgres_record_prepaid_generation_is_exactly_once_against_real_ddl() -
     stored = store.get_generation("gen-pg-prepaid-once")
     assert stored == first
 
-    entity_rows = conn._raw.execute(
-        "SELECT kind, id, body FROM tr_entities WHERE kind = 'generation'"
-    ).fetchall()
-    assert len(entity_rows) == 1
-    assert entity_rows[0][0] == "generation"
-    assert entity_rows[0][1] == "gen-pg-prepaid-once"
+    # The generation is the only entity the calls wrote: no credit
+    # movement, no reservation, no benchmark sample.
+    entity_rows = conn._raw.execute("SELECT kind, id FROM tr_entities").fetchall()
+    assert [tuple(row) for row in entity_rows] == [("generation", "gen-pg-prepaid-once")]
 
     outbox_rows = conn._raw.execute(
         "SELECT shard, event_kind, event_id, payload FROM tr_operational_analytics_outbox"
@@ -1674,6 +1672,8 @@ def test_postgres_record_prepaid_generation_is_exactly_once_against_real_ddl() -
     assert payload["provider"] == "pool"
     assert payload["provider_name"] == "Pool"
     assert payload["total_cost_microdollars"] == 333_000
+    # the whole row is the Activity payload of the generation first given
+    assert payload == activity_payload(first)
 
     # The drain deletes a delivered row. A replay after that must not queue
     # the Activity row again: the generation insert decides whether anything
@@ -1907,22 +1907,28 @@ def test_live_postgres_record_prepaid_generation_outbox_atomicity_and_concurrenc
         race_id = f"gen-live-pg-prepaid-race-{suffix}"
         barrier = threading.Barrier(2)
 
-        def worker(cost: int) -> bool:
+        def worker(cost: int) -> tuple[int, bool]:
             barrier.wait(timeout=60.0)
-            return store.record_prepaid_generation(_prepaid_pool_generation(race_id, cost=cost))
+            raced = _prepaid_pool_generation(race_id, cost=cost)
+            return cost, store.record_prepaid_generation(raced)
 
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = sorted(pool.map(worker, [100_000, 200_000]))
-        assert results == [False, True]
+            results = list(pool.map(worker, [100_000, 200_000]))
+        assert sorted(recorded for _cost, recorded in results) == [False, True]
+        # The stored record and the one queued Activity row are those of
+        # the call that answered True, not of the one that lost.
+        [winning_cost] = [cost for cost, recorded in results if recorded]
+        stored_race = store.get_generation(race_id)
+        assert stored_race is not None
+        assert stored_race.total_cost_microdollars == winning_cost
         with store._pool.connection() as conn:
-            assert (
-                conn.execute(
-                    "SELECT COUNT(*) FROM tr_operational_analytics_outbox "
-                    "WHERE event_kind = %s AND event_id = %s",
-                    (ACTIVITY_EVENT_KIND, race_id),
-                ).fetchone()[0]
-                == 1
-            )
+            race_rows = conn.execute(
+                "SELECT payload FROM tr_operational_analytics_outbox "
+                "WHERE event_kind = %s AND event_id = %s",
+                (ACTIVITY_EVENT_KIND, race_id),
+            ).fetchall()
+        assert len(race_rows) == 1
+        assert json.loads(race_rows[0][0])["total_cost_microdollars"] == winning_cost
     finally:
         store.close()
 
