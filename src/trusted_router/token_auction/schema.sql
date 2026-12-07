@@ -141,6 +141,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
     ON auction_offers (provider, model, grade)
     WHERE status <> 'withdrawn';
 
+-- Provider offer screen: one owner's offers in arrival order across every
+-- status, so listing never walks another provider's rows.
+CREATE INDEX IF NOT EXISTS auction_offers_by_owner
+    ON auction_offers (owner, sequence);
+
 -- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
 -- requests. limit_price is the ceiling the hold was sized for, at most
 -- pricing.MAX_PRICE; the hold is at most pricing.MAX_HOLD_MICRODOLLARS.
@@ -335,6 +340,21 @@ CREATE INDEX IF NOT EXISTS auction_grants_unfinished
 
 CREATE INDEX IF NOT EXISTS auction_grants_by_order
     ON auction_grants (order_id);
+
+-- Provider fills screen: one seller's grants newest first, with grant_id
+-- breaking creation-time ties for keyset paging.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller
+    ON auction_grants (seller, created_at DESC, grant_id DESC);
+
+-- Provider fills screen filtered to one of the seller's offers, newest first.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_offer
+    ON auction_grants (seller, offer_id, created_at DESC, grant_id DESC);
+
+-- Provider daily earnings rollup: one seller's settled grants by settle time,
+-- so daily sums never walk offered, claimed or lapsed grants.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_settled
+    ON auction_grants (seller, updated_at DESC)
+    WHERE status = 'settled';
 
 -- Instructions for the ledger, each applied once by its idempotency key. The
 -- table allows one hold and one release per order and at most one charge per
