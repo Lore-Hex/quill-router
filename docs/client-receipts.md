@@ -28,10 +28,14 @@ signing key. The same byte and page ceilings apply; follow its `next_cursor` as
 `verified=true` currently means the GCP Confidential Space JWT signature,
 issuer, validity window, audience, and non-debug state were checked against
 Google's issuer JWKS, in addition to checking the receipt-key commitment.
-AWS Nitro and Azure MAA entries are retained only after their evidence contains
-the correct key commitment, but are published as `verified=false` until their
-full in-package chain verifiers are implemented. Consumers must not silently
-treat `verified=false` as hardware-anchored trust.
+For Google Cloud, the commitment check requires the exact `rkv1` followed by
+the 64-character lowercase hex commitment in the token's top-level `eat_nonce`
+list; rows observed before the labelled entry existed stay listed for the
+record but do not satisfy this rule. AWS Nitro and Azure MAA entries
+are retained only after their evidence contains the correct key commitment, but
+are published as `verified=false` until their full in-package chain verifiers
+are implemented. Consumers must not silently treat `verified=false` as
+hardware-anchored trust.
 
 The scheduled internal collector resolves every configured gateway endpoint to
 its A records, connects to each IP with the gateway hostname as TLS SNI and

@@ -24,6 +24,13 @@ logger = logging.getLogger(__name__)
 
 RECEIPT_KEY_KIND = "receipt_key"
 RECEIPT_KEY_COMMITMENT_DOMAIN = b"inference-receipt-key-v1"
+# Prefix for the receipt-key commitment entry in a GCP Confidential Space
+# token's top-level eat_nonce list ("rkv1" followed by 64 lowercase hex chars).
+# The gateway encodes caller-chosen live-attestation challenges strictly as
+# lowercase hex, which only uses 0-9 and a-f and cannot contain r, k, or v.
+# Requiring this label ensures a caller challenge can never match a receipt-key
+# commitment.
+RECEIPT_KEY_GCP_NONCE_LABEL = "rkv1"
 GCP_ATTESTATION_KIND = "gcp-cs-jwt"
 AWS_ATTESTATION_KIND = "aws-nitro-cose"
 AZURE_ATTESTATION_KIND = "azure-maa-jwt"
@@ -47,9 +54,26 @@ def b64url_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
+def _padding_is_called_for(value: str) -> bool:
+    """Whether `value` ends in no more "=" than would bring the rest of it
+    up to a whole number of four-character groups.
+
+    Python releases differ on "=" characters that follow a whole number of
+    base64 groups: the strict decoder of older releases passes them over,
+    and newer ones refuse them. Judging them here keeps the answer the same
+    on every release. A text that is one character over a whole number of
+    groups before its "=" is not judged here: the decoder refuses it on
+    every release.
+    """
+    body = value.rstrip("=")
+    return len(value) - len(body) <= -len(body) % 4
+
+
 def b64url_decode(value: str) -> bytes:
     if not value or any(char.isspace() for char in value):
         raise ValueError("empty or whitespace-bearing base64url value")
+    if not _padding_is_called_for(value):
+        raise ValueError("invalid base64url value")
     padded = value + "=" * (-len(value) % 4)
     try:
         return base64.b64decode(padded, altchars=b"-_", validate=True)
@@ -183,7 +207,7 @@ def _parse_jwt(token: str) -> tuple[dict[str, Any], dict[str, Any], bytes, bytes
         header = json.loads(b64url_decode(header_segment))
         payload = json.loads(b64url_decode(payload_segment))
         signature = b64url_decode(signature_segment)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
         raise ValueError("attestation is not a valid compact JWT") from exc
     if not isinstance(header, dict) or not isinstance(payload, dict):
         raise ValueError("attestation JWT header and payload must be objects")
@@ -205,19 +229,18 @@ def _walk_named_values(node: Any, name: str, *, depth: int = 0) -> Iterator[Any]
 
 
 def _flatten_strings(value: Any) -> Iterator[str]:
-    if isinstance(value, str):
-        yield value
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            yield from _flatten_strings(item)
+    """Every string in ``value``, a string or lists nested to any depth, in order.
 
-
-def _gcp_committed_values(payload: dict[str, Any]) -> set[str]:
-    values: set[str] = set()
-    for claim_name in ("eat_nonce", "nonces"):
-        for claim in _walk_named_values(payload, claim_name):
-            values.update(value.strip().casefold() for value in _flatten_strings(claim))
-    return values
+    A loop, not recursion: the value comes from an attestation document, and
+    the JSON decoder accepts nesting far deeper than Python's call stack.
+    """
+    stack = [value]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, (list, tuple)):
+            stack.extend(reversed(current))
 
 
 def _decode_aws_payload(attestation: str) -> dict[Any, Any]:
@@ -245,7 +268,8 @@ def _decode_json_runtime_value(value: Any) -> Any:
         return None
     candidates: list[bytes] = []
     try:
-        candidates.append(base64.b64decode(value, validate=True))
+        if _padding_is_called_for(value):
+            candidates.append(base64.b64decode(value, validate=True))
     except (ValueError, TypeError):
         pass
     try:
@@ -255,7 +279,9 @@ def _decode_json_runtime_value(value: Any) -> Any:
     for candidate in candidates:
         try:
             decoded = json.loads(candidate)
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            # ValueError covers json.JSONDecodeError and the decoder's other
+            # refusals (an integer with thousands of digits, for one).
             continue
         if isinstance(decoded, dict):
             return decoded
@@ -274,6 +300,13 @@ def _azure_runtime(payload: dict[str, Any]) -> Any:
 def attestation_commits_to_jwk(att: str, att_kind: str, jwk: Mapping[str, Any]) -> bool:
     """Return whether the attestation's provider-defined key slot contains C.
 
+    For GCP Confidential Space tokens (``gcp-cs-jwt``), the token payload's
+    top-level ``eat_nonce`` claim must be a JSON list containing a string
+    element equal to ``RECEIPT_KEY_GCP_NONCE_LABEL + C.hex()`` (``"rkv1"``
+    followed by the 64 lowercase hex characters of C), matched exactly without
+    case folding, whitespace stripping, or nested-claim walking. Bare
+    ``C.hex()`` entries are not accepted.
+
     This checks the signed-document commitment shape, not its trust chain.
     Chain verification is deliberately a separate verdict so AWS/Azure keys
     may be published as ``verified=false`` without ever accepting an unbound
@@ -283,7 +316,11 @@ def attestation_commits_to_jwk(att: str, att_kind: str, jwk: Mapping[str, Any]) 
     commitment = receipt_key_commitment(jwk)
     if att_kind == GCP_ATTESTATION_KIND:
         _, payload, _, _ = _parse_jwt(att)
-        return commitment.hex() in _gcp_committed_values(payload)
+        nonces = payload.get("eat_nonce")
+        if not isinstance(nonces, list):
+            return False
+        expected = RECEIPT_KEY_GCP_NONCE_LABEL + commitment.hex()
+        return any(isinstance(entry, str) and entry == expected for entry in nonces)
     if att_kind == AWS_ATTESTATION_KIND:
         user_data = _decode_aws_payload(att).get("user_data")
         return (
