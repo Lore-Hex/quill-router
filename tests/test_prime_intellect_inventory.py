@@ -57,3 +57,32 @@ def test_complete_public_inventory_with_no_credentials() -> None:
     with httpx.Client(transport=httpx.MockTransport(serve)) as client:
         assert [m["native_id"] for m in discover(client)] == ["Example/Example-1", "second/model"]
     assert urls == [URL, URL + "?cursor=2"]
+
+
+@pytest.mark.parametrize(("key", "team"), [("test", None), (None, "team-test"), ("", ""), ("test", "team\nother")])
+def test_incomplete_team_scope_makes_no_request(key: str | None, team: str | None) -> None:
+    with httpx.Client(transport=httpx.MockTransport(lambda req: pytest.fail("unexpected request"))) as client:
+        with pytest.raises(ValueError, match="team mode"):
+            discover(client, api_key=key, team_id=team)
+
+
+def test_same_team_for_every_page() -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        assert req.headers["Authorization"] == "Bearer synthetic"
+        assert req.headers["X-Prime-Team-ID"] == "test-team"
+        if req.url.query:
+            return httpx.Response(200, json=feed(row("next/model")))
+        return httpx.Response(200, json={**feed(row()), "next_cursor": "2"})
+
+    with httpx.Client(transport=httpx.MockTransport(serve)) as client:
+        assert len(discover(client, api_key="synthetic", team_id="test-team")) == 2
+
+
+def test_team_scope_never_follows_cross_origin_redirect() -> None:
+    def serve(req: httpx.Request) -> httpx.Response:
+        assert str(req.url) == URL
+        return httpx.Response(307, headers={"Location": "https://other.invalid/models"})
+
+    with httpx.Client(transport=httpx.MockTransport(serve), follow_redirects=True) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            discover(client, api_key="synthetic", team_id="test-team")

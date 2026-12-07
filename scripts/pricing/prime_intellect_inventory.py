@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import json
+import os
 import re
 from decimal import Decimal, InvalidOperation
 from typing import Any
@@ -72,12 +74,25 @@ def parse_inventory(payload: Any) -> list[dict[str, Any]]:
     return sorted(inventory, key=lambda item: item["native_id"])
 
 
-def discover(client: httpx.Client) -> list[dict[str, Any]]:
-    response = catalog_get(client, URL, follow_redirects=False)
+def _team_headers(api_key: str, team_id: str) -> dict[str, str]:
+    if not re.fullmatch(r"[!-~]+", api_key) or not re.fullmatch(r"[A-Za-z0-9_-]+", team_id):
+        raise ValueError("team mode requires a Prime API key and a team ID")
+    return {"Authorization": f"Bearer {api_key}", "X-Prime-Team-ID": team_id}
+
+
+def discover(client: httpx.Client, *, api_key: str | None = None, team_id: str | None = None) -> list[dict[str, Any]]:
+    # Key-only requests use the personal wallet, even for a key created in the team dashboard.
+    headers = {} if api_key is None and team_id is None else _team_headers(api_key or "", team_id or "")
+    response = catalog_get(client, URL, follow_redirects=False, headers=headers)
     response.raise_for_status()
     return parse_inventory(response.json())
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--team", action="store_true", help="read the authenticated team catalog")
+    args = parser.parse_args()
     with httpx.Client(trust_env=False, timeout=20.0) as client:
-        print(json.dumps(discover(client), indent=2))
+        inventory = discover(client, api_key=os.getenv("PRIME_INTELLECT_API_KEY", ""),
+                             team_id=os.getenv("PRIME_TEAM_ID", "")) if args.team else discover(client)
+        print(json.dumps(inventory, indent=2))

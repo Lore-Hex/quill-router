@@ -8,6 +8,13 @@ class for each upstream model. To inspect the public inventory without a key:
 uv run python -m scripts.pricing.prime_intellect_inventory
 ```
 
+For team-specific inventory, set `PRIME_INTELLECT_API_KEY` and `PRIME_TEAM_ID`
+in the operator environment and add `--team`. Prime requires the server-side
+`X-Prime-Team-ID` header for **every** team inference request; a bearer key on
+its own selects the owner's personal wallet. A team balance does not fund that
+personal wallet. Never accept the billing team from an end user or silently
+fall back to personal billing. See [Prime's billing troubleshooting guide](https://docs.primeintellect.ai/inference/troubleshooting#insufficient-funds).
+
 This reader does not publish models, make inference calls, grant key scopes,
 or write prices. Price fields are upstream USD per **million** tokens, not TR
 retail rates. An explicit zero output tariff is not a missing price. Missing
