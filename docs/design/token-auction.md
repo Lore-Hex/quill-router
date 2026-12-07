@@ -3,9 +3,10 @@
 Status: design, plus the first pieces of code.
 `src/trusted_router/token_auction/` holds the rules as pure functions (the
 auction, an order's life, prices and charges), the schema of the exchange
-database, and the order book that writes to it. Nothing calls them yet: no
-route, no service, no table in any deployed database. The sections marked
-"planned" describe what is not built.
+database, the order book that writes to it, the read views, the worker that
+applies the book's ledger instructions, and the service that runs the minute
+tick. Nothing calls them yet: no route refers to the package and no job
+runs it. The sections marked "planned" describe what is not built.
 
 The product is called Pool. The code and the tables keep a neutral name
 (`token_auction`, `auction_*`), and this document says "the auction" for
@@ -95,7 +96,9 @@ claimed the work, and comes back when the grant settles or lapses. A provider
 pauses and resumes its own offer; the exchange can suspend one. A provider
 has one offer per model in a grade, and an offer's provider and model never
 change. Withdrawing ends an offer: its row stays for the grants that name it,
-and the model can be offered again as a new offer.
+and the model can be offered again as a new offer. An offer belongs to the
+account of the provider user who posts it, and that account is paid for the
+work the offer runs (see Money).
 
 **Overload switches an offer off.** When a provider answers the auction's
 requests with overload errors (HTTP 529, or another status it uses for the
@@ -104,8 +107,7 @@ the provider. The work goes back to the book at no cost while its order is
 still working; if the order was canceled or expired meanwhile, the work
 closes instead, as handed-back work always does (see An order's life). The
 offer stays off until the provider turns it on again, after fixing what was
-wrong; the exchange does not try it again on a timer (planned, with the
-service).
+wrong; the exchange does not try it again on a timer (planned).
 
 Bids and offers pegged to the index resolve through the same function, so
 equal percentages meet unless the bid's ceiling binds. An offer whose price
@@ -311,7 +313,7 @@ takes no cancel and no deadline.
 - Cancel is free and immediate for open work. Work already granted is not
   reopened: what is delivered is charged and what comes back is closed. The
   cancel is meant to withdraw the grants no gateway has claimed yet, so
-  that only requests already running finish (planned, with the service).
+  that only requests already running finish (planned).
 - At the deadline, open work leaves the auction. By default it then runs at
   the spot price, the router's ordinary price for the grade; the buyer can
   choose at entry to cancel it instead. Either way the order expires here,
@@ -319,7 +321,7 @@ takes no cancel and no deadline.
   keep the work in confidential compute, which the ordinary lane does not
   promise today, and it needs a funding check of its own (see Open
   problems). An order whose work is all granted has nothing to drop:
-  the model lets it expire, and the planned sweep leaves it alone, because
+  the model lets it expire, and a round's expiry leaves it alone, because
   if any of that work comes back the order is open again and the next round
   expires it before anything can match.
 - After cancel or expiry nothing reopens.
@@ -396,12 +398,63 @@ where a rule below says so.
 The exchange asks the ledger for three things: one hold per order, one
 charge per grant that cost anything, and one release per order. It writes
 them as rows in `auction_ledger_outbox`, each with an idempotency key, and a
-worker (not built yet) applies them. A grant whose charge rounds to zero gets
+worker (`ledger.py`) applies them. A grant whose charge rounds to zero gets
 no charge row. Requests in an auction order do not go through per-request
 authorize and settle. A grant usually covers many requests, but a round can
 split an order into grants as small as one request, so the charges are
-bounded by the order's requests and not by a constant. The ledger cannot
-apply these rows as it stands; what it needs is under Open problems.
+bounded by the order's requests and not by a constant.
+
+Every row moves money through an account's own balance, with calls the
+ledger already has, and no reservation:
+
+- **The hold is a debit.** When the order is placed, the whole hold is
+  taken out of the buyer's balance with the ledger's guarded debit, the
+  call that takes the identity-check fee. It refuses to overdraw, it is
+  applied once for its event id, and it leaves a movement of kind
+  `auction_hold`. A debit the ledger refuses is a refused hold.
+- **A charge pays the provider.** The buyer's money left with the hold, so
+  nothing moves on the buyer's side. The provider's share, which is the
+  charge less the exchange's fee, is credited once to the balance of the
+  account that owns the offer, which is the account of the provider user
+  who posted it: the same kind of balance a buyer pays from.
+  The fee stays with the exchange and is credited to nobody. The split was
+  written on the charge row when the grant settled, so a later change of
+  the fee does not touch work already done.
+- **The release is a credit.** When the order is final, what is left of
+  the hold goes back to the buyer once, the way the ledger already returns
+  an escrowed transfer. Nothing is returned for a refused hold or for a
+  release of zero.
+
+So the ledger writes the buyer's balance twice per order however many
+grants the order has, and the provider's once per grant; nothing has to
+outlive a request's reservation. What this choice costs:
+
+- The buyer's balance shows the hold as gone, not as reserved, until the
+  order ends. The order screen has to show held money from the exchange's
+  own rows.
+- The hold does not pass through an API key, so a key's spending limits do
+  not see it. Until they do, an order from a key with a limit is refused.
+- Auction spending is not booked as usage on the buyer's balance, and a
+  provider's proceeds arrive as an ordinary credit. Activity, statements
+  and the provider's earnings screen come from the requests' own records
+  and from the charge rows; in the ledger these movements are told apart
+  only by their event ids, which all begin `auction:`.
+- A returned hold or a provider's proceeds are incoming money to the
+  ledger, so like any credit they first repay a negative balance or a
+  reversed payment.
+- The ledger does not remember a debit it refused: the same hold could be
+  refused once and accepted on a retry after a top-up. So a refused hold is
+  never retried, and only one worker at a time acts on an order's rows (an
+  advisory lock per order, taken without waiting). A hold that lands after
+  its order was already rejected is returned at once, under its own event
+  id.
+- A provider's proceeds can be spent as soon as they land. Before a
+  balance can be paid out, proceeds from work that was bought with money
+  later reversed need a rule: a waiting period, or a claw-back.
+- One order's rows are applied in the order written. A charge that cannot
+  be paid (the provider's account cannot be credited) therefore keeps that
+  order's release waiting until it can; it is logged as an error with what
+  an operator needs to act on it.
 
 The outbox table bounds what the exchange can ask the ledger for. It allows
 one hold and one release per order and at most one charge per grant,
@@ -428,7 +481,7 @@ by removing its charge or requeueing it under another key.
   key, so a replay charges nothing twice. Losing the exchange database does
   lose the open orders and any instruction the ledger had not applied yet. A
   charge still waiting is never collected, and a release still waiting leaves
-  its hold in place. So the service (not built yet) needs durable commits
+  its hold in place. So a deployed exchange needs durable commits
   with a standby and point-in-time recovery, an outbox drained continuously
   so that window stays seconds wide, and holds that name their order so that
   they can be found and released from the ledger's side.
@@ -578,7 +631,7 @@ whether more are waiting.
 ## How it runs (planned)
 
 ```
-buyer ─batch + auction block─▶ gateway enclave ──order──▶ exchange ──hold──▶ ledger
+buyer ─batch + pool block────▶ gateway enclave ──order──▶ exchange ──hold──▶ ledger
                                      ▲                       │ every 60 s: clear
                                      │                       ▼
 provider enclave ◀──requests── batch worker ◀──claim── grants
@@ -588,7 +641,7 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 ```
 
 - **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and
-  an `auction` block (`max_price`, `finish_within`, `on_deadline`). The
+  a `pool` block (`max_price`, `finish_within`, `on_deadline`). The
   gateway stores the batch as it does today and registers the order.
   `finish_within` runs from one minute (the next round) to 31 days; the
   screens offer 1, 5 and 15 minutes, 1, 2, 4, 8, 24 and 48 hours, 7 days and
@@ -631,7 +684,7 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 - **Bounds:** a bid pegged to the index may be up to a hundred times it
   (`MAX_PERCENT_BPS`). A bid with a fixed price is bounded only by the
   ceiling on any price (`MAX_PRICE`), whatever the index is, so checking a
-  fixed price against the index at entry is left to the service (planned).
+  fixed price against the index at entry is left to order entry (planned).
   Each grade can be halted; a buyer can cancel everything at once; a
   provider can pause.
 - **Not allowed:** trading with yourself or an affiliate, bids or offers
@@ -681,23 +734,35 @@ gateway repository's design.
   enums and an offer's free capacity. `pricing.py`: weighted tokens, pegs,
   charges, holds, the fee split. `schema.sql`: the exchange database.
   `book.py`: the order book, the transactions that write to it.
+  `views.py`: what the screens and the public tape read. `ledger.py`: the
+  worker that applies the ledger instructions. `service.py`: the
+  connection pools, the index level a round clears against, and the
+  minute tick (a round per grade, the sweep of lapsed grants, a pass of
+  the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
+  entry points, which apply the schema and run one tick.
 - Tests: worked examples, property tests against independent definitions,
   exact-fraction checks for every money function, and schema tests against a
   real PostgreSQL (they run where `TR_CONFORMANCE_POSTGRES_DSN` is set, as CI
   sets it). The order book's tests run against the same PostgreSQL: each
   method's refusals, races between two connections, and seeded random
   sequences of operations whose every result is compared with what the pure
-  rules predict.
-- Nothing calls any of it yet. No route, job or setting refers to the
-  package.
+  rules predict. The views, the ledger worker and the service are tested
+  against it too.
+- Nothing calls any of it yet. No route refers to the package and neither
+  entry point is deployed as a job. The settings are off by default
+  (`TR_AUCTION_ENABLED` is false and no database is named), and with them
+  off the tick logs that it is disabled and exits. The fleet monitor knows
+  the tick's heartbeat name and shows no row for it until a first
+  heartbeat is recorded.
 
 ## Steps
 
 1. The rules and the schema (done).
 2. The book on PostgreSQL: place, cancel, run a round, claim, report, expire,
-   each one transaction, tested against the pure model (done). The worker
-   that applies the ledger instructions is next.
-3. The service and the internal routes; the `auction` block on batches and
+   each one transaction, tested against the pure model (done). The read
+   views, the worker that applies the ledger instructions, and the service
+   that runs the minute tick (done).
+3. The internal routes; the `pool` block on batches and
    on single requests; the run at the spot price at a missed deadline; the
    grant claim in the gateway worker (quill-cloud-proxy); the pause on
    overload errors and the email that goes with it.
@@ -707,49 +772,21 @@ gateway repository's design.
 
 ## Open problems
 
-Review turned these up. None is settled. Each belongs to the step that
-builds the part it concerns, except the first, which decides how much of
-the ledger has to change and so comes before the worker that applies them.
+Review turned these up. Each belongs to the step that builds the part it
+concerns.
 
-- **How the rows reach the ledger.** The ledger's reservation was made for
-  a request. It is taken for a workspace and an API key and it settles
-  once, for one amount. On the typed request path of the Spanner store it
-  also expires: a sweep returns a reservation that was not settled in
-  time, except one whose settlement instruction is still pending or dead.
-  The other stores have no expiry of their own. An auction order holds
-  money until it is final, which is its deadline plus however long its
-  last granted work takes to finish or be handed back, so up to 31 days
-  and a little more, and it is charged once per grant. Two ways to close
-  the gap:
-  - *Settle once.* The hold is one reservation that lives as long as the
-    order. The exchange adds up the grants' charges itself (it already
-    keeps the order's charged total), and the release settles the
-    reservation for that total, which returns the rest. The ledger then
-    writes the buyer's balance twice per order however many grants there
-    are, which matters because live requests write the same row. The
-    charge rows become the record that total is checked against and what
-    providers are paid from. The buyer sees the whole hold as reserved
-    until the order ends, and the reservation needs a life longer than a
-    request's and a sweep that leaves it alone.
-  - *Capture as you go.* Each charge row takes its part of the hold when
-    its grant settles. The buyer's balance follows the work, and a lost
-    exchange database leaves less uncollected. But the ledger needs a
-    reservation that can be drawn down in parts, and every grant writes
-    the buyer's balance.
-
-  Either way the provider's side is new. The ledger pays earnings today
-  for an app's markup and for a custom model, each under its own kind. A
-  provider's share of auction work needs a kind of its own, and it can be
-  paid as one sum per provider per pass of the worker, not one write per
-  grant. And a reservation today names an API key: an auction order needs
-  a rule for which key that is, or a hold that belongs to the workspace
-  alone.
-
-  An order of a week or a month adds a question of its own: whether its
-  whole ceiling stays held the whole time. The alternative is a hold taken
-  for a shorter window and renewed, with the order ended when a renewal is
-  refused, which is one reason such orders are kept only as long as they
-  can be.
+- **What the ledger still lacks.** Holds, releases and a provider's
+  proceeds all move through account balances (Money), which needed
+  nothing new. Still missing: paying a balance out, which is planned
+  through the payout rail the earnings screen already uses; a kind of its
+  own for auction movements, so that reports need not read event ids; a
+  hold that counts against the key that placed the order; one credit per
+  provider per pass in place of one per grant, if a busy provider's
+  balance row becomes contended; and, for an order of a week or a month,
+  whether its whole ceiling stays debited the whole time or a hold is
+  taken for a shorter window and renewed, with the order ended when a
+  renewal is refused, which is one reason such orders are kept only as
+  long as they can be.
 - **Refused holds, retries and races.** An outbox row is marked once, with
   `applied_at`, when the ledger has given its final answer, and a hold row
   records in `refused` whether that answer was no. A hold the ledger
@@ -856,6 +893,22 @@ Decided by the operator (2026-12-05):
 - **Sealed batches:** the key is held by enclaves, and every kind of batch
   is to be sealed.
 
+Decided by the operator (2026-12-06):
+
+- **The fee is 5.5%** of each charge. It comes out of the provider's
+  share: the buyer pays the round's price and nothing on top.
+- **Money moves through the account's own balance.** A buyer's hold comes
+  out of it and what is left goes back to it; a provider's proceeds are
+  credited to it. Paying a balance out comes later, through the payout
+  rail.
+- **The exchange has its own PostgreSQL**, with a standby.
+
+Decided by the operator (2026-12-07):
+
+- **The request block is named `pool`.** The package, the tables and this
+  file keep their working names (`token_auction`, `auction_*`).
+- **Who is paid:** the account of the provider user who posts the offer.
+
 Still open:
 
 - **Rate-card shape.** Cached 1, input 10, output 40 is a common list-price
@@ -875,9 +928,6 @@ Still open:
   exact half rounds up, in the provider's favor. A buyer who splits work
   into tiny orders can shave up to half a microdollar per grant. Rounding up
   would close that and would cost every buyer up to a microdollar per grant.
-- **Fee.** The split takes any rate; none is chosen.
-- **How the ledger is charged.** Settle each order once at the end, or
-  capture each grant as it lands (Open problems, first item).
 - **A cap at the ordinary price.** A bid at or below the index does not
   bound a job's cost by the ordinary call's (How it runs, For agents).
   Charging the lesser of the round's price and the ordinary price for the
