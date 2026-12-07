@@ -1,0 +1,419 @@
+"""Unit tests for ``trusted_router.pool_portal`` helpers, parsers, and formatters."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import subprocess
+import sys
+from datetime import UTC, datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+
+from trusted_router.config import Settings
+from trusted_router.pool_portal import (
+    OfferChoice,
+    PoolInputError,
+    can_be_offered,
+    format_dollar_rate,
+    format_fee_percent,
+    format_fixed_price_input,
+    format_iso_utc,
+    format_percent_bps,
+    format_percent_bps_input,
+    format_price_rates,
+    format_utc_datetime,
+    grade_title,
+    offer_choices,
+    parse_capacity,
+    parse_cursor,
+    parse_limit_percent_bps,
+    parse_limit_price,
+    parse_offer_limit,
+    pool_offers_csrf_token,
+    qualifying_models_by_grade,
+    workspace_allowed,
+)
+from trusted_router.storage import InMemoryStore
+from trusted_router.storage_models import AuthSession
+from trusted_router.token_auction import lifecycle, offerable, pricing
+from trusted_router.token_auction.offerable import OfferablePair
+from trusted_router.token_auction.service import AuctionUnavailable, build_auction_service
+
+
+def test_pool_portal_import_does_not_touch_database_or_psycopg() -> None:
+    code = (
+        "import sys, trusted_router.pool_portal; "
+        "forbidden = ('psycopg', 'psycopg_pool', 'trusted_router.token_auction.service'); "
+        "loaded = [m for m in forbidden if m in sys.modules]; "
+        "assert not loaded, f'unexpectedly imported: {loaded}'"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("85", 8_500),
+        ("85%", 8_500),
+        (" 85.5 % ", 8_550),
+        ("85.25", 8_525),
+        ("0.01", 1),
+        ("0.01%", 1),
+        ("100", 10_000),
+        ("10000", pricing.MAX_PERCENT_BPS),
+        ("10000.00", pricing.MAX_PERCENT_BPS),
+    ],
+)
+def test_parse_limit_percent_bps_valid(raw: str, expected: int) -> None:
+    assert parse_limit_percent_bps(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "%",
+        "0",
+        "0.00",
+        "-5",
+        "+5",
+        "85.125",
+        "10000.01",
+        "1e2",
+        "1E2",
+        "NaN",
+        "inf",
+        "Infinity",
+        "85%%",
+        "%85",
+        ".5",
+        "85.",
+        "1,000",
+        "1_000",
+        "٨٥",
+        "abc",
+    ],
+)
+def test_parse_limit_percent_bps_invalid(raw: str) -> None:
+    with pytest.raises(PoolInputError):
+        parse_limit_percent_bps(raw)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0.10", 10_000_000),
+        ("$0.10", 10_000_000),
+        (" $ 0.35945945 ", 35_945_945),
+        ("0.00000001", 1),
+        ("1", 100_000_000),
+        ("12.5", 1_250_000_000),
+        ("10000", pricing.MAX_PRICE),
+        ("10000.00000000", pricing.MAX_PRICE),
+    ],
+)
+def test_parse_limit_price_valid(raw: str, expected: int) -> None:
+    assert parse_limit_price(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "$",
+        "0",
+        "0.00",
+        "-0.10",
+        "+0.10",
+        "0.000000001",
+        "10000.00000001",
+        "1e-2",
+        "NaN",
+        "inf",
+        "$$1.00",
+        "1.00$",
+        ".5",
+        "5.",
+        "1,000",
+        "١.٠",
+        "free",
+    ],
+)
+def test_parse_limit_price_invalid(raw: str) -> None:
+    with pytest.raises(PoolInputError):
+        parse_limit_price(raw)
+
+
+def test_parse_offer_limit_reads_only_selected_field() -> None:
+    assert parse_offer_limit("percent", "85.5%", "not-a-price") == (None, 8_550)
+    assert parse_offer_limit("price", "not-a-percent", "$0.35945945") == (35_945_945, None)
+    with pytest.raises(PoolInputError):
+        parse_offer_limit("other", "85", "0.10")
+    with pytest.raises(PoolInputError):
+        parse_offer_limit("", "85", "0.10")
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("0", 0),
+        (" 0 ", 0),
+        ("1", 1),
+        ("64", 64),
+        (str(lifecycle.MAX_OFFER_CONCURRENCY), lifecycle.MAX_OFFER_CONCURRENCY),
+    ],
+)
+def test_parse_capacity_valid(raw: str, expected: int) -> None:
+    assert parse_capacity(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "",
+        "   ",
+        "-1",
+        "+1",
+        "1.0",
+        "1e2",
+        str(lifecycle.MAX_OFFER_CONCURRENCY + 1),
+        "1_000",
+        "1,000",
+        "١٠",
+        "ten",
+    ],
+)
+def test_parse_capacity_invalid(raw: str) -> None:
+    with pytest.raises(PoolInputError):
+        parse_capacity(raw)
+
+
+def test_parse_cursor_handles_empty_valid_and_invalid() -> None:
+    assert parse_cursor(None, None) is None
+    assert parse_cursor("", "") is None
+
+    ts = datetime(2026, 12, 6, 15, 30, 12, 345678, tzinfo=UTC)
+    assert parse_cursor(format_iso_utc(ts), "grant-42") == (ts, "grant-42")
+
+    # Non-UTC offset is normalized to UTC while preserving microseconds.
+    minus_five = timezone(timedelta(hours=-5))
+    local_ts = ts.astimezone(minus_five)
+    assert parse_cursor(local_ts.isoformat(), "grant-42") == (ts, "grant-42")
+
+    # Half cursors, naive timestamps, date-only strings, and invalid ids are refused.
+    for bad_at, bad_id in [
+        ("2026-12-06T15:30:00Z", None),
+        ("2026-12-06T15:30:00Z", ""),
+        (None, "grant-42"),
+        ("", "grant-42"),
+        ("2026-12-06T15:30:00", "grant-42"),
+        ("2026-12-06", "grant-42"),
+        ("not-a-timestamp", "grant-42"),
+        ("2026-12-06T15:30:00Z", "bad\x00id"),
+        ("2026-12-06T15:30:00Z", "a" * 256),
+    ]:
+        with pytest.raises(PoolInputError):
+            parse_cursor(bad_at, bad_id)
+
+
+def test_price_rate_and_percent_formatting() -> None:
+    # Contract examples: p = 35,945,945 -> '$0.3595' and '$1.438'; $0.10 -> '$0.10'; $12.5 -> '$12.50'.
+    assert format_price_rates(35_945_945) == ("$0.3595", "$1.438")
+    assert format_price_rates(10_000_000) == ("$0.10", "$0.40")
+    assert format_price_rates(1_250_000_000) == ("$12.50", "$50.00")
+
+    # Extremes never produce scientific notation.
+    assert format_price_rates(1) == ("$0.00000001", "$0.00000004")
+    assert format_price_rates(pricing.MAX_PRICE) == ("$10000.00", "$40000.00")
+
+    # Rounding carry and sub-cent values.
+    assert format_dollar_rate(Decimal("0")) == "$0.00"
+    assert format_dollar_rate(Decimal("0.99999")) == "$1.00"
+    assert format_dollar_rate(Decimal("0.0099999")) == "$0.01"
+    assert format_dollar_rate(Decimal("0.00123456")) == "$0.001235"
+    assert format_dollar_rate(Decimal("123.45")) == "$123.45"
+
+    assert format_percent_bps(8_500) == "85%"
+    assert format_percent_bps(8_550) == "85.5%"
+    assert format_percent_bps(8_525) == "85.25%"
+    assert format_percent_bps(1) == "0.01%"
+    assert format_fee_percent(550) == "5.5%"
+    assert format_fee_percent(0) == "0%"
+
+    # Input round-trips without scientific notation.
+    for price in (1, 10_000_000, 35_945_945, 100_000_000, pricing.MAX_PRICE):
+        rendered = format_fixed_price_input(price)
+        assert "e" not in rendered.lower()
+        assert parse_limit_price(rendered) == price
+    for bps in (1, 550, 8_500, 8_525, pricing.MAX_PERCENT_BPS):
+        assert parse_limit_percent_bps(format_percent_bps_input(bps)) == bps
+
+    assert grade_title("advanced") == "Advanced"
+    assert grade_title("professional") == "Professional"
+    assert grade_title("efficient") == "Efficient"
+    assert grade_title("custom") == "Custom"
+
+    ts = datetime(2026, 12, 6, 9, 5, 0, tzinfo=UTC)
+    assert format_utc_datetime(ts) == "2026-12-06 09:05 UTC"
+
+
+def test_offer_choices_and_qualifying_models_honor_configured_grades(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    synthetic = (
+        OfferablePair("advanced", "chutes", "moonshotai/kimi-k3"),
+        OfferablePair("professional", "tinfoil", "deepseek/deepseek-v4.1-flash-1017"),
+        OfferablePair("professional", "chutes", "z-ai/glm-5.2"),
+        OfferablePair("efficient", "chutes", "deepseek/deepseek-v4-flash-0731"),
+    )
+    monkeypatch.setattr(offerable, "offerable_pairs", lambda: synthetic)
+
+    chutes_reversed = offer_choices("chutes", ("efficient", "advanced"))
+    assert [(c.grade, c.model) for c in chutes_reversed] == [
+        ("efficient", "deepseek/deepseek-v4-flash-0731"),
+        ("advanced", "moonshotai/kimi-k3"),
+    ]
+    assert chutes_reversed[0].value == "efficient|deepseek/deepseek-v4-flash-0731"
+    assert isinstance(chutes_reversed[0], OfferChoice)
+
+    assert offer_choices("neurometric", ("advanced", "professional", "efficient")) == ()
+
+    by_grade = qualifying_models_by_grade(("professional", "advanced"))
+    assert by_grade == (
+        ("professional", "Professional", ("deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.2")),
+        ("advanced", "Advanced", ("moonshotai/kimi-k3",)),
+    )
+
+
+def test_csrf_token_is_bound_to_session_user_and_provider() -> None:
+    session_a = AuthSession(
+        hash="sess-hash-a",
+        salt="salt-a",
+        secret_hash="secret-key-a",  # noqa: S106 - test fixture key
+        lookup_hash="lookup-a",
+        user_id="user-1",
+        workspace_id="ws-1",
+        provider="email",
+        label="a@example.com",
+    )
+    session_b = AuthSession(
+        hash="sess-hash-b",
+        salt="salt-b",
+        secret_hash="secret-key-b",  # noqa: S106 - test fixture key
+        lookup_hash="lookup-b",
+        user_id="user-1",
+        workspace_id="ws-1",
+        provider="email",
+        label="a@example.com",
+    )
+    expected = hmac.new(
+        b"secret-key-a",
+        b"pool-offers:sess-hash-a:user-1:chutes",
+        hashlib.sha256,
+    ).hexdigest()
+    tok = pool_offers_csrf_token(session_a, "user-1", "chutes")
+    assert tok == expected
+    assert tok != pool_offers_csrf_token(session_a, "user-1", "tinfoil")
+    assert tok != pool_offers_csrf_token(session_a, "user-2", "chutes")
+    assert tok != pool_offers_csrf_token(session_b, "user-1", "chutes")
+
+
+def test_workspace_allowed_standin() -> None:
+    assert workspace_allowed(SimpleNamespace(), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces=None), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces=""), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces="   "), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces=" , , "), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces="ws-1"), "ws-1") is True
+    assert workspace_allowed(SimpleNamespace(auction_allowed_workspaces="ws-1"), "ws-2") is False
+    assert (
+        workspace_allowed(SimpleNamespace(auction_allowed_workspaces=" , ws-1 , , ws-2, "), "ws-1")
+        is True
+    )
+    assert (
+        workspace_allowed(SimpleNamespace(auction_allowed_workspaces=" , ws-1 , , ws-2, "), "ws-2")
+        is True
+    )
+    assert (
+        workspace_allowed(SimpleNamespace(auction_allowed_workspaces=" , ws-1 , , ws-2, "), "ws-3")
+        is False
+    )
+
+
+def test_can_be_offered_requires_configured_grade_and_offerable_pair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        offerable,
+        "offerable_pairs",
+        lambda: (
+            OfferablePair("advanced", "chutes", "moonshotai/kimi-k3"),
+            OfferablePair("efficient", "chutes", "deepseek/deepseek-v4-flash-0731"),
+        ),
+    )
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_grades="advanced,professional",
+    )
+    assert can_be_offered(cfg, "advanced", "chutes", "moonshotai/kimi-k3") is True
+    assert can_be_offered(cfg, "efficient", "chutes", "deepseek/deepseek-v4-flash-0731") is False
+    assert can_be_offered(cfg, "professional", "chutes", "z-ai/glm-5.2") is False
+
+
+def test_numeric_parsers_enforce_64_char_limit_before_stripping() -> None:
+    # 64 characters (including leading whitespace) is accepted when otherwise valid.
+    percent_64 = (" " * 62) + "85"
+    price_64 = (" " * 60) + "0.36"
+    capacity_64 = (" " * 62) + "10"
+    assert len(percent_64) == 64
+    assert len(price_64) == 64
+    assert len(capacity_64) == 64
+    assert parse_limit_percent_bps(percent_64) == 8_500
+    assert parse_limit_price(price_64) == 36_000_000
+    assert parse_capacity(capacity_64) == 10
+
+    # 65 characters is refused immediately, even if stripping would leave valid text.
+    percent_65 = (" " * 63) + "85"
+    price_65 = (" " * 61) + "0.36"
+    capacity_65 = (" " * 63) + "10"
+    assert len(percent_65) == 65
+    assert len(price_65) == 65
+    assert len(capacity_65) == 65
+    with pytest.raises(PoolInputError):
+        parse_limit_percent_bps(percent_65)
+    with pytest.raises(PoolInputError):
+        parse_limit_price(price_65)
+    with pytest.raises(PoolInputError):
+        parse_capacity(capacity_65)
+
+
+def test_auction_service_book_pool_property_rejects_closed_or_missing_pool() -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://auction:pw@127.0.0.1:1/auction",
+    )
+    service = build_auction_service(cfg, store=InMemoryStore())
+    try:
+        # Without opening a real socket, simulate missing book pool -> AuctionUnavailable.
+        service._book_pool = None
+        with pytest.raises(AuctionUnavailable):
+            _ = service.book_pool
+    finally:
+        service.close()
+
+    with pytest.raises(AuctionUnavailable):
+        _ = service.book_pool

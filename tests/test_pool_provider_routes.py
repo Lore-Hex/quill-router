@@ -1,0 +1,1619 @@
+"""Route tests for the Pool provider portal (``routes/provider_pool.py``)."""
+
+from __future__ import annotations
+
+import csv
+import inspect
+import io
+import logging
+from datetime import UTC, date, datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
+
+import psycopg
+import psycopg_pool
+import pytest
+from bs4 import BeautifulSoup
+from fastapi.testclient import TestClient
+
+from tests.pool_fakes import FakeExchange, make_seller_day, make_seller_fill
+from trusted_router import pool_portal
+from trusted_router.config import Settings
+from trusted_router.main import create_app
+from trusted_router.routes import provider_pool
+from trusted_router.storage import STORE
+from trusted_router.storage_models import AuthSession, User, Workspace
+from trusted_router.token_auction import offerable
+from trusted_router.token_auction.book import RuleError
+from trusted_router.token_auction.lifecycle import (
+    OFFER_PAUSED_FOR_ERRORS,
+    GrantStatus,
+    OfferStatus,
+)
+from trusted_router.token_auction.service import AuctionUnavailable
+from trusted_router.token_auction.views import ViewTimeout
+
+_ORIGIN = {"Origin": "http://testserver"}
+
+
+def _make_client(
+    *,
+    auction_enabled: bool = True,
+    service_surface: str = "combined",
+    rate_limit_enabled: bool = False,
+    **settings_overrides: object,
+) -> TestClient:
+    extra: dict[str, object] = {}
+    if auction_enabled and "auction_database_url" not in settings_overrides:
+        extra["auction_database_url"] = "postgresql://auction:pw@127.0.0.1:1/auction"
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        service_surface=service_surface,
+        auction_enabled=auction_enabled,
+        rate_limit_enabled=rate_limit_enabled,
+        **extra,
+        **settings_overrides,
+    )
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+    return TestClient(app, raise_server_exceptions=False)
+
+
+def _login(
+    client: TestClient,
+    email: str = "ops@chutes.example",
+    *,
+    state: str = "active",
+) -> tuple[User, AuthSession, Workspace]:
+    user = STORE.ensure_user(email, email=email, trial_credit_microdollars=0)
+    raw, session = STORE.create_auth_session(
+        user_id=user.id,
+        provider="email",
+        label=email,
+        ttl_seconds=3600,
+        state=state,
+    )
+    client.cookies.set("tr_session", raw)
+    workspaces = STORE.list_workspaces_for_user(user.id)
+    assert workspaces
+    return user, session, workspaces[0]
+
+
+def _csrf(session: AuthSession, user: User, provider: str) -> str:
+    return pool_portal.pool_offers_csrf_token(session, user.id, provider)
+
+
+def _install_fake_exchange(monkeypatch: pytest.MonkeyPatch, fake: FakeExchange) -> None:
+    monkeypatch.setattr(pool_portal, "pool_exchange", lambda _settings: fake.as_exchange())
+
+
+# --- C1: Feature switch, surfaces, OpenAPI exclusion, sync handlers ----------
+
+
+def test_c1_routes_hidden_when_auction_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client(auction_enabled=False)
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    for path in (
+        "/provider/chutes/offers",
+        "/provider/chutes/pool",
+        "/provider/chutes/pool.csv",
+    ):
+        assert client.get(path, follow_redirects=False).status_code == 404
+
+    for path in (
+        "/provider/chutes/offers",
+        "/provider/chutes/offers/o1/turn-on",
+        "/provider/chutes/offers/o1/pause",
+        "/provider/chutes/offers/o1/withdraw",
+        "/provider/chutes/offers/o1/limit",
+        "/provider/chutes/offers/o1/capacity",
+    ):
+        resp = client.post(
+            path,
+            data={"csrf_token": tok, "workspace_id": ws.id},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp.status_code == 404
+
+
+@pytest.mark.parametrize("surface", ["public", "actions", "internal", "observer"])
+def test_c1_routes_not_mounted_on_non_control_surfaces(surface: str) -> None:
+    client = _make_client(auction_enabled=True, service_surface=surface)
+    assert client.get("/provider/chutes/offers", follow_redirects=False).status_code == 404
+    assert client.get("/provider/chutes/pool", follow_redirects=False).status_code == 404
+    assert client.get("/provider/chutes/pool.csv", follow_redirects=False).status_code == 404
+
+
+@pytest.mark.parametrize("surface", ["combined", "control"])
+def test_c1_routes_mounted_on_control_and_combined_excluded_from_schema_and_sync(
+    surface: str,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        environment="test",
+        service_surface=surface,
+        auction_enabled=True,
+        auction_database_url="postgresql://auction:pw@127.0.0.1:1/auction",
+    )
+    app = create_app(settings, configure_store_arg=False, init_observability=False)
+
+    pool_routes = [
+        route
+        for route in app.routes
+        if getattr(route, "path", "").startswith("/provider/{provider}/")
+    ]
+    paths = {(m, r.path) for r in pool_routes for m in getattr(r, "methods", set())}
+    assert paths == {
+        ("GET", "/provider/{provider}/offers"),
+        ("POST", "/provider/{provider}/offers"),
+        ("POST", "/provider/{provider}/offers/{offer_id}/turn-on"),
+        ("POST", "/provider/{provider}/offers/{offer_id}/pause"),
+        ("POST", "/provider/{provider}/offers/{offer_id}/withdraw"),
+        ("POST", "/provider/{provider}/offers/{offer_id}/limit"),
+        ("POST", "/provider/{provider}/offers/{offer_id}/capacity"),
+        ("GET", "/provider/{provider}/pool"),
+        ("GET", "/provider/{provider}/pool.csv"),
+    }
+    for route in pool_routes:
+        assert getattr(route, "include_in_schema", True) is False
+        assert not inspect.iscoroutinefunction(route.endpoint)
+
+    assert not inspect.iscoroutinefunction(provider_pool.require_provider_pool_context)
+    assert not inspect.iscoroutinefunction(provider_pool.require_provider_pool_post_context)
+    openapi_paths = set(app.openapi().get("paths", {}).keys())
+    assert not any(p.startswith("/provider/") for p in openapi_paths)
+
+
+# --- C2: Auth, rate limit, exact provider grant, viewer == admin -------------
+
+
+def test_c2_unauthenticated_and_non_active_sessions_redirect_to_signin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+
+    # No cookie.
+    for path in ("/provider/chutes/offers", "/provider/chutes/pool", "/provider/chutes/pool.csv"):
+        resp = client.get(path, follow_redirects=False)
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/?reason=signin&next=/provider"
+
+    # Unknown cookie.
+    client.cookies.set("tr_session", "trsess-v1-does-not-exist")
+    resp = client.get("/provider/chutes/offers", follow_redirects=False)
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/?reason=signin&next=/provider"
+
+    # Non-active session (pending_email).
+    user, _sess, _ws = _login(client, "pending@chutes.example", state="pending_email")
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    resp = client.get("/provider/chutes/offers", follow_redirects=False)
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/?reason=signin&next=/provider"
+
+    # Disabled user.
+    user2, _sess2, _ws2 = _login(client, "disabled@chutes.example")
+    STORE.grant_provider_access(user2.id, "chutes", role="admin")
+    STORE.close_user_account(user2.id)
+    resp = client.get("/provider/chutes/offers", follow_redirects=False)
+    assert resp.status_code == 302
+    assert resp.headers["location"] == "/?reason=signin&next=/provider"
+
+
+def test_c2_provider_grant_exact_match_and_uniform_404(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _sess, _ws = _login(client)
+    json_accept = {"Accept": "application/json"}
+
+    # No grant at all -> 404 Not Found.
+    r_none = client.get("/provider/chutes/offers", headers=json_accept)
+    assert r_none.status_code == 404
+    assert r_none.json()["error"]["message"] == "Not Found"
+
+    # Grant for chutes only -> other provider, wrong case, and nonexistent provider all give identical 404.
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    for path in (
+        "/provider/tinfoil/offers",
+        "/provider/Chutes/offers",
+        "/provider/no-such-provider/offers",
+        "/provider/tinfoil/pool",
+        "/provider/tinfoil/pool.csv",
+    ):
+        resp = client.get(path, headers=json_accept)
+        assert resp.status_code == 404
+        assert resp.json()["error"]["message"] == "Not Found"
+
+
+def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+    tok = _csrf(session, user, "chutes")
+
+    r_create = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "12",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    assert r_create.headers["location"] == "/provider/chutes/offers?saved=created"
+    offer_id = next(iter(fake.book.offers))
+
+    r_on = client.post(
+        f"/provider/chutes/offers/{offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert fake.book.offers[offer_id].status is OfferStatus.LIVE
+
+    assert client.get("/provider/chutes/pool").status_code == 200
+    assert client.get("/provider/chutes/pool.csv").status_code == 200
+
+
+def test_c2_authenticated_rate_limit_enforced(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client(rate_limit_enabled=True, rate_limit_key_per_window=2)
+    user, _session, _ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    assert client.get("/provider/chutes/offers").status_code == 200
+    assert client.get("/provider/chutes/offers").status_code == 200
+    assert client.get("/provider/chutes/offers").status_code == 429
+
+
+# --- C3: POST check order (same-origin -> C2 -> CSRF) ------------------------
+
+
+def test_c3_post_check_order_and_csrf_binding(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    STORE.grant_provider_access(user.id, "tinfoil", role="admin")
+
+    offer = fake.book.place_offer(
+        offer_id="off-1",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    valid_tok = _csrf(session, user, "chutes")
+    other_provider_tok = _csrf(session, user, "tinfoil")
+
+    post_paths = [
+        "/provider/chutes/offers",
+        f"/provider/chutes/offers/{offer.offer_id}/turn-on",
+        f"/provider/chutes/offers/{offer.offer_id}/pause",
+        f"/provider/chutes/offers/{offer.offer_id}/withdraw",
+        f"/provider/chutes/offers/{offer.offer_id}/limit",
+        f"/provider/chutes/offers/{offer.offer_id}/capacity",
+    ]
+
+    # 1. Cross-origin / missing Origin fails BEFORE auth (even with no cookie).
+    anon = _make_client()
+    for path in post_paths:
+        resp = anon.post(path, data={"csrf_token": valid_tok}, follow_redirects=False)
+        assert resp.status_code == 403
+        assert resp.json()["error"]["message"] == "Same-origin request required."
+
+        resp_evil = client.post(
+            path,
+            data={"csrf_token": valid_tok},
+            headers={"Origin": "https://evil.example"},
+            follow_redirects=False,
+        )
+        assert resp_evil.status_code == 403
+
+    # 2. Same-origin without session hits C2 (302), BEFORE CSRF.
+    for path in post_paths:
+        resp = anon.post(path, data={}, headers=_ORIGIN, follow_redirects=False)
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/?reason=signin&next=/provider"
+
+    # 2b. Same-origin for ungranted provider hits C2 (404), BEFORE CSRF.
+    resp_ungranted = client.post(
+        "/provider/privatemode/offers",
+        data={},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert resp_ungranted.status_code == 404
+
+    # 3. Missing, wrong, or wrong-provider CSRF token -> 403 with exact detail, changes nothing.
+    for path in post_paths:
+        for bad_tok in ("", "0" * 64, other_provider_tok):
+            resp = client.post(
+                path,
+                data={
+                    "csrf_token": bad_tok,
+                    "choice": "professional|z-ai/glm-5.2",
+                    "limit_kind": "percent",
+                    "limit_percent": "90",
+                    "max_concurrency": "5",
+                    "workspace_id": ws.id,
+                },
+                headers=_ORIGIN,
+                follow_redirects=False,
+            )
+            assert resp.status_code == 403
+            assert resp.json()["error"]["message"] == "Invalid confirmation. Reload the page and try again."
+
+    # 3b. Token from another session of the same user is rejected.
+    _raw2, session2 = STORE.create_auth_session(
+        user_id=user.id,
+        provider="email",
+        label="other-sess",
+        ttl_seconds=3600,
+    )
+    other_session_tok = _csrf(session2, user, "chutes")
+    resp_other_sess = client.post(
+        f"/provider/chutes/offers/{offer.offer_id}/turn-on",
+        data={"csrf_token": other_session_tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert resp_other_sess.status_code == 403
+
+    # Nothing changed on the book.
+    assert list(fake.book.offers.keys()) == ["off-1"]
+    assert fake.book.offers["off-1"].status is OfferStatus.PAUSED
+
+
+# --- C5 & C7: Create offer ---------------------------------------------------
+
+
+def test_c5_create_offer_percent_and_fixed_price_and_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    # Another workspace where user is only a plain member (cannot manage).
+    other_owner = STORE.ensure_user("boss@chutes.example", email="boss@chutes.example", trial_credit_microdollars=0)
+    member_ws = STORE.list_workspaces_for_user(other_owner.id)[0]
+    STORE.add_members(member_ws.id, [user.email or ""], role="member")
+
+    # 1. Percent offer succeeds, starts paused, reveal_provider defaults False.
+    r1 = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "85.5%",
+            "limit_price": "ignored-garbage",
+            "max_concurrency": "24",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r1.status_code == 303
+    assert r1.headers["location"] == "/provider/chutes/offers?saved=created"
+    assert r1.headers["cache-control"] == "private, no-store"
+    assert r1.headers["referrer-policy"] == "same-origin"
+    o1 = next(iter(fake.book.offers.values()))
+    assert o1.grade == "advanced"
+    assert o1.provider == "chutes"
+    assert o1.model == "moonshotai/kimi-k3"
+    assert o1.owner == ws.id
+    assert o1.status is OfferStatus.PAUSED
+    assert o1.limit_bps == 8_550
+    assert o1.limit_price is None
+    assert o1.max_concurrency == 24
+    assert o1.reveal_provider is False
+
+    # 2. Duplicate active offer -> ConflictError -> ?error=conflict.
+    r_dup = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_dup.status_code == 303
+    assert r_dup.headers["location"] == "/provider/chutes/offers?error=conflict"
+    page_dup = client.get(r_dup.headers["location"])
+    assert (
+        "This provider already has an offer for that model in that grade. "
+        "Change the one listed below."
+    ) in page_dup.text
+
+    # 3. Fixed-price offer with reveal_provider="yes" succeeds.
+    r2 = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "professional|z-ai/glm-5.2",
+            "limit_kind": "price",
+            "limit_percent": "ignored-garbage",
+            "limit_price": "$0.25",
+            "max_concurrency": "0",
+            "reveal_provider": "yes",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r2.status_code == 303
+    assert r2.headers["location"] == "/provider/chutes/offers?saved=created"
+    o2 = next(o for o in fake.book.offers.values() if o.model == "z-ai/glm-5.2")
+    assert o2.limit_price == 25_000_000
+    assert o2.limit_bps is None
+    assert o2.max_concurrency == 0
+    assert o2.reveal_provider is True
+
+    # 4. Spoofed / non-offerable choices are refused.
+    for bad_choice in (
+        "",
+        "professional|moonshotai/kimi-k3",  # wrong grade for kimi-k3
+        "professional|deepseek/deepseek-v4.1-flash-1017",  # tinfoil's model, not chutes'
+        "advanced|openai/gpt-5.5",  # not offerable
+    ):
+        r = client.post(
+            "/provider/chutes/offers",
+            data={
+                "csrf_token": tok,
+                "choice": bad_choice,
+                "limit_kind": "percent",
+                "limit_percent": "80",
+                "max_concurrency": "5",
+                "workspace_id": ws.id,
+            },
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert r.status_code == 303
+        assert r.headers["location"] == "/provider/chutes/offers?error=choice"
+    assert (
+        "Choose one of the models listed for this provider."
+        in client.get("/provider/chutes/offers?error=choice").text
+    )
+
+    # 5. Bad limit, bad capacity, unmanaged workspace.
+    r_lim = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "limit_kind": "percent",
+            "limit_percent": "-5",
+            "max_concurrency": "5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_lim.headers["location"] == "/provider/chutes/offers?error=limit"
+
+    r_cap = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "1.5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_cap.headers["location"] == "/provider/chutes/offers?error=capacity"
+
+    r_ws = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "5",
+            "workspace_id": member_ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_ws.headers["location"] == "/provider/chutes/offers?error=workspace"
+
+    # 6. C7 workspace allowlist blocks disallowed account.
+    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, wid: wid != ws.id)
+    r_denied = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_denied.headers["location"] == "/provider/chutes/offers?error=workspace_not_allowed"
+    assert "Pool is not open to this account yet." in client.get(r_denied.headers["location"]).text
+
+    # 7. Grade not yet open in exchange DB -> ?error=grade_closed.
+    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: True)
+    fake.book.grades.discard("efficient")
+    r_closed = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "efficient|deepseek/deepseek-v4-flash-0731",
+            "limit_kind": "percent",
+            "limit_percent": "80",
+            "max_concurrency": "5",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_closed.headers["location"] == "/provider/chutes/offers?error=grade_closed"
+
+
+# --- C6: Offer mutations, ownership isolation, and error mapping -------------
+
+
+def test_c6_offer_lifecycle_and_ownership_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    chutes_offer = fake.book.place_offer(
+        offer_id="off-chutes",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    tinfoil_offer = fake.book.place_offer(
+        offer_id="off-tinfoil",
+        grade="professional",
+        owner=ws.id,
+        provider="tinfoil",
+        model="deepseek/deepseek-v4.1-flash-1017",
+        limit_bps=9_000,
+        max_concurrency=8,
+    )
+
+    # Cross-provider offer_id returns 404 on every mutation route and leaves it untouched.
+    for action, extra in (
+        ("turn-on", {}),
+        ("pause", {}),
+        ("withdraw", {}),
+        ("limit", {"limit_kind": "percent", "limit_percent": "50"}),
+        ("capacity", {"max_concurrency": "1"}),
+    ):
+        resp = client.post(
+            f"/provider/chutes/offers/{tinfoil_offer.offer_id}/{action}",
+            data={"csrf_token": tok, **extra},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp.status_code == 404
+        assert resp.json()["error"]["message"] == "Not Found"
+    assert fake.book.offers["off-tinfoil"].status is OfferStatus.PAUSED
+    assert fake.book.offers["off-tinfoil"].limit_bps == 9_000
+
+    # Unknown and overlong offer_ids also return 404.
+    assert (
+        client.post(
+            "/provider/chutes/offers/no-such-offer/turn-on",
+            data={"csrf_token": tok},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            f"/provider/chutes/offers/{'x' * 300}/turn-on",
+            data={"csrf_token": tok},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        ).status_code
+        == 404
+    )
+
+    # Turn on -> LIVE.
+    r_on = client.post(
+        f"/provider/chutes/offers/{chutes_offer.offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert r_on.headers["location"] == "/provider/chutes/offers?saved=turned_on"
+    assert fake.book.offers["off-chutes"].status is OfferStatus.LIVE
+
+    # Pause -> PAUSED.
+    r_pause = client.post(
+        f"/provider/chutes/offers/{chutes_offer.offer_id}/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_pause.headers["location"] == "/provider/chutes/offers?saved=paused"
+    assert fake.book.offers["off-chutes"].status is OfferStatus.PAUSED
+
+    # Overload-error pause clears when turned on again.
+    fake.book.pause_offer("off-chutes", paused_for=OFFER_PAUSED_FOR_ERRORS)
+    assert fake.book.offers["off-chutes"].paused_for == OFFER_PAUSED_FOR_ERRORS
+    client.post(
+        "/provider/chutes/offers/off-chutes/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert fake.book.offers["off-chutes"].status is OfferStatus.LIVE
+    assert fake.book.offers["off-chutes"].paused_for == ""
+
+    # Change limit bumps sequence; change capacity preserves sequence.
+    seq_before_limit = fake.book.offers["off-chutes"].sequence
+    r_lim = client.post(
+        "/provider/chutes/offers/off-chutes/limit",
+        data={"csrf_token": tok, "limit_kind": "price", "limit_price": "0.50"},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_lim.headers["location"] == "/provider/chutes/offers?saved=limit"
+    assert fake.book.offers["off-chutes"].limit_price == 50_000_000
+    assert fake.book.offers["off-chutes"].limit_bps is None
+    seq_after_limit = fake.book.offers["off-chutes"].sequence
+    assert seq_after_limit > seq_before_limit
+
+    r_cap = client.post(
+        "/provider/chutes/offers/off-chutes/capacity",
+        data={"csrf_token": tok, "max_concurrency": "32"},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_cap.headers["location"] == "/provider/chutes/offers?saved=capacity"
+    assert fake.book.offers["off-chutes"].max_concurrency == 32
+    assert fake.book.offers["off-chutes"].sequence == seq_after_limit
+
+    # Withdraw -> WITHDRAWN; subsequent mutations report ?error=offer_withdrawn.
+    r_wd = client.post(
+        "/provider/chutes/offers/off-chutes/withdraw",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_wd.headers["location"] == "/provider/chutes/offers?saved=withdrawn"
+    assert fake.book.offers["off-chutes"].status is OfferStatus.WITHDRAWN
+
+    for action, extra in (
+        ("turn-on", {}),
+        ("pause", {}),
+        ("limit", {"limit_kind": "percent", "limit_percent": "80"}),
+        ("capacity", {"max_concurrency": "5"}),
+    ):
+        r_after = client.post(
+            f"/provider/chutes/offers/off-chutes/{action}",
+            data={"csrf_token": tok, **extra},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert r_after.headers["location"] == "/provider/chutes/offers?error=offer_withdrawn"
+
+
+def test_c6_turn_on_blocks_non_offerable_disallowed_and_suspended_while_allowing_withdraw(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    # 1. Suspended offer refuses turn-on and pause, but withdraw succeeds.
+    fake.book.place_offer(
+        offer_id="off-susp",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    fake.book.suspend_offer("off-susp")
+    r_susp_on = client.post(
+        "/provider/chutes/offers/off-susp/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_susp_on.headers["location"] == "/provider/chutes/offers?error=offer_suspended"
+    r_susp_pause = client.post(
+        "/provider/chutes/offers/off-susp/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_susp_pause.headers["location"] == "/provider/chutes/offers?error=offer_suspended"
+    r_susp_wd = client.post(
+        "/provider/chutes/offers/off-susp/withdraw",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_susp_wd.headers["location"] == "/provider/chutes/offers?saved=withdrawn"
+
+    # 2. Paused offer whose model is no longer offerable refuses turn-on (even before allowlist),
+    #    and withdraw still succeeds.
+    fake.book.place_offer(
+        offer_id="off-stale",
+        grade="professional",
+        owner=ws.id,
+        provider="chutes",
+        model="z-ai/glm-5.2",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    monkeypatch.setattr(offerable, "offerable_pairs", lambda: ())
+    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: False)
+    r_stale = client.post(
+        "/provider/chutes/offers/off-stale/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_stale.headers["location"] == "/provider/chutes/offers?error=not_offerable"
+    assert (
+        "This model can no longer be offered in this grade, so the offer cannot be turned on. Withdraw it."
+        in client.get(r_stale.headers["location"]).text
+    )
+    assert fake.book.offers["off-stale"].status is OfferStatus.PAUSED
+    assert (
+        client.post(
+            "/provider/chutes/offers/off-stale/withdraw",
+            data={"csrf_token": tok},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        ).headers["location"]
+        == "/provider/chutes/offers?saved=withdrawn"
+    )
+
+    # 3. Paused offer that IS offerable but whose owner workspace is not allowed refuses turn-on.
+    monkeypatch.undo()
+    _install_fake_exchange(monkeypatch, fake)
+    monkeypatch.setattr(pool_portal, "workspace_allowed", lambda _s, _wid: False)
+    fake.book.place_offer(
+        offer_id="off-gated",
+        grade="efficient",
+        owner=ws.id,
+        provider="chutes",
+        model="deepseek/deepseek-v4-flash-0731",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    r_gated = client.post(
+        "/provider/chutes/offers/off-gated/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_gated.headers["location"] == "/provider/chutes/offers?error=workspace_not_allowed"
+    assert fake.book.offers["off-gated"].status is OfferStatus.PAUSED
+
+
+# --- C9: Statement page, account selection, and cursor round-trip ------------
+
+
+def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws1 = _login(client)
+    ws2 = STORE.create_workspace(owner_user_id=user.id, name="Pool Settlement Account")
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    # Offer owned by ws2 makes ws2 the default account when ?account= is omitted.
+    fake.book.place_offer(
+        offer_id="off-ws2",
+        grade="advanced",
+        owner=ws2.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+
+    base = datetime(2026, 12, 6, 18, 0, 0, 123456, tzinfo=UTC)
+    statuses = [GrantStatus.OFFERED, GrantStatus.CLAIMED, GrantStatus.SETTLED, GrantStatus.LAPSED]
+    # 55 fills: page 1 has 50, page 2 has 5.
+    fake.views.fills[(ws2.id, "chutes")] = [
+        make_seller_fill(
+            grant_id=f"grant-{i:03d}",
+            created_at=base - timedelta(seconds=i),
+            status=statuses[i % 4],
+            charged_microdollars=1 if i == 0 else 1_000,
+            earned_microdollars=1 if i == 0 else 945,
+            fee_microdollars=0 if i == 0 else 55,
+        )
+        for i in range(55)
+    ]
+    fake.views.daily[(ws2.id, "chutes")] = [
+        make_seller_day(
+            day=date(2026, 12, 6),
+            fills=2,
+            delivered_requests=8,
+            weighted_tokens=200_000,
+            charged_microdollars=1,
+            earned_microdollars=1,
+            fee_microdollars=0,
+        )
+    ]
+
+    r1 = client.get("/provider/chutes/pool")
+    assert r1.status_code == 200
+    assert r1.headers["cache-control"] == "private, no-store"
+    assert r1.headers["referrer-policy"] == "same-origin"
+    assert fake.views.daily_calls[-1] == (ws2.id, "chutes", 30)
+    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, None)
+
+    # All four status labels and precise sub-cent formatting appear.
+    for label in ("Waiting for the gateway", "Running", "Settled", "Handed back", "$0.000001"):
+        assert label in r1.text
+
+    # Parse "Older fills" link and follow it -> exact last row cursor passed to view!
+    soup = BeautifulSoup(r1.text, "html.parser")
+    older_link = soup.find("a", string="Older fills")
+    assert older_link is not None
+    older_href = str(older_link["href"])
+    qs = parse_qs(urlsplit(older_href).query)
+    assert qs["account"] == [ws2.id]
+    assert qs["days"] == ["30"]
+    expected_last_ts = base - timedelta(seconds=49)
+    assert qs["before_id"] == ["grant-049"]
+
+    r2 = client.get(older_href)
+    assert r2.status_code == 200
+    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, (expected_last_ts, "grant-049"))
+    soup2 = BeautifulSoup(r2.text, "html.parser")
+    assert soup2.find("a", string="Newest fills") is not None
+    assert soup2.find("a", string="Older fills") is None  # only 5 rows on page 2
+
+    # Explicit ?account= for ws1 works; foreign workspace -> 404.
+    r_ws1 = client.get(f"/provider/chutes/pool?account={ws1.id}&days=7")
+    assert r_ws1.status_code == 200
+    assert fake.views.daily_calls[-1] == (ws1.id, "chutes", 7)
+    assert client.get("/provider/chutes/pool?account=foreign-ws").status_code == 404
+
+    # Invalid days or malformed/half cursor -> 400.
+    assert client.get("/provider/chutes/pool?days=0").status_code == 400
+    assert client.get("/provider/chutes/pool?days=93").status_code == 400
+    assert client.get("/provider/chutes/pool?before_at=2026-12-06T00:00:00Z").status_code == 400
+    assert client.get("/provider/chutes/pool?before_id=grant-1").status_code == 400
+    assert client.get("/provider/chutes/pool?before_at=2026-12-06T00:00:00&before_id=g1").status_code == 400
+
+
+# --- C10: CSV download -------------------------------------------------------
+
+
+def test_c10_csv_download_headers_columns_cutoff_and_paging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    # 205 recent fills (crosses the 200-row page boundary) + 3 fills older than 7 days.
+    recent = [
+        make_seller_fill(
+            grant_id=f"recent-{i:03d}",
+            clear_id=1000 + i,
+            created_at=now - timedelta(minutes=i + 1),
+            updated_at=now - timedelta(minutes=i),
+        )
+        for i in range(205)
+    ]
+    old = [
+        make_seller_fill(
+            grant_id=f"old-{i}",
+            created_at=now - timedelta(days=10, minutes=i),
+            updated_at=now - timedelta(days=10, minutes=i),
+        )
+        for i in range(3)
+    ]
+    fake.views.fills[(ws.id, "chutes")] = recent + old
+
+    resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=7")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/csv")
+    assert resp.headers["content-disposition"] == 'attachment; filename="trustedrouter-chutes-pool-7d.csv"'
+    assert resp.headers["cache-control"] == "private, no-store"
+    assert resp.headers["referrer-policy"] == "same-origin"
+    assert resp.headers["x-content-type-options"] == "nosniff"
+    assert resp.headers["x-robots-tag"] == "noindex, nofollow"
+
+    rows = list(csv.reader(io.StringIO(resp.text)))
+    assert rows[0] == [
+        "created_at",
+        "updated_at",
+        "grant_id",
+        "clear_id",
+        "grade",
+        "model",
+        "offer_id",
+        "status",
+        "requests_granted",
+        "requests_delivered",
+        "weighted_tokens",
+        "price_microdollars_per_billion_weighted_tokens",
+        "gross_microdollars",
+        "fee_microdollars",
+        "net_microdollars",
+    ]
+    assert len(rows) == 1 + 205
+    assert rows[1][2] == "recent-000"
+    assert rows[-1][2] == "recent-204"
+    assert all(not r[2].startswith("old-") for r in rows[1:])
+
+    # Invalid account or days.
+    assert client.get("/provider/chutes/pool.csv?account=not-mine").status_code == 404
+    assert client.get("/provider/chutes/pool.csv?days=0").status_code == 400
+    assert client.get("/provider/chutes/pool.csv?days=93").status_code == 400
+
+
+def test_c10_csv_enforces_100_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    calls = 0
+
+    def _endless_fills(
+        seller: str,
+        provider: str,
+        *,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+    ) -> tuple[object, ...]:
+        nonlocal calls
+        calls += 1
+        base = now - timedelta(seconds=calls * 300)
+        return tuple(
+            make_seller_fill(
+                grant_id=f"p{calls}-g{i:03d}",
+                created_at=base - timedelta(seconds=i),
+                updated_at=base - timedelta(seconds=i),
+            )
+            for i in range(limit)
+        )
+
+    monkeypatch.setattr(fake.views, "provider_fills", _endless_fills)
+    resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=92")
+    assert resp.status_code == 400
+    assert resp.json()["error"]["message"] == "Too many fills for one download. Choose a shorter period."
+    assert calls == 101
+
+
+# --- 2B: Configured grade required for turn-on -------------------------------
+
+
+def test_turn_on_blocked_when_offer_grade_is_not_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    # Only advanced and professional are configured; efficient is not.
+    client = _make_client(auction_grades="advanced,professional")
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    fake.book.place_offer(
+        offer_id="off-unconfigured",
+        grade="efficient",
+        owner=ws.id,
+        provider="chutes",
+        model="deepseek/deepseek-v4-flash-0731",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+
+    # POST turn-on changes nothing and flashes the not-offerable sentence.
+    r_on = client.post(
+        "/provider/chutes/offers/off-unconfigured/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert r_on.headers["location"] == "/provider/chutes/offers?error=not_offerable"
+    assert fake.book.offers["off-unconfigured"].status is OfferStatus.PAUSED
+
+    # Page shows the blocking sentence (both in flash and in place of the button) and no turn-on button.
+    page = client.get(r_on.headers["location"])
+    assert page.status_code == 200
+    expected = (
+        "This model can no longer be offered in this grade, "
+        "so the offer cannot be turned on. Withdraw it."
+    )
+    soup = BeautifulSoup(page.text, "html.parser")
+    flash = soup.select_one(".console-flash")
+    assert flash is not None
+    assert flash.get_text(" ", strip=True) == expected
+    article = soup.select_one("main article.panel")
+    assert article is not None
+    assert expected in article.get_text(" ", strip=True)
+    assert article.find("form", attrs={"action": "/provider/chutes/offers/off-unconfigured/turn-on"}) is None
+
+
+# --- 2C: RuleError refusal chosen by re-reading offer status -----------------
+
+
+def test_rule_error_refusal_uses_offer_status_not_exception_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert not hasattr(provider_pool, "_rule_error_key")
+
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    # Opaque RuleError message containing neither "withdrawn" nor "suspended".
+    fake.book.errors["pause_offer"] = RuleError("operation rejected by invariant 42")
+
+    # 1. Withdrawn offer -> "This offer was withdrawn."
+    o_wd = fake.book.place_offer(
+        offer_id="off-wd",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    fake.book.withdraw_offer(o_wd.offer_id)
+    r_wd = client.post(
+        "/provider/chutes/offers/off-wd/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_wd.status_code == 303
+    assert r_wd.headers["location"] == "/provider/chutes/offers?error=offer_withdrawn"
+    assert "This offer was withdrawn." in client.get(r_wd.headers["location"]).text
+
+    # 2. Suspended offer -> "This offer is suspended by the exchange."
+    o_susp = fake.book.place_offer(
+        offer_id="off-susp",
+        grade="professional",
+        owner=ws.id,
+        provider="chutes",
+        model="z-ai/glm-5.2",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    fake.book.suspend_offer(o_susp.offer_id)
+    r_susp = client.post(
+        "/provider/chutes/offers/off-susp/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_susp.status_code == 303
+    assert r_susp.headers["location"] == "/provider/chutes/offers?error=offer_suspended"
+    assert "This offer is suspended by the exchange." in client.get(r_susp.headers["location"]).text
+
+    # 3. Paused offer -> "That change was refused."
+    fake.book.place_offer(
+        offer_id="off-paused",
+        grade="efficient",
+        owner=ws.id,
+        provider="chutes",
+        model="deepseek/deepseek-v4-flash-0731",
+        limit_bps=8_500,
+        max_concurrency=5,
+    )
+    r_paused = client.post(
+        "/provider/chutes/offers/off-paused/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_paused.status_code == 303
+    assert r_paused.headers["location"] == "/provider/chutes/offers?error=refused"
+    assert "That change was refused." in client.get(r_paused.headers["location"]).text
+
+
+# --- 2D: Over-long form inputs refused before touching the book --------------
+
+
+def test_overlong_65_char_inputs_flash_and_never_call_book(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    exchange_calls = 0
+
+    def _tracked_exchange(_settings: object) -> pool_portal.PoolExchange:
+        nonlocal exchange_calls
+        exchange_calls += 1
+        return fake.as_exchange()
+
+    monkeypatch.setattr(pool_portal, "pool_exchange", _tracked_exchange)
+    fake.book.errors["place_offer"] = AssertionError("book must not be called")
+
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    cases = [
+        (
+            {
+                "limit_kind": "percent",
+                "limit_percent": (" " * 63) + "85",
+                "limit_price": "",
+                "max_concurrency": "10",
+            },
+            "limit",
+            "That price was not understood. Give a percent such as 85, or a fixed price such as 0.36.",
+        ),
+        (
+            {
+                "limit_kind": "price",
+                "limit_percent": "",
+                "limit_price": (" " * 61) + "0.36",
+                "max_concurrency": "10",
+            },
+            "limit",
+            "That price was not understood. Give a percent such as 85, or a fixed price such as 0.36.",
+        ),
+        (
+            {
+                "limit_kind": "percent",
+                "limit_percent": "85",
+                "limit_price": "",
+                "max_concurrency": (" " * 63) + "10",
+            },
+            "capacity",
+            "Requests to run at once must be a whole number from 0 to 1,000,000.",
+        ),
+    ]
+
+    for fields, error_key, expected_flash in cases:
+        before_calls = exchange_calls
+        resp = client.post(
+            "/provider/chutes/offers",
+            data={
+                "csrf_token": tok,
+                "choice": "advanced|moonshotai/kimi-k3",
+                "workspace_id": ws.id,
+                **fields,
+            },
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp.status_code == 303
+        assert resp.headers["location"] == f"/provider/chutes/offers?error={error_key}"
+        assert exchange_calls == before_calls
+        assert not fake.book.offers
+        page = client.get(resp.headers["location"])
+        assert expected_flash in page.text
+
+
+# --- 2E: Complete CSV or error (3rd page 503 and exact 20,000 boundaries) ----
+
+
+def test_csv_failure_on_third_page_returns_503_with_no_csv_body(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    calls = 0
+
+    def _fail_on_third(
+        seller: str,
+        provider: str,
+        *,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+    ) -> tuple[object, ...]:
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise ViewTimeout("page 3 timed out")
+        base = now - timedelta(seconds=calls * 300)
+        return tuple(
+            make_seller_fill(
+                grant_id=f"p{calls}-g{i:03d}",
+                created_at=base - timedelta(seconds=i),
+                updated_at=base - timedelta(seconds=i),
+            )
+            for i in range(limit)
+        )
+
+    monkeypatch.setattr(fake.views, "provider_fills", _fail_on_third)
+    resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=30")
+    assert calls == 3
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "30"
+    assert resp.json()["error"]["message"] == "Pool is temporarily unavailable"
+    assert not resp.headers.get("content-type", "").startswith("text/csv")
+    assert "created_at" not in resp.text
+
+
+def test_csv_100_full_pages_with_nothing_after_returns_200_with_20000_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    calls = 0
+
+    def _exactly_20000(
+        seller: str,
+        provider: str,
+        *,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+    ) -> tuple[object, ...]:
+        nonlocal calls
+        calls += 1
+        if calls > 100:
+            return ()
+        base = now - timedelta(seconds=calls * 300)
+        return tuple(
+            make_seller_fill(
+                grant_id=f"p{calls:03d}-g{i:03d}",
+                created_at=base - timedelta(seconds=i),
+                updated_at=base - timedelta(seconds=i),
+            )
+            for i in range(limit)
+        )
+
+    monkeypatch.setattr(fake.views, "provider_fills", _exactly_20000)
+    resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=92")
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/csv")
+    lines = resp.text.splitlines()
+    assert len(lines) == 1 + 20_000
+    assert calls == 101
+
+
+def test_csv_100_full_pages_with_more_in_period_returns_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    now = datetime.now(UTC).replace(microsecond=0)
+    calls = 0
+
+    def _20001_in_period(
+        seller: str,
+        provider: str,
+        *,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+    ) -> tuple[object, ...]:
+        nonlocal calls
+        calls += 1
+        base = now - timedelta(seconds=calls * 300)
+        count = 1 if calls == 101 else limit
+        return tuple(
+            make_seller_fill(
+                grant_id=f"p{calls:03d}-g{i:03d}",
+                created_at=base - timedelta(seconds=i),
+                updated_at=base - timedelta(seconds=i),
+            )
+            for i in range(count)
+        )
+
+    monkeypatch.setattr(fake.views, "provider_fills", _20001_in_period)
+    resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=92")
+    assert resp.status_code == 400
+    assert resp.json()["error"]["message"] == "Too many fills for one download. Choose a shorter period."
+    assert not resp.headers.get("content-type", "").startswith("text/csv")
+    assert calls == 101
+
+
+# --- 2A: Workspace allowlist (listed, not listed, empty) ---------------------
+
+
+def test_allowed_workspaces_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+    monkeypatch.setattr(Settings, "auction_allowed_workspaces", f"other-ws, {ws.id}", raising=False)
+
+    r_create = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "85",
+            "max_concurrency": "10",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    assert r_create.headers["location"] == "/provider/chutes/offers?saved=created"
+    offer_id = next(iter(fake.book.offers))
+
+    r_on = client.post(
+        f"/provider/chutes/offers/{offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert r_on.headers["location"] == "/provider/chutes/offers?saved=turned_on"
+    assert fake.book.offers[offer_id].status is OfferStatus.LIVE
+
+
+def test_allowed_workspaces_not_listed(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+    monkeypatch.setattr(Settings, "auction_allowed_workspaces", "other-ws", raising=False)
+
+    # Create is blocked and leaves book untouched.
+    r_create = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "85",
+            "max_concurrency": "10",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    assert r_create.headers["location"] == "/provider/chutes/offers?error=workspace_not_allowed"
+    assert not fake.book.offers
+    assert "Pool is not open to this account yet." in client.get(r_create.headers["location"]).text
+
+    # Pre-existing paused offer cannot be turned on.
+    o_paused = fake.book.place_offer(
+        offer_id="off-paused",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    r_on = client.post(
+        f"/provider/chutes/offers/{o_paused.offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert r_on.headers["location"] == "/provider/chutes/offers?error=workspace_not_allowed"
+    assert fake.book.offers[o_paused.offer_id].status is OfferStatus.PAUSED
+    assert "Pool is not open to this account yet." in client.get(r_on.headers["location"]).text
+
+    # Pre-existing live offer can still be paused, repriced, resized, and withdrawn.
+    o_live = fake.book.place_offer(
+        offer_id="off-live",
+        grade="professional",
+        owner=ws.id,
+        provider="chutes",
+        model="z-ai/glm-5.2",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    fake.book.resume_offer(o_live.offer_id)
+
+    r_pause = client.post(
+        f"/provider/chutes/offers/{o_live.offer_id}/pause",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_pause.headers["location"] == "/provider/chutes/offers?saved=paused"
+    assert fake.book.offers[o_live.offer_id].status is OfferStatus.PAUSED
+
+    r_lim = client.post(
+        f"/provider/chutes/offers/{o_live.offer_id}/limit",
+        data={"csrf_token": tok, "limit_kind": "percent", "limit_percent": "90"},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_lim.headers["location"] == "/provider/chutes/offers?saved=limit"
+    assert fake.book.offers[o_live.offer_id].limit_bps == 9_000
+
+    r_cap = client.post(
+        f"/provider/chutes/offers/{o_live.offer_id}/capacity",
+        data={"csrf_token": tok, "max_concurrency": "20"},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_cap.headers["location"] == "/provider/chutes/offers?saved=capacity"
+    assert fake.book.offers[o_live.offer_id].max_concurrency == 20
+
+    r_wd = client.post(
+        f"/provider/chutes/offers/{o_live.offer_id}/withdraw",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_wd.headers["location"] == "/provider/chutes/offers?saved=withdrawn"
+    assert fake.book.offers[o_live.offer_id].status is OfferStatus.WITHDRAWN
+
+
+def test_allowed_workspaces_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+    monkeypatch.setattr(Settings, "auction_allowed_workspaces", "", raising=False)
+
+    r_create = client.post(
+        "/provider/chutes/offers",
+        data={
+            "csrf_token": tok,
+            "choice": "advanced|moonshotai/kimi-k3",
+            "limit_kind": "percent",
+            "limit_percent": "85",
+            "max_concurrency": "10",
+            "workspace_id": ws.id,
+        },
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_create.status_code == 303
+    assert r_create.headers["location"] == "/provider/chutes/offers?saved=created"
+    offer_id = next(iter(fake.book.offers))
+
+    r_on = client.post(
+        f"/provider/chutes/offers/{offer_id}/turn-on",
+        data={"csrf_token": tok},
+        headers=_ORIGIN,
+        follow_redirects=False,
+    )
+    assert r_on.status_code == 303
+    assert r_on.headers["location"] == "/provider/chutes/offers?saved=turned_on"
+    assert fake.book.offers[offer_id].status is OfferStatus.LIVE
+
+
+# --- C14: Unavailability error handling --------------------------------------
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        AuctionUnavailable("disabled"),
+        ViewTimeout("timed out"),
+        psycopg.OperationalError("connection refused"),
+        psycopg_pool.PoolTimeout("pool exhausted"),
+    ],
+)
+def test_c14_exchange_unavailability_returns_503_with_retry_after_and_clean_log(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    exc: Exception,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+    tok = _csrf(session, user, "chutes")
+
+    fake.views.errors["offers_for_provider"] = exc
+    fake.views.errors["provider_fills"] = exc
+    fake.views.errors["provider_daily"] = exc
+    fake.book.errors["place_offer"] = exc
+    fake.book.errors["get_offer"] = exc
+
+    with caplog.at_level(logging.ERROR):
+        for resp in (
+            client.get("/provider/chutes/offers"),
+            client.get(f"/provider/chutes/pool?account={ws.id}"),
+            client.get(f"/provider/chutes/pool.csv?account={ws.id}"),
+            client.post(
+                "/provider/chutes/offers",
+                data={
+                    "csrf_token": tok,
+                    "choice": "advanced|moonshotai/kimi-k3",
+                    "limit_kind": "percent",
+                    "limit_percent": "80",
+                    "max_concurrency": "5",
+                    "workspace_id": ws.id,
+                },
+                headers=_ORIGIN,
+                follow_redirects=False,
+            ),
+            client.post(
+                "/provider/chutes/offers/off-1/turn-on",
+                data={"csrf_token": tok},
+                headers=_ORIGIN,
+                follow_redirects=False,
+            ),
+        ):
+            assert resp.status_code == 503
+            assert resp.headers.get("retry-after") == "30"
+            assert resp.json()["error"]["message"] == "Pool is temporarily unavailable"
+
+    records = [r for r in caplog.records if r.getMessage() == "provider_pool.exchange_unavailable"]
+    assert len(records) == 5
+    for rec in records:
+        assert "chutes" not in rec.getMessage()
+        assert ws.id not in rec.getMessage()

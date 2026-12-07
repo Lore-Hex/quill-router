@@ -1,0 +1,192 @@
+{% extends "console/_layout.html" %}
+
+{% block body %}
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>{{ selected_provider }}</h2>
+      {% if selected_account %}
+      <p>Account: {{ selected_account.name }}</p>
+      {% endif %}
+    </div>
+    {% if grants|length > 1 %}
+    <nav class="button-row" aria-label="Switch provider">
+      {% for grant in grants %}
+      <a class="btn{{ ' primary' if grant.provider == selected_provider else '' }}" href="/provider/{{ grant.provider }}/pool?days={{ days }}">{{ grant.provider }}</a>
+      {% endfor %}
+    </nav>
+    {% endif %}
+  </div>
+  <div class="panel-body">
+    {% if selected_account %}
+    <form class="form" method="get" action="/provider/{{ selected_provider_url }}/pool">
+      <div class="row">
+        {% if accounts|length > 1 %}
+        <label>
+          Account
+          <select name="account">
+            {% for ws in accounts %}
+            <option value="{{ ws.id }}"{{ ' selected' if ws.id == selected_account.id else '' }}>{{ ws.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        {% else %}
+        <input type="hidden" name="account" value="{{ selected_account.id }}">
+        {% endif %}
+        <label>
+          Period
+          <select name="days">
+            {% for option in day_options %}
+            <option value="{{ option }}"{{ ' selected' if option == days else '' }}>Last {{ option }} day{{ '' if option == 1 else 's' }}</option>
+            {% endfor %}
+          </select>
+        </label>
+      </div>
+      <div class="key-actions">
+        <button class="btn" type="submit">Show</button>
+        {% if csv_href %}
+        <a class="btn primary" href="{{ csv_href }}">Download fills as CSV</a>
+        {% endif %}
+      </div>
+    </form>
+
+    <div class="metrics statusline">
+      <div class="metric">
+        <div class="label">Fills settled</div>
+        <div class="value">{{ totals.fills }}</div>
+        <div class="sub">{{ totals.delivered_requests }} requests delivered</div>
+      </div>
+      <div class="metric">
+        <div class="label">Weighted tokens</div>
+        <div class="value">{{ totals.weighted_tokens }}</div>
+        <div class="sub">a cached input token counts 1, an input token 10, an output token 40</div>
+      </div>
+      <div class="metric">
+        <div class="label">Gross</div>
+        <div class="value earnings-money">{{ totals.gross }}</div>
+        <div class="sub">what buyers paid for these fills</div>
+      </div>
+      <div class="metric">
+        <div class="label">Pool fee</div>
+        <div class="value earnings-money">{{ totals.fee }}</div>
+        <div class="sub">{{ fee_percent }} of each fill, from the provider's side</div>
+      </div>
+      <div class="metric">
+        <div class="label">Net</div>
+        <div class="value earnings-money">{{ totals.net }}</div>
+        <div class="sub">added to {{ selected_account.name }}'s credit balance</div>
+      </div>
+    </div>
+    <p class="field-help">Offers that pay an account you are not a member of are not shown here. Buyers are never named.</p>
+    {% else %}
+    <p class="empty">You are not a member of any account, so there is no statement to show.</p>
+    {% endif %}
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>Per day (UTC)</h2>
+      <p>Fills settled on each day of the last {{ days }} day{{ '' if days == 1 else 's' }}, newest first.</p>
+    </div>
+  </div>
+  <div class="leaderboard-table-wrap">
+    <table class="leaderboard-table">
+      <thead>
+        <tr>
+          <th>Day (UTC)</th>
+          <th>Fills settled</th>
+          <th>Requests delivered</th>
+          <th>Weighted tokens</th>
+          <th>Gross</th>
+          <th>Pool fee</th>
+          <th>Net</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for day in daily_rows %}
+        <tr>
+          <td>{{ day.day }}</td>
+          <td>{{ day.fills }}</td>
+          <td>{{ day.delivered_requests }}</td>
+          <td>{{ day.weighted_tokens }}</td>
+          <td class="earnings-money">{{ day.gross }}</td>
+          <td class="earnings-money">{{ day.fee }}</td>
+          <td class="earnings-money">{{ day.net }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="empty">No fills settled in this period.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>Fills</h2>
+      <p>Newest first, 50 to a page. Every fill is listed, settled or not.</p>
+    </div>
+  </div>
+  <div class="leaderboard-table-wrap">
+    <table class="leaderboard-table">
+      <thead>
+        <tr>
+          <th>Time (UTC)</th>
+          <th>Grade</th>
+          <th>Model</th>
+          <th>Requests</th>
+          <th>Weighted tokens</th>
+          <th>Price</th>
+          <th>Gross</th>
+          <th>Pool fee</th>
+          <th>Net</th>
+          <th>State</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for fill in fills %}
+        <tr>
+          <td><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
+          <td>{{ fill.grade_label }}</td>
+          <td><code class="mono">{{ fill.model }}</code></td>
+          <td>{{ fill.delivered_quantity }} of {{ fill.quantity }} delivered</td>
+          <td>{{ fill.weighted_tokens }}</td>
+          <td>{{ fill.price_display }}</td>
+          <td class="earnings-money">{{ fill.gross }}</td>
+          <td class="earnings-money">{{ fill.fee }}</td>
+          <td class="earnings-money">{{ fill.net }}</td>
+          <td>
+            {% if fill.status == 'settled' %}
+            <span class="pill good">{{ fill.status_label }}</span>
+            {% elif fill.status == 'lapsed' %}
+            <span class="pill warn">{{ fill.status_label }}</span>
+            {% else %}
+            <span class="pill">{{ fill.status_label }}</span>
+            {% endif %}
+          </td>
+        </tr>
+        {% else %}
+        <tr><td colspan="10" class="empty">No fills yet for this account and provider.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if newest_href or older_href %}
+  <div class="panel-body">
+    <nav class="row-actions" aria-label="Fills pagination">
+      {% if newest_href %}
+      <a class="btn" href="{{ newest_href }}">Newest fills</a>
+      {% else %}
+      <span></span>
+      {% endif %}
+      {% if older_href %}
+      <a class="btn" href="{{ older_href }}">Older fills</a>
+      {% endif %}
+    </nav>
+  </div>
+  {% endif %}
+</section>
+{% endblock %}

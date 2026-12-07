@@ -754,6 +754,14 @@ class AuctionService:
             return None
         return level
 
+    @property
+    def book_pool(self) -> ConnectionPool[Any]:
+        """Return the book connection pool, opening it lazily if needed."""
+        self._ensure_pool_open(self._book_pool)
+        if self._book_pool is None:
+            raise AuctionUnavailable("token auction service has no book pool")
+        return self._book_pool
+
     def _ensure_schema_exists(self) -> bool:
         """Create the configured exchange schema only when it is missing.
 
