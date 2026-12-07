@@ -642,7 +642,9 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 
 - **Entry.** `POST /api/beta/batches` with `model` set to a grade alias and
   a `pool` block (`max_price`, `finish_within`, `on_deadline`). The
-  gateway stores the batch as it does today and registers the order.
+  gateway stores the batch as it does today and registers the order,
+  with the lookup hash of the API key that placed it: the order keeps the
+  hash for the buyer's usage record, and no rule of the auction reads it.
   `finish_within` runs from one minute (the next round) to 31 days; the
   screens offer 1, 5 and 15 minutes, 1, 2, 4, 8, 24 and 48 hours, 7 days and
   a month. An order of a week or a month is kept as long as the exchange can
@@ -672,6 +674,15 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
 - **The request path is untouched.** No live request reads the exchange
   database or waits on a round. Auction work uses the capacity a provider
   offered, behind its ceiling.
+- **Where it runs.** One service, `trusted-router`, runs the combined
+  surface today (docs/operations/service-surfaces.md): it serves the
+  console, the provider portal and the gateway-facing internal routes, and
+  there is no separate internal service. Its account is the one with a
+  login on the exchange database, which it reaches over Direct VPC egress.
+  `trusted-router-public` runs as another account and cannot reach the
+  exchange database. So the round job and the schema step have to run as
+  the control surface's account, and the public service cannot read the
+  tape from the exchange database. How the public tape reaches it is open.
 
 ## Market data and integrity (planned)
 
