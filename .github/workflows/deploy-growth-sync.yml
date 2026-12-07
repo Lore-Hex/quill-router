@@ -36,6 +36,7 @@ jobs:
       PROJECT: quill-cloud-proxy
       REGION: us-central1
       JOB: trusted-router-growth-sync
+      SHADOW_JOB: trusted-router-growth-partition-shadow
       GH_TOKEN: ${{ github.token }}
       CONFIRMATION: ${{ inputs.confirmation }}
       GATEWAY_ENABLED: ${{ inputs.gateway_attempts }}
@@ -112,3 +113,11 @@ jobs:
           fi
           printf 'Deployed %s\nExport job memory: 2Gi (was %s).\nGateway collector: %s (was %s). Billing-owner view: %s (was %s).\nVerify live Axiom feed statuses and two scheduled cycles before declaring completion.\n' \
             "$GROWTH_IMAGE" "$old_memory" "$new_gateway" "$old_gateway" "$new_owners" "$old_owners" >> "$GITHUB_STEP_SUMMARY"
+      # The shadow rebuilds this worker's rows and compares the hashes. On another
+      # version of the code, a row that version labels differently is a mismatch.
+      - name: Put the partition shadow on the same image
+        run: |
+          set -euo pipefail
+          gcloud run jobs update "$SHADOW_JOB" --project "$PROJECT" --region "$REGION" \
+            --image "$GROWTH_IMAGE"
+          printf 'Partition shadow: %s\n' "$GROWTH_IMAGE" >> "$GITHUB_STEP_SUMMARY"
