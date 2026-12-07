@@ -173,7 +173,7 @@
     }
   ],
   "source": "https://api.abliteration.ai/v1/models",
-  "generated_at": "2026-12-07T03:33:22Z",
+  "generated_at": "2026-12-07T17:29:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 4
 }

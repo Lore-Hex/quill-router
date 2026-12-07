@@ -428,7 +428,7 @@
       ],
       "default_effort": "high"
     },
-    "baidu/ernie-5.5-flash-preview:free": {
+    "baidu/ernie-5.5-flash-preview": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -1067,6 +1067,12 @@
       "default_effort": null
     },
     "inclusionai/ling-3.2-air": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "inclusionai/ling-3.2-flash": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],

@@ -1271,11 +1271,73 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen4-35B-A3B Uncensored",
+      "title": "boundless/qwen4-35b-a3b-uncensored",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "boundless/qwen4-35b-a3b-uncensored",
+      "upstream_id": "boundless/qwen4-35b-a3b-uncensored",
+      "supported_features": [
+        "chat",
+        "completion",
+        "streaming",
+        "prompt_caching",
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1048576,
+      "routable": false,
+      "routable_reason": "provider-canary-failed",
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
+    },
+    {
+      "display_name": "Qwen4-35B-A3B",
+      "title": "qwen/qwen4-35b-a3b",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "qwen/qwen4-35b-a3b",
+      "supported_features": [
+        "chat",
+        "completion",
+        "streaming",
+        "prompt_caching",
+        "reasoning",
+        "tools"
+      ],
+      "context_length": 1048576,
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-07T03:33:22Z",
+  "generated_at": "2026-12-07T17:29:04Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 42
+  "model_count": 44
 }

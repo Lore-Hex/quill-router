@@ -220,7 +220,7 @@
       "context_length": 262144,
       "created": 1776614400,
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "delisted-upstream",
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -230,7 +230,8 @@
       "max_output_tokens": 262144,
       "input_token_price_per_m": 858000,
       "output_token_price_per_m": 3566000,
-      "cached_input_token_price_per_m": 145000
+      "cached_input_token_price_per_m": 145000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "Kimi K2.7 Code",
@@ -250,7 +251,7 @@
       "upstream_id": "kimi-k2.7-code",
       "context_length": 262144,
       "created": 1781193600,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -260,7 +261,9 @@
       "max_output_tokens": 262144,
       "input_token_price_per_m": 950000,
       "output_token_price_per_m": 4000000,
-      "cached_input_token_price_per_m": 190000
+      "cached_input_token_price_per_m": 190000,
+      "missing_since": "2026-12-07",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K2.7 Code HighSpeed",
@@ -280,7 +283,7 @@
       "upstream_id": "kimi-k2.7-code-highspeed",
       "context_length": 1024000,
       "created": 1782230400,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -290,7 +293,9 @@
       "max_output_tokens": 262144,
       "input_token_price_per_m": 1900000,
       "output_token_price_per_m": 8000000,
-      "cached_input_token_price_per_m": 380000
+      "cached_input_token_price_per_m": 380000,
+      "missing_since": "2026-12-07",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Kimi K2.8 Preview",
@@ -373,7 +378,7 @@
       "upstream_id": "step-5-preview",
       "context_length": 1024000,
       "created": 1790121600,
-      "routable": true,
+      "routable": false,
       "supported_features": [
         "function-calling",
         "json-mode",
@@ -383,7 +388,9 @@
       "max_output_tokens": 65536,
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 2700000,
-      "cached_input_token_price_per_m": 100000
+      "cached_input_token_price_per_m": 100000,
+      "missing_since": "2026-12-07",
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Hy-MT3-Lite",
@@ -916,7 +923,7 @@
   ],
   "source": "https://tokenhub-intl.tencentcloudmaas.com/v1/models",
   "pricing_source": "https://tokenhub.intl.tencentcloudapi.com/?Action=DescribeModelList&Version=2026-03-22",
-  "generated_at": "2026-12-07T03:33:22Z",
+  "generated_at": "2026-12-07T17:29:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30
 }

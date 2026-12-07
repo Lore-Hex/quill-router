@@ -1848,9 +1848,9 @@ counts, per snapshot and policy digest:
   answers this 402. Neither an agreement nor a would-admit: counted,
   never paged. Python answers a workspace marked in debt with the same
   402, and that one Go's `workspace.in_debt` gate should have stopped
-  (decision 17), so the mark is what the read is for: a marked row, rows
-  that cover the hold, or no read (a failure, no token of the limiter in
-  time, no reader) leave the refusal
+  (decision 17), so the mark is what the read is for: a marked row (but
+  for `funding_lag`, below), rows that cover the hold, or no read (a
+  failure, no token of the limiter in time, no reader) leave the refusal
   `would_admit_python_refused.402.insufficient_credits`, which pages
   with the reason (`funding=marked`, `covered`, `unread`, `limiter`,
   `no_reader`). The limiter is a bucket of five reads refilled at five a
@@ -1860,9 +1860,10 @@ counts, per snapshot and policy digest:
   comparison's job and bytes are given back; it is counted once it is
   settled. The lanes take turns at the tokens. A turn is one strong read
   for every refusal the lane holds, each held to its own hold, or one
-  re-read for a single refusal (`funding_race`, below), and a lane with
-  both to make alternates; so one workspace's burst costs another's read
-  at most one token a turn. A token is taken as its read begins, so a
+  re-read, for a single refusal (`funding_race`, below) or for those that
+  share it (`funding_lag`, below), and a lane with several to make takes
+  them in turn; so one workspace's burst costs another's read at most one
+  token a turn. A token is taken as its read begins, so a
   timer that goes off late finds no more than a full bucket, and every
   refusal a read settles came before it began: a read under way is never
   joined, since it may miss what Python refused on. A refusal whose read
@@ -1874,14 +1875,13 @@ counts, per snapshot and policy digest:
   and follows Python's answer, by up to two seconds when it waits, so
   what changes between the two is read as it stands afterwards. Credit freed
   or added reads as `covered`, which the read Python's refusal names
-  settles (`funding_race`, below); a mark set since pages. A mark cleared
-  since, with the
-  rows still short of the hold, is counted as the balance and not paged:
+  settles (`funding_race`, below); a mark set since is a lag
+  (`funding_lag`, below). A mark cleared since, with the rows still short
+  of the hold, is counted as the balance and not paged:
   Python itself clears a stale mark (rows marked whose signed sum is no
   longer negative) inside the refusing request, and its refusal is then
   for the balance, while a mark that stands is still there at the read:
-  the wait misses one only if it is cleared within the two seconds, and
-  Go's gate missed it only if it had stood the facts' 15 s.
+  the wait misses one only if it is cleared within the two seconds.
   Python's first refusal of a workspace with several rows goes by their
   signed sum alone, so it can refuse while one row covers the hold beside
   one that owes; that reads as `covered` and pages. Before the
@@ -1935,6 +1935,30 @@ counts, per snapshot and policy digest:
   nearly out of credit, whose concurrent requests' settles swung its sum
   by tens of thousands of microdollars a second, paged `funding=covered`
   (a hold of 82,074, the shadow's sum 87,331): this.
+- `funding_lag.402.insufficient_credits`: the same refusal whose rows,
+  read by the shadow after it, carry a debt mark they did not carry when
+  Go read the facts it decided on (`fundingRefusal.marked`): the lag
+  decision 17 allows. The shadow re-reads them
+  (`store.ReadCreditStandingAt`, within the funding limiter and the same
+  two seconds) at Spanner's own timestamp of the cache's strong read of
+  those facts (`store.CreditState.Snapshot`). They are the rows the gate
+  had, so a mark in the re-read is one it missed. Facts over 15 s old
+  once Go had decided page with no re-read: the gate judges their age at
+  the request's arrival (decision 15), and a body may come slowly. So a
+  mark that stood for the whole 15 s before a decision always pages. The
+  age is by the node's clock and the re-read by Spanner's, and neither
+  is held to the other, so a node's clock that is off changes nothing.
+  The refusals of a burst that wait together share one re-read, of the
+  earliest of their facts, when each was decided within 15 s of them: a
+  strong read begun in each one's own 15 s, and one in which a gate that
+  works found no mark. Counted, never paged. Anything else stays the
+  would-admit and pages with `lag=<why>`: rows marked then too
+  (`reread_marked`), facts that old, read after the decision or at no
+  known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
+  rate of lags needs no alert: a gate that misses a mark has at most its
+  first 15 s called a lag, and the refusals after them page. Before the
+  re-read every mark paged, as one 3.8 s old did on 2026-12-07 at
+  01:43Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.
@@ -2041,7 +2065,8 @@ answers, the scope taken, replays, Python's per-key in-flight 429
 read through, `passed.inflight.key` or `inflight_unchecked.*`, and its
 credit refusal of a workspace whose rows cannot take the hold,
 `funding_unchecked.*`, or could not when Python read them,
-`funding_race.*`); zero
+`funding_race.*`, or were marked in debt only since Go read its facts,
+`funding_lag.*`); zero
 `differ.estimate*` and zero
 `row.idempotency_fingerprint`, with no field counted `other` (a period's
 fields past the line's bound, which could hide either); zero

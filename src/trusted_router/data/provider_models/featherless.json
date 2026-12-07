@@ -2447,8 +2447,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -2982,8 +2981,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3380,7 +3378,8 @@
       "title": "Qwen/Qwen2.5-VL-32B-Instruct",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -3394,8 +3393,7 @@
       "context_length": 32768,
       "max_output_tokens": 32768,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 1060000,
       "output_token_price_per_m": 2600000
     },
@@ -3960,10 +3958,9 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "delisted-upstream",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000,
-      "missing_since": "2026-12-07"
+      "output_token_price_per_m": 800000
     },
     {
       "display_name": "Qwen/Qwen3Guard-Gen-4B",
@@ -4974,8 +4971,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -5222,8 +5218,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 480000,
       "output_token_price_per_m": 960000
     },
@@ -5254,7 +5249,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-07T03:33:22Z",
+  "generated_at": "2026-12-07T17:29:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }
