@@ -3,8 +3,8 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-07T08:59:48Z",
-  "model_count": 191,
+  "generated_at": "2026-12-07T11:28:40Z",
+  "model_count": 192,
   "models": [
     {
       "id": "Sao10K/L3-8B-Stheno-v3.2",
@@ -2530,7 +2530,8 @@
         "chat/completions"
       ],
       "status": 1,
-      "upstream_id": "qwen/qwen3-vl-30b-a3b-instruct"
+      "upstream_id": "qwen/qwen3-vl-30b-a3b-instruct",
+      "missing_since": "2026-12-07"
     },
     {
       "id": "qwen/qwen3-vl-30b-a3b-thinking",
@@ -5954,6 +5955,39 @@
       "input_token_price_per_m": 570,
       "output_token_price_per_m": 3390,
       "cached_input_token_price_per_m": 200
+    },
+    {
+      "id": "stepfun/step-5",
+      "upstream_id": "stepfun/step-5",
+      "display_name": "Step 5",
+      "title": "stepfun/step-5",
+      "model_type": "chat",
+      "features": [
+        "serverless",
+        "function-calling",
+        "structured-outputs",
+        "reasoning"
+      ],
+      "input_modalities": [
+        "text",
+        "image",
+        "video"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions",
+        "anthropic",
+        "responses"
+      ],
+      "status": 1,
+      "created": 1796356773,
+      "context_length": 1000000,
+      "max_output_tokens": 64000,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 27000,
+      "cached_input_token_price_per_m": 1000
     }
   ]
 }

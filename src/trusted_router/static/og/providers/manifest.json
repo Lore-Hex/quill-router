@@ -118,10 +118,10 @@
   },
   "boundless": {
     "card_version": 2,
-    "model_count": 7,
+    "model_count": 8,
     "name": "Boundless",
     "privacy": "Policy documented",
-    "route_count": 7,
+    "route_count": 8,
     "route_mode": "Prepaid",
     "slug": "boundless"
   },
@@ -649,10 +649,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 49,
+    "model_count": 50,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 98,
+    "route_count": 100,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
@@ -901,10 +901,10 @@
   },
   "tencent": {
     "card_version": 2,
-    "model_count": 21,
+    "model_count": 20,
     "name": "Tencent Cloud TokenHub",
     "privacy": "Policy documented",
-    "route_count": 35,
+    "route_count": 34,
     "route_mode": "Prepaid + BYOK",
     "slug": "tencent"
   },
