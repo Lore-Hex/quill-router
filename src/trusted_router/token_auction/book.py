@@ -738,7 +738,12 @@ class AuctionBook:
             return _grade_from_row(row)
 
     def halt_grade(self, grade: str, reason: str = "") -> Grade:
-        """Halt a grade: refuses new orders and skips clearing (expiry still runs)."""
+        """Halt a grade: refuses new orders and skips clearing (expiry still runs).
+
+        Idempotent on an already-halted grade: returns the existing grade
+        unchanged, keeping the first halt's reason and writing no second
+        ``grade_halted`` event.
+        """
         _require_identifier(grade, "grade")
         _require_free_text(reason, "reason")
         with self._pool.connection() as conn, conn.transaction():
@@ -770,7 +775,11 @@ class AuctionBook:
             return _grade_from_row(row)
 
     def resume_grade(self, grade: str) -> Grade:
-        """Lift a halt on a grade and clear its halt reason."""
+        """Lift a halt on a grade and clear its halt reason.
+
+        Idempotent on a grade that is not halted: does nothing, returns the
+        existing grade unchanged, and writes no ``grade_resumed`` event.
+        """
         _require_identifier(grade, "grade")
         with self._pool.connection() as conn, conn.transaction():
             existing = conn.execute(
@@ -1455,13 +1464,17 @@ class AuctionBook:
         matcher fails fast with ``ConflictError`` while new orders and offers
         remain unblocked.
 
-        When ``min_interval_seconds`` is positive, the grade is not halted, and
-        the clock reading taken after acquiring the grade lock is earlier than
-        ``last_cleared_at + min_interval_seconds``, writes nothing and returns a
-        refused ``RoundResult`` with ``too_soon=True``. Because this check runs
-        under the grade lock using the post-lock clock reading, two callers
-        cannot both pass it for the same interval. Halted grades ignore the
-        interval because their rounds only expire orders.
+        On an unhalted grade that has cleared before, if the post-lock clock
+        reading ``now`` is at or behind ``last_cleared_at``
+        (``now <= last_cleared_at``), raises ``ConflictError`` before
+        ``min_interval_seconds`` is considered. Otherwise, when
+        ``min_interval_seconds`` is positive and
+        ``last_cleared_at < now < last_cleared_at + min_interval_seconds``,
+        writes nothing and returns a refused ``RoundResult`` with
+        ``too_soon=True``. Because this check runs under the grade lock using
+        the post-lock clock reading, two callers cannot both pass it for the
+        same interval. Halted grades ignore both checks because their rounds
+        only expire orders.
         """
         _require_identifier(grade, "grade")
         if index_level is not None:
@@ -2452,9 +2465,6 @@ class AuctionBook:
                     FROM auction_grants
                     WHERE (status = 'claimed' AND lease_expires_at <= %s)
                        OR (status = 'offered' AND created_at <= %s - (%s * interval '1 second'))
-                    -- ORDER BY cannot change an existence probe's answer; it steers
-                    -- the planner to the auction_grants_unfinished partial index.
-                    ORDER BY grant_id ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
@@ -2468,9 +2478,6 @@ class AuctionBook:
                     WHERE grade = %s
                       AND ((status = 'claimed' AND lease_expires_at <= %s)
                            OR (status = 'offered' AND created_at <= %s - (%s * interval '1 second')))
-                    -- ORDER BY cannot change an existence probe's answer; it steers
-                    -- the planner to the auction_grants_unfinished partial index.
-                    ORDER BY grant_id ASC
                     FOR UPDATE SKIP LOCKED
                     LIMIT 1
                     """,
@@ -2739,37 +2746,51 @@ class AuctionBook:
             if after_order_id is None:
                 rows = conn.execute(
                     """
-                    SELECT g.order_id,
+                    SELECT r.order_id,
                            o.batch_id,
                            o.grade,
-                           COUNT(*),
-                           SUM(g.quantity),
-                           MIN(g.created_at)
-                    FROM auction_grants g
-                    JOIN auction_orders o ON o.order_id = g.order_id
-                    WHERE g.status = 'offered'
-                    GROUP BY g.order_id, o.batch_id, o.grade
-                    ORDER BY g.order_id ASC
-                    LIMIT %s
+                           r.offered_grants,
+                           r.offered_quantity,
+                           r.oldest_offered_at
+                    FROM (
+                        SELECT order_id,
+                               COUNT(*) AS offered_grants,
+                               SUM(quantity) AS offered_quantity,
+                               MIN(created_at) AS oldest_offered_at
+                        FROM auction_grants
+                        WHERE status = 'offered'
+                        GROUP BY order_id
+                        ORDER BY order_id ASC
+                        LIMIT %s
+                    ) r
+                    JOIN auction_orders o ON o.order_id = r.order_id
+                    ORDER BY r.order_id ASC
                     """,
                     [limit],
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
-                    SELECT g.order_id,
+                    SELECT r.order_id,
                            o.batch_id,
                            o.grade,
-                           COUNT(*),
-                           SUM(g.quantity),
-                           MIN(g.created_at)
-                    FROM auction_grants g
-                    JOIN auction_orders o ON o.order_id = g.order_id
-                    WHERE g.status = 'offered'
-                      AND g.order_id > %s
-                    GROUP BY g.order_id, o.batch_id, o.grade
-                    ORDER BY g.order_id ASC
-                    LIMIT %s
+                           r.offered_grants,
+                           r.offered_quantity,
+                           r.oldest_offered_at
+                    FROM (
+                        SELECT order_id,
+                               COUNT(*) AS offered_grants,
+                               SUM(quantity) AS offered_quantity,
+                               MIN(created_at) AS oldest_offered_at
+                        FROM auction_grants
+                        WHERE status = 'offered'
+                          AND order_id > %s
+                        GROUP BY order_id
+                        ORDER BY order_id ASC
+                        LIMIT %s
+                    ) r
+                    JOIN auction_orders o ON o.order_id = r.order_id
+                    ORDER BY r.order_id ASC
                     """,
                     [after_order_id, limit],
                 ).fetchall()

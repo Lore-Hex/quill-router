@@ -11,6 +11,7 @@ from __future__ import annotations
 import calendar
 import inspect
 import os
+import re
 import threading
 import time
 import uuid
@@ -581,6 +582,22 @@ def test_book_docstrings_document_clock_leases_lapse_and_outbox_rules() -> None:
     assert "behind the cursor" in outbox_doc
     assert "after_outbox_id=0" in mod_doc
 
+    run_round_doc = " ".join((AuctionBook.run_round.__doc__ or "").split())
+    assert "now <= last_cleared_at" in run_round_doc
+    assert "ConflictError" in run_round_doc
+    assert "last_cleared_at < now < last_cleared_at + min_interval_seconds" in run_round_doc
+    assert run_round_doc.index("now <= last_cleared_at") < run_round_doc.index("too_soon=True")
+
+    halt_doc = " ".join((AuctionBook.halt_grade.__doc__ or "").split())
+    assert "already-halted" in halt_doc
+    assert "first halt's reason" in halt_doc
+    assert "no second" in halt_doc and "grade_halted" in halt_doc
+
+    resume_doc = " ".join((AuctionBook.resume_grade.__doc__ or "").split())
+    assert "not halted" in resume_doc
+    assert "does nothing" in resume_doc
+    assert "no ``grade_resumed`` event" in resume_doc
+
 
 def test_verify_book_statuses_refuses_divergent_status_set() -> None:
     """G7: import-time check fails if BOOK_STATUSES diverges from the partial index."""
@@ -627,45 +644,84 @@ class BookEnv:
             self.dsn, autocommit=autocommit, options=self._options(lock_timeout_ms=lock_timeout_ms)
         )
 
-    def expire_order_deadline(self, order_id: str, *, past_seconds: int = 5) -> datetime:
+    def expire_order_deadline(
+        self, order_id: str, *, past_seconds: int = 5, now: datetime | None = None
+    ) -> datetime:
         """Shift an order's created_at and deadline equally into the past so
-        deadline <= now() while preserving (deadline - created_at)."""
+        deadline <= now while preserving (deadline - created_at)."""
         with self.pool.connection() as conn, conn.transaction():
-            row = conn.execute(
-                """
-                UPDATE auction_orders
-                SET created_at = created_at - (deadline - now()) - (%s * interval '1 second'),
-                    deadline = now() - (%s * interval '1 second')
-                WHERE order_id = %s
-                RETURNING deadline
-                """,
-                [past_seconds, past_seconds, order_id],
-            ).fetchone()
+            if now is None:
+                row = conn.execute(
+                    """
+                    UPDATE auction_orders
+                    SET created_at = created_at - (deadline - now()) - (%s * interval '1 second'),
+                        deadline = now() - (%s * interval '1 second')
+                    WHERE order_id = %s
+                    RETURNING deadline
+                    """,
+                    [past_seconds, past_seconds, order_id],
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    UPDATE auction_orders
+                    SET created_at = created_at - (deadline - %s::timestamptz) - (%s * interval '1 second'),
+                        deadline = %s::timestamptz - (%s * interval '1 second')
+                    WHERE order_id = %s
+                    RETURNING deadline
+                    """,
+                    [now, past_seconds, now, past_seconds, order_id],
+                ).fetchone()
             assert row is not None
             return row[0]
 
-    def expire_grant_lease(self, grant_id: str, *, past_seconds: int = 5) -> None:
+    def expire_grant_lease(
+        self, grant_id: str, *, past_seconds: int = 5, now: datetime | None = None
+    ) -> None:
         with self.pool.connection() as conn, conn.transaction():
-            conn.execute(
-                """
-                UPDATE auction_grants
-                SET lease_expires_at = now() - (%s * interval '1 second')
-                WHERE grant_id = %s
-                """,
-                [past_seconds, grant_id],
-            )
+            if now is None:
+                conn.execute(
+                    """
+                    UPDATE auction_grants
+                    SET lease_expires_at = now() - (%s * interval '1 second')
+                    WHERE grant_id = %s
+                    """,
+                    [past_seconds, grant_id],
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE auction_grants
+                    SET lease_expires_at = %s::timestamptz - (%s * interval '1 second')
+                    WHERE grant_id = %s
+                    """,
+                    [now, past_seconds, grant_id],
+                )
 
-    def age_offered_grant(self, grant_id: str, *, age_seconds: int) -> datetime:
+    def age_offered_grant(
+        self, grant_id: str, *, age_seconds: int, now: datetime | None = None
+    ) -> datetime:
         with self.pool.connection() as conn, conn.transaction():
-            row = conn.execute(
-                """
-                UPDATE auction_grants
-                SET created_at = now() - (%s * interval '1 second')
-                WHERE grant_id = %s
-                RETURNING created_at
-                """,
-                [age_seconds, grant_id],
-            ).fetchone()
+            if now is None:
+                row = conn.execute(
+                    """
+                    UPDATE auction_grants
+                    SET created_at = now() - (%s * interval '1 second')
+                    WHERE grant_id = %s
+                    RETURNING created_at
+                    """,
+                    [age_seconds, grant_id],
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    UPDATE auction_grants
+                    SET created_at = %s::timestamptz - (%s * interval '1 second')
+                    WHERE grant_id = %s
+                    RETURNING created_at
+                    """,
+                    [now, age_seconds, grant_id],
+                ).fetchone()
             assert row is not None
             return row[0]
 
@@ -2500,71 +2556,90 @@ def test_lapse_grants_batches_eligible_grants_with_limit_and_has_more(env: BookE
     )
     book.resume_offer("off-1")
 
-    for i in range(6):
-        book.place_order(
-            order_id=f"ord-{i}",
-            grade="pro",
-            owner="buyer",
-            batch_id=f"b-{i}",
-            limit_price=50,
-            quantity=1,
-            hold_microdollars=100,
-            lifetime_seconds=3600,
-        )
-        book.record_hold_result(f"ord-{i}", refused=False)
+    t0 = datetime(2030, 6, 1, 12, 0, tzinfo=UTC)
+    t_r1 = t0 + timedelta(seconds=10)
+    t_claim = t_r1 + timedelta(seconds=5)
+    t_sweep1 = t_r1 + timedelta(seconds=30)
+    t_r2 = t_sweep1 + timedelta(seconds=5)
+    t_sweep2 = t_r2 + timedelta(seconds=10)
 
-    r1 = book.run_round("pro")
-    assert len(r1.grants) == 6
-    all_ids = [g.grant_id for g in r1.grants]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t0)
+        for i in range(6):
+            book.place_order(
+                order_id=f"ord-{i}",
+                grade="pro",
+                owner="buyer",
+                batch_id=f"b-{i}",
+                limit_price=50,
+                quantity=1,
+                hold_microdollars=100,
+                lifetime_seconds=3600,
+            )
+            book.record_hold_result(f"ord-{i}", refused=False)
 
-    # Claim the first 2 grants and expire their leases; age the next 3 offered grants;
-    # keep the 6th grant fresh so it must not lapse.
-    claimed = book.claim_grants("gw-1", limit=2, lease_seconds=300)
-    for g in claimed:
-        env.expire_grant_lease(g.grant_id)
-    for gid in all_ids[2:5]:
-        env.age_offered_grant(gid, age_seconds=120)
-    fresh_id = all_ids[5]
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_r1)
+        r1 = book.run_round("pro")
+        assert len(r1.grants) == 6
+        all_ids = [g.grant_id for g in r1.grants]
 
-    # Sweep 5 eligible grants with limit=2 -> 3 calls: (2, True), (2, True), (1, False).
-    seen: list[str] = []
-    batches: list[tuple[int, bool]] = []
-    for _ in range(10):
-        res = book.lapse_grants(offered_max_age_seconds=60, limit=2)
-        batches.append((len(res.grants), res.has_more))
-        seen.extend(g.grant_id for g in res.grants)
-        if not res.has_more:
-            break
-    else:
-        pytest.fail(f"lapse sweep did not terminate: batches={batches}")
+        # Claim the first 2 grants and expire their leases; age the next 3 offered grants;
+        # keep the 6th grant fresh (30s old at t_sweep1, 45s old at t_sweep2) so it never lapses.
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_claim)
+        claimed = book.claim_grants("gw-1", limit=2, lease_seconds=300)
+        for g in claimed:
+            env.expire_grant_lease(g.grant_id, now=t_sweep1)
+        for gid in all_ids[2:5]:
+            env.age_offered_grant(gid, age_seconds=120, now=t_sweep1)
+        fresh_id = all_ids[5]
 
-    assert batches == [(2, True), (2, True), (1, False)]
-    assert seen == sorted(all_ids[:5])
-    assert len(set(seen)) == 5
-    fresh = book.get_grant(fresh_id)
-    assert fresh is not None and fresh.status is GrantStatus.OFFERED
+        # Sweep 5 eligible grants with limit=2 -> 3 calls: (2, True), (2, True), (1, False).
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_sweep1)
+        seen: list[str] = []
+        batches: list[tuple[int, bool]] = []
+        for _ in range(10):
+            res = book.lapse_grants(offered_max_age_seconds=60, limit=2)
+            batches.append((len(res.grants), res.has_more))
+            seen.extend(g.grant_id for g in res.grants)
+            if not res.has_more:
+                break
+        else:
+            pytest.fail(f"lapse sweep did not terminate: batches={batches}")
 
-    # Exact multiple case: lapse 4 eligible grants with limit=2 -> 2 calls: (2, True), (2, False).
-    r2 = book.run_round("pro")
-    assert len(r2.grants) == 5
-    four_ids = [g.grant_id for g in r2.grants[:4]]
-    for gid in four_ids:
-        env.age_offered_grant(gid, age_seconds=120)
+        assert batches == [(2, True), (2, True), (1, False)]
+        assert seen == sorted(all_ids[:5])
+        assert len(set(seen)) == 5
+        fresh = book.get_grant(fresh_id)
+        assert fresh is not None and fresh.status is GrantStatus.OFFERED
 
-    seen_exact: list[str] = []
-    exact_batches: list[tuple[int, bool]] = []
-    for _ in range(10):
-        res = book.lapse_grants(offered_max_age_seconds=60, limit=2)
-        exact_batches.append((len(res.grants), res.has_more))
-        seen_exact.extend(g.grant_id for g in res.grants)
-        if not res.has_more:
-            break
-    else:
-        pytest.fail(f"exact-multiple lapse sweep did not terminate: batches={exact_batches}")
+        # Exact multiple case: lapse 4 eligible grants with limit=2 -> 2 calls: (2, True), (2, False).
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_r2)
+        r2 = book.run_round("pro")
+        assert len(r2.grants) == 5
+        four_ids = [g.grant_id for g in r2.grants[:4]]
+        fresh_r2_id = r2.grants[4].grant_id
+        for gid in four_ids:
+            env.age_offered_grant(gid, age_seconds=120, now=t_sweep2)
 
-    assert exact_batches == [(2, True), (2, False)]
-    assert seen_exact == sorted(four_ids)
-    assert DEFAULT_LAPSE_LIMIT <= MAX_LAPSE_LIMIT
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_sweep2)
+        seen_exact: list[str] = []
+        exact_batches: list[tuple[int, bool]] = []
+        for _ in range(10):
+            res = book.lapse_grants(offered_max_age_seconds=60, limit=2)
+            exact_batches.append((len(res.grants), res.has_more))
+            seen_exact.extend(g.grant_id for g in res.grants)
+            if not res.has_more:
+                break
+        else:
+            pytest.fail(f"exact-multiple lapse sweep did not terminate: batches={exact_batches}")
+
+        assert exact_batches == [(2, True), (2, False)]
+        assert seen_exact == sorted(four_ids)
+        fresh_after = book.get_grant(fresh_id)
+        assert fresh_after is not None and fresh_after.status is GrantStatus.OFFERED
+        fresh_r2 = book.get_grant(fresh_r2_id)
+        assert fresh_r2 is not None and fresh_r2.status is GrantStatus.OFFERED
+        assert DEFAULT_LAPSE_LIMIT <= MAX_LAPSE_LIMIT
 
     env.assert_invariants()
 
@@ -2707,7 +2782,7 @@ def test_lapse_grants_has_more_when_skipped_grant_unlocks_mid_sweep(
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
                     # Sweep skipped g1, selected g2, and is now waiting on g2's order.
-                    _wait_until_blocked_by(observer, blocker_ord2_pid, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_ord2_pid, worker=t, timeout_seconds=30.0)
                 # Release g1 unchanged before letting the sweep finish g2 and run its probe.
                 blocker_g1.rollback()
             finally:
@@ -3217,7 +3292,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
                 blocker.commit()
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -3255,7 +3330,7 @@ def test_place_order_concurrent_race_same_order_id_replays_or_conflicts(env: Boo
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
                 blocker.commit()
             finally:
                 if not blocker.closed and blocker.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
@@ -4059,8 +4134,10 @@ class _ModelGrant:
     claimed_by: str | None
     created_at: datetime
     lease_expired: bool = False
-    offered_aged: bool = False
     settled_args: tuple[int, int, int, int, int] | None = None
+    delivered_quantity: int = 0
+    weighted_tokens: int = 0
+    charged_microdollars: int = 0
 
 
 @dataclass
@@ -4420,6 +4497,9 @@ class _ReferenceModel:
         mg = self.grants[grant_id]
         if mg.status is GrantStatus.SETTLED:
             return False, False
+        units = weighted_tokens(
+            input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens
+        )
         charge = usage_cost_microdollars(
             mg.price, input_tokens=input_tokens, output_tokens=output_tokens, cached_tokens=cached_tokens
         )
@@ -4429,6 +4509,9 @@ class _ReferenceModel:
 
         mg.status = GrantStatus.SETTLED
         mg.settled_args = (delivered, input_tokens, output_tokens, cached_tokens, fee_bps)
+        mg.delivered_quantity = delivered
+        mg.weighted_tokens = units
+        mg.charged_microdollars = charge
         undelivered = mg.quantity - delivered
         if delivered > 0:
             order.state = order.state.delivered(delivered)
@@ -4448,6 +4531,8 @@ class _ReferenceModel:
         self,
         result: LapseResult,
         *,
+        offered_max_age_seconds: int,
+        now: datetime,
         limit: int,
         grade: str | None = None,
     ) -> tuple[int, int, int]:
@@ -4455,13 +4540,14 @@ class _ReferenceModel:
 
         Returns ``(lapsed_by_lease, lapsed_by_offered_age, releases_written)``.
         """
+        cutoff = now - timedelta(seconds=offered_max_age_seconds)
         eligible = sorted(
             gid
             for gid, mg in self.grants.items()
             if (grade is None or mg.grade == grade)
             and (
                 (mg.status is GrantStatus.CLAIMED and mg.lease_expired)
-                or (mg.status is GrantStatus.OFFERED and mg.offered_aged)
+                or (mg.status is GrantStatus.OFFERED and mg.created_at <= cutoff)
             )
         )
         expected_batch = eligible[:limit]
@@ -4524,6 +4610,10 @@ class _ReferenceModel:
                 assert db_grant.price == mg.price
                 assert db_grant.status is mg.status
                 assert db_grant.claimed_by == mg.claimed_by
+                assert db_grant.created_at == mg.created_at
+                assert db_grant.delivered_quantity == mg.delivered_quantity
+                assert db_grant.weighted_tokens == mg.weighted_tokens
+                assert db_grant.charged_microdollars == mg.charged_microdollars
                 if mg.status is GrantStatus.CLAIMED:
                     assert db_grant.lease_expires_at is not None
                 else:
@@ -4622,13 +4712,135 @@ def test_multi_grade_filters_and_subsecond_deadline_priority(env: BookEnv) -> No
     env.assert_invariants()
 
 
+def test_reference_model_lapse_age_threshold_and_settled_grant_fields(env: BookEnv) -> None:
+    """_ReferenceModel applies offered_max_age_seconds against grant age and
+    compares settled grants' delivered_quantity, weighted_tokens, and charge."""
+    book = env.book
+    book.add_grade("G1")
+    model = _ReferenceModel(("G1",))
+
+    t0 = datetime(2030, 6, 1, 12, 0, tzinfo=UTC)
+    clock = [t0]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: clock[0])
+
+        off = book.place_offer(
+            offer_id="off-1",
+            grade="G1",
+            owner="seller",
+            provider="p1",
+            model="m1",
+            limit_price=20_000_000,
+            max_concurrency=4,
+        )
+        model.add_offer(
+            offer_id="off-1",
+            grade="G1",
+            owner="seller",
+            provider="p1",
+            model_name="m1",
+            limit_price=20_000_000,
+            limit_bps=None,
+            max_concurrency=4,
+            db_offer=off,
+        )
+        book.resume_offer("off-1")
+        model.resume_offer("off-1")
+
+        for oid in ("ord-1", "ord-2"):
+            hold = order_hold_microdollars(40_000_000, [(100_000, 10_000)] * 2)
+            o = book.place_order(
+                order_id=oid,
+                grade="G1",
+                owner="buyer",
+                batch_id=f"batch-{oid}",
+                limit_price=40_000_000,
+                quantity=2,
+                hold_microdollars=hold,
+                lifetime_seconds=3600,
+            )
+            model.add_order(
+                order_id=oid,
+                grade="G1",
+                owner="buyer",
+                batch_id=f"batch-{oid}",
+                limit_price=40_000_000,
+                limit_bps=None,
+                quantity=2,
+                hold=hold,
+                lifetime_seconds=3600,
+                on_deadline=OnDeadline.SPOT,
+                db_order=o,
+            )
+            book.record_hold_result(oid, refused=False)
+            model.record_hold(oid, False)
+
+        clock[0] = t0 + timedelta(seconds=10)
+        r = book.run_round("G1")
+        assert r.round is not None
+        db_grade = book.get_grade("G1")
+        assert db_grade is not None
+        model.run_round("G1", None, r, book.get_round(r.round.clear_id), db_grade)
+        g_settle, g_age = r.grants[0].grant_id, r.grants[1].grant_id
+
+        # Claim and settle the first grant; assert_matches_db checks settled fields.
+        clock[0] = t0 + timedelta(seconds=15)
+        claimed = book.claim_grants("gw-1", limit=1, lease_seconds=300)
+        model.claim_grants("gw-1", 1, claimed)
+        assert claimed[0].grant_id == g_settle
+        book.settle_grant(
+            g_settle,
+            "gw-1",
+            delivered_quantity=1,
+            input_tokens=20_000,
+            output_tokens=2_000,
+            cached_tokens=4_000,
+            fee_bps=500,
+        )
+        model.settle_grant(g_settle, 1, 20_000, 2_000, 4_000, 500)
+        model.assert_matches_db(book)
+
+        # Mutating any settled field on the model must be caught by assert_matches_db.
+        mg_s = model.grants[g_settle]
+        assert mg_s.delivered_quantity == 1 and mg_s.weighted_tokens > 0 and mg_s.charged_microdollars > 0
+        for attr in ("delivered_quantity", "weighted_tokens", "charged_microdollars"):
+            orig = getattr(mg_s, attr)
+            setattr(mg_s, attr, orig + 1)
+            with pytest.raises(AssertionError):
+                model.assert_matches_db(book)
+            setattr(mg_s, attr, orig)
+
+        # Age the second offered grant by 120s: ineligible at 3600s and 121s, eligible at 120s.
+        clock[0] = t0 + timedelta(seconds=20)
+        new_created = env.age_offered_grant(g_age, age_seconds=120, now=clock[0])
+        model.grants[g_age].created_at = new_created.astimezone(UTC)
+
+        for too_high in (3600, 121):
+            res_none = book.lapse_grants(offered_max_age_seconds=too_high, limit=10)
+            by_lease, by_age, _ = model.lapse_grants(
+                res_none, offered_max_age_seconds=too_high, now=clock[0], limit=10
+            )
+            assert (by_lease, by_age) == (0, 0)
+            model.assert_matches_db(book)
+
+        res_exact = book.lapse_grants(offered_max_age_seconds=120, limit=10)
+        by_lease, by_age, _ = model.lapse_grants(
+            res_exact, offered_max_age_seconds=120, now=clock[0], limit=10
+        )
+        assert (by_lease, by_age) == (0, 1)
+        model.assert_matches_db(book)
+
+    env.assert_invariants()
+
+
 # 30 seeded sequences of 18-26 random operations each (~650 transactional steps against PG),
 # each seeded with a crossing live offer and funded order so every trading/money path runs.
 _MODEL_SEQUENCES = 30
 
 
+@pytest.mark.parametrize("model_seed", [20261205, 20261206, 20261209])
 def test_random_operation_sequences_match_pure_model(
-    pg_dsn: str, admin_conn: psycopg.Connection[Any]
+    pg_dsn: str, admin_conn: psycopg.Connection[Any], model_seed: int
 ) -> None:
     coverage: dict[str, int] = {
         "grants_created": 0,
@@ -4646,515 +4858,530 @@ def test_random_operation_sequences_match_pure_model(
         "releases": 0,
     }
 
-    @seed(20261205)
+    @seed(model_seed)
     @settings(max_examples=_MODEL_SEQUENCES, deadline=None, database=None)
     @given(st.data())
     def _run_sequence(data: st.DataObject) -> None:
         env = _create_env(pg_dsn, admin_conn, max_size=2)
+        clock = [datetime(2030, 1, 1, 0, 0, tzinfo=UTC)]
         try:
-            book = env.book
-            grades = ("G1", "G2")
-            for grade in grades:
-                book.add_grade(grade)
-            model = _ReferenceModel(grades)
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(book_mod, "_clock_timestamp", lambda _conn: clock[0])
+                book = env.book
+                grades = ("G1", "G2")
+                for grade in grades:
+                    book.add_grade(grade)
+                model = _ReferenceModel(grades)
 
-            buyers = ("acct-b1", "acct-b2", "acct-both")
-            sellers = ("acct-s1", "acct-both")
-            next_offer_num = 1
-            next_order_num = 1
+                buyers = ("acct-b1", "acct-b2", "acct-both")
+                sellers = ("acct-s1", "acct-both")
+                next_offer_num = 1
+                next_order_num = 1
 
-            # Seed live offers and funded orders across both grades so rounds clear
-            # multiple grants (including multi-grant orders) and grade filters matter.
-            for fid, grade, owner, price, cap in (
-                ("off-0a", "G1", "acct-s1", 15_000_000, 3),
-                ("off-0b", "G1", "acct-s1", 20_000_000, 4),
-                ("off-0c", "G2", "acct-s1", 18_000_000, 3),
-            ):
-                seed_off = book.place_offer(
-                    offer_id=fid,
-                    grade=grade,
-                    owner=owner,
-                    provider=f"prov-{fid}",
-                    model=f"m-{fid}",
-                    limit_price=price,
-                    max_concurrency=cap,
-                )
-                model.add_offer(
-                    offer_id=fid,
-                    grade=grade,
-                    owner=owner,
-                    provider=f"prov-{fid}",
-                    model_name=f"m-{fid}",
-                    limit_price=price,
-                    limit_bps=None,
-                    max_concurrency=cap,
-                    db_offer=seed_off,
-                )
-                book.resume_offer(fid)
-                model.resume_offer(fid)
-
-            for oid, grade, owner, ceiling, qty in (
-                ("ord-0a", "G1", "acct-b1", 40_000_000, 5),
-                ("ord-0b", "G1", "acct-b2", 35_000_000, 4),
-                ("ord-0c", "G2", "acct-b1", 40_000_000, 3),
-            ):
-                seed_hold = order_hold_microdollars(ceiling, [(100_000, 10_000)] * qty)
-                seed_ord = book.place_order(
-                    order_id=oid,
-                    grade=grade,
-                    owner=owner,
-                    batch_id=f"batch-{oid}",
-                    limit_price=ceiling,
-                    limit_bps=None,
-                    quantity=qty,
-                    hold_microdollars=seed_hold,
-                    lifetime_seconds=3600,
-                    on_deadline=OnDeadline.SPOT,
-                )
-                model.add_order(
-                    order_id=oid,
-                    grade=grade,
-                    owner=owner,
-                    batch_id=f"batch-{oid}",
-                    limit_price=ceiling,
-                    limit_bps=None,
-                    quantity=qty,
-                    hold=seed_hold,
-                    lifetime_seconds=3600,
-                    on_deadline=OnDeadline.SPOT,
-                    db_order=seed_ord,
-                )
-                book.record_hold_result(oid, refused=False)
-                if model.record_hold(oid, False):
-                    coverage["releases"] += 1
-
-            steps = data.draw(st.integers(18, 26))
-            for _ in range(steps):
-                actions: list[str] = []
-
-                non_withdrawn = [fid for fid, f in model.offers.items() if f.status is not OfferStatus.WITHDRAWN]
-                paused_offers = [fid for fid, f in model.offers.items() if f.status is OfferStatus.PAUSED]
-                live_or_paused = [
-                    fid for fid, f in model.offers.items() if f.status in (OfferStatus.LIVE, OfferStatus.PAUSED)
-                ]
-                suspended_offers = [fid for fid, f in model.offers.items() if f.status is OfferStatus.SUSPENDED]
-                ready_grades = [
-                    g
-                    for g in grades
-                    if (
-                        not model.halted[g]
-                        and any(
-                            f.grade == g
-                            and f.status is OfferStatus.LIVE
-                            and free_capacity(f.max_concurrency, f.in_flight) > 0
-                            for f in model.offers.values()
-                        )
-                        and any(
-                            o.grade == g and o.state.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
-                            for o in model.orders.values()
-                        )
+                # Seed live offers and funded orders across both grades so rounds clear
+                # multiple grants (including multi-grant orders) and grade filters matter.
+                for fid, grade, owner, price, cap in (
+                    ("off-0a", "G1", "acct-s1", 15_000_000, 3),
+                    ("off-0b", "G1", "acct-s1", 20_000_000, 4),
+                    ("off-0c", "G2", "acct-s1", 18_000_000, 3),
+                ):
+                    seed_off = book.place_offer(
+                        offer_id=fid,
+                        grade=grade,
+                        owner=owner,
+                        provider=f"prov-{fid}",
+                        model=f"m-{fid}",
+                        limit_price=price,
+                        max_concurrency=cap,
                     )
-                    or any(
-                        o.grade == g
-                        and o.expired_clock
-                        and o.state.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
-                        for o in model.orders.values()
+                    model.add_offer(
+                        offer_id=fid,
+                        grade=grade,
+                        owner=owner,
+                        provider=f"prov-{fid}",
+                        model_name=f"m-{fid}",
+                        limit_price=price,
+                        limit_bps=None,
+                        max_concurrency=cap,
+                        db_offer=seed_off,
                     )
-                ]
-                offered_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.OFFERED]
-                claimed_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.CLAIMED]
-                settled_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.SETTLED]
-
-                # Bias the trading pipeline (clear -> claim -> settle/lapse) strongly so every
-                # money path is hit heavily across the seeded run.
-                if ready_grades:
-                    actions.extend(["run_round"] * 8)
-                else:
-                    actions.append("run_round")
-
-                if offered_grants:
-                    actions.extend(["claim_grants"] * 8 + ["age_and_lapse"] * 4)
-                if claimed_grants:
-                    actions.extend(
-                        ["settle_grant"] * 10 + ["expire_lease_and_lapse"] * 5 + ["renew_lease"]
-                    )
-                if settled_grants:
-                    actions.append("replay_settle")
-
-                unanswered_holds = [oid for oid, rows in model.outbox.items() if not rows[0].applied]
-                answered_holds = [oid for oid, rows in model.outbox.items() if rows[0].applied]
-                if unanswered_holds:
-                    actions.extend(["record_hold"] * 5)
-                if answered_holds:
-                    actions.append("replay_hold")
-
-                actions.extend(["place_order"] * 3 + ["place_offer"] * 2)
-                if any(model.halted.values()):
-                    actions.extend(["toggle_halt"] * 6)
-                else:
-                    actions.append("toggle_halt")
-
-                if paused_offers:
-                    actions.extend(["resume_offer"] * 3)
-                if len(live_or_paused) > 1:
-                    actions.extend(["pause_offer", "suspend_offer"])
-                if suspended_offers:
-                    actions.append("lift_suspension")
-                if len(non_withdrawn) > 1:
-                    actions.append("withdraw_offer")
-                if non_withdrawn:
-                    actions.extend(["change_limit", "change_capacity"])
-
-                cancelable = [
-                    oid
-                    for oid, o in model.orders.items()
-                    if o.state.status in (OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
-                    or (o.state.status is OrderStatus.FILLED and not o.state.is_final)
-                ]
-                cancelable_with_granted = [oid for oid in cancelable if model.orders[oid].state.granted > 0]
-                if cancelable:
-                    actions.append("cancel_order")
-                if cancelable_with_granted:
-                    actions.extend(["cancel_granted_order"] * 3)
-
-                expirable = [oid for oid, o in model.orders.items() if not o.expired_clock and not o.state.is_final]
-                if expirable:
-                    actions.extend(["expire_deadline"] * 3)
-
-                applicable_outbox = [
-                    (oid, idx)
-                    for oid, rows in model.outbox.items()
-                    for idx, row in enumerate(rows)
-                    if idx > 0 and not row.applied and all(r.applied for r in rows[:idx])
-                ]
-                if applicable_outbox:
-                    actions.extend(["apply_outbox"] * 2)
-
-                action = data.draw(st.sampled_from(actions))
-
-                if action == "place_offer":
-                    fid = f"off-{next_offer_num}"
-                    next_offer_num += 1
-                    grade = data.draw(st.sampled_from(grades))
-                    owner = data.draw(st.sampled_from(sellers))
-                    pegged = data.draw(st.sampled_from([False, False, True]))
-                    cap = data.draw(st.integers(1, 6))
-                    provider = f"prov-{fid}"
-                    model_name = f"m-{fid}"
-                    if pegged:
-                        bps = data.draw(st.sampled_from([3_000, 5_000, 8_000]))
-                        off = book.place_offer(
-                            offer_id=fid,
-                            grade=grade,
-                            owner=owner,
-                            provider=provider,
-                            model=model_name,
-                            limit_bps=bps,
-                            max_concurrency=cap,
-                        )
-                        model.add_offer(
-                            offer_id=fid,
-                            grade=grade,
-                            owner=owner,
-                            provider=provider,
-                            model_name=model_name,
-                            limit_price=None,
-                            limit_bps=bps,
-                            max_concurrency=cap,
-                            db_offer=off,
-                        )
-                    else:
-                        lp = data.draw(st.sampled_from([10_000_000, 20_000_000, 25_000_000]))
-                        off = book.place_offer(
-                            offer_id=fid,
-                            grade=grade,
-                            owner=owner,
-                            provider=provider,
-                            model=model_name,
-                            limit_price=lp,
-                            max_concurrency=cap,
-                        )
-                        model.add_offer(
-                            offer_id=fid,
-                            grade=grade,
-                            owner=owner,
-                            provider=provider,
-                            model_name=model_name,
-                            limit_price=lp,
-                            limit_bps=None,
-                            max_concurrency=cap,
-                            db_offer=off,
-                        )
-                    if data.draw(st.sampled_from([True, True, True, False])):
-                        book.resume_offer(fid)
-                        model.resume_offer(fid)
-
-                elif action == "resume_offer":
-                    fid = data.draw(st.sampled_from(paused_offers))
                     book.resume_offer(fid)
                     model.resume_offer(fid)
 
-                elif action == "pause_offer":
-                    fid = data.draw(st.sampled_from(live_or_paused))
-                    cause = data.draw(st.sampled_from(["", OFFER_PAUSED_FOR_ERRORS]))
-                    book.pause_offer(fid, paused_for=cause)
-                    model.pause_offer(fid, cause)
+                for oid, grade, owner, ceiling, qty in (
+                    ("ord-0a", "G1", "acct-b1", 40_000_000, 5),
+                    ("ord-0b", "G1", "acct-b2", 35_000_000, 4),
+                    ("ord-0c", "G2", "acct-b1", 40_000_000, 3),
+                ):
+                    seed_hold = order_hold_microdollars(ceiling, [(100_000, 10_000)] * qty)
+                    seed_ord = book.place_order(
+                        order_id=oid,
+                        grade=grade,
+                        owner=owner,
+                        batch_id=f"batch-{oid}",
+                        limit_price=ceiling,
+                        limit_bps=None,
+                        quantity=qty,
+                        hold_microdollars=seed_hold,
+                        lifetime_seconds=3600,
+                        on_deadline=OnDeadline.SPOT,
+                    )
+                    model.add_order(
+                        order_id=oid,
+                        grade=grade,
+                        owner=owner,
+                        batch_id=f"batch-{oid}",
+                        limit_price=ceiling,
+                        limit_bps=None,
+                        quantity=qty,
+                        hold=seed_hold,
+                        lifetime_seconds=3600,
+                        on_deadline=OnDeadline.SPOT,
+                        db_order=seed_ord,
+                    )
+                    book.record_hold_result(oid, refused=False)
+                    if model.record_hold(oid, False):
+                        coverage["releases"] += 1
 
-                elif action == "suspend_offer":
-                    fid = data.draw(st.sampled_from(live_or_paused))
-                    book.suspend_offer(fid)
-                    model.suspend_offer(fid)
+                steps = data.draw(st.integers(18, 26))
+                for _ in range(steps):
+                    clock[0] += timedelta(milliseconds=10)
+                    actions: list[str] = []
 
-                elif action == "lift_suspension":
-                    fid = data.draw(st.sampled_from(suspended_offers))
-                    book.lift_offer_suspension(fid)
-                    model.lift_suspension(fid)
-
-                elif action == "withdraw_offer":
-                    fid = data.draw(st.sampled_from(non_withdrawn))
-                    book.withdraw_offer(fid)
-                    model.withdraw_offer(fid)
-
-                elif action == "change_limit":
-                    fid = data.draw(st.sampled_from(non_withdrawn))
-                    if data.draw(st.sampled_from([False, False, True])):
-                        bps = data.draw(st.sampled_from([3_000, 6_000, 9_000]))
-                        updated = book.change_offer_limit(fid, limit_bps=bps)
-                        model.change_offer_limit(fid, None, bps, updated)
-                    else:
-                        lp = data.draw(st.sampled_from([10_000_000, 20_000_000, 30_000_000]))
-                        updated = book.change_offer_limit(fid, limit_price=lp)
-                        model.change_offer_limit(fid, lp, None, updated)
-
-                elif action == "change_capacity":
-                    fid = data.draw(st.sampled_from(non_withdrawn))
-                    cap = data.draw(st.integers(0, 8))
-                    updated = book.change_offer_capacity(fid, cap)
-                    model.change_offer_capacity(fid, cap, updated)
-
-                elif action == "place_order":
-                    grade = data.draw(st.sampled_from(grades))
-                    if model.halted[grade]:
-                        with pytest.raises(RuleError, match="halted"):
-                            book.place_order(
-                                order_id=f"halted-{next_order_num}",
-                                grade=grade,
-                                owner="acct-b1",
-                                batch_id=f"bh-{next_order_num}",
-                                limit_price=20_000_000,
-                                quantity=1,
-                                hold_microdollars=10_000,
-                                lifetime_seconds=300,
+                    non_withdrawn = [fid for fid, f in model.offers.items() if f.status is not OfferStatus.WITHDRAWN]
+                    paused_offers = [fid for fid, f in model.offers.items() if f.status is OfferStatus.PAUSED]
+                    live_or_paused = [
+                        fid for fid, f in model.offers.items() if f.status in (OfferStatus.LIVE, OfferStatus.PAUSED)
+                    ]
+                    suspended_offers = [fid for fid, f in model.offers.items() if f.status is OfferStatus.SUSPENDED]
+                    ready_grades = [
+                        g
+                        for g in grades
+                        if (
+                            not model.halted[g]
+                            and any(
+                                f.grade == g
+                                and f.status is OfferStatus.LIVE
+                                and free_capacity(f.max_concurrency, f.in_flight) > 0
+                                for f in model.offers.values()
                             )
-                    else:
-                        oid = f"ord-{next_order_num}"
-                        next_order_num += 1
-                        owner = data.draw(st.sampled_from(buyers))
-                        qty = data.draw(st.integers(2, 5))
-                        ceiling = data.draw(st.sampled_from([30_000_000, 40_000_000, 50_000_000]))
-                        order_bps = data.draw(st.sampled_from([None, None, 8_000, 12_000]))
-                        lifetime = data.draw(st.sampled_from([60, 300, 3600]))
-                        on_dl = data.draw(st.sampled_from([OnDeadline.SPOT, OnDeadline.CANCEL]))
-                        batch_id = f"batch-{oid}"
-                        # Size hold generously for max 100k input + 10k output per request.
-                        hold = order_hold_microdollars(ceiling, [(100_000, 10_000)] * qty)
-                        ord_obj = book.place_order(
-                            order_id=oid,
-                            grade=grade,
-                            owner=owner,
-                            batch_id=batch_id,
-                            limit_price=ceiling,
-                            limit_bps=order_bps,
-                            quantity=qty,
-                            hold_microdollars=hold,
-                            lifetime_seconds=lifetime,
-                            on_deadline=on_dl,
+                            and any(
+                                o.grade == g and o.state.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
+                                for o in model.orders.values()
+                            )
                         )
-                        model.add_order(
-                            order_id=oid,
-                            grade=grade,
-                            owner=owner,
-                            batch_id=batch_id,
-                            limit_price=ceiling,
-                            limit_bps=order_bps,
-                            quantity=qty,
-                            hold=hold,
-                            lifetime_seconds=lifetime,
-                            on_deadline=on_dl,
-                            db_order=ord_obj,
+                        or any(
+                            o.grade == g
+                            and o.expired_clock
+                            and o.state.status in (OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
+                            for o in model.orders.values()
                         )
+                    ]
+                    offered_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.OFFERED]
+                    claimed_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.CLAIMED]
+                    settled_grants = [gid for gid, g in model.grants.items() if g.status is GrantStatus.SETTLED]
 
-                elif action == "record_hold":
-                    oid = data.draw(st.sampled_from(unanswered_holds))
-                    refused = data.draw(st.sampled_from([False, False, False, False, False, True]))
-                    book.record_hold_result(oid, refused=refused)
-                    if model.record_hold(oid, refused):
-                        coverage["releases"] += 1
-
-                elif action == "replay_hold":
-                    oid = data.draw(st.sampled_from(answered_holds))
-                    prev_refused = model.outbox[oid][0].refused
-                    book.record_hold_result(oid, refused=prev_refused)
-
-                elif action in ("cancel_order", "cancel_granted_order"):
-                    pool_oids = cancelable_with_granted if action == "cancel_granted_order" else cancelable
-                    oid = data.draw(st.sampled_from(pool_oids))
-                    book.cancel_order(oid)
-                    had_granted, released = model.cancel_order(oid)
-                    if had_granted:
-                        coverage["cancels_with_granted"] += 1
-                    if released:
-                        coverage["releases"] += 1
-
-                elif action == "toggle_halt":
-                    halted_grades = [g for g in grades if model.halted[g]]
-                    grade = data.draw(st.sampled_from(halted_grades if halted_grades else grades))
-                    if model.halted[grade]:
-                        book.resume_grade(grade)
-                        model.halted[grade] = False
+                    # Bias the trading pipeline (clear -> claim -> settle/lapse) strongly so every
+                    # money path is hit heavily across the seeded run.
+                    if ready_grades:
+                        actions.extend(["run_round"] * 8)
                     else:
-                        book.halt_grade(grade, "test-halt")
-                        model.halted[grade] = True
+                        actions.append("run_round")
 
-                elif action == "expire_deadline":
-                    oid = data.draw(st.sampled_from(expirable))
-                    new_dl = env.expire_order_deadline(oid)
-                    model.orders[oid].deadline_us = _model_deadline_us(new_dl)
-                    model.orders[oid].expired_clock = True
-
-                elif action == "run_round":
-                    grade = data.draw(st.sampled_from(ready_grades if ready_grades else grades))
-                    idx = data.draw(st.sampled_from([100_000_000, 133_000_000, 200_000_000, None]))
-                    res = book.run_round(grade, index_level=idx)
-                    stored_round = book.get_round(res.round.clear_id) if res.round is not None else None
-                    db_grade = book.get_grade(grade)
-                    assert db_grade is not None
-                    exp_count, created_count, rel_count = model.run_round(grade, idx, res, stored_round, db_grade)
-                    coverage["deadline_expiries"] += exp_count
-                    coverage["grants_created"] += created_count
-                    coverage["releases"] += rel_count
-
-                elif action == "claim_grants":
-                    gw = data.draw(st.sampled_from(["gw-1", "gw-2"]))
-                    lim = data.draw(st.integers(1, 3))
-                    claim_grade = data.draw(st.sampled_from([None, "G1", "G2"]))
-                    claimed = book.claim_grants(gw, limit=lim, lease_seconds=300, grade=claim_grade)
-                    n_claimed = model.claim_grants(gw, lim, claimed, grade=claim_grade)
-                    coverage["grants_claimed"] += n_claimed
-                    if claim_grade is not None and n_claimed > 0:
-                        coverage["filtered_claims"] += 1
-
-                elif action == "renew_lease":
-                    gid = data.draw(st.sampled_from(claimed_grants))
-                    renew_gw = model.grants[gid].claimed_by
-                    assert renew_gw is not None
-                    book.renew_lease(gid, renew_gw, lease_seconds=600)
-                    model.grants[gid].lease_expired = False
-
-                elif action == "settle_grant":
-                    gid = data.draw(st.sampled_from(claimed_grants))
-                    mg = model.grants[gid]
-                    assert mg.claimed_by is not None
-                    if mg.quantity > 1:
-                        mode = data.draw(st.sampled_from(["partial", "full", "full", "partial", "zero"]))
-                    else:
-                        mode = data.draw(st.sampled_from(["full", "full", "full", "zero"]))
-                    if mode == "zero":
-                        delivered = 0
-                        inp = out = cached = 0
-                    else:
-                        delivered = (
-                            mg.quantity
-                            if mode == "full"
-                            else data.draw(st.integers(1, mg.quantity - 1))
+                    if offered_grants:
+                        actions.extend(["claim_grants"] * 8 + ["age_and_lapse"] * 4)
+                    if claimed_grants:
+                        actions.extend(
+                            ["settle_grant"] * 10 + ["expire_lease_and_lapse"] * 5 + ["renew_lease"]
                         )
-                        if data.draw(st.sampled_from([False, False, False, True])):
-                            # Positive delivery whose token cost rounds to zero microdollars.
-                            inp = 0
-                            out = 0
-                            cached = data.draw(st.integers(0, 5))
+                    if settled_grants:
+                        actions.append("replay_settle")
+
+                    unanswered_holds = [oid for oid, rows in model.outbox.items() if not rows[0].applied]
+                    answered_holds = [oid for oid, rows in model.outbox.items() if rows[0].applied]
+                    if unanswered_holds:
+                        actions.extend(["record_hold"] * 5)
+                    if answered_holds:
+                        actions.append("replay_hold")
+
+                    actions.extend(["place_order"] * 3 + ["place_offer"] * 2)
+                    if any(model.halted.values()):
+                        actions.extend(["toggle_halt"] * 6)
+                    else:
+                        actions.append("toggle_halt")
+
+                    if paused_offers:
+                        actions.extend(["resume_offer"] * 3)
+                    if len(live_or_paused) > 1:
+                        actions.extend(["pause_offer", "suspend_offer"])
+                    if suspended_offers:
+                        actions.append("lift_suspension")
+                    if len(non_withdrawn) > 1:
+                        actions.append("withdraw_offer")
+                    if non_withdrawn:
+                        actions.extend(["change_limit", "change_capacity"])
+
+                    cancelable = [
+                        oid
+                        for oid, o in model.orders.items()
+                        if o.state.status in (OrderStatus.PENDING_NEW, OrderStatus.NEW, OrderStatus.PARTIALLY_FILLED)
+                        or (o.state.status is OrderStatus.FILLED and not o.state.is_final)
+                    ]
+                    cancelable_with_granted = [oid for oid in cancelable if model.orders[oid].state.granted > 0]
+                    if cancelable:
+                        actions.append("cancel_order")
+                    if cancelable_with_granted:
+                        actions.extend(["cancel_granted_order"] * 4)
+
+                    expirable = [oid for oid, o in model.orders.items() if not o.expired_clock and not o.state.is_final]
+                    if expirable:
+                        actions.extend(["expire_deadline"] * 3)
+
+                    applicable_outbox = [
+                        (oid, idx)
+                        for oid, rows in model.outbox.items()
+                        for idx, row in enumerate(rows)
+                        if idx > 0 and not row.applied and all(r.applied for r in rows[:idx])
+                    ]
+                    if applicable_outbox:
+                        actions.extend(["apply_outbox"] * 2)
+
+                    action = data.draw(st.sampled_from(actions))
+
+                    if action == "place_offer":
+                        fid = f"off-{next_offer_num}"
+                        next_offer_num += 1
+                        grade = data.draw(st.sampled_from(grades))
+                        owner = data.draw(st.sampled_from(sellers))
+                        pegged = data.draw(st.sampled_from([False, False, True]))
+                        cap = data.draw(st.integers(1, 6))
+                        provider = f"prov-{fid}"
+                        model_name = f"m-{fid}"
+                        if pegged:
+                            bps = data.draw(st.sampled_from([3_000, 5_000, 8_000]))
+                            off = book.place_offer(
+                                offer_id=fid,
+                                grade=grade,
+                                owner=owner,
+                                provider=provider,
+                                model=model_name,
+                                limit_bps=bps,
+                                max_concurrency=cap,
+                            )
+                            model.add_offer(
+                                offer_id=fid,
+                                grade=grade,
+                                owner=owner,
+                                provider=provider,
+                                model_name=model_name,
+                                limit_price=None,
+                                limit_bps=bps,
+                                max_concurrency=cap,
+                                db_offer=off,
+                            )
                         else:
-                            inp = data.draw(st.integers(10_000, 50_000 * delivered))
-                            out = data.draw(st.integers(1_000, 5_000 * delivered))
-                            cached = data.draw(st.integers(0, 10_000 * delivered))
-                    fee_bps = data.draw(st.sampled_from([0, 500, 1234, 10_000]))
-                    book.settle_grant(
-                        gid,
-                        mg.claimed_by,
-                        delivered_quantity=delivered,
-                        input_tokens=inp,
-                        output_tokens=out,
-                        cached_tokens=cached,
-                        fee_bps=fee_bps,
-                    )
-                    charge_written, release_written = model.settle_grant(
-                        gid, delivered, inp, out, cached, fee_bps
-                    )
-                    if delivered == mg.quantity:
-                        coverage["settlements_full"] += 1
-                    elif delivered > 0:
-                        coverage["settlements_partial"] += 1
-                    if delivered > 0 and not charge_written:
-                        coverage["settlements_positive_zero_charge"] += 1
-                    if charge_written:
-                        coverage["charge_instructions"] += 1
-                    if release_written:
-                        coverage["releases"] += 1
+                            lp = data.draw(st.sampled_from([10_000_000, 20_000_000, 25_000_000]))
+                            off = book.place_offer(
+                                offer_id=fid,
+                                grade=grade,
+                                owner=owner,
+                                provider=provider,
+                                model=model_name,
+                                limit_price=lp,
+                                max_concurrency=cap,
+                            )
+                            model.add_offer(
+                                offer_id=fid,
+                                grade=grade,
+                                owner=owner,
+                                provider=provider,
+                                model_name=model_name,
+                                limit_price=lp,
+                                limit_bps=None,
+                                max_concurrency=cap,
+                                db_offer=off,
+                            )
+                        if data.draw(st.sampled_from([True, True, True, False])):
+                            book.resume_offer(fid)
+                            model.resume_offer(fid)
 
-                elif action == "replay_settle":
-                    gid = data.draw(st.sampled_from(settled_grants))
-                    mg = model.grants[gid]
-                    assert mg.claimed_by is not None and mg.settled_args is not None
-                    deliv, inp, out, cached, fee_bps = mg.settled_args
-                    book.settle_grant(
-                        gid,
-                        mg.claimed_by,
-                        delivered_quantity=deliv,
-                        input_tokens=inp,
-                        output_tokens=out,
-                        cached_tokens=cached,
-                        fee_bps=fee_bps,
-                    )
+                    elif action == "resume_offer":
+                        fid = data.draw(st.sampled_from(paused_offers))
+                        book.resume_offer(fid)
+                        model.resume_offer(fid)
 
-                elif action == "expire_lease_and_lapse":
-                    gid = data.draw(st.sampled_from(claimed_grants))
-                    mg = model.grants[gid]
-                    env.expire_grant_lease(gid)
-                    mg.lease_expired = True
-                    lapse_lim = data.draw(st.sampled_from([1, 2, 10]))
-                    lapse_grade = data.draw(st.sampled_from([None, mg.grade, "G1", "G2"]))
-                    lapsed = book.lapse_grants(offered_max_age_seconds=3600, grade=lapse_grade, limit=lapse_lim)
-                    by_lease, by_age, rel_count = model.lapse_grants(lapsed, limit=lapse_lim, grade=lapse_grade)
-                    coverage["lapses_lease"] += by_lease
-                    coverage["lapses_offered_age"] += by_age
-                    if lapse_grade is not None and (by_lease + by_age) > 0:
-                        coverage["filtered_lapses"] += 1
-                    coverage["releases"] += rel_count
+                    elif action == "pause_offer":
+                        fid = data.draw(st.sampled_from(live_or_paused))
+                        cause = data.draw(st.sampled_from(["", OFFER_PAUSED_FOR_ERRORS]))
+                        book.pause_offer(fid, paused_for=cause)
+                        model.pause_offer(fid, cause)
 
-                elif action == "age_and_lapse":
-                    gid = data.draw(st.sampled_from(offered_grants))
-                    mg = model.grants[gid]
-                    new_created = env.age_offered_grant(gid, age_seconds=120)
-                    mg.created_at = new_created
-                    mg.offered_aged = True
-                    lapse_lim = data.draw(st.sampled_from([1, 2, 10]))
-                    lapse_grade = data.draw(st.sampled_from([None, mg.grade, "G1", "G2"]))
-                    lapsed = book.lapse_grants(offered_max_age_seconds=60, grade=lapse_grade, limit=lapse_lim)
-                    by_lease, by_age, rel_count = model.lapse_grants(lapsed, limit=lapse_lim, grade=lapse_grade)
-                    coverage["lapses_lease"] += by_lease
-                    coverage["lapses_offered_age"] += by_age
-                    if lapse_grade is not None and (by_lease + by_age) > 0:
-                        coverage["filtered_lapses"] += 1
-                    coverage["releases"] += rel_count
+                    elif action == "suspend_offer":
+                        fid = data.draw(st.sampled_from(live_or_paused))
+                        book.suspend_offer(fid)
+                        model.suspend_offer(fid)
 
-                elif action == "apply_outbox":
-                    oid, idx = data.draw(st.sampled_from(applicable_outbox))
-                    db_rows = book.list_order_outbox(oid)
-                    book.mark_ledger_instruction_applied(db_rows[idx].outbox_id)
-                    model.mark_outbox_applied(oid, idx)
+                    elif action == "lift_suspension":
+                        fid = data.draw(st.sampled_from(suspended_offers))
+                        book.lift_offer_suspension(fid)
+                        model.lift_suspension(fid)
 
-                model.assert_matches_db(book)
-                env.assert_invariants()
+                    elif action == "withdraw_offer":
+                        fid = data.draw(st.sampled_from(non_withdrawn))
+                        book.withdraw_offer(fid)
+                        model.withdraw_offer(fid)
+
+                    elif action == "change_limit":
+                        fid = data.draw(st.sampled_from(non_withdrawn))
+                        if data.draw(st.sampled_from([False, False, True])):
+                            bps = data.draw(st.sampled_from([3_000, 6_000, 9_000]))
+                            updated = book.change_offer_limit(fid, limit_bps=bps)
+                            model.change_offer_limit(fid, None, bps, updated)
+                        else:
+                            lp = data.draw(st.sampled_from([10_000_000, 20_000_000, 30_000_000]))
+                            updated = book.change_offer_limit(fid, limit_price=lp)
+                            model.change_offer_limit(fid, lp, None, updated)
+
+                    elif action == "change_capacity":
+                        fid = data.draw(st.sampled_from(non_withdrawn))
+                        cap = data.draw(st.integers(0, 8))
+                        updated = book.change_offer_capacity(fid, cap)
+                        model.change_offer_capacity(fid, cap, updated)
+
+                    elif action == "place_order":
+                        grade = data.draw(st.sampled_from(grades))
+                        if model.halted[grade]:
+                            with pytest.raises(RuleError, match="halted"):
+                                book.place_order(
+                                    order_id=f"halted-{next_order_num}",
+                                    grade=grade,
+                                    owner="acct-b1",
+                                    batch_id=f"bh-{next_order_num}",
+                                    limit_price=20_000_000,
+                                    quantity=1,
+                                    hold_microdollars=10_000,
+                                    lifetime_seconds=300,
+                                )
+                        else:
+                            oid = f"ord-{next_order_num}"
+                            next_order_num += 1
+                            owner = data.draw(st.sampled_from(buyers))
+                            qty = data.draw(st.integers(2, 5))
+                            ceiling = data.draw(st.sampled_from([30_000_000, 40_000_000, 50_000_000]))
+                            order_bps = data.draw(st.sampled_from([None, None, 8_000, 12_000]))
+                            lifetime = data.draw(st.sampled_from([60, 300, 3600]))
+                            on_dl = data.draw(st.sampled_from([OnDeadline.SPOT, OnDeadline.CANCEL]))
+                            batch_id = f"batch-{oid}"
+                            # Size hold generously for max 100k input + 10k output per request.
+                            hold = order_hold_microdollars(ceiling, [(100_000, 10_000)] * qty)
+                            ord_obj = book.place_order(
+                                order_id=oid,
+                                grade=grade,
+                                owner=owner,
+                                batch_id=batch_id,
+                                limit_price=ceiling,
+                                limit_bps=order_bps,
+                                quantity=qty,
+                                hold_microdollars=hold,
+                                lifetime_seconds=lifetime,
+                                on_deadline=on_dl,
+                            )
+                            model.add_order(
+                                order_id=oid,
+                                grade=grade,
+                                owner=owner,
+                                batch_id=batch_id,
+                                limit_price=ceiling,
+                                limit_bps=order_bps,
+                                quantity=qty,
+                                hold=hold,
+                                lifetime_seconds=lifetime,
+                                on_deadline=on_dl,
+                                db_order=ord_obj,
+                            )
+
+                    elif action == "record_hold":
+                        oid = data.draw(st.sampled_from(unanswered_holds))
+                        refused = data.draw(st.sampled_from([False, False, False, False, False, True]))
+                        book.record_hold_result(oid, refused=refused)
+                        if model.record_hold(oid, refused):
+                            coverage["releases"] += 1
+
+                    elif action == "replay_hold":
+                        oid = data.draw(st.sampled_from(answered_holds))
+                        prev_refused = model.outbox[oid][0].refused
+                        book.record_hold_result(oid, refused=prev_refused)
+
+                    elif action in ("cancel_order", "cancel_granted_order"):
+                        pool_oids = cancelable_with_granted if action == "cancel_granted_order" else cancelable
+                        oid = data.draw(st.sampled_from(pool_oids))
+                        book.cancel_order(oid)
+                        had_granted, released = model.cancel_order(oid)
+                        if had_granted:
+                            coverage["cancels_with_granted"] += 1
+                        if released:
+                            coverage["releases"] += 1
+
+                    elif action == "toggle_halt":
+                        halted_grades = [g for g in grades if model.halted[g]]
+                        grade = data.draw(st.sampled_from(halted_grades if halted_grades else grades))
+                        if model.halted[grade]:
+                            book.resume_grade(grade)
+                            model.halted[grade] = False
+                        else:
+                            book.halt_grade(grade, "test-halt")
+                            model.halted[grade] = True
+
+                    elif action == "expire_deadline":
+                        oid = data.draw(st.sampled_from(expirable))
+                        new_dl = env.expire_order_deadline(oid, now=clock[0])
+                        model.orders[oid].deadline_us = _model_deadline_us(new_dl)
+                        model.orders[oid].expired_clock = True
+
+                    elif action == "run_round":
+                        grade = data.draw(st.sampled_from(ready_grades if ready_grades else grades))
+                        idx = data.draw(st.sampled_from([100_000_000, 133_000_000, 200_000_000, None]))
+                        res = book.run_round(grade, index_level=idx)
+                        stored_round = book.get_round(res.round.clear_id) if res.round is not None else None
+                        db_grade = book.get_grade(grade)
+                        assert db_grade is not None
+                        exp_count, created_count, rel_count = model.run_round(grade, idx, res, stored_round, db_grade)
+                        coverage["deadline_expiries"] += exp_count
+                        coverage["grants_created"] += created_count
+                        coverage["releases"] += rel_count
+
+                    elif action == "claim_grants":
+                        gw = data.draw(st.sampled_from(["gw-1", "gw-2"]))
+                        lim = data.draw(st.integers(1, 3))
+                        claim_grade = data.draw(st.sampled_from([None, "G1", "G2"]))
+                        claimed = book.claim_grants(gw, limit=lim, lease_seconds=300, grade=claim_grade)
+                        n_claimed = model.claim_grants(gw, lim, claimed, grade=claim_grade)
+                        coverage["grants_claimed"] += n_claimed
+                        if claim_grade is not None and n_claimed > 0:
+                            coverage["filtered_claims"] += 1
+
+                    elif action == "renew_lease":
+                        gid = data.draw(st.sampled_from(claimed_grants))
+                        renew_gw = model.grants[gid].claimed_by
+                        assert renew_gw is not None
+                        book.renew_lease(gid, renew_gw, lease_seconds=600)
+                        model.grants[gid].lease_expired = False
+
+                    elif action == "settle_grant":
+                        gid = data.draw(st.sampled_from(claimed_grants))
+                        mg = model.grants[gid]
+                        assert mg.claimed_by is not None
+                        if mg.quantity > 1:
+                            mode = data.draw(st.sampled_from(["partial", "full", "full", "partial", "zero"]))
+                        else:
+                            mode = data.draw(st.sampled_from(["full", "full", "full", "zero"]))
+                        if mode == "zero":
+                            delivered = 0
+                            inp = out = cached = 0
+                        else:
+                            delivered = (
+                                mg.quantity
+                                if mode == "full"
+                                else data.draw(st.integers(1, mg.quantity - 1))
+                            )
+                            if data.draw(st.sampled_from([False, True, False, False])):
+                                # Positive delivery whose token cost rounds to zero microdollars.
+                                inp = 0
+                                out = 0
+                                cached = data.draw(st.integers(0, 5))
+                            else:
+                                inp = data.draw(st.integers(10_000, 50_000 * delivered))
+                                out = data.draw(st.integers(1_000, 5_000 * delivered))
+                                cached = data.draw(st.integers(0, 10_000 * delivered))
+                        fee_bps = data.draw(st.sampled_from([0, 500, 1234, 10_000]))
+                        book.settle_grant(
+                            gid,
+                            mg.claimed_by,
+                            delivered_quantity=delivered,
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cached_tokens=cached,
+                            fee_bps=fee_bps,
+                        )
+                        charge_written, release_written = model.settle_grant(
+                            gid, delivered, inp, out, cached, fee_bps
+                        )
+                        if delivered == mg.quantity:
+                            coverage["settlements_full"] += 1
+                        elif delivered > 0:
+                            coverage["settlements_partial"] += 1
+                        if delivered > 0 and not charge_written:
+                            coverage["settlements_positive_zero_charge"] += 1
+                        if charge_written:
+                            coverage["charge_instructions"] += 1
+                        if release_written:
+                            coverage["releases"] += 1
+
+                    elif action == "replay_settle":
+                        gid = data.draw(st.sampled_from(settled_grants))
+                        mg = model.grants[gid]
+                        assert mg.claimed_by is not None and mg.settled_args is not None
+                        deliv, inp, out, cached, fee_bps = mg.settled_args
+                        book.settle_grant(
+                            gid,
+                            mg.claimed_by,
+                            delivered_quantity=deliv,
+                            input_tokens=inp,
+                            output_tokens=out,
+                            cached_tokens=cached,
+                            fee_bps=fee_bps,
+                        )
+
+                    elif action == "expire_lease_and_lapse":
+                        gid = data.draw(st.sampled_from(claimed_grants))
+                        mg = model.grants[gid]
+                        env.expire_grant_lease(gid, now=clock[0])
+                        mg.lease_expired = True
+                        lapse_lim = data.draw(st.sampled_from([1, 2, 10]))
+                        lapse_grade = data.draw(st.sampled_from([None, mg.grade, "G1", "G2"]))
+                        lapsed = book.lapse_grants(offered_max_age_seconds=3600, grade=lapse_grade, limit=lapse_lim)
+                        by_lease, by_age, rel_count = model.lapse_grants(
+                            lapsed,
+                            offered_max_age_seconds=3600,
+                            now=clock[0],
+                            limit=lapse_lim,
+                            grade=lapse_grade,
+                        )
+                        coverage["lapses_lease"] += by_lease
+                        coverage["lapses_offered_age"] += by_age
+                        if lapse_grade is not None and (by_lease + by_age) > 0:
+                            coverage["filtered_lapses"] += 1
+                        coverage["releases"] += rel_count
+
+                    elif action == "age_and_lapse":
+                        gid = data.draw(st.sampled_from(offered_grants))
+                        mg = model.grants[gid]
+                        new_created = env.age_offered_grant(gid, age_seconds=120, now=clock[0])
+                        mg.created_at = new_created.astimezone(UTC)
+                        lapse_lim = data.draw(st.sampled_from([1, 2, 10]))
+                        lapse_grade = data.draw(st.sampled_from([None, mg.grade, "G1", "G2"]))
+                        lapsed = book.lapse_grants(offered_max_age_seconds=60, grade=lapse_grade, limit=lapse_lim)
+                        by_lease, by_age, rel_count = model.lapse_grants(
+                            lapsed,
+                            offered_max_age_seconds=60,
+                            now=clock[0],
+                            limit=lapse_lim,
+                            grade=lapse_grade,
+                        )
+                        coverage["lapses_lease"] += by_lease
+                        coverage["lapses_offered_age"] += by_age
+                        if lapse_grade is not None and (by_lease + by_age) > 0:
+                            coverage["filtered_lapses"] += 1
+                        coverage["releases"] += rel_count
+
+                    elif action == "apply_outbox":
+                        oid, idx = data.draw(st.sampled_from(applicable_outbox))
+                        db_rows = book.list_order_outbox(oid)
+                        book.mark_ledger_instruction_applied(db_rows[idx].outbox_id)
+                        model.mark_outbox_applied(oid, idx)
+
+                    model.assert_matches_db(book)
+                    env.assert_invariants()
         finally:
             _destroy_env(env)
 
@@ -5180,13 +5407,26 @@ def test_random_operation_sequences_match_pure_model(
     assert not shortfalls, f"model test coverage below floor: shortfalls={shortfalls}, counts={coverage}"
 
 
-# --- (d) Concurrency tests (two real connections, lock timeouts, no sleeps) ---
+# --- (d) Concurrency tests (two real connections, lock timeouts) ---
+
+_BLOCK_POLL_SLEEP_SECONDS = 0.005
 
 
 def _wait_until_blocked_by(
-    observer: psycopg.Connection[Any], blocker_pid: int, *, timeout_seconds: float = 30.0
+    observer: psycopg.Connection[Any],
+    blocker_pid: int,
+    *,
+    worker: threading.Thread | tuple[threading.Thread, ...] | None = None,
+    timeout_seconds: float = 30.0,
 ) -> int:
-    """Wait until PostgreSQL reports another backend blocked on ``blocker_pid`` and return its pid."""
+    """Wait until PostgreSQL reports another backend blocked on ``blocker_pid`` and return its pid.
+
+    When ``worker`` is supplied, fail immediately if any worker thread exits
+    before a backend becomes blocked instead of waiting out the timeout.
+    """
+    threads: tuple[threading.Thread, ...] = (
+        () if worker is None else ((worker,) if isinstance(worker, threading.Thread) else worker)
+    )
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         row = observer.execute(
@@ -5195,7 +5435,63 @@ def _wait_until_blocked_by(
         ).fetchone()
         if row is not None:
             return int(row[0])
+        for th in threads:
+            if not th.is_alive():
+                raise AssertionError(
+                    f"worker thread {th.name!r} exited before blocking on pid {blocker_pid}"
+                )
+        time.sleep(_BLOCK_POLL_SLEEP_SECONDS)
     raise AssertionError(f"no backend became blocked on pid {blocker_pid} within {timeout_seconds}s")
+
+
+def test_wait_until_blocked_by_fails_fast_on_dead_worker_and_sleeps_between_polls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_wait_until_blocked_by checks worker liveness on each poll and sleeps ~5 ms between polls."""
+
+    class _FakeCursor:
+        def __init__(self, row: tuple[int] | None) -> None:
+            self._row = row
+
+        def fetchone(self) -> tuple[int] | None:
+            return self._row
+
+    class _FakeObserver:
+        def __init__(self, rows: list[tuple[int] | None]) -> None:
+            self._rows = list(rows)
+            self.calls = 0
+
+        def execute(self, _sql: str, _params: list[int]) -> _FakeCursor:
+            self.calls += 1
+            row = self._rows.pop(0) if self._rows else None
+            return _FakeCursor(row)
+
+    dead = threading.Thread(target=lambda: None, name="dead-worker")
+    dead.start()
+    dead.join(timeout=5.0)
+    assert not dead.is_alive()
+
+    sleeps: list[float] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(time, "sleep", sleeps.append)
+        obs_dead = _FakeObserver([None])
+        with pytest.raises(AssertionError, match="exited before blocking"):
+            _wait_until_blocked_by(obs_dead, 1234, worker=dead, timeout_seconds=30.0)  # type: ignore[arg-type]
+        assert obs_dead.calls == 1
+        assert sleeps == []
+
+        release = threading.Event()
+        alive = threading.Thread(target=release.wait, name="alive-worker")
+        alive.start()
+        try:
+            obs_alive = _FakeObserver([None, None, (4242,)])
+            pid = _wait_until_blocked_by(obs_alive, 1234, worker=alive, timeout_seconds=30.0)  # type: ignore[arg-type]
+            assert pid == 4242
+            assert obs_alive.calls == 3
+            assert sleeps == [_BLOCK_POLL_SLEEP_SECONDS, _BLOCK_POLL_SLEEP_SECONDS]
+        finally:
+            release.set()
+            alive.join(timeout=5.0)
 
 
 def test_concurrent_rounds_clear_once_and_do_not_block_new_orders_or_offers(env: BookEnv) -> None:
@@ -5248,7 +5544,7 @@ def test_concurrent_rounds_clear_once_and_do_not_block_new_orders_or_offers(env:
 
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t1)
 
                 # While Thread 1 genuinely holds the grade lock:
                 # 1. A second concurrent matcher for the same grade is refused immediately.
@@ -5495,7 +5791,7 @@ def test_concurrent_settlements_of_same_order_serialize_and_sum_totals(env: Book
             t1.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    t1_pid = _wait_until_blocked_by(observer, blocker_pid)
+                    t1_pid = _wait_until_blocked_by(observer, blocker_pid, worker=t1)
 
                     # Start Thread 2 (settling g2 on off-2, NOT off-1). Wait until either
                     # Thread 2 blocks on Thread 1's lock on ord-1 (expected with FOR NO KEY UPDATE)
@@ -5505,12 +5801,15 @@ def test_concurrent_settlements_of_same_order_serialize_and_sum_totals(env: Book
                     while time.monotonic() < wait_deadline:
                         if not t2.is_alive():
                             break
+                        if not t1.is_alive():
+                            raise AssertionError("Thread 1 exited before Thread 2 blocked on it")
                         blocked = observer.execute(
                             "SELECT pid FROM pg_stat_activity WHERE %s = ANY(pg_blocking_pids(pid))",
                             [t1_pid],
                         ).fetchone()
                         if blocked is not None:
                             break
+                        time.sleep(_BLOCK_POLL_SLEEP_SECONDS)
                     else:
                         raise AssertionError("Thread 2 neither blocked on Thread 1 nor completed")
             finally:
@@ -5594,9 +5893,9 @@ def test_cancel_racing_settlement_of_same_order(env: BookEnv) -> None:
             t_settle.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    t_settle_pid = _wait_until_blocked_by(observer, blocker_pid)
+                    t_settle_pid = _wait_until_blocked_by(observer, blocker_pid, worker=t_settle)
                     t_cancel.start()
-                    _wait_until_blocked_by(observer, t_settle_pid)
+                    _wait_until_blocked_by(observer, t_settle_pid, worker=(t_settle, t_cancel))
             finally:
                 blocker.rollback()
                 t_settle.join(timeout=30.0)
@@ -5645,7 +5944,7 @@ def test_cancel_racing_settlement_of_same_order(env: BookEnv) -> None:
             t_settle2.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t_settle2)
                 canceled = book2.cancel_order("ord-2")
                 assert canceled.state == OrderState(OrderStatus.CANCELED, 5, 0, 2, 0)
             finally:
@@ -5721,7 +6020,7 @@ def test_lapse_racing_settlement_of_same_grant_exactly_one_wins(env: BookEnv) ->
             t1.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t1)
                 # g1 is locked by settle and g2's lease is not expired, so lapse skips g1 and returns empty.
                 assert book2.lapse_grants(offered_max_age_seconds=3600) == LapseResult(grants=(), has_more=False)
             finally:
@@ -5763,9 +6062,9 @@ def test_lapse_racing_settlement_of_same_grant_exactly_one_wins(env: BookEnv) ->
             t_lapse.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    t_lapse_pid = _wait_until_blocked_by(observer, blocker_pid)
+                    t_lapse_pid = _wait_until_blocked_by(observer, blocker_pid, worker=t_lapse)
                     t_settle.start()
-                    _wait_until_blocked_by(observer, t_lapse_pid)
+                    _wait_until_blocked_by(observer, t_lapse_pid, worker=(t_lapse, t_settle))
             finally:
                 blocker.rollback()
                 t_lapse.join(timeout=30.0)
@@ -5897,6 +6196,7 @@ def _run_blocked_race(
                         if row is not None:
                             was_blocked = True
                             break
+                        time.sleep(_BLOCK_POLL_SLEEP_SECONDS)
                     else:
                         raise AssertionError(
                             f"worker neither blocked on pid {blocker_pid} nor finished within 30s"
@@ -5958,6 +6258,7 @@ def _run_nonblocking_while_held(
                         if blocked is not None:
                             waited_on_blocker = True
                             break
+                        time.sleep(_BLOCK_POLL_SLEEP_SECONDS)
                     else:
                         timed_out = t.is_alive()
                 if commit_blocker and not waited_on_blocker and not timed_out:
@@ -6003,7 +6304,7 @@ def _assert_lock_order_does_not_deadlock(
             t.start()
             try:
                 with env.open_raw_connection(autocommit=True) as observer:
-                    _wait_until_blocked_by(observer, blocker_pid, timeout_seconds=30.0)
+                    _wait_until_blocked_by(observer, blocker_pid, worker=t, timeout_seconds=30.0)
                 # Lock row B while still holding row A; deadlocks if worker already holds B.
                 blocker.execute(lock_second_sql)  # type: ignore[arg-type]
                 blocker.rollback()
@@ -7269,7 +7570,7 @@ def test_run_round_min_interval_two_threads_clear_once(
                 th2.start()
                 try:
                     with env.open_raw_connection(autocommit=True) as observer:
-                        _wait_until_blocked_by(observer, blocker_pid, timeout_seconds=30.0)
+                        _wait_until_blocked_by(observer, blocker_pid, worker=th1, timeout_seconds=30.0)
                     # While thread 1 holds the grade lock: another caller gets ConflictError busy.
                     try:
                         book2.run_round("pro", min_interval_seconds=30)
@@ -7513,7 +7814,7 @@ def test_ready_orders_aggregates_filters_pages_and_validates(
     assert any(g.order_id == "ord-b" for g in r_g2.grants)
     assert any(g.order_id == "ord-lapsed" for g in r_g2.grants)
 
-    # Also add a third ready order ord-c in g2 at a later instant t4 so we have 3 ready orders to page.
+    # Also add a third ready order ord-c in g2 at a later instant t4 so we have multiple ready orders to page.
     with monkeypatch.context() as mp:
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t3)
         book.place_order(
@@ -7533,10 +7834,50 @@ def test_ready_orders_aggregates_filters_pages_and_validates(
         mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t4)
         book.run_round("g2")
 
-    # Claim one of ord-a's Round 1 grants (and settle it), claim ord-claimed, claim+settle ord-settled,
-    # and lapse ord-lapsed (by aging only ord-lapsed's grant before t4+1s).
+    # Add ord-0 (lexicographically BEFORE ord-a) whose earliest grant (at t5) is settled and
+    # whose two remaining offered grants tie at a later timestamp t6 with quantities 1 and 2.
+    # This pins: order_id ASC overrides oldest_offered_at, ties in created_at aggregate cleanly,
+    # and an earlier settled grant does not pull oldest_offered_at backwards.
+    t5 = t4 + timedelta(seconds=10)
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t4)
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t5)
+        book.place_order(
+            order_id="ord-0",
+            grade="g2",
+            owner="buyer",
+            batch_id="batch-0",
+            limit_price=50,
+            quantity=4,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-0", refused=False)
+    # Give off-g2-1 exactly 1 free slot (current in_flight=4 -> max_concurrency=5) for Round at t5.
+    book.change_offer_capacity("off-g2-1", 5)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t5)
+        r_g2_t5 = book.run_round("g2")
+    assert len(r_g2_t5.grants) == 1 and r_g2_t5.grants[0].order_id == "ord-0"
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t5)
+        ord0_early = book.claim_grants("gw-1", order_id="ord-0", limit=1)[0]
+        book.settle_grant(
+            ord0_early.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, fee_bps=0
+        )
+    # Now off-g2-1 has 1 free slot and off-g2-2 (in_flight=2) gets max_concurrency=4 (2 free slots),
+    # so Round at t6 gives ord-0 two tied offered grants of quantities 1 and 2.
+    book.change_offer_capacity("off-g2-2", 4)
+    t6 = t5 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t6)
+        r_g2_t6 = book.run_round("g2")
+    assert sorted(g.quantity for g in r_g2_t6.grants) == [1, 2]
+    assert all(g.order_id == "ord-0" and g.created_at == t6 for g in r_g2_t6.grants)
+
+    # Claim one of ord-a's Round 1 grants (and settle it), claim ord-claimed, claim+settle ord-settled,
+    # and lapse ord-lapsed (by aging only ord-lapsed's grant before t6+1s).
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t6)
         a_claimed = book.claim_grants("gw-1", order_id="ord-a", limit=1)[0]
         book.settle_grant(a_claimed.grant_id, "gw-1", delivered_quantity=2, input_tokens=0, output_tokens=0, fee_bps=0)
         book.claim_grants("gw-1", order_id="ord-claimed", limit=5)
@@ -7549,17 +7890,26 @@ def test_ready_orders_aggregates_filters_pages_and_validates(
             [t0 - timedelta(hours=2), lapsed_target.grant_id],
         )
     with monkeypatch.context() as mp:
-        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t4 + timedelta(seconds=1))
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t6 + timedelta(seconds=1))
         lapsed = book.lapse_grants(offered_max_age_seconds=3600)
     assert [g.grant_id for g in lapsed.grants] == [lapsed_target.grant_id]
 
     # Compute exact expected ReadyOrder list from list_order_grants.
+    zero_offered = [g for g in book.list_order_grants("ord-0") if g.status is GrantStatus.OFFERED]
     a_offered = [g for g in book.list_order_grants("ord-a") if g.status is GrantStatus.OFFERED]
     b_offered = [g for g in book.list_order_grants("ord-b") if g.status is GrantStatus.OFFERED]
     c_offered = [g for g in book.list_order_grants("ord-c") if g.status is GrantStatus.OFFERED]
-    assert len(a_offered) >= 2 and len(b_offered) >= 2 and len(c_offered) == 1
+    assert len(zero_offered) == 2 and len(a_offered) >= 2 and len(b_offered) >= 2 and len(c_offered) == 1
 
     expected = (
+        ReadyOrder(
+            order_id="ord-0",
+            batch_id="batch-0",
+            grade="g2",
+            offered_grants=2,
+            offered_quantity=3,
+            oldest_offered_at=t6,
+        ),
         ReadyOrder(
             order_id="ord-a",
             batch_id="batch-a",
@@ -7591,19 +7941,22 @@ def test_ready_orders_aggregates_filters_pages_and_validates(
     for item in got:
         assert item.oldest_offered_at.tzinfo is UTC
 
-    # Paging with limit=1 walks every ready order exactly once in ascending order_id order.
-    paged: list[ReadyOrder] = []
-    cursor: str | None = None
-    for _ in range(10):
-        page = book.ready_orders(limit=1, after_order_id=cursor)
-        if not page:
-            break
-        assert len(page) == 1
-        paged.append(page[0])
-        cursor = page[0].order_id
-    else:
-        pytest.fail("ready_orders paging did not terminate")
-    assert tuple(paged) == expected
+    # Paging with limit=1 and limit=2 walks every ready order exactly once in ascending order_id order.
+    for page_size in (1, 2):
+        paged: list[ReadyOrder] = []
+        cursor: str | None = None
+        for _ in range(10):
+            page = book.ready_orders(limit=page_size, after_order_id=cursor)
+            if not page:
+                break
+            assert len(page) <= page_size
+            paged.extend(page)
+            cursor = page[-1].order_id
+        else:
+            pytest.fail("ready_orders paging did not terminate")
+        assert tuple(paged) == expected
+    # Cursor between existing order_ids returns only strictly greater order_ids.
+    assert book.ready_orders(after_order_id="ord-a0") == expected[2:]
     assert book.ready_orders(after_order_id="ord-z") == ()
 
     # Exact upper limit accepted; bad arguments raise RuleError.
@@ -7616,6 +7969,205 @@ def test_ready_orders_aggregates_filters_pages_and_validates(
             book.ready_orders(after_order_id=bad_cur)  # type: ignore[arg-type]
 
     env.assert_invariants()
+
+
+class _ExplainConn:
+    """Connection wrapper that records SQL queries and parameters executed by AuctionBook."""
+
+    def __init__(self, conn: psycopg.Connection[Any], recorded: list[tuple[str, Any]]) -> None:
+        self._conn = conn
+        self._recorded = recorded
+
+    def transaction(self) -> Any:
+        return self._conn.transaction()
+
+    def execute(self, query: Any, params: Any = None) -> Any:
+        if isinstance(query, str) and query.lstrip().startswith("SELECT"):
+            self._recorded.append((query, params))
+        return self._conn.execute(query, params)
+
+
+class _ExplainPool:
+    """Pool wrapper that captures every book SELECT query and explains it."""
+
+    def __init__(self, pool: ConnectionPool[Any]) -> None:
+        self._pool = pool
+        self.recorded: list[tuple[str, Any]] = []
+
+    @contextmanager
+    def connection(self) -> Iterator[_ExplainConn]:
+        with self._pool.connection() as conn:
+            yield _ExplainConn(conn, self.recorded)
+
+    def explain_last(self) -> list[str]:
+        assert self.recorded, "no SELECT statement was recorded"
+        plans: list[str] = []
+        with self._pool.connection() as conn, conn.transaction():
+            for query, params in self.recorded:
+                rows = conn.execute(f"EXPLAIN {query}", params).fetchall()
+                plans.append("\n".join(row[0] for row in rows))
+        self.recorded.clear()
+        return plans
+
+
+def test_ready_orders_plan_uses_offered_index_and_avoids_orders_seq_scan(env: BookEnv) -> None:
+    """With 30,000 orders and 300 offered grants, both forms of ready_orders aggregate
+    and limit via auction_grants_offered_by_order and join auction_orders by primary key
+    without a sequential scan of auction_orders or auction_grants."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=MAX_OFFER_CONCURRENCY,
+    )
+    book.resume_offer("off-1")
+
+    base_ts = datetime(2030, 7, 2, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        clear_row = conn.execute(
+            """
+            INSERT INTO auction_clears (
+                grade, cleared_at, index_level, price, volume, demand_at_price, supply_at_price
+            )
+            VALUES ('pro', %s, NULL, 30, 30000, 30000, 30000)
+            RETURNING clear_id
+            """,
+            [base_ts],
+        ).fetchone()
+        assert clear_row is not None
+        clear_id = int(clear_row[0])
+
+        # 30,000 compact orders + 22,700 settled + 7,000 claimed + 300 offered (chronological, scrambled order_ids).
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                'o-' || lpad(n::text, 5, '0'),
+                'pro',
+                'b',
+                'b-' || lpad(n::text, 5, '0'),
+                'filled',
+                50,
+                %s + interval '1 hour',
+                'spot',
+                1,
+                0,
+                CASE WHEN i > 22700 THEN 1 ELSE 0 END,
+                CASE WHEN i <= 22700 THEN 1 ELSE 0 END,
+                100,
+                0,
+                %s,
+                %s
+            FROM (
+                SELECT i, ((i * 7919) %% 30000) + 1 AS n
+                FROM generate_series(1, 30000) AS s(i)
+            ) t
+            """,
+            [base_ts, base_ts, base_ts],
+        )
+        conn.execute(
+            """
+            INSERT INTO auction_grants (
+                grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
+                quantity, price, status, claimed_by, lease_expires_at,
+                delivered_quantity, weighted_tokens, charged_microdollars,
+                created_at, updated_at
+            )
+            SELECT
+                'g-' || lpad(i::text, 5, '0'),
+                %s,
+                'pro',
+                'o-' || lpad(n::text, 5, '0'),
+                'b',
+                'off-1',
+                'seller',
+                1,
+                30,
+                CASE
+                    WHEN i > 29700 THEN 'offered'
+                    WHEN i > 22700 THEN 'claimed'
+                    ELSE 'settled'
+                END,
+                CASE WHEN i > 29700 THEN NULL ELSE 'gw' END,
+                CASE WHEN i > 22700 AND i <= 29700 THEN %s + interval '5 minutes' ELSE NULL END,
+                CASE WHEN i <= 22700 THEN 1 ELSE 0 END,
+                0,
+                0,
+                %s + (i * interval '1 millisecond'),
+                %s
+            FROM (
+                SELECT i, ((i * 7919) %% 30000) + 1 AS n
+                FROM generate_series(1, 30000) AS s(i)
+            ) t
+            """,
+            [clear_id, base_ts, base_ts, base_ts],
+        )
+        conn.execute("UPDATE auction_offers SET in_flight = 7300 WHERE offer_id = 'off-1'")
+        conn.execute("ANALYZE auction_orders, auction_grants")
+
+    # Compute the exact 300 offered orders and their creation timestamps from the same permutation.
+    offered_by_order_id: dict[str, datetime] = {
+        f"o-{((i * 7919) % 30000) + 1:05d}": base_ts + timedelta(milliseconds=i)
+        for i in range(29701, 30001)
+    }
+    sorted_offered_ids = sorted(offered_by_order_id)
+    after_cursor = "o-15000"
+    sorted_after_ids = [oid for oid in sorted_offered_ids if oid > after_cursor][:100]
+    assert len(sorted_after_ids) == 100
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    cases: list[tuple[str, Callable[[], tuple[ReadyOrder, ...]], list[str]]] = [
+        (
+            "ready_orders(default)",
+            lambda: rec_book.ready_orders(limit=100),
+            sorted_offered_ids[:100],
+        ),
+        (
+            "ready_orders(after_order_id)",
+            lambda: rec_book.ready_orders(limit=100, after_order_id=after_cursor),
+            sorted_after_ids,
+        ),
+    ]
+
+    for label, fn, expected_ids in cases:
+        got = fn()
+        assert [row.order_id for row in got] == expected_ids
+        for row in got:
+            idx = int(row.order_id.split("-")[1])
+            assert row.batch_id == f"b-{idx:05d}"
+            assert row.grade == "pro"
+            assert row.offered_grants == 1
+            assert row.offered_quantity == 1
+            assert row.oldest_offered_at == offered_by_order_id[row.order_id]
+
+        plans = rec_pool.explain_last()
+        full_plan = "\n---\n".join(plans)
+        print(f"\n=== EXPLAIN {label} ===\n{full_plan}")
+        assert "Seq Scan on auction_orders" not in full_plan, f"{label} seq-scanned auction_orders:\n{full_plan}"
+        assert "Seq Scan on auction_grants" not in full_plan, f"{label} seq-scanned auction_grants:\n{full_plan}"
+        assert re.search(r"\bauction_grants_offered_by_order\b", full_plan), (
+            f"{label} did not use auction_grants_offered_by_order:\n{full_plan}"
+        )
+        assert re.search(r"\bIndex Scan using auction_orders_(?:pkey|grade_and_owner)\b", full_plan), (
+            f"{label} did not join auction_orders by unique key:\n{full_plan}"
+        )
+        assert "Group Key: auction_grants.order_id" in full_plan, (
+            f"{label} did not aggregate auction_grants by order_id before joining:\n{full_plan}"
+        )
+        assert full_plan.index("Nested Loop") < full_plan.index("Limit") < full_plan.index("GroupAggregate"), (
+            f"{label} did not aggregate and limit before joining auction_orders:\n{full_plan}"
+        )
 
 
 # --- (h) Round 4: H2 outbox cursor rule & H3 planner-independent ordering ---
@@ -8559,4 +9111,619 @@ def test_method_defaults_claim_renew_and_pending_outbox(
     pending_default = book.pending_ledger_instructions()
     assert len(pending_default) == 100
     assert len(book.pending_ledger_instructions(limit=200)) == 101
+    env.assert_invariants()
+
+
+# --- (j) Mutation and edge-case pins -----------------------------------------
+
+
+def test_claim_grants_by_order_id_ignores_older_settled_and_lapsed_grants(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Per-order claim_grants selects only OFFERED grants even when the same order has
+    strictly older SETTLED and LAPSED grants, both when offered work remains and when none is left."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=1,
+    )
+    book.resume_offer("off-1")
+
+    t0 = datetime(2030, 10, 1, 10, 0, 0, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t0)
+        book.place_order(
+            order_id="ord-1",
+            grade="pro",
+            owner="buyer",
+            batch_id="b-1",
+            limit_price=50,
+            quantity=3,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-1", refused=False)
+
+    # Round 1 at t1 -> g_settled (SETTLED).
+    t1 = t0 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t1)
+        g_settled = book.run_round("pro").grants[0]
+        book.claim_grants("gw-1", order_id="ord-1", limit=1)
+    book.settle_grant(g_settled.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, fee_bps=0)
+
+    # Round 2 at t2 -> g_lapsed (LAPSED).
+    t2 = t1 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t2)
+        g_lapsed = book.run_round("pro").grants[0]
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t2 + timedelta(seconds=120))
+        lapsed = book.lapse_grants(offered_max_age_seconds=60)
+    assert [g.grant_id for g in lapsed.grants] == [g_lapsed.grant_id]
+
+    # Round 3 at t3 -> g_offered (OFFERED, newer than both SETTLED and LAPSED grants).
+    t3 = t2 + timedelta(seconds=130)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t3)
+        g_offered = book.run_round("pro").grants[0]
+    assert g_settled.created_at < g_lapsed.created_at < g_offered.created_at
+
+    # With offered work present: claims only g_offered and leaves SETTLED/LAPSED untouched.
+    claimed = book.claim_grants("gw-1", order_id="ord-1", limit=5)
+    assert [g.grant_id for g in claimed] == [g_offered.grant_id]
+    assert claimed[0].status is GrantStatus.CLAIMED
+    assert book.get_grant(g_settled.grant_id).status is GrantStatus.SETTLED  # type: ignore[union-attr]
+    assert book.get_grant(g_lapsed.grant_id).status is GrantStatus.LAPSED  # type: ignore[union-attr]
+
+    # With no offered work left (only SETTLED, LAPSED, and CLAIMED): returns ().
+    assert book.claim_grants("gw-1", order_id="ord-1", limit=5) == ()
+
+    # After settling g_offered as well (only SETTLED and LAPSED rows remain): still returns ().
+    book.settle_grant(g_offered.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, fee_bps=0)
+    assert book.claim_grants("gw-1", order_id="ord-1", limit=5) == ()
+
+    env.assert_invariants()
+
+
+def test_lapse_grants_final_release_subtracts_prior_settled_charge(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When lapse_grants closes the last active grant of a canceled order that already
+    has a positive settled charge, the release row equals hold minus charged_microdollars."""
+    book = env.book
+    book.add_grade("pro")
+    for idx in (1, 2):
+        book.place_offer(
+            offer_id=f"off-{idx}",
+            grade="pro",
+            owner=f"seller-{idx}",
+            provider=f"p-{idx}",
+            model=f"m-{idx}",
+            limit_price=TOKENS_PER_BILLION,
+            max_concurrency=1,
+        )
+        book.resume_offer(f"off-{idx}")
+
+    t0 = datetime(2030, 10, 2, 10, 0, 0, tzinfo=UTC)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t0)
+        book.place_order(
+            order_id="ord-1",
+            grade="pro",
+            owner="buyer",
+            batch_id="b-1",
+            limit_price=TOKENS_PER_BILLION,
+            quantity=2,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+    book.record_hold_result("ord-1", refused=False)
+
+    t1 = t0 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t1)
+        rnd = book.run_round("pro")
+    assert len(rnd.grants) == 2
+    g1, g2 = rnd.grants
+
+    # Claim and settle g1 with a positive charge of 250 microdollars.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t1 + timedelta(seconds=5))
+        claimed_1 = book.claim_grants("gw-1", order_id="ord-1", limit=1)[0]
+    assert claimed_1.grant_id == g1.grant_id
+    settled_1 = book.settle_grant(
+        g1.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, cached_tokens=250, fee_bps=1000
+    )
+    assert settled_1.charged_microdollars == 250
+
+    # Cancel ord-1 while g2 is still offered (not final yet, no release yet).
+    canceled = book.cancel_order("ord-1")
+    assert canceled.state == OrderState(OrderStatus.CANCELED, 2, 0, 1, 1)
+    assert not canceled.state.is_final
+    assert [row.kind for row in book.list_order_outbox("ord-1")] == [OutboxKind.HOLD, OutboxKind.CHARGE]
+
+    # Lapse g2 -> ord-1 becomes final and its release equals hold - 250.
+    t_lapse = t1 + timedelta(seconds=120)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_lapse)
+        lapsed = book.lapse_grants(offered_max_age_seconds=60)
+    assert [g.grant_id for g in lapsed.grants] == [g2.grant_id]
+    assert lapsed.has_more is False
+
+    final_ord = book.get_order("ord-1")
+    assert final_ord is not None
+    assert final_ord.state == OrderState(OrderStatus.CANCELED, 2, 0, 0, 1)
+    assert final_ord.state.is_final
+    assert final_ord.charged_microdollars == 250
+
+    outbox = book.list_order_outbox("ord-1")
+    assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.CHARGE, OutboxKind.RELEASE]
+    assert outbox[2].amount_microdollars == 1_000 - 250
+    env.assert_invariants()
+
+
+@pytest.mark.parametrize("mode", ["unfiltered", "grade", "order"])
+def test_claim_grants_multi_row_returns_created_at_then_grant_id_order_after_reverse(
+    seqscan_env: BookEnv, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A single claim_grants call taking several grants returns them in (created_at, grant_id)
+    ascending order even when index scans are disabled and physical heap order is reversed."""
+    book = seqscan_env.book
+    book.add_grade("g1")
+    book.add_grade("g2")
+    for g in ("g1", "g2"):
+        for idx in (1, 2):
+            book.place_offer(
+                offer_id=f"off-{g}-{idx}",
+                grade=g,
+                owner=f"seller-{g}-{idx}",
+                provider=f"p-{g}-{idx}",
+                model=f"m-{g}-{idx}",
+                limit_price=30,
+                max_concurrency=2,
+            )
+            book.resume_offer(f"off-{g}-{idx}")
+
+    t0 = datetime(2030, 10, 3, 10, 0, 0, tzinfo=UTC)
+    for oid, g, qty in (("ord-1", "g1", 5), ("ord-2", "g2", 1)):
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t0)
+            book.place_order(
+                order_id=oid,
+                grade=g,
+                owner="buyer",
+                batch_id=f"b-{oid}",
+                limit_price=50,
+                quantity=qty,
+                hold_microdollars=1_000,
+                lifetime_seconds=3600,
+            )
+        book.record_hold_result(oid, refused=False)
+
+    t1 = t0 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t1)
+        r1 = book.run_round("g1")
+    assert len(r1.grants) == 2
+
+    book.change_offer_capacity("off-g1-1", 4)
+    t2 = t1 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t2)
+        r2 = book.run_round("g1")
+    assert len(r2.grants) == 1
+
+    t3 = t2 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t3)
+        r_g2 = book.run_round("g2")
+    assert len(r_g2.grants) == 1
+
+    g_a, g_b, g_c, g_other = r1.grants[0], r1.grants[1], r2.grants[0], r_g2.grants[0]
+    assert g_a.created_at == g_b.created_at < g_c.created_at < g_other.created_at
+    assert g_a.grant_id < g_b.grant_id < g_c.grant_id < g_other.grant_id
+
+    _reverse_table_order(seqscan_env, "auction_grants", ("created_at", "grant_id"))
+
+    if mode == "unfiltered":
+        expected = [g_a.grant_id, g_b.grant_id, g_c.grant_id, g_other.grant_id]
+        claimed = book.claim_grants("gw-1", limit=10)
+    elif mode == "grade":
+        expected = [g_a.grant_id, g_b.grant_id, g_c.grant_id]
+        claimed = book.claim_grants("gw-1", grade="g1", limit=10)
+    else:
+        expected = [g_a.grant_id, g_b.grant_id, g_c.grant_id]
+        claimed = book.claim_grants("gw-1", order_id="ord-1", limit=10)
+
+    assert [g.grant_id for g in claimed] == expected
+    claimed_events = [e[5] for e in seqscan_env.list_events() if e[0] == "grant_claimed"]
+    assert claimed_events == expected
+    seqscan_env.assert_invariants()
+
+
+def test_settle_grant_refuses_cumulative_charge_exceeding_hold(env: BookEnv) -> None:
+    """Two grants whose individual charges each fit inside the order's hold but whose sum
+    exceeds it: the second settle raises RuleError and leaves that grant CLAIMED."""
+    book = env.book
+    book.add_grade("pro")
+    for idx in (1, 2):
+        book.place_offer(
+            offer_id=f"off-{idx}",
+            grade="pro",
+            owner=f"seller-{idx}",
+            provider=f"p-{idx}",
+            model=f"m-{idx}",
+            limit_price=TOKENS_PER_BILLION,
+            max_concurrency=1,
+        )
+        book.resume_offer(f"off-{idx}")
+
+    book.place_order(
+        order_id="ord-1",
+        grade="pro",
+        owner="buyer",
+        batch_id="b-1",
+        limit_price=TOKENS_PER_BILLION,
+        quantity=2,
+        hold_microdollars=150,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-1", refused=False)
+    rnd = book.run_round("pro")
+    assert len(rnd.grants) == 2
+
+    g1, g2 = book.claim_grants("gw-1", limit=2)
+    s1 = book.settle_grant(
+        g1.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, cached_tokens=100, fee_bps=0
+    )
+    assert s1.charged_microdollars == 100
+
+    # Second charge is 100 (<= 150 alone), but cumulative 200 > 150 hold.
+    with pytest.raises(RuleError, match="remaining hold"):
+        book.settle_grant(
+            g2.grant_id, "gw-1", delivered_quantity=1, input_tokens=0, output_tokens=0, cached_tokens=100, fee_bps=0
+        )
+
+    g2_after = book.get_grant(g2.grant_id)
+    assert g2_after is not None
+    assert g2_after.status is GrantStatus.CLAIMED
+    assert g2_after.delivered_quantity == 0
+    assert g2_after.charged_microdollars == 0
+
+    ord_after = book.get_order("ord-1")
+    assert ord_after is not None
+    assert ord_after.charged_microdollars == 100
+    assert ord_after.state == OrderState(OrderStatus.FILLED, 2, 0, 1, 1)
+    env.assert_invariants()
+
+
+def test_run_round_clears_when_demand_equals_max_round_total(env: BookEnv) -> None:
+    """Total demand exactly equal to max_round_total clears rather than being refused."""
+    small_book = AuctionBook(env.pool, max_round_total=10)
+    small_book.add_grade("pro")
+    small_book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=8,
+    )
+    small_book.resume_offer("off-1")
+
+    for oid, qty in (("ord-1", 6), ("ord-2", 4)):
+        small_book.place_order(
+            order_id=oid,
+            grade="pro",
+            owner="buyer",
+            batch_id=f"b-{oid}",
+            limit_price=50,
+            quantity=qty,
+            hold_microdollars=1_000,
+            lifetime_seconds=3600,
+        )
+        small_book.record_hold_result(oid, refused=False)
+
+    res = small_book.run_round("pro")
+    assert res.round is not None
+    assert not res.refused
+    assert res.refused_reason is None
+    assert res.round.volume == 8
+    assert res.round.demand_at_price == 10
+    assert res.round.supply_at_price == 8
+    assert sum(g.quantity for g in res.grants) == 8
+    env.assert_invariants()
+
+
+def test_lift_offer_suspension_refuses_withdrawn_offer_as_non_revivable(env: BookEnv) -> None:
+    """lift_offer_suspension rejects a WITHDRAWN offer via its withdrawn guard (cannot be revived),
+    whether withdrawn from paused or after a suspension."""
+    book = env.book
+    book.add_grade("pro")
+    for idx in (1, 2):
+        book.place_offer(
+            offer_id=f"off-{idx}",
+            grade="pro",
+            owner=f"seller-{idx}",
+            provider=f"p-{idx}",
+            model=f"m-{idx}",
+            limit_price=30,
+            max_concurrency=2,
+        )
+    book.withdraw_offer("off-1")
+    book.suspend_offer("off-2")
+    book.withdraw_offer("off-2")
+
+    for oid in ("off-1", "off-2"):
+        with pytest.raises(RuleError, match=rf"withdrawn offer '{oid}' cannot be revived"):
+            book.lift_offer_suspension(oid)
+        off = book.get_offer(oid)
+        assert off is not None and off.status is OfferStatus.WITHDRAWN
+    env.assert_invariants()
+
+
+def test_run_round_backward_clock_and_interval_precedence(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pin precedence between backward-clock ConflictError, too_soon refusal, expiry,
+    and the halted exemption in run_round."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=5,
+    )
+    book.resume_offer("off-1")
+
+    t0 = datetime(2030, 10, 4, 12, 0, 0, tzinfo=UTC)
+    t_clear1 = t0 + timedelta(seconds=10)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        r1 = book.run_round("pro", min_interval_seconds=120)
+    assert r1.round is not None and r1.round.cleared_at == t_clear1
+
+    # Place an order expiring at t_clear1 + 60s.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        book.place_order(
+            order_id="ord-exp",
+            grade="pro",
+            owner="buyer",
+            batch_id="b-exp",
+            limit_price=20,
+            quantity=1,
+            hold_microdollars=100,
+            lifetime_seconds=60,
+        )
+    book.record_hold_result("ord-exp", refused=False)
+
+    counts_before = _table_row_counts(env.pool)
+
+    # 1. Clock strictly behind or equal to last_cleared_at raises ConflictError BEFORE too_soon.
+    for t_back in (t_clear1 - timedelta(seconds=10), t_clear1 - timedelta(microseconds=1), t_clear1):
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn, t=t_back: t)
+            with pytest.raises(ConflictError, match="last_cleared_at"):
+                book.run_round("pro", min_interval_seconds=120)
+    assert _table_row_counts(env.pool) == counts_before
+
+    # 2. Clock strictly inside (last_cleared_at, last_cleared_at + interval) returns too_soon=True
+    #    at both edges and writes/expires nothing.
+    for t_inside in (
+        t_clear1 + timedelta(microseconds=1),
+        t_clear1 + timedelta(seconds=120) - timedelta(microseconds=1),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(book_mod, "_clock_timestamp", lambda _conn, t=t_inside: t)
+            res = book.run_round("pro", min_interval_seconds=120)
+        assert res.round is None
+        assert res.too_soon is True
+        assert res.refused is True
+        assert res.expired_order_ids == ()
+    assert _table_row_counts(env.pool) == counts_before
+
+    # 3. Clock at exact boundary clears and expires ord-exp.
+    t_clear2 = t_clear1 + timedelta(seconds=120)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear2)
+        r2 = book.run_round("pro", min_interval_seconds=120)
+    assert r2.round is not None and r2.round.cleared_at == t_clear2
+    assert r2.too_soon is False
+    assert r2.expired_order_ids == ("ord-exp",)
+
+    # 4. Halted grade bypasses BOTH backward-clock ConflictError and too_soon, and still expires.
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_clear1)
+        book.place_order(
+            order_id="ord-halted",
+            grade="pro",
+            owner="buyer",
+            batch_id="b-halted",
+            limit_price=20,
+            quantity=1,
+            hold_microdollars=100,
+            lifetime_seconds=60,
+        )
+    book.record_hold_result("ord-halted", refused=False)
+    book.halt_grade("pro", "incident")
+    # t_halted_back is strictly behind last_cleared_at (t_clear2 = t_clear1 + 120s), yet >= ord-halted's deadline.
+    t_halted_back = t_clear1 + timedelta(seconds=90)
+    assert t_halted_back < t_clear2
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_halted_back)
+        r_halted = book.run_round("pro", min_interval_seconds=3600)
+    assert r_halted.halted is True
+    assert r_halted.too_soon is False
+    assert r_halted.refused is False
+    assert r_halted.round is None
+    assert r_halted.expired_order_ids == ("ord-halted",)
+    env.assert_invariants()
+
+
+@pytest.mark.parametrize("grade_filter", [None, "pro"], ids=["unfiltered", "grade_filtered"])
+def test_lapse_grants_has_more_probe_has_no_order_by_or_sort(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch, grade_filter: str | None
+) -> None:
+    """The has_more existence probe in lapse_grants omits ORDER BY and does not sort."""
+    grants = _seed_grade_with_grants(env, "pro", 3)
+    if grade_filter is not None:
+        _seed_other_grade_eligible_grants(env, grade="other")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    t_sweep = grants[-1].created_at + timedelta(seconds=120)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_sweep)
+        res = rec_book.lapse_grants(offered_max_age_seconds=60, grade=grade_filter, limit=1)
+    assert len(res.grants) == 1
+    assert res.has_more is True
+
+    probe_queries = [(q, p) for q, p in rec_pool.recorded if q.lstrip().startswith("SELECT 1")]
+    assert len(probe_queries) == 1
+    probe_sql, probe_params = probe_queries[0]
+    assert "ORDER BY" not in probe_sql.upper(), f"existence probe carries ORDER BY:\n{probe_sql}"
+
+    with env.pool.connection() as conn, conn.transaction():
+        plan = "\n".join(row[0] for row in conn.execute(f"EXPLAIN {probe_sql}", probe_params).fetchall())
+    assert "Sort" not in plan, f"existence probe added a Sort:\n{plan}"
+    env.assert_invariants()
+
+
+def test_halt_grade_is_idempotent_keeps_first_reason_and_writes_no_second_event(env: BookEnv) -> None:
+    """Calling halt_grade on an already-halted grade keeps the first halt's reason
+    and writes no second grade_halted event (even when the first reason was empty)."""
+    book = env.book
+    book.add_grade("pro")
+    first = book.halt_grade("pro", "first-reason")
+    second = book.halt_grade("pro", "second-reason")
+    assert first == Grade("pro", True, "first-reason", None)
+    assert second == first
+    assert book.get_grade("pro") == first
+    pro_halt_events = [e for e in env.list_events() if e[0] == "grade_halted" and e[1] == "pro"]
+    assert len(pro_halt_events) == 1
+    assert pro_halt_events[0][6] == {"reason": "first-reason"}
+
+    book.add_grade("empty-first")
+    first_empty = book.halt_grade("empty-first", "")
+    second_non_empty = book.halt_grade("empty-first", "later-reason")
+    assert first_empty == Grade("empty-first", True, "", None)
+    assert second_non_empty == first_empty
+    assert book.get_grade("empty-first") == first_empty
+    empty_halt_events = [e for e in env.list_events() if e[0] == "grade_halted" and e[1] == "empty-first"]
+    assert len(empty_halt_events) == 1
+    assert empty_halt_events[0][6] == {"reason": ""}
+    env.assert_invariants()
+
+
+def test_resume_grade_on_unhalted_grade_does_nothing(env: BookEnv) -> None:
+    """Calling resume_grade on a grade that is not halted (never halted or already
+    resumed) returns it unchanged and writes no grade_resumed event."""
+    book = env.book
+    book.add_grade("pro")
+
+    # Never halted: resume_grade is a no-op and writes no event.
+    before_events = env.list_events()
+    assert book.resume_grade("pro") == Grade("pro", False, "", None)
+    assert env.list_events() == before_events
+
+    # Halt then resume twice: only one grade_resumed event is written.
+    book.halt_grade("pro", "incident")
+    resumed_once = book.resume_grade("pro")
+    assert resumed_once == Grade("pro", False, "", None)
+    events_after_first = env.list_events()
+    assert len([e for e in events_after_first if e[0] == "grade_resumed"]) == 1
+
+    resumed_twice = book.resume_grade("pro")
+    assert resumed_twice == resumed_once
+    assert env.list_events() == events_after_first
+    env.assert_invariants()
+
+
+def test_max_offered_age_seconds_constant_and_settle_delivered_quantity_upper_bound() -> None:
+    """MAX_OFFERED_AGE_SECONDS equals 31 days and settle_grant refuses delivered_quantity
+    above min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY) before touching SQL."""
+    assert MAX_OFFERED_AGE_SECONDS == 31 * 24 * 3600
+
+    max_delivered = min(MAX_ORDER_REQUESTS, MAX_OFFER_CONCURRENCY)
+    assert max_delivered == 1_000_000
+    with pytest.raises(RuleError):
+        _NO_SQL_BOOK.settle_grant(
+            "gr-1",
+            "gw-1",
+            delivered_quantity=max_delivered + 1,
+            input_tokens=0,
+            output_tokens=0,
+            fee_bps=0,
+        )
+    # Control: exact upper bound passes validation and reaches SQL.
+    with pytest.raises(AssertionError, match="SQL"):
+        _NO_SQL_BOOK.settle_grant(
+            "gr-1",
+            "gw-1",
+            delivered_quantity=max_delivered,
+            input_tokens=0,
+            output_tokens=0,
+            fee_bps=0,
+        )
+
+
+def test_lapse_grants_release_row_created_at_matches_lapse_clock(
+    env: BookEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release row written by lapse_grants is stamped with the sweep's clock_timestamp."""
+    book = env.book
+    book.add_grade("pro")
+    book.place_offer(
+        offer_id="off-1",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=2,
+    )
+    book.resume_offer("off-1")
+    book.place_order(
+        order_id="ord-1",
+        grade="pro",
+        owner="buyer",
+        batch_id="b-1",
+        limit_price=50,
+        quantity=1,
+        hold_microdollars=500,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-1", refused=False)
+    r = book.run_round("pro")
+    assert len(r.grants) == 1
+    grant_id = r.grants[0].grant_id
+
+    # Cancel while the grant is still offered so the order waits for lapse to become final.
+    book.cancel_order("ord-1")
+    assert [row.kind for row in book.list_order_outbox("ord-1")] == [OutboxKind.HOLD]
+
+    t_lapse = datetime(2035, 3, 15, 9, 30, 0, tzinfo=UTC)
+    env.age_offered_grant(grant_id, age_seconds=120, now=t_lapse)
+    with monkeypatch.context() as mp:
+        mp.setattr(book_mod, "_clock_timestamp", lambda _conn: t_lapse)
+        res = book.lapse_grants(offered_max_age_seconds=60)
+    assert [g.grant_id for g in res.grants] == [grant_id]
+
+    outbox = book.list_order_outbox("ord-1")
+    assert [row.kind for row in outbox] == [OutboxKind.HOLD, OutboxKind.RELEASE]
+    assert outbox[1].created_at == t_lapse
     env.assert_invariants()
