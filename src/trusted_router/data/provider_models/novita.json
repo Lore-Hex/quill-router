@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-07T11:28:40Z",
+  "generated_at": "2026-12-07T13:28:49Z",
   "model_count": 192,
   "models": [
     {
@@ -2531,7 +2531,9 @@
       ],
       "status": 1,
       "upstream_id": "qwen/qwen3-vl-30b-a3b-instruct",
-      "missing_since": "2026-12-07"
+      "missing_since": "2026-12-07",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "id": "qwen/qwen3-vl-30b-a3b-thinking",
