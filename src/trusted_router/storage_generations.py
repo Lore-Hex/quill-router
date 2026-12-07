@@ -7,10 +7,12 @@ doesn't need to know how API keys are stored."""
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import threading
 from typing import Any, Protocol
 
+from trusted_router.prepaid_usage import validate_prepaid_generation
 from trusted_router.storage_activity import (
     ActivityResult,
     filter_generations,
@@ -68,6 +70,15 @@ class InMemoryGenerations:
             generation.total_cost_microdollars,
             is_byok=external is None and _is_byok(generation.usage_type),
         )
+
+    def record_prepaid(self, generation: Generation) -> bool:
+        validate_prepaid_generation(generation)
+        stored = copy.deepcopy(generation)
+        with self._lock:
+            if stored.id in self.generations:
+                return False
+            self.generations[stored.id] = stored
+            return True
 
     def record_benchmark(self, sample: ProviderBenchmarkSample) -> None:
         with self._lock:

@@ -1,0 +1,304 @@
+"""The rules a prepaid generation must meet before any backend stores it.
+
+``validate_prepaid_generation`` is the one function every backend calls first,
+so these tests need no store: they pin each rule's boundary, the text of each
+refusal and the order the rules are checked in. Which backends call it, and
+that a refusal leaves nothing behind, is pinned in tests/conformance.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import math
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from trusted_router.prepaid_usage import validate_prepaid_generation
+from trusted_router.storage_gcp_generation_records import generation_insert_statement
+from trusted_router.storage_models import Generation, iso_now
+from trusted_router.types import UsageType
+
+INT64_MAX = 2**63 - 1
+
+NEEDS_ID = "prepaid_generation_needs_id_and_workspace"
+KEY_HASH = "prepaid_generation_key_hash_must_be_text"
+TOO_LONG = "prepaid_generation_field_too_long"
+COST = "prepaid_generation_cost_out_of_range"
+COUNTS = "prepaid_generation_counts_out_of_range"
+CREDITS = "prepaid_generation_must_be_credits"
+MARKUP = "prepaid_generation_must_carry_no_markup"
+CREATED_AT = "prepaid_generation_created_at_invalid"
+#: The order the rules are checked in.
+ORDER = (NEEDS_ID, KEY_HASH, TOO_LONG, COST, COUNTS, CREDITS, MARKUP, CREATED_AT)
+
+#: One change per rule that breaks that rule and no other.
+BREAKS: dict[str, dict[str, Any]] = {
+    NEEDS_ID: {"id": ""},
+    KEY_HASH: {"key_hash": None},
+    TOO_LONG: {"workspace_id": "w" * 65},
+    COST: {"total_cost_microdollars": -1},
+    COUNTS: {"tokens_prompt": -1},
+    CREDITS: {"usage_type": UsageType.BYOK},
+    MARKUP: {"app_markup_microdollars": 1},
+    CREATED_AT: {"created_at": "2026-12-01T10:11:12+00:00"},
+}
+
+
+def _generation(**changes: Any) -> Generation:
+    generation = Generation(
+        id="gen-prepaid-1",
+        request_id="req-prepaid-1",
+        workspace_id="ws-prepaid-1",
+        key_hash="kh-prepaid-1",
+        model="openai/gpt-5.4-nano",
+        provider_name="Pool",
+        provider="pool",
+        app="tests",
+        tokens_prompt=1200,
+        tokens_completion=340,
+        total_cost_microdollars=4321,
+        usage_type=UsageType.CREDITS,
+        speed_tokens_per_second=0.0,
+        finish_reason="stop",
+        status="success",
+        streamed=False,
+        usage_estimated=False,
+        created_at="2026-12-01T10:11:12Z",
+    )
+    # Set after construction: Generation coerces its usage type when built,
+    # and a caller can change any field of the object it then passes in.
+    for name, value in changes.items():
+        setattr(generation, name, value)
+    return generation
+
+
+def _refusal(**changes: Any) -> str:
+    with pytest.raises(ValueError) as caught:
+        validate_prepaid_generation(_generation(**changes))
+    return str(caught.value)
+
+
+def test_a_complete_generation_is_accepted() -> None:
+    assert validate_prepaid_generation(_generation()) is None
+
+
+def test_every_rule_has_one_breaking_change_and_its_own_text() -> None:
+    assert tuple(BREAKS) == ORDER
+    for message, change in BREAKS.items():
+        assert _refusal(**change) == message
+
+
+@pytest.mark.parametrize(("earlier", "later"), list(itertools.combinations(ORDER, 2)))
+def test_the_earlier_rule_answers_when_two_are_broken(earlier: str, later: str) -> None:
+    changes = {**BREAKS[later], **BREAKS[earlier]}
+    assert _refusal(**changes) == earlier
+
+
+@pytest.mark.parametrize("field", ["id", "workspace_id"])
+@pytest.mark.parametrize("value", ["", None, 7, b"gen-1", ["gen-1"]])
+def test_id_and_workspace_must_be_non_empty_text(field: str, value: Any) -> None:
+    assert _refusal(**{field: value}) == NEEDS_ID
+
+
+@pytest.mark.parametrize("value", [None, 7, b"kh", ["kh"]])
+def test_key_hash_must_be_text(value: Any) -> None:
+    assert _refusal(key_hash=value) == KEY_HASH
+
+
+def test_key_hash_may_be_empty() -> None:
+    assert validate_prepaid_generation(_generation(key_hash="")) is None
+
+
+@pytest.mark.parametrize(
+    ("field", "limit"), [("id", 128), ("workspace_id", 64), ("key_hash", 128)],
+)
+def test_each_length_limit_is_the_column_width(field: str, limit: int) -> None:
+    assert validate_prepaid_generation(_generation(**{field: "x" * limit})) is None
+    assert _refusal(**{field: "x" * (limit + 1)}) == TOO_LONG
+
+
+@pytest.mark.parametrize("value", [0, 1, INT64_MAX])
+def test_cost_in_range_is_accepted(value: int) -> None:
+    assert validate_prepaid_generation(_generation(total_cost_microdollars=value)) is None
+
+
+@pytest.mark.parametrize("value", [-1, INT64_MAX + 1, True, False, 1.0, "1", None])
+def test_cost_out_of_range_is_refused(value: Any) -> None:
+    assert _refusal(total_cost_microdollars=value) == COST
+
+
+COUNT_FIELDS = ("tokens_prompt", "tokens_completion", "cached_input_tokens", "reasoning_tokens")
+DURATION_FIELDS = ("elapsed_milliseconds", "first_token_milliseconds", "ttfb_milliseconds")
+#: Client-telemetry numbers and the largest value their analytics column holds.
+CLIENT_LIMITS = {
+    "client_timeout_ms": 2**32 - 1,
+    "client_attempt": 2**8 - 1,
+    "client_prev_elapsed_ms": 2**32 - 1,
+    "client_since_first_ms": 2**32 - 1,
+}
+
+
+@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS)
+@pytest.mark.parametrize("value", [0, 1, INT64_MAX])
+def test_counts_and_durations_in_range_are_accepted(field: str, value: int) -> None:
+    assert validate_prepaid_generation(_generation(**{field: value})) is None
+
+
+@pytest.mark.parametrize("field", COUNT_FIELDS + DURATION_FIELDS)
+@pytest.mark.parametrize("value", [-1, INT64_MAX + 1, True, False, 1.0, "1"])
+def test_counts_and_durations_out_of_range_are_refused(field: str, value: Any) -> None:
+    assert _refusal(**{field: value}) == COUNTS
+
+
+@pytest.mark.parametrize("field", COUNT_FIELDS)
+def test_a_token_count_is_required(field: str) -> None:
+    assert _refusal(**{field: None}) == COUNTS
+
+
+@pytest.mark.parametrize("field", DURATION_FIELDS + tuple(CLIENT_LIMITS))
+def test_a_duration_or_client_number_may_be_unknown(field: str) -> None:
+    assert validate_prepaid_generation(_generation(**{field: None})) is None
+
+
+@pytest.mark.parametrize(("field", "limit"), sorted(CLIENT_LIMITS.items()))
+def test_a_client_number_must_fit_its_analytics_column(field: str, limit: int) -> None:
+    for accepted in (0, 1, limit):
+        assert validate_prepaid_generation(_generation(**{field: accepted})) is None
+    for refused in (-1, limit + 1, True, False, 1.0, "1"):
+        assert _refusal(**{field: refused}) == COUNTS
+
+
+@pytest.mark.parametrize("value", [0, 0.0, 3, 12.5, 1e300])
+def test_a_finite_speed_of_at_least_zero_is_accepted(value: Any) -> None:
+    assert validate_prepaid_generation(_generation(speed_tokens_per_second=value)) is None
+
+
+@pytest.mark.parametrize(
+    "value", [-0.5, -1, math.nan, math.inf, -math.inf, True, False, "1.0", None],
+)
+def test_any_other_speed_is_refused(value: Any) -> None:
+    assert _refusal(speed_tokens_per_second=value) == COUNTS
+
+
+@pytest.mark.parametrize("value", [UsageType.BYOK, "Credits", "BYOK", None])
+def test_only_the_credits_usage_type_is_accepted(value: Any) -> None:
+    # The text "Credits" is refused too: a Generation holds the enum once
+    # built, so anything else means the object was changed afterwards.
+    assert _refusal(usage_type=value) == CREDITS
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"app_markup_microdollars": 1},
+        {"app_markup_microdollars": -1},
+        {"app_markup_microdollars": False},
+        {"app_markup_microdollars": 0.0},
+        {"app_markup_microdollars": None},
+        {"custom_model_markup_microdollars": 1},
+        {"custom_model_markup_microdollars": -1},
+        {"custom_model_markup_microdollars": False},
+        {"custom_model_markup_microdollars": 0.0},
+        {"custom_model_markup_microdollars": None},
+        {"rampart_byok_reference_microdollars": 0},
+        {"rampart_byok_reference_microdollars": 5},
+    ],
+)
+def test_a_record_that_names_a_payout_is_refused(change: dict[str, Any]) -> None:
+    assert _refusal(**change) == MARKUP
+
+
+ACCEPTED_TIMES = [
+    "2026-12-01T10:11:12Z",
+    "2026-12-01T10:11:12.123Z",
+    "2026-12-01T00:00:00Z",
+    "2026-12-01T23:59:59.999Z",
+    "2028-02-29T12:00:00Z",
+    "0001-01-01T00:00:00Z",
+    "9999-12-31T23:59:59Z",
+]
+
+REFUSED_TIMES = [
+    "",
+    "not a time",
+    "2026-12-01",
+    "2026-12-01T10:11:12",
+    "2026-12-01T10:11:12+00:00",
+    "2026-12-01T10:11:12-08:00",
+    "2026-12-01 10:11:12Z",
+    "2026-12-01t10:11:12Z",
+    "2026-12-01T10:11:12z",
+    "2026-12-01T10:11:12.1Z",
+    "2026-12-01T10:11:12.12Z",
+    "2026-12-01T10:11:12.1234Z",
+    "2026-12-01T10:11:12.123456Z",
+    "2026-12-01T10:11:12,123Z",
+    "2026-12-01T10:11Z",
+    "2026-12-1T10:11:12Z",
+    "26-12-01T10:11:12Z",
+    " 2026-12-01T10:11:12Z",
+    "2026-12-01T10:11:12Z ",
+    "2026-12-01T10:11:12Z\n",
+    "2026-12-01T10:11:12ZZ",
+    "2026-00-01T10:11:12Z",
+    "2026-13-01T10:11:12Z",
+    "2026-12-00T10:11:12Z",
+    "2026-12-32T10:11:12Z",
+    "2026-02-30T10:11:12Z",
+    "2027-02-29T10:11:12Z",
+    "2026-12-01T24:00:00Z",
+    "2026-12-01T10:60:00Z",
+    "2026-12-01T10:11:60Z",
+    "0000-01-01T00:00:00Z",
+    # a digit that is not ASCII (ARABIC-INDIC DIGIT ONE) in the day
+    "2026-12-0" + chr(0x661) + "T10:11:12Z",
+]
+
+
+@pytest.mark.parametrize("value", ACCEPTED_TIMES)
+def test_a_utc_time_in_either_written_form_is_accepted(value: str) -> None:
+    generation = _generation(created_at=value)
+    assert validate_prepaid_generation(generation) is None
+    # and the Spanner record writer, which parses the text for its
+    # timestamp column, reads the same instant from every accepted form
+    _sql, params, _types = generation_insert_statement(
+        SimpleNamespace(STRING="STRING", TIMESTAMP="TIMESTAMP"), generation, terminal_at=None,
+    )
+    parsed = params["created_at"]
+    assert parsed.utcoffset() == dt.timedelta(0)
+    assert parsed.strftime("%Y-%m-%dT%H:%M:%S") == value[:19]
+    assert parsed.microsecond == (int(value[20:23]) * 1000 if "." in value else 0)
+
+
+@pytest.mark.parametrize("value", REFUSED_TIMES)
+def test_any_other_time_text_is_refused(value: str) -> None:
+    assert _refusal(created_at=value) == CREATED_AT
+
+
+@pytest.mark.parametrize(
+    "value", [None, 1764583872, 1764583872.5, b"2026-12-01T10:11:12Z", dt.datetime(2026, 12, 1, tzinfo=dt.UTC)],
+)
+def test_a_time_that_is_not_text_is_refused(value: Any) -> None:
+    assert _refusal(created_at=value) == CREATED_AT
+
+
+def test_the_default_created_at_is_accepted() -> None:
+    # What Generation fills in when the caller gives no time, and what
+    # iso_now() returns: both must pass, or every default record is refused.
+    assert validate_prepaid_generation(_generation(created_at=iso_now())) is None
+    built = Generation(
+        id="gen-default", request_id="req", workspace_id="ws", key_hash="kh", model="m",
+        provider_name="Pool", app="tests", tokens_prompt=0, tokens_completion=0,
+        total_cost_microdollars=0, usage_type=UsageType.CREDITS, speed_tokens_per_second=0.0,
+        finish_reason="stop", status="success", streamed=False,
+    )
+    assert validate_prepaid_generation(built) is None
+
+
+def test_validation_reads_and_changes_nothing_else() -> None:
+    generation = _generation()
+    before = dict(vars(generation))
+    validate_prepaid_generation(generation)
+    assert vars(generation) == before

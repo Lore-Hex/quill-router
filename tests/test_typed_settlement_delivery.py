@@ -1,16 +1,22 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
+import threading
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.fakes.spanner import _FakeTransaction, make_fake_store
+from tests.fakes.spanner import FakeAlreadyExists, _FakeTransaction, make_fake_store
+from tests.fakes.spanner_order import record_statements
+from trusted_router.prepaid_usage import POOL_PROVIDER, pool_provider_name
 from trusted_router.storage import CreditAccount, create_store
 from trusted_router.storage_gcp_authorize import AuthorizeOutcome
+from trusted_router.storage_gcp_codec import generation_workspace_id
 from trusted_router.storage_gcp_counters import CREDIT_BALANCE_TABLE
 from trusted_router.storage_models import Generation
+from trusted_router.types import UsageType
 
 
 def _seed_credit(store: Any, workspace_id: str, total: int = 5_000_000) -> None:
@@ -236,3 +242,330 @@ def test_create_store_rejects_the_retired_backend() -> None:
 
     with pytest.raises(ValueError, match="unsupported storage backend: spanner-bigtable"):
         create_store(settings)
+
+
+# --------------------------------------------------------------------------
+# Prepaid generation recording on Spanner (typed tr_generation + legacy)
+# --------------------------------------------------------------------------
+
+
+def _prepaid_pool_generation(
+    generation_id: str = "gen-spanner-prepaid-1",
+    *,
+    workspace_id: str = "ws-spanner-prepaid",
+    key_hash: str = "key-spanner-prepaid",
+    cost: int = 24_000,
+    provider_name: str | None = None,
+) -> Generation:
+    return Generation(
+        id=generation_id,
+        request_id=f"req-{generation_id}",
+        workspace_id=workspace_id,
+        key_hash=key_hash,
+        model="anthropic/claude-haiku-4.5",
+        requested_model="nyte/fast",
+        provider=POOL_PROVIDER,
+        provider_name=pool_provider_name(provider_name),
+        app="TrustedRouter Pool",
+        tokens_prompt=80,
+        tokens_completion=30,
+        total_cost_microdollars=cost,
+        usage_type=UsageType.CREDITS,
+        speed_tokens_per_second=30.0,
+        finish_reason="stop",
+        status="success",
+        streamed=False,
+        usage_estimated=False,
+        created_at="2026-08-01T12:00:00Z",
+    )
+
+
+def test_spanner_prepaid_generation_records_once_with_pool_outbox_and_no_billing_sql(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=True,
+    )
+    gen = _prepaid_pool_generation()
+    calls = record_statements(monkeypatch)
+
+    before = dt.datetime.now(dt.UTC)
+    assert store.record_prepaid_generation(gen) is True
+    after = dt.datetime.now(dt.UTC)
+    first_tx_statements = [sql for _, sql in calls]
+    assert len({id(tx) for tx, _ in calls}) == 1
+    assert database.transaction_tags[-1] == "auto:SpannerGenerations.record_prepaid.txn"
+    assert len(first_tx_statements) == 3
+    assert first_tx_statements[0].startswith("select payload from tr_generation ")
+    assert first_tx_statements[1].startswith("insert into tr_generation ")
+    assert first_tx_statements[2].startswith("insert into tr_operational_analytics_outbox ")
+    forbidden = (
+        "tr_credit_balance",
+        "tr_credit_movement",
+        "tr_trust_event",
+        "tr_reservation",
+        "tr_key_limit",
+        "tr_earnings_balance",
+        "api_key",
+    )
+    for sql in first_tx_statements:
+        assert not any(table in sql for table in forbidden), sql
+    assert database.snapshot_sql == []
+
+    # The row carries the columns the table keys and expires on. terminal_at
+    # is when the record was written: the row deletion policy counts from it.
+    record = dict(database.generation_records[gen.id])
+    assert record["generation_id"] == gen.id
+    assert record["workspace_id"] == gen.workspace_id
+    assert record["key_hash"] == gen.key_hash
+    assert record["created_at"] == dt.datetime(2026, 8, 1, 12, tzinfo=dt.UTC)
+    assert before <= record["terminal_at"] <= after
+    assert json.loads(record["payload"])["total_cost_microdollars"] == 24_000
+
+    # A replay, with other content or the same, answers False after one read
+    # by primary key: it writes nothing, so the record and the one outbox row
+    # stay as first written.
+    statements_before_replays = len(calls)
+    different = _prepaid_pool_generation(gen.id, cost=99_000, provider_name="Acme AI")
+    assert store.record_prepaid_generation(different) is False
+    assert store.record_prepaid_generation(gen) is False
+    replay_statements = [sql for _, sql in calls[statements_before_replays:]]
+    assert len(replay_statements) == 2
+    assert all(sql.startswith("select payload from tr_generation ") for sql in replay_statements)
+    assert database.generation_records[gen.id] == record
+
+    assert list(database.generation_records) == [gen.id]
+    assert len(database.operational_analytics_outbox) == 1
+    event = database.operational_analytics_outbox[0]
+    assert event["event_kind"] == "activity"
+    assert event["event_id"] == gen.id
+    payload = json.loads(str(event["payload"]))
+    assert payload["provider"] == "pool"
+    assert payload["provider_name"] == "Pool"
+    assert payload["model"] == "anthropic/claude-haiku-4.5"
+    assert payload["requested_model"] == "nyte/fast"
+    assert payload["total_cost_microdollars"] == 24_000
+    assert database.analytics_outbox == []
+
+
+def test_spanner_prepaid_generation_outbox_failure_rolls_back_record_and_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=True,
+    )
+    gen = _prepaid_pool_generation("gen-spanner-prepaid-atomic")
+    original_update = _FakeTransaction.execute_update
+    failed_once = False
+
+    def fail_outbox_once(transaction: Any, sql: str, **kwargs: Any) -> int:
+        nonlocal failed_once
+        if sql.startswith("INSERT INTO tr_operational_analytics_outbox") and not failed_once:
+            failed_once = True
+            assert any(op[0] == "insert_generation" for op in transaction.pending_writes)
+            raise RuntimeError("injected outbox failure")
+        return original_update(transaction, sql, **kwargs)
+
+    monkeypatch.setattr(_FakeTransaction, "execute_update", fail_outbox_once)
+
+    with pytest.raises(RuntimeError, match="injected outbox failure"):
+        store.record_prepaid_generation(gen)
+
+    assert gen.id not in database.generation_records
+    assert database.operational_analytics_outbox == []
+    assert store.get_generation(gen.id) is None
+
+    assert store.record_prepaid_generation(gen) is True
+    assert list(database.generation_records) == [gen.id]
+    assert len(database.operational_analytics_outbox) == 1
+
+
+def test_spanner_prepaid_generation_duplicate_key_error_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=True,
+    )
+    gen = _prepaid_pool_generation("gen-spanner-prepaid-dup")
+    original_update = _FakeTransaction.execute_update
+
+    def raise_already_exists(transaction: Any, sql: str, **kwargs: Any) -> int:
+        if sql.startswith("INSERT INTO tr_generation"):
+            raise FakeAlreadyExists(gen.id)
+        return original_update(transaction, sql, **kwargs)
+
+    monkeypatch.setattr(_FakeTransaction, "execute_update", raise_already_exists)
+
+    assert store.record_prepaid_generation(gen) is False
+    assert database.operational_analytics_outbox == []
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_concurrent_first_calls_queue_one_row(
+    generation_records_enabled: bool,
+) -> None:
+    store, database = make_fake_store(
+        ready_barrier=threading.Barrier(2),
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    generation_id = f"gen-spanner-race-{int(generation_records_enabled)}"
+    results: list[bool] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(cost: int) -> None:
+        try:
+            recorded = store.record_prepaid_generation(
+                _prepaid_pool_generation(generation_id, cost=cost)
+            )
+            with lock:
+                results.append(recorded)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(10_000,)),
+        threading.Thread(target=worker, args=(20_000,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert sorted(results) == [False, True]
+    assert database.aborts >= 1
+    assert len(database.operational_analytics_outbox) == 1
+    if generation_records_enabled:
+        assert list(database.generation_records) == [generation_id]
+    else:
+        assert ("generation", generation_id) in database.rows
+
+
+def test_spanner_prepaid_generation_legacy_entities_writes_both_and_one_outbox_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=False,
+    )
+    gen = _prepaid_pool_generation("gen-spanner-legacy-1")
+    calls = record_statements(monkeypatch)
+
+    assert store.record_prepaid_generation(gen) is True
+    first_tx_statements = [sql for _, sql in calls]
+    assert len({id(tx) for tx, _ in calls}) == 1
+    assert len(first_tx_statements) == 4
+    assert first_tx_statements[0].startswith("select body from tr_entities ")
+    assert first_tx_statements[1].startswith("insert into tr_entities ")
+    assert first_tx_statements[2].startswith("insert into tr_entities ")
+    assert first_tx_statements[3].startswith("insert into tr_operational_analytics_outbox ")
+
+    # A replay answers False after one read of the entity and writes nothing.
+    stored_body = database.rows[("generation", gen.id)].body
+    statements_before_replays = len(calls)
+    different = _prepaid_pool_generation(gen.id, cost=99_000, provider_name="Acme AI")
+    assert store.record_prepaid_generation(different) is False
+    assert store.record_prepaid_generation(gen) is False
+    replay_statements = [sql for _, sql in calls[statements_before_replays:]]
+    assert len(replay_statements) == 2
+    assert all(sql.startswith("select body from tr_entities ") for sql in replay_statements)
+    assert database.rows[("generation", gen.id)].body == stored_body
+    assert json.loads(stored_body)["total_cost_microdollars"] == 24_000
+
+    index_id = generation_workspace_id(gen)
+    assert ("generation", gen.id) in database.rows
+    assert ("generation_by_workspace", index_id) in database.rows
+    assert json.loads(database.rows[("generation_by_workspace", index_id)].body) == {
+        "generation_id": gen.id
+    }
+    assert database.generation_records == {}
+    assert len(database.operational_analytics_outbox) == 1
+    payload = json.loads(str(database.operational_analytics_outbox[0]["payload"]))
+    assert payload["provider"] == "pool"
+    assert payload["provider_name"] == "Pool"
+
+
+def test_spanner_prepaid_generation_legacy_outbox_failure_rolls_back_entities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=False,
+    )
+    gen = _prepaid_pool_generation("gen-spanner-legacy-atomic")
+    original_update = _FakeTransaction.execute_update
+    failed_once = False
+
+    def fail_outbox_once(transaction: Any, sql: str, **kwargs: Any) -> int:
+        nonlocal failed_once
+        if sql.startswith("INSERT INTO tr_operational_analytics_outbox") and not failed_once:
+            failed_once = True
+            raise RuntimeError("injected legacy outbox failure")
+        return original_update(transaction, sql, **kwargs)
+
+    monkeypatch.setattr(_FakeTransaction, "execute_update", fail_outbox_once)
+
+    with pytest.raises(RuntimeError, match="injected legacy outbox failure"):
+        store.record_prepaid_generation(gen)
+
+    assert ("generation", gen.id) not in database.rows
+    assert ("generation_by_workspace", generation_workspace_id(gen)) not in database.rows
+    assert database.operational_analytics_outbox == []
+
+    assert store.record_prepaid_generation(gen) is True
+    assert ("generation", gen.id) in database.rows
+    assert ("generation_by_workspace", generation_workspace_id(gen)) in database.rows
+    assert len(database.operational_analytics_outbox) == 1
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_refusal_opens_no_transaction(
+    generation_records_enabled: bool,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    refused = _prepaid_pool_generation("gen-spanner-refused", cost=-1)
+    tags_before = list(database.transaction_tags)
+
+    with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
+        store.record_prepaid_generation(refused)
+
+    assert database.transaction_tags == tags_before
+    assert database.generation_records == {}
+    assert ("generation", refused.id) not in database.rows
+    assert database.operational_analytics_outbox == []
+
+    # and the id is still free
+    accepted = _prepaid_pool_generation("gen-spanner-refused")
+    assert store.record_prepaid_generation(accepted) is True
+    assert len(database.operational_analytics_outbox) == 1
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_without_outbox_records_and_queues_nothing(
+    generation_records_enabled: bool,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=False,
+        generation_records_enabled=generation_records_enabled,
+    )
+    gen = _prepaid_pool_generation(f"gen-spanner-no-outbox-{int(generation_records_enabled)}")
+
+    assert store.record_prepaid_generation(gen) is True
+    assert store.record_prepaid_generation(gen) is False
+
+    loaded = store.get_generation(gen.id)
+    assert loaded is not None
+    assert loaded.id == gen.id
+    assert loaded.provider == "pool"
+    assert loaded.provider_name == "Pool"
+    assert database.operational_analytics_outbox == []

@@ -205,6 +205,43 @@ def test_rate_limit_buckets_reset_and_stale_entries_are_cleaned() -> None:
     assert len(store.rate_limit_store.buckets) == 1
 
 
+def test_in_memory_record_prepaid_generation_copies_and_skips_counters_and_benchmarks() -> None:
+    store = InMemoryStore()
+    user = store.ensure_user("prepaid-mem@example.com")
+    workspace = store.list_workspaces_for_user(user.id)[0]
+    _raw, key = store.create_api_key(
+        workspace_id=workspace.id,
+        name="prepaid-key",
+        creator_user_id=user.id,
+    )
+    usage_calls: list[tuple[str, int, bool]] = []
+    store.generation_store._add_usage_to_key = (  # type: ignore[assignment]
+        lambda key_hash, cost, *, is_byok: usage_calls.append((key_hash, cost, is_byok))
+    )
+
+    gen = _generation("gen-prepaid-mem", workspace.id, key.hash, "Credits", 4_200)
+    gen.tags = {"origin": "pool"}
+    assert store.record_prepaid_generation(gen) is True
+
+    stored = store.get_generation(gen.id)
+    assert stored is not None
+    assert stored is not gen
+    gen.model = "mutated/model"
+    gen.total_cost_microdollars = 999_999
+    gen.tags["origin"] = "mutated"
+
+    refetched = store.get_generation(gen.id)
+    assert refetched is not None
+    assert refetched.model == "openai/gpt-5.4-nano"
+    assert refetched.total_cost_microdollars == 4_200
+    assert refetched.tags == {"origin": "pool"}
+    assert usage_calls == []
+    assert store.generation_store.provider_benchmarks == []
+    assert key.usage_microdollars == 0
+    assert key.byok_usage_microdollars == 0
+    assert key.reserved_microdollars == 0
+
+
 def _generation(
     generation_id: str,
     workspace_id: str,

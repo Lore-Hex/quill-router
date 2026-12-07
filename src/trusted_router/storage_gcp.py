@@ -6962,6 +6962,9 @@ class SpannerStore(OperationalAnalyticsReads):
     def add_generation(self, generation: Generation) -> None:
         self.generation_store.add(generation)
 
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        return self.generation_store.record_prepaid(generation)
+
     def record_client_events_batch(self, payload: dict[str, Any]) -> None:
         outbox = self._operational_analytics_outbox
         if outbox is None:

@@ -312,6 +312,7 @@ class FakeSpannerDatabase:
         self.stage_d_policy_watermark_versions: dict[str, int] = {}
         # Metadata-only typed generation records and durable ClickHouse handoff.
         self.generation_records: dict[str, dict] = {}
+        self.generation_record_versions: dict[str, int] = {}
         self.operational_analytics_outbox: list[dict] = []
         self.analytics_outbox: list[dict] = []
         # tr_settle_outbox: PK (authorization_id, intent_kind) -> {column: value}.
@@ -478,6 +479,8 @@ class FakeSpannerDatabase:
                         key[1],
                         0,
                     )
+                elif isinstance(key, tuple) and len(key) == 2 and key[0] == "generation_record":
+                    current_version = self.generation_record_versions.get(key[1], 0)
                 else:
                     current = self.rows.get(key)
                     current_version = current.version if current is not None else 0
@@ -551,6 +554,7 @@ class FakeSpannerDatabase:
                 elif op[0] in ("insert_generation", "upsert_generation"):
                     _, generation_id, record = op
                     self.generation_records[generation_id] = record
+                    self.generation_record_versions[generation_id] = new_version
                 elif op[0] == "insert_operational_analytics_outbox":
                     self.operational_analytics_outbox.append(dict(op[1]))
                 elif op[0] == "insert_analytics_outbox":
@@ -811,6 +815,16 @@ class _FakeTransaction:
             ("stage_d_policy", plane),
             self.db.stage_d_policy_watermark_versions.get(plane, 0),
             self.db.stage_d_policy_watermarks.get(plane),
+        )
+
+    def _generation_record_current(self, generation_id: str) -> dict | None:
+        for op in reversed(self.pending_writes):
+            if op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id:
+                return dict(op[2])
+        return self._pinned_read(
+            ("generation_record", generation_id),
+            self.db.generation_record_versions.get(generation_id, 0),
+            self.db.generation_records.get(generation_id),
         )
 
     def _typed_pks(self, table: str) -> list[tuple]:
@@ -1956,8 +1970,22 @@ class _FakeTransaction:
             return 1
         if sql.startswith("INSERT INTO tr_generation"):
             generation_id = str(p["generation_id"])
-            if generation_id in self.db.generation_records:
+            if any(
+                op[0] in ("insert_generation", "upsert_generation") and op[1] == generation_id
+                for op in self.pending_writes
+            ):
                 raise FakeAlreadyExists(generation_id)
+            version_key = ("generation_record", generation_id)
+            if generation_id in self.db.generation_records:
+                if (
+                    version_key in self.read_versions
+                    and self.read_versions[version_key]
+                    != self.db.generation_record_versions.get(generation_id, 0)
+                ):
+                    raise FakeAborted()
+                raise FakeAlreadyExists(generation_id)
+            if version_key not in self.read_versions:
+                self.read_versions[version_key] = 0
             self.pending_writes.append(("insert_generation", generation_id, dict(p)))
             return 1
         if sql.startswith("INSERT OR UPDATE INTO tr_generation"):
@@ -3827,7 +3855,12 @@ def _execute_sql(
         )
         return [] if rec is None else [[rec["total_microdollars"]]]
     if sql.startswith("SELECT payload FROM tr_generation"):
-        generation = db.generation_records.get(str(params["generation_id"]))
+        generation_id = str(params["generation_id"])
+        generation = (
+            txn._generation_record_current(generation_id)
+            if txn is not None
+            else db.generation_records.get(generation_id)
+        )
         return [[str(generation["payload"])]] if generation is not None else []
     if sql.startswith("SELECT payload FROM tr_gateway_authorization "):
         rows = [
