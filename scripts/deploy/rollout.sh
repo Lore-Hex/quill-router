@@ -506,6 +506,7 @@ ENV_VARS=(
   "TR_RESALE_ENABLED=false"
   "TR_RESALE_FEE_BPS=500"
   "TR_RESERVED_TOKENS_CHECKOUT_ENABLED=true"
+  "TR_JUICE_DESIGNS_ENABLED=1"
   "TR_RESERVED_TOKENS_MAX_LOTS_PER_CHECKOUT=100"
   # The approved customer discount: must equal APPROVED_DISCOUNT_BPS in
   # src/trusted_router/services/reserved_tokens.py (tests hold them equal).

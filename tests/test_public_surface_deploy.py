@@ -35,6 +35,7 @@ IMAGE = (
 BASE_ENV = {
     "TR_ENVIRONMENT": "production",
     "TR_SERVICE_SURFACE": "public",
+    "TR_JUICE_DESIGNS_ENABLED": "0",
     "TR_RELEASE": "cb16dcc",
     "TR_PUBLIC_SOURCE_COMMIT": "cb16dcc",
     "TR_TRUSTED_DOMAIN": "trustedrouter.com",

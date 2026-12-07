@@ -516,6 +516,7 @@ fi
 ENV_VARS=(
   "TR_ENVIRONMENT=production"
   "TR_SERVICE_SURFACE=public"
+  "TR_JUICE_DESIGNS_ENABLED=$(revision_env "$LEGACY_REVISION_JSON" TR_JUICE_DESIGNS_ENABLED 0)"
   "TR_RELEASE=${PUBLIC_RELEASE}"
   # The public trust document still identifies the unchanged API release.
   # This separate deployment metadata identifies the website's own image.
