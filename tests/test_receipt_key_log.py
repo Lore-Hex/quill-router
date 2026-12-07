@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import dataclasses
 import hashlib
+import itertools
 import json
 import logging
 import pathlib
@@ -5500,12 +5502,45 @@ def test_base64_reader_names_whitespace_and_reads_both_alphabets_in_one_text() -
     assert answer("YW" + alphabet[alphabet.index("I") + 4]) == b"ac"
 
 
-def test_base64_is_read_in_either_alphabet_with_all_some_or_none_of_its_padding() -> None:
-    # Unchanged older behaviour, written down. Wherever base64 is read (the
-    # three parts of a token, an AWS document, an Azure runtime value given
-    # as text) the text may be in the URL-safe or in the standard alphabet,
-    # and may carry all, some or none of the padding its length calls for.
-    # (More padding than that is refused: the shape tests have it.)
+def _decoder_that_passes_surplus_padding_over() -> Callable[..., bytes]:
+    """A stand-in for ``binascii.a2b_base64`` that takes any number of "=" at
+    the end of its text.
+
+    Python releases differ on "=" characters that follow a whole number of
+    base64 groups: the strict decoder of CPython 3.12.3 passes them over,
+    and that of 3.12.13 refuses them. This one passes over every surplus
+    "=", so that whatever refuses them in a test is the reader itself.
+    """
+    real = binascii.a2b_base64
+
+    def decode(data: Any, /, *, strict_mode: bool = False) -> bytes:
+        text = data.encode("ascii") if isinstance(data, str) else bytes(data)
+        body = text.rstrip(b"=")
+        return real(body + b"=" * (-len(body) % 4), strict_mode=strict_mode)
+
+    return decode
+
+
+_EITHER_DECODER = pytest.mark.parametrize(
+    "lenient_decoder",
+    [False, True],
+    ids=["the-interpreters-own-decoder", "a-decoder-that-passes-surplus-padding-over"],
+)
+
+
+@_EITHER_DECODER
+def test_base64_is_read_in_either_alphabet_with_all_some_or_none_of_its_padding(
+    monkeypatch: pytest.MonkeyPatch, lenient_decoder: bool
+) -> None:
+    # Wherever base64 is read (the three parts of a token, an AWS document,
+    # an Azure runtime value given as text) the text may be in the URL-safe
+    # or in the standard alphabet, and may carry all, some or none of the
+    # padding its length calls for. More padding than that is refused, and
+    # by the reader itself: the answers below are the same when the
+    # interpreter's decoder would pass surplus padding over.
+    if lenient_decoder:
+        monkeypatch.setattr(binascii, "a2b_base64", _decoder_that_passes_surplus_padding_over())
+        assert base64.b64decode("YWJj====", validate=True) == b"abc"
     jwk = _jwk(b"base64-spellings-key")
     other_jwk = _jwk(b"base64-spellings-other")
     commitment = receipt_key_commitment(jwk)
@@ -5655,6 +5690,114 @@ def test_base64_is_read_in_either_alphabet_with_all_some_or_none_of_its_padding(
                 assert attestation_commits_to_jwk(_jwt({claim: runtime}), AZURE_ATTESTATION_KIND, jwk) is False, (claim, name)
             later = _jwt({"x-ms-runtime": runtime, "runtime_data": {"receipt_key_fp": commitment.hex()}})
             assert attestation_commits_to_jwk(later, AZURE_ATTESTATION_KIND, jwk) is True, name
+
+
+_BASE64_PLACES = {
+    char: place
+    for alphabet in (
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+    )
+    for place, char in enumerate(alphabet)
+}
+
+
+def _base64_read_by_hand(text: str) -> bytes | None:
+    """What the reader is to make of ``text``, worked out without a decoder;
+    None stands for a refusal.
+
+    A text is characters of either alphabet, then at most the padding its
+    length calls for. One character more than a whole number of groups is
+    no text. Bits left over in the last character are not looked at.
+    """
+    body = text.rstrip("=")
+    if not body or len(body) % 4 == 1 or len(text) - len(body) > -len(body) % 4:
+        return None
+    if any(char not in _BASE64_PLACES for char in body):
+        return None
+    bits = 0
+    for char in body:
+        bits = (bits << 6) | _BASE64_PLACES[char]
+    return (bits >> (len(body) * 6 % 8)).to_bytes(len(body) * 6 // 8, "big")
+
+
+@_EITHER_DECODER
+def test_base64_reader_answers_as_a_reading_by_hand_does(
+    monkeypatch: pytest.MonkeyPatch, lenient_decoder: bool
+) -> None:
+    # The reader leans on the interpreter's strict decoder, and releases of
+    # the interpreter have differed on what that decoder takes. So the
+    # reader's answers are compared with a reading worked out by hand: for
+    # every text of up to five characters from a small set (characters of
+    # both alphabets, the padding character, a space, a character of
+    # neither alphabet, one outside ASCII), and for longer texts with none
+    # to nine padding characters.
+    if lenient_decoder:
+        monkeypatch.setattr(binascii, "a2b_base64", _decoder_that_passes_surplus_padding_over())
+    assert _base64_read_by_hand("YWJj") == b"abc" and _base64_read_by_hand("YQ") == b"a"
+    assert _base64_read_by_hand("YQ==") == b"a" and _base64_read_by_hand("YWI=") == b"ab"
+    assert _base64_read_by_hand("YQ===") is None and _base64_read_by_hand("YWJj=") is None
+    assert _base64_read_by_hand("Y") is None and _base64_read_by_hand("") is None
+    assert _base64_read_by_hand("=") is None and _base64_read_by_hand("=YQ") is None
+    assert _base64_read_by_hand("-_-_") == _base64_read_by_hand("+/+/") == bytes([0xFB, 0xFF, 0xBF])
+
+    def answer(text: str) -> bytes | str:
+        try:
+            return receipt_keys_module.b64url_decode(text)
+        except ValueError as refusal:
+            return str(refusal)
+
+    characters = "AQ/_+-= *" + chr(0xE9)
+    texts = ["".join(chosen) for length in range(6) for chosen in itertools.product(characters, repeat=length)]
+    texts += [("AQ/_+-" * 2)[:length] + "=" * pads for length in range(1, 13) for pads in range(10)]
+    assert len(texts) == 111_111 + 120
+    read = 0
+    for text in texts:
+        expected = _base64_read_by_hand(text)
+        if expected is None:
+            # A refusal is a ValueError, by one of the reader's two names.
+            empty_or_spaced = not text or " " in text
+            refusal = "empty or whitespace-bearing base64url value" if empty_or_spaced else "invalid base64url value"
+            assert answer(text) == refusal, text
+        else:
+            assert answer(text) == expected, text
+            read += 1
+    assert 1_000 < read < len(texts) - 1_000
+
+
+@_EITHER_DECODER
+def test_an_azure_runtime_value_given_as_text_is_read_as_a_reading_by_hand_does(
+    monkeypatch: pytest.MonkeyPatch, lenient_decoder: bool
+) -> None:
+    # The same comparison where an Azure runtime value given as text is
+    # read: every text of up to six characters from the characters of
+    # "e30=" (an empty JSON object) and of "eyB9" (one with a space in it).
+    if lenient_decoder:
+        monkeypatch.setattr(binascii, "a2b_base64", _decoder_that_passes_surplus_padding_over())
+    assert _base64_read_by_hand("e30") == _base64_read_by_hand("e30=") == b"{}"
+    assert _base64_read_by_hand("eyB9") == b"{ }"
+
+    def by_hand(text: str) -> object:
+        raw = _base64_read_by_hand(text)
+        if raw is None:
+            return None
+        try:
+            value = json.loads(raw)
+        except ValueError:
+            return None
+        return value if isinstance(value, dict) else None
+
+    assert by_hand("e30") == {} and by_hand("e30=") == {} and by_hand("eyB9") == {}
+    assert by_hand("e30==") is None and by_hand("eyB9=") is None and by_hand("eyB9====") is None
+    objects = 0
+    for characters in ("e30=", "eyB9="):
+        for length in range(7):
+            for chosen in itertools.product(characters, repeat=length):
+                text = "".join(chosen)
+                expected = by_hand(text)
+                assert receipt_keys_module._decode_json_runtime_value(text) == expected, text
+                objects += expected is not None
+    assert objects >= 3
 
 
 _RAW_CONTROL_CHARACTERS = (0x00, 0x09, 0x0A, 0x0D, 0x1F)

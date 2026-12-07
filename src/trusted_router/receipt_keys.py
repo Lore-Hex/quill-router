@@ -54,9 +54,23 @@ def b64url_encode(value: bytes) -> str:
     return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
 
 
+def _padding_is_called_for(value: str) -> bool:
+    """Whether `value` ends in no more "=" than its length calls for.
+
+    Python releases differ on "=" characters that follow a whole number of
+    base64 groups: the strict decoder of older releases passes them over,
+    and newer ones refuse them. Judging them here keeps the answer the same
+    on every release.
+    """
+    body = value.rstrip("=")
+    return len(value) - len(body) <= -len(body) % 4
+
+
 def b64url_decode(value: str) -> bytes:
     if not value or any(char.isspace() for char in value):
         raise ValueError("empty or whitespace-bearing base64url value")
+    if not _padding_is_called_for(value):
+        raise ValueError("invalid base64url value")
     padded = value + "=" * (-len(value) % 4)
     try:
         return base64.b64decode(padded, altchars=b"-_", validate=True)
@@ -251,7 +265,8 @@ def _decode_json_runtime_value(value: Any) -> Any:
         return None
     candidates: list[bytes] = []
     try:
-        candidates.append(base64.b64decode(value, validate=True))
+        if _padding_is_called_for(value):
+            candidates.append(base64.b64decode(value, validate=True))
     except (ValueError, TypeError):
         pass
     try:
