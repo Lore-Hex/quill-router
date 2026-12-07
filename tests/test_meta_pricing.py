@@ -47,7 +47,7 @@ def test_duplicate_standard_section_fails_closed() -> None:
 def model_pricing_html() -> str:
     return """<h3>Standard mode</h3><p>No training.</p>
     <h3>Contributor mode</h3><p>Training allowed.</p><h2>Model pricing</h2>
-    <h3>Muse Wonder</h3><p>muse-wonder-1.0</p>
+    <h3>Other model</h3><p>unreviewed</p>
     <table><tr><th>Usage</th><th>Standard mode (per 1M tokens)</th></tr>
     <tr><td>Input</td><td>$4</td></tr><tr><td>Output</td><td>$20</td></tr></table>
     <h3>Muse Spark</h3><p>Standard: muse-spark-1.1, muse-spark-1.2, muse-spark-1.3.
@@ -138,3 +138,32 @@ def test_openrouter_key_cannot_replace_missing_meta_key(monkeypatch: pytest.Monk
     monkeypatch.setenv("OPENROUTER_API_KEY", "must-not-use")
     with pytest.raises(RuntimeError, match="META_API_KEY"):
         meta.fetch()
+
+
+def test_wonder_and_ember_use_their_own_standard_rates() -> None:
+    # Deliberately place the long-context column first.
+    html = pricing_html() + """<h3>Muse Wonder</h3><p>muse-wonder-1.0</p>
+    <table><tr><th>Usage</th><th>Contributor mode (per 1M tokens)</th><th>Standard mode (per 1M tokens)</th></tr>
+    <tr><td>Cached input</td><td>Not available</td><td>$0.20</td></tr>
+    <tr><td>Input</td><td>Not available</td><td>$4.00</td></tr><tr><td>Output</td><td>Not available</td><td>$20.00</td></tr></table>
+    <h3>Muse Ember</h3><p>muse-ember-1.0</p><table>
+    <tr><th>Usage</th><th>Over 200K input tokens (per 1M tokens)</th><th>Up to 200K input tokens (per 1M tokens)</th></tr>
+    <tr><td>Cached input</td><td>$0.012</td><td>$0.004</td></tr><tr><td>Input</td><td>$0.30</td><td>$0.10</td></tr>
+    <tr><td>Output</td><td>$1.50</td><td>$0.50</td></tr></table>"""
+    prices = meta._parse_prices(html)
+    assert prices["meta/muse-wonder"].tiers == [meta.PriceTier(None, 4_000_000, 20_000_000, 200_000)]
+    ember = prices["meta/muse-ember"].tiers
+    assert ember == [meta.PriceTier(200_000, 100_000, 500_000, 4_000), meta.PriceTier(None, 300_000, 1_500_000, 12_000)]
+    for changed in (html.replace("muse-ember-1.0", "muse-ember-1.0-contributor"), html.replace("Over 200K", "Over 500K"), html.replace("$0.012", "Not available")):
+        with pytest.raises(RuntimeError):
+            meta._parse_prices(changed)
+
+
+def test_committed_ember_prepaid_tier_changes_after_200k() -> None:
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.pricing import select_price_tier
+
+    endpoint, = (e for e in MODEL_ENDPOINTS.values() if e.provider == "meta" and e.model_id == "meta/muse-ember" and not e.is_byok)
+    short, long = (select_price_tier(endpoint.price_tiers, n) for n in (200_000, 200_001))
+    assert (short.prompt_price_microdollars_per_million_tokens, short.completion_price_microdollars_per_million_tokens) == (105_500, 527_500)
+    assert (long.prompt_price_microdollars_per_million_tokens, long.completion_price_microdollars_per_million_tokens) == (316_500, 1_582_500)

@@ -39,6 +39,19 @@ def _glm53_price_cards() -> str:
     return (Path(__file__).parent / "fixtures/pricing/fireworks_glm53.html").read_text()
 
 
+def test_ember_requires_its_own_standard_price_and_authenticated_listing():
+    native = "accounts/fireworks/models/ember-1"
+    model = "fireworks/ember-1"
+    assert fireworks.UPSTREAM_ID_MAP[model] == native
+    assert model not in fireworks.VERIFIED_PRICED_LAUNCH_MODELS
+    assert model not in fireworks_parser.parse("More than 16B parameters | $0.90")
+    row = f"| [Ember-1](https://app.fireworks.ai/models/{native}) | $3.00 / $0.30 / $15.00 | $3.75 / $0.375 / $18.75 |"
+    assert fireworks_parser.parse(row)[model] == {
+        "prompt_micro_per_m": 3_000_000, "prompt_cached_micro_per_m": 300_000,
+        "completion_micro_per_m": 15_000_000,
+    }
+
+
 def test_fireworks_glm53_fast_uses_its_own_price_card_and_native_router(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

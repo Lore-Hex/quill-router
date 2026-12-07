@@ -220,8 +220,8 @@ def _at(moment: str) -> datetime:
         ("2026-09-12T00:00:00", 90_000, 18_000, 360_000, "2026-10-20T00:00:00"),
         ("2026-10-20T00:00:00", 150_000, 30_000, 600_000, "2026-11-23T05:00:00"),
         ("2026-11-23T04:59:59", 150_000, 30_000, 600_000, "2026-11-23T05:00:00"),
-        ("2026-11-23T05:00:00", 150_000, 30_000, 600_000, None),
-        ("2026-12-04T22:00:00", 150_000, 30_000, 600_000, None),
+        ("2026-11-23T05:00:00", 150_000, 30_000, 600_000, "2026-12-16T00:00:00"),
+        ("2026-12-04T22:00:00", 150_000, 30_000, 600_000, "2026-12-16T00:00:00"),
     ],
 )
 def test_live_page_with_superseding_open_ended_windows(moment, prompt, cached, completion, deadline):
@@ -230,10 +230,19 @@ def test_live_page_with_superseding_open_ended_windows(moment, prompt, cached, c
     prices, valid_until = upstage._parse_pricing_document(
         LIVE_PAGE.read_text(encoding="utf-8"), now=_at(moment)
     )
-    # Pro 2/3 are gone from the page; Solar Mini and Document cards are unmapped.
-    assert prices == {
-        "upstage/solar-pro4": ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
-    }
+    assert set(prices) == {"upstage/solar-pro4", "upstage/solar-mini-4-5"}
+    assert prices["upstage/solar-pro4"] == ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
+    assert valid_until == (_at(deadline) if deadline else None)
+
+
+@pytest.mark.parametrize(("moment", "rates", "deadline"), [
+    ("2026-12-15T23:59:59", (10_000, 40_000, 1_000), "2026-12-16T00:00:00"),
+    ("2026-12-16T00:00:00", (50_000, 200_000, 5_000), None),
+])
+def test_mini_promotion_rollover(moment, rates, deadline):
+    prices, valid_until = upstage._parse_pricing_document(LIVE_PAGE.read_text(), now=_at(moment))
+    prompt, completion, cached = rates
+    assert prices["upstage/solar-mini-4-5"] == ModelPrice(prompt, completion, prompt_cached_micro_per_m=cached)
     assert valid_until == (_at(deadline) if deadline else None)
 
 
@@ -382,9 +391,8 @@ def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, t
     from scripts.pricing.base import guard_manifest_prune
 
     before = json.loads(upstage.MANIFEST_PATH.read_text(encoding="utf-8"))
-    # /v1/models: the committed manifest's only routable upstream model.
-    listed = [row["upstream_id"] for row in before["models"] if row.get("routable") is not False]
-    assert listed == ["solar-pro4"]
+    _freeze_clock(monkeypatch, "2026-12-07T00:00:00")
+    listed = ["solar-pro4", "solar-mini-4-5", "solar-mini-4-5-261203", "solar-pro4-contributor"]
     catalog, path = _stub_refresh(
         monkeypatch, tmp_path, page=LIVE_PAGE.read_text(encoding="utf-8"), listed=listed
     )
@@ -394,9 +402,10 @@ def test_live_page_refresh_with_stubbed_discovery_renews_manifest(monkeypatch, t
     assert not any("mass-prune" in note for note in notes)
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["generated_at"] != before["generated_at"]
-    # Every published window is open-ended, so no promotion deadline applies.
-    assert "pricing_valid_until" not in raw
+    assert raw["pricing_valid_until"] == "2026-12-16T00:00:00+00:00"
     rows = {row["id"]: row for row in raw["models"]}
+    assert rows["upstage/solar-mini-4-5"]["upstream_id"] == "solar-mini-4-5"
+    assert not any("261203" in i or "contributor" in i for i in rows)
     assert rows["upstage/solar-pro4"]["input_token_price_per_m"] == 150_000
     assert rows["upstage/solar-pro4"]["cached_input_token_price_per_m"] == 30_000
     assert rows["upstage/solar-pro4"]["output_token_price_per_m"] == 600_000
