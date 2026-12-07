@@ -31,8 +31,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 432040,
-      "output_token_price_per_m": 648060
+      "input_token_price_per_m": 434600,
+      "output_token_price_per_m": 651900
     },
     {
       "display_name": "Llama-3.3-70B-Instruct",
@@ -97,8 +97,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 216020,
-      "output_token_price_per_m": 756070
+      "input_token_price_per_m": 217300,
+      "output_token_price_per_m": 760550
     },
     {
       "display_name": "gpt-oss-120b",
@@ -129,8 +129,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 216020,
-      "output_token_price_per_m": 756070
+      "input_token_price_per_m": 217300,
+      "output_token_price_per_m": 760550
     },
     {
       "display_name": "gpt-oss-20b",
@@ -161,8 +161,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 108010,
-      "output_token_price_per_m": 216020
+      "input_token_price_per_m": 108650,
+      "output_token_price_per_m": 217300
     },
     {
       "display_name": "qwen3-coder-next",
@@ -227,8 +227,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 648060,
-      "output_token_price_per_m": 3672340
+      "input_token_price_per_m": 651900,
+      "output_token_price_per_m": 3694100
     },
     {
       "display_name": "qwen3.5-9b",
@@ -259,8 +259,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 108010,
-      "output_token_price_per_m": 216020
+      "input_token_price_per_m": 108650,
+      "output_token_price_per_m": 217300
     },
     {
       "display_name": "qwen3.8-27b",
@@ -292,8 +292,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 540050,
-      "output_token_price_per_m": 3672340
+      "input_token_price_per_m": 543250,
+      "output_token_price_per_m": 3694100
     },
     {
       "display_name": "apertus-70b",
@@ -323,8 +323,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 1080100,
-      "output_token_price_per_m": 3672340
+      "input_token_price_per_m": 1086500,
+      "output_token_price_per_m": 3694100
     },
     {
       "display_name": "glm5.2",
@@ -355,8 +355,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 2484230,
-      "output_token_price_per_m": 7452690
+      "input_token_price_per_m": 2498950,
+      "output_token_price_per_m": 7496850
     },
     {
       "display_name": "Cloudflare Clef-Flash",
@@ -384,7 +384,7 @@
         "example_input": "{\"model\": \"cloudflare/clef-flash\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}"
       },
       "routable": true,
-      "input_token_price_per_m": 162015,
+      "input_token_price_per_m": 162975,
       "output_token_price_per_m": 0
     },
     {
@@ -417,8 +417,8 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 486045,
-      "output_token_price_per_m": 1944180
+      "input_token_price_per_m": 488925,
+      "output_token_price_per_m": 1955700
     },
     {
       "display_name": "glm5.3",
@@ -449,13 +449,13 @@
         "max_tokens"
       ],
       "routable": true,
-      "input_token_price_per_m": 2484230,
-      "output_token_price_per_m": 7452690
+      "input_token_price_per_m": 2498950,
+      "output_token_price_per_m": 7496850
     }
   ],
   "source": "https://api.regolo.ai/model_group/info",
   "pricing_source": "https://docs.regolo.ai/models/catalog/",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 14
 }

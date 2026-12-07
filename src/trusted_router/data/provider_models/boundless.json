@@ -1299,9 +1299,9 @@
       "context_length": 1048576,
       "routable": false,
       "routable_reason": "provider-canary-failed",
-      "input_token_price_per_m": 72000,
-      "output_token_price_per_m": 432000,
-      "cached_input_token_price_per_m": 3600
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     },
     {
       "display_name": "Qwen4-35B-A3B",
@@ -1337,7 +1337,7 @@
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }

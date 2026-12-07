@@ -2981,8 +2981,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -3468,8 +3467,7 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 400000,
-      "output_token_price_per_m": 800000,
-      "missing_since": "2026-12-07"
+      "output_token_price_per_m": 800000
     },
     {
       "display_name": "Qwen/Qwen3-0.6B",
@@ -5254,7 +5252,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 214
 }

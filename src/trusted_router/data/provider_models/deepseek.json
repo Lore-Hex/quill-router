@@ -84,7 +84,7 @@
     }
   ],
   "source": "https://api.deepseek.com/models",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 3
 }

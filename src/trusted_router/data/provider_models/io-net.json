@@ -1242,10 +1242,39 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen: Qwen4 35B A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 262144,
+      "max_output_tokens": 65536,
+      "supported_features": [
+        "tools",
+        "reasoning",
+        "prompt_cache"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.intelligence.io.solutions/api/v1/models",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 45
+  "model_count": 46
 }

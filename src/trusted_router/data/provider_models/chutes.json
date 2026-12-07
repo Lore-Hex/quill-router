@@ -2,7 +2,7 @@
   "_about": "Provider-native Chutes TEE model catalog. Refreshed hourly from the authenticated Chutes OpenAI-compatible models API.",
   "provider": "chutes",
   "source": "https://llm.chutes.ai/v1/models",
-  "generated_at": "2026-12-07T13:28:49Z",
+  "generated_at": "2026-12-07T15:29:06Z",
   "price_scale": "microdollars_per_million",
   "model_count": 30,
   "models": [
@@ -185,9 +185,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 390000,
-      "output_token_price_per_m": 1800000,
-      "cached_input_token_price_per_m": 39000
+      "input_token_price_per_m": 540000,
+      "output_token_price_per_m": 2280000,
+      "cached_input_token_price_per_m": 54000
     },
     {
       "display_name": "Qwen/Qwen3-235B-A22B-Thinking-2507",
@@ -316,7 +316,7 @@
         "reasoning"
       ],
       "input_token_price_per_m": 250000,
-      "output_token_price_per_m": 2000000,
+      "output_token_price_per_m": 2430000,
       "cached_input_token_price_per_m": 25000
     },
     {
@@ -520,9 +520,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 39000,
+      "input_token_price_per_m": 34000,
       "output_token_price_per_m": 1250000,
-      "cached_input_token_price_per_m": 3900
+      "cached_input_token_price_per_m": 3400
     },
     {
       "display_name": "Qwen/Qwen3.5-27B",
@@ -827,9 +827,9 @@
         "tools",
         "reasoning"
       ],
-      "input_token_price_per_m": 300000,
-      "output_token_price_per_m": 1000000,
-      "cached_input_token_price_per_m": 30000
+      "input_token_price_per_m": 550000,
+      "output_token_price_per_m": 1750000,
+      "cached_input_token_price_per_m": 55000
     },
     {
       "display_name": "google/gemma-4-26B-A4B-it",
@@ -857,9 +857,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 150000,
-      "cached_input_token_price_per_m": 4000
+      "input_token_price_per_m": 45000,
+      "output_token_price_per_m": 165000,
+      "cached_input_token_price_per_m": 4500
     },
     {
       "display_name": "Qwen/Qwen4-35B-A3B",
@@ -887,9 +887,9 @@
         "structured_outputs",
         "reasoning"
       ],
-      "input_token_price_per_m": 40000,
-      "output_token_price_per_m": 250000,
-      "cached_input_token_price_per_m": 3000
+      "input_token_price_per_m": 39000,
+      "output_token_price_per_m": 290000,
+      "cached_input_token_price_per_m": 2925
     },
     {
       "display_name": "thinkingmachines/Inkling-2-Mini",
