@@ -8,10 +8,13 @@ from trusted_router.store_protocol import Store
 from trusted_router.typed_balance import live_credit_summary
 
 
-def test_social_enrollment_keeps_initial_destination_and_cohort(store: Store, unique: str) -> None:
+@pytest.mark.parametrize("signup_amount", [1, 30_000, 150_000, 300_000])
+def test_social_enrollment_keeps_initial_destination_and_cohort(
+    store: Store, unique: str, signup_amount: int,
+) -> None:
     user = store.ensure_user(
         f"social-{unique}@example.com",
-        trial_credit_microdollars=30_000,
+        trial_credit_microdollars=signup_amount,
         social_rewards_issuer="primary",
     )
     enrollment = store.get_social_reward_enrollment(user.id)
@@ -19,13 +22,14 @@ def test_social_enrollment_keeps_initial_destination_and_cohort(store: Store, un
     assert enrollment.issuer == "primary"
     assert enrollment.dismissed is False
     summary = live_credit_summary(enrollment.workspace_id, store=store)
-    assert summary is not None and summary["total_credits"] == 30_000
+    assert summary is not None and summary["total_credits"] == signup_amount
     other = store.create_workspace(owner_user_id=user.id, name="Other")
     assert other.id != enrollment.workspace_id
     assert store.ensure_user(
         f"social-{unique}@example.com", trial_credit_microdollars=30_000, social_rewards_issuer="peer"
     ).id == user.id
     assert store.get_social_reward_enrollment(user.id) == enrollment
+    assert live_credit_summary(enrollment.workspace_id, store=store) == summary
     legacy = store.ensure_user(f"legacy-{unique}@example.com", trial_credit_microdollars=300_000)
     store.ensure_user(
         f"legacy-{unique}@example.com", trial_credit_microdollars=30_000, social_rewards_issuer="primary"
@@ -33,7 +37,7 @@ def test_social_enrollment_keeps_initial_destination_and_cohort(store: Store, un
     assert store.get_social_reward_enrollment(legacy.id) is None
 
 
-@pytest.mark.parametrize("amount", [None, 0, 150_000, 300_000])
+@pytest.mark.parametrize("amount", [None, -1, 0, 300_001, 450_000, 600_000])
 def test_social_enrollment_rejects_wrong_signup_amount(
     store: Store, unique: str, amount: int | None,
 ) -> None:
