@@ -74,7 +74,7 @@ const claims = await verifyReceipt(compactReceipt, {
 });</code></pre>
     </div>
   </div>
-  <p style="margin-top:16px">Go, Rust, Swift, and Java expose the same verification with the same checks and the same frozen cross-SDK test vectors. Verification always covers: the Ed25519 signature; <code>rv</code>, <code>iat</code> freshness, and your nonce; the request and response hashes over exact bytes; the receipt event's position in a stream; and the attestation chain with the signing key's commitment checked by set membership.</p>
+  <p style="margin-top:16px">Go, Rust, Swift, and Java expose the same verification with the same checks and the same frozen cross-SDK test vectors. Verification always covers: the Ed25519 signature; <code>rv</code>, <code>iat</code> freshness, and your nonce; the request and response hashes over exact bytes; the receipt event's position in a stream; and the attestation chain with the signing key's commitment.</p>
 </section>
 
 <section class="status-section" style="margin-top:48px" id="claims">
@@ -142,7 +142,7 @@ X-Upstream-Attestation: true</code></pre>
   <div class="status-section-head">
     <div>
       <h2>The attestation chain</h2>
-      <p>Each enclave instance mints a fresh Ed25519 keypair at boot and commits <code>SHA-256("inference-receipt-key-v1"&nbsp;‖&nbsp;0x00&nbsp;‖&nbsp;pubkey)</code> into its hardware attestation. Verifiers check that commitment by set membership among the attestation's committed values — never by position.</p>
+      <p>Each enclave instance mints a fresh Ed25519 keypair at boot and commits <code>SHA-256("inference-receipt-key-v1"&nbsp;‖&nbsp;0x00&nbsp;‖&nbsp;pubkey)</code> into its hardware attestation. Each cloud has one defined place for the commitment: on Google Cloud it is the exact entry <code>rkv1</code> followed by the lowercase hex commitment in the token's top-level <code>eat_nonce</code> list; on AWS it is the last 32 bytes of the 128-byte <code>user_data</code>; on Azure it is the <code>receipt_key_fp</code> field of the runtime data. The public key log accepts the commitment only in that place.</p>
     </div>
   </div>
   <div class="leaderboard-table-wrap">
@@ -156,8 +156,8 @@ X-Upstream-Attestation: true</code></pre>
       </tbody>
     </table>
   </div>
-  <p style="margin-top:12px">Streaming receipts embed the attestation, so nothing extra is fetched and they verify forever from the captured bytes alone. For compact receipts, keys are per-instance while attestations re-mint during the boot, so fetch deterministically: resolve the gateway hostname's A records and ask each instance directly (pin Host/SNI to the hostname while connecting by IP) for its <code>/receipt-key</code> until both <code>kid</code> and <code>att_sha256</code> match. The default API hostname can resolve to a TCP load balancer that hands each connection to any instance, so resolve the per-region hostnames instead: <code>api-us-central1.quillrouter.com</code>, <code>api-us-east4.quillrouter.com</code>, <code>api-europe-west4.quillrouter.com</code> and <code>api-us-west1.quillrouter.com</code>. The key log retains every observed re-mint after it stops being current or its instance is gone; retrieve those versions with the exact <code>?kid=&lt;kid&gt;</code> lookup.</p>
-  <p><strong>Archive the attestation with the receipt.</strong> If a receipt matters to you — an audit trail, a dispute, an eval run — store the matching attestation document (and for streams, the captured wire bytes) next to it at verification time. That bundle verifies offline forever with no dependency on TrustedRouter, the signing instance, or the key log being reachable.</p>
+  <p style="margin-top:12px">Streaming receipts embed the attestation, so no separate attestation document has to be fetched for them. For compact receipts, keys are per-instance while attestations re-mint during the boot, so fetch deterministically: resolve the gateway hostname's A records and ask each instance directly (pin Host/SNI to the hostname while connecting by IP) for its <code>/receipt-key</code> until both <code>kid</code> and <code>att_sha256</code> match. The default API hostname can resolve to a TCP load balancer that hands each connection to any instance, so resolve the per-region hostnames instead: <code>api-us-central1.quillrouter.com</code>, <code>api-us-east4.quillrouter.com</code>, <code>api-europe-west4.quillrouter.com</code> and <code>api-us-west1.quillrouter.com</code>. The key log retains every observed re-mint after it stops being current or its instance is gone; retrieve those versions with the exact <code>?kid=&lt;kid&gt;</code> lookup.</p>
+  <p><strong>Archive the attestation with the receipt.</strong> If a receipt matters to you — an audit trail, a dispute, an eval run — store the matching attestation document (and for streams, the captured wire bytes) next to it at verification time. With that bundle you hold the evidence yourself and no longer depend on the signing instance or the key log being reachable to obtain it. Google Cloud documents minted before the labelled entry existed, and receipts that depend on them, do not satisfy the commitment rule.</p>
 </section>
 
 <section class="status-section" style="margin-top:48px" id="threat-model">
