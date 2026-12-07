@@ -207,8 +207,8 @@ def test_campaign_can_enable_without_youtube():
 def test_signup_enrollment_preserves_existing_exclusions():
     settings = _settings()
     for provider, email, created_at, expected in [
-        ("google", "new@gmail.com", None, 30_000),
-        ("github", "oldgithub@gmail.com", "2020-01-01T00:00:00Z", 30_000),
+        ("google", "new@gmail.com", None, 300_000),
+        ("github", "oldgithub@gmail.com", "2020-01-01T00:00:00Z", 300_000),
         ("github", "newgithub@gmail.com", "2999-01-01T00:00:00Z", 0),
         ("google", "excluded@hotmail.com", None, 0),
     ]:
@@ -264,7 +264,7 @@ def test_throttled_successful_calls_do_not_read_reward_storage(monkeypatch):
 def test_delegated_and_disabled_signup_keep_existing_amounts():
     for email, next_target, enabled, expected in [
         ("delegated@gmail.com", "/auth?callback_url=https%3A%2F%2Fexample.com%2Fcallback", True, 0),
-        ("disabled@gmail.com", None, False, 30_000),
+        ("disabled@gmail.com", None, False, 300_000),
     ]:
         login = _persist_login(OAUTH_PROVIDERS["google"], _settings(social_rewards_enabled=enabled),
                                OAuthUserInfo(sub=email, email=email, email_verified=True), next_target)
@@ -471,14 +471,14 @@ def test_pause_signup_cohort_stays_excluded_while_existing_enrollment_resumes():
 
     info = OAuthUserInfo(sub="paused", email="paused@gmail.com", email_verified=True)
     signup = _persist_login(OAUTH_PROVIDERS["google"], paused, info, None)
-    assert signup.attribution is not None and signup.attribution[1] == 30_000
+    assert signup.attribution is not None and signup.attribution[1] == 300_000
     returning = _persist_login(OAUTH_PROVIDERS["google"], settings, info, None)
     assert not returning.first_time and returning.user_id == signup.user_id
     assert STORE.get_social_reward_enrollment(signup.user_id) is None
     with pytest.raises(HTTPException) as error:
         claim(signup.user_id, "github", settings)
     assert error.value.status_code == 403
-    assert live_credit_summary(signup.attribution[0])["total_credits"] == 30_000
+    assert live_credit_summary(signup.attribution[0])["total_credits"] == 300_000
 
     claim(enrolled.user.id, "github", settings)
     resumed = claim(enrolled.user.id, "youtube", settings)
@@ -527,5 +527,5 @@ def test_oauth_signup_enrolls_with_youtube_unconfigured():
         OAuthUserInfo(sub="four-actions", email="four-actions@gmail.com", email_verified=True),
         None,
     )
-    assert login.attribution[1] == 30_000
+    assert login.attribution[1] == 300_000
     assert STORE.get_social_reward_enrollment(login.user_id) is not None
