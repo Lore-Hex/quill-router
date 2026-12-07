@@ -625,16 +625,18 @@ func TestAWorkspacesThreeReadsTakeTurns(t *testing.T) {
 }
 
 // TestARefusalDecidedAtNoInstantPages: a decision with no instant to hold its
-// facts to pages, with no re-read, whatever the facts' own.
+// facts to pages, with no re-read, whatever the facts' own, and so do facts
+// of no known instant whose snapshot the database named.
 func TestARefusalDecidedAtNoInstantPages(t *testing.T) {
-	for _, facts := range []time.Time{{}, time.Now()} {
+	for _, read := range []gwstate.Read{factsRead(time.Time{}, 0), factsRead(time.Now(), 0),
+		{CreditState: store.CreditState{Snapshot: time.Now()}}} {
 		credit := &fakeCredit{standing: lagMarked, standingAt: lagShort}
 		sh, alerts, _ := fundingShadow(t, credit, 1e9)
 		r := fullResult{class: fundingCandidate}
-		settleOn(sh, &Decision{Workspace: "ws-made-up-lag", Reservation: 1000}, time.Time{}, facts, "", &r)
+		settleRead(sh, &Decision{Workspace: "ws-made-up-lag", Reservation: 1000}, time.Time{}, read, "", &r)
 		if r.class != fundingCandidate || r.funding.lag != lagFactsAged || len(credit.readsAt()) != 0 ||
 			len(alerts.taken()[AlertWouldAdmit]) != 1 {
-			t.Errorf("facts of %v: class %s %+v, re-reads %v", facts, r.class, r.funding, credit.readsAt())
+			t.Errorf("facts %+v: class %s %+v, re-reads %v", read, r.class, r.funding, credit.readsAt())
 		}
 	}
 }

@@ -502,7 +502,7 @@ func (p *fundingRefusal) race(why string) {
 // on (rereadFacts), or, when those were not read in the factsAge before it
 // decided, as the would-admit.
 func (p *fundingRefusal) marked() bool {
-	if p.snapshot.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
+	if p.snapshot.IsZero() || p.facts.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
 		p.lag(lagFactsAged)
 		return true
 	}

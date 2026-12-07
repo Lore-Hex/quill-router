@@ -142,7 +142,12 @@ func settle(sh *fullShadow, dec *Decision, header string, r *fullResult) {
 // settleOn is settle of a request decided at the instant at, on facts the
 // cache read at the instant facts.
 func settleOn(sh *fullShadow, dec *Decision, at, facts time.Time, header string, r *fullResult) {
-	p := sh.confirmFunding("digest", dec, at, factsRead(facts, 0), header, *r)
+	settleRead(sh, dec, at, factsRead(facts, 0), header, r)
+}
+
+// settleRead is settleOn of facts the cache read as read says.
+func settleRead(sh *fullShadow, dec *Decision, at time.Time, read gwstate.Read, header string, r *fullResult) {
+	p := sh.confirmFunding("digest", dec, at, read, header, *r)
 	if p == nil {
 		sh.record("digest", *r)
 		return
