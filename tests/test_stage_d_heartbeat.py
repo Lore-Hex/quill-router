@@ -16,6 +16,7 @@ from starlette.requests import Request
 from tests.fakes.spanner import (
     FakeSpannerDatabase,
     _evaluate_authorization_json,
+    _FakeTransaction,
     _ParamTypes,
     _validate_json_arguments,
     make_fake_store,
@@ -37,6 +38,7 @@ from trusted_router.pricing import signed_receipt_price_microdollars
 from trusted_router.receipt_keys import b64url_encode
 from trusted_router.routes.internal import gateway
 from trusted_router.schemas import GatewayHeartbeatRequest
+from trusted_router.services import settle_outbox_drain
 from trusted_router.stage_d import endpoint_cost_microdollars_from_document
 from trusted_router.storage import configure_store
 from trusted_router.storage_gcp import SpannerStore
@@ -59,6 +61,7 @@ from trusted_router.types import UsageType
 
 FIXTURES = Path(__file__).parent / "fixtures" / "stage_d"
 NOW = datetime(2026, 9, 2, tzinfo=UTC)
+MONITOR_TAGS = {"purpose": "synthetic_monitoring"}
 
 
 def _literal(name: str) -> bytes:
@@ -96,16 +99,19 @@ def _seed(
     stage_d_max_output_tokens: int = 100,
     stage_d_prompt_tokens: int = 100,
     pricing_snapshot: str | None = None,
+    tags: dict[str, str] | None = None,
+    suffix: str = "",
 ) -> tuple[FakeSpannerDatabase, GatewayAuthorization]:
     authorization = GatewayAuthorization(
-        id="gwa-stage-d-fixture",
+        id=f"gwa-stage-d-fixture{suffix}",
+        tags=dict(tags or {}),
         workspace_id="workspace",
         key_hash="key",
         model_id="model",
         provider="anthropic",
         usage_type=UsageType.CREDITS,
         estimated_microdollars=estimated_microdollars,
-        credit_reservation_id="reservation",
+        credit_reservation_id=f"reservation{suffix}",
         settled=settled,
         pricing_snapshot=(
             (pricing_snapshot or _literal("pricing_document.json").decode().strip())
@@ -135,7 +141,7 @@ def _seed(
         insert_reservation(
             transaction,
             _ParamTypes,
-            reservation_id="reservation",
+            reservation_id=f"reservation{suffix}",
             workspace_id="workspace",
             key_hash="key",
             ws_shard=0,
@@ -1229,6 +1235,91 @@ def test_reaper_flag_off_refunds_started_request_without_nulling_payload() -> No
     assert payload["pricing_snapshot"] == _literal("pricing_document.json").decode().strip()
     assert payload["selected_endpoint_id"] == "anthropic/test"
     assert payload["delivered_usage"] is not None
+
+
+def test_reaper_counts_the_monitors_released_hold_apart_from_a_customers() -> None:
+    """Three expired holds in one pass. The monitor's and a customer's are each
+    released, and counted once under their own counter; a monitor's stream
+    ended at its snapshot is charged it, and counted under neither."""
+    db, _started = _seed(tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-monitor", tags=MONITOR_TAGS)
+    _seed(database=db, suffix="-customer", tags={"purpose": "checkout"})
+    _seed_reaper_counters(db, hold=900)
+    assert _heartbeat(db).accepted
+
+    result = reap_expired_reservations_result(
+        db,
+        _ParamTypes,
+        now=NOW + timedelta(seconds=301),
+        snapshot_booking_enabled=True,
+    )
+
+    assert (result.count, result.snapshot_bookings, result.refunded) == (3, 1, 2)
+    assert result.synthetic_refunded == 1
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 1,
+    }
+
+
+@pytest.mark.parametrize(
+    "row",
+    ["no tags", "another purpose", "a list", "a string", "null", "no payload", "no typed row"],
+)
+def test_reaper_counts_a_hold_it_cannot_tell_is_the_monitors_as_a_customers(row: str) -> None:
+    db, authorization = _seed(tags=MONITOR_TAGS)
+    _seed_reaper_counters(db)
+    stored = db.gateway_authorizations[authorization.id]
+    if row == "no typed row":
+        # A legacy authorization: the reaper has no typed row to read.
+        del db.gateway_authorizations[authorization.id]
+    elif row == "no payload":
+        stored["payload"] = None
+    else:
+        tags = {
+            "no tags": {},
+            "another purpose": {"purpose": "synthetic"},
+            "a list": ["purpose", "synthetic_monitoring"],
+            "a string": "synthetic_monitoring",
+            "null": None,
+        }[row]
+        stored["payload"] = json.dumps({**json.loads(stored["payload"]), "tags": tags})
+
+    result = reap_expired_reservations_result(db, _ParamTypes, now=NOW + timedelta(seconds=31))
+
+    assert (result.count, result.errors) == (1, 0)
+    assert result.synthetic_refunded == 0
+    assert settle_outbox_drain._released_at_expiry(result) == {
+        "gateway_hold_released_expired_total": 1,
+        "gateway_hold_released_expired_synthetic_total": 0,
+    }
+
+
+def test_reaper_runs_and_books_the_monitors_hold_as_any_other(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Telling the monitor's hold adds no read and no write."""
+
+    def reap(tags: dict[str, str]) -> Any:
+        db, _authorization = _seed(tags=tags)
+        _seed_reaper_counters(db)
+        statements: list[Any] = []
+        with monkeypatch.context() as patch:
+            for name in ("execute_sql", "execute_update", "batch_update"):
+                real = getattr(_FakeTransaction, name)
+
+                def record(self: Any, sql: Any, *args: Any, _real: Any = real, **kwargs: Any) -> Any:
+                    statements.append(sql if isinstance(sql, str) else [entry[0] for entry in sql])
+                    return _real(self, sql, *args, **kwargs)
+
+                patch.setattr(_FakeTransaction, name, record)
+            result = reap_expired_reservations_result(
+                db, _ParamTypes, now=NOW + timedelta(seconds=31)
+            )
+        assert statements
+        return statements, db.reservations, db.typed, replace(result, synthetic_refunded=0)
+
+    assert reap(MONITOR_TAGS) == reap({"purpose": "checkout"})
 
 
 @pytest.mark.parametrize(

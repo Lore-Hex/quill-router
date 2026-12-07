@@ -4,7 +4,8 @@ the filter's textPayload substring is read from the Terraform and matched
 against the line the drain writes, rendered by the formatter Cloud Run's
 textPayload carries, on an API service and behind the settle drain worker's
 output boundary. Also what is counted: holds given back with nothing booked,
-one line each, and nothing a customer could be told from."""
+one line each, and nothing a customer could be told from. A hold our own
+synthetic monitor made is counted under its own name, which no policy reads."""
 
 from __future__ import annotations
 
@@ -30,8 +31,8 @@ DRAIN_LOGGER = "trusted_router.services.settle_outbox_drain"
 def _payloads() -> dict[str, str]:
     """Each kind's textPayload substring, as the Terraform carries it."""
     tf = TERRAFORM.read_text(encoding="utf-8")
-    found = re.findall(r'\n    (\w+) = \{\n      payload  = "([^"]+)"', tf)
-    assert [kind for kind, _payload in found][:1] == ["expired"], found
+    found = re.findall(r'\n    (\w+) = \{\n      payload += "([^"]+)"', tf)
+    assert [kind for kind, _payload in found] == ["expired", "expired_synthetic"], found
     return dict(found)
 
 
@@ -79,6 +80,15 @@ def test_the_filter_matches_the_expiry_line_and_no_other(rendered: _Rendered) ->
     assert payload not in f"INFO {DRAIN_LOGGER} gateway.reaped count=3 released_hold_micro=9"
 
 
+def test_the_monitors_line_is_counted_and_the_alert_does_not_match_it(rendered: _Rendered) -> None:
+    payloads = _payloads()
+    drain._count_released_holds(drain._RELEASED_EXPIRED_SYNTHETIC_METRIC, 1)
+    assert rendered.lines == [payloads["expired_synthetic"] + "value=1"]
+    # The alert's filter is a substring, matched in any case.
+    assert payloads["expired"].lower() not in rendered.lines[0].lower()
+    assert payloads["expired_synthetic"] not in payloads["expired"] + "value=1"
+
+
 def test_one_line_a_hold_and_none_for_nothing(rendered: _Rendered) -> None:
     drain._count_released_holds(drain._RELEASED_EXPIRED_METRIC, 3)
     drain._count_released_holds(drain._RELEASED_EXPIRED_METRIC, 0)
@@ -87,38 +97,56 @@ def test_one_line_a_hold_and_none_for_nothing(rendered: _Rendered) -> None:
 
 
 @pytest.mark.parametrize(
-    ("result", "released"),
+    ("result", "customers", "monitors"),
     [
-        (ReapPassResult(), 0),
-        (ReapPassResult(count=4, refunded=4), 4),
+        (ReapPassResult(), 0, 0),
+        (ReapPassResult(count=4, refunded=4), 4, 0),
         # A stream ended at its last heartbeat's snapshot is charged it: not a release.
-        (ReapPassResult(count=5, refunded=3, snapshot_bookings=2), 3),
-        (ReapPassResult(count=2, snapshot_bookings=2), 0),
-        # The count-only reaper (a store without the rich result) only refunds.
-        (ReapPassResult(count=7), 7),
-        (ReapPassResult(count=1, snapshot_bookings=3), 0),
+        (ReapPassResult(count=5, refunded=3, snapshot_bookings=2), 3, 0),
+        (ReapPassResult(count=2, snapshot_bookings=2), 0, 0),
+        # The count-only reaper (a store without the rich result) only refunds,
+        # and tells no hold as the monitor's.
+        (ReapPassResult(count=7), 7, 0),
+        (ReapPassResult(count=1, snapshot_bookings=3), 0, 0),
+        # Each released hold is counted once: the monitor's under its own name.
+        (ReapPassResult(count=5, refunded=3, snapshot_bookings=2, synthetic_refunded=1), 2, 1),
+        (ReapPassResult(count=2, refunded=2, synthetic_refunded=2), 0, 2),
+        (ReapPassResult(count=1, synthetic_refunded=3), 0, 1),
     ],
 )
-def test_what_is_counted_is_holds_given_back_with_nothing_booked(result: ReapPassResult, released: int) -> None:
-    assert drain._released_at_expiry(result) == released
+def test_what_is_counted_is_holds_given_back_with_nothing_booked(
+    result: ReapPassResult, customers: int, monitors: int
+) -> None:
+    assert drain._released_at_expiry(result) == {
+        drain._RELEASED_EXPIRED_METRIC: customers,
+        drain._RELEASED_EXPIRED_SYNTHETIC_METRIC: monitors,
+    }
 
 
-def test_the_settle_drain_workers_boundary_keeps_the_counter(rendered: _Rendered) -> None:
-    assert drain._RELEASED_EXPIRED_METRIC in settle_drain_observability._COUNTED_METRICS
+@pytest.mark.parametrize(
+    ("kind", "metric"),
+    [
+        ("expired", drain._RELEASED_EXPIRED_METRIC),
+        ("expired_synthetic", drain._RELEASED_EXPIRED_SYNTHETIC_METRIC),
+    ],
+)
+def test_the_settle_drain_workers_boundary_keeps_the_counter(rendered: _Rendered, kind: str, metric: str) -> None:
+    assert metric in settle_drain_observability._COUNTED_METRICS
     remove = settle_drain_observability.install_logging()
     try:
-        drain._count_released_holds(drain._RELEASED_EXPIRED_METRIC, 1)
+        drain._count_released_holds(metric, 1)
     finally:
         remove()
     tail = f"logger={DRAIN_LOGGER} level=WARNING exception_class=none"
-    assert rendered.lines == [_payloads()["expired"] + tail]
+    assert rendered.lines == [_payloads()[kind] + tail]
 
 
 def test_the_drain_counts_what_the_reaper_released_after_its_pass(
     rendered: _Rendered, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The drain as it runs: after the reaper's pass it writes one line for
-    each hold the pass released, and none for a snapshot booking."""
+    each hold the pass released, the monitor's under its own name, and none
+    for a snapshot booking."""
     from trusted_router.storage import STORE
 
     class Outbox:
@@ -138,16 +166,18 @@ def test_the_drain_counts_what_the_reaper_released_after_its_pass(
     monkeypatch.setattr(drain, "_reconcile_leased", lambda _result: {})
     monkeypatch.setattr(
         type(cast(Any, STORE).target), "reap_expired_reservations_result",
-        lambda _self, **_kwargs: ReapPassResult(count=3, refunded=2, snapshot_bookings=1, released_hold_micro=9),
+        lambda _self, **_kwargs: ReapPassResult(
+            count=4, refunded=3, synthetic_refunded=1, snapshot_bookings=1, released_hold_micro=9),
         raising=False,
     )
 
     answer = drain.drain_settle_outbox(10)
 
-    assert answer["reaped"] == 3
-    counted = [line for line in rendered.lines if "metric=gateway_hold_released_expired_total " in line]
-    assert counted == [_payloads()["expired"] + "value=1"] * 2
-    assert any(" gateway.reaped count=3 " in line and " snapshot_bookings=1 " in line for line in rendered.lines)
+    assert answer["reaped"] == 4
+    counted = [line for line in rendered.lines if "metric=gateway_hold_released_expired" in line]
+    payloads = _payloads()
+    assert counted == [payloads["expired"] + "value=1"] * 2 + [payloads["expired_synthetic"] + "value=1"]
+    assert any(" gateway.reaped count=4 " in line and " snapshot_bookings=1 " in line for line in rendered.lines)
 
 
 def test_a_logging_failure_does_not_fail_the_pass(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -211,6 +241,12 @@ def test_the_metric_and_the_policy_read_one_filter_and_notify_hourly() -> None:
     assert re.findall(r'severity = "(\w+)"', tf)[0] == "WARNING"
     # The policy says the background is expected, and why it still notifies.
     assert "Expect tens a week" in tf
+    # Every line has a metric; only a customer's notifies.
+    metric, policy = tf.split('resource "google_monitoring_alert_policy" "hold_release" {\n')
+    assert "  for_each = local.hold_release_lines\n" in metric
+    assert policy.startswith(
+        "  for_each = { for kind, line in local.hold_release_lines : kind => line if line.notify }\n")
+    assert re.findall(r"\n      notify += (\w+)", tf) == ["true", "false"]
     # The schema guard reads infra/ for data definition verbs, comments included.
     assert not schema.DDL_STATEMENT.search(tf)
 
@@ -225,6 +261,8 @@ def test_the_runbook_names_the_policy_its_line_and_what_is_counted() -> None:
     assert "Holds released without a terminal" in tf
     section = runbook.split('<a id="holds-released-without-a-terminal"></a>', 1)[1].split("## <a id=", 1)[0]
     assert "snapshot_bookings" in section
+    assert f"`metric={drain._RELEASED_EXPIRED_SYNTHETIC_METRIC}`" in section
+    assert "gateway_hold_release_expired_synthetic" in section and "gateway_hold_release_expired_synthetic" in tf
     # The read the runbook gives is by an index, aggregate only, at low priority.
     assert section.count("FROM tr_reservation@{FORCE_INDEX=tr_reservation_by_terminal}") == 1
     assert "--priority=low" in section and "GROUP BY 1,2" in section

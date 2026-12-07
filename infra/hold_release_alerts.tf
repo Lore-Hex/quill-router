@@ -15,6 +15,11 @@
 # today, and the policy notifies on them on purpose: each is a hold a
 # customer waited two hours for.
 #
+# Not notified: a hold our own synthetic monitor made. No customer waited for
+# it, and the monitor's checks report its failed call. The drain writes it
+# under a second counter's name, which has a metric and no policy. A hold the
+# reaper cannot tell is the monitor's is written as a customer's.
+#
 # Not counted: a stream that had started and then lost its gateway. The
 # reaper ends it at its last heartbeat's snapshot and charges that snapshot;
 # its own line says how many (gateway.reaped ... snapshot_bookings=N).
@@ -32,10 +37,16 @@ locals {
   hold_release_lines = {
     expired = {
       payload  = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_total "
+      notify   = true
       title    = "TR Holds: released at expiry"
       severity = "WARNING"
       period   = "3600s"
-      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for."
+      what     = "The reaper released a hold at its reservation's expiry, two hours after the authorization, with no settle or refund from the gateway and nothing booked. Expect tens a week until the gateway's exits are fixed; each is a hold a customer waited two hours for. Holds our own synthetic monitor made are not notified; the metric `logging.googleapis.com/user/gateway_hold_release_expired_synthetic` counts them."
+    }
+    expired_synthetic = {
+      payload = "WARNING trusted_router.services.settle_outbox_drain metric=gateway_hold_released_expired_synthetic_total "
+      notify  = false
+      what    = "The reaper released a hold our own synthetic monitor made, at its reservation's expiry. Counted only: no customer waited for it."
     }
   }
   hold_release_filters = {
@@ -62,7 +73,7 @@ resource "google_logging_metric" "hold_release" {
 }
 
 resource "google_monitoring_alert_policy" "hold_release" {
-  for_each = local.hold_release_lines
+  for_each = { for kind, line in local.hold_release_lines : kind => line if line.notify }
 
   project      = local.gcp_project_id
   display_name = each.value.title
