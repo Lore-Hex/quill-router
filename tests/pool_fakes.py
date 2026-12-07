@@ -361,6 +361,115 @@ class FakeViews:
         )
         return tuple(rows[:days])
 
+    @property
+    def orders(self) -> list[Order]:
+        items: list[Order] | None = self.__dict__.get("_orders")
+        if items is None:
+            items = []
+            self.__dict__["_orders"] = items
+        return items
+
+    @orders.setter
+    def orders(self, value: list[Order]) -> None:
+        self.__dict__["_orders"] = value
+
+    @property
+    def buyer_fills(self) -> dict[str, list[BuyerFill]]:
+        items: dict[str, list[BuyerFill]] | None = self.__dict__.get("_buyer_fills")
+        if items is None:
+            items = {}
+            self.__dict__["_buyer_fills"] = items
+        return items
+
+    @buyer_fills.setter
+    def buyer_fills(self, value: dict[str, list[BuyerFill]]) -> None:
+        self.__dict__["_buyer_fills"] = value
+
+    @property
+    def list_orders_calls(
+        self,
+    ) -> list[tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]]:
+        calls: list[tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]] | None = (
+            self.__dict__.get("_list_orders_calls")
+        )
+        if calls is None:
+            calls = []
+            self.__dict__["_list_orders_calls"] = calls
+        return calls
+
+    @property
+    def get_order_for_calls(self) -> list[tuple[str, str]]:
+        calls: list[tuple[str, str]] | None = self.__dict__.get("_get_order_for_calls")
+        if calls is None:
+            calls = []
+            self.__dict__["_get_order_for_calls"] = calls
+        return calls
+
+    @property
+    def order_fills_calls(self) -> list[tuple[str, str]]:
+        calls: list[tuple[str, str]] | None = self.__dict__.get("_order_fills_calls")
+        if calls is None:
+            calls = []
+            self.__dict__["_order_fills_calls"] = calls
+        return calls
+
+    def list_orders(
+        self,
+        owner: str,
+        *,
+        limit: int = 50,
+        before: tuple[datetime, str] | None = None,
+        status: OrderStatus | None = None,
+    ) -> tuple[Order, ...]:
+        self._maybe_raise("list_orders")
+        _check_buyer_id(owner, "owner")
+        if not is_whole(limit) or not 1 <= limit <= MAX_ORDERS_LIMIT:
+            raise RuleError(f"limit must be between 1 and {MAX_ORDERS_LIMIT}")
+        cursor = _check_buyer_cursor(before, "before", "order_id") if before is not None else None
+        if status is not None and not isinstance(status, OrderStatus):
+            raise RuleError("status must be an OrderStatus member")
+        self.list_orders_calls.append((owner, limit, before, status))
+        rows = [
+            order
+            for order in self.orders
+            if order.owner == owner and (status is None or order.state.status is status)
+        ]
+        rows.sort(
+            key=lambda order: (order.created_at.astimezone(UTC), order.order_id),
+            reverse=True,
+        )
+        if cursor is not None:
+            before_ts, before_order_id = cursor
+            rows = [
+                order
+                for order in rows
+                if (order.created_at.astimezone(UTC), order.order_id) < (before_ts, before_order_id)
+            ]
+        return tuple(rows[:limit])
+
+    def get_order_for(self, owner: str, order_id: str) -> Order:
+        self._maybe_raise("get_order_for")
+        _check_buyer_id(owner, "owner")
+        _check_buyer_id(order_id, "order_id")
+        self.get_order_for_calls.append((owner, order_id))
+        for order in self.orders:
+            if order.order_id == order_id and order.owner == owner:
+                return order
+        raise NotFoundError(f"order {order_id!r} does not exist")
+
+    def order_fills(self, owner: str, order_id: str) -> tuple[BuyerFill, ...]:
+        self._maybe_raise("order_fills")
+        _check_buyer_id(owner, "owner")
+        _check_buyer_id(order_id, "order_id")
+        self.order_fills_calls.append((owner, order_id))
+        if not any(order.order_id == order_id and order.owner == owner for order in self.orders):
+            raise NotFoundError(f"order {order_id!r} does not exist")
+        rows = sorted(
+            self.buyer_fills.get(order_id, ()),
+            key=lambda fill: (fill.created_at.astimezone(UTC), fill.grant_id),
+        )
+        return tuple(rows)
+
 
 class FakeExchange:
     """Bundle of ``FakeBook``, ``FakeViews``, and configurable grade index levels."""
@@ -450,3 +559,145 @@ def make_seller_day(**overrides: Any) -> SellerDay:
     }
     defaults.update(overrides)
     return SellerDay(**defaults)
+
+
+from trusted_router.token_auction.book import Order  # noqa: E402
+from trusted_router.token_auction.lifecycle import (  # noqa: E402
+    OnDeadline,
+    OrderState,
+    OrderStatus,
+)
+from trusted_router.token_auction.views import (  # noqa: E402
+    MAX_ORDERS_LIMIT,
+    BuyerFill,
+)
+
+
+def _check_buyer_id(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise RuleError(f"{name} must be a string")
+    if "\x00" in value:
+        raise RuleError(f"{name} cannot contain NUL characters")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RuleError(f"{name} must be valid UTF-8") from exc
+    if not encoded:
+        raise RuleError(f"{name} must be a non-empty string")
+    if len(encoded) > MAX_IDENTIFIER_BYTES:
+        raise RuleError(f"{name} must be at most {MAX_IDENTIFIER_BYTES} UTF-8 bytes")
+    return value
+
+
+def _check_buyer_cursor(value: object, name: str, id_name: str) -> tuple[datetime, str]:
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise RuleError(f"{name} must be a (datetime, {id_name}) pair")
+    ts_raw, id_raw = value
+    if not isinstance(ts_raw, datetime):
+        raise RuleError(f"{name}[0] must be a timezone-aware datetime")
+    if ts_raw.tzinfo is None or ts_raw.utcoffset() is None:
+        raise RuleError(f"{name}[0] must be timezone-aware")
+    try:
+        ts = ts_raw.astimezone(UTC)
+    except OverflowError as exc:
+        raise RuleError(f"{name}[0] is out of range for UTC conversion") from exc
+    item_id = _check_buyer_id(id_raw, id_name)
+    return ts, item_id
+
+
+def make_order(
+    *,
+    order_id: str = "order-1",
+    grade: str = "professional",
+    owner: str = "ws-buyer-1",
+    batch_id: str = "batch-1",
+    api_key_hash: str = "keyhash-default",
+    status: OrderStatus = OrderStatus.NEW,
+    quantity: int = 10,
+    open_quantity: int | None = None,
+    granted_quantity: int | None = None,
+    done_quantity: int | None = None,
+    state: OrderState | None = None,
+    limit_price: int = 35_945_945,
+    limit_bps: int | None = 8_500,
+    deadline: datetime | None = None,
+    on_deadline: OnDeadline = OnDeadline.SPOT,
+    hold_microdollars: int = 500_000,
+    charged_microdollars: int = 0,
+    sequence: int = 1,
+    created_at: datetime | None = None,
+    updated_at: datetime | None = None,
+) -> Order:
+    ts = created_at or datetime(2026, 12, 6, 15, 30, 0, tzinfo=UTC)
+    upd = updated_at or ts + timedelta(seconds=10)
+    dl = deadline or ts + timedelta(hours=2)
+    if state is None:
+        if status in (OrderStatus.PENDING_NEW, OrderStatus.NEW):
+            default_open, default_granted, default_done = quantity, 0, 0
+        elif status is OrderStatus.PARTIALLY_FILLED:
+            default_open = max(1, quantity // 2)
+            default_granted = 0
+            default_done = quantity - default_open
+        elif status is OrderStatus.FILLED:
+            default_open, default_granted, default_done = 0, 0, quantity
+        else:
+            default_open, default_granted, default_done = 0, 0, 0
+        state = OrderState(
+            status=status,
+            quantity=quantity,
+            open=default_open if open_quantity is None else open_quantity,
+            granted=default_granted if granted_quantity is None else granted_quantity,
+            done=default_done if done_quantity is None else done_quantity,
+        )
+    return Order(
+        order_id=order_id,
+        grade=grade,
+        owner=owner,
+        batch_id=batch_id,
+        api_key_hash=api_key_hash,
+        state=state,
+        limit_price=limit_price,
+        limit_bps=limit_bps,
+        deadline=dl,
+        on_deadline=on_deadline,
+        hold_microdollars=hold_microdollars,
+        charged_microdollars=charged_microdollars,
+        sequence=sequence,
+        created_at=ts,
+        updated_at=upd,
+    )
+
+
+def make_buyer_fill(
+    *,
+    grant_id: str = "grant-buyer-1",
+    clear_id: int = 42,
+    grade: str = "professional",
+    quantity: int = 4,
+    price: int = 35_945_945,
+    status: GrantStatus = GrantStatus.SETTLED,
+    delivered_quantity: int = 4,
+    weighted_tokens: int = 100_000,
+    charged_microdollars: int = 3_595,
+    model: str = "deepseek/deepseek-v4.1-flash-1017",
+    provider: str | None = "chutes",
+    created_at: datetime | None = None,
+    updated_at: datetime | None = None,
+) -> BuyerFill:
+    ts = created_at or datetime(2026, 12, 6, 15, 31, 0, tzinfo=UTC)
+    upd = updated_at or ts + timedelta(seconds=20)
+    return BuyerFill(
+        grant_id=grant_id,
+        clear_id=clear_id,
+        grade=grade,
+        quantity=quantity,
+        price=price,
+        status=status,
+        delivered_quantity=delivered_quantity,
+        weighted_tokens=weighted_tokens,
+        charged_microdollars=charged_microdollars,
+        model=model,
+        provider=provider,
+        created_at=ts,
+        updated_at=upd,
+    )

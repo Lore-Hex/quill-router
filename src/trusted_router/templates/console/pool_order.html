@@ -1,0 +1,97 @@
+{% extends "console/_layout.html" %}
+
+{% block body %}
+<div class="key-actions">
+  <a class="btn" href="/console/pool">Back to Pool orders</a>
+</div>
+
+<article class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>Batch <code class="mono">{{ order.batch_id }}</code></h2>
+      <div class="statusline">
+        <span class="pill">{{ order.grade_label }}</span>
+        <span>Placed <time datetime="{{ order.placed_at_iso }}">{{ order.placed_at }}</time></span>
+      </div>
+    </div>
+    <span class="pill{{ ' ' ~ order.status_tone if order.status_tone else '' }}">{{ order.status_label }}</span>
+  </div>
+  <div class="panel-body">
+    <div class="metrics">
+      <div class="metric">
+        <div class="label">Price limit</div>
+        <div class="value">{{ order.limit_primary }}</div>
+        {% if order.limit_secondary %}
+        <div class="sub">{{ order.limit_secondary }}</div>
+        {% endif %}
+      </div>
+      <div class="metric">
+        <div class="label">Deadline</div>
+        <div class="value"><time datetime="{{ order.deadline_iso }}">{{ order.deadline }}</time></div>
+        <div class="sub">{{ order.on_deadline_text }}</div>
+      </div>
+      <div class="metric">
+        <div class="label">Requests</div>
+        <div class="value">{{ order.requests_summary }}</div>
+        {% if order.requests_note %}
+        <div class="sub">{{ order.requests_note }}</div>
+        {% endif %}
+      </div>
+      {% if order.show_money %}
+      <div class="metric">
+        <div class="label">Credits</div>
+        <div class="sub"><span class="earnings-money">Held: {{ order.held_display }}</span> — the worst case at your limit, taken when the order was placed</div>
+        <div class="value"><span class="earnings-money">Charged: {{ order.charged_display }}</span></div>
+        {% if order.released_display is not none %}
+        <div class="sub"><span class="earnings-money">Released: {{ order.released_display }}</span></div>
+        {% endif %}
+      </div>
+      {% endif %}
+    </div>
+  </div>
+</article>
+
+<section class="panel">
+  <div class="panel-head">
+    <div>
+      <h2>Fills</h2>
+      {% if fills_truncation_notice %}
+      <p>{{ fills_truncation_notice }}</p>
+      {% else %}
+      <p>Newest fills first. Providers are named only when they opted in.</p>
+      {% endif %}
+    </div>
+    <span class="pill">{{ total_fills }} fill{{ '' if total_fills == 1 else 's' }}</span>
+  </div>
+  <div class="leaderboard-table-wrap">
+    <table class="leaderboard-table">
+      <thead>
+        <tr>
+          <th>Time (UTC)</th>
+          <th>Model</th>
+          <th>Provider</th>
+          <th>Delivered</th>
+          <th>Price</th>
+          <th>State</th>
+          <th>Charged</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for fill in fills %}
+        <tr>
+          <td><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
+          <td>{% if fill.model_name %}<strong>{{ fill.model_name }}</strong> {% endif %}<code class="mono">{{ fill.model_id }}</code></td>
+          <td>{{ fill.provider_display }}</td>
+          <td>{{ fill.delivered_text }}</td>
+          <td>{{ fill.price_display }}</td>
+          <td><span class="pill{{ ' ' ~ fill.status_tone if fill.status_tone else '' }}">{{ fill.status_label }}</span></td>
+          <td class="earnings-money">{{ fill.charged_display }}</td>
+        </tr>
+        {% else %}
+        <tr><td colspan="7" class="empty">No fills for this order yet.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

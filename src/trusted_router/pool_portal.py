@@ -309,3 +309,52 @@ def pool_offers_csrf_token(session: AuthSession, user_id: str, provider: str) ->
         f"pool-offers:{session.hash}:{user_id}:{provider}".encode(),
         hashlib.sha256,
     ).hexdigest()
+
+
+from typing import TypeVar as _TypeVar  # noqa: E402
+
+_T = _TypeVar("_T")
+_UNAVAILABLE_ERRORS_CACHE: tuple[type[BaseException], ...] | None = None
+
+
+def _load_unavailable_errors() -> tuple[type[BaseException], ...]:
+    global _UNAVAILABLE_ERRORS_CACHE
+    if _UNAVAILABLE_ERRORS_CACHE is None:
+        import psycopg
+        import psycopg_pool
+
+        from trusted_router.token_auction.service import AuctionUnavailable
+        from trusted_router.token_auction.views import ViewTimeout
+
+        _UNAVAILABLE_ERRORS_CACHE = (
+            AuctionUnavailable,
+            ViewTimeout,
+            psycopg.OperationalError,
+            psycopg_pool.PoolTimeout,
+        )
+    return _UNAVAILABLE_ERRORS_CACHE
+
+
+def __getattr__(name: str) -> Any:
+    if name == "UNAVAILABLE_ERRORS":
+        return _load_unavailable_errors()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def call_exchange(fn: Callable[[], _T]) -> _T:
+    """Run an exchange call, turning Pool unavailability into HTTP 503."""
+    import logging
+
+    from fastapi import HTTPException
+
+    try:
+        return fn()
+    except _load_unavailable_errors():
+        logging.getLogger("trusted_router.pool_portal").exception(
+            "pool_portal.exchange_unavailable"
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="Pool is temporarily unavailable",
+            headers={"Retry-After": "30"},
+        ) from None

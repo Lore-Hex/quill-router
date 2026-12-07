@@ -92,6 +92,9 @@
         <a href="/console/api-keys" class="sidebar-link {{ 'active' if active == 'api-keys' else '' }}">API Keys</a>
         <a href="/console/credits" class="sidebar-link {{ 'active' if active == 'credits' else '' }}">Credits</a>
         <a href="/console/activity" class="sidebar-link {{ 'active' if active == 'activity' else '' }}">Observability</a>
+        {% if pool_enabled %}
+        <a href="/console/pool" class="sidebar-link {{ 'active' if active == 'pool' else '' }}">Pool</a>
+        {% endif %}
       </div>
       <details class="sidebar-group console-configuration" open>
         <summary>Configuration</summary>

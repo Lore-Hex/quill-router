@@ -826,9 +826,11 @@ def create_app(
         register_console_routes(app)
         register_provider_portal_routes(app)
         if settings.auction_enabled:
+            from trusted_router.routes.console.pool import register as register_console_pool_routes
             from trusted_router.routes.provider_pool import register_provider_pool_routes
 
             register_provider_pool_routes(app)
+            register_console_pool_routes(app)
         register_mcp_routes(app, settings)
         # Same-origin streaming pipe for the authenticated chat playground.
         # It is deliberately absent from anonymous and billing processes.
