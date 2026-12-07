@@ -2510,10 +2510,12 @@ go).
 - **The heartbeat.** A round that was not a total failure records
   `job:auction-tick`. The remediator pages `heartbeat-stale` for it when the
   newest one is older than 11 minutes: the schedule is not running the job,
-  or every run is failing. That includes a schedule you paused yourself:
-  after the first recorded heartbeat, a pause longer than 11 minutes pages
-  until you resume. The heartbeat says the job ran; it does not say that
-  every instruction was applied.
+  or every run is failing. A heartbeat is stamped with the start of its
+  five-minute window, so the page comes some 6 to 11 minutes after the last
+  good run. That includes a schedule you paused yourself: after the first
+  recorded heartbeat, a pause longer than that pages until you resume. The
+  heartbeat says the job ran; it does not say that every instruction was
+  applied.
 - **Failed executions.**
 
   ```bash
