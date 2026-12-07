@@ -2094,9 +2094,9 @@ PUBLIC_PAGES: dict[str, PublicPage] = {
         og_card="private-llm-api.png",
         title="Private LLM API: No Prompt Logs, Verifiable, 600+ Models",
         description=(
-            "One OpenAI-compatible API for 600+ models with no prompt or output logs. "
-            "Pin zero-retention providers and verify the attested gateway yourself. "
-            "Free to start."
+            "One OpenAI-compatible API for 600+ models. TrustedRouter keeps no prompt or "
+            "output logs; pin zero-retention providers and verify the attested gateway "
+            "yourself. Free to start."
         ),
     ),
     "openrouter-alternative/quickstart": PublicPage(
