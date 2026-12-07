@@ -122,6 +122,16 @@ func fundingShadow(t *testing.T, credit ShadowCreditReader, readsPerSecond float
 	return sh, a, logs
 }
 
+// factsRead is the cache's read of credit facts begun at the instant at, by
+// a node's clock that is slow behind the database's, which names the instant
+// too; zero, at no known instant.
+func factsRead(at time.Time, slow time.Duration) gwstate.Read {
+	if at.IsZero() {
+		return gwstate.Read{}
+	}
+	return gwstate.Read{CreditReadAt: at, CreditState: store.CreditState{Snapshot: at.Add(slow)}}
+}
+
 // settle settles and counts a comparison as follow does, of a request decided
 // just now on facts a second old, and waits for it.
 func settle(sh *fullShadow, dec *Decision, header string, r *fullResult) {
@@ -132,7 +142,7 @@ func settle(sh *fullShadow, dec *Decision, header string, r *fullResult) {
 // settleOn is settle of a request decided at the instant at, on facts the
 // cache read at the instant facts.
 func settleOn(sh *fullShadow, dec *Decision, at, facts time.Time, header string, r *fullResult) {
-	p := sh.confirmFunding("digest", dec, at, gwstate.Read{CreditReadAt: facts}, header, *r)
+	p := sh.confirmFunding("digest", dec, at, factsRead(facts, 0), header, *r)
 	if p == nil {
 		sh.record("digest", *r)
 		return
@@ -903,6 +913,9 @@ type burst struct {
 	t        *testing.T
 	sh       *fullShadow
 	refusals []*burstRefusal
+	// slow is how far the node's clock, which the refusals' instants are by,
+	// is behind the database's, the bubble's.
+	slow time.Duration
 
 	mu      sync.Mutex
 	counted map[*fundingRead]time.Time
@@ -944,7 +957,7 @@ func (b *burst) refuse(workspace string, hold int64, header string) {
 func (b *burst) refuseOn(workspace string, hold int64, header string, at, facts time.Time) {
 	r := &burstRefusal{workspace: workspace, asked: time.Now()}
 	r.p = b.sh.confirmFunding("digest", &Decision{Workspace: workspace, Reservation: hold}, at,
-		gwstate.Read{CreditReadAt: facts}, header, fullResult{class: fundingCandidate})
+		factsRead(facts, b.slow), header, fullResult{class: fundingCandidate})
 	b.refusals = append(b.refusals, r)
 }
 

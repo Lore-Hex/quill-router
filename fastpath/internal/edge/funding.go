@@ -58,16 +58,19 @@ import (
 //     only when it is cleared within fundingWait.
 //
 // A mark is one Go's gate missed only if it was there when Go read the facts
-// it decided on: a strong read, begun at an instant the cache keeps
-// (gwstate.Read.CreditReadAt). So marked rows are re-read as they stood at
-// that instant, which is neither Python's refusal nor the re-read's own time,
-// both later (fundingRefusal.marked). With no mark then, the gate had none to
-// stop at. A mark then, one committed at that very instant included, was in
-// the facts, and pages. So do facts older than factsAge when Go decided: the
-// gate judges their age at the request's arrival, and its body may come
-// slowly. So a mark that stood for the whole factsAge before a decision
-// always pages: a gate that misses marks passes as a lag for a mark's first
-// factsAge at most, and the workspace's refusals after that page.
+// it decided on. So marked rows are re-read at that strong read's own
+// timestamp (store.CreditState.Snapshot), which is neither Python's refusal
+// nor the re-read's time, both later (fundingRefusal.marked): they are the
+// rows the gate had. With no mark then, it had none to stop at. A mark then
+// pages. So do facts older than factsAge when Go decided: the gate judges
+// their age at the request's arrival, and its body may come slowly. So a mark
+// that stood for the whole factsAge before a decision always pages: a gate
+// that misses marks passes as a lag for a mark's first factsAge at most, and
+// the workspace's refusals after that page.
+//
+// The facts' age is by the node's clock alone, from when their read began
+// (gwstate.Read.CreditReadAt), and the re-read by Spanner's alone. Neither is
+// held to the other, so a node's clock may be off by any amount.
 //
 // Python's first refusal of a workspace with several rows proves the rows
 // spent by their signed sum alone, so it can refuse while one row still
@@ -240,7 +243,7 @@ const (
 const (
 	lagConfirmed = "confirmed"
 	// lagFactsAged: the facts Go decided on were read more than factsAge
-	// before it decided, after it, or at no instant the cache names.
+	// before it decided, after it, or at no timestamp the cache names.
 	lagFactsAged = "facts_aged"
 	// lagRereadMarked: the rows re-read carried a mark too, one Go's gate
 	// should have seen.
@@ -356,7 +359,8 @@ func creditCovers(headroom []int64, hold int64) (covers bool, sum, most int64) {
 
 // fundingRefusal is one credit refusal being settled: its comparison (r,
 // whose funding is what its reads find) and the digest it is counted under,
-// when Go read the facts it decided on (facts) and when it decided, the
+// when Go's read of the facts it decided on began (facts) and when it decided,
+// by the node's clock, that read's timestamp by Spanner's (snapshot), the
 // lane of its workspace (nil for one not queued), the read Python's 402 names
 // (python, or why there is none), the read it waits for (needs), and when its
 // wait for a token ends (until). It keeps nothing of the request's or the
@@ -365,6 +369,7 @@ type fundingRefusal struct {
 	digest         string
 	r              fullResult
 	facts, decided time.Time
+	snapshot       time.Time
 	lane           *fundingLane
 	python         *creditRefusalRead
 	why            string
@@ -389,7 +394,8 @@ func (sh *fullShadow) confirmFunding(digest string, dec *Decision, decided time.
 	if r.class != fundingCandidate || dec == nil {
 		return nil
 	}
-	p := &fundingRefusal{digest: digest, r: r, facts: read.CreditReadAt, decided: decided}
+	p := &fundingRefusal{digest: digest, r: r, facts: read.CreditReadAt, decided: decided,
+		snapshot: read.CreditState.Snapshot}
 	p.r.funding = &fundingRead{hold: dec.Reservation}
 	if sh.cfg.Credit == nil || dec.Workspace == "" {
 		p.r.funding.outcome = fundingNoReader
@@ -496,7 +502,7 @@ func (p *fundingRefusal) race(why string) {
 // on (rereadFacts), or, when those were not read in the factsAge before it
 // decided, as the would-admit.
 func (p *fundingRefusal) marked() bool {
-	if p.facts.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
+	if p.snapshot.IsZero() || p.facts.After(p.decided) || p.decided.Sub(p.facts) > factsAge {
 		p.lag(lagFactsAged)
 		return true
 	}
@@ -505,9 +511,9 @@ func (p *fundingRefusal) marked() bool {
 }
 
 // rereadFacts settles a marked refusal by the workspace's rows as they stood
-// at the instant at, when Go read the facts it decided on or another of the
-// factsAge before its decision (fundingLane.turn): no mark then is a lag, a
-// mark or no read leaves the would-admit.
+// at the instant at, the snapshot of the facts Go decided on or of others read
+// in the factsAge before its decision (fundingLane.turn): no mark then is a
+// lag, a mark or no read leaves the would-admit.
 func (p *fundingRefusal) rereadFacts(at time.Time, standing store.CreditStanding, err error) {
 	f := p.r.funding
 	f.lagAt = at
@@ -637,12 +643,13 @@ func (l *fundingLane) waits() bool {
 // turn takes out the refusals the lane's next read settles, with the instant
 // it reads the rows at (zero: as they stand); some refusal waits.
 //
-// Marked refusals share a re-read: at the earliest of the facts read within
+// Marked refusals share a re-read: of the earliest of the facts read within
 // factsAge of the first refusal's decision, for every refusal whose own facts
-// are no earlier and which was decided within factsAge of them. In a burst
-// that is all of them. The instant is in the factsAge before each one's
+// are no earlier and which was decided within factsAge of them, all by the
+// node's clock. In a burst that is all of them. It is at those facts'
+// snapshot. They were a strong read begun in the factsAge before each one's
 // decision, so a mark that stood for the whole of that is in the rows, and
-// the refusal pages. And one of them was decided on facts read then, so a
+// the refusal pages. And one of them was decided on these very rows, so a
 // gate that works pages none. A refusal whose own facts, read later, had a
 // mark the earliest had not is a lag here; alone, or decided factsAge after
 // the mark, it pages.
@@ -658,22 +665,22 @@ func (l *fundingLane) turn() (need fundingNeed, at time.Time, ps []*fundingRefus
 		waiting[0], l.waiting[need] = nil, waiting[1:]
 		return need, first.python.at, []*fundingRefusal{first}
 	case needsFacts:
-		at = first.facts
+		earliest := first
 		for _, p := range waiting {
-			if p.facts.Before(at) && first.decided.Sub(p.facts) <= factsAge {
-				at = p.facts
+			if p.facts.Before(earliest.facts) && first.decided.Sub(p.facts) <= factsAge {
+				earliest = p
 			}
 		}
 		var others []*fundingRefusal
 		for _, p := range waiting {
-			if p.facts.Before(at) || p.decided.Sub(at) > factsAge {
+			if p.facts.Before(earliest.facts) || p.decided.Sub(earliest.facts) > factsAge {
 				others = append(others, p)
 			} else {
 				ps = append(ps, p)
 			}
 		}
 		l.waiting[need] = others
-		return need, at, ps
+		return need, earliest.snapshot, ps
 	}
 	l.waiting[need] = nil
 	return need, at, waiting

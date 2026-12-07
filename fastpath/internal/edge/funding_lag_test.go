@@ -238,6 +238,54 @@ func TestAMarkIsHeldToTheFactsGoDecidedOn(t *testing.T) {
 	}
 }
 
+// TestAMarkIsHeldToTheDatabasesClock: marked rows are re-read at the
+// database's own timestamp of Go's read of its facts, so a node's clock a
+// second slow or fast neither calls a mark those facts had a lag nor pages one
+// they had not. The facts' age is by the node's clock alone, right or wrong.
+func TestAMarkIsHeldToTheDatabasesClock(t *testing.T) {
+	const ws, s = "ws-made-up-lag", time.Second
+	for _, x := range []struct {
+		name string
+		// slow is how far the node's clock is behind the database's. facts
+		// and mark are how long before Go's decision its facts were read
+		// and the rows marked.
+		slow, facts, mark time.Duration
+		lag               string
+	}{
+		{"slow, marked after the node's instant", s, 4 * s, 5*s - 1, lagRereadMarked},
+		{"slow, marked between that and the facts", s, 4 * s, 4*s + s/2, lagRereadMarked},
+		{"slow, marked at the facts", s, 4 * s, 4 * s, lagRereadMarked},
+		{"slow, marked after the facts", s, 4 * s, 4*s - 1, lagConfirmed},
+		{"slow, a mark that stood past the age", s, factsAge - s/4, factsAge + s/4, lagRereadMarked},
+		{"slow, the facts at the age", s, factsAge, factsAge - 1, lagConfirmed},
+		{"slow, the facts past it", s, factsAge + 1, s, lagFactsAged},
+		{"fast, marked at the facts", -s, 4 * s, 4 * s, lagRereadMarked},
+		{"fast, marked after the facts", -s, 4 * s, 4*s - 1, lagConfirmed},
+		{"fast, marked between them and the node's instant", -s, 4 * s, 3*s + s/2, lagConfirmed},
+		{"fast, marked at the node's instant", -s, 4 * s, 3 * s, lagConfirmed},
+		{"fast, the facts at the age", -s, factsAge, factsAge - 1, lagConfirmed},
+		{"fast, the facts past it", -s, factsAge + 1, s, lagFactsAged},
+	} {
+		t.Run(x.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				decided := time.Now()
+				credit := &creditHistory{changes: []creditChange{{decided.Add(-time.Hour), lagShort},
+					{decided.Add(-x.mark), lagMarked}}}
+				sh, alerts, _ := fundingShadow(t, credit, 5)
+				b := newBurst(t, sh)
+				b.slow = x.slow
+				node := decided.Add(-x.slow)
+				b.refuseOn(ws, 1000, "", node, node.Add(-x.facts))
+				r := b.wait(ws)[0]
+				if pages := len(alerts.taken()[AlertWouldAdmit]) == 1; r.lag != x.lag ||
+					pages != (x.lag != lagConfirmed) || (r.class == burstLag) == pages {
+					t.Errorf("%+v, alerts %q; want lag=%s", r, alerts.taken(), x.lag)
+				}
+			})
+		})
+	}
+}
+
 // lateCredit is a ShadowCreditReader whose strong read finds the rows marked
 // and whose read at a timestamp is what reread makes of it.
 type lateCredit struct {
@@ -391,8 +439,8 @@ func TestAMarkedBurstOfALagIsSettledNotPaged(t *testing.T) {
 
 // TestMarkedRefusalsShareAReRead: refusals that wait together share one
 // re-read, at the earliest of their facts, and each was decided within
-// factsAge of it. The rows here are marked until 18 s before the instant zero
-// and again from 5 s after it.
+// factsAge of it, whatever the node's clock. The rows here are marked until
+// 18 s before the instant zero and again from 5 s after it.
 func TestMarkedRefusalsShareAReRead(t *testing.T) {
 	const ws, s = "ws-made-up-lag", time.Second
 	type refusal struct{ decided, facts time.Duration }
@@ -425,40 +473,43 @@ func TestMarkedRefusalsShareAReRead(t *testing.T) {
 		{"facts just old enough for the first", []refusal{a, {s, 3*s - factsAge}}, []string{lag, lag},
 			[]time.Duration{3*s - factsAge}},
 	} {
-		synctest.Test(t, func(t *testing.T) {
-			time.Sleep(time.Hour)
-			zero := time.Now().Add(-20 * s)
-			credit := &creditHistory{changes: []creditChange{{zero.Add(-time.Minute), lagMarked},
-				{zero.Add(-18 * s), lagShort}, {zero.Add(5 * s), lagMarked}}}
-			sh, _, _ := fundingShadow(t, credit, 5)
-			b := newBurst(t, sh)
-			b.tokens(0)
-			for _, r := range x.refusals {
-				b.refuseOn(ws, 1000, "", zero.Add(r.decided), zero.Add(r.facts))
-			}
-			var lags []string
-			for _, r := range b.wait(ws) {
-				lags = append(lags, r.lag)
-			}
-			var rereads []time.Duration
-			for _, at := range credit.rereads() {
-				rereads = append(rereads, at.Sub(zero))
-			}
-			if !slices.Equal(lags, x.lags) || !slices.Equal(rereads, x.rereads) || credit.strongs() != 1 {
-				t.Errorf("%s: lag %q of %d read(s) and re-reads at %v; want %q of one and %v", x.name, lags,
-					credit.strongs(), rereads, x.lags, x.rereads)
-			}
-		})
+		for _, slow := range []time.Duration{0, s, -s} {
+			synctest.Test(t, func(t *testing.T) {
+				time.Sleep(time.Hour)
+				zero := time.Now().Add(-20 * s)
+				credit := &creditHistory{changes: []creditChange{{zero.Add(-time.Minute), lagMarked},
+					{zero.Add(-18 * s), lagShort}, {zero.Add(5 * s), lagMarked}}}
+				sh, _, _ := fundingShadow(t, credit, 5)
+				b := newBurst(t, sh)
+				b.slow = slow
+				b.tokens(0)
+				for _, r := range x.refusals {
+					b.refuseOn(ws, 1000, "", zero.Add(r.decided-slow), zero.Add(r.facts-slow))
+				}
+				var lags []string
+				for _, r := range b.wait(ws) {
+					lags = append(lags, r.lag)
+				}
+				var rereads []time.Duration
+				for _, at := range credit.rereads() {
+					rereads = append(rereads, at.Sub(zero))
+				}
+				if !slices.Equal(lags, x.lags) || !slices.Equal(rereads, x.rereads) || credit.strongs() != 1 {
+					t.Errorf("%s, %v slow: lag %q of %d read(s) and re-reads at %v; want %q of one and %v", x.name, slow, lags,
+						credit.strongs(), rereads, x.lags, x.rereads)
+				}
+			})
+		}
 	}
 }
 
 // TestNoMarkThatStoodIsALag: of made-up workspaces whose mark comes and goes
 // at random, and refusals decided at random on facts up to factsAge old,
-// answered up to twenty seconds later: a mark that stood for the whole of the
-// factsAge before a decision always pages, never a lag; a lag was confirmed
-// at an instant of those without a mark, no later than the refusal's own
-// facts; and of refusals of a gate that works
-// (its facts had no mark) none pages.
+// answered up to twenty seconds later, by a node's clock up to two seconds
+// slow or fast: a mark that stood for the whole of the factsAge before a
+// decision always pages, never a lag; a lag was confirmed at an instant of
+// those without a mark, no later than the refusal's own facts; and of refusals
+// of a gate that works (its facts had no mark) none pages.
 func TestNoMarkThatStoodIsALag(t *testing.T) {
 	const ws = "ws-made-up-lag"
 	lags, stood, missed := 0, 0, 0
@@ -480,22 +531,23 @@ func TestNoMarkThatStoodIsALag(t *testing.T) {
 			}
 			sh, alerts, _ := fundingShadow(t, credit, 5)
 			b := newBurst(t, sh)
+			b.slow = upTo(4*time.Second) - 2*time.Second
 			for range 40 {
 				time.Sleep(upTo(time.Second))
 				decided := time.Now().Add(-upTo(20 * time.Second))
 				facts := decided.Add(-upTo(factsAge))
 				if rows, _ := credit.at(facts); !works || !rows.Marked {
-					b.refuseOn(ws, 1000, "", decided, facts)
+					b.refuseOn(ws, 1000, "", decided.Add(-b.slow), facts.Add(-b.slow))
 				}
 			}
 			for _, r := range b.wait(ws) {
-				p := r.p
-				whole := credit.stood(p.decided.Add(-factsAge), p.decided)
+				decided, facts := r.p.decided.Add(b.slow), r.p.facts.Add(b.slow)
+				whole := credit.stood(decided.Add(-factsAge), decided)
 				switch {
 				case r.class == burstLag:
-					at := p.r.funding.lagAt
-					if rows, _ := credit.at(at); whole || rows.Marked || at.After(p.facts) || p.decided.Sub(at) > factsAge {
-						t.Errorf("seed %d: decided at %v on facts of %v, a lag at %v: %+v", seed, p.decided, p.facts, at, rows)
+					at := r.p.r.funding.lagAt
+					if rows, _ := credit.at(at); whole || rows.Marked || at.After(facts) || decided.Sub(at) > factsAge {
+						t.Errorf("seed %d: decided at %v on facts of %v, a lag at %v: %+v", seed, decided, facts, at, rows)
 					}
 					lags++
 				case r.lag == lagRereadMarked:
@@ -589,13 +641,13 @@ func TestARefusalDecidedAtNoInstantPages(t *testing.T) {
 
 // factsCache is a real cache filled for the case's key, which it read at the
 // case's instant, and for its workspace's credit, which it read old before
-// that (or after, when old is negative).
-func factsCache(t *testing.T, c authorizeCase, old time.Duration) *gwstate.Cache {
+// that (or after, when old is negative), at the database's snapshot.
+func factsCache(t *testing.T, c authorizeCase, old time.Duration, snapshot time.Time) *gwstate.Cache {
 	t.Helper()
 	// The cache reads a key's credit after the key, and each read's instant
 	// is one reading of its clock.
 	var reads atomic.Int64
-	cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c}, Clock: func() time.Time {
+	cache, err := gwstate.NewCache(gwstate.CacheConfig{Reader: &fakeWorld{c: c, snapshot: snapshot}, Clock: func() time.Time {
 		if reads.Add(1) == 1 {
 			return c.at()
 		}
@@ -615,29 +667,43 @@ func factsCache(t *testing.T, c authorizeCase, old time.Duration) *gwstate.Cache
 
 // TestTheFollowedMarkIsHeldToTheCachesRead: through the edge and the real
 // cache, the rows of a request Python refuses for credit, marked since, are
-// re-read at the instant the cache read the facts Go's gate decided on,
-// neither the request's nor the clock's. Facts factsAge old are the oldest
-// the gate decides on: of credit facts a nanosecond older, the key's fresh,
-// Go passes, and nothing is read.
+// re-read at the database's timestamp of the cache's read of the facts Go's
+// gate decided on, neither the request's instant nor the cache's own. Go's
+// gate needs no timestamp: with none it would answer, and the refusal pages.
+// Facts factsAge old are the oldest it decides on: of credit facts a
+// nanosecond older, the key's fresh, Go passes, and nothing is read.
 func TestTheFollowedMarkIsHeldToTheCachesRead(t *testing.T) {
+	const s = time.Second
 	f := authorizeGoldens(t)
 	c := authorizeCaseNamed(t, "answer:app_categories_empty")
 	for _, x := range []struct {
-		old   time.Duration
-		class string
-	}{{0, burstLag}, {4 * time.Second, burstLag}, {factsAge, burstLag}, {factsAge + 1, ClassStale + ".workspace"}} {
-		credit, taken, readAt := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}, c.at().Add(-x.old)
+		old      time.Duration
+		snapshot time.Time
+		class    string
+	}{
+		{0, c.at().Add(s), burstLag},
+		{4 * s, c.at().Add(-3 * s), burstLag},
+		{4 * s, c.at().Add(-5 * s), burstLag},
+		{factsAge, c.at().Add(-factsAge), burstLag},
+		{factsAge + 1, c.at(), ClassStale + ".workspace"},
+		{4 * s, time.Time{}, fundingCandidate},
+	} {
+		credit, taken := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}
 		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
-			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old), credit, taken.raise
+			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, x.snapshot), credit, taken.raise
 		})
 		h.answer(answerWith(402, errorBody(402, creditRefusal, "Insufficient credits")))
 		h.send(t, c)
-		strongs, rereads := 1, []time.Time{readAt}
-		if x.class != burstLag {
-			strongs, rereads = 0, nil
+		strongs, rereads, page := 0, []time.Time(nil), []string(nil)
+		switch x.class {
+		case burstLag:
+			strongs, rereads = 1, []time.Time{x.snapshot}
+		case fundingCandidate:
+			strongs, page = 1, []string{" funding=marked lag=" + lagFactsAged}
 		}
 		got, reads, at := h.edge.DecideShadowCounts().Classes, credit.reads(), credit.readsAt()
-		if got[x.class] != 1 || len(got) != 1 || len(taken.taken()) != 0 {
+		if paged := taken.taken()[AlertWouldAdmit]; got[x.class] != 1 || len(got) != 1 ||
+			!slices.EqualFunc(paged, page, strings.HasSuffix) {
 			t.Errorf("facts %v old: classes %v alerts %q, want %s", x.old, got, taken.taken(), x.class)
 		}
 		if len(reads) != strongs+len(rereads) || !slices.EqualFunc(at, rereads, time.Time.Equal) {
@@ -683,7 +749,7 @@ func TestASlowBodysFactsAreHeldToItsDecision(t *testing.T) {
 	} {
 		credit, taken, late := &fakeCredit{standing: lagMarked, standingAt: lagShort}, &alerts{}, &atomic.Int64{}
 		h := newFullEdge(t, f, c, newLocalPython(), func(cfg *DecideShadowConfig) {
-			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old), credit, taken.raise
+			cfg.Cache, cfg.Credit, cfg.Alert = factsCache(t, c, x.old, c.at().Add(-x.old)), credit, taken.raise
 		})
 		clock := func() time.Time { return c.at().Add(time.Duration(late.Load())) }
 		decided := make(chan struct{})

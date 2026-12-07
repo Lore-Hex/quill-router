@@ -1940,23 +1940,25 @@ counts, per snapshot and policy digest:
   Go read the facts it decided on (`fundingRefusal.marked`): the lag
   decision 17 allows. The shadow re-reads them
   (`store.ReadCreditStandingAt`, within the funding limiter and the same
-  two seconds) as they stood when the cache's strong read of those facts
-  began (`gwstate.Read.CreditReadAt`). Every mark committed by that
-  instant was in the facts, so a mark in the re-read is one the gate
-  missed. Facts over 15 s old once Go had decided page with no re-read:
-  the gate judges their age at the request's arrival (decision 15), and
-  a body may come slowly. So a mark that stood for the whole 15 s before
-  a decision always pages. The refusals of a burst that wait together
-  share one re-read, at the earliest of their facts, when each was
-  decided within 15 s of it: an instant of each one's own 15 s, and one
-  at which a gate that works read no mark. Counted, never paged.
-  Anything else stays the would-admit and pages with `lag=<why>`: rows
-  marked then too (`reread_marked`), facts that old, or read after the
-  decision or at no known time (`facts_aged`), or no re-read (`limiter`,
-  `unread`). The rate of lags needs no alert: a gate that misses a mark
-  has at most its first 15 s called a lag, and the refusals after them
-  page. Before the re-read every mark paged, as one 3.8 s old did on
-  2026-12-07 at 01:43Z.
+  two seconds) at Spanner's own timestamp of the cache's strong read of
+  those facts (`store.CreditState.Snapshot`). They are the rows the gate
+  had, so a mark in the re-read is one it missed. Facts over 15 s old
+  once Go had decided page with no re-read: the gate judges their age at
+  the request's arrival (decision 15), and a body may come slowly. So a
+  mark that stood for the whole 15 s before a decision always pages. The
+  age is by the node's clock and the re-read by Spanner's, and neither
+  is held to the other, so a node's clock that is off changes nothing.
+  The refusals of a burst that wait together share one re-read, of the
+  earliest of their facts, when each was decided within 15 s of them: a
+  strong read begun in each one's own 15 s, and one in which a gate that
+  works found no mark. Counted, never paged. Anything else stays the
+  would-admit and pages with `lag=<why>`: rows marked then too
+  (`reread_marked`), facts that old, read after the decision or at no
+  known time (`facts_aged`), or no re-read (`limiter`, `unread`). The
+  rate of lags needs no alert: a gate that misses a mark has at most its
+  first 15 s called a lag, and the refusals after them page. Before the
+  re-read every mark paged, as one 3.8 s old did on 2026-12-07 at
+  01:43Z.
 - `stale.<cache>`: Go would pass for `cache.<cache>`.
 - `python_unavailable` (decision 1's 503: Python's own insert outcome) and
   `python_error.<status>` (any other 5xx): not refusals on the facts.

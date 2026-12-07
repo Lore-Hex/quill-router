@@ -163,8 +163,7 @@ type Read struct {
 	// Cold or Unneeded, CreditRows is whether the workspace has complete
 	// credit rows (false: store.ErrCreditRowsIncomplete, which a grant
 	// refuses), CreditState what they say, and CreditReadAt when the read,
-	// a strong one, began: every debt mark committed by then is in them,
-	// which the decide shadow holds a refusal to (edge, funding.go).
+	// a strong one, began: every debt mark committed by then is in them.
 	Credit       Status
 	CreditRows   bool
 	CreditState  store.CreditState

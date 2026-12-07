@@ -181,7 +181,7 @@ func TestTheGrantWeighsTheWorkspacesTierAllowance(t *testing.T) {
 		t.Fatalf("readiness at tier 1 with no allowance: %q %v", why, err)
 	}
 	if got, err := none.ReadCreditState(ctx, ws); err != nil ||
-		got != (CreditState{Shards: 1, Tier: 1, Refused: RefusedTierAllowance}) {
+		got != (CreditState{Shards: 1, Tier: 1, Refused: RefusedTierAllowance, Snapshot: got.Snapshot}) {
 		t.Fatalf("the credit state at tier 1 with no allowance: %+v %v", got, err)
 	}
 	if why, err := s.GrantReadiness(ctx, ws); err != nil || why != "" {

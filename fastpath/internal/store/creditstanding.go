@@ -41,8 +41,8 @@ func (s *Store) ReadCreditStanding(ctx context.Context, workspace string) (Credi
 // X-TR-Credit-Refusal-Read), for the decide shadow's confirmation that a hold
 // released between Python's read and its own (edge, fundingRefusal.reread),
 // where rows as of Python's instant are the rows Python's refusal read; or
-// when the edge's cache read the facts Go decided on, for its check that a
-// debt mark came later (edge, fundingRefusal.rereadFacts). A timestamp older
+// CreditState.Snapshot of the facts Go decided on, for its check that a debt
+// mark came later (edge, fundingRefusal.rereadFacts). A timestamp older
 // than the database's version retention fails (FailedPrecondition), as does
 // any read error; the caller then confirms nothing.
 func (s *Store) ReadCreditStandingAt(ctx context.Context, workspace string, at time.Time) (CreditStanding, error) {
