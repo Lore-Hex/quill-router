@@ -339,8 +339,8 @@ takes no cancel and no deadline.
   release then returns it: that is why it is written all the same. A
   refused hold rejects the order only if it is still pending; an order
   canceled in the meantime stays canceled. All of it depends on the worker
-  applying one order's instructions in the order they were written
-  (planned).
+  applying one order's instructions in the order they were written, which
+  `ledger.py` does.
 
 `lifecycle.OrderState` is this model. It can be built only in a state its
 steps can reach, and the database's CHECK constraints accept exactly the
@@ -491,7 +491,11 @@ give new grants the ids of grants from the lost rounds.
 
 A database restored from a backup keeps its identity, by design: the
 ledger already holds the events of the restored rows, and applying them
-again moves nothing. A copy of a database that already holds the row
+again moves nothing. That makes a restore safe only for what was
+finished before the backup was taken. A restore to an earlier moment
+puts the book behind the ledger, and no identifier repairs that: see
+"Restoring the exchange database to an earlier moment" under Open
+problems. A copy of a database that already holds the row
 keeps it too, which is right only while the copy carries on the same
 book: a new book is always a new database with the schema applied to
 it, never a copy that was emptied. A database created empty gets a new
@@ -833,6 +837,44 @@ gateway repository's design.
 Review turned these up. Each belongs to the step that builds the part it
 concerns.
 
+- **Restoring the exchange database to an earlier moment.** A failover
+  to the standby of the regional pair is not a restore: it loses nothing
+  that was committed. A deliberate restore to an earlier moment is an
+  operator action outside what the code guarantees. The ledger then
+  holds events the book no longer knows, and it answers each event id
+  once, so after a restore an event id repeats safely only for an
+  instruction that was already applied when the backup was taken. A
+  restored book that simply carried on would go wrong without a trace,
+  because every ledger call is answered and every row is marked applied:
+  - The release of an order that was not final at the restored moment
+    has the event id of the release the lost history may already have
+    applied. The ledger keeps the first: a second release moves nothing,
+    whatever its amount. If the restored order ends up charged less than
+    in the lost history, the buyer gets back less than the restored book
+    says. If it is charged again, its providers are paid for work no
+    hold covers, and the platform bears that, for one order at most its
+    hold.
+  - The charge of a grant that existed at the restored moment and was
+    settled in the lost history has that settlement's event id, so a
+    second settlement pays its provider nothing, whatever it reports. A
+    grant made after the restore has an id of its own and is paid.
+  - An order placed in the lost interval has no row any more, so its
+    hold stays debited until someone returns it by hand.
+
+  In every case a buyer is debited one hold for an order and no more.
+  The operating rule: the market is switched off before any restore, and
+  a restored book is not switched on until every order that was not
+  final and every grant that was not settled at the restored moment has
+  been reconciled with the ledger by hand. A test pins the first case.
+  What is missing is a fence that detects a restore: the worker keeps
+  its highest applied outbox id for each book identity in the credit
+  store, and a tick that finds the book behind that mark applies
+  nothing, halts every grade and fails without a heartbeat. The fence is
+  an increment of its own, required before the market is opened beyond
+  the allow-listed test workspaces, not before the first production
+  test. It needs three decisions: how long the mark lives, how an
+  operator lifts the fence after reconciling, and whether claims and
+  settlements stop too.
 - **What the ledger still lacks.** Holds, releases and a provider's
   proceeds all move through account balances (Money), which needed
   nothing new. Still missing: paying a balance out, which is planned
@@ -851,9 +893,11 @@ concerns.
   refuses for lack of funds is marked applied and refused, and the order
   is rejected in the same step if it is still pending; an order canceled
   in the meantime stays canceled. A failure that is not final, such as a
-  timeout, leaves the row unmarked; the count of attempts and the time of
-  the next one are kept beside the row, because the row itself changes
-  once. A cancel can arrive while the hold of a `pending_new` order is
+  timeout, leaves the row unmarked, and the next pass tries it again:
+  every pass starts from the first unapplied row. Nothing is stored
+  about attempts; a row that keeps failing is counted and logged on
+  every pass. Keeping a count of attempts and the time of the next one
+  beside the row is future work. A cancel can arrive while the hold of a `pending_new` order is
   still on its way. The release written for every final order covers that,
   provided the worker applies one order's rows in the order they were
   written. The alternative is to take the hold in the request that places
