@@ -28,6 +28,7 @@ VERTEX_SAFETY_URL = (
 )
 BEDROCK_RETENTION_URL = "https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html"
 AZURE_DATA_URL = "https://learn.microsoft.com/en-us/azure/foundry/responsible-ai/openai/data-privacy"
+COHERE_DATA_URL = "https://cohere.com/security"
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,19 @@ _OPENAI_REVIEWED_IDS = frozenset({
     "text-embedding-3-small", "text-embedding-3-large", "text-embedding-ada-002",
 })
 
+COHERE_ZDR = RetentionPolicy(
+    "zero_retention", "ZDR - TR-funded",
+    "TrustedRouter's managed Cohere organization is covered by its ZDR agreement. "
+    "This review covers the listed retrieval routes, not customer-supplied keys.",
+    COHERE_DATA_URL, reviewed_on="2026-12-07",
+)
+_COHERE_REVIEWED_ROUTES = {
+    "embed-v4.0": "embed-v4.0", "embed-english-v3.0": "embed-english-v3.0",
+    "embed-multilingual-v3.0": "embed-multilingual-v3.0",
+    "embed-5-fast": "embed-v5.0-fast", "embed-5-pro": "embed-v5.0-pro",
+    "rerank-5-fast": "rerank-v5.0-fast", "rerank-5-pro": "rerank-v5.0-pro",
+}
+
 # Microsoft lists these as Models sold by Azure, governed by the same resource
 # content-logging control. Speech/partner services use different contracts.
 _AZURE_REVIEWED_ROUTES = {
@@ -159,6 +173,8 @@ _AZURE_REVIEWED_ROUTES = {
 # Exact canonical/upstream pairs prevent a catalog alias from changing the
 # deployed model while retaining its predecessor's privacy approval.
 REVIEWED_ROUTES: dict[tuple[str, str, str], RetentionPolicy] = {
+    **{("cohere", f"cohere/{name}", upstream): COHERE_ZDR
+       for name, upstream in _COHERE_REVIEWED_ROUTES.items()},
     **{("azure", model, upstream): AZURE_FOUNDRY_ZDR
        for model, upstream in _AZURE_REVIEWED_ROUTES.items()},
     **{("amazon-bedrock", model, profile): BEDROCK_RUNTIME_ZDR
@@ -188,10 +204,11 @@ _VERTEX_DURABLE_MODELS = frozenset({
 def managed_retention_policy(
     provider: str, model_id: str, upstream_id: str | None, usage_type: str,
 ) -> RetentionPolicy | None:
-    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure"}:
+    if provider not in {"openai", "google-vertex", "amazon-bedrock", "azure", "cohere"}:
         return None
     source = {"openai": OPENAI_DATA_URL, "google-vertex": VERTEX_DATA_URL,
-              "amazon-bedrock": BEDROCK_RETENTION_URL, "azure": AZURE_DATA_URL}[provider]
+              "amazon-bedrock": BEDROCK_RETENTION_URL, "azure": AZURE_DATA_URL,
+              "cohere": COHERE_DATA_URL}[provider]
     if usage_type != "Credits":
         return RetentionPolicy(
             "unverified", "Customer account retention - unverified",
@@ -219,6 +236,8 @@ def managed_retention_policy(
 
 
 def provider_retention_notice(provider: str) -> str | None:
+    if provider == "cohere":
+        return COHERE_ZDR.detail
     if provider == "azure":
         return (
             "Modified abuse monitoring is approved and ContentLogging=false was "

@@ -2485,12 +2485,13 @@ PROVIDERS: dict[str, Provider] = {
         supports_embeddings=True,
         supports_rerank=True,
         supports_prepaid=True,
-        stores_content=False,
-        provider_zero_data_retention=True,
+        stores_content=True,
+        provider_zero_data_retention=False,
+        prepaid_zero_data_retention=True,
         provider_policy=(
-            "Marked ZDR — Cohere does not retain prompt/response content for "
-            "TrustedRouter's configured account and does not train on customer "
-            "API data. (Not a confidential-compute/TEE provider.)"
+            "Cohere's ZDR agreement covers reviewed routes on TrustedRouter's "
+            "managed account. Customer-supplied keys do not inherit this agreement. "
+            "This is not confidential compute or end-to-end encryption."
         ),
         provider_policy_url="https://cohere.com/security",
         # Cohere Inc., 171 John Street, Suite 200, Toronto, ON Canada M5T 1X3,
