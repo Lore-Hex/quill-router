@@ -10,7 +10,6 @@ is labelled; the store method's docstring states the whole field contract.
 
 from __future__ import annotations
 
-import dataclasses
 import datetime as dt
 import math
 import re
@@ -50,21 +49,6 @@ _NUL = chr(0)
 _CREATED_AT_FORM = re.compile(
     r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]{3})?Z"
 )
-#: Token counts: required whole numbers.
-_COUNT_FIELDS = ("tokens_prompt", "tokens_completion", "cached_input_tokens", "reasoning_tokens")
-#: Whole numbers that may be unknown (``None``), each with its largest
-#: accepted value: 2**63 - 1 for a duration (what every store and reader
-#: takes; its analytics column alone would hold more) and the range of its
-#: analytics column for a client-telemetry number.
-_OPTIONAL_COUNT_LIMITS = {
-    "elapsed_milliseconds": _INT64_MAX,
-    "first_token_milliseconds": _INT64_MAX,
-    "ttfb_milliseconds": _INT64_MAX,
-    "client_timeout_ms": _UINT32_MAX,
-    "client_attempt": _UINT8_MAX,
-    "client_prev_elapsed_ms": _UINT32_MAX,
-    "client_since_first_ms": _UINT32_MAX,
-}
 
 
 def pool_provider_name(revealed_name: str | None = None) -> str:
@@ -82,6 +66,36 @@ def pool_provider_name(revealed_name: str | None = None) -> str:
 def _is_count(value: object, limit: int = _INT64_MAX) -> bool:
     """A whole number from 0 to ``limit``; ``True`` and ``False`` are not counts."""
     return type(value) is int and 0 <= value <= limit
+
+
+def _is_known_count(value: object, limit: int) -> bool:
+    """``None``, which says the number is not known, or a count up to ``limit``."""
+    return value is None or _is_count(value, limit)
+
+
+def _counts_fit(generation: Generation) -> bool:
+    """Whether every count of the record is in range.
+
+    A token count is a required whole number. A duration or a
+    client-telemetry number may be unknown; the largest accepted value is
+    2**63 - 1 for a duration (what every store and reader takes; its
+    analytics column alone would hold more) and the range of its analytics
+    column for a client-telemetry number. The fields are read by name:
+    this module reads no attribute through a computed name.
+    """
+    return (
+        _is_count(generation.tokens_prompt)
+        and _is_count(generation.tokens_completion)
+        and _is_count(generation.cached_input_tokens)
+        and _is_count(generation.reasoning_tokens)
+        and _is_known_count(generation.elapsed_milliseconds, _INT64_MAX)
+        and _is_known_count(generation.first_token_milliseconds, _INT64_MAX)
+        and _is_known_count(generation.ttfb_milliseconds, _INT64_MAX)
+        and _is_known_count(generation.client_timeout_ms, _UINT32_MAX)
+        and _is_known_count(generation.client_attempt, _UINT8_MAX)
+        and _is_known_count(generation.client_prev_elapsed_ms, _UINT32_MAX)
+        and _is_known_count(generation.client_since_first_ms, _UINT32_MAX)
+    )
 
 
 def _is_speed(value: object) -> bool:
@@ -128,8 +142,7 @@ def _texts(generation: Generation) -> Iterator[str]:
     Called once those two are known to be a list of text and a mapping of
     text to text, and ``tool_calls`` to be ``None``: nothing else nests.
     """
-    for field in dataclasses.fields(generation):
-        value = getattr(generation, field.name)
+    for value in vars(generation).values():
         if isinstance(value, str):
             yield value
     yield from generation.app_categories
@@ -255,11 +268,7 @@ def validate_prepaid_generation(generation: Generation) -> None:
         raise ValueError("prepaid_generation_cost_out_of_range")
     speed = generation.speed_tokens_per_second
     if not (
-        all(_is_count(getattr(generation, name)) for name in _COUNT_FIELDS)
-        and all(
-            getattr(generation, name) is None or _is_count(getattr(generation, name), limit)
-            for name, limit in _OPTIONAL_COUNT_LIMITS.items()
-        )
+        _counts_fit(generation)
         and _is_speed(speed)
         and _derived_time_fits(generation.tokens_completion, speed)
     ):
