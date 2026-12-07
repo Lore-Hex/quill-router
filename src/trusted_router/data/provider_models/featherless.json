@@ -4325,7 +4325,7 @@
         "tools"
       ],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -4417,7 +4417,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4463,7 +4463,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 40000,
       "output_token_price_per_m": 80000
     },
@@ -4509,7 +4509,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 50000,
       "output_token_price_per_m": 100000
     },
@@ -5052,7 +5052,8 @@
       "routable": false,
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 200000,
-      "output_token_price_per_m": 320000
+      "output_token_price_per_m": 320000,
+      "missing_since": "2026-12-07"
     },
     {
       "display_name": "nvidia/Llama-3.1-Nemotron-8B-UltraLong-2M-Instruct",
@@ -5203,11 +5204,60 @@
       "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 431200,
       "output_token_price_per_m": 1120000
+    },
+    {
+      "display_name": "NousResearch/Hermes-4-14B",
+      "title": "NousResearch/Hermes-4-14B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "nousresearch/hermes-4-14b",
+      "upstream_id": "NousResearch/Hermes-4-14B",
+      "context_length": 32768,
+      "supported_features": [
+        "tools"
+      ],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 480000,
+      "output_token_price_per_m": 960000
+    },
+    {
+      "display_name": "swiss-ai/Apertus-8B-Instruct-2509",
+      "title": "swiss-ai/Apertus-8B-Instruct-2509",
+      "model_type": "chat",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "swiss-ai/apertus-8b-instruct-2509",
+      "upstream_id": "swiss-ai/Apertus-8B-Instruct-2509",
+      "context_length": 32768,
+      "max_output_tokens": 32768,
+      "supported_features": [],
+      "routable": false,
+      "routable_reason": "awaiting-canary",
+      "input_token_price_per_m": 107800,
+      "output_token_price_per_m": 280000
     }
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-06T22:51:55Z",
+  "generated_at": "2026-12-07T00:38:34Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 212
+  "model_count": 214
 }
