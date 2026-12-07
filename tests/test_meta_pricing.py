@@ -157,3 +157,13 @@ def test_wonder_and_ember_use_their_own_standard_rates() -> None:
     for changed in (html.replace("muse-ember-1.0", "muse-ember-1.0-contributor"), html.replace("Over 200K", "Over 500K"), html.replace("$0.012", "Not available")):
         with pytest.raises(RuntimeError):
             meta._parse_prices(changed)
+
+
+def test_committed_ember_prepaid_tier_changes_after_200k() -> None:
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.pricing import select_price_tier
+
+    endpoint, = (e for e in MODEL_ENDPOINTS.values() if e.provider == "meta" and e.model_id == "meta/muse-ember" and not e.is_byok)
+    short, long = (select_price_tier(endpoint.price_tiers, n) for n in (200_000, 200_001))
+    assert (short.prompt_price_microdollars_per_million_tokens, short.completion_price_microdollars_per_million_tokens) == (105_500, 527_500)
+    assert (long.prompt_price_microdollars_per_million_tokens, long.completion_price_microdollars_per_million_tokens) == (316_500, 1_582_500)
