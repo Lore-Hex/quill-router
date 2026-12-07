@@ -93,3 +93,17 @@ def test_docs_and_llms_keep_claude_code_separate_from_openai_setup(client: TestC
             if "Claude Code" in sentence:
                 assert "OpenAI SDK" not in sentence
                 assert "OPENAI_BASE_URL" not in sentence
+
+
+def test_llms_files_lead_with_one_canonical_first_call(client: TestClient) -> None:
+    for path in ("/llms.txt", "/docs/llms.txt", "/docs/llms-full.txt"):
+        response = client.get(path)
+        assert response.status_code == 200
+        text = response.text
+        assert "## Make one call" in text
+        section = text.split("## Make one call", 1)[1].split("\n## ", 1)[0]
+        assert "Base URL: https://api.trustedrouter.com/v1" in section
+        assert "TRUSTEDROUTER_API_KEY" in section
+        assert "curl https://api.trustedrouter.com/v1/chat/completions" in section
+        assert '"model":"trustedrouter/auto"' in section
+        assert "https://openrouter.ai/api/v1" in section
