@@ -3062,6 +3062,8 @@ def _rotation_max_tokens(provider: str, model: str) -> int:
             "mercury",
             "fugu",
             "muse-spark",
+            "muse-wonder",
+            "muse-ember",
             "mistral-large-4",
         )
     ):
@@ -3113,7 +3115,7 @@ def _rotation_sampling_parameters(provider: str, model: str) -> dict[str, int | 
     parameters: dict[str, int | str] = {
         "temperature": 0, **({"top_p": 1} if provider.lower() == "mistral" else {})
     }
-    if provider.lower() == "meta" and "muse-spark" in model.lower():
+    if provider.lower() == "meta" and any(family in model.lower() for family in ("muse-spark", "muse-wonder", "muse-ember")):
         # Muse's private reasoning consumes the same bounded output budget.
         # Keep health/throughput probes focused on visible token flow; never
         # override customer requests or assume other hosts accept this level.

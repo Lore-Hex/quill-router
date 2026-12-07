@@ -391,7 +391,33 @@ locals {
   # Off switch: pin c53e80e2b again, one node at a time. It reads every
   # policy member the control plane publishes today, so no switch moves
   # first; going further back follows c53e80e2b's notes above.
-  fastpath_release        = "94b6c4c62eb4c2d56c679433c8929ae884806e60"
+  # ffb606338: main after #3263. Its fastpath/ changes since 94b6c4c62:
+  #   - #3263: when Python refuses for credit a request Go would have
+  #     admitted, and the shadow's credit read finds the workspace's debt
+  #     mark, the shadow reads the same rows again as of the moment Go's own
+  #     facts were read (they may be 15 s old). Refusals of one workspace
+  #     that wait together may share that read, at the moment of any facts
+  #     read in the 15 s before each was decided. No mark then is counted
+  #     (funding_lag.402.insufficient_credits) and does not page; 94b6c4c62
+  #     pages on it (edge_would_admit_python_refused). A mark then, facts
+  #     older than that, or a second read that fails or is not made in time
+  #     pages as before, and the line says why (lag=). So a mark that stood
+  #     for the 15 s before a decision always pages. To know the moment, the
+  #     facts' own read (store.ReadCreditState) also keeps its Spanner
+  #     timestamp; it reads nothing more and nothing is decided on it. The
+  #     shadow answers nothing. Live once a node runs it.
+  #   - #3261: the shadow's queue of those refusals goes by one clock
+  #     reading a turn and drops what it has popped; tests that do not race
+  #     the clock.
+  #   - test vectors (the price refreshes).
+  # No policy member, flag, startup attribute or wire format changes, so
+  # the switches stay as they are (soft caps shadow, strict keys and key
+  # windows enforce, hosted decide on), and the nodes may run either
+  # release while one is replaced.
+  # Off switch: pin 94b6c4c62 again, one node at a time. It reads every
+  # policy member the control plane publishes today, so no switch moves
+  # first; going further back follows 94b6c4c62's notes above.
+  fastpath_release        = "ffb606338767788f81826e5d4922da951b4aaca5"
   fastpath_release_bucket = "tr-fastpath-releases-${local.gcp_project_id}"
   fastpath_database       = "projects/${local.gcp_project_id}/instances/trusted-router-nam6/databases/trusted-router"
   fastpath_pubsub_agent   = "serviceAccount:service-${local.gcp_project_number}@gcp-sa-pubsub.iam.gserviceaccount.com"
@@ -409,6 +435,10 @@ locals {
   # a rollback may return to its release. b1d3dbcf9 is #2666's pin, listed
   # so that change and this one land in either order.
   fastpath_release_digests = {
+    "ffb606338767788f81826e5d4922da951b4aaca5" = {
+      fastpath   = "5d2d12b144b697058fbc0237d502dc8da2dd33259d9853934574eebc92aeac6d"
+      sha256sums = "db1e49cf39fa0dd24866ef8f36407ae03b8aaf6126be9098b26c2c6cd8d18e0a"
+    }
     "94b6c4c62eb4c2d56c679433c8929ae884806e60" = {
       fastpath   = "c1fd8e46a443c83a83e13753b6389ea54f9d4cac03bb2091ecd8772e32691886"
       sha256sums = "ccdc546912765463ef732ad0aecd2d200271995d0f785b5237e4ad39f820dea1"
