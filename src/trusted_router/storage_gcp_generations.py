@@ -106,6 +106,12 @@ class SpannerGenerations:
         self.index_after_commit(generation)
 
     def record_prepaid(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` on Spanner.
+
+        One read-write transaction: read by primary key, insert, queue the
+        Activity row. It touches no balance, no reservation and no key
+        counter, which is why it shares nothing with ``add``.
+        """
         validate_prepaid_generation(generation)
         if self._param_types is None:
             raise RuntimeError("Spanner param types are not configured")
@@ -152,6 +158,12 @@ class SpannerGenerations:
         try:
             return bool(run_in_transaction_with_retry(self._io.database, txn))
         except Exception as exc:
+            # Another first call can commit between this transaction's read
+            # and its insert; the insert then answers ALREADY_EXISTS and the
+            # transaction is rolled back before the error reaches here. The
+            # record exists, so the answer is False. The two legacy entities
+            # are only ever written together and never deleted, so that holds
+            # whichever of them raised.
             if is_duplicate_key_error(exc):
                 return False
             raise

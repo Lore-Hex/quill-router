@@ -72,6 +72,11 @@ class InMemoryGenerations:
         )
 
     def record_prepaid(self, generation: Generation) -> bool:
+        """``Store.record_prepaid_generation`` in memory.
+
+        Keeps its own copy, once. Unlike ``add`` it charges no key and
+        records no benchmark sample.
+        """
         validate_prepaid_generation(generation)
         stored = copy.deepcopy(generation)
         with self._lock:
