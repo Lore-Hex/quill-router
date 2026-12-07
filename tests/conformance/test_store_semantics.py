@@ -26,6 +26,7 @@ Known limits of this suite — read before trusting it
 from __future__ import annotations
 
 import copy
+import dataclasses
 import datetime as dt
 import json
 import threading
@@ -2993,14 +2994,21 @@ def test_record_prepaid_generation_is_exactly_once_and_immutable(
     assert loaded.created_at == first_created_at
 
     # A second distinct generation id is recorded independently; a key hash
-    # may be empty.
-    second = _prepaid_generation(second_id, workspace_id, "", cost=0)
+    # may be empty. The method does not require the Pool label either: a
+    # named provider is stored as given.
+    second = _prepaid_generation(
+        second_id, workspace_id, "", cost=0, provider="anthropic", provider_name="Anthropic",
+    )
+    second_as_given = dataclasses.replace(second)
     assert store.record_prepaid_generation(second) is True
     loaded_second = store.get_generation(second_id)
     assert loaded_second is not None
+    assert loaded_second == second_as_given
     assert loaded_second.id == second_id
     assert loaded_second.key_hash == ""
     assert loaded_second.total_cost_microdollars == 0
+    assert loaded_second.provider == "anthropic"
+    assert loaded_second.provider_name == "Anthropic"
 
 
 def test_record_prepaid_generation_moves_no_money_and_touches_no_key_counters(
@@ -3114,8 +3122,9 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
         )
     assert store.get_generation(refused_id) is None
 
-    # A character an id may not hold, in either id, then text no store can
-    # hold, precede the numbers.
+    # A character an id may not hold, in either id, then a nested value
+    # that is not plain text, then text no store can hold, precede the
+    # numbers.
     accented = "caf" + chr(0xE9)
     for refused_ids in (
         (f"{refused_id}#x", workspace_id),
@@ -3132,6 +3141,23 @@ def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
                     *refused_ids, key_hash, cost=-1, created_at="not-a-timestamp",
                 )
             )
+    for nested_field, nested_value in (
+        ("tool_calls", []),
+        ("tool_calls", [{"function": {"name": "f", "arguments": "{}"}}]),
+        ("app_categories", ("coding",)),
+        ("app_categories", ["coding", 1]),
+        ("tags", {"team": 1}),
+        ("tags", [("team", "a")]),
+    ):
+        nested = _prepaid_generation(
+            refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
+        )
+        setattr(nested, nested_field, nested_value)
+        nested.app = "a" + chr(0) + "b"
+        with pytest.raises(
+            ValueError, match="^prepaid_generation_nested_values_not_allowed$"
+        ):
+            store.record_prepaid_generation(nested)
     for unstorable_text in ("a" + chr(0) + "b", "a" + chr(0xD800) + "b"):
         unstorable = _prepaid_generation(
             refused_id, workspace_id, key_hash, cost=-1, created_at="not-a-timestamp",
