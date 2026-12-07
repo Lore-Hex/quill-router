@@ -48,7 +48,10 @@ from trusted_router.custom_model_markup_billing import (
 )
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GATEWAY_BOOT_KIND, GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    require_remembered_refusal_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_DIRECT,
     BACKEND_POSTGRES,
@@ -5694,18 +5697,27 @@ class PostgresStore(OperationalAnalyticsReads):
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if remember_refusal:
+            require_remembered_refusal_id(event_id, kind)
 
         def debit(conn: Any) -> str:
+            created_at = iso_now()
             won = self._insert_entity_once_tx(
                 conn,
                 "stripe_event",
                 event_id,
-                {"created_at": iso_now(), "workspace_id": workspace_id},
+                {"created_at": created_at, "workspace_id": workspace_id},
             )
             if not won:
-                return "duplicate"
+                # The id is taken. A remembered refusal answers "refused" for
+                # ever; any other marker belongs to a completed operation.
+                existing = self._read_entity_tx(conn, "stripe_event", event_id, dict)
+                if existing is None:  # pragma: no cover - database invariant
+                    raise StoreConflict("guarded debit lost the marker it conflicted with")
+                return "refused" if existing.get("outcome") == "refused" else "duplicate"
             cursor = conn.execute(
                 "UPDATE tr_credit_balance "
                 "SET total_credits = total_credits - %s, "
@@ -5715,6 +5727,20 @@ class PostgresStore(OperationalAnalyticsReads):
                 (amount, workspace_id, amount),
             )
             if cursor.rowcount != 1:
+                if remember_refusal:
+                    # Keep the marker this transaction just won and say what it
+                    # stands for, in the same transaction as the balance check.
+                    self._write_entity_tx(
+                        conn,
+                        "stripe_event",
+                        event_id,
+                        {
+                            "created_at": created_at,
+                            "workspace_id": workspace_id,
+                            "outcome": "refused",
+                        },
+                    )
+                    return "refused"
                 self._delete_entity_tx(conn, "stripe_event", event_id)
                 return "insufficient"
             self._insert_credit_movement_tx(

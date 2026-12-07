@@ -27,7 +27,11 @@ from trusted_router.custom_model_markup_billing import (
 from trusted_router.design_billing import MODEL as DESIGN_MODEL
 from trusted_router.design_jobs import DesignJobs
 from trusted_router.gateway_boot import GatewayBoot
-from trusted_router.money import DEFAULT_SIGNUP_CREDIT_MICRODOLLARS, check_auto_refill_settings
+from trusted_router.money import (
+    DEFAULT_SIGNUP_CREDIT_MICRODOLLARS,
+    check_auto_refill_settings,
+    require_remembered_refusal_id,
+)
 from trusted_router.operational_analytics_freshness import (
     BACKEND_MEMORY,
     REASON_NOT_CONFIGURED,
@@ -203,6 +207,7 @@ class InMemoryStore:
         self.refill_claims: dict[str, RefillClaim] = {}
         self.refill_trigger_keys: set[str] = set()
         self.stripe_events: set[str] = set()
+        self.refused_debit_events: set[str] = set()
         self.trust_events: dict[tuple[str, str], TrustEvent] = {}
         self.trust_inbox: dict[tuple[str, str], TrustInboxRow] = {}
         self.trust_inbox_resolutions: dict[str, dict[str, Any]] = {}
@@ -296,6 +301,7 @@ class InMemoryStore:
             self.credits.clear()
             self.credit_money.clear()
             self.stripe_events.clear()
+            self.refused_debit_events.clear()
             self.trust_events.clear()
             self.trust_inbox.clear()
             self.owner_workspaces.clear()
@@ -2560,11 +2566,14 @@ class InMemoryStore:
         kind: str,
         custom_model_id: str | None = None,
         authorization_id: str | None = None,
+        remember_refusal: bool = False,
     ) -> str:
         amount = self._positive_money_amount(amount_microdollars)
+        if remember_refusal:
+            require_remembered_refusal_id(event_id, kind)
         with self._lock:
             if event_id in self.stripe_events:
-                return "duplicate"
+                return "refused" if event_id in self.refused_debit_events else "duplicate"
             money = self.credit_money.get(workspace_id)
             available = (
                 -1
@@ -2574,6 +2583,10 @@ class InMemoryStore:
                 - money.reserved_microdollars
             )
             if money is None or available < amount:
+                if remember_refusal:
+                    self.stripe_events.add(event_id)
+                    self.refused_debit_events.add(event_id)
+                    return "refused"
                 return "insufficient"
             money.total_credits_microdollars -= amount
             self.stripe_events.add(event_id)

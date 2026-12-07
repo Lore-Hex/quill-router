@@ -873,7 +873,74 @@ class Store(Protocol):
         kind: str,
         custom_model_id: str | None = ...,
         authorization_id: str | None = ...,
-    ) -> str: ...
+        remember_refusal: bool = ...,
+    ) -> str:
+        """Conditionally debit a workspace once per ``event_id``.
+
+        Returns one of four strings:
+
+        - ``"accepted"``: debited now, with one credit movement recorded.
+        - ``"duplicate"``: ``event_id`` was already used by an accepted debit
+          or by another operation in the shared once-only namespace; nothing
+          moves. Do not read ``"duplicate"`` as "my debit happened" unless the
+          caller owns the id's namespace.
+        - ``"insufficient"``: nothing moved and nothing was recorded, so the
+          same ``event_id`` may be retried later. Returned on a short balance
+          when ``remember_refusal=False``, and in one case when
+          ``remember_refusal=True``: when the backend could not read the
+          workspace's whole balance (ask again later).
+        - ``"refused"``: with ``remember_refusal=True``, the workspace's whole
+          available balance (credits minus usage minus reserved; no credit
+          account counts as short) was short and the refusal was recorded under
+          ``event_id`` in the same transaction as that balance read, with no
+          money moved and no credit movement written; or ``event_id`` was
+          previously remembered as refused.
+
+        Once refused, every later valid call with that ``event_id`` returns
+        ``"refused"`` and moves nothing regardless of balance,
+        ``remember_refusal``, amount, workspace, or kind. Once accepted, every
+        later valid call returns ``"duplicate"`` with either flag value.
+        Concurrent calls for one ``event_id`` resolve to one first outcome
+        (never an acceptance after a remembered refusal, never two debits). A
+        remembered refusal consumes ``event_id`` across the shared once-only
+        namespace (``credit_workspace_once``, ``credit_workspace_typed_direct``,
+        ``credit_user_earnings``, ``transfer_earnings_to_workspace``,
+        ``add_lifetime_topup``): each answers as for an already-used id and
+        moves nothing.
+
+        All callers should use a caller-owned prefix disjoint from payment
+        evidence ids (payment reconciliation treats any marker under a payment
+        evidence id as credited). With ``remember_refusal=True`` the store
+        checks it: ``kind`` must be one of ``money.REMEMBERED_REFUSAL_KINDS``
+        (kinds whose id family no payment, grant or transfer uses) and
+        ``event_id`` must be ``kind + ":"`` followed by at least one
+        character. Without the flag there is no rule on either.
+
+        On a backend that can spread one balance over several shard rows
+        (Spanner), debits target shard zero. An account with one shard row is
+        decided in one transaction. With several, if shard zero is short, a
+        separate transaction moves idle headroom to shard zero and the debit
+        is tried once more. With ``remember_refusal=True`` and an existing
+        credit account, the transaction that would otherwise answer for a
+        short shard zero (the only one on one shard row, the last one on
+        several) first reads every shard row the account is configured with:
+        if the whole balance covers the amount it moves the shortfall to shard
+        zero and debits in the same transaction (``"accepted"``); if the whole
+        balance is short it records the refusal (``"refused"``); if a
+        configured row is missing it records nothing and returns
+        ``"insufficient"``. With no credit account it records the refusal
+        without that read.
+
+        Validation runs before ``event_id`` is looked at on every backend,
+        including for already-accepted and already-refused ids: a zero or
+        negative amount raises ``ValueError("amount_must_be_positive")`` first,
+        then with ``remember_refusal=True`` a kind outside that set raises
+        ``ValueError("kind_cannot_remember_refusal")`` and, for a kind in it,
+        a non-matching prefix raises
+        ``ValueError("event_id_must_start_with_kind")``.
+        """
+        ...
+
     def credit_user_earnings(
         self,
         user_id: str,
