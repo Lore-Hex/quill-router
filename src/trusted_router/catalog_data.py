@@ -1948,14 +1948,13 @@ PROVIDERS: dict[str, Provider] = {
     ),
     "perceptron": Provider(
         slug="perceptron",
-        name="Perceptron",
+        name="Perceptron Cloud (perceptron.cloud)",
         supports_prepaid=False,
         supports_byok=False,
         provider_policy=(
-            "No contractual zero-retention, confidential-compute, or E2EE claim "
-            "is tracked for TrustedRouter's Perceptron account. Its public catalog "
-            "is priced, but the configured inference credential did not authenticate "
-            "during the live canary, so routes remain dark."
+            "This is the perceptron.cloud catalog, not the Perceptron Inc platform "
+            "that serves Mk1.5. No prepaid or BYOK route is enabled here. "
+            "No contractual zero retention, confidential compute or E2EE is verified."
         ),
         provider_policy_url="https://perceptron.cloud/docs/inference",
     ),
