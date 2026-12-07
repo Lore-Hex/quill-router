@@ -300,10 +300,11 @@ def test_spanner_prepaid_generation_records_once_with_pool_outbox_and_no_billing
     first_tx_statements = [sql for _, sql in calls]
     assert len({id(tx) for tx, _ in calls}) == 1
     assert database.transaction_tags[-1] == "auto:SpannerGenerations.record_prepaid.txn"
-    assert len(first_tx_statements) == 3
+    assert len(first_tx_statements) == 4
     assert first_tx_statements[0].startswith("select payload from tr_generation ")
-    assert first_tx_statements[1].startswith("insert into tr_generation ")
-    assert first_tx_statements[2].startswith("insert into tr_operational_analytics_outbox ")
+    assert first_tx_statements[1].startswith("select body from tr_entities ")
+    assert first_tx_statements[2].startswith("insert into tr_generation ")
+    assert first_tx_statements[3].startswith("insert into tr_operational_analytics_outbox ")
     forbidden = (
         "tr_credit_balance",
         "tr_credit_movement",
@@ -692,3 +693,96 @@ def test_spanner_prepaid_generation_without_outbox_records_and_queues_nothing(
     assert loaded.provider == "pool"
     assert loaded.provider_name == "Pool"
     assert database.operational_analytics_outbox == []
+
+
+def _use_generation_records(store: Any, enabled: bool) -> None:
+    store._generation_records_enabled = enabled
+    store.generation_store._generation_records_enabled = enabled
+
+
+def test_spanner_prepaid_generation_replayed_after_typed_cutover_sees_legacy_entity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=False,
+    )
+    first = _prepaid_pool_generation("gen-spanner-cutover-1")
+    assert store.record_prepaid_generation(first) is True
+    stored_body = database.rows[("generation", first.id)].body
+
+    _use_generation_records(store, True)
+    calls = record_statements(monkeypatch)
+
+    different = _prepaid_pool_generation(first.id, cost=99_000, provider_name="Acme AI")
+    assert store.record_prepaid_generation(different) is False
+
+    replay_statements = [sql for _, sql in calls]
+    assert len({id(tx) for tx, _ in calls}) == 1
+    assert len(replay_statements) == 2
+    assert replay_statements[0].startswith("select payload from tr_generation ")
+    assert replay_statements[1].startswith("select body from tr_entities ")
+    assert not any(sql.startswith("insert ") for sql in replay_statements)
+
+    assert store.get_generation(first.id) == first
+    assert first.id not in database.generation_records
+    assert database.generation_records == {}
+    assert database.rows[("generation", first.id)].body == stored_body
+    assert len(database.operational_analytics_outbox) == 1
+    assert json.loads(str(database.operational_analytics_outbox[0]["payload"])) == (
+        activity_payload(first)
+    )
+
+    # A new id on the same switched store is still recorded as a typed row.
+    second = _prepaid_pool_generation(
+        "gen-spanner-cutover-2", cost=31_000, provider_name="Acme AI"
+    )
+    assert store.record_prepaid_generation(second) is True
+    assert list(database.generation_records) == [second.id]
+    assert ("generation", second.id) not in database.rows
+    assert store.get_generation(second.id) == second
+    assert len(database.operational_analytics_outbox) == 2
+    assert json.loads(str(database.operational_analytics_outbox[1]["payload"])) == (
+        activity_payload(second)
+    )
+
+
+def test_spanner_prepaid_generation_respects_legacy_entity_written_by_add_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=False,
+    )
+    legacy = dataclasses.replace(
+        _prepaid_pool_generation("gen-spanner-legacy-add-1", cost=12_345),
+        provider="anthropic",
+        provider_name="Anthropic",
+    )
+    store.add_generation(legacy)
+
+    assert database.generation_records == {}
+    assert database.typed == {}
+    assert database.reservations == {}
+    stored_body = database.rows[("generation", legacy.id)].body
+    outbox_before = list(database.operational_analytics_outbox)
+    assert len(outbox_before) == 1
+    assert json.loads(str(outbox_before[0]["payload"])) == activity_payload(legacy)
+
+    _use_generation_records(store, True)
+    calls = record_statements(monkeypatch)
+
+    replay = _prepaid_pool_generation(legacy.id, cost=99_000, provider_name="Acme AI")
+    assert store.record_prepaid_generation(replay) is False
+
+    replay_statements = [sql for _, sql in calls]
+    assert len({id(tx) for tx, _ in calls}) == 1
+    assert len(replay_statements) == 2
+    assert replay_statements[0].startswith("select payload from tr_generation ")
+    assert replay_statements[1].startswith("select body from tr_entities ")
+    assert not any(sql.startswith("insert ") for sql in replay_statements)
+
+    assert store.get_generation(legacy.id) == legacy
+    assert database.generation_records == {}
+    assert database.rows[("generation", legacy.id)].body == stored_body
+    assert database.operational_analytics_outbox == outbox_before
