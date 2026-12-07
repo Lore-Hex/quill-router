@@ -9,6 +9,7 @@ deploy-script harness and the real Settings validator.
 
 from __future__ import annotations
 
+import ast
 import base64
 import json
 import os
@@ -2125,6 +2126,48 @@ def test_t18_workflow_wires_pool_preflight_in_admit_cloud_before_mutex() -> None
 # -- T19: runbook Pool section stays aligned with code and deploy scripts ----------
 
 
+def _string_keys(node: ast.Dict) -> dict[str, ast.expr]:
+    return {
+        key.value: value
+        for key, value in zip(node.keys, node.values, strict=True)
+        if isinstance(key, ast.Constant) and isinstance(key.value, str)
+    }
+
+
+def _minute_report_keys() -> tuple[set[str], set[str]]:
+    """Every key of the minute's report, and the keys of its `ledger` part, from the serializer."""
+    tree = ast.parse((TOKEN_AUCTION_DIR / "service.py").read_text(encoding="utf-8"))
+    found = [
+        keys
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict)
+        and "error_count" in (keys := _string_keys(node))
+        and isinstance(keys.get("ledger"), ast.Dict)
+    ]
+    assert len(found) == 1, "the minute report's serializer was not found in service.py"
+    top = found[0]
+    every = set(top)
+    for value in top.values():
+        for inner in ast.walk(value):
+            if isinstance(inner, ast.Dict):
+                every |= set(_string_keys(inner))
+    ledger = top["ledger"]
+    assert isinstance(ledger, ast.Dict)
+    return every, set(_string_keys(ledger))
+
+
+def _schema_line_keys() -> set[str]:
+    """The keys of the JSON the schema job logs, from schema_cli.py."""
+    tree = ast.parse((TOKEN_AUCTION_DIR / "schema_cli.py").read_text(encoding="utf-8"))
+    found = [
+        keys
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Dict) and "schema_created" in (keys := _string_keys(node))
+    ]
+    assert len(found) == 1, "the schema job's JSON line was not found in schema_cli.py"
+    return set(found[0])
+
+
 def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     """Keep the runbook's Pool section honest as the token-auction branch moves.
 
@@ -2171,12 +2214,21 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         }
     )
     assert quoted_names
-    missing_quoted_names = [
-        name for name in quoted_names if f'"{name}"' not in auction_text
+    # A quoted name is a field of a JSON line a job logs, so it is held to
+    # the serializers themselves: a word that merely occurs somewhere in the
+    # source (an enum value, a column) does not make it a field.
+    report_keys, ledger_keys = _minute_report_keys()
+    schema_keys = _schema_line_keys()
+    unknown_quoted_names = [
+        name for name in quoted_names if name not in report_keys | schema_keys
     ]
-    assert missing_quoted_names == [], (
-        f"runbook quoted field names absent from token_auction/: {missing_quoted_names}"
+    assert unknown_quoted_names == [], (
+        f"runbook quoted names that no job's JSON line carries: {unknown_quoted_names}"
     )
+    # The section says these are in the report's `ledger` part.
+    said_to_be_ledger_fields = {"applied", "refused", "failed", "reached_end"}
+    assert said_to_be_ledger_fields <= set(quoted_names), sorted(said_to_be_ledger_fields - set(quoted_names))
+    assert said_to_be_ledger_fields <= ledger_keys, sorted(said_to_be_ledger_fields - ledger_keys)
 
     settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(
@@ -2220,8 +2272,11 @@ def test_t20_pool_ledger_order_error_alert_reads_the_round_job_and_the_line_the_
     assert filters[0] == (
         'resource.type = "cloud_run_job" AND '
         f'resource.labels.job_name = "{round_job.group(1)}" AND '
-        'textPayload:"auction_ledger.order_error"'
+        'textPayload =~ "^ERROR[: ]trusted_router\\.token_auction\\.ledger[: ]auction_ledger\\.order_error "'
     )
+    # The pattern names the module that logs the line.
+    assert (TOKEN_AUCTION_DIR / "ledger.py").is_file()
+    assert 'logger = logging.getLogger(__name__)' in (TOKEN_AUCTION_DIR / "ledger.py").read_text(encoding="utf-8")
     assert re.search(
         r"^alertStrategy:\n  notificationRateLimit:\n    period: 1800s\n  autoClose: 1800s$",
         policy_text,

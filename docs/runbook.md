@@ -2302,6 +2302,20 @@ Pool closes at the service, while the jobs and the schedule stay as they
 are. Export `TR_POOL_DEPLOY`, and with `1` also
 `TR_AUCTION_ALLOWED_WORKSPACES`, in that shell first.
 
+A release prints none of the connection string, the database's address, the
+certificate authority or the list of workspaces, and its refusals blank them
+out of anything gcloud says. gcloud's HTTP logging would undo that: with it
+on, every read of the service or of a job prints the settings that service
+or job carries. A release with Pool switched on therefore turns that logging
+off for the Pool scripts' own calls (`CLOUDSDK_CORE_LOG_HTTP=false`), and
+that is all it covers. So this is a rule: while the service or the jobs
+carry Pool's settings, do not switch gcloud's HTTP logging on (the
+`--log-http` flag, `CLOUDSDK_CORE_LOG_HTTP`, or `core/log_http` in a gcloud
+configuration) in any workflow, step or shell whose output other people can
+read. That includes a release run with the variable back at `0` while the
+serving revision still carries the settings: such a release switches nothing
+off.
+
 ### First run (once)
 
 The database starts empty, and its login may only use what it owns. So the
@@ -2443,6 +2457,14 @@ role is lent only for the minutes between them.
      exists.
 
 ### Going live
+
+Going live needs the order routes, and they are not on this branch: until
+their own change is in the release image nothing takes an order, and
+nothing reads `TR_AUCTION_ALLOWED_WORKSPACES` (the service ignores a
+setting it does not know). Stop after the first run until then: the steps
+below would pass `1` and the list to a service that uses neither. Before
+step 1, check that the image has a setting for the list in
+`src/trusted_router/config.py`.
 
 1. Say who Pool is open to. The list is a repository secret, not a
    variable: this repository's run logs are public and print a step's
@@ -2598,10 +2620,13 @@ nothing, and none of this applies.
   keeps the later instructions of its own order waiting (and of no other
   order), and is tried again by the next run. Trying again moves no money
   twice, because the credit ledger answers each event id once. So a
-  `"failed"` that clears by itself was a passing ledger error
-  (`auction_ledger.failed` with `reason=store_error`, or a hold the ledger
-  had not answered yet). These do not clear by themselves and need a
-  person:
+  `"failed"` that clears by itself was a passing error:
+  `auction_ledger.failed` with `reason=store_error`, a hold the ledger had
+  not answered yet, or an `auction_ledger.order_error` raised by a lost
+  connection to the exchange database. What needs a person is the same
+  instruction failing run after run: the lines carry `order_id`, and
+  `outbox_id` when an instruction was in hand, so compare them across
+  runs. These keep failing until someone acts:
   - `auction_ledger.failed` with `reason=missing_credit_account`: the
     workspace on the line has no credit account, so a provider's earnings
     (`charge`) or a buyer's returned hold (`release`) cannot be paid. A
@@ -2611,17 +2636,19 @@ nothing, and none of this applies.
     until someone looks.
   - `auction_ledger.hold_answer_conflict`: the ledger's answer about a hold
     contradicts the one the exchange already recorded for that order.
-  - `auction_ledger.order_error`: an exception nobody foresaw while one
-    order was being applied; the line names its type and where it was
-    raised. The drain counts the ones raised with no instruction in hand
-    as `order_errors`, which is part of `"failed"`. This line has an alert
-    (below).
+  - `auction_ledger.order_error` for the same order run after run: an
+    exception nobody foresaw while that order was being applied; the line
+    names its type and where it was raised. The drain counts the ones
+    raised with no instruction in hand as `order_errors`, which is part of
+    `"failed"`. One such line is worth a look, and has an alert (below).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
   `"reached_end":true` means only that the drain read to the end of the
   queue, not that everything in it was applied, so read `"failed"` beside
-  it: the same count above zero minute after minute is a stuck instruction.
+  it: a count above zero minute after minute is one instruction that keeps
+  failing or different ones each time, and the lines' `outbox_id` say
+  which.
 
 One alert is written, on the pattern of
 `scripts/deploy/gateway_reliability.sh` (one policy file each under

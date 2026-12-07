@@ -970,6 +970,48 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
             assert not matches(_filter(exclusion), entries[name]), (name, exclusion)
 
 
+def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like_it() -> None:
+    policy = (ROOT / "scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml").read_text()
+    (alert_filter,) = re.findall(r"^\s*filter: '([^']+)'", policy, re.M)
+
+    def job_line(text: str, job: str = "trusted-router-pool-round") -> dict[str, Any]:
+        return {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"job_name": job}},
+            "textPayload": text,
+        }
+
+    ledger = "trusted_router.token_auction.ledger"
+    fires = [
+        # No instruction in hand: what the drain counts as order_errors.
+        f"ERROR:{ledger}:auction_ledger.order_error order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1",
+        # An instruction in hand.
+        f"ERROR:{ledger}:auction_ledger.order_error order_id=o-1 kind=charge outbox_id=7 "
+        "error_type=KeyError where=book.py:get_order:1",
+        # The same line in the service's log format, should the job ever be configured like it.
+        f"ERROR {ledger} auction_ledger.order_error order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1",
+    ]
+    for text in fires:
+        assert matches(alert_filter, job_line(text)), text
+        for exclusion in EXCLUSIONS:
+            assert not matches(_filter(exclusion), job_line(text)), (text, exclusion)
+    # A buyer chooses the order id, so a line can carry the marker as data.
+    marker = "auction_ledger.order_error"
+    silent = [
+        f"INFO:{ledger}:auction_ledger.applied kind=hold outbox_id=1 order_id={marker} workspace_id=w "
+        f"amount_microdollars=1 event_id=auction_hold:0123456789ab:{marker} outcome=accepted ledger_called=True",
+        f"WARNING:{ledger}:auction_ledger.failed kind=hold outbox_id=1 order_id=ERROR:{ledger}:{marker} x "
+        "grant_id=None workspace_id=w amount_microdollars=1 event_id=e error_type=E reason=store_error",
+        f"ERROR:{ledger}:auction_ledger.invariant_failed kind=hold outbox_id=1 order_id={marker} "
+        "grant_id=None amount_microdollars=1 reason=order_missing",
+    ]
+    for text in silent:
+        assert not matches(alert_filter, job_line(text)), text
+    # The same text from the schema job, or from the service, is not this alert's.
+    assert not matches(alert_filter, job_line(fires[0], job="trusted-router-pool-schema"))
+    assert not matches(alert_filter, run_line(fires[0]))
+
+
 def _fastpath_alerts_filter(after: str, kind: str = "") -> str:
     """The filter a join(" AND ", [...]) of quoted strings in infra/fastpath_alerts.tf builds."""
     tf = (ROOT / "infra/fastpath_alerts.tf").read_text()

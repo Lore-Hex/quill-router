@@ -108,12 +108,13 @@ deploy_pool_job \
   "$schema_set_env_vars"
 
 # Round job: overlapping executions are harmless and intentionally not
-# prevented. Cloud Run has no single-concurrency setting for jobs, and each
-# execution waits for the top of the next UTC minute, so two executions
-# ordinarily overlap (one waiting for the boundary while the previous one runs).
-# A grade round locks its grade row without waiting so a second matcher is
-# refused, the lapse sweep skips grants locked by another transaction, and the
-# ledger worker locks per order with idempotent event ids on every ledger entry.
+# prevented. Cloud Run has no single-concurrency setting for jobs; an
+# execution can wait for the next minute, and a slow one can run into the
+# next, so two can be alive at once. The book refuses a second round for a
+# grade (it locks the grade row without waiting, and allows one round per
+# grade per minute), the lapse sweep skips grants locked by another
+# transaction, and the ledger worker needs no lock: the credit ledger answers
+# each event id once, so a second worker's calls are replays that move nothing.
 #
 # Only the round job enables the operational analytics outbox: its heartbeat
 # (job:auction-tick) is recorded through the Store's operational outbox and
