@@ -10,22 +10,19 @@ from __future__ import annotations
 import csv
 import hmac
 import io
-import logging
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, TypeVar
+from datetime import datetime
+from typing import Annotated, Any
 from urllib.parse import quote, urlencode
 
-import psycopg
-import psycopg_pool
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, StreamingResponse
 
 from trusted_router import pool_portal
 from trusted_router.auth import SESSION_COOKIE_NAME
-from trusted_router.catalog_registry import MODELS
+from trusted_router.catalog_registry import MODELS, PROVIDERS
 from trusted_router.config import Settings
 from trusted_router.money import format_money_precise
 from trusted_router.request_limits import enforce_authenticated_rate_limit
@@ -49,20 +46,8 @@ from trusted_router.token_auction.lifecycle import (
     GrantStatus,
     OfferStatus,
 )
-from trusted_router.token_auction.service import AuctionUnavailable
-from trusted_router.token_auction.views import SellerFill, ViewTimeout
+from trusted_router.token_auction.views import SellerFill
 from trusted_router.views import render_template
-
-log = logging.getLogger("trusted_router.provider_pool")
-
-_T = TypeVar("_T")
-
-_UNAVAILABLE_ERRORS = (
-    AuctionUnavailable,
-    ViewTimeout,
-    psycopg.OperationalError,
-    psycopg_pool.PoolTimeout,
-)
 
 _HEADERS = {
     "Cache-Control": "private, no-store",
@@ -176,7 +161,7 @@ def require_provider_pool_context(
     )
     grants = STORE.list_provider_access_for_user(auth_ctx.user.id)
     selected_grant = next((grant for grant in grants if grant.provider == provider), None)
-    if selected_grant is None:
+    if selected_grant is None or provider not in PROVIDERS:
         raise HTTPException(status_code=404, detail="Not Found")
     return ProviderPoolContext(
         user=auth_ctx.user,
@@ -221,18 +206,6 @@ def _require_csrf(context: ProviderPoolContext, csrf_token: str) -> None:
         )
 
 
-def _call_exchange(fn: Callable[[], _T]) -> _T:
-    try:
-        return fn()
-    except _UNAVAILABLE_ERRORS:
-        log.exception("provider_pool.exchange_unavailable")
-        raise HTTPException(
-            status_code=503,
-            detail="Pool is temporarily unavailable",
-            headers={"Retry-After": "30"},
-        ) from None
-
-
 def _offers_url(provider: str, *, saved: str | None = None, error: str | None = None) -> str:
     base = f"/provider/{quote(provider, safe='')}/offers"
     if saved:
@@ -261,7 +234,7 @@ def _refusal_error_key(
     offer_id: str,
 ) -> str:
     try:
-        current = _call_exchange(lambda: exchange.book.get_offer(offer_id))
+        current = pool_portal.call_exchange(lambda: exchange.book.get_offer(offer_id))
     except (RuleError, NotFoundError):
         return "refused"
     if current is None or current.provider != provider:
@@ -282,7 +255,7 @@ def _load_owned_offer(
         return exchange.book.get_offer(offer_id)
 
     try:
-        offer = _call_exchange(_fetch)
+        offer = pool_portal.call_exchange(_fetch)
     except RuleError:
         raise HTTPException(status_code=404, detail="Not Found") from None
     if offer is None or offer.provider != provider:
@@ -303,7 +276,7 @@ def _resolve_statement_workspace(
         return selected
     if not context.workspaces:
         return None
-    offers = _call_exchange(lambda: exchange.views.offers_for_provider(context.provider))
+    offers = pool_portal.call_exchange(lambda: exchange.views.offers_for_provider(context.provider))
     offer_owners = {offer.owner for offer in offers}
     for ws in context.workspaces:
         if ws.id in offer_owners:
@@ -435,7 +408,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             levels = {grade: exchange.index_level(grade) for grade in grades_to_read}
             return loaded_offers, levels
 
-        raw_offers, index_levels = _call_exchange(_load_offers_and_indices)
+        raw_offers, index_levels = pool_portal.call_exchange(_load_offers_and_indices)
 
         grade_rank = {grade: idx for idx, grade in enumerate(configured_grades)}
         ordered_offers = sorted(
@@ -589,7 +562,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
 
         offer_id = f"offer_{uuid.uuid4().hex}"
         try:
-            _call_exchange(
+            pool_portal.call_exchange(
                 lambda: pool_portal.pool_exchange(settings).book.place_offer(
                     offer_id=offer_id,
                     grade=selected.grade,
@@ -622,7 +595,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         csrf_token: str = Form(""),
     ) -> Response:
         _require_csrf(context, csrf_token)
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         offer = _load_owned_offer(exchange, context.provider, offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
             return _offers_redirect(context.provider, error="offer_withdrawn")
@@ -633,7 +606,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         if not pool_portal.workspace_allowed(settings, offer.owner):
             return _offers_redirect(context.provider, error="workspace_not_allowed")
         try:
-            _call_exchange(lambda: exchange.book.resume_offer(offer.offer_id))
+            pool_portal.call_exchange(lambda: exchange.book.resume_offer(offer.offer_id))
         except NotFoundError:
             raise HTTPException(status_code=404, detail="Not Found") from None
         except RuleError:
@@ -655,10 +628,10 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         csrf_token: str = Form(""),
     ) -> Response:
         _require_csrf(context, csrf_token)
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         offer = _load_owned_offer(exchange, context.provider, offer_id)
         try:
-            _call_exchange(lambda: exchange.book.pause_offer(offer.offer_id))
+            pool_portal.call_exchange(lambda: exchange.book.pause_offer(offer.offer_id))
         except NotFoundError:
             raise HTTPException(status_code=404, detail="Not Found") from None
         except RuleError:
@@ -680,10 +653,10 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         csrf_token: str = Form(""),
     ) -> Response:
         _require_csrf(context, csrf_token)
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         offer = _load_owned_offer(exchange, context.provider, offer_id)
         try:
-            _call_exchange(lambda: exchange.book.withdraw_offer(offer.offer_id))
+            pool_portal.call_exchange(lambda: exchange.book.withdraw_offer(offer.offer_id))
         except NotFoundError:
             raise HTTPException(status_code=404, detail="Not Found") from None
         except RuleError:
@@ -708,7 +681,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         limit_price: str = Form(""),
     ) -> Response:
         _require_csrf(context, csrf_token)
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         offer = _load_owned_offer(exchange, context.provider, offer_id)
         try:
             limit_price_val, limit_bps_val = pool_portal.parse_offer_limit(
@@ -719,7 +692,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         except pool_portal.PoolInputError:
             return _offers_redirect(context.provider, error="limit")
         try:
-            _call_exchange(
+            pool_portal.call_exchange(
                 lambda: exchange.book.change_offer_limit(
                     offer.offer_id,
                     limit_price=limit_price_val,
@@ -748,14 +721,14 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         max_concurrency: str = Form(""),
     ) -> Response:
         _require_csrf(context, csrf_token)
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         offer = _load_owned_offer(exchange, context.provider, offer_id)
         try:
             capacity_val = pool_portal.parse_capacity(max_concurrency)
         except pool_portal.PoolInputError:
             return _offers_redirect(context.provider, error="capacity")
         try:
-            _call_exchange(
+            pool_portal.call_exchange(
                 lambda: exchange.book.change_offer_capacity(
                     offer.offer_id,
                     capacity_val,
@@ -788,20 +761,21 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         except pool_portal.PoolInputError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         selected_workspace = _resolve_statement_workspace(context, exchange, account)
 
         if selected_workspace is not None:
             seller_id = selected_workspace.id
-            daily_rows = _call_exchange(
+            daily_rows = pool_portal.call_exchange(
                 lambda: exchange.views.provider_daily(seller_id, context.provider, days=days)
             )
-            fill_rows = _call_exchange(
+            fill_rows = pool_portal.call_exchange(
                 lambda: exchange.views.provider_fills(
                     seller_id,
                     context.provider,
                     limit=_FILLS_PAGE_SIZE,
                     before=cursor,
+                    days=days,
                 )
             )
         else:
@@ -809,9 +783,13 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             fill_rows = ()
 
         totals = {
-            "fills": sum(day.fills for day in daily_rows),
-            "delivered_requests": sum(day.delivered_requests for day in daily_rows),
-            "weighted_tokens": sum(day.weighted_tokens for day in daily_rows),
+            "fills": pool_portal.format_count(sum(day.fills for day in daily_rows)),
+            "delivered_requests": pool_portal.format_count(
+                sum(day.delivered_requests for day in daily_rows)
+            ),
+            "weighted_tokens": pool_portal.format_count(
+                sum(day.weighted_tokens for day in daily_rows)
+            ),
             "gross": format_money_precise(sum(day.charged_microdollars for day in daily_rows)),
             "fee": format_money_precise(sum(day.fee_microdollars for day in daily_rows)),
             "net": format_money_precise(sum(day.earned_microdollars for day in daily_rows)),
@@ -820,9 +798,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         daily_views = [
             {
                 "day": day.day.isoformat(),
-                "fills": day.fills,
-                "delivered_requests": day.delivered_requests,
-                "weighted_tokens": day.weighted_tokens,
+                "fills": pool_portal.format_count(day.fills),
+                "delivered_requests": pool_portal.format_count(day.delivered_requests),
+                "weighted_tokens": pool_portal.format_count(day.weighted_tokens),
                 "gross": format_money_precise(day.charged_microdollars),
                 "fee": format_money_precise(day.fee_microdollars),
                 "net": format_money_precise(day.earned_microdollars),
@@ -840,9 +818,9 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                     "created_at_iso": pool_portal.format_iso_utc(fill.created_at),
                     "grade_label": pool_portal.grade_title(fill.grade),
                     "model": fill.model,
-                    "quantity": fill.quantity,
-                    "delivered_quantity": fill.delivered_quantity,
-                    "weighted_tokens": fill.weighted_tokens,
+                    "quantity": pool_portal.format_count(fill.quantity),
+                    "delivered_quantity": pool_portal.format_count(fill.delivered_quantity),
+                    "weighted_tokens": pool_portal.format_count(fill.weighted_tokens),
                     "price_display": f"{inp} / 1M in · {out} / 1M out",
                     "gross": format_money_precise(fill.charged_microdollars),
                     "fee": format_money_precise(fill.fee_microdollars),
@@ -914,9 +892,8 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         account: str | None = Query(default=None),
         days: int = Query(default=30, ge=1, le=92),
     ) -> StreamingResponse:
-        exchange = _call_exchange(lambda: pool_portal.pool_exchange(settings))
+        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
         selected_workspace = _resolve_statement_workspace(context, exchange, account)
-        cutoff = datetime.now(UTC) - timedelta(days=days)
 
         fills: list[SellerFill] = []
         if selected_workspace is not None:
@@ -926,12 +903,13 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                 limit: int,
                 before: tuple[datetime, str] | None,
             ) -> tuple[SellerFill, ...]:
-                return _call_exchange(
+                return pool_portal.call_exchange(
                     lambda: exchange.views.provider_fills(
                         seller_id,
                         context.provider,
                         limit=limit,
                         before=before,
+                        days=days,
                     )
                 )
 
@@ -939,12 +917,8 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             reached_end = False
             for _ in range(_CSV_MAX_PAGES):
                 page = _fetch_fills(_CSV_PAGE_SIZE, cursor)
-                for fill in page:
-                    if fill.created_at.astimezone(UTC) < cutoff:
-                        reached_end = True
-                        break
-                    fills.append(fill)
-                if reached_end or len(page) < _CSV_PAGE_SIZE:
+                fills.extend(page)
+                if len(page) < _CSV_PAGE_SIZE:
                     reached_end = True
                     break
                 last = page[-1]
@@ -952,7 +926,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
 
             if not reached_end:
                 probe = _fetch_fills(1, cursor)
-                if probe and probe[0].created_at.astimezone(UTC) >= cutoff:
+                if probe:
                     raise HTTPException(
                         status_code=400,
                         detail="Too many fills for one download. Choose a shorter period.",

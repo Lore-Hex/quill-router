@@ -891,6 +891,9 @@ def test_cursor_pagination_round_trip_and_malformed_cursors(
         ViewTimeout("timed out"),
         psycopg.OperationalError("connection refused"),
         psycopg_pool.PoolTimeout("pool exhausted"),
+        psycopg.errors.UndefinedTable('relation "auction_orders" does not exist'),
+        psycopg.errors.UndefinedColumn('column "api_key_hash" does not exist'),
+        psycopg.errors.InsufficientPrivilege("permission denied for table auction_orders"),
     ],
 )
 def test_exchange_unavailability_returns_503_with_retry_after_on_both_pages(
@@ -1021,3 +1024,101 @@ def test_fake_views_buyer_methods_match_real_error_and_filter_contract() -> None
         fake.views.get_order_for("ws-a", "x" * 256)
     with pytest.raises(RuleError):
         fake.views.list_orders("ws-a", limit=0)
+
+
+# --- Display: thousands separators on buyer pages ----------------------------
+
+
+def test_orders_page_formats_large_request_counts_with_thousands_separators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "counts-orders@example.com")
+    base = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-large-active",
+            owner=ws.id,
+            batch_id="batch-large-active",
+            status=OrderStatus.PARTIALLY_FILLED,
+            quantity=12_500,
+            done_quantity=10_000,
+            granted_quantity=1_500,
+            open_quantity=1_000,
+            created_at=base,
+        ),
+        make_order(
+            order_id="ord-large-expired",
+            owner=ws.id,
+            batch_id="batch-large-expired",
+            status=OrderStatus.EXPIRED,
+            on_deadline=OnDeadline.CANCEL,
+            quantity=15_000,
+            done_quantity=2_000,
+            granted_quantity=0,
+            open_quantity=0,
+            created_at=base - timedelta(minutes=1),
+        ),
+    ]
+
+    resp = client.get("/console/pool")
+    assert resp.status_code == 200
+    soup = _assert_clean_main(resp.text)
+    main_text = soup.find("main").get_text(" ", strip=True)  # type: ignore[union-attr]
+
+    assert "12,500 requests: 10,000 finished, 1,500 running, 1,000 waiting" in main_text
+    assert "2,000 finished, 0 running, 13,000 not filled" in main_text
+    assert "The 13,000 requests not filled were not run and not charged." in main_text
+    for raw in ("12500", "10000", "13000"):
+        assert raw not in main_text
+
+
+def test_order_detail_page_formats_large_request_and_fill_counts_with_thousands_separators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "counts-detail@example.com")
+    base = datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC)
+
+    fake.views.orders = [
+        make_order(
+            order_id="ord-large-detail",
+            owner=ws.id,
+            batch_id="batch-large-detail",
+            status=OrderStatus.PARTIALLY_FILLED,
+            quantity=12_500,
+            done_quantity=10_000,
+            granted_quantity=1_500,
+            open_quantity=1_000,
+            created_at=base,
+        )
+    ]
+    fake.views.buyer_fills["ord-large-detail"] = [
+        make_buyer_fill(
+            grant_id=f"g-cnt-{i:04d}",
+            clear_id=3000 + i,
+            model="moonshotai/kimi-k3",
+            provider=None,
+            quantity=2_500 if i == 1_004 else 10,
+            delivered_quantity=1_250 if i == 1_004 else 10,
+            created_at=base + timedelta(seconds=i),
+        )
+        for i in range(1_005)
+    ]
+
+    resp = client.get("/console/pool/orders/ord-large-detail")
+    assert resp.status_code == 200
+    soup = _assert_clean_main(resp.text)
+    main_text = soup.find("main").get_text(" ", strip=True)  # type: ignore[union-attr]
+
+    assert "12,500 requests: 10,000 finished, 1,500 running, 1,000 waiting" in main_text
+    assert "1,005 fills" in main_text
+    assert "Showing the newest 200 of 1,005 fills." in main_text
+    assert "1,250 of 2,500 requests delivered" in main_text
+    for raw in ("12500", "10000", "1005", "2500", "1250"):
+        assert raw not in main_text

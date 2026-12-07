@@ -211,7 +211,7 @@ def test_c2_provider_grant_exact_match_and_uniform_404(monkeypatch: pytest.Monke
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client()
-    user, _sess, _ws = _login(client)
+    user, session, ws = _login(client)
     json_accept = {"Accept": "application/json"}
 
     # No grant at all -> 404 Not Found.
@@ -231,6 +231,54 @@ def test_c2_provider_grant_exact_match_and_uniform_404(monkeypatch: pytest.Monke
         resp = client.get(path, headers=json_accept)
         assert resp.status_code == 404
         assert resp.json()["error"]["message"] == "Not Found"
+
+    # Holding a grant for an invented provider slug absent from catalog PROVIDERS
+    # still returns the exact same 404 on every GET and POST, with no book calls.
+    invented = "invented-not-in-catalog"
+    STORE.grant_provider_access(user.id, invented, role="admin")
+    invented_tok = _csrf(session, user, invented)
+    fake.book.calls.clear()
+    fake.book.mutating_calls.clear()
+
+    for path in (
+        f"/provider/{invented}/offers",
+        f"/provider/{invented}/pool",
+        f"/provider/{invented}/pool.csv",
+    ):
+        resp = client.get(path, headers=json_accept, follow_redirects=False)
+        assert resp.status_code == 404
+        assert resp.text == r_none.text
+
+    for path, extra in (
+        (
+            f"/provider/{invented}/offers",
+            {
+                "choice": "advanced|moonshotai/kimi-k3",
+                "limit_kind": "percent",
+                "limit_percent": "80",
+                "max_concurrency": "5",
+                "workspace_id": ws.id,
+            },
+        ),
+        (f"/provider/{invented}/offers/off-1/turn-on", {}),
+        (f"/provider/{invented}/offers/off-1/pause", {}),
+        (f"/provider/{invented}/offers/off-1/withdraw", {}),
+        (f"/provider/{invented}/offers/off-1/limit", {"limit_kind": "percent", "limit_percent": "50"}),
+        (f"/provider/{invented}/offers/off-1/capacity", {"max_concurrency": "1"}),
+    ):
+        resp = client.post(
+            path,
+            data={"csrf_token": invented_tok, **extra},
+            headers={**_ORIGIN, **json_accept},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 404
+        assert resp.text == r_none.text
+
+    assert fake.book.calls == []
+    assert fake.views.offers_calls == []
+    assert fake.views.fills_calls == []
+    assert fake.views.daily_calls == []
 
 
 def test_c2_viewer_role_has_full_write_access(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,57 +362,98 @@ def test_c3_post_check_order_and_csrf_binding(monkeypatch: pytest.MonkeyPatch) -
         f"/provider/chutes/offers/{offer.offer_id}/limit",
         f"/provider/chutes/offers/{offer.offer_id}/capacity",
     ]
+    mutation_fields = {
+        "choice": "professional|z-ai/glm-5.2",
+        "limit_kind": "percent",
+        "limit_percent": "90",
+        "max_concurrency": "5",
+        "workspace_id": ws.id,
+    }
 
-    # 1. Cross-origin / missing Origin fails BEFORE auth (even with no cookie).
+    offers_before = dict(fake.book.offers)
+    fake.book.calls.clear()
+    fake.book.mutating_calls.clear()
+
+    # 1. Cross-origin / missing Origin fails BEFORE auth (even with no cookie) and mutates nothing.
     anon = _make_client()
     for path in post_paths:
-        resp = anon.post(path, data={"csrf_token": valid_tok}, follow_redirects=False)
+        resp = anon.post(
+            path,
+            data={"csrf_token": valid_tok, **mutation_fields},
+            follow_redirects=False,
+        )
         assert resp.status_code == 403
         assert resp.json()["error"]["message"] == "Same-origin request required."
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
 
         resp_evil = client.post(
             path,
-            data={"csrf_token": valid_tok},
+            data={"csrf_token": valid_tok, **mutation_fields},
             headers={"Origin": "https://evil.example"},
             follow_redirects=False,
         )
         assert resp_evil.status_code == 403
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
 
     # 2. Same-origin without session hits C2 (302), BEFORE CSRF.
     for path in post_paths:
-        resp = anon.post(path, data={}, headers=_ORIGIN, follow_redirects=False)
+        resp = anon.post(
+            path,
+            data={"csrf_token": valid_tok, **mutation_fields},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
         assert resp.status_code == 302
         assert resp.headers["location"] == "/?reason=signin&next=/provider"
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
 
-    # 2b. Same-origin for ungranted provider hits C2 (404), BEFORE CSRF.
+    # 2b. Same-origin for ungranted provider or user with no grant at all hits C2 (404), BEFORE CSRF.
+    no_grant_client = _make_client()
+    no_grant_user, no_grant_session, no_grant_ws = _login(no_grant_client, "nogrant@example.com")
+    no_grant_tok = _csrf(no_grant_session, no_grant_user, "chutes")
+    for path in post_paths:
+        resp_no_grant = no_grant_client.post(
+            path,
+            data={
+                "csrf_token": no_grant_tok,
+                **mutation_fields,
+                "workspace_id": no_grant_ws.id,
+            },
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp_no_grant.status_code == 404
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
+
     resp_ungranted = client.post(
         "/provider/privatemode/offers",
-        data={},
+        data={**mutation_fields},
         headers=_ORIGIN,
         follow_redirects=False,
     )
     assert resp_ungranted.status_code == 404
+    assert fake.book.offers == offers_before
+    assert fake.book.mutating_calls == []
 
     # 3. Missing, wrong, or wrong-provider CSRF token -> 403 with exact detail, changes nothing.
     for path in post_paths:
         for bad_tok in ("", "0" * 64, other_provider_tok):
             resp = client.post(
                 path,
-                data={
-                    "csrf_token": bad_tok,
-                    "choice": "professional|z-ai/glm-5.2",
-                    "limit_kind": "percent",
-                    "limit_percent": "90",
-                    "max_concurrency": "5",
-                    "workspace_id": ws.id,
-                },
+                data={"csrf_token": bad_tok, **mutation_fields},
                 headers=_ORIGIN,
                 follow_redirects=False,
             )
             assert resp.status_code == 403
             assert resp.json()["error"]["message"] == "Invalid confirmation. Reload the page and try again."
+            assert fake.book.offers == offers_before
+            assert fake.book.mutating_calls == []
 
-    # 3b. Token from another session of the same user is rejected.
+    # 3b. Token from another session of the same user is rejected and mutates nothing.
     _raw2, session2 = STORE.create_auth_session(
         user_id=user.id,
         provider="email",
@@ -372,17 +461,20 @@ def test_c3_post_check_order_and_csrf_binding(monkeypatch: pytest.MonkeyPatch) -
         ttl_seconds=3600,
     )
     other_session_tok = _csrf(session2, user, "chutes")
-    resp_other_sess = client.post(
-        f"/provider/chutes/offers/{offer.offer_id}/turn-on",
-        data={"csrf_token": other_session_tok},
-        headers=_ORIGIN,
-        follow_redirects=False,
-    )
-    assert resp_other_sess.status_code == 403
+    for path in post_paths:
+        resp_other_sess = client.post(
+            path,
+            data={"csrf_token": other_session_tok, **mutation_fields},
+            headers=_ORIGIN,
+            follow_redirects=False,
+        )
+        assert resp_other_sess.status_code == 403
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == []
 
-    # Nothing changed on the book.
-    assert list(fake.book.offers.keys()) == ["off-1"]
-    assert fake.book.offers["off-1"].status is OfferStatus.PAUSED
+    # Complete stored offers and mutating calls are unchanged.
+    assert fake.book.offers == offers_before
+    assert fake.book.mutating_calls == []
 
 
 # --- C5 & C7: Create offer ---------------------------------------------------
@@ -619,7 +711,9 @@ def test_c6_offer_lifecycle_and_ownership_isolation(monkeypatch: pytest.MonkeyPa
         max_concurrency=8,
     )
 
-    # Cross-provider offer_id returns 404 on every mutation route and leaves it untouched.
+    # Cross-provider offer_id returns 404 on every mutation route and leaves all offers untouched.
+    offers_before = dict(fake.book.offers)
+    mutating_before = list(fake.book.mutating_calls)
     for action, extra in (
         ("turn-on", {}),
         ("pause", {}),
@@ -635,8 +729,8 @@ def test_c6_offer_lifecycle_and_ownership_isolation(monkeypatch: pytest.MonkeyPa
         )
         assert resp.status_code == 404
         assert resp.json()["error"]["message"] == "Not Found"
-    assert fake.book.offers["off-tinfoil"].status is OfferStatus.PAUSED
-    assert fake.book.offers["off-tinfoil"].limit_bps == 9_000
+        assert fake.book.offers == offers_before
+        assert fake.book.mutating_calls == mutating_before
 
     # Unknown and overlong offer_ids also return 404.
     assert (
@@ -866,13 +960,13 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
     )
 
     base = datetime(2026, 12, 6, 18, 0, 0, 123456, tzinfo=UTC)
-    statuses = [GrantStatus.OFFERED, GrantStatus.CLAIMED, GrantStatus.SETTLED, GrantStatus.LAPSED]
-    # 55 fills: page 1 has 50, page 2 has 5.
+    # 55 settled fills in the period: page 1 has 50, page 2 has 5.
     fake.views.fills[(ws2.id, "chutes")] = [
         make_seller_fill(
             grant_id=f"grant-{i:03d}",
             created_at=base - timedelta(seconds=i),
-            status=statuses[i % 4],
+            updated_at=base - timedelta(seconds=i) + timedelta(seconds=5),
+            status=GrantStatus.SETTLED,
             charged_microdollars=1 if i == 0 else 1_000,
             earned_microdollars=1 if i == 0 else 945,
             fee_microdollars=0 if i == 0 else 55,
@@ -896,10 +990,10 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
     assert r1.headers["cache-control"] == "private, no-store"
     assert r1.headers["referrer-policy"] == "same-origin"
     assert fake.views.daily_calls[-1] == (ws2.id, "chutes", 30)
-    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, None)
+    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, None, 30)
 
-    # All four status labels and precise sub-cent formatting appear.
-    for label in ("Waiting for the gateway", "Running", "Settled", "Handed back", "$0.000001"):
+    # Settled status label and precise sub-cent formatting appear.
+    for label in ("Settled", "$0.000001"):
         assert label in r1.text
 
     # Parse "Older fills" link and follow it -> exact last row cursor passed to view!
@@ -915,7 +1009,7 @@ def test_c9_statement_account_selection_status_labels_and_cursor_roundtrip(
 
     r2 = client.get(older_href)
     assert r2.status_code == 200
-    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, (expected_last_ts, "grant-049"))
+    assert fake.views.fills_calls[-1] == (ws2.id, "chutes", 50, (expected_last_ts, "grant-049"), 30)
     soup2 = BeautifulSoup(r2.text, "html.parser")
     assert soup2.find("a", string="Newest fills") is not None
     assert soup2.find("a", string="Older fills") is None  # only 5 rows on page 2
@@ -946,8 +1040,9 @@ def test_c10_csv_download_headers_columns_cutoff_and_paging(
     user, _session, ws = _login(client)
     STORE.grant_provider_access(user.id, "chutes", role="viewer")
 
-    now = datetime.now(UTC).replace(microsecond=0)
-    # 205 recent fills (crosses the 200-row page boundary) + 3 fills older than 7 days.
+    now = datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
+    fake.views.now = now
+    # 205 recent settled fills (crosses the 200-row page boundary) + 3 fills older than 7 days.
     recent = [
         make_seller_fill(
             grant_id=f"recent-{i:03d}",
@@ -1021,6 +1116,7 @@ def test_c10_csv_enforces_100_page_cap(monkeypatch: pytest.MonkeyPatch) -> None:
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1271,6 +1367,7 @@ def test_csv_failure_on_third_page_returns_503_with_no_csv_body(
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1314,6 +1411,7 @@ def test_csv_100_full_pages_with_nothing_after_returns_200_with_20000_rows(
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1356,6 +1454,7 @@ def test_csv_100_full_pages_with_more_in_period_returns_400(
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[object, ...]:
         nonlocal calls
         calls += 1
@@ -1563,6 +1662,9 @@ def test_allowed_workspaces_empty(monkeypatch: pytest.MonkeyPatch) -> None:
         ViewTimeout("timed out"),
         psycopg.OperationalError("connection refused"),
         psycopg_pool.PoolTimeout("pool exhausted"),
+        psycopg.errors.UndefinedTable('relation "auction_offers" does not exist'),
+        psycopg.errors.UndefinedColumn('column "paused_for" does not exist'),
+        psycopg.errors.InsufficientPrivilege("permission denied for table auction_offers"),
     ],
 )
 def test_c14_exchange_unavailability_returns_503_with_retry_after_and_clean_log(
@@ -1570,6 +1672,7 @@ def test_c14_exchange_unavailability_returns_503_with_retry_after_and_clean_log(
     caplog: pytest.LogCaptureFixture,
     exc: Exception,
 ) -> None:
+    assert type(exc) in pool_portal.UNAVAILABLE_ERRORS
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
     client = _make_client()
@@ -1612,8 +1715,188 @@ def test_c14_exchange_unavailability_returns_503_with_retry_after_and_clean_log(
             assert resp.headers.get("retry-after") == "30"
             assert resp.json()["error"]["message"] == "Pool is temporarily unavailable"
 
-    records = [r for r in caplog.records if r.getMessage() == "provider_pool.exchange_unavailable"]
+    records = [r for r in caplog.records if r.getMessage() == "pool_portal.exchange_unavailable"]
     assert len(records) == 5
     for rec in records:
         assert "chutes" not in rec.getMessage()
         assert ws.id not in rec.getMessage()
+
+
+# --- 4B: Statement daily totals, fills list, and CSV share one UTC period ----
+
+
+def test_statement_daily_fills_and_csv_agree_on_utc_settled_period(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    # Under days=7 ending on 2026-12-07 UTC, the UTC window is
+    # [2026-12-01 00:00:00Z, 2026-12-08 00:00:00Z) on settled updated_at.
+    fake.views.now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC)
+    period_start = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
+
+    fill_before = make_seller_fill(
+        grant_id="grant-before",
+        model="m/before",
+        created_at=period_start - timedelta(minutes=2),
+        updated_at=period_start - timedelta(microseconds=1),
+        status=GrantStatus.SETTLED,
+        quantity=9,
+        delivered_quantity=9,
+        weighted_tokens=900_000,
+        charged_microdollars=90_000,
+        earned_microdollars=85_050,
+        fee_microdollars=4_950,
+    )
+    # Created BEFORE the window, settled AT the exact first instant of the window:
+    # must appear in daily totals, statement fills, and CSV (proves updated_at, not created_at).
+    fill_at_start = make_seller_fill(
+        grant_id="grant-at-start",
+        model="m/at-start",
+        created_at=period_start - timedelta(minutes=10),
+        updated_at=period_start,
+        status=GrantStatus.SETTLED,
+        quantity=5,
+        delivered_quantity=4,
+        weighted_tokens=100_000,
+        charged_microdollars=2_000,
+        earned_microdollars=1_890,
+        fee_microdollars=110,
+    )
+    fill_inside = make_seller_fill(
+        grant_id="grant-inside",
+        model="m/inside",
+        created_at=datetime(2026, 12, 5, 10, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 5, 10, 5, 0, tzinfo=UTC),
+        status=GrantStatus.SETTLED,
+        quantity=6,
+        delivered_quantity=6,
+        weighted_tokens=250_000,
+        charged_microdollars=5_000,
+        earned_microdollars=4_725,
+        fee_microdollars=275,
+    )
+    fill_unsettled = make_seller_fill(
+        grant_id="grant-unsettled",
+        model="m/unsettled",
+        created_at=datetime(2026, 12, 6, 11, 0, 0, tzinfo=UTC),
+        updated_at=datetime(2026, 12, 6, 11, 1, 0, tzinfo=UTC),
+        status=GrantStatus.CLAIMED,
+        quantity=8,
+        delivered_quantity=0,
+        weighted_tokens=0,
+        charged_microdollars=0,
+        earned_microdollars=0,
+        fee_microdollars=0,
+    )
+    # Do not set fake.views.daily so provider_daily rolls up from fake.views.fills.
+    fake.views.fills[(ws.id, "chutes")] = [
+        fill_before,
+        fill_at_start,
+        fill_inside,
+        fill_unsettled,
+    ]
+
+    page = client.get(f"/provider/chutes/pool?account={ws.id}&days=7")
+    assert page.status_code == 200
+    assert "Fills are listed under the day they settled (UTC)." in page.text
+    assert fake.views.daily_calls[-1] == (ws.id, "chutes", 7)
+    assert fake.views.fills_calls[-1] == (ws.id, "chutes", 50, None, 7)
+
+    soup = BeautifulSoup(page.text, "html.parser")
+    tables = soup.select("table.leaderboard-table")
+    assert len(tables) == 2
+
+    # 1. Per-day table has only 2026-12-05 and 2026-12-01 (newest first).
+    daily_rows = tables[0].select("tbody tr")
+    assert len(daily_rows) == 2
+    daily_cells = [[td.get_text(" ", strip=True) for td in tr.select("td")] for tr in daily_rows]
+    assert [row[0] for row in daily_cells] == ["2026-12-05", "2026-12-01"]
+    assert sum(int(row[1].replace(",", "")) for row in daily_cells) == 2
+    assert sum(int(row[2].replace(",", "")) for row in daily_cells) == 10
+    assert sum(int(row[3].replace(",", "")) for row in daily_cells) == 350_000
+
+    # Summary metrics match daily sums.
+    metrics = {
+        m.select_one(".label").get_text(" ", strip=True): m.select_one(".value").get_text(  # type: ignore[union-attr]
+            " ", strip=True
+        )
+        for m in soup.select(".metric")
+    }
+    assert int(metrics["Fills settled"].replace(",", "")) == 2
+    assert int(metrics["Weighted tokens"].replace(",", "")) == 350_000
+    assert metrics["Gross"] == "$0.007"
+    assert metrics["Pool fee"] == "$0.000385"
+    assert metrics["Net"] == "$0.006615"
+
+    # 2. Fills table lists the exact same 2 settled fills, ordered by created_at DESC.
+    fill_rows = tables[1].select("tbody tr")
+    assert len(fill_rows) == 2
+    fill_models = [tr.select_one("code.mono").get_text(" ", strip=True) for tr in fill_rows]  # type: ignore[union-attr]
+    assert fill_models == ["m/inside", "m/at-start"]
+    assert "m/before" not in page.text
+    assert "m/unsettled" not in page.text
+
+    # 3. CSV download contains the exact same 2 fills and identical sums.
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=7")
+    assert csv_resp.status_code == 200
+    csv_rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert [row["grant_id"] for row in csv_rows] == ["grant-inside", "grant-at-start"]
+    assert sum(int(row["requests_delivered"]) for row in csv_rows) == 10
+    assert sum(int(row["weighted_tokens"]) for row in csv_rows) == 350_000
+    assert sum(int(row["gross_microdollars"]) for row in csv_rows) == 7_000
+    assert sum(int(row["fee_microdollars"]) for row in csv_rows) == 385
+    assert sum(int(row["net_microdollars"]) for row in csv_rows) == 6_615
+
+
+# --- 5F: Statement & CSV refuse another user's workspace without reading -----
+
+
+def test_statement_and_csv_refuse_foreign_and_missing_account_without_reading_views(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, _ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    # A second real user with a real workspace and real canned fills in the fake.
+    other_user = STORE.ensure_user(
+        "other@chutes.example",
+        email="other@chutes.example",
+        trial_credit_microdollars=0,
+    )
+    other_workspaces = STORE.list_workspaces_for_user(other_user.id)
+    assert other_workspaces
+    other_ws = other_workspaces[0]
+
+    fake.views.fills[(other_ws.id, "chutes")] = [
+        make_seller_fill(grant_id="other-grant-1", model="m/secret"),
+    ]
+    fake.views.daily[(other_ws.id, "chutes")] = [
+        make_seller_day(day=date(2026, 12, 6), fills=1),
+    ]
+    fake.views.offers_calls.clear()
+    fake.views.fills_calls.clear()
+    fake.views.daily_calls.clear()
+
+    r_other_html = client.get(f"/provider/chutes/pool?account={other_ws.id}")
+    r_missing_html = client.get("/provider/chutes/pool?account=ws-does-not-exist")
+    r_other_csv = client.get(f"/provider/chutes/pool.csv?account={other_ws.id}")
+    r_missing_csv = client.get("/provider/chutes/pool.csv?account=ws-does-not-exist")
+
+    for resp in (r_other_html, r_missing_html, r_other_csv, r_missing_csv):
+        assert resp.status_code == 404
+        assert "m/secret" not in resp.text
+        assert "other-grant-1" not in resp.text
+
+    assert r_other_html.text == r_missing_html.text
+    assert r_other_csv.text == r_missing_csv.text
+    assert fake.views.offers_calls == []
+    assert fake.views.fills_calls == []
+    assert fake.views.daily_calls == []

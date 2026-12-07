@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from datetime import UTC, date, datetime
 
 import pytest
@@ -98,7 +100,7 @@ def test_c15_sidebar_links_and_active_states(monkeypatch: pytest.MonkeyPatch) ->
     _install_fake_exchange(monkeypatch, fake)
     monkeypatch.setattr(provider_portal_routes, "_client", lambda _s: _FakeOverviewAnalytics())
 
-    # 1. With auction_enabled=False, overview shows NO Pool links.
+    # 1. With auction_enabled=False, overview shows NO Pool links and keeps #request-export.
     client_off = _make_client(auction_enabled=False)
     user_off, _s, _ws = _login(client_off, "off@chutes.example")
     STORE.grant_provider_access(user_off.id, "chutes", role="viewer")
@@ -108,9 +110,12 @@ def test_c15_sidebar_links_and_active_states(monkeypatch: pytest.MonkeyPatch) ->
     hrefs_off = {str(a.get("href")) for a in soup_off.select("aside a")}
     assert "/provider/chutes/offers" not in hrefs_off
     assert "/provider/chutes/pool" not in hrefs_off
-    assert "/provider/chutes#request-export" in hrefs_off
+    export_off = soup_off.select_one("aside a:-soup-contains('Request export')")
+    assert export_off is not None
+    assert str(export_off.get("href")) == "#request-export"
+    assert "/provider/chutes#request-export" not in hrefs_off
 
-    # 2. With auction_enabled=True, overview shows Pool links and Overview is active.
+    # 2. With auction_enabled=True, overview shows Pool links, keeps #request-export, and Overview is active.
     client_on = _make_client(auction_enabled=True)
     user_on, _s2, _ws2 = _login(client_on, "on@chutes.example")
     STORE.grant_provider_access(user_on.id, "chutes", role="viewer")
@@ -123,18 +128,27 @@ def test_c15_sidebar_links_and_active_states(monkeypatch: pytest.MonkeyPatch) ->
     hrefs_ov = {str(a.get("href")) for a in soup_ov.select("aside a")}
     assert "/provider/chutes/offers" in hrefs_ov
     assert "/provider/chutes/pool" in hrefs_ov
+    export_ov = soup_ov.select_one("aside a:-soup-contains('Request export')")
+    assert export_ov is not None
+    assert str(export_ov.get("href")) == "#request-export"
 
-    # 3. On Pool offers page, Pool offers is active and Overview is not.
+    # 3. On Pool offers page, Pool offers is active and Request export uses the absolute overview link.
     r_offers = client_on.get("/provider/chutes/offers")
     assert r_offers.status_code == 200
     soup_offers = _assert_no_inline_script_style_or_handlers(r_offers.text)
     assert [a.get_text(strip=True) for a in soup_offers.select("aside a.active")] == ["Pool offers"]
+    export_offers = soup_offers.select_one("aside a:-soup-contains('Request export')")
+    assert export_offers is not None
+    assert str(export_offers.get("href")) == "/provider/chutes#request-export"
 
-    # 4. On Pool statement page, Pool statement is active and Overview is not.
+    # 4. On Pool statement page, Pool statement is active and Request export uses the absolute overview link.
     r_stmt = client_on.get("/provider/chutes/pool")
     assert r_stmt.status_code == 200
     soup_stmt = _assert_no_inline_script_style_or_handlers(r_stmt.text)
     assert [a.get_text(strip=True) for a in soup_stmt.select("aside a.active")] == ["Pool statement"]
+    export_stmt = soup_stmt.select_one("aside a:-soup-contains('Request export')")
+    assert export_stmt is not None
+    assert str(export_stmt.get("href")) == "/provider/chutes#request-export"
 
 
 def test_c15_multi_provider_switcher_stays_on_same_page_kind(
@@ -900,7 +914,7 @@ def test_statement_page_tiles_sentences_columns_periods_empty_and_no_forbidden_w
     assert panels[2].find("h2").get_text(strip=True) == "Fills"  # type: ignore[union-attr]
     assert (
         panels[2].select_one(".panel-head p").get_text(" ", strip=True)  # type: ignore[union-attr]
-        == "Newest first, 50 to a page. Every fill is listed, settled or not."
+        == "Newest first, 50 to a page. Fills are listed under the day they settled (UTC)."
     )
     assert [th.get_text(strip=True) for th in panels[2].select("thead th")] == [
         "Time (UTC)",
@@ -952,3 +966,52 @@ def test_statement_page_tiles_sentences_columns_periods_empty_and_no_forbidden_w
     na_text = soup_na.find("main").get_text(" ", strip=True)  # type: ignore[union-attr]
     assert "You are not a member of any account, so there is no statement to show." in na_text
     assert "settlement" not in na_text.lower()
+
+
+def test_statement_formats_counts_with_thousands_separators_and_keeps_csv_plain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="viewer")
+
+    fake.views.daily[(ws.id, "chutes")] = [
+        make_seller_day(
+            day=date(2026, 12, 6),
+            fills=1_500,
+            delivered_requests=25_000,
+            weighted_tokens=1_250_000,
+        )
+    ]
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(
+            grant_id="grant-sep-1",
+            quantity=2_500,
+            delivered_quantity=1_250,
+            weighted_tokens=1_250_000,
+            created_at=datetime(2026, 12, 6, 12, 0, 0, tzinfo=UTC),
+            updated_at=datetime(2026, 12, 6, 12, 5, 0, tzinfo=UTC),
+        )
+    ]
+
+    resp = client.get(f"/provider/chutes/pool?account={ws.id}&days=30")
+    assert resp.status_code == 200
+    soup = _assert_no_inline_script_style_or_handlers(resp.text)
+    main_text = soup.find("main").get_text(" ", strip=True)  # type: ignore[union-attr]
+
+    assert "1,500" in main_text
+    assert "25,000" in main_text
+    assert "1,250,000" in main_text
+    assert "1,250 of 2,500 delivered" in main_text
+    for raw in ("1250000", "25000", "1500", "2500", "1250"):
+        assert raw not in main_text
+
+    csv_resp = client.get(f"/provider/chutes/pool.csv?account={ws.id}&days=30")
+    assert csv_resp.status_code == 200
+    rows = list(csv.DictReader(io.StringIO(csv_resp.text)))
+    assert len(rows) == 1
+    assert rows[0]["requests_granted"] == "2500"
+    assert rows[0]["requests_delivered"] == "1250"
+    assert rows[0]["weighted_tokens"] == "1250000"

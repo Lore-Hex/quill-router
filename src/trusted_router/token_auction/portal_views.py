@@ -12,6 +12,8 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from psycopg import sql
+
 from trusted_router.token_auction.book import Offer
 from trusted_router.token_auction.views import (
     MAX_DAILY_DAYS,
@@ -26,6 +28,17 @@ from trusted_router.token_auction.views import (
     _require_identifier,
     _seller_day_from_row,
     _seller_fill_from_row,
+)
+
+# Shared period restriction for provider statements: settled fills whose
+# settlement time (``updated_at``) falls within the last ``days`` UTC calendar
+# days ending today (inclusive), taking ``days - 1`` as its single parameter.
+_SETTLED_PERIOD_SQL = sql.SQL(
+    """
+      AND g.status = 'settled'
+      AND g.updated_at >= (((now() AT TIME ZONE 'UTC')::date - %s)::timestamp AT TIME ZONE 'UTC')
+      AND g.updated_at < (((now() AT TIME ZONE 'UTC')::date + 1)::timestamp AT TIME ZONE 'UTC')
+    """
 )
 
 
@@ -71,12 +84,16 @@ class PortalViews(AuctionViews):
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[SellerFill, ...]:
         """Return up to ``limit`` fills for ``seller`` on ``provider``, newest first.
 
         Ordered by ``(created_at DESC, grant_id DESC)``; pass the last row's
         ``(created_at, grant_id)`` as ``before`` to paginate (limit 1..200).
-        Earnings and fees come from the grant's ``charge`` row in
+        When ``days`` (1..92) is given, restricts results with the same settled
+        UTC-day period filter as ``provider_daily`` (settled fills only, whose
+        ``updated_at`` falls within the last ``days`` whole UTC days ending
+        today). Earnings and fees come from the grant's ``charge`` row in
         ``auction_ledger_outbox`` and are zero when no charge row exists.
 
         Never returns grants belonging to another seller or another provider,
@@ -87,64 +104,53 @@ class PortalViews(AuctionViews):
         _require_identifier(provider, "provider")
         _require_bounded_int(limit, "limit", minimum=1, maximum=MAX_FILLS_LIMIT)
         cursor = _require_cursor(before, "before", "grant_id") if before is not None else None
+        if days is not None:
+            _require_bounded_int(days, "days", minimum=1, maximum=MAX_DAILY_DAYS)
+
+        period_filter = _SETTLED_PERIOD_SQL if days is not None else sql.SQL("")
+        cursor_filter = (
+            sql.SQL("AND (g.created_at, g.grant_id) < (%s, %s)")
+            if cursor is not None
+            else sql.SQL("")
+        )
+        params: list[object] = [seller, provider]
+        if days is not None:
+            params.append(days - 1)
+        if cursor is not None:
+            before_ts, before_grant_id = cursor
+            params.extend([before_ts, before_grant_id])
+        params.append(limit)
+
+        query = sql.SQL(
+            """
+            SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, g.model,
+                   g.quantity, g.price, g.status, g.delivered_quantity,
+                   g.weighted_tokens, g.charged_microdollars,
+                   COALESCE(o.provider_microdollars, 0) AS earned_microdollars,
+                   COALESCE(o.fee_microdollars, 0) AS fee_microdollars,
+                   g.created_at, g.updated_at
+            FROM (
+                SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, f.model,
+                       g.quantity, g.price, g.status, g.delivered_quantity,
+                       g.weighted_tokens, g.charged_microdollars,
+                       g.created_at, g.updated_at
+                FROM auction_grants g
+                JOIN auction_offers f ON f.offer_id = g.offer_id
+                WHERE g.seller = %s
+                  AND f.provider = %s
+                  {period_filter}
+                  {cursor_filter}
+                ORDER BY g.created_at DESC, g.grant_id DESC
+                LIMIT %s
+            ) g
+            LEFT JOIN auction_ledger_outbox o
+                ON o.grant_id = g.grant_id AND o.kind = 'charge'
+            ORDER BY g.created_at DESC, g.grant_id DESC
+            """
+        ).format(period_filter=period_filter, cursor_filter=cursor_filter)
 
         with self._read_tx() as conn:
-            if cursor is None:
-                rows = conn.execute(
-                    """
-                    SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, g.model,
-                           g.quantity, g.price, g.status, g.delivered_quantity,
-                           g.weighted_tokens, g.charged_microdollars,
-                           COALESCE(o.provider_microdollars, 0) AS earned_microdollars,
-                           COALESCE(o.fee_microdollars, 0) AS fee_microdollars,
-                           g.created_at, g.updated_at
-                    FROM (
-                        SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, f.model,
-                               g.quantity, g.price, g.status, g.delivered_quantity,
-                               g.weighted_tokens, g.charged_microdollars,
-                               g.created_at, g.updated_at
-                        FROM auction_grants g
-                        JOIN auction_offers f ON f.offer_id = g.offer_id
-                        WHERE g.seller = %s
-                          AND f.provider = %s
-                        ORDER BY g.created_at DESC, g.grant_id DESC
-                        LIMIT %s
-                    ) g
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
-                    ORDER BY g.created_at DESC, g.grant_id DESC
-                    """,
-                    [seller, provider, limit],
-                ).fetchall()
-            else:
-                before_ts, before_grant_id = cursor
-                rows = conn.execute(
-                    """
-                    SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, g.model,
-                           g.quantity, g.price, g.status, g.delivered_quantity,
-                           g.weighted_tokens, g.charged_microdollars,
-                           COALESCE(o.provider_microdollars, 0) AS earned_microdollars,
-                           COALESCE(o.fee_microdollars, 0) AS fee_microdollars,
-                           g.created_at, g.updated_at
-                    FROM (
-                        SELECT g.grant_id, g.clear_id, g.grade, g.offer_id, f.model,
-                               g.quantity, g.price, g.status, g.delivered_quantity,
-                               g.weighted_tokens, g.charged_microdollars,
-                               g.created_at, g.updated_at
-                        FROM auction_grants g
-                        JOIN auction_offers f ON f.offer_id = g.offer_id
-                        WHERE g.seller = %s
-                          AND f.provider = %s
-                          AND (g.created_at, g.grant_id) < (%s, %s)
-                        ORDER BY g.created_at DESC, g.grant_id DESC
-                        LIMIT %s
-                    ) g
-                    LEFT JOIN auction_ledger_outbox o
-                        ON o.grant_id = g.grant_id AND o.kind = 'charge'
-                    ORDER BY g.created_at DESC, g.grant_id DESC
-                    """,
-                    [seller, provider, before_ts, before_grant_id, limit],
-                ).fetchall()
+            rows = conn.execute(query, params).fetchall()
             return tuple(_seller_fill_from_row(row) for row in rows)
 
     def provider_daily(
@@ -166,28 +172,27 @@ class PortalViews(AuctionViews):
         _require_identifier(provider, "provider")
         _require_bounded_int(days, "days", minimum=1, maximum=MAX_DAILY_DAYS)
 
+        query = sql.SQL(
+            """
+            SELECT (g.updated_at AT TIME ZONE 'UTC')::date AS day,
+                   COUNT(*) AS fills,
+                   SUM(g.delivered_quantity) AS delivered_requests,
+                   SUM(g.weighted_tokens) AS weighted_tokens,
+                   SUM(g.charged_microdollars) AS charged_microdollars,
+                   SUM(COALESCE(o.provider_microdollars, 0)) AS earned_microdollars,
+                   SUM(COALESCE(o.fee_microdollars, 0)) AS fee_microdollars
+            FROM auction_grants g
+            JOIN auction_offers f ON f.offer_id = g.offer_id
+            LEFT JOIN auction_ledger_outbox o
+                ON o.grant_id = g.grant_id AND o.kind = 'charge'
+            WHERE g.seller = %s
+              AND f.provider = %s
+              {period_filter}
+            GROUP BY 1
+            ORDER BY 1 DESC
+            """
+        ).format(period_filter=_SETTLED_PERIOD_SQL)
+
         with self._read_tx() as conn:
-            rows = conn.execute(
-                """
-                SELECT (g.updated_at AT TIME ZONE 'UTC')::date AS day,
-                       COUNT(*) AS fills,
-                       SUM(g.delivered_quantity) AS delivered_requests,
-                       SUM(g.weighted_tokens) AS weighted_tokens,
-                       SUM(g.charged_microdollars) AS charged_microdollars,
-                       SUM(COALESCE(o.provider_microdollars, 0)) AS earned_microdollars,
-                       SUM(COALESCE(o.fee_microdollars, 0)) AS fee_microdollars
-                FROM auction_grants g
-                JOIN auction_offers f ON f.offer_id = g.offer_id
-                LEFT JOIN auction_ledger_outbox o
-                    ON o.grant_id = g.grant_id AND o.kind = 'charge'
-                WHERE g.seller = %s
-                  AND f.provider = %s
-                  AND g.status = 'settled'
-                  AND g.updated_at >= (((now() AT TIME ZONE 'UTC')::date - %s)::timestamp AT TIME ZONE 'UTC')
-                  AND g.updated_at < (((now() AT TIME ZONE 'UTC')::date + 1)::timestamp AT TIME ZONE 'UTC')
-                GROUP BY 1
-                ORDER BY 1 DESC
-                """,
-                [seller, provider, days - 1],
-            ).fetchall()
+            rows = conn.execute(query, [seller, provider, days - 1]).fetchall()
             return tuple(_seller_day_from_row(row) for row in rows)

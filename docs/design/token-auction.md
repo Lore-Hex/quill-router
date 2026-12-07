@@ -858,8 +858,11 @@ gateway repository's design.
    on single requests; the run at the spot price at a missed deadline; the
    grant claim in the gateway worker (quill-cloud-proxy); the pause on
    overload errors and the email that goes with it.
-4. The provider's offer screen, the buyer's order screen, the public tape,
-   and the page of instructions for agents.
+4. The provider's offer screen and statement (`routes/provider_pool.py`), the
+   buyer's order screen (`routes/console/pool.py`) and the page of
+   instructions for agents (`/docs/pool`) (done; hidden until
+   `TR_AUCTION_ENABLED` is true, the page until that or
+   `TR_AUCTION_DOCS_ENABLED` is). The public tape (not built).
 5. Sealed batches, for every kind of batch.
 
 ## Open problems

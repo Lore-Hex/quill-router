@@ -6,7 +6,7 @@ Helper module shared by the provider Pool route and page tests. Not a test file.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from trusted_router.pool_portal import PoolExchange
@@ -16,18 +16,24 @@ from trusted_router.token_auction.book import (
     ConflictError,
     NotFoundError,
     Offer,
+    Order,
     RuleError,
 )
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
     GrantStatus,
     OfferStatus,
+    OnDeadline,
+    OrderState,
+    OrderStatus,
     is_whole,
 )
 from trusted_router.token_auction.views import (
     MAX_DAILY_DAYS,
     MAX_FILLS_LIMIT,
     MAX_OFFERS_LIMIT,
+    MAX_ORDERS_LIMIT,
+    BuyerFill,
     SellerDay,
     SellerFill,
 )
@@ -38,12 +44,31 @@ def _check_id(value: object, name: str) -> str:
         raise RuleError(f"{name} must be a string")
     if "\x00" in value:
         raise RuleError(f"{name} cannot contain NUL characters")
-    encoded = value.encode("utf-8")
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise RuleError(f"{name} must be valid UTF-8") from exc
     if not encoded:
         raise RuleError(f"{name} must be a non-empty string")
     if len(encoded) > MAX_IDENTIFIER_BYTES:
         raise RuleError(f"{name} must be at most {MAX_IDENTIFIER_BYTES} UTF-8 bytes")
     return value
+
+
+def _check_cursor(value: object, name: str, id_name: str) -> tuple[datetime, str]:
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise RuleError(f"{name} must be a (datetime, {id_name}) pair")
+    ts_raw, id_raw = value
+    if not isinstance(ts_raw, datetime):
+        raise RuleError(f"{name}[0] must be a timezone-aware datetime")
+    if ts_raw.tzinfo is None or ts_raw.utcoffset() is None:
+        raise RuleError(f"{name}[0] must be timezone-aware")
+    try:
+        ts = ts_raw.astimezone(UTC)
+    except OverflowError as exc:
+        raise RuleError(f"{name}[0] is out of range for UTC conversion") from exc
+    item_id = _check_id(id_raw, id_name)
+    return ts, item_id
 
 
 def _check_limit(limit_price: int | None, limit_bps: int | None) -> None:
@@ -60,6 +85,12 @@ def _check_limit(limit_price: int | None, limit_bps: int | None) -> None:
 def _check_concurrency(max_concurrency: int) -> None:
     if not is_whole(max_concurrency) or not 0 <= max_concurrency <= lifecycle.MAX_OFFER_CONCURRENCY:
         raise RuleError("max_concurrency out of range")
+
+
+def _settled_period_bounds(now: datetime, days: int) -> tuple[datetime, datetime]:
+    today = now.astimezone(UTC).date()
+    today_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    return today_start - timedelta(days=days - 1), today_start + timedelta(days=1)
 
 
 class FakeBook:
@@ -80,6 +111,8 @@ class FakeBook:
         self._sequence = 0
         self._now = now or datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         self.errors: dict[str, Exception] = {}
+        self.calls: list[tuple[str, str]] = []
+        self.mutating_calls: list[tuple[str, str]] = []
 
     def _tick(self) -> datetime:
         self._now = self._now + timedelta(seconds=1)
@@ -95,6 +128,7 @@ class FakeBook:
             raise err
 
     def get_offer(self, offer_id: str) -> Offer | None:
+        self.calls.append(("get_offer", offer_id))
         self._maybe_raise("get_offer")
         _check_id(offer_id, "offer_id")
         return self.offers.get(offer_id)
@@ -112,6 +146,8 @@ class FakeBook:
         limit_bps: int | None = None,
         reveal_provider: bool = False,
     ) -> Offer:
+        self.calls.append(("place_offer", offer_id))
+        self.mutating_calls.append(("place_offer", offer_id))
         self._maybe_raise("place_offer")
         _check_id(offer_id, "offer_id")
         _check_id(grade, "grade")
@@ -166,6 +202,8 @@ class FakeBook:
         return offer
 
     def resume_offer(self, offer_id: str) -> Offer:
+        self.calls.append(("resume_offer", offer_id))
+        self.mutating_calls.append(("resume_offer", offer_id))
         self._maybe_raise("resume_offer")
         offer = self._require_offer(offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
@@ -186,6 +224,8 @@ class FakeBook:
         return updated
 
     def pause_offer(self, offer_id: str, *, paused_for: str = "") -> Offer:
+        self.calls.append(("pause_offer", offer_id))
+        self.mutating_calls.append(("pause_offer", offer_id))
         self._maybe_raise("pause_offer")
         if paused_for not in ("", OFFER_PAUSED_FOR_ERRORS):
             raise RuleError(f"invalid paused_for {paused_for!r}")
@@ -210,6 +250,8 @@ class FakeBook:
         return updated
 
     def suspend_offer(self, offer_id: str) -> Offer:
+        self.calls.append(("suspend_offer", offer_id))
+        self.mutating_calls.append(("suspend_offer", offer_id))
         offer = self._require_offer(offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
             raise RuleError(f"withdrawn offer {offer_id!r} cannot be suspended")
@@ -225,6 +267,8 @@ class FakeBook:
         return updated
 
     def withdraw_offer(self, offer_id: str) -> Offer:
+        self.calls.append(("withdraw_offer", offer_id))
+        self.mutating_calls.append(("withdraw_offer", offer_id))
         self._maybe_raise("withdraw_offer")
         offer = self._require_offer(offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
@@ -245,6 +289,8 @@ class FakeBook:
         limit_price: int | None = None,
         limit_bps: int | None = None,
     ) -> Offer:
+        self.calls.append(("change_offer_limit", offer_id))
+        self.mutating_calls.append(("change_offer_limit", offer_id))
         self._maybe_raise("change_offer_limit")
         _check_limit(limit_price, limit_bps)
         offer = self._require_offer(offer_id)
@@ -261,6 +307,8 @@ class FakeBook:
         return updated
 
     def change_offer_capacity(self, offer_id: str, max_concurrency: int) -> Offer:
+        self.calls.append(("change_offer_capacity", offer_id))
+        self.mutating_calls.append(("change_offer_capacity", offer_id))
         self._maybe_raise("change_offer_capacity")
         _check_concurrency(max_concurrency)
         offer = self._require_offer(offer_id)
@@ -284,13 +332,23 @@ class FakeBook:
 class FakeViews:
     """In-memory portal views backed by a ``FakeBook`` and canned fill/day rows."""
 
-    def __init__(self, book: FakeBook) -> None:
+    def __init__(self, book: FakeBook, *, now: datetime | None = None) -> None:
         self.book = book
+        self.now: datetime = now or datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC)
         self.fills: dict[tuple[str, str], list[SellerFill]] = {}
         self.daily: dict[tuple[str, str], list[SellerDay]] = {}
         self.offers_calls: list[tuple[str, int]] = []
-        self.fills_calls: list[tuple[str, str, int, tuple[datetime, str] | None]] = []
+        self.fills_calls: list[
+            tuple[str, str, int, tuple[datetime, str] | None, int | None]
+        ] = []
         self.daily_calls: list[tuple[str, str, int]] = []
+        self.orders: list[Order] = []
+        self.buyer_fills: dict[str, list[BuyerFill]] = {}
+        self.list_orders_calls: list[
+            tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]
+        ] = []
+        self.get_order_for_calls: list[tuple[str, str]] = []
+        self.order_fills_calls: list[tuple[str, str]] = []
         self.errors: dict[str, Exception] = {}
 
     def _maybe_raise(self, method: str) -> None:
@@ -319,21 +377,32 @@ class FakeViews:
         *,
         limit: int = 50,
         before: tuple[datetime, str] | None = None,
+        days: int | None = None,
     ) -> tuple[SellerFill, ...]:
         self._maybe_raise("provider_fills")
         _check_id(seller, "seller")
         _check_id(provider, "provider")
-        if not 1 <= limit <= MAX_FILLS_LIMIT:
+        if not is_whole(limit) or not 1 <= limit <= MAX_FILLS_LIMIT:
             raise RuleError("limit out of range")
-        self.fills_calls.append((seller, provider, limit, before))
-        rows = sorted(
-            self.fills.get((seller, provider), ()),
+        if days is not None and (not is_whole(days) or not 1 <= days <= MAX_DAILY_DAYS):
+            raise RuleError("days out of range")
+        cursor = _check_cursor(before, "before", "grant_id") if before is not None else None
+        self.fills_calls.append((seller, provider, limit, before, days))
+        rows = list(self.fills.get((seller, provider), ()))
+        if days is not None:
+            start, end = _settled_period_bounds(self.now, days)
+            rows = [
+                fill
+                for fill in rows
+                if fill.status is GrantStatus.SETTLED
+                and start <= fill.updated_at.astimezone(UTC) < end
+            ]
+        rows.sort(
             key=lambda fill: (fill.created_at.astimezone(UTC), fill.grant_id),
             reverse=True,
         )
-        if before is not None:
-            before_ts = before[0].astimezone(UTC)
-            before_id = before[1]
+        if cursor is not None:
+            before_ts, before_id = cursor
             rows = [
                 fill
                 for fill in rows
@@ -351,67 +420,39 @@ class FakeViews:
         self._maybe_raise("provider_daily")
         _check_id(seller, "seller")
         _check_id(provider, "provider")
-        if not 1 <= days <= MAX_DAILY_DAYS:
+        if not is_whole(days) or not 1 <= days <= MAX_DAILY_DAYS:
             raise RuleError("days out of range")
         self.daily_calls.append((seller, provider, days))
-        rows = sorted(
-            self.daily.get((seller, provider), ()),
-            key=lambda item: item.day,
-            reverse=True,
+        start, end = _settled_period_bounds(self.now, days)
+        start_day = start.date()
+        today = self.now.astimezone(UTC).date()
+        if (seller, provider) in self.daily:
+            rows = [
+                item
+                for item in self.daily[(seller, provider)]
+                if start_day <= item.day <= today
+            ]
+            rows.sort(key=lambda item: item.day, reverse=True)
+            return tuple(rows)
+        grouped: dict[date, list[SellerFill]] = {}
+        for fill in self.fills.get((seller, provider), ()):
+            if fill.status is not GrantStatus.SETTLED:
+                continue
+            settled_at = fill.updated_at.astimezone(UTC)
+            if start <= settled_at < end:
+                grouped.setdefault(settled_at.date(), []).append(fill)
+        return tuple(
+            SellerDay(
+                day=day,
+                fills=len(day_fills),
+                delivered_requests=sum(f.delivered_quantity for f in day_fills),
+                weighted_tokens=sum(f.weighted_tokens for f in day_fills),
+                charged_microdollars=sum(f.charged_microdollars for f in day_fills),
+                earned_microdollars=sum(f.earned_microdollars for f in day_fills),
+                fee_microdollars=sum(f.fee_microdollars for f in day_fills),
+            )
+            for day, day_fills in sorted(grouped.items(), reverse=True)
         )
-        return tuple(rows[:days])
-
-    @property
-    def orders(self) -> list[Order]:
-        items: list[Order] | None = self.__dict__.get("_orders")
-        if items is None:
-            items = []
-            self.__dict__["_orders"] = items
-        return items
-
-    @orders.setter
-    def orders(self, value: list[Order]) -> None:
-        self.__dict__["_orders"] = value
-
-    @property
-    def buyer_fills(self) -> dict[str, list[BuyerFill]]:
-        items: dict[str, list[BuyerFill]] | None = self.__dict__.get("_buyer_fills")
-        if items is None:
-            items = {}
-            self.__dict__["_buyer_fills"] = items
-        return items
-
-    @buyer_fills.setter
-    def buyer_fills(self, value: dict[str, list[BuyerFill]]) -> None:
-        self.__dict__["_buyer_fills"] = value
-
-    @property
-    def list_orders_calls(
-        self,
-    ) -> list[tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]]:
-        calls: list[tuple[str, int, tuple[datetime, str] | None, OrderStatus | None]] | None = (
-            self.__dict__.get("_list_orders_calls")
-        )
-        if calls is None:
-            calls = []
-            self.__dict__["_list_orders_calls"] = calls
-        return calls
-
-    @property
-    def get_order_for_calls(self) -> list[tuple[str, str]]:
-        calls: list[tuple[str, str]] | None = self.__dict__.get("_get_order_for_calls")
-        if calls is None:
-            calls = []
-            self.__dict__["_get_order_for_calls"] = calls
-        return calls
-
-    @property
-    def order_fills_calls(self) -> list[tuple[str, str]]:
-        calls: list[tuple[str, str]] | None = self.__dict__.get("_order_fills_calls")
-        if calls is None:
-            calls = []
-            self.__dict__["_order_fills_calls"] = calls
-        return calls
 
     def list_orders(
         self,
@@ -422,10 +463,10 @@ class FakeViews:
         status: OrderStatus | None = None,
     ) -> tuple[Order, ...]:
         self._maybe_raise("list_orders")
-        _check_buyer_id(owner, "owner")
+        _check_id(owner, "owner")
         if not is_whole(limit) or not 1 <= limit <= MAX_ORDERS_LIMIT:
             raise RuleError(f"limit must be between 1 and {MAX_ORDERS_LIMIT}")
-        cursor = _check_buyer_cursor(before, "before", "order_id") if before is not None else None
+        cursor = _check_cursor(before, "before", "order_id") if before is not None else None
         if status is not None and not isinstance(status, OrderStatus):
             raise RuleError("status must be an OrderStatus member")
         self.list_orders_calls.append((owner, limit, before, status))
@@ -449,8 +490,8 @@ class FakeViews:
 
     def get_order_for(self, owner: str, order_id: str) -> Order:
         self._maybe_raise("get_order_for")
-        _check_buyer_id(owner, "owner")
-        _check_buyer_id(order_id, "order_id")
+        _check_id(owner, "owner")
+        _check_id(order_id, "order_id")
         self.get_order_for_calls.append((owner, order_id))
         for order in self.orders:
             if order.order_id == order_id and order.owner == owner:
@@ -459,8 +500,8 @@ class FakeViews:
 
     def order_fills(self, owner: str, order_id: str) -> tuple[BuyerFill, ...]:
         self._maybe_raise("order_fills")
-        _check_buyer_id(owner, "owner")
-        _check_buyer_id(order_id, "order_id")
+        _check_id(owner, "owner")
+        _check_id(order_id, "order_id")
         self.order_fills_calls.append((owner, order_id))
         if not any(order.order_id == order_id and order.owner == owner for order in self.orders):
             raise NotFoundError(f"order {order_id!r} does not exist")
@@ -479,9 +520,10 @@ class FakeExchange:
         *,
         grades: set[str] | None = None,
         index_levels: dict[str, int | None] | None = None,
+        now: datetime | None = None,
     ) -> None:
-        self.book = FakeBook(grades=grades)
-        self.views = FakeViews(self.book)
+        self.book = FakeBook(grades=grades, now=now)
+        self.views = FakeViews(self.book, now=now)
         self.index_levels: dict[str, int | None] = (
             dict(index_levels)
             if index_levels is not None
@@ -546,8 +588,6 @@ def make_seller_fill(
 
 
 def make_seller_day(**overrides: Any) -> SellerDay:
-    from datetime import date
-
     defaults: dict[str, Any] = {
         "day": date(2026, 12, 6),
         "fills": 3,
@@ -559,50 +599,6 @@ def make_seller_day(**overrides: Any) -> SellerDay:
     }
     defaults.update(overrides)
     return SellerDay(**defaults)
-
-
-from trusted_router.token_auction.book import Order  # noqa: E402
-from trusted_router.token_auction.lifecycle import (  # noqa: E402
-    OnDeadline,
-    OrderState,
-    OrderStatus,
-)
-from trusted_router.token_auction.views import (  # noqa: E402
-    MAX_ORDERS_LIMIT,
-    BuyerFill,
-)
-
-
-def _check_buyer_id(value: object, name: str) -> str:
-    if not isinstance(value, str):
-        raise RuleError(f"{name} must be a string")
-    if "\x00" in value:
-        raise RuleError(f"{name} cannot contain NUL characters")
-    try:
-        encoded = value.encode("utf-8")
-    except UnicodeEncodeError as exc:
-        raise RuleError(f"{name} must be valid UTF-8") from exc
-    if not encoded:
-        raise RuleError(f"{name} must be a non-empty string")
-    if len(encoded) > MAX_IDENTIFIER_BYTES:
-        raise RuleError(f"{name} must be at most {MAX_IDENTIFIER_BYTES} UTF-8 bytes")
-    return value
-
-
-def _check_buyer_cursor(value: object, name: str, id_name: str) -> tuple[datetime, str]:
-    if not isinstance(value, tuple) or len(value) != 2:
-        raise RuleError(f"{name} must be a (datetime, {id_name}) pair")
-    ts_raw, id_raw = value
-    if not isinstance(ts_raw, datetime):
-        raise RuleError(f"{name}[0] must be a timezone-aware datetime")
-    if ts_raw.tzinfo is None or ts_raw.utcoffset() is None:
-        raise RuleError(f"{name}[0] must be timezone-aware")
-    try:
-        ts = ts_raw.astimezone(UTC)
-    except OverflowError as exc:
-        raise RuleError(f"{name}[0] is out of range for UTC conversion") from exc
-    item_id = _check_buyer_id(id_raw, id_name)
-    return ts, item_id
 
 
 def make_order(

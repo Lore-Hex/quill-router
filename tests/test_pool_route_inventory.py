@@ -17,7 +17,7 @@ from tests.test_service_surface_routing import (
 from trusted_router.config import Settings
 from trusted_router.main import create_app
 
-EXPECTED_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
+EXPECTED_CONSOLE_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     {
         ("/provider/{provider}/offers", "GET"),
         ("/provider/{provider}/offers", "POST"),
@@ -33,13 +33,33 @@ EXPECTED_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     }
 )
 
-EXPECTED_POOL_PATHS: frozenset[str] = frozenset(path for path, _ in EXPECTED_POOL_ROUTE_METHODS)
+EXPECTED_PUBLIC_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("/docs/pool", "GET"),
+        ("/docs/pool", "HEAD"),
+        ("/docs/pool/", "GET"),
+        ("/docs/pool/", "HEAD"),
+    }
+)
 
+EXPECTED_CONSOLE_POOL_PATHS: frozenset[str] = frozenset(
+    path for path, _ in EXPECTED_CONSOLE_POOL_ROUTE_METHODS
+)
+EXPECTED_PUBLIC_POOL_PATHS: frozenset[str] = frozenset(
+    path for path, _ in EXPECTED_PUBLIC_POOL_ROUTE_METHODS
+)
+
+ALL_SURFACES = ("combined", "control", "public", "actions", "internal", "observer", "settle-drain")
 CONSOLE_SURFACES = ("combined", "control")
-NON_CONSOLE_SURFACES = ("public", "actions", "internal", "observer", "settle-drain")
+PUBLIC_SURFACES = ("combined", "public", "observer")
 
 
-def _build_app(surface: str, *, auction_enabled: bool) -> FastAPI:
+def _build_app(
+    surface: str,
+    *,
+    auction_enabled: bool = False,
+    auction_docs_enabled: bool = False,
+) -> FastAPI:
     extra: dict[str, object] = {}
     if auction_enabled:
         extra["auction_database_url"] = "postgresql://unused@127.0.0.1:9/unused"
@@ -48,6 +68,7 @@ def _build_app(surface: str, *, auction_enabled: bool) -> FastAPI:
         environment="test",
         service_surface=surface,
         auction_enabled=auction_enabled,
+        auction_docs_enabled=auction_docs_enabled,
         **extra,
     )
     return create_app(settings, configure_store_arg=False, init_observability=False)
@@ -55,57 +76,79 @@ def _build_app(surface: str, *, auction_enabled: bool) -> FastAPI:
 
 def _is_pool_path(path: str) -> bool:
     return (
-        path == "/console/pool"
-        or path.startswith("/console/pool/")
-        or path == "/provider/{provider}/pool"
-        or path == "/provider/{provider}/pool.csv"
+        "pool" in path.lower()
         or path == "/provider/{provider}/offers"
         or path.startswith("/provider/{provider}/offers/")
     )
 
 
-@pytest.mark.parametrize("surface", CONSOLE_SURFACES)
-def test_pool_routes_match_exact_inventory_when_enabled_and_absent_when_disabled(
-    surface: str,
+def _assert_sync_pool_handlers(
+    app: FastAPI,
+    expected_methods: frozenset[tuple[str, str]],
 ) -> None:
-    app_off = _build_app(surface, auction_enabled=False)
-    app_on = _build_app(surface, auction_enabled=True)
+    inspected: set[tuple[str, str]] = set()
+    for path, route in effective_routes(app):
+        if not _is_pool_path(path):
+            continue
+        endpoint = getattr(route, "endpoint", None)
+        assert endpoint is not None, f"{path} missing endpoint"
+        assert inspect.isfunction(endpoint), f"{path} endpoint is not a plain function"
+        assert not inspect.iscoroutinefunction(endpoint), (
+            f"{path} handler {endpoint.__qualname__} must be plain def, not async def"
+        )
+        for method in getattr(route, "methods", set()) or set():
+            inspected.add((path, method))
+    assert inspected == expected_methods
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES)
+def test_both_switches_off_mount_no_pool_routes_on_any_surface(surface: str) -> None:
+    app_off = _build_app(surface, auction_enabled=False, auction_docs_enabled=False)
+    paths_off = route_paths(app_off)
+    methods_off = route_methods(app_off)
+
+    assert not any("pool" in path.lower() for path in paths_off)
+    assert not any(_is_pool_path(path) for path in paths_off)
+    assert methods_off.isdisjoint(EXPECTED_CONSOLE_POOL_ROUTE_METHODS)
+    assert methods_off.isdisjoint(EXPECTED_PUBLIC_POOL_ROUTE_METHODS)
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES)
+def test_docs_switch_only_mounts_public_pool_docs_on_public_surfaces(surface: str) -> None:
+    app_off = _build_app(surface, auction_enabled=False, auction_docs_enabled=False)
+    app_docs = _build_app(surface, auction_enabled=False, auction_docs_enabled=True)
+
+    methods_off = route_methods(app_off)
+    methods_docs = route_methods(app_docs)
+    expected = (
+        EXPECTED_PUBLIC_POOL_ROUTE_METHODS
+        if surface in PUBLIC_SURFACES
+        else frozenset()
+    )
+
+    assert methods_docs.isdisjoint(EXPECTED_CONSOLE_POOL_ROUTE_METHODS)
+    assert methods_docs - methods_off == expected
+    pool_methods = {(path, method) for path, method in methods_docs if _is_pool_path(path)}
+    assert pool_methods == expected
+    _assert_sync_pool_handlers(app_docs, expected)
+
+
+@pytest.mark.parametrize("surface", ALL_SURFACES)
+def test_auction_enabled_mounts_exact_pool_routes_per_surface(surface: str) -> None:
+    app_off = _build_app(surface, auction_enabled=False, auction_docs_enabled=False)
+    app_on = _build_app(surface, auction_enabled=True, auction_docs_enabled=False)
 
     methods_off = route_methods(app_off)
     methods_on = route_methods(app_on)
+    expected: frozenset[tuple[str, str]] = (
+        (EXPECTED_CONSOLE_POOL_ROUTE_METHODS if surface in CONSOLE_SURFACES else frozenset())
+        | (EXPECTED_PUBLIC_POOL_ROUTE_METHODS if surface in PUBLIC_SURFACES else frozenset())
+    )
 
-    # With the switch off, none of the Pool routes exist.
-    assert methods_off.isdisjoint(EXPECTED_POOL_ROUTE_METHODS)
-    assert not any(_is_pool_path(path) for path in route_paths(app_off))
-
-    # With the switch on, the Pool paths and methods are exactly the written-out list,
-    # and the switch adds no undocumented routes.
-    pool_methods_on = {
-        (path, method) for path, method in methods_on if _is_pool_path(path)
-    }
-    assert pool_methods_on == EXPECTED_POOL_ROUTE_METHODS
-    assert methods_on - methods_off == EXPECTED_POOL_ROUTE_METHODS
-
-    # Every Pool route handler is a plain synchronous function, never a coroutine function.
-    inspected = 0
-    for path, route in effective_routes(app_on):
-        if _is_pool_path(path):
-            inspected += 1
-            endpoint = getattr(route, "endpoint", None)
-            assert endpoint is not None, f"{path} missing endpoint"
-            assert inspect.isfunction(endpoint), f"{path} endpoint is not a plain function"
-            assert not inspect.iscoroutinefunction(endpoint), (
-                f"{path} handler {endpoint.__qualname__} must be plain def, not async def"
-            )
-    assert inspected == len(EXPECTED_POOL_ROUTE_METHODS)
-
-
-@pytest.mark.parametrize("surface", NON_CONSOLE_SURFACES)
-def test_non_console_surfaces_mount_no_pool_routes_even_when_enabled(surface: str) -> None:
-    app = _build_app(surface, auction_enabled=True)
-    assert route_methods(app).isdisjoint(EXPECTED_POOL_ROUTE_METHODS)
-    assert route_paths(app).isdisjoint(EXPECTED_POOL_PATHS)
-    assert not any(_is_pool_path(path) for path in route_paths(app))
+    assert methods_on - methods_off == expected
+    pool_methods = {(path, method) for path, method in methods_on if _is_pool_path(path)}
+    assert pool_methods == expected
+    _assert_sync_pool_handlers(app_on, expected)
 
 
 def test_pool_paths_route_to_same_backend_as_console_and_provider() -> None:
@@ -118,7 +161,7 @@ def test_pool_paths_route_to_same_backend_as_console_and_provider() -> None:
     provider_backend = _emitted_backend(emitted, "/provider")
     assert console_backend == provider_backend
 
-    for path in sorted(EXPECTED_POOL_PATHS):
+    for path in sorted(EXPECTED_CONSOLE_POOL_PATHS):
         concrete = _concrete(path)
         assert URL_MAP.route_surface(concrete) == console_surface, path
         assert _emitted_backend(emitted, concrete) == console_backend, path

@@ -17,6 +17,7 @@ from trusted_router.pool_portal import (
     OfferChoice,
     PoolInputError,
     can_be_offered,
+    format_count,
     format_dollar_rate,
     format_fee_percent,
     format_fixed_price_input,
@@ -43,20 +44,39 @@ from trusted_router.token_auction.offerable import OfferablePair
 from trusted_router.token_auction.service import AuctionUnavailable, build_auction_service
 
 
-def test_pool_portal_import_does_not_touch_database_or_psycopg() -> None:
-    code = (
-        "import sys, trusted_router.pool_portal; "
-        "forbidden = ('psycopg', 'psycopg_pool', 'trusted_router.token_auction.service'); "
-        "loaded = [m for m in forbidden if m in sys.modules]; "
-        "assert not loaded, f'unexpectedly imported: {loaded}'"
+def test_pool_portal_import_opens_no_connection_and_builds_no_service() -> None:
+    fresh = (
+        "import trusted_router.pool_portal as pp; "
+        "import trusted_router.token_auction.service as svc; "
+        "assert svc._SERVICE_INSTANCE is None; "
+        "assert isinstance(pp.UNAVAILABLE_ERRORS, tuple)"
     )
-    proc = subprocess.run(  # noqa: S603
-        [sys.executable, "-c", code],
+    proc_fresh = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", fresh],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert proc.returncode == 0, proc.stderr
+    assert proc_fresh.returncode == 0, proc_fresh.stderr
+
+    guarded = (
+        "import psycopg, psycopg_pool, trusted_router.token_auction.service as svc\n"
+        "def _fail(*a, **kw):\n"
+        "    raise AssertionError('unexpected call at import')\n"
+        "psycopg.connect = _fail\n"
+        "psycopg_pool.ConnectionPool = _fail\n"
+        "svc.get_auction_service = _fail\n"
+        "svc.build_auction_service = _fail\n"
+        "import trusted_router.pool_portal\n"
+        "assert svc._SERVICE_INSTANCE is None\n"
+    )
+    proc_guarded = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", guarded],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_guarded.returncode == 0, proc_guarded.stderr
 
 
 @pytest.mark.parametrize(
@@ -266,6 +286,11 @@ def test_price_rate_and_percent_formatting() -> None:
 
     ts = datetime(2026, 12, 6, 9, 5, 0, tzinfo=UTC)
     assert format_utc_datetime(ts) == "2026-12-06 09:05 UTC"
+
+    assert format_count(0) == "0"
+    assert format_count(999) == "999"
+    assert format_count(1_000) == "1,000"
+    assert format_count(1_250_000) == "1,250,000"
 
 
 def test_offer_choices_and_qualifying_models_honor_configured_grades(

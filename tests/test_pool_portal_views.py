@@ -98,6 +98,10 @@ def test_provider_fills_validators() -> None:
         with pytest.raises(RuleError):
             views.provider_fills("seller-1", "chutes", before=bad_before)  # type: ignore[arg-type]
 
+    for bad_days in (0, -1, MAX_DAILY_DAYS + 1, True, 7.0, "30"):
+        with pytest.raises(RuleError):
+            views.provider_fills("seller-1", "chutes", days=bad_days)  # type: ignore[arg-type]
+
 
 def test_provider_daily_validators() -> None:
     views = PortalViews(_UnusedPool())  # type: ignore[arg-type]
@@ -541,3 +545,279 @@ def test_portal_views_read_only_and_timeout(env: PortalViewsEnv) -> None:
     short = PortalViews(env.pool, statement_timeout_ms=50)
     with pytest.raises(ViewTimeout), short._read_tx() as conn:
         conn.execute("SELECT pg_sleep(1)")
+
+
+def test_provider_fills_days_matches_provider_daily_utc_window(
+    env: PortalViewsEnv,
+) -> None:
+    env.book.add_grade("pro")
+    env.book.place_offer(
+        offer_id="s1-a",
+        grade="pro",
+        owner="seller-1",
+        provider="prov-a",
+        model="m/a",
+        limit_price=10_000_000,
+        max_concurrency=20,
+    )
+    env.book.resume_offer("s1-a")
+
+    for oid in ("ord-before", "ord-at-start", "ord-inside", "ord-unsettled"):
+        _place_funded_order(
+            env.book,
+            order_id=oid,
+            grade="pro",
+            owner="buyer-1",
+            limit_price=20_000_000,
+            quantity=5,
+        )
+    res = env.book.run_round("pro")
+    assert len(res.grants) == 4
+    grants_by_order = {g.order_id: g for g in res.grants}
+
+    g_before = grants_by_order["ord-before"]
+    g_at_start = grants_by_order["ord-at-start"]
+    g_inside = grants_by_order["ord-inside"]
+    g_unsettled = grants_by_order["ord-unsettled"]
+
+    for oid, delivered, in_tok, out_tok in (
+        ("ord-before", 5, 90_000, 10_000),
+        ("ord-at-start", 4, 10_000, 2_500),
+        ("ord-inside", 5, 20_000, 5_000),
+    ):
+        claimed = env.book.claim_grants("gw-1", order_id=oid, limit=1)
+        assert len(claimed) == 1
+        env.book.settle_grant(
+            claimed[0].grant_id,
+            "gw-1",
+            delivered_quantity=delivered,
+            input_tokens=in_tok,
+            output_tokens=out_tok,
+            fee_bps=550,
+        )
+    # Claim the 4th grant and leave it unsettled.
+    claimed_unsettled = env.book.claim_grants("gw-1", order_id="ord-unsettled", limit=1)
+    assert len(claimed_unsettled) == 1
+
+    days = 7
+    today = env.db_now().astimezone(UTC).date()
+    today_start = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    period_start = today_start - timedelta(days=days - 1)
+    inside_ts = period_start + timedelta(days=2, hours=10)
+    unsettled_ts = period_start + timedelta(days=3, hours=10)
+
+    # 1. Settled just before the first UTC instant of the period.
+    env.set_grant_timestamps(
+        g_before.grant_id,
+        created_at=period_start - timedelta(minutes=2),
+        updated_at=period_start - timedelta(microseconds=1),
+    )
+    # 2. Created before the period, settled at the exact first UTC instant of the period.
+    env.set_grant_timestamps(
+        g_at_start.grant_id,
+        created_at=period_start - timedelta(minutes=10),
+        updated_at=period_start,
+    )
+    # 3. Settled inside the period.
+    env.set_grant_timestamps(
+        g_inside.grant_id,
+        created_at=inside_ts,
+        updated_at=inside_ts + timedelta(minutes=5),
+    )
+    # 4. Unsettled (claimed) inside the period.
+    env.set_grant_timestamps(
+        g_unsettled.grant_id,
+        created_at=unsettled_ts,
+        updated_at=unsettled_ts + timedelta(minutes=1),
+    )
+
+    fills = env.views.provider_fills("seller-1", "prov-a", limit=50, days=days)
+    daily = env.views.provider_daily("seller-1", "prov-a", days=days)
+
+    assert [f.grant_id for f in fills] == [g_inside.grant_id, g_at_start.grant_id]
+    assert all(f.status is GrantStatus.SETTLED for f in fills)
+    assert [d.day for d in daily] == [inside_ts.date(), period_start.date()]
+    assert sum(d.fills for d in daily) == len(fills) == 2
+    assert sum(d.delivered_requests for d in daily) == sum(f.delivered_quantity for f in fills)
+    assert sum(d.weighted_tokens for d in daily) == sum(f.weighted_tokens for f in fills)
+    assert sum(d.charged_microdollars for d in daily) == sum(f.charged_microdollars for f in fills)
+    assert sum(d.earned_microdollars for d in daily) == sum(f.earned_microdollars for f in fills)
+    assert sum(d.fee_microdollars for d in daily) == sum(f.fee_microdollars for f in fills)
+
+    # Without days, provider_fills still returns all four grants.
+    assert len(env.views.provider_fills("seller-1", "prov-a", limit=50)) == 4
+
+
+def test_provider_fills_second_page_interleaved_providers_keeps_provider_scope(
+    env: PortalViewsEnv,
+) -> None:
+    env.book.add_grade("pro")
+    env.book.place_offer(
+        offer_id="s1-a",
+        grade="pro",
+        owner="seller-1",
+        provider="prov-a",
+        model="m/a",
+        limit_price=10_000_000,
+        max_concurrency=2,
+    )
+    env.book.resume_offer("s1-a")
+    env.book.place_offer(
+        offer_id="s1-b",
+        grade="pro",
+        owner="seller-1",
+        provider="prov-b",
+        model="m/b",
+        limit_price=10_000_000,
+        max_concurrency=2,
+    )
+    env.book.resume_offer("s1-b")
+
+    grants_a: list[str] = []
+    grants_b: list[str] = []
+    for round_idx in range(3):
+        order_id = f"ord-interleave-{round_idx}"
+        _place_funded_order(
+            env.book,
+            order_id=order_id,
+            grade="pro",
+            owner="buyer-1",
+            limit_price=20_000_000,
+            quantity=4,
+        )
+        res = env.book.run_round("pro")
+        assert len(res.grants) == 2
+        g_a = next(g for g in res.grants if g.offer_id == "s1-a")
+        g_b = next(g for g in res.grants if g.offer_id == "s1-b")
+        claimed = env.book.claim_grants("gw-1", order_id=order_id, limit=10)
+        assert len(claimed) == 2
+        for grant in (g_a, g_b):
+            env.book.settle_grant(
+                grant.grant_id,
+                "gw-1",
+                delivered_quantity=grant.quantity,
+                input_tokens=5_000,
+                output_tokens=1_000,
+                fee_bps=550,
+            )
+        grants_a.append(g_a.grant_id)
+        grants_b.append(g_b.grant_id)
+
+    # Interleave timestamps strictly: a0 < b0 < a1 < b1 < a2 < b2.
+    base = env.db_now() - timedelta(minutes=30)
+    interleaved = [
+        grants_a[0],
+        grants_b[0],
+        grants_a[1],
+        grants_b[1],
+        grants_a[2],
+        grants_b[2],
+    ]
+    for step, gid in enumerate(interleaved):
+        ts = base + timedelta(minutes=step)
+        env.set_grant_timestamps(gid, created_at=ts, updated_at=ts)
+
+    def _walk_pages(provider: str, *, days: int | None) -> list[SellerFill]:
+        collected: list[SellerFill] = []
+        cursor: tuple[datetime, str] | None = None
+        for _ in range(10):
+            page = env.views.provider_fills(
+                "seller-1",
+                provider,
+                limit=1,
+                before=cursor,
+                days=days,
+            )
+            if not page:
+                break
+            assert len(page) == 1
+            collected.append(page[0])
+            cursor = (page[-1].created_at, page[-1].grant_id)
+        return collected
+
+    for days_arg in (None, 7):
+        rows_a = _walk_pages("prov-a", days=days_arg)
+        assert [row.grant_id for row in rows_a] == list(reversed(grants_a))
+        assert all(row.offer_id == "s1-a" and row.model == "m/a" for row in rows_a)
+
+        rows_b = _walk_pages("prov-b", days=days_arg)
+        assert [row.grant_id for row in rows_b] == list(reversed(grants_b))
+        assert all(row.offer_id == "s1-b" and row.model == "m/b" for row in rows_b)
+
+
+def test_provider_daily_ignores_unsettled_grants_on_same_day(
+    env: PortalViewsEnv,
+) -> None:
+    env.book.add_grade("pro")
+    env.book.place_offer(
+        offer_id="s1-a",
+        grade="pro",
+        owner="seller-1",
+        provider="prov-a",
+        model="m/a",
+        limit_price=10_000_000,
+        max_concurrency=30,
+    )
+    env.book.resume_offer("s1-a")
+
+    for oid in ("ord-settled", "ord-claimed", "ord-offered"):
+        _place_funded_order(
+            env.book,
+            order_id=oid,
+            grade="pro",
+            owner="buyer-1",
+            limit_price=20_000_000,
+            quantity=5,
+        )
+    res = env.book.run_round("pro")
+    assert len(res.grants) == 3
+    by_order = {g.order_id: g for g in res.grants}
+
+    g_settled = by_order["ord-settled"]
+    g_claimed = by_order["ord-claimed"]
+    g_offered = by_order["ord-offered"]
+
+    claimed_settled = env.book.claim_grants("gw-1", order_id="ord-settled", limit=1)
+    assert len(claimed_settled) == 1
+    env.book.settle_grant(
+        g_settled.grant_id,
+        "gw-1",
+        delivered_quantity=4,
+        input_tokens=12_000,
+        output_tokens=3_000,
+        fee_bps=550,
+    )
+    claimed_open = env.book.claim_grants("gw-1", order_id="ord-claimed", limit=1)
+    assert len(claimed_open) == 1
+
+    today = env.db_now().astimezone(UTC).date()
+    same_day = datetime(today.year, today.month, today.day, tzinfo=UTC)
+    for grant in (g_settled, g_claimed, g_offered):
+        env.set_grant_timestamps(grant.grant_id, created_at=same_day, updated_at=same_day)
+
+    all_fills = env.views.provider_fills("seller-1", "prov-a", limit=50)
+    assert {f.status for f in all_fills} == {
+        GrantStatus.SETTLED,
+        GrantStatus.CLAIMED,
+        GrantStatus.OFFERED,
+    }
+
+    daily = env.views.provider_daily("seller-1", "prov-a", days=7)
+    expected_wt = weighted_tokens(input_tokens=12_000, output_tokens=3_000)
+    expected_charge = usage_cost_microdollars(
+        g_settled.price,
+        input_tokens=12_000,
+        output_tokens=3_000,
+    )
+    expected_earned, expected_fee = split_fee(expected_charge, 550)
+    assert daily == (
+        SellerDay(
+            day=today,
+            fills=1,
+            delivered_requests=4,
+            weighted_tokens=expected_wt,
+            charged_microdollars=expected_charge,
+            earned_microdollars=expected_earned,
+            fee_microdollars=expected_fee,
+        ),
+    )

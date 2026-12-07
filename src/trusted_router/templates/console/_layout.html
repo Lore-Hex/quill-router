@@ -79,7 +79,7 @@
       <div class="sidebar-group">
         <div class="sidebar-label">Provider operations</div>
         <a href="/provider/{{ selected_provider }}" class="sidebar-link{{ ' active' if not active else '' }}">Overview</a>
-        <a href="/provider/{{ selected_provider }}#request-export" class="sidebar-link">Request export</a>
+        <a href="{{ '/provider/' ~ selected_provider if active in ('pool-offers', 'pool-statement') else '' }}#request-export" class="sidebar-link">Request export</a>
         <a href="/providers/marketplace" class="sidebar-link">Reliability contract</a>
         {% if pool_enabled %}
         <a href="/provider/{{ selected_provider }}/offers" class="sidebar-link{{ ' active' if active == 'pool-offers' else '' }}">Pool offers</a>

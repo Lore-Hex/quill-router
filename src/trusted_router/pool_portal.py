@@ -7,17 +7,38 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, TypeVar
+
+import psycopg
+import psycopg_pool
+from fastapi import HTTPException
 
 from trusted_router.catalog_registry import MODELS
 from trusted_router.config import Settings
 from trusted_router.storage_models import AuthSession
 from trusted_router.token_auction import lifecycle, offerable, pricing
+from trusted_router.token_auction.service import AuctionUnavailable
+from trusted_router.token_auction.views import ViewTimeout
+
+log = logging.getLogger("trusted_router.pool_portal")
+
+_T = TypeVar("_T")
+
+UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
+    AuctionUnavailable,
+    ViewTimeout,
+    psycopg.OperationalError,
+    psycopg_pool.PoolTimeout,
+    psycopg.errors.UndefinedTable,
+    psycopg.errors.UndefinedColumn,
+    psycopg.errors.InsufficientPrivilege,
+)
 
 _MAX_IDENTIFIER_BYTES = 255
 _MAX_NUMERIC_INPUT_CHARS = 64
@@ -292,6 +313,11 @@ def format_fixed_price_input(price: int) -> str:
     return f"{whole}.{frac_text}"
 
 
+def format_count(value: int) -> str:
+    """Format an integer count with thousands separators for HTML display."""
+    return f"{int(value):,}"
+
+
 def format_utc_datetime(value: datetime) -> str:
     """Format a timezone-aware datetime as a compact UTC timestamp."""
     return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
@@ -311,48 +337,12 @@ def pool_offers_csrf_token(session: AuthSession, user_id: str, provider: str) ->
     ).hexdigest()
 
 
-from typing import TypeVar as _TypeVar  # noqa: E402
-
-_T = _TypeVar("_T")
-_UNAVAILABLE_ERRORS_CACHE: tuple[type[BaseException], ...] | None = None
-
-
-def _load_unavailable_errors() -> tuple[type[BaseException], ...]:
-    global _UNAVAILABLE_ERRORS_CACHE
-    if _UNAVAILABLE_ERRORS_CACHE is None:
-        import psycopg
-        import psycopg_pool
-
-        from trusted_router.token_auction.service import AuctionUnavailable
-        from trusted_router.token_auction.views import ViewTimeout
-
-        _UNAVAILABLE_ERRORS_CACHE = (
-            AuctionUnavailable,
-            ViewTimeout,
-            psycopg.OperationalError,
-            psycopg_pool.PoolTimeout,
-        )
-    return _UNAVAILABLE_ERRORS_CACHE
-
-
-def __getattr__(name: str) -> Any:
-    if name == "UNAVAILABLE_ERRORS":
-        return _load_unavailable_errors()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 def call_exchange(fn: Callable[[], _T]) -> _T:
     """Run an exchange call, turning Pool unavailability into HTTP 503."""
-    import logging
-
-    from fastapi import HTTPException
-
     try:
         return fn()
-    except _load_unavailable_errors():
-        logging.getLogger("trusted_router.pool_portal").exception(
-            "pool_portal.exchange_unavailable"
-        )
+    except UNAVAILABLE_ERRORS:
+        log.exception("pool_portal.exchange_unavailable")
         raise HTTPException(
             status_code=503,
             detail="Pool is temporarily unavailable",

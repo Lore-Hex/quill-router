@@ -123,23 +123,29 @@ def _order_view(order: Order) -> _OrderView:
         limit_secondary = None
 
     st = order.state
+    fmt = pool_portal.format_count
     requests_note: str | None = None
     if st.status is OrderStatus.REJECTED:
         requests_summary = "Nothing was held or run."
     elif st.status in {OrderStatus.CANCELED, OrderStatus.EXPIRED}:
         left = st.quantity - st.done - st.granted
-        requests_summary = f"{st.done} finished, {st.granted} running, {left} not filled"
+        requests_summary = (
+            f"{fmt(st.done)} finished, {fmt(st.granted)} running, {fmt(left)} not filled"
+        )
         if left > 0:
             if st.status is OrderStatus.EXPIRED and order.on_deadline is OnDeadline.SPOT:
                 requests_note = (
-                    f"The {left} requests not filled were sent to run at the ordinary price; "
+                    f"The {fmt(left)} requests not filled were sent to run at the ordinary price; "
                     "they are billed as ordinary requests and show under Observability, not here."
                 )
             else:
-                requests_note = f"The {left} requests not filled were not run and not charged."
+                requests_note = (
+                    f"The {fmt(left)} requests not filled were not run and not charged."
+                )
     else:
         requests_summary = (
-            f"{st.quantity} requests: {st.done} finished, {st.granted} running, {st.open} waiting"
+            f"{fmt(st.quantity)} requests: {fmt(st.done)} finished, "
+            f"{fmt(st.granted)} running, {fmt(st.open)} waiting"
         )
 
     if st.status is OrderStatus.REJECTED:
@@ -197,7 +203,10 @@ def _fill_view(fill: BuyerFill) -> _FillView:
         model_name=model_name,
         model_id=fill.model,
         provider_display=fill.provider if fill.provider else "Not named",
-        delivered_text=f"{fill.delivered_quantity} of {fill.quantity} requests delivered",
+        delivered_text=(
+            f"{pool_portal.format_count(fill.delivered_quantity)} of "
+            f"{pool_portal.format_count(fill.quantity)} requests delivered"
+        ),
         price_display=f"{inp} per million input tokens and {out} per million output tokens",
         status_label=_GRANT_STATUS_LABELS.get(fill.status, fill.status.value),
         status_tone=_GRANT_STATUS_TONES.get(fill.status, ""),
@@ -289,7 +298,8 @@ def register(app: FastAPI) -> None:
         total_fills = len(newest_first)
         visible_fills = newest_first[:_MAX_VISIBLE_FILLS]
         fills_truncation_notice = (
-            f"Showing the newest {_MAX_VISIBLE_FILLS} of {total_fills} fills."
+            f"Showing the newest {pool_portal.format_count(_MAX_VISIBLE_FILLS)} of "
+            f"{pool_portal.format_count(total_fills)} fills."
             if total_fills > _MAX_VISIBLE_FILLS
             else None
         )
@@ -304,6 +314,7 @@ def register(app: FastAPI) -> None:
             order=_order_view(order),
             fills=[_fill_view(fill) for fill in visible_fills],
             total_fills=total_fills,
+            total_fills_display=pool_portal.format_count(total_fills),
             fills_truncation_notice=fills_truncation_notice,
         )
         return HTMLResponse(html, headers=_HEADERS)
