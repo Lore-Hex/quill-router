@@ -4729,8 +4729,7 @@
       "upstream_id": "inclusionAI/Ling-3.2-air",
       "context_length": 262144,
       "supported_features": [],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 500000,
       "output_token_price_per_m": 1000000
     },
@@ -5125,8 +5124,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 92500,
       "output_token_price_per_m": 95000
     },
@@ -5150,8 +5148,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 217500,
       "output_token_price_per_m": 247500
     },
