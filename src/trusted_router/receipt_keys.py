@@ -55,12 +55,15 @@ def b64url_encode(value: bytes) -> str:
 
 
 def _padding_is_called_for(value: str) -> bool:
-    """Whether `value` ends in no more "=" than its length calls for.
+    """Whether `value` ends in no more "=" than would bring the rest of it
+    up to a whole number of four-character groups.
 
     Python releases differ on "=" characters that follow a whole number of
     base64 groups: the strict decoder of older releases passes them over,
     and newer ones refuse them. Judging them here keeps the answer the same
-    on every release.
+    on every release. A text that is one character over a whole number of
+    groups before its "=" is not judged here: the decoder refuses it on
+    every release.
     """
     body = value.rstrip("=")
     return len(value) - len(body) <= -len(body) % 4

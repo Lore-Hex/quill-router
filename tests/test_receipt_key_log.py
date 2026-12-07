@@ -5766,12 +5766,45 @@ def test_base64_reader_answers_as_a_reading_by_hand_does(
 
 
 @_EITHER_DECODER
+def test_base64_reader_takes_any_character_of_either_alphabet_at_the_end_of_a_text(
+    monkeypatch: pytest.MonkeyPatch, lenient_decoder: bool
+) -> None:
+    # Only the padding character is taken off the end of a text before its
+    # padding is judged. So a text may end in a run of any length of any
+    # character of either alphabet, after none to three other characters
+    # and before none to three padding characters.
+    if lenient_decoder:
+        monkeypatch.setattr(binascii, "a2b_base64", _decoder_that_passes_surplus_padding_over())
+    assert len(_BASE64_PLACES) == 66
+    assert _base64_read_by_hand("xxxx") == bytes([0xC7, 0x1C, 0x71])
+    read = 0
+    for char in _BASE64_PLACES:
+        for lead in ("", "A", "AA", "AAA"):
+            for run in range(1, 9):
+                for pads in range(4):
+                    text = lead + char * run + "=" * pads
+                    expected = _base64_read_by_hand(text)
+                    if expected is None:
+                        with pytest.raises(ValueError, match="^invalid base64url value$"):
+                            receipt_keys_module.b64url_decode(text)
+                    else:
+                        assert receipt_keys_module.b64url_decode(text) == expected, text
+                        read += 1
+    # Of the 128 texts a character has, 48 are texts: a whole number of
+    # groups takes no padding, two characters over take up to two, three
+    # over take up to one, and one over is no text.
+    assert read == 66 * 48
+
+
+@_EITHER_DECODER
 def test_an_azure_runtime_value_given_as_text_is_read_as_a_reading_by_hand_does(
     monkeypatch: pytest.MonkeyPatch, lenient_decoder: bool
 ) -> None:
     # The same comparison where an Azure runtime value given as text is
     # read: every text of up to six characters from the characters of
-    # "e30=" (an empty JSON object) and of "eyB9" (one with a space in it).
+    # "e30=" (an empty JSON object, with its padding) and from those of
+    # "eyB9=" ("eyB9" is an object with a space in it and takes no
+    # padding). Then one longer text that uses both alphabets at once.
     if lenient_decoder:
         monkeypatch.setattr(binascii, "a2b_base64", _decoder_that_passes_surplus_padding_over())
     assert _base64_read_by_hand("e30") == _base64_read_by_hand("e30=") == b"{}"
@@ -5798,6 +5831,10 @@ def test_an_azure_runtime_value_given_as_text_is_read_as_a_reading_by_hand_does(
                 assert receipt_keys_module._decode_json_runtime_value(text) == expected, text
                 objects += expected is not None
     assert objects >= 3
+    both_alphabets = "eyJwIjogIj4/Pj8-PyJ9"
+    assert "/" in both_alphabets and "-" in both_alphabets
+    assert by_hand(both_alphabets) == {"p": ">?>?>?"}
+    assert receipt_keys_module._decode_json_runtime_value(both_alphabets) == {"p": ">?>?>?"}
 
 
 _RAW_CONTROL_CHARACTERS = (0x00, 0x09, 0x0A, 0x0D, 0x1F)
