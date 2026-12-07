@@ -2,7 +2,7 @@
   "provider": "nvidia-nim",
   "source": "https://integrate.api.nvidia.com/v1/models",
   "pricing_source": "https://docs.api.nvidia.com/nim/docs/run-anywhere",
-  "generated_at": "2026-12-07T05:28:17Z",
+  "generated_at": "2026-12-07T07:28:47Z",
   "model_count": 134,
   "models": [
     {

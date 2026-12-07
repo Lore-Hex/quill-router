@@ -298,10 +298,10 @@
   },
   "featherless": {
     "card_version": 2,
-    "model_count": 123,
+    "model_count": 124,
     "name": "Featherless AI",
     "privacy": "Zero retention",
-    "route_count": 123,
+    "route_count": 124,
     "route_mode": "Prepaid",
     "slug": "featherless"
   },
@@ -649,10 +649,10 @@
   },
   "novita": {
     "card_version": 2,
-    "model_count": 48,
+    "model_count": 49,
     "name": "Novita AI",
     "privacy": "Policy documented",
-    "route_count": 96,
+    "route_count": 98,
     "route_mode": "Prepaid + BYOK",
     "slug": "novita"
   },
