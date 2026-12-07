@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import traceback
 from collections import defaultdict, deque
 from heapq import nsmallest
 from urllib.parse import quote
@@ -280,10 +281,18 @@ def main():
                           **receipt}), flush=True)
 
 
+def failure(exc):
+    """What failed, as code positions. An error's text can hold row data; it is never logged."""
+    ours = [f for f in traceback.extract_tb(exc.__traceback__)
+            if os.path.dirname(f.filename) == os.path.dirname(__file__)]
+    return {'severity': 'ERROR', 'event': 'growth.partition_shadow_failed',
+            'error_type': type(exc).__name__,
+            'failed_at': [f'{os.path.basename(f.filename)}:{f.lineno} {f.name}' for f in ours[-3:]]}
+
+
 if __name__ == '__main__':
     try:
         main()
     except Exception as exc:
-        print(json.dumps({'severity': 'ERROR', 'event': 'growth.partition_shadow_failed',
-                          'error_type': type(exc).__name__}), flush=True)
+        print(json.dumps(failure(exc)), flush=True)
         raise SystemExit(1) from None

@@ -35,11 +35,14 @@ are v2 contracts; they do not change v1's existing publication ordering.
 
 ## Start the shadow
 
-1. Require a normal green main release of the growth worker image containing
-   the shadow entry point. Record its Artifact Registry digest from
+1. Require a normal green main release of the growth worker through
    **Deploy marketing analytics worker**. Keep both live collector flags.
-2. Use the isolated Terraform root in `ops/growth-partition-shadow` with that image:
-   `terraform init`, `terraform plan -var verified_image=REGISTRY@sha256:DIGEST -out=shadow.plan`.
+   Terraform gives the shadow the image the worker runs, and that workflow
+   then updates both jobs on every release. **They must run the same code:**
+   the shadow recomputes the worker's rows, so on another version it reports
+   rows the two label differently as mismatches.
+2. Use the isolated Terraform root in `ops/growth-partition-shadow`:
+   `terraform init`, `terraform plan -out=shadow.plan`.
    Inspect the saved plan; no IAM policy replacement or changes to the live
    worker, its token, its scheduler, or its retention are expected. Apply only
    the reviewed plan using a deployment-capable identity.
@@ -48,6 +51,8 @@ are v2 contracts; they do not change v1's existing publication ordering.
    after a long gap or a new ISO week bootstraps a hash-only namespace.
    Twenty-one-day lifecycle expiry applies only to the separate shadow bucket.
    A stale legacy source is not a successful soak, even if hashes agree.
+   On `growth.partition_shadow_failed`, `failed_at` names the code that failed.
+   First compare the two jobs' images.
 4. To stop, pause only the shadow scheduler. The live job does not consume its
    manifest or any of its data. No Axiom rollback is necessary in shadow mode.
 
