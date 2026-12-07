@@ -1167,6 +1167,84 @@ class Store(Protocol):
 
     # Generations + activity --------------------------------------------------
     def add_generation(self, generation: Generation) -> None: ...
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        """Record usage that has already been paid for. No money moves.
+
+        Writes one generation record and queues its Activity row, exactly
+        once per ``generation.id``. Returns ``True`` when this call recorded
+        the generation and ``False`` when a record with that id already
+        existed.
+
+        Settlement is the only other writer of a generation record and its
+        Activity row, and it also charges. A caller that took the buyer's
+        money earlier, as a hold, calls this instead, so the usage still
+        shows on the Activity page, in ``GET /generation``, in the usage
+        series and in the analytics rows.
+
+        Exactly once. A call with an id that is already recorded changes
+        nothing: the stored record stays as first written, whatever the
+        replay carries, and no second Activity row is queued. Concurrent
+        first calls resolve to one ``True``; the others answer ``False`` and
+        none raises because another won. The existence check, the record and
+        the Activity row commit in one transaction: on Spanner a read by
+        primary key followed by inserts; on PostgreSQL an insert-once of the
+        generation entity that gates the outbox insert; in memory under the
+        store lock, where the store keeps its own copy. Like any write the
+        call can fail on a storage outage or on sustained contention; calling
+        again with the same generation is then safe.
+
+        No money, no counters. Never changes a credit balance, never writes a
+        credit movement or a reservation, never touches an API key's usage or
+        limit counters, never records a provider benchmark sample, never
+        records earnings or a payout.
+
+        Refusals. A ``ValueError`` before anything is read or written, the
+        same on every backend; ``prepaid_usage.validate_prepaid_generation``
+        lists the rules and their order. In short: ``id`` (at most 128
+        characters), ``workspace_id`` (64) and ``key_hash`` (128) must be
+        text; the cost, the token counts and the durations must be whole
+        numbers of at least zero; ``usage_type`` must be Credits; no markup;
+        ``created_at`` must be a UTC time in the form ``iso_now()`` writes.
+        A refused generation leaves nothing behind and does not use up its
+        id.
+
+        Activity delivery. The Activity row goes to the backend's
+        operational-analytics writer. With the durable outbox (what
+        production runs) it is one outbox row in the same transaction. With
+        no writer configured the generation is still recorded, ``True`` is
+        still returned and nothing is queued. The direct sink does not ride
+        the transaction, by design: there a call that loses a race, or whose
+        transaction is retried, may publish its row again, and the analytics
+        table collapses rows that share an id and a ``created_at``.
+
+        How long ``False`` is answered: for as long as the backend holds the
+        record. Spanner with generation records deletes the row 30 days after
+        it was written, so a replay later than that records again; a caller
+        that may replay that late needs its own applied marker.
+
+        What a Pool fill sets (the constants are in ``prepaid_usage``):
+        ``provider = "pool"``, the marker analytics queries filter on, which
+        is never a provider registry key and which no buyer-visible shape
+        shows; ``provider_name = pool_provider_name(name)``, ``"Pool"`` or,
+        once the seller chose to be named, ``"<name> via Pool"``; ``model``
+        the model that served and ``requested_model`` the alias the buyer
+        asked for; ``usage_type = UsageType.CREDITS``;
+        ``total_cost_microdollars`` what the fill cost the buyer;
+        ``key_hash`` the buyer key's ``ApiKey.hash`` (the key id, not its
+        ``lookup_hash``): per-key Activity filters match on it, and a scoped
+        key reads through ``GET /generation`` only the generations it made;
+        ``streamed = False`` and ``usage_estimated = False``; and one
+        ``created_at`` that is the same on every replay. The method itself
+        does not require these values.
+
+        Known limits of this version. The usage is not added to any API
+        key's usage counter. The credits page's own "used" total does not
+        include it: the money left the balance earlier, as a hold. No
+        provider benchmark sample is written, so the usage is in no provider
+        benchmark and no public leaderboard. Spanner's generation records do
+        not keep ``tool_calls``.
+        """
+        ...
     def record_client_events_batch(self, payload: dict[str, Any]) -> None: ...
     def record_provider_benchmark(self, sample: ProviderBenchmarkSample) -> None: ...
     def provider_benchmark_samples(

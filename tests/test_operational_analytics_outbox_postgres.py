@@ -1550,3 +1550,401 @@ def test_dsql_is_not_sent_a_statement_timeout_it_rejects() -> None:
     store._supports_statement_timeout = True  # stock Postgres
     store._bound_statement(_Conn(), 3.0)
     assert executed == ["SET LOCAL statement_timeout = '3s'"], executed
+
+
+# --------------------------------------------------------------------------
+# Prepaid generations (PostgresStore.record_prepaid_generation)
+# --------------------------------------------------------------------------
+
+
+def _prepaid_pool_generation(
+    generation_id: str = "gen-pg-prepaid-1",
+    *,
+    cost: int = 420_000,
+    provider_name: str = "Pool",
+    model: str = "openai/gpt-4o-mini",
+) -> Generation:
+    from trusted_router.prepaid_usage import POOL_PROVIDER
+
+    return Generation(
+        id=generation_id,
+        request_id=f"req-{generation_id}",
+        workspace_id="ws-prepaid-pg-1",
+        key_hash="key-hash-prepaid-pg-1",
+        model=model,
+        requested_model="pool/fast",
+        provider=POOL_PROVIDER,
+        provider_name=provider_name,
+        app="Pool Buyer App",
+        tokens_prompt=150,
+        tokens_completion=50,
+        total_cost_microdollars=cost,
+        usage_type=UsageType.CREDITS,
+        speed_tokens_per_second=0.0,
+        finish_reason="stop",
+        status="success",
+        streamed=False,
+        usage_estimated=False,
+        created_at="2026-08-20T12:00:00Z",
+    )
+
+
+def _sqlite_prepaid_postgres_store(
+    *,
+    outbox_enabled: bool = True,
+) -> tuple[Any, _SqliteConn, list[int]]:
+    """Build a real PostgresStore wired to SQLite loaded with the real DDL.
+
+    Loads both ``tr_entities`` and ``tr_operational_analytics_outbox`` from
+    ``storage_postgres_schema.sql`` so ``_insert_entity_once_tx``,
+    ``get_generation``, and ``PostgresOperationalAnalyticsOutbox.enqueue_activity_tx``
+    execute their production SQL against the real composite primary keys.
+    """
+    import contextlib
+
+    import trusted_router.storage_postgres as storage_postgres
+
+    schema = Path(storage_postgres.__file__).with_name("storage_postgres_schema.sql").read_text()
+    sqlite3.register_converter("TIMESTAMPTZ", lambda raw: dt.datetime.fromisoformat(raw.decode()))
+    raw = sqlite3.connect(":memory:", detect_types=sqlite3.PARSE_DECLTYPES)
+    raw.isolation_level = None
+    for statement in storage_postgres._split_sql_statements(schema):
+        if statement.startswith(
+            ("CREATE TABLE IF NOT EXISTS tr_entities", f"CREATE TABLE IF NOT EXISTS {OUTBOX_TABLE}")
+        ):
+            raw.execute(statement)
+
+    class _EntitiesAndOutboxConn(_SqliteConn):
+        def execute(self, sql: str, params: tuple[Any, ...] = (), **kwargs: Any) -> Any:
+            return super().execute(sql.replace("::jsonb", ""), params, **kwargs)
+
+    conn = _EntitiesAndOutboxConn(raw)
+    tx_opens: list[int] = []
+
+    class _SingleConnPool:
+        @contextlib.contextmanager
+        def connection(self) -> Any:
+            tx_opens.append(1)
+            yield conn
+
+    store = storage_postgres.PostgresStore.__new__(storage_postgres.PostgresStore)
+    store._pool = _SingleConnPool()  # type: ignore[assignment]
+    store._transaction_attempts = 4
+    store._operational_analytics_outbox = (
+        PostgresOperationalAnalyticsOutbox(store._run_transaction) if outbox_enabled else None
+    )
+    return store, conn, tx_opens
+
+
+def test_postgres_record_prepaid_generation_is_exactly_once_against_real_ddl() -> None:
+    store, conn, _ = _sqlite_prepaid_postgres_store(outbox_enabled=True)
+    first = _prepaid_pool_generation("gen-pg-prepaid-once", cost=333_000)
+    replay = _prepaid_pool_generation(
+        "gen-pg-prepaid-once",
+        cost=999_000,
+        provider_name="Mutated via Pool",
+        model="anthropic/claude-haiku-4.5",
+    )
+
+    assert [
+        store.record_prepaid_generation(first),
+        store.record_prepaid_generation(replay),
+        store.record_prepaid_generation(replay),
+    ] == [True, False, False]
+
+    stored = store.get_generation("gen-pg-prepaid-once")
+    assert stored == first
+
+    entity_rows = conn._raw.execute(
+        "SELECT kind, id, body FROM tr_entities WHERE kind = 'generation'"
+    ).fetchall()
+    assert len(entity_rows) == 1
+    assert entity_rows[0][0] == "generation"
+    assert entity_rows[0][1] == "gen-pg-prepaid-once"
+
+    outbox_rows = conn._raw.execute(
+        "SELECT shard, event_kind, event_id, payload FROM tr_operational_analytics_outbox"
+    ).fetchall()
+    assert len(outbox_rows) == 1
+    shard, event_kind, event_id, raw_payload = outbox_rows[0]
+    assert event_kind == ACTIVITY_EVENT_KIND
+    assert event_id == "gen-pg-prepaid-once"
+    assert shard == operational_analytics_shard(f"{ACTIVITY_EVENT_KIND}:gen-pg-prepaid-once")
+    payload = json.loads(raw_payload)
+    assert payload["provider"] == "pool"
+    assert payload["provider_name"] == "Pool"
+    assert payload["total_cost_microdollars"] == 333_000
+
+    # The drain deletes a delivered row. A replay after that must not queue
+    # the Activity row again: the generation insert decides whether anything
+    # is queued, not the outbox's own key.
+    conn._raw.execute("DELETE FROM tr_operational_analytics_outbox")
+    assert store.record_prepaid_generation(replay) is False
+    assert store.record_prepaid_generation(first) is False
+    assert conn._raw.execute(
+        "SELECT COUNT(*) FROM tr_operational_analytics_outbox"
+    ).fetchone()[0] == 0
+    assert store.get_generation("gen-pg-prepaid-once") == first
+
+
+def test_postgres_record_prepaid_generation_rolls_back_on_outbox_failure() -> None:
+    store, conn, _ = _sqlite_prepaid_postgres_store(outbox_enabled=True)
+    generation = _prepaid_pool_generation("gen-pg-prepaid-rollback")
+    real_outbox = store._operational_analytics_outbox
+    assert real_outbox is not None
+
+    class _FailOnceOutbox:
+        def __init__(self) -> None:
+            self.failed = False
+
+        def enqueue_activity_tx(self, tx_conn: Any, gen: Generation) -> None:
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("simulated outbox write failure")
+            real_outbox.enqueue_activity_tx(tx_conn, gen)
+
+    store._operational_analytics_outbox = _FailOnceOutbox()
+
+    with pytest.raises(RuntimeError, match="simulated outbox write failure"):
+        store.record_prepaid_generation(generation)
+
+    # Both the tr_entities insert and the outbox insert rolled back together.
+    assert store.get_generation(generation.id) is None
+    assert conn._raw.execute("SELECT COUNT(*) FROM tr_entities").fetchone()[0] == 0
+    assert len(conn.rows()) == 0
+
+    assert store.record_prepaid_generation(generation) is True
+    assert store.get_generation(generation.id) == generation
+    assert len(conn.rows()) == 1
+
+
+def test_postgres_record_prepaid_generation_without_outbox_still_records() -> None:
+    store, conn, _ = _sqlite_prepaid_postgres_store(outbox_enabled=False)
+    generation = _prepaid_pool_generation("gen-pg-prepaid-no-outbox")
+
+    assert store.record_prepaid_generation(generation) is True
+    assert store.record_prepaid_generation(generation) is False
+    assert store.get_generation(generation.id) == generation
+    assert len(conn.rows()) == 0
+
+
+def test_postgres_record_prepaid_generation_retries_serialization_abort_and_resolves_race() -> None:
+    """When a concurrent transaction wins and this one gets SQLSTATE 40001,
+    `_run_transaction` retries and `ON CONFLICT DO NOTHING` returns False
+    without queueing a second outbox row."""
+    import psycopg
+
+    store, conn, _ = _sqlite_prepaid_postgres_store(outbox_enabled=True)
+    winner = _prepaid_pool_generation("gen-pg-prepaid-occ", cost=111_000)
+    loser = _prepaid_pool_generation("gen-pg-prepaid-occ", cost=222_000)
+    real_outbox = store._operational_analytics_outbox
+    assert real_outbox is not None
+
+    class _AbortOnce(psycopg.errors.SerializationFailure):
+        sqlstate = "40001"
+
+    class _SimulateConcurrentWinnerOnce:
+        def __init__(self) -> None:
+            self.aborted = False
+
+        def enqueue_activity_tx(self, tx_conn: Any, gen: Generation) -> None:
+            if not self.aborted:
+                self.aborted = True
+                # Raise a retryable serialization failure (SQLSTATE 40001);
+                # `_run_transaction` rolls back this transaction before retrying.
+                raise _AbortOnce("concurrent OCC abort")
+            real_outbox.enqueue_activity_tx(tx_conn, gen)
+
+    attempts = 0
+    real_pool = store._pool
+
+    class _RacingPool:
+        def connection(self) -> Any:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                with real_pool.connection() as win_conn:
+                    with win_conn.transaction():
+                        assert store._insert_entity_once_tx(
+                            win_conn, "generation", winner.id, winner
+                        )
+                        real_outbox.enqueue_activity_tx(win_conn, winner)
+            return real_pool.connection()
+
+    store._operational_analytics_outbox = _SimulateConcurrentWinnerOnce()
+    store._pool = _RacingPool()  # type: ignore[assignment]
+    try:
+        assert store.record_prepaid_generation(loser) is False
+    finally:
+        store._pool = real_pool
+
+    assert attempts == 2
+    assert store.get_generation(winner.id) == winner
+    outbox_rows = conn._raw.execute(
+        "SELECT payload FROM tr_operational_analytics_outbox"
+    ).fetchall()
+    assert len(outbox_rows) == 1
+    assert json.loads(outbox_rows[0][0])["total_cost_microdollars"] == 111_000
+
+
+def test_postgres_record_prepaid_generation_validates_before_opening_transaction() -> None:
+    store, conn, tx_opens = _sqlite_prepaid_postgres_store(outbox_enabled=True)
+    bad = _prepaid_pool_generation("gen-pg-prepaid-bad", cost=-1)
+
+    with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
+        store.record_prepaid_generation(bad)
+
+    assert tx_opens == []
+    assert conn._raw.execute("SELECT COUNT(*) FROM tr_entities").fetchone()[0] == 0
+    assert len(conn.rows()) == 0
+
+
+def _live_postgres_store(*, outbox_enabled: bool = True) -> Any:
+    dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("Postgres test requires TR_CONFORMANCE_POSTGRES_DSN")
+    from trusted_router.storage_postgres import PostgresStore
+
+    store = PostgresStore(
+        dsn,
+        postgres_iam_auth=os.environ.get("TR_POSTGRES_IAM_AUTH", ""),
+        postgres_iam_region=os.environ.get("TR_POSTGRES_IAM_REGION", ""),
+        operational_analytics_outbox_enabled=outbox_enabled,
+    )
+    store.apply_schema()
+    return store
+
+
+def test_live_postgres_record_prepaid_generation_outbox_atomicity_and_concurrency() -> None:
+    """On a live PostgreSQL (needs TR_CONFORMANCE_POSTGRES_DSN): recorded once,
+    atomically with its outbox row, with one winner among concurrent first calls."""
+    import threading
+    import uuid
+    from concurrent.futures import ThreadPoolExecutor
+
+    store = _live_postgres_store(outbox_enabled=True)
+    suffix = uuid.uuid4().hex[:12]
+    try:
+        # 1. Three calls: one True, two False; first record preserved; one outbox row.
+        gen_id = f"gen-live-pg-prepaid-{suffix}"
+        first = _prepaid_pool_generation(gen_id, cost=450_000)
+        replay = _prepaid_pool_generation(gen_id, cost=999_000, provider_name="Other via Pool")
+
+        assert [
+            store.record_prepaid_generation(first),
+            store.record_prepaid_generation(replay),
+            store.record_prepaid_generation(replay),
+        ] == [True, False, False]
+        assert store.get_generation(gen_id) == first
+
+        with store._pool.connection() as conn:
+            outbox_rows = conn.execute(
+                "SELECT payload FROM tr_operational_analytics_outbox "
+                "WHERE event_kind = %s AND event_id = %s",
+                (ACTIVITY_EVENT_KIND, gen_id),
+            ).fetchall()
+        assert len(outbox_rows) == 1
+        payload = json.loads(outbox_rows[0][0])
+        assert payload["provider"] == "pool"
+        assert payload["provider_name"] == "Pool"
+
+        # A replay after the drain deleted the delivered row queues nothing.
+        with store._pool.connection() as conn:
+            conn.execute(
+                "DELETE FROM tr_operational_analytics_outbox "
+                "WHERE event_kind = %s AND event_id = %s",
+                (ACTIVITY_EVENT_KIND, gen_id),
+            )
+        assert store.record_prepaid_generation(replay) is False
+        assert store.record_prepaid_generation(first) is False
+        with store._pool.connection() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM tr_operational_analytics_outbox "
+                    "WHERE event_kind = %s AND event_id = %s",
+                    (ACTIVITY_EVENT_KIND, gen_id),
+                ).fetchone()[0]
+                == 0
+            )
+        assert store.get_generation(gen_id) == first
+
+        # 2. Outbox failure rolls back the entity insert too; retry succeeds.
+        rb_id = f"gen-live-pg-prepaid-rb-{suffix}"
+        rb_gen = _prepaid_pool_generation(rb_id, cost=125_000)
+        real_outbox = store._operational_analytics_outbox
+        assert real_outbox is not None
+
+        class _FailOnce:
+            def __init__(self) -> None:
+                self.failed = False
+
+            def enqueue_activity_tx(self, tx_conn: Any, gen: Generation) -> None:
+                if not self.failed:
+                    self.failed = True
+                    raise RuntimeError("boom outbox")
+                real_outbox.enqueue_activity_tx(tx_conn, gen)
+
+        store._operational_analytics_outbox = _FailOnce()
+        try:
+            with pytest.raises(RuntimeError, match="boom outbox"):
+                store.record_prepaid_generation(rb_gen)
+            assert store.get_generation(rb_id) is None
+            with store._pool.connection() as conn:
+                assert (
+                    conn.execute(
+                        "SELECT COUNT(*) FROM tr_operational_analytics_outbox "
+                        "WHERE event_kind = %s AND event_id = %s",
+                        (ACTIVITY_EVENT_KIND, rb_id),
+                    ).fetchone()[0]
+                    == 0
+                )
+            assert store.record_prepaid_generation(rb_gen) is True
+            assert store.get_generation(rb_id) == rb_gen
+        finally:
+            store._operational_analytics_outbox = real_outbox
+
+        # 3. Concurrent first calls resolve to one True and one False, one outbox row.
+        race_id = f"gen-live-pg-prepaid-race-{suffix}"
+        barrier = threading.Barrier(2)
+
+        def worker(cost: int) -> bool:
+            barrier.wait(timeout=60.0)
+            return store.record_prepaid_generation(_prepaid_pool_generation(race_id, cost=cost))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = sorted(pool.map(worker, [100_000, 200_000]))
+        assert results == [False, True]
+        with store._pool.connection() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM tr_operational_analytics_outbox "
+                    "WHERE event_kind = %s AND event_id = %s",
+                    (ACTIVITY_EVENT_KIND, race_id),
+                ).fetchone()[0]
+                == 1
+            )
+    finally:
+        store.close()
+
+
+def test_live_postgres_record_prepaid_generation_without_outbox() -> None:
+    import uuid
+
+    store = _live_postgres_store(outbox_enabled=False)
+    gen_id = f"gen-live-pg-prepaid-no-outbox-{uuid.uuid4().hex[:12]}"
+    try:
+        gen = _prepaid_pool_generation(gen_id, cost=80_000)
+        assert store.record_prepaid_generation(gen) is True
+        assert store.record_prepaid_generation(gen) is False
+        assert store.get_generation(gen_id) == gen
+        with store._pool.connection() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM tr_operational_analytics_outbox "
+                    "WHERE event_kind = %s AND event_id = %s",
+                    (ACTIVITY_EVENT_KIND, gen_id),
+                ).fetchone()[0]
+                == 0
+            )
+    finally:
+        store.close()

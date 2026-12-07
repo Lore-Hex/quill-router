@@ -4134,3 +4134,381 @@ def test_abuse_clear_keeps_a_later_migration_pause(store, unique, workspace_id):
     _latch_abuse(store, workspace_id, unique)
     store.update_workspace(workspace_id, billing_paused=True)
     _clear_abuse_then_resume(store, workspace_id, unique)
+
+
+# --------------------------------------------------------------------------
+# Prepaid generation recording (already-charged usage, e.g. Pool fills)
+# --------------------------------------------------------------------------
+
+
+def _prepaid_generation(
+    generation_id: str,
+    workspace_id: str,
+    key_hash: str,
+    *,
+    cost: int = 12_500,
+    model: str = "anthropic/claude-haiku-4.5",
+    requested_model: str = "nyte/fast",
+    provider: str = "pool",
+    provider_name: str = "Pool",
+    tokens_prompt: int = 100,
+    tokens_completion: int = 40,
+    created_at: str | None = None,
+    usage_type: UsageType = UsageType.CREDITS,
+    app_markup_microdollars: int = 0,
+    custom_model_markup_microdollars: int = 0,
+    rampart_byok_reference_microdollars: int | None = None,
+) -> Generation:
+    return Generation(
+        id=generation_id,
+        request_id=f"req-{generation_id}",
+        workspace_id=workspace_id,
+        key_hash=key_hash,
+        model=model,
+        requested_model=requested_model,
+        provider=provider,
+        provider_name=provider_name,
+        app="TrustedRouter Pool",
+        tokens_prompt=tokens_prompt,
+        tokens_completion=tokens_completion,
+        total_cost_microdollars=cost,
+        usage_type=usage_type,
+        app_markup_microdollars=app_markup_microdollars,
+        custom_model_markup_microdollars=custom_model_markup_microdollars,
+        rampart_byok_reference_microdollars=rampart_byok_reference_microdollars,
+        speed_tokens_per_second=40.0,
+        finish_reason="stop",
+        status="success",
+        streamed=False,
+        usage_estimated=False,
+        created_at=(
+            created_at
+            if created_at is not None
+            else dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        ),
+    )
+
+
+def test_record_prepaid_generation_is_exactly_once_and_immutable(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    first_id = f"gen-prepaid-{unique}-1"
+    second_id = f"gen-prepaid-{unique}-2"
+    first_created_at = "2026-08-01T10:00:00Z"
+    original = _prepaid_generation(
+        first_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=15_000,
+        model="anthropic/claude-haiku-4.5",
+        provider_name="Pool",
+        tokens_prompt=100,
+        tokens_completion=50,
+        created_at=first_created_at,
+    )
+
+    assert store.record_prepaid_generation(original) is True
+
+    # Mutate the caller's object after the first write: stored record must stay intact.
+    original.total_cost_microdollars = 999_999
+    original.model = "mutated/model"
+    original.provider_name = "Mutated Provider"
+    original.tokens_prompt = 9_999
+    original.tokens_completion = 8_888
+    original.created_at = "2026-09-09T09:09:09Z"
+
+    # Replay with a brand-new object differing in cost, model, provider_name, tokens, created_at.
+    replay = _prepaid_generation(
+        first_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=77_777,
+        model="openai/gpt-5.4-nano",
+        provider_name="Other Provider via Pool",
+        tokens_prompt=500,
+        tokens_completion=250,
+        created_at="2026-08-02T11:11:11Z",
+    )
+    assert store.record_prepaid_generation(replay) is False
+
+    loaded = store.get_generation(first_id)
+    assert loaded is not None
+    assert loaded.id == first_id
+    assert loaded.workspace_id == workspace_id
+    assert loaded.total_cost_microdollars == 15_000
+    assert loaded.model == "anthropic/claude-haiku-4.5"
+    assert loaded.provider_name == "Pool"
+    assert loaded.tokens_prompt == 100
+    assert loaded.tokens_completion == 50
+    assert loaded.created_at == first_created_at
+
+    # A second distinct generation id is recorded independently.
+    second = _prepaid_generation(second_id, workspace_id, f"key-{unique}", cost=0)
+    assert store.record_prepaid_generation(second) is True
+    loaded_second = store.get_generation(second_id)
+    assert loaded_second is not None
+    assert loaded_second.id == second_id
+    assert loaded_second.total_cost_microdollars == 0
+
+
+def test_record_prepaid_generation_moves_no_money_and_touches_no_key_counters(
+    store: Store, workspace_id: str, user_id: str, unique: str
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 100_000, f"evt-prepaid-fund-{unique}")
+    _raw_key, api_key = store.create_api_key(
+        workspace_id=workspace_id,
+        name=f"prepaid-key-{unique}",
+        creator_user_id=user_id,
+        limit_microdollars=50_000,
+        limit_daily_microdollars=50_000,
+    )
+
+    credit_before = live_credit_summary(workspace_id, store=store)
+    movements_before = store.list_credit_movements(workspace_id)
+    key_snapshots_before = store.list_api_keys_with_usage(workspace_id)
+    key_before = store.get_key_by_hash(api_key.hash)
+
+    generation = _prepaid_generation(
+        f"gen-prepaid-nomoney-{unique}",
+        workspace_id,
+        api_key.hash,
+        cost=25_000,
+    )
+    assert store.record_prepaid_generation(generation) is True
+    assert store.record_prepaid_generation(generation) is False
+
+    assert live_credit_summary(workspace_id, store=store) == credit_before
+    assert store.list_credit_movements(workspace_id) == movements_before == []
+    assert store.list_api_keys_with_usage(workspace_id) == key_snapshots_before
+    assert store.get_key_by_hash(api_key.hash) == key_before
+
+
+def test_record_prepaid_generation_validates_in_order_and_leaves_no_trace(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    refused_id = f"gen-prepaid-refused-{unique}"
+    key_hash = f"key-{unique}"
+
+    # 1. Missing id or workspace_id precedes all later errors.
+    with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                "",
+                workspace_id,
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_needs_id_and_workspace$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                "",
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # A key hash that is not text precedes every later error.
+    with pytest.raises(ValueError, match="^prepaid_generation_key_hash_must_be_text$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                None,  # type: ignore[arg-type]
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 2. Field length limits precede cost, usage_type, markup, and created_at.
+    too_long_id = "g" * 129
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                too_long_id,
+                workspace_id,
+                key_hash,
+                cost=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(refused_id, "w" * 65, key_hash)
+        )
+    with pytest.raises(ValueError, match="^prepaid_generation_field_too_long$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(refused_id, workspace_id, "k" * 129)
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 3. Cost: a whole number of at least zero (not a bool), before usage_type, markup, and created_at.
+    for bad_cost in (-1, True, False):
+        with pytest.raises(ValueError, match="^prepaid_generation_cost_out_of_range$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    refused_id,
+                    workspace_id,
+                    key_hash,
+                    cost=bad_cost,  # type: ignore[arg-type]
+                    usage_type=UsageType.BYOK,
+                    app_markup_microdollars=1,
+                    created_at="not-a-timestamp",
+                )
+            )
+    assert store.get_generation(refused_id) is None
+
+    # A token count below zero precedes usage_type, markup, and created_at.
+    with pytest.raises(ValueError, match="^prepaid_generation_counts_out_of_range$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                key_hash,
+                tokens_prompt=-1,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 4. UsageType.CREDITS required, precedes markup and created_at.
+    with pytest.raises(ValueError, match="^prepaid_generation_must_be_credits$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(
+                refused_id,
+                workspace_id,
+                key_hash,
+                usage_type=UsageType.BYOK,
+                app_markup_microdollars=1,
+                created_at="not-a-timestamp",
+            )
+        )
+    assert store.get_generation(refused_id) is None
+
+    # 5. No markup or rampart BYOK reference, precedes created_at.
+    for bad_markup in (
+        {"app_markup_microdollars": 1},
+        {"custom_model_markup_microdollars": 1},
+        {"rampart_byok_reference_microdollars": 0},
+    ):
+        with pytest.raises(ValueError, match="^prepaid_generation_must_carry_no_markup$"):
+            store.record_prepaid_generation(
+                _prepaid_generation(
+                    refused_id,
+                    workspace_id,
+                    key_hash,
+                    created_at="not-a-timestamp",
+                    **bad_markup,
+                )
+            )
+    assert store.get_generation(refused_id) is None
+
+    # 6. The time must be written the way iso_now() writes it.
+    with pytest.raises(ValueError, match="^prepaid_generation_created_at_invalid$"):
+        store.record_prepaid_generation(
+            _prepaid_generation(refused_id, workspace_id, key_hash, created_at="not-a-timestamp")
+        )
+    assert store.get_generation(refused_id) is None
+
+    # A previously refused id left no trace and can be recorded cleanly afterward.
+    valid = _prepaid_generation(refused_id, workspace_id, key_hash, cost=5_000)
+    assert store.record_prepaid_generation(valid) is True
+    loaded = store.get_generation(refused_id)
+    assert loaded is not None
+    assert loaded.total_cost_microdollars == 5_000
+
+
+def test_record_prepaid_generation_concurrent_first_calls_record_once(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    generation_id = f"gen-prepaid-race-{unique}"
+    barrier = threading.Barrier(2)
+    outcomes: list[bool] = []
+    errors: list[BaseException] = []
+    lock = threading.Lock()
+
+    def worker(cost: int) -> None:
+        gen = _prepaid_generation(generation_id, workspace_id, f"key-{unique}", cost=cost)
+        try:
+            barrier.wait(timeout=60)
+            recorded = store.record_prepaid_generation(gen)
+            with lock:
+                outcomes.append(recorded)
+        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
+            with lock:
+                errors.append(exc)
+
+    threads = [
+        threading.Thread(target=worker, args=(10_000,)),
+        threading.Thread(target=worker, args=(20_000,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=120)
+        assert not thread.is_alive()
+
+    assert errors == []
+    assert sorted(outcomes) == [False, True]
+    loaded = store.get_generation(generation_id)
+    assert loaded is not None
+    assert loaded.total_cost_microdollars in (10_000, 20_000)
+
+
+def test_record_prepaid_generation_appears_in_activity_and_usage_series(
+    store: Store, workspace_id: str, unique: str
+) -> None:
+    # Only a backend that serves Activity reads by itself can show this. The
+    # Spanner and PostgreSQL stores read Activity from ClickHouse, which the
+    # conformance run does not have: what they hand to it, the outbox row, is
+    # pinned by their own tests.
+    analytics = getattr(store, "_operational_analytics", None)
+    if analytics is not None and not hasattr(analytics, "activity_generations"):
+        pytest.skip("this backend's conformance reader does not serve Activity")
+    try:
+        store.activity_events(workspace_id, limit=1)
+    except NotImplementedError:
+        pytest.skip("backend does not serve Activity without ClickHouse")
+
+    generation_id = f"gen-prepaid-activity-{unique}"
+    gen = _prepaid_generation(
+        generation_id,
+        workspace_id,
+        f"key-{unique}",
+        cost=18_000,
+    )
+    assert store.record_prepaid_generation(gen) is True
+    assert store.record_prepaid_generation(gen) is False
+
+    events = store.activity_events(workspace_id, limit=10)
+    matching_events = [row for row in events if row["id"] == generation_id]
+    assert len(matching_events) == 1
+    assert matching_events[0]["provider_name"] == "Pool"
+    assert matching_events[0]["cost_microdollars"] == 18_000
+
+    grouped = store.activity(workspace_id)
+    assert len(grouped) == 1
+    assert grouped[0]["requests"] == 1
+    assert grouped[0]["usage_microdollars"] == 18_000
+    assert grouped[0]["byok_usage_inference_microdollars"] == 0
+    assert grouped[0]["provider_name"] == "Pool"
+
+    series = store.usage_series(workspace_id, window_minutes=1440, granularity="day")
+    assert sum(bucket["requests"] for bucket in series["buckets"]) == 1
+    assert sum(bucket["cost_micro"] for bucket in series["buckets"]) == 18_000
+    assert sum(bucket["byok_micro"] for bucket in series["buckets"]) == 0

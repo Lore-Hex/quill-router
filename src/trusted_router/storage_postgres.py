@@ -63,6 +63,7 @@ from trusted_router.postgres_dsn import (
     aws_dsql_connection_details,
     dsql_token_is_admin,
 )
+from trusted_router.prepaid_usage import validate_prepaid_generation
 from trusted_router.receipt_keys import (
     RECEIPT_KEY_KIND,
     ReceiptKeyWriteOutcome,
@@ -7810,6 +7811,18 @@ class PostgresStore(OperationalAnalyticsReads):
 
     def add_generation(self, generation: Generation) -> None:
         self._not_implemented("add_generation")
+
+    def record_prepaid_generation(self, generation: Generation) -> bool:
+        validate_prepaid_generation(generation)
+
+        def operation(conn: Any) -> bool:
+            if not self._insert_entity_once_tx(conn, "generation", generation.id, generation):
+                return False
+            if self._operational_analytics_outbox is not None:
+                self._operational_analytics_outbox.enqueue_activity_tx(conn, generation)
+            return True
+
+        return self._run_transaction(operation)
 
     def record_client_events_batch(self, payload: dict[str, Any]) -> None:
         outbox = self._operational_analytics_outbox
