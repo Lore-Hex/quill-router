@@ -13,7 +13,13 @@ from tests.conformance import spanner_ddl
 from tests.conformance import spanner_schema_source as schema
 from tests.conformance.spanner_emulator import require_emulators
 from tests.conformance.spanner_schema_source import ROOT, assert_schema_matches, migration_ddl
-from tests.conformance.spanner_sql_inventory import SRC, assert_complete
+from tests.conformance.spanner_sql_inventory import (
+    EXCLUSIONS,
+    SPANNER_SQL_METHODS,
+    SRC,
+    assert_complete,
+    assert_exclusions_reviewed,
+)
 
 
 def _fixture_git(*args: str, **kwargs):
@@ -53,6 +59,83 @@ def test_new_builder_fails_in_a_copy(tmp_path):
     path = source / "storage_gcp.py"
     path.write_text(path.read_text() + '\ndef unregistered_statement():\n    return _API_KEY_AUTH_CONTEXT_SQL\n')
     with pytest.raises(AssertionError, match="builder inventory changed"):
+        assert_complete(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_call_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    assert_complete(source)
+    path = source / relative
+    original = path.read_text()
+    # A deliberate mutation in a copy: a Spanner call appended to an excluded
+    # file, once for every SDK method that carries SQL.
+    template = '\ndef _unreviewed(handle):\n    return handle.METHOD("SELECT id FROM tr_entities")\n'
+    for method in sorted(SPANNER_SQL_METHODS):
+        path.write_text(original + template.replace("METHOD", method))
+        with pytest.raises(AssertionError, match=rf"dialect exclusion broken: .* calls {method} "):
+            assert_exclusions_reviewed(source)
+    with pytest.raises(AssertionError, match="dialect exclusion broken"):
+        assert_complete(source)
+    path.write_text(original)
+    assert_complete(source)
+
+
+def test_exclusion_guard_names_every_sql_method_of_the_installed_spanner_sdk():
+    """A method the SDK adds that takes SQL must be added to the guarded set."""
+    import inspect
+
+    from google.cloud.spanner_v1 import batch, database, snapshot, transaction
+
+    found = set()
+    for module in (batch, database, snapshot, transaction):
+        for _, cls in inspect.getmembers(module, inspect.isclass):
+            if not cls.__module__.startswith("google.cloud.spanner_v1"):
+                continue
+            for name, member in inspect.getmembers(cls, callable):
+                if name.startswith("_"):
+                    continue
+                try:
+                    parameters = set(inspect.signature(member).parameters)
+                except (TypeError, ValueError):
+                    continue
+                if parameters & {"sql", "dml", "statements", "query"}:
+                    found.add(name)
+    assert {"execute_sql", "execute_update", "run_partitioned_query"} <= found, sorted(found)
+    assert found <= SPANNER_SQL_METHODS, f"SDK methods that take SQL and are not guarded: {sorted(found - SPANNER_SQL_METHODS)}"
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    path = source / relative
+    original = path.read_text()
+    # Every spelling of an import that reaches the Google Cloud SDK.
+    for line in (
+        "from google.cloud import spanner",
+        "import google.cloud.spanner",
+        "import google.cloud.spanner_v1 as spanner_v1",
+        "from google import cloud",
+        "from google import cloud as gcloud",
+    ):
+        path.write_text(original + f"\n{line}  # noqa: F401\n")
+        with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+            assert_exclusions_reviewed(source)
+    with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+        assert_complete(source)
+    # An import of another google package is not a Spanner import.
+    path.write_text(original + "\nfrom google import auth  # noqa: F401\n")
+    assert_exclusions_reviewed(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_removed_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    (source / relative).unlink()
+    with pytest.raises(AssertionError, match="stale dialect exclusion"):
         assert_complete(source)
 
 

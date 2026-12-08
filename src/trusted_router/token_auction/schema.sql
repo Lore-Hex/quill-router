@@ -10,6 +10,10 @@
 -- the outbox is drained continuously.
 --
 -- Every statement is idempotent, so the file can be applied on every start.
+-- It is written for a database that has never held an earlier version of it:
+-- there are no upgrade statements, and CREATE ... IF NOT EXISTS leaves an
+-- object that already exists as it is. From the first production database on,
+-- every change to an existing table or index needs its own upgrade statement.
 -- docs/design/token-auction.md explains the rules these tables encode.
 --
 -- What the tables refuse by themselves: an order state the lifecycle model
@@ -141,6 +145,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
     ON auction_offers (provider, model, grade)
     WHERE status <> 'withdrawn';
 
+-- Provider offer screen: one owner's offers in arrival order across every
+-- status, so listing never walks another provider's rows.
+CREATE INDEX IF NOT EXISTS auction_offers_by_owner
+    ON auction_offers (owner, sequence);
+
 -- A buyer's order: one per batch, of at most lifecycle.MAX_ORDER_REQUESTS
 -- requests. limit_price is the ceiling the hold was sized for, at most
 -- pricing.MAX_PRICE; the hold is at most pricing.MAX_HOLD_MICRODOLLARS.
@@ -154,11 +163,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS auction_offers_one_per_model
 -- for every unit: open (in the book), granted (matched to a provider), done
 -- (delivered), and the rest closed unfilled. charged can never pass the hold
 -- taken at entry, and is nothing until some of the order's work is done.
+-- api_key_hash is the lookup hash of the API key that placed the order, or ''
+-- when none was given. It is kept for the buyer's usage record; no rule of the
+-- auction reads it.
 CREATE TABLE IF NOT EXISTS auction_orders (
     order_id             text PRIMARY KEY,
     grade                text NOT NULL REFERENCES auction_grades,
     owner                text NOT NULL,
     batch_id             text NOT NULL,
+    api_key_hash         text NOT NULL DEFAULT '',
     status               text NOT NULL DEFAULT 'pending_new',
     limit_price          bigint NOT NULL,
     limit_bps            integer,
@@ -212,8 +225,10 @@ CREATE INDEX IF NOT EXISTS auction_orders_book
     ON auction_orders (grade, deadline)
     WHERE status IN ('new', 'partially_filled');
 
+-- Buyer orders screen: one owner's orders newest first, with order_id
+-- breaking creation-time ties for keyset paging.
 CREATE INDEX IF NOT EXISTS auction_orders_by_owner
-    ON auction_orders (owner, created_at DESC);
+    ON auction_orders (owner, created_at DESC, order_id DESC);
 
 -- One row per round per grade: the tape. price is NULL when nothing traded.
 -- index_level is the index value the round's pegged limits were resolved at
@@ -317,12 +332,45 @@ CREATE INDEX IF NOT EXISTS auction_grants_to_claim
     ON auction_grants (created_at, grant_id)
     WHERE status = 'offered';
 
+-- Offered grants by grade for grade-filtered claims, so a claim in one grade
+-- never walks another grade's grants or claimed, settled, or lapsed history.
+CREATE INDEX IF NOT EXISTS auction_grants_to_claim_by_grade
+    ON auction_grants (grade, created_at, grant_id)
+    WHERE status = 'offered';
+
+-- Offered grants by order for per-order claims and ready-order discovery,
+-- so neither walks claimed, settled, or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_offered_by_order
+    ON auction_grants (order_id, created_at, grant_id)
+    WHERE status = 'offered';
+
 CREATE INDEX IF NOT EXISTS auction_grants_leases
     ON auction_grants (lease_expires_at)
     WHERE status = 'claimed';
 
+-- Unfinished grants in grant_id order for the lapse sweep and its remaining-work
+-- probe, so neither walks settled or lapsed grant history.
+CREATE INDEX IF NOT EXISTS auction_grants_unfinished
+    ON auction_grants (grant_id)
+    WHERE status IN ('offered', 'claimed');
+
 CREATE INDEX IF NOT EXISTS auction_grants_by_order
     ON auction_grants (order_id);
+
+-- Provider fills screen: one seller's grants newest first, with grant_id
+-- breaking creation-time ties for keyset paging.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller
+    ON auction_grants (seller, created_at DESC, grant_id DESC);
+
+-- Provider fills screen filtered to one of the seller's offers, newest first.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_offer
+    ON auction_grants (seller, offer_id, created_at DESC, grant_id DESC);
+
+-- Provider daily earnings rollup: one seller's settled grants by settle time,
+-- so daily sums never walk offered, claimed or lapsed grants.
+CREATE INDEX IF NOT EXISTS auction_grants_by_seller_settled
+    ON auction_grants (seller, updated_at DESC)
+    WHERE status = 'settled';
 
 -- Instructions for the ledger, each applied once by its idempotency key. The
 -- table allows one hold and one release per order and at most one charge per
@@ -406,6 +454,16 @@ CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending
     ON auction_ledger_outbox (outbox_id)
     WHERE applied_at IS NULL;
 
+-- Per-order outbox history.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_by_order
+    ON auction_ledger_outbox (order_id, outbox_id);
+
+-- Per-order pending reads and earlier-pending checks, so neither walks
+-- applied instructions on a large order.
+CREATE INDEX IF NOT EXISTS auction_ledger_outbox_pending_by_order
+    ON auction_ledger_outbox (order_id, outbox_id)
+    WHERE applied_at IS NULL;
+
 -- The audit trail: every order, offer, round and grant event, in order.
 -- Rows are never changed or removed; the trigger below refuses.
 CREATE TABLE IF NOT EXISTS auction_events (
@@ -434,3 +492,31 @@ $$;
 CREATE OR REPLACE TRIGGER auction_events_append_only
     BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_events
     FOR EACH STATEMENT EXECUTE FUNCTION auction_events_refuse_change();
+
+-- This exchange database's identity. The credit ledger remembers event ids for
+-- ever, while grant ids are built from a sequence inside this database; naming
+-- the database in every ledger event id keeps a freshly created exchange
+-- database from colliding with an earlier one's payments or holds. One row
+-- only, filled on first apply and never changed or removed afterwards.
+CREATE TABLE IF NOT EXISTS auction_book_identity (
+    singleton  boolean PRIMARY KEY DEFAULT true,
+    book_id    text NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    CONSTRAINT auction_book_identity_singleton CHECK (singleton),
+    CONSTRAINT auction_book_identity_book_id CHECK (book_id ~ '^[0-9a-f]{12}$')
+);
+
+INSERT INTO auction_book_identity (book_id)
+VALUES (left(replace(gen_random_uuid()::text, '-', ''), 12))
+ON CONFLICT (singleton) DO NOTHING;
+
+CREATE OR REPLACE FUNCTION auction_book_identity_refuse_change() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    RAISE EXCEPTION 'auction_book_identity cannot be changed' USING ERRCODE = 'restrict_violation';
+END
+$$;
+
+CREATE OR REPLACE TRIGGER auction_book_identity_immutable
+    BEFORE UPDATE OR DELETE OR TRUNCATE ON auction_book_identity
+    FOR EACH STATEMENT EXECUTE FUNCTION auction_book_identity_refuse_change();

@@ -126,3 +126,7 @@ f5118df473eceb7b1e7d80f80d7d37d525798e6f:tests/test_token_exchange_evidence.py:g
 fb4a99aafef1cdee772210adf194a73f27027d6a:src/trusted_router/services/resale.py:generic-api-key:234
 # Fake sk_test_ key in a test fixture, replaced with a short placeholder in the next commit of the same PR (reviewed 2026-12-04).
 79a8457ad9eaedb3dee0395b41d2bfdb8c4ab8df:tests/test_billing_disposable_email.py:stripe-access-token:101
+# Test fixtures of the Pool exchange pull request: two PEM blocks shaped like private keys with the body AAAA, and a false positive on a test call's keyword arguments (TOKENS_PER_BILLION followed by max_concurrency=2). The blocks are built from pieces and the call is reformatted in a later commit of the same PR (reviewed 2026-12-08).
+c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:private-key:472
+c8f233094ed0e0ae5ae563177381e6dff216ca71:tests/test_token_auction_service.py:private-key:474
+be20326937d12e019868a557f33bc4cbe3241604:tests/test_token_auction_book.py:generic-api-key:3795

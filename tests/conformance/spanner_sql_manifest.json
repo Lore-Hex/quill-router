@@ -5542,6 +5542,10 @@
     "operational_analytics:shared_client_sessions:1": {
       "fingerprint": "8e91bbc69c32d225385c205ec0842a7c5c9f02daf9c34680fd10dcc749696996",
       "reason": "ClickHouse analytics SQL, sent to the HTTP analytics client"
+    },
+    "token_auction.service:_ensure_schema_exists:1": {
+      "fingerprint": "899daa8ab35ee2c03533d48b695adfe6c80f04f7906a91e928e6d447eeb93272",
+      "reason": "PostgreSQL catalog query for the exchange database's schema (positional binding / PostgreSQL backend), exercised by the token auction service tests against PostgreSQL."
     }
   }
 }
