@@ -3171,20 +3171,32 @@ debited until someone returns them by hand.
   failing or different ones each time, and the lines' `outbox_id` say
   which.
 
-One alert is written, on the pattern of
-`scripts/deploy/gateway_reliability.sh` (one policy file each under
-`scripts/deploy/gateway-alerts/`, applied by the "Configure Gateway
-Reliability Alerts" workflow, which no release starts):
-`scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml` fires on any
-`auction_ledger.order_error` line of the worker or the round job, that is on
-`order_errors` above zero and on the same exception raised with an
-instruction in hand. It pages only once that workflow has been run since
-the file landed or changed (its `confirmation` input must be `APPLY`; it then
-runs `scripts/deploy/gateway_reliability.sh --apply`). Still owed: a worker
-that restarts; a failed execution of the
-round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
-report's `ledger` part minute after minute; the other lines that need a
-person; the ERROR lines that say a pause email was not sent; and, once the
-exchange
-reports it, the age of the oldest unapplied
-ledger instruction. Until then only the heartbeat and that one alert page.
+These page, beside the heartbeat. Each is one file under
+`scripts/deploy/gateway-alerts/`:
+
+| File | What it pages on |
+|---|---|
+| `pool-no-round.yaml` | The worker has completed a round in the last six hours and none in the last five minutes. A run that finds the rounds paused counts as completed, so `pause` does not page here; `dark`, or a worker taken away, does, once. The page closes six hours after the last round whether or not anything recovered: the heartbeat's is the one that stays open. |
+| `pool-round-errors.yaml` | A run's `auction_tick.report` at ERROR. |
+| `pool-ledger-failed.yaml` | `"failed"` above zero in at least five of the worker's runs in ten minutes. |
+| `pool-ledger-order-error.yaml` | Any `auction_ledger.order_error` line of a run: `order_errors` above zero, or the same exception raised with an instruction in hand. |
+| `pool-pause-email.yaml` | Any of the ERROR lines above that say a pause email was not sent, from a run or from the service. |
+| `pool-fence-stopped.yaml` | A run found the book stopped (`auction_fence.stopped`). |
+
+They page only once the "Configure Gateway Reliability Alerts" workflow has
+been run since the files landed or changed. No release starts it; its
+`confirmation` input must be `APPLY`, and it then runs
+`scripts/deploy/gateway_reliability.sh --apply`. Until then only the heartbeat
+pages, and what an earlier run of that workflow set up. While the lines go
+on, those that read single lines notify again at most every half hour.
+
+Still owed: a worker that restarts again and again; a failed execution of the
+round job; the other ledger lines that need a person; and, once the exchange
+reports it, the age of the oldest unapplied ledger instruction.
+
+One line has no alert and cannot have one here. When the gateway ends a Pool
+batch with work that it could not settle, it writes
+`batch.auction_given_up`, with the batch, the order and the grants. But the
+gateway's image does not let the platform forward its output
+(`tee.launch_policy.log_redirect` is `never`), so the line does not reach
+Cloud Logging.

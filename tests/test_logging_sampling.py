@@ -933,6 +933,16 @@ GATEWAY_METRIC_ENTRIES = {
     "SETTLE_UNAVAILABLE_METRIC_NAME": run_line(
         "WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason=finish_unconfirmed"
     ),
+    "POOL_ROUND_COMPLETED_METRIC_NAME": run_line(
+        'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"fence":{"outcome":"open"},"rounds":[{"outcome":"cleared"}]}',
+        "stderr",
+        service="trusted-router-pool-rounds",
+    ),
+    "POOL_LEDGER_FAILED_RUN_METRIC_NAME": run_line(
+        'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"ledger":{"failed":1}}',
+        "stderr",
+        service="trusted-router-pool-rounds",
+    ),
 }
 
 
@@ -952,10 +962,19 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
         for f in re.findall(r"^\s*filter: '([^']+)'", path.read_text(), re.M):
             if "textPayload" in f or "httpRequest" in f:
                 alerts[path.name] = f
+    def pool_job(text: str) -> dict[str, Any]:
+        return {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
+            "textPayload": text,
+        }
+
     pool_order_error = (
         "ERROR:trusted_router.token_auction.ledger:auction_ledger.order_error "
         "order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1"
     )
+    pool_fence_stopped = "ERROR:trusted_router.token_auction.fence:auction_fence.stopped reason=restored book_mark=1 ledger_mark=2"
+    pool_round_error = 'ERROR:trusted_router.token_auction.tick_cli:auction_tick.report {"error_count":1}'
     entries: dict[str, list[dict[str, Any]]] = {
         "billing-5xx.yaml": [run_request(500, "0.4s", "https://x/internal/gateway/settle")],
         "client-invisible-outage.yaml": [
@@ -964,13 +983,26 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
         "client-telemetry-stale.yaml": [
             run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale")
         ],
+        "pool-fence-stopped.yaml": [
+            pool_job(pool_fence_stopped),
+            run_line(pool_fence_stopped, "stderr", service="trusted-router-pool-rounds"),
+        ],
         "pool-ledger-order-error.yaml": [
-            {
-                "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
-                "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
-                "textPayload": pool_order_error,
-            },
+            pool_job(pool_order_error),
             run_line(pool_order_error, "stderr", service="trusted-router-pool-rounds"),
+        ],
+        "pool-pause-email.yaml": [
+            pool_job("ERROR:trusted_router.token_auction.tick_cli:auction_tick.announce_failed error_type=RuntimeError"),
+            run_line(
+                "ERROR:trusted_router.token_auction.overload:auction_overload.announce_failed offer_id=o pause_id=1 error_type=RuntimeError",
+                "stderr",
+                service="trusted-router-pool-rounds",
+            ),
+            run_line("ERROR trusted_router.routes.internal.auction auction.announce_failed error_type=RuntimeError"),
+        ],
+        "pool-round-errors.yaml": [
+            pool_job(pool_round_error),
+            run_line(pool_round_error, "stderr", service="trusted-router-pool-rounds"),
         ],
     }
     assert sorted(alerts) == sorted(entries)

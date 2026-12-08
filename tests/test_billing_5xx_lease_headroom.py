@@ -151,7 +151,7 @@ def _compare(actual: Any, op: str, literal: str) -> bool:
     if actual is None:
         return False
     if literal.startswith('"'):
-        expected: Any = json.loads(literal)
+        expected: Any = literal[1:-1].replace('\\"', '"') if op == "=~" else json.loads(literal)
     else:
         expected = int(literal)
     if op == ":":
@@ -283,6 +283,8 @@ def _metric_filters() -> dict[str, str]:
         RACED_COUNTER,
         SETTLE_503_COUNTER,
         SETTLE_UNAVAILABLE_COUNTER,
+        "trustedrouter_pool_round_completed",
+        "trustedrouter_pool_ledger_failed_run",
     }, filters
     return filters
 
@@ -803,8 +805,9 @@ def test_the_partition_check_kills_a_wider_exclusion(mutant: str) -> None:
 
 # The PromQL conditions, EVALUATED from the policies' own query text with
 # PromQL's instant-vector semantics, for the constructs these queries use:
-# sum(increase(METRIC{...}[WINDOW])), vector(N), abs(), "or", "-", "+", ">"
-# and parentheses, with PromQL's precedence ("or" below ">" below "-"). Every
+# sum(increase(METRIC{...}[WINDOW])), vector(N), abs(), "or", "unless", "-",
+# "+", ">" and parentheses, with PromQL's precedence ("or" below "unless" below
+# ">" below "-"). Every
 # vector here has at most one series, with no labels, as sum() without "by"
 # and vector() give: None is a vector with no series, which a counter that
 # has no log line in the window is. What Cloud Monitoring's own evaluator
@@ -849,14 +852,25 @@ class Promql:
         return text
 
     def _or(self) -> Any:
-        left = self._comparison()
+        left = self._unless()
         while self._peek() == "or":
             self._take()
-            right = self._comparison()
+            right = self._unless()
             assert not isinstance(left, _Scalar) and not isinstance(right, _Scalar)
             # Both sides carry no labels: the right adds its sample only
             # when the left has none.
             left = right if left is None else left
+        return left
+
+    def _unless(self) -> Any:
+        left = self._comparison()
+        while self._peek() == "unless":
+            self._take()
+            right = self._comparison()
+            assert not isinstance(left, _Scalar) and not isinstance(right, _Scalar)
+            # Both sides carry no labels: the left sample stays only when
+            # the right has none.
+            left = left if right is None else None
         return left
 
     def _comparison(self) -> Any:
@@ -1298,6 +1312,7 @@ def test_a_promql_condition_is_the_only_condition_of_its_policy() -> None:
     assert with_promql == [
         "billing-authorize-503.yaml", "billing-headroom-raced.yaml", "billing-rebalance-busy.yaml",
         "billing-settle-503.yaml", "billing-settle-unavailable.yaml", "billing-strict-budget-busy.yaml",
+        "pool-ledger-failed.yaml", "pool-no-round.yaml",
     ]
     contention = yaml.safe_load((DEPLOY / "spanner-alerts" / "contention.yaml").read_text(encoding="utf-8"))
     assert len(contention["conditions"]) > 1
@@ -2550,6 +2565,8 @@ def test_reliability_applies_counters_then_the_policies_that_take_over_first(tmp
         SETTLE_503_COUNTER,
         SETTLE_UNAVAILABLE_COUNTER,
         "trustedrouter_gateway_billing_slow",
+        "trustedrouter_pool_round_completed",
+        "trustedrouter_pool_ledger_failed_run",
     ]
     # The policies that bound rebalance-busy, strict-budget-busy and
     # headroom-raced 503s, then the one that stops counting them as

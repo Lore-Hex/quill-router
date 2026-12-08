@@ -38,6 +38,11 @@ HEADROOM_RACED_METRIC_NAME="trustedrouter_gateway_headroom_raced_503"
 # gateway-alerts/billing-settle-unavailable.yaml bounds.
 SETTLE_503_METRIC_NAME="trustedrouter_gateway_settle_503"
 SETTLE_UNAVAILABLE_METRIC_NAME="trustedrouter_gateway_settle_unavailable_503"
+# Pool round counters read by gateway-alerts/pool-no-round.yaml and
+# gateway-alerts/pool-ledger-failed.yaml. Both read the always-on rounds worker
+# service alone, because a PromQL selector names one resource type.
+POOL_ROUND_COMPLETED_METRIC_NAME="trustedrouter_pool_round_completed"
+POOL_LEDGER_FAILED_RUN_METRIC_NAME="trustedrouter_pool_ledger_failed_run"
 # Applied first, before the policy below stops counting rebalance-busy,
 # strict-budget-busy and headroom-raced 503s as unmarked: from then on these
 # three alone page on them, each on more than two in ten minutes or more
@@ -168,6 +173,21 @@ ensure_settle_503_metrics() {
     'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router" AND textPayload:"WARNING trusted_router.services.async_settle_handler async_settle.unavailable reason="'
 }
 
+# A Pool counter must not hold up the gateway's policies. The Pool policies that
+# read these counters are applied last, because their file names sort last, so
+# a missing Pool counter stops the script only after every gateway policy is
+# applied and with nothing after them except Pool policies.
+ensure_pool_metrics() {
+  local status=0
+  ensure_log_metric "$POOL_ROUND_COMPLETED_METRIC_NAME" \
+    "Pool rounds worker reports where at least one grade held or found a round already held, or rounds are paused." \
+    'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router-pool-rounds" AND textPayload =~ "^(INFO|ERROR)[: ]trusted_router\.token_auction\.tick_cli[: ]auction_tick\.report .*[^a-z_](outcome|refused_reason)[^a-z_][^a-z_][^a-z_](cleared|no_trade|halted|paused|too_soon)[^a-z_]"' || status=1
+  ensure_log_metric "$POOL_LEDGER_FAILED_RUN_METRIC_NAME" \
+    "Pool rounds worker reports whose ledger drain left at least one instruction failed." \
+    'resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router-pool-rounds" AND textPayload =~ "^(INFO|ERROR)[: ]trusted_router\.token_auction\.tick_cli[: ]auction_tick\.report .*[^a-z_]failed[^a-z_][^a-z_][1-9]"' || status=1
+  return "$status"
+}
+
 ensure_channel() {
   local channel
   channel="$(source_gc beta monitoring channels list \
@@ -276,6 +296,9 @@ if ! ensure_slow_metric; then
   # Log-metric administration is a separate IAM capability from alert-policy
   # administration. Do not let that optional metric block urgent policy fixes.
   log "WARN: unable to reconcile the optional slow billing-path metric; continuing with alert policies"
+fi
+if ! ensure_pool_metrics; then
+  log "WARN: unable to reconcile the Pool round counters; continuing with alert policies"
 fi
 channel="$(ensure_channel)"
 ensure_policies "$channel"
