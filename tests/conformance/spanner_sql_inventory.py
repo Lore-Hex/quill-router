@@ -32,9 +32,21 @@ EXCLUSIONS = {
     "token_auction/book.py": "PostgreSQL dialect adapter: the exchange database's order book",
     "token_auction/views.py": "PostgreSQL dialect adapter: read views over the exchange database",
 }
-# The Spanner SDK calls that send SQL or DML.
+# The Spanner SDK calls that send SQL or DML and whose scopes the manifest tracks.
 SPANNER_DISPATCH_METHODS = frozenset(
     {"execute_sql", "execute_update", "execute_partitioned_dml", "batch_update", "execute_batch_dml"}
+)
+# Every Spanner SDK call that carries SQL or DML, the partitioned and streaming
+# query forms included. An excluded file may make none of them. A test compares
+# this set with the methods of the installed SDK that take SQL.
+SPANNER_SQL_METHODS = SPANNER_DISPATCH_METHODS | frozenset(
+    {
+        "execute_streaming_sql",
+        "generate_query_batches",
+        "partition_query",
+        "process_query_batch",
+        "run_partitioned_query",
+    }
 )
 
 
@@ -184,7 +196,7 @@ def assert_exclusions_reviewed(src: Path = SRC) -> None:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
                 name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-                assert name not in SPANNER_DISPATCH_METHODS, (
+                assert name not in SPANNER_SQL_METHODS, (
                     f"dialect exclusion broken: {relative} calls {name} at line {node.lineno}; "
                     "a file with a Spanner call must be inventoried"
                 )

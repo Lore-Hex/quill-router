@@ -4899,6 +4899,12 @@ def test_k5_validate_charge_every_refusal_reason(
         ("grant_not_settled", _pure_grant(status=GrantStatus.CLAIMED), "grant_not_settled:status=claimed"),
         ("grant_buyer_mismatch", _pure_grant(buyer="ws-other-buyer"), "grant_buyer_mismatch"),
         ("grant_charge_mismatch", _pure_grant(charged_microdollars=301), "grant_charge_mismatch:grant=301:outbox=300"),
+        # Equal in value to the instruction's amount but not a whole number.
+        (
+            "grant_charge_not_whole",
+            _pure_grant(charged_microdollars=300.0),
+            "grant_charge_mismatch:grant=300.0:outbox=300",
+        ),
         ("grant_missing_seller", _pure_grant(seller=""), "grant_missing_seller"),
     ],
     ids=lambda x: x if isinstance(x, str) else "",
@@ -7226,7 +7232,7 @@ def test_the_longest_event_id_of_every_kind_fits_every_backends_column(env: Ledg
         hold_microdollars=50_000,
     )
     # A grant id has a fixed width: the round number and the fill number are zero
-    # padded and the random part is eight hexadecimal characters.
+    # padded and the random part is thirty-two hexadecimal characters.
     assert re.fullmatch(r"grant-\d{19}-\d{7}-[0-9a-f]{32}", grant.grant_id)
     settled = book.settle_grant(
         grant.grant_id,

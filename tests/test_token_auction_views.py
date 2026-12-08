@@ -3122,7 +3122,7 @@ def test_explain_plans_use_indexes_for_every_public_method(env: ViewsEnv) -> Non
         env.book.add_grade(g)
 
     # Load 750 background offers, 750 background orders, 750 background grants
-    # (mix of settled across dates and offered/unsettled), and 750+ background rounds
+    # (600 settled and 150 offered, all created at the time of the run), and 750+ background rounds
     # across other grades BEFORE adding the target account so statistics mirror real history.
     bg_grades = ("advanced", "efficient", "frontier")
     for i in range(250):

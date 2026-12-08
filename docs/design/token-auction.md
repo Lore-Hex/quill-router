@@ -654,8 +654,10 @@ whether more are waiting.
   token ceilings when it runs them (reasoning output included), and reports
   only what was delivered. Otherwise delivered work cannot be charged, the
   grant lapses, and the work is run again unpaid.
-- *One order's ledger instructions are applied in order, and each ledger
-  call is made once for its event id.* Reading the pending instructions
+- *One order's ledger instructions are applied in order, and each event
+  id moves money at most once.* A ledger call can be made more than once
+  for one event id (two workers that read the same row both call), and the
+  later call is a replay. Reading the pending instructions
   claims nothing, so two workers can read the same row. The book refuses
   to mark one applied ahead of an earlier one, and answering a hold or
   marking a row a second time with the same result is a replay. What
@@ -924,7 +926,11 @@ concerns.
   is rejected in the same step if it is still pending; an order canceled
   in the meantime stays canceled. A failure that is not final, such as a
   timeout, leaves the row unmarked, and the next pass tries it again:
-  every pass starts from the first unapplied row. Nothing is stored
+  every pass starts from the first unapplied row. A pass counts as failed
+  every instruction it could not confirm, which is not the same as every
+  row still pending: when the write that marks a row commits and only its
+  acknowledgment is lost, or another worker completes the row first, the
+  pass reports a failure and the row is applied. Nothing is stored
   about attempts; a row that keeps failing is counted and logged on
   every pass. Keeping a count of attempts and the time of the next one
   beside the row is future work. A cancel can arrive while the hold of a `pending_new` order is

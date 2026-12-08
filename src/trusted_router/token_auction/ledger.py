@@ -206,11 +206,14 @@ class KindReport:
     * ``applied``: instructions this pass applied (an accepted hold recorded,
       a charge marked applied, or a release marked applied).
     * ``refused``: holds the ledger refused and the book recorded as refused.
-    * ``failed``: instructions this pass could not apply (a foreseen ledger
-      error, an unanswered hold, an invariant failure, an answer that
-      conflicts with the one already recorded for a hold, or an unforeseen
-      exception while that instruction was in hand). All but the conflict
-      leave the row pending.
+    * ``failed``: instructions this pass could not confirm as applied (a
+      foreseen ledger error, an unanswered hold, an invariant failure, an
+      answer that conflicts with the one already recorded for a hold, or an
+      unforeseen exception while that instruction was in hand). A failed row
+      is usually still pending, but not always: the row is already applied
+      when the write that marked it committed and only its acknowledgment was
+      lost, or when another worker completed it in the meantime; and a
+      conflicting answer leaves the answer that was recorded first.
 
     When two workers apply the same row at the same moment, both workers may
     count it.
