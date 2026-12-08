@@ -216,6 +216,12 @@ from trusted_router.storage_operational_analytics_reads import (
     OperationalAnalyticsReads,
     create_operational_analytics_client,
 )
+from trusted_router.storage_pool_book_marks import (
+    POOL_BOOK_MARK_KIND,
+    check_pool_book_id,
+    parse_pool_book_mark,
+    pool_book_mark_body,
+)
 from trusted_router.storage_postgres_group_buy import PostgresBedrockGroupBuy
 from trusted_router.storage_postgres_operational_analytics_outbox import (
     PostgresOperationalAnalyticsOutbox,
@@ -8585,6 +8591,20 @@ class PostgresStore(OperationalAnalyticsReads):
     ) -> str | None:
         row = self._read_entity("rate_limit", marker_entity_id(namespace, subject), dict)
         return marker_value(row, now or utcnow())
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        row = self._read_entity(POOL_BOOK_MARK_KIND, validated_id, dict)
+        if row is None:
+            return None
+        return parse_pool_book_mark(row)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(conn, POOL_BOOK_MARK_KIND, validated_id, body),
+        )
 
 
 def _dataclass_from_json(raw: Any, cls: type[T]) -> T:

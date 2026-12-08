@@ -2254,8 +2254,10 @@ service's account, the only identity with a login on the exchange:
   minute limit).
 - `trusted-router-pool-round` runs one minute's round. It runs at once,
   for the minute it started in; only a start in the last 5 seconds of a
-  minute waits, for that minute's end. It clears each grade, then lapses
-  grants and drains the exchange's ledger outbox inside a 40 second budget,
+  minute waits, for that minute's end. It first checks that the book has
+  not been put back to an earlier moment ("The fence", below), and does
+  nothing else when it has or when it cannot tell. It clears each grade,
+  then lapses grants and drains the exchange's ledger outbox inside a 40 second budget,
   and then spends up to about 20 seconds on pause emails that are still
   owed (150 second limit).
 - `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
@@ -2510,9 +2512,10 @@ role is lent only for the minutes between them.
        --update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false
      ```
 
-     It logs one `auction_tick.report` line with a round per grade and the
-     `book_id` that the schema job printed (read it as in step 4, with the
-     job name `trusted-router-pool-round` and the text `"auction_tick."`).
+     It logs one `auction_tick.report` line with a round per grade, the
+     `book_id` that the schema job printed and a `fence` whose `outcome` is
+     `open` (read it as in step 4, with the job name
+     `trusted-router-pool-round` and the text `"auction_tick."`).
      The
      override keeps this one execution from recording the heartbeat, which
      is the point: a recorded heartbeat starts the staleness clock under
@@ -2598,11 +2601,9 @@ Going live lets orders in. Two things come first:
    the job name `trusted-router-pool-round` and the text
    `"auction_tick."`).
 
-   An order placed between steps 2 and 3 has its hold taken as it is
-   placed, and the first run after the resume can match it. One whose hold
-   could not be decided then stays `pending_new`: that run decides it (a
-   run does its ledger work after its matching), so it can be matched from
-   the next run, a minute later.
+   Until then an order may be refused with 503 `pool_unavailable`:
+   registering an order and claiming work both need a run of the round job
+   in the last ten minutes ("The fence", below).
 
 4. After the first test pause of an offer, do the two proofs under "The
    pause email" below.
@@ -2643,7 +2644,8 @@ credentials:
 - the round job, which each minute tries every pause whose email is still
   owed, until the pause is a day old.
 
-Whichever sends it, each person gets the email once.
+Whichever sends it, each person gets the email once. Neither sends while the book
+is stopped or unverified ("The fence", below).
 
 A paused offer shows as paused in the provider portal whether or not the
 email could be sent. The portal is the record, and the email is only a
@@ -2685,30 +2687,27 @@ watch" lists every line.
 
 Before a planned stop of more than a few minutes, know how many orders
 rest in the book, because an order that rests keeps its hold until it is
-cancelled or a round expires it. Nothing shows that number yet: the
-minute's report does not carry it, no page lists the whole book (a
-workspace's Pool page lists only its own orders), and the exchange admits
-only the control service's login. This is a limit of the first version. While Pool is open
-only to the test workspaces on the allow-list, whoever stops it knows what
-rests, having placed it. A count of open orders for each grade in the
-minute's report is required before Pool opens beyond those workspaces, the
-same gate as the fence for a restored book (below). The query, for
-whatever can run it:
+cancelled or a round expires it. Each minute's report says so, for every
+grade, in its `resting` part:
 
-```sql
-SELECT grade, status, count(*) AS orders,
-       sum(hold_microdollars) AS hold_amounts_microdollars
-FROM auction.auction_orders
-WHERE status IN ('pending_new', 'new', 'partially_filled')
-GROUP BY grade, status
-ORDER BY grade, status;
+```bash
+gcloud logging read \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round" AND "auction_tick.report"' \
+  --project=quill-cloud-proxy --freshness=10m --limit=1 --format='value(textPayload)'
 ```
 
-The last column adds up the hold amounts of those orders. It is not the
-money held now: for a `pending_new` order the exchange has no answer about
-its hold yet, so the ledger may or may not have taken it.
+- `open_orders`: the orders that rest, waiting for work to be matched or
+  for the answer to their hold.
+- `open_quantity`: the requests of those orders that nothing has been
+  granted for.
+- `pending_orders`: how many of them wait for the answer to their hold, so
+  that the ledger may or may not have taken it.
 
-Until the report carries the count, plan a long stop as if orders rest.
+It is counted at the end of the run, after that minute's round. It does not
+count an order whose work is all granted, and it does not say how much money
+is held. `"resting":null` means the count could not be read that minute. With
+the schedule paused there is no report; the fence command's `status` ("The
+fence", below) prints the same counts.
 
 To stop the rounds, now:
 
@@ -2736,12 +2735,17 @@ work:
 - No drain of the ledger outbox. Every money movement of the exchange is an
   instruction there (`hold`, `charge`, `release`). With Pool open the
   service applies an order's own instructions as it takes the order, cancels
-  it or settles its work, so money still moves while the schedule is paused.
-  What waits for the round job is what the service could not apply at that
-  moment (it logs `auction_desk.apply_ledger_failed`, or one of the
-  `auction_ledger` lines under "What to watch"), and what only a round
-  starts: the return of an expired order's hold, or of one whose last
+  it or settles its work, so money still moves for the first ten minutes of
+  a pause. What waits for the round job meanwhile is what the service could
+  not apply at that moment (it logs `auction_desk.apply_ledger_failed`, or
+  one of the `auction_ledger` lines under "What to watch"), and what only a
+  round starts: the return of an expired order's hold, or of one whose last
   granted work lapsed.
+- After ten minutes, no new order and no new claim: both answer 503
+  `pool_unavailable` until the round job has run again ("The fence", below). Work
+  already claimed can still be renewed and settled, and orders cancelled,
+  but every ledger instruction waits for the round job (the service logs
+  `auction_desk.ledger_waits`).
 
 A pause loses nothing and applies nothing twice. Instructions are applied
 in the order they were written for each order, each under its own event id,
@@ -2796,65 +2800,167 @@ or the schedule, which stay as they were left (delete them with
 `gcloud run jobs delete` and `gcloud scheduler jobs delete` if they are to
 go).
 
-### Before and after a restore of the exchange database
+### The fence: a book put back to an earlier moment
 
-This is a rule, not advice.
+The credit ledger is not restored with the exchange database. So after a
+restore to an earlier moment (from a backup, or to a point in time) the
+ledger is ahead of the book: charges it has already paid would be paid again
+for work that clears again, and holds taken in the lost interval stay
+debited with no order behind them. The [design](design/token-auction.md)
+("A database put back to an earlier moment") says exactly what goes wrong.
 
-**Before** the exchange database is restored to an earlier moment (from a
-backup, or to a point in time), switch the market off. Stop the rounds:
+The code notices. The book keeps a mark that every run of the round job
+raises by one, and the credit store keeps a copy under the book's identity.
+A run that finds the copy ahead of the book stops the book: no round, no
+order, no cancel, no claim, no settlement and no ledger instruction until an
+operator clears the stop. Registering an order and claiming work also need a
+run of the round job in the last ten minutes, so a book put back by more than
+that takes neither before a run has looked at it.
+
+Three commands act on it. Each runs in an execution of the round job, which
+holds the only login on the exchange and which does that instead of a round:
 
 ```bash
-gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
-  --project=quill-cloud-proxy --location=us-central1
+gcloud run jobs execute trusted-router-pool-round \
+  --project=quill-cloud-proxy --region=us-central1 --wait \
+  --args=-m,trusted_router.token_auction.fence_cli,status
 ```
 
-Proof: the `describe` in step 2 of "First run" prints `PAUSED`.
-
-Then close the service to orders, and let one release run:
+`status` changes nothing. `stop` stops the book, and puts the copy in the
+credit store ahead of the book's mark, so that whatever moment the book is
+then put back to, the next run finds it behind. `clear` lifts a stop. Each
+prints the state it leaves, as one line, if it can read the exchange:
 
 ```bash
-gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
+gcloud logging read \
+  'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round" AND "auction_fence."' \
+  --project=quill-cloud-proxy --freshness=10m --limit=5 --format='value(textPayload)'
 ```
 
-Proof: the release's warm step logs
-`Pool deploy: dark (settings passed, Pool closed)`.
+The line is `auction_fence.status` with `book_id`, `book_mark`,
+`ledger_mark` (the copy), `verified_at`, `stopped_at`, `stop_reason`
+(`restored` or `operator`), `stop_ledger_mark`, and the `resting` counts. The
+copy ahead of the book (`ledger_mark` above `book_mark`) is what makes the
+next run stop the book.
 
-The service takes orders until that release has finished, so the restore
-waits for it. (`0` closes the service as well; `dark` keeps the jobs on
-the release image.) The stale-heartbeat page under "What to watch" fires
-while the schedule is paused; here that is expected.
+#### Before a restore
 
-**After** the restore, the market stays off until the book has been
-reconciled with the credit ledger by hand. No command switches it back on
-before that: not the `resume` of the schedule, not `TR_POOL_DEPLOY=1`, and
-not a round run by hand. The credit ledger is not restored with the book,
-so after a restore the ledger is ahead of the book: charges it has already
-paid would be paid again for work that clears again, and holds taken in
-the lost interval stay debited with no order behind them.
+This is a rule, not advice: the fence cannot see history lost since the last
+round, and step 3 is what makes it see a restore to any moment.
 
-Nothing in the code detects a restored book. A fence that does is planned
-and not built, and there is no tool for the reconciliation yet, so this
-rule is the only protection.
+1. Stop the rounds:
 
-A failover of the database's regional pair is not a restore: it loses
-nothing, and none of this applies.
+   ```bash
+   gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
+     --project=quill-cloud-proxy --location=us-central1
+   ```
+
+   Proof: the `describe` in step 2 of "First run" prints `PAUSED`. Then wait
+   until no execution is running (the list under "What to watch"): one that
+   had already started could undo part of step 3.
+
+2. Close the service to orders, and let one release run:
+
+   ```bash
+   gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
+   ```
+
+   Proof: the release's warm step logs
+   `Pool deploy: dark (settings passed, Pool closed)`. The service takes
+   orders until that release has finished, so the restore waits for it.
+   (`0` closes the service as well; `dark` keeps the jobs on the release
+   image.)
+
+3. Stop the book:
+
+   ```bash
+   gcloud run jobs execute trusted-router-pool-round \
+     --project=quill-cloud-proxy --region=us-central1 --wait \
+     --args=-m,trusted_router.token_auction.fence_cli,stop
+   ```
+
+   Proof: the `auction_fence.status` line has a `stopped_at`, and its
+   `ledger_mark` is above its `book_mark`. An execution that failed may have
+   stopped the book without putting the copy ahead; run it again. If the
+   exchange database cannot be reached any more, this step cannot be done:
+   go on, and do it right after the restore instead.
+
+The stale-heartbeat page under "What to watch" fires while the schedule is
+paused; here that is expected.
+
+#### After a restore
+
+1. Stop the book (step 3 above), also if you stopped it before the restore:
+   the book that was put back does not know that. The proof is the same. Do
+   not skip this because the restore went back only a moment: that is the
+   case the code cannot see by itself.
+
+2. Reconcile the book with the credit ledger by hand: every order that was
+   not final and every grant that was not settled at the restored moment,
+   and every hold of this book's identity (`auction_hold:<identity>:<order>`)
+   that has no order behind it any more. There is no tool for this yet. The
+   market stays off until it is done: not the `resume` of the schedule, not
+   `TR_POOL_DEPLOY=1`, and no `clear` before it.
+
+3. Run `status` once more, and clear the stop, naming the `stop_ledger_mark`
+   that it prints:
+
+   ```bash
+   gcloud run jobs execute trusted-router-pool-round \
+     --project=quill-cloud-proxy --region=us-central1 --wait \
+     --args=-m,trusted_router.token_auction.fence_cli,clear,--ledger-mark,<stop_ledger_mark>
+   ```
+
+   With another number it refuses, which keeps a command written for one
+   stop from lifting a later one. It also refuses
+   (`auction_fence.clear_refused reason=mark_moved`) if the copy has moved
+   past that number since. Two things move it: rounds that another copy of
+   this database runs under the same identity, and a `clear` that failed
+   half-way (by one). A failed `clear` does not rule out the other copy, so
+   look for one in either case, switch it off, and reconcile what it did.
+   Then run `stop` again, which records the new number, and clear that one.
+
+   Proof: the `auction_fence.status` line has no `stopped_at`, and its
+   `book_mark` is not below its `ledger_mark`. An execution that failed may
+   have cleared the stop all the same: the line says which.
+
+4. Switch the market on again as in "Going live", steps 2 and 3.
+
+#### If the book stopped and nobody restored it
+
+Do not clear it. `stop_reason` `restored` means that the book has lost
+history that it had committed, and a failover of the regional pair does not
+do that. Find out what did: a restore, a copy of the database that the
+release now points at, a replica that was promoted. Then do the steps of
+"After a restore".
+
+A database created anew is not a restored one: it has an identity of its
+own, and the fence lets it run. The holds of the book it replaces stay
+debited until someone returns them by hand.
 
 ### What to watch
 
 - **The heartbeat.** A run that was not a total failure records
-  `job:auction-tick`. With the credit store down the run does not try to.
-  A run that did not try, or could not write it, logs
+  `job:auction-tick`. If it cannot write it, it logs
   `auction_tick.heartbeat_failed` at ERROR and keeps its exit status: the
-  missing heartbeat is the signal. The remediator pages `heartbeat-stale`
-  for it when the newest one is older than 11 minutes: the schedule is not
-  running the job, every run is failing, or the credit store is down. A
-  heartbeat is stamped with the start of its
+  missing heartbeat is the signal. A run that the fence kept from doing
+  anything is a total failure: it records none and exits 1. The remediator
+  pages `heartbeat-stale` when the newest one is older than 11 minutes: the
+  schedule is not running the job, every run is failing, the credit store is
+  down, or the book is stopped. A heartbeat is stamped with the start of its
   five-minute window, so the page comes some 6 to 11 minutes after the last
   good run. That includes a schedule paused on purpose: after the first
   recorded heartbeat, a pause longer than that pages until the schedule is
   resumed. The
   heartbeat says the job ran; it does not say that every instruction was
   applied.
+- **The fence.** Each minute's report has a `fence` part. `outcome` is
+  `open` (the rounds ran), `stopped` (see "The fence" above; every run logs
+  `auction_fence.stopped` at ERROR) or `unverified`: the run could not read
+  or write the book's mark, so it did nothing else. `auction_fence.unverified`
+  at ERROR names the step, and `auction_fence.missing` says that the exchange
+  database has no fence (its table or its row), which the schema job creates.
+  An `unverified` run that is followed by an `open` one needs nothing.
 - **Failed executions.**
 
   ```bash
@@ -2863,12 +2969,13 @@ nothing, and none of this applies.
   ```
 
 - **Each minute's report.** `auction_tick.report` is one JSON line per run
-  (`book_id`, rounds, sweep, ledger, `error_count`). `error_count` counts
-  the parts that failed: each grade whose round raised an error, the
-  sweep, and the drain, which counts when it raised an error or left any
-  instruction failed. The line is logged at ERROR when the count is above
-  zero. A partly failed run still records its heartbeat, unless the credit
-  store is what is down, so this line, not the heartbeat, is where a failing grade or a failing drain shows.
+  (`book_id`, fence, rounds, sweep, ledger, resting, `error_count`).
+  `error_count` counts the parts that failed: each grade whose round raised
+  an error, the sweep, and the drain, which counts when it raised an error
+  or left any instruction failed; a run that the fence kept from doing
+  anything counts all of them. The line is logged at ERROR when the count is
+  above zero. A partly failed run still records its heartbeat, so this line,
+  not the heartbeat, is where a failing grade or a failing drain shows.
 - **Rounds that were refused.** A round's `refused_reason` is one of four
   words, and none of them raises `error_count`. `too_soon` is normal: the
   grade already cleared in this calendar minute, which is what a second
@@ -2881,8 +2988,7 @@ nothing, and none of this applies.
 - **Instructions that did not apply.** A single instruction that fails
   raises `error_count` by one, through the drain, so the report is logged
   at ERROR. The heartbeat is still recorded as long as some part of the
-  run worked (a grade's round, the sweep or the drain) and the credit store
-  is up. The failure shows
+  run worked (a grade's round, the sweep or the drain). The failure shows
   as `"failed"` above zero in the report's `ledger`
   part (beside `"applied"` and `"refused"`), with one line naming the
   order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
@@ -2926,8 +3032,9 @@ nothing, and none of this applies.
   provider may not have been told:
   - from the round job: `auction_tick.announce_failed` (the step itself
     failed) and `auction_tick.announce_unsent` (emails are owed and the job
-    cannot send them, with `reason=sender_disabled` or
-    `reason=credit_store_unavailable`); neither changes the job's exit
+    cannot send them, with `reason=sender_disabled`,
+    `reason=credit_store_unavailable` or, when the fence kept the run from
+    doing anything, `reason=book_not_open`); neither changes the job's exit
     status or the heartbeat;
   - from either, about a delivery: `auction_overload.announce_failed`,
     `auction_overload.announce_send_failed`,

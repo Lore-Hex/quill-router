@@ -81,6 +81,7 @@ def test_each_partial_index_covers_only_the_rows_its_reader_asks_for() -> None:
         "auction_offers_book": f"status = '{OfferStatus.LIVE.value}'",
         "auction_offers_one_per_model": f"status <> '{OfferStatus.WITHDRAWN.value}'",
         "auction_orders_book": f"status IN ({book})",
+        "auction_orders_pending": f"status = '{OrderStatus.PENDING_NEW.value}'",
         "auction_grants_to_claim": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_to_claim_by_grade": f"status = '{GrantStatus.OFFERED.value}'",
         "auction_grants_offered_by_order": f"status = '{GrantStatus.OFFERED.value}'",
@@ -256,6 +257,7 @@ MAY_BE_EMPTY = {
         "recipients",
     },
     "auction_overload_pause_emails": set(),
+    "auction_fence": {"verified_at", "stopped_at", "stop_ledger_mark"},
 }
 
 
@@ -304,6 +306,8 @@ def test_every_time_is_stored_as_an_instant(db: psycopg.Connection) -> None:
             "auction_overload_pauses.announce_claimed_at",
             "auction_overload_pauses.announce_attempted_at",
             "auction_overload_pause_emails.sent_at",
+            "auction_fence.verified_at",
+            "auction_fence.stopped_at",
         }
     }
 
@@ -331,6 +335,7 @@ COLUMN_TYPES = {
         "auction_overload_reports": "report_id resume_event_id",
         "auction_overload_pauses": "pause_id resume_event_id",
         "auction_overload_pause_emails": "pause_id",
+        "auction_fence": "mark stop_ledger_mark",
     },
     "text": {
         "auction_grades": "grade halted_reason",
@@ -346,6 +351,7 @@ COLUMN_TYPES = {
         "auction_overload_reports": "offer_id grant_id gateway_id detail",
         "auction_overload_pauses": "offer_id status_codes announce_claim_token",
         "auction_overload_pause_emails": "user_id",
+        "auction_fence": "stop_reason",
     },
     "boolean": {
         "auction_grades": "halted",
@@ -353,6 +359,7 @@ COLUMN_TYPES = {
         "auction_ledger_outbox": "refused",
         "auction_book_identity": "singleton",
         "auction_overload_reports": "counted provider_account",
+        "auction_fence": "singleton",
     },
     "jsonb": {"auction_events": "detail"},
 }
@@ -571,6 +578,7 @@ INDEXES = {
     "auction_offers_one_per_model": (True, ["provider", "model", "grade"]),
     "auction_offers_by_owner": (False, ["owner", "sequence"]),
     "auction_orders_book": (False, ["grade", "deadline"]),
+    "auction_orders_pending": (False, ["grade"]),
     "auction_orders_by_owner": (False, ["owner", "created_at DESC", "order_id DESC"]),
     "auction_grants_to_claim": (False, ["created_at", "grant_id"]),
     "auction_grants_to_claim_by_grade": (False, ["grade", "created_at", "grant_id"]),
@@ -2090,3 +2098,128 @@ def test_overload_provider_account_and_account_reports_defaults_and_bounds(
             "VALUES (%s, 11, 3, NULL, 300, '400', 400)",
             [offer_id],
         )
+
+
+def _fence(db: psycopg.Connection) -> list[tuple[object, ...]]:
+    return db.execute(
+        "SELECT singleton, mark, verified_at, stopped_at, stop_reason, stop_ledger_mark FROM auction_fence"
+    ).fetchall()
+
+
+def test_a_new_book_has_one_fence_row_which_applying_the_file_again_leaves_alone() -> None:
+    dsn = os.environ.get("TR_CONFORMANCE_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("set TR_CONFORMANCE_POSTGRES_DSN to check the schema against PostgreSQL")
+    schema = f"auction_fence_test_{uuid.uuid4().hex}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f'CREATE SCHEMA "{schema}"')
+        conn.execute(f'SET search_path TO "{schema}"')
+        try:
+            conn.execute(SCHEMA)
+            assert _fence(conn) == [(True, 0, None, None, "", None)]
+
+            conn.execute(
+                "UPDATE auction_fence SET mark = 7, stopped_at = '2030-01-01T00:00:00Z', "
+                "stop_reason = 'restored', stop_ledger_mark = 9"
+            )
+            stopped = _fence(conn)
+            conn.execute(SCHEMA)
+
+            assert _fence(conn) == stopped
+        finally:
+            conn.execute(f'DROP SCHEMA "{schema}" CASCADE')
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE auction_fence SET mark = mark - 1",
+        "UPDATE auction_fence SET mark = 0, verified_at = now()",
+        "DELETE FROM auction_fence",
+        "DELETE FROM auction_fence WHERE false",
+        "TRUNCATE auction_fence",
+    ],
+)
+def test_the_fence_row_stays_and_its_mark_never_goes_down(db: psycopg.Connection, change: str) -> None:
+    db.execute("UPDATE auction_fence SET mark = GREATEST(mark, 5)")
+    before = _fence(db)
+
+    with pytest.raises(errors.RestrictViolation, match="never goes down"), db.transaction():
+        db.execute(change)  # type: ignore[arg-type]
+
+    assert _fence(db) == before
+
+
+def test_the_fence_mark_may_rise_and_may_stay(db: psycopg.Connection) -> None:
+    start = db.execute("SELECT mark FROM auction_fence").fetchone()
+    assert start is not None
+    db.execute("UPDATE auction_fence SET mark = mark + 1")
+    db.execute("UPDATE auction_fence SET mark = mark")
+
+    assert db.execute("SELECT mark FROM auction_fence").fetchone() == (start[0] + 1,)
+
+
+@pytest.mark.parametrize(
+    ("stopped_at", "stop_reason", "stop_ledger_mark", "constraint"),
+    [
+        (None, "restored", None, "auction_fence_stop_is_whole"),
+        (None, "", 3, "auction_fence_stop_is_whole"),
+        (None, "operator", 3, "auction_fence_stop_is_whole"),
+        ("2030-01-01T00:00:00Z", "", 3, "auction_fence_stop_is_whole"),
+        ("2030-01-01T00:00:00Z", "restored", None, "auction_fence_stop_is_whole"),
+        ("2030-01-01T00:00:00Z", "", None, "auction_fence_stop_is_whole"),
+        ("2030-01-01T00:00:00Z", "halted", 3, "auction_fence_stop_reason"),
+    ],
+)
+def test_a_stop_is_recorded_whole_or_not_at_all(
+    db: psycopg.Connection,
+    stopped_at: str | None,
+    stop_reason: str,
+    stop_ledger_mark: int | None,
+    constraint: str,
+) -> None:
+    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+        db.execute(
+            "UPDATE auction_fence SET stopped_at = %s, stop_reason = %s, stop_ledger_mark = %s",
+            [stopped_at, stop_reason, stop_ledger_mark],
+        )
+
+    assert refused.value.diag.constraint_name == constraint
+
+
+@pytest.mark.parametrize("reason", ["restored", "operator"])
+def test_a_whole_stop_and_its_clearing_are_stored(db: psycopg.Connection, reason: str) -> None:
+    db.execute(
+        "UPDATE auction_fence SET stopped_at = now(), stop_reason = %s, stop_ledger_mark = 3",
+        [reason],
+    )
+    assert db.execute("SELECT stop_reason, stop_ledger_mark FROM auction_fence").fetchone() == (reason, 3)
+
+    db.execute("UPDATE auction_fence SET stopped_at = NULL, stop_reason = '', stop_ledger_mark = NULL")
+    assert db.execute("SELECT stopped_at, stop_reason, stop_ledger_mark FROM auction_fence").fetchone() == (
+        None,
+        "",
+        None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("insert", "constraint"),
+    [
+        ("INSERT INTO auction_fence (singleton) VALUES (false)", "auction_fence_singleton"),
+        ("INSERT INTO auction_fence (mark) VALUES (-1)", "auction_fence_mark"),
+    ],
+)
+def test_a_second_fence_row_or_a_negative_mark_is_refused(
+    db: psycopg.Connection, insert: str, constraint: str
+) -> None:
+    before = _fence(db)
+
+    with pytest.raises(errors.CheckViolation) as refused, db.transaction():
+        db.execute(insert)  # type: ignore[arg-type]
+    assert refused.value.diag.constraint_name == constraint
+
+    with pytest.raises(errors.UniqueViolation), db.transaction():
+        db.execute("INSERT INTO auction_fence (singleton) VALUES (true)")
+
+    assert _fence(db) == before

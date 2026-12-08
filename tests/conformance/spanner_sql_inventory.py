@@ -30,6 +30,9 @@ SQL_START = re.compile(
 EXCLUSIONS = {
     "storage_postgres.py": "PostgreSQL dialect adapter",
     "token_auction/book.py": "PostgreSQL dialect adapter: the exchange database's order book",
+    "token_auction/fence.py": (
+        "PostgreSQL dialect adapter: the exchange database's restore fence"
+    ),
     "token_auction/gateway_desk.py": (
         "PostgreSQL dialect adapter: the gateway desk's statements in the exchange database"
     ),

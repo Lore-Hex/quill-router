@@ -3,7 +3,7 @@
 Wraps ``AuctionBook``, ``GrantUsageLog``, and per-order ledger application into
 the seven non-overload operations consumed by ``routes/internal/auction.py``.
 Raises ``AuctionBook``'s own exceptions (``NotFoundError``, ``ConflictError``,
-``RuleError``) plus ``IndexUnavailable``, ``OrderNotFound`` (status and cancel,
+``RuleError``, ``BookStopped``) plus ``IndexUnavailable``, ``OrderNotFound`` (status and cancel,
 after the book was read) and ``OrderOutcomeUnknown`` (a registration that
 failed once the order may rest in the book), so HTTP routes maintain one
 mapping.
@@ -23,6 +23,7 @@ from trusted_router.token_auction.book import (
     MAX_CLAIM_LIMIT,
     MAX_LEASE_SECONDS,
     AuctionError,
+    BookStopped,
     ConflictError,
     Grant,
     NotFoundError,
@@ -254,6 +255,7 @@ class GatewayDesk:
         grades: Sequence[str],
         fee_bps: int,
         usage_log: GrantUsageWriter | None = None,
+        require_verified: Callable[[], None] | None = None,
     ) -> None:
         self._book = book
         self._pool = pool
@@ -262,19 +264,47 @@ class GatewayDesk:
         )
         self._apply_ledger = apply_ledger
         self._index_level = index_level
+        self._require_verified = require_verified
         self.grades: tuple[str, ...] = tuple(grades)
         self.fee_bps = fee_bps
 
     def _apply_ledger_now(self, order_id: str) -> None:
-        """Apply pending ledger instructions for ``order_id`` without failing the call."""
+        """Apply pending ledger instructions for ``order_id`` without failing the call.
+
+        A book that no recent run of the round job has verified moves no money,
+        because it may have been put back to an earlier moment since: the
+        instructions wait in the book, and the next run that verifies it
+        applies them.
+        """
         try:
+            if self._require_verified is not None:
+                self._require_verified()
             self._apply_ledger(order_id)
+        except BookStopped as exc:
+            logger.warning(
+                "auction_desk.ledger_waits order_id=%s reason=%s", order_id, exc.reason
+            )
         except Exception as exc:
             logger.error(
                 "auction_desk.apply_ledger_failed order_id=%s error_type=%s",
                 order_id,
                 type(exc).__name__,
             )
+
+    def _refuse_new_order(self, order_id: str, owner: str, refusal: BookStopped) -> NoReturn:
+        """Pass on the refusal of a new order, unless the order rests in the book after all.
+
+        Another call for the same order may have placed it since this one
+        looked it up. The refusal would then read as final for an order that
+        holds the buyer's money.
+        """
+        try:
+            placed = self._book.get_order(order_id)
+        except Exception as exc:
+            _raise_outcome_unknown(order_id, "raced_read", exc)
+        if placed is not None and placed.owner == owner:
+            _raise_outcome_unknown(order_id, "raced_stop", refusal)
+        raise refusal
 
     def _record_registration(self, order_id: str) -> bool:
         with self._pool.connection() as conn, conn.transaction():
@@ -324,6 +354,11 @@ class GatewayDesk:
         if existing is not None and existing.owner != owner:
             raise NotFoundError(f"order {order_id!r} does not exist")
         if existing is None:
+            if self._require_verified is not None:
+                try:
+                    self._require_verified()
+                except BookStopped as exc:
+                    self._refuse_new_order(order_id, owner, exc)
             if grade not in self.grades:
                 raise RuleError(f"grade {grade!r} is not tradable")
             level = self._index_level(grade)
@@ -359,6 +394,8 @@ class GatewayDesk:
                 if raced.owner != owner:
                     raise NotFoundError(f"order {order_id!r} does not exist") from None
                 existing = raced
+            except BookStopped as exc:
+                self._refuse_new_order(order_id, owner, exc)
             except _POOL_CHECKOUT_ERRORS:
                 raise
             except Exception as exc:
@@ -454,6 +491,8 @@ class GatewayDesk:
             raise RuleError(f"limit must be between 1 and {MAX_CLAIM_LIMIT}")
         if not is_whole(lease_seconds) or not 1 <= lease_seconds <= MAX_LEASE_SECONDS:
             raise RuleError(f"lease_seconds must be between 1 and {MAX_LEASE_SECONDS}")
+        if self._require_verified is not None:
+            self._require_verified()
 
         order = self._book.get_order(order_id)
         if order is None:
@@ -615,4 +654,5 @@ def desk_for(service: AuctionService) -> GatewayDesk:
         index_level=service.index_level,
         grades=service.grades,
         fee_bps=service.fee_bps,
+        require_verified=service.fence.require_verified,
     )

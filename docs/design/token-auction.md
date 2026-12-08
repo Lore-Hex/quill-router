@@ -496,9 +496,9 @@ A database restored from a backup keeps its identity, by design: the
 ledger already holds the events of the restored rows, and applying them
 again moves nothing. That makes a restore safe only for what was
 finished before the backup was taken. A restore to an earlier moment
-puts the book behind the ledger, and no identifier repairs that: see
-"Restoring the exchange database to an earlier moment" under Open
-problems. A copy of a database that already holds the row
+puts the book behind the ledger, and no identifier repairs that: "A
+database put back to an earlier moment", below, says what stops it. A
+copy of a database that already holds the row
 keeps it too, which is right only while the copy carries on the same
 book: a new book is always a new database with the schema applied to
 it, never a copy that was emptied. A database created empty gets a new
@@ -531,7 +531,8 @@ at 157 characters; the narrowest ledger column that stores one holds
   so that window stays seconds wide, and holds that name their order so that
   they can be found and released from the ledger's side.
 
-`schema.sql`, eight tables:
+`schema.sql`, the book's nine tables (the gateway routes have five more,
+described in the file):
 
 | Table | Holds |
 | --- | --- |
@@ -543,6 +544,7 @@ at 157 characters; the narrowest ledger column that stores one holds
 | `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, at most one charge per grant, and whether a hold was refused. |
 | `auction_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
 | `auction_book_identity` | One row: this database's identity, written when the schema is first applied. A trigger refuses UPDATE, DELETE and TRUNCATE. |
+| `auction_fence` | One row: the mark that only grows, when a run of the round job last verified the book, and the stop. Triggers refuse removing the row and lowering the mark. |
 
 What the tables refuse by themselves: an order state the lifecycle model
 cannot reach; a deadline that is not after the order arrived, or is more
@@ -586,13 +588,100 @@ the tables grow (planned: settled grants and ledger instructions are never
 deleted, so they leave by detaching a partition; which key to partition on
 is under Open problems).
 
+### A database put back to an earlier moment
+
+A failover to the standby of the regional pair is not a restore: it loses
+nothing that was committed. A restore is one: the book goes back and the
+credit ledger does not. The ledger then holds events the book no longer
+knows, and it answers each event id once, so after a restore an event id
+repeats safely only for an instruction that was already applied at the
+restored moment. A restored book that simply carried on would go wrong
+without a trace, because every ledger call is answered and every row is
+marked applied:
+
+- The release of an order that was not final at the restored moment has
+  the event id of the release the lost history may already have applied.
+  The ledger keeps the first: a second release moves nothing, whatever its
+  amount. If the restored order ends up charged less than in the lost
+  history, the buyer gets back less than the restored book says. If it is
+  charged again, its providers are paid for work no hold covers, and the
+  platform bears that, for one order at most its hold. A test pins this
+  case.
+- The charge of a grant that existed at the restored moment and was settled
+  in the lost history has that settlement's event id, so a second
+  settlement pays its provider nothing, whatever it reports. A grant made
+  after the restore has an id of its own and is paid.
+- An order placed in the lost interval has no row any more, so its hold
+  stays debited until someone returns it by hand.
+
+In every case a buyer is debited one hold for an order and no more.
+
+**The fence** (`fence.py`) stops such a book. The book keeps a mark that
+only grows, and the credit store keeps a copy of it under the book's
+identity, for ever. Every run of the round job begins by comparing the two:
+
+1. It reads the copy.
+2. If the copy is above the book's mark, the book has lost history: the run
+   records a stop in the book and does nothing else. Otherwise it raises the
+   book's mark by one.
+3. It writes the raised mark to the copy.
+4. It records in the book that the book is verified. If the mark it raised in
+   step 2 is no longer there, the book was put back meanwhile: it records a
+   stop instead.
+
+Only then do the rounds, the sweep and the drain run. That is one read and
+one write of the credit store for each run, both by complete primary key,
+and no request outside Pool is touched.
+
+The book's mark is raised before the copy is written, and the copy is read
+before the book's mark is. So the copy read is always a mark the book has
+already held, and nothing but lost history can put it ahead:
+
+- A copy that cannot be read or written: that run does nothing more and
+  fails, and the next one starts over. A market that cannot be checked does
+  not trade.
+- Two runs at once each raise the mark under the row's lock.
+- A failover keeps every committed mark.
+- A first run finds no copy, which is not ahead of anything.
+- A database created anew has an identity of its own, so it is a first run
+  too. (The holds of the book it replaces stay debited. The fence says
+  nothing about those.)
+
+A stopped book refuses every change that could move work or money: orders
+and cancels, offers placed, turned on or changed, rounds, claims, renewals,
+settlements, and every ledger instruction. It can still be read, its grades
+can be halted and resumed, and its offers can be paused, suspended and
+withdrawn. It stays stopped until an operator has reconciled it with the
+ledger and cleared the stop by command. The [runbook](../runbook.md#pool) has
+the steps.
+
+A stop only comes with a run of the round job, and whoever restores the
+database has usually paused the schedule. So two things also need a recent
+verification: an order is registered, and work is claimed, only if a run
+verified the book in the last ten minutes. A book put back by more than
+that has no such verification. The cost is that ten minutes without a run,
+whatever the cause, close Pool to new orders and new claims. Work
+already claimed can still be renewed and settled, and orders canceled, but
+the money waits: the ledger instructions stay in the book until a run has
+verified it.
+
+What the fence cannot see is history lost since the last mark that reached
+the credit store: about a minute while the rounds run, and while the schedule
+is paused, everything since the pause. For that the operator has a command
+that stops the book and puts the copy ahead of the book's mark, so that
+whatever moment the book is put back to, the next run finds it behind. The
+runbook runs it before and after every restore. A run looks only at its
+start, so a restore that finished while one was under way would be seen by
+the next one.
+
 ## The order book
 
-`book.py` is the only code that writes to the exchange database. Each of its
-public methods is one transaction. It decides nothing itself: who trades, at
-what price, what an order's state becomes and what a grant costs all come
-from `clearing.py`, `lifecycle.py` and `pricing.py`. The book reads rows,
-calls the rules, and writes what they say.
+`book.py` is the only code that writes the market's tables; the fence's row is
+written by `fence.py`. Each public method of `book.py` is one transaction. It
+decides nothing itself: who trades, at what price, what an order's state
+becomes and what a grant costs all come from `clearing.py`, `lifecycle.py`
+and `pricing.py`. The book reads rows, calls the rules, and writes what they
+say.
 
 - **Offers:** place (an offer starts paused), resume, pause, withdraw,
   change the limit or the capacity, and the exchange's own suspension.
@@ -758,9 +847,11 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   grants/overload). Its report line and the schema job's line carry the
   book's identity, so that a log shows which database a job acted on.
   A heartbeat that cannot be written is logged and does not change the
-  exit code: the missing heartbeat is the signal. The heartbeat is written
-  through the credit store, so when that store cannot be opened the rounds
-  and the sweep still run, the job exits 0, and no heartbeat is written.
+  exit code: the missing heartbeat is the signal. Every run begins with the
+  fence ("A database put back to an earlier moment"). When the book is
+  stopped, or cannot be verified, which includes a credit store that cannot
+  be opened, no round, sweep or drain runs and the job exits 1 without a
+  heartbeat.
 - **What the logs can carry.** The exchange's own code never logs or
   reports exception text. Its lines carry fixed event names, fixed reason
   codes, an exception's type name and a code location. A failed connection
@@ -848,6 +939,15 @@ bound when it settles.
   placed, which follows the unknown-outcome rule below and answers 503
   `service_unavailable`). That answer and the one for Pool being off are
   retryable.
+- The fence ("A database put back to an earlier moment") gives the same
+  503 `pool_unavailable`. While the book is stopped: on orders/register,
+  orders/cancel of an order that has not ended, grants/claim, grants/renew
+  and grants/settle. When no round has verified the book in the last ten
+  minutes: on orders/register and grants/claim. The exception is a repeated
+  registration of an order that is in the book: it never gets that answer,
+  because the order rests (a stopped book answers 503
+  `service_unavailable`). orders/status, orders/ready and grants/overload
+  answer as usual.
 - A success is `{"data": {...}}`. An error is the usual error object, and
   every error these routes answer on purpose carries a non-empty `type`. The
   gateway reads a 404 without a type as "this route is not deployed".
@@ -1232,12 +1332,14 @@ unsent pause each minute (the one tried longest ago first, for up to a day);
 its budget for emails also ends a delivery between two recipients, leaving
 the rest for a later run without writing to anyone twice. When emails are
 owed and the minute job cannot send them, it logs
-`auction_tick.announce_unsent pending=<n> reason=<sender_disabled|credit_store_unavailable>`
+`auction_tick.announce_unsent pending=<n> reason=<sender_disabled|credit_store_unavailable|book_not_open>`
 at ERROR once per run, which costs one indexed count per run only in those
-two cases. A route tries only when its own process is able to send: right
-after the answer to the report that paused the offer, and with orders/ready
-at most once a minute. Where the routes cannot send, the email follows the
-pause by up to about a minute. If a person's message fails (the mail service
+three cases. `book_not_open` is a run that the fence did not let through: a
+book that was put back may have lost the record of an email it has sent, so
+no process sends one until a run has verified the book. A route tries only
+when its own process is able to send: right after the answer to the report
+that paused the offer, and with orders/ready at most once a minute. Where the
+routes cannot send, the email follows the pause by up to about a minute. If a person's message fails (the mail service
 fails, the attempt runs out of time, or the process stops), that person is
 tried again for up to a day, and the others are not written to twice. The
 offer is checked again before every recipient: once the provider turns it
@@ -1488,44 +1590,6 @@ gateway repository's design.
 Review turned these up. Each belongs to the step that builds the part it
 concerns.
 
-- **Restoring the exchange database to an earlier moment.** A failover
-  to the standby of the regional pair is not a restore: it loses nothing
-  that was committed. A deliberate restore to an earlier moment is an
-  operator action outside what the code guarantees. The ledger then
-  holds events the book no longer knows, and it answers each event id
-  once, so after a restore an event id repeats safely only for an
-  instruction that was already applied when the backup was taken. A
-  restored book that simply carried on would go wrong without a trace,
-  because every ledger call is answered and every row is marked applied:
-  - The release of an order that was not final at the restored moment
-    has the event id of the release the lost history may already have
-    applied. The ledger keeps the first: a second release moves nothing,
-    whatever its amount. If the restored order ends up charged less than
-    in the lost history, the buyer gets back less than the restored book
-    says. If it is charged again, its providers are paid for work no
-    hold covers, and the platform bears that, for one order at most its
-    hold.
-  - The charge of a grant that existed at the restored moment and was
-    settled in the lost history has that settlement's event id, so a
-    second settlement pays its provider nothing, whatever it reports. A
-    grant made after the restore has an id of its own and is paid.
-  - An order placed in the lost interval has no row any more, so its
-    hold stays debited until someone returns it by hand.
-
-  In every case a buyer is debited one hold for an order and no more.
-  The operating rule: the market is switched off before any restore, and
-  a restored book is not switched on until every order that was not
-  final and every grant that was not settled at the restored moment has
-  been reconciled with the ledger by hand. A test pins the first case.
-  What is missing is a fence that detects a restore: the worker keeps
-  its highest applied outbox id for each book identity in the credit
-  store, and a tick that finds the book behind that mark applies
-  nothing, halts every grade and fails without a heartbeat. The fence is
-  an increment of its own, required before the market is opened beyond
-  the allow-listed test workspaces, not before the first production
-  test. It needs three decisions: how long the mark lives, how an
-  operator lifts the fence after reconciling, and whether claims and
-  settlements stop too.
 - **What the ledger still lacks.** Holds, releases and a provider's
   proceeds all move through account balances (Money), which needed
   nothing new. Still missing: paying a balance out, which is planned

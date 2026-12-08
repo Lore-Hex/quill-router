@@ -68,6 +68,7 @@ from typing import Protocol
 
 from trusted_router.storage_errors import is_transient_store_error
 from trusted_router.token_auction.book import (
+    BookStopped,
     ConflictError,
     Grant,
     LedgerInstruction,
@@ -853,6 +854,12 @@ class AuctionLedgerWorker:
                 if not ok:
                     return
                 current_instr = None
+        except BookStopped:
+            # Nothing is wrong with this order, and no other order can be
+            # applied either. An instruction whose money has moved but that
+            # could not be marked applied is answered the same when it is
+            # applied again.
+            raise
         except Exception as exc:
             where = _innermost_frame_location(exc)
             error_type = type(exc).__name__

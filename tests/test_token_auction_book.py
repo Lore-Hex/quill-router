@@ -53,6 +53,7 @@ from trusted_router.token_auction.book import (
     Order,
     OutboxKind,
     ReadyOrder,
+    RestingOrders,
     Round,
     RoundResult,
     RuleError,
@@ -60,6 +61,7 @@ from trusted_router.token_auction.book import (
 )
 from trusted_router.token_auction.clearing import Ask, Bid, clear
 from trusted_router.token_auction.lifecycle import (
+    BOOK_STATUSES,
     MAX_OFFER_CONCURRENCY,
     MAX_ORDER_DEADLINE_SECONDS,
     MAX_ORDER_REQUESTS,
@@ -11495,3 +11497,661 @@ def test_ready_orders_plan_reads_no_settled_grants_and_no_orders_seq_scan(env: B
             assert all(int(n.get("Actual Loops", 0)) == 10 for n in order_nodes), (
                 f"{label} ({plan_kind}) probed auction_orders != 10 times:\n{plan}"
             )
+
+
+# --- Resting orders summary --------------------------------------------------
+
+
+def test_resting_orders_counts_against_brute_force_across_grades_and_statuses(
+    env: BookEnv,
+) -> None:
+    """Resting order counts match a brute-force scan across all order statuses,
+    including empty books, empty grades, halted grades, and grades with only
+    pending, only funded, or only finished orders."""
+    assert is_dataclass(RestingOrders)
+    assert RestingOrders.__dataclass_params__.frozen is True
+    assert hasattr(RestingOrders, "__slots__")
+    assert tuple(f.name for f in fields(RestingOrders)) == (
+        "grade",
+        "open_orders",
+        "open_quantity",
+        "pending_orders",
+    )
+
+    book = env.book
+    assert book.resting_orders() == ()
+
+    # Add grades out of alphabetical order so the test checks ordering too.
+    for grade in ("gamma", "alpha", "epsilon", "delta", "beta"):
+        book.add_grade(grade)
+
+    assert book.resting_orders() == (
+        RestingOrders(grade="alpha", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="beta", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="delta", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="epsilon", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="gamma", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    def _place(order_id: str, grade: str, quantity: int, *, limit_price: int = 50) -> Order:
+        return book.place_order(
+            order_id=order_id,
+            grade=grade,
+            owner="buyer",
+            batch_id=f"batch-{order_id}",
+            limit_price=limit_price,
+            quantity=quantity,
+            hold_microdollars=1_000 * quantity,
+            lifetime_seconds=3600,
+        )
+
+    # Grade alpha covers every order status through book methods.
+    # Place two pending_new orders.
+    _place("a-pend-1", "alpha", 3)
+    _place("a-pend-2", "alpha", 7)
+
+    # Reject one pending order.
+    _place("a-rej", "alpha", 4)
+    book.record_hold_result("a-rej", refused=True)
+
+    # Cancel one order from pending_new and one from new.
+    _place("a-can-pend", "alpha", 2)
+    book.cancel_order("a-can-pend")
+    _place("a-can-new", "alpha", 5)
+    book.record_hold_result("a-can-new", refused=False)
+    book.cancel_order("a-can-new")
+
+    # Expire one funded order.
+    _place("a-exp-new", "alpha", 6)
+    book.record_hold_result("a-exp-new", refused=False)
+    env.expire_order_deadline("a-exp-new")
+
+    # Place orders to fill and partially fill in alpha.
+    _place("a-fill-done", "alpha", 2, limit_price=80)
+    book.record_hold_result("a-fill-done", refused=False)
+    _place("a-fill-grant", "alpha", 3, limit_price=75)
+    book.record_hold_result("a-fill-grant", refused=False)
+    _place("a-part-can", "alpha", 4, limit_price=70)
+    book.record_hold_result("a-part-can", refused=False)
+    _place("a-part-open", "alpha", 10, limit_price=65)
+    book.record_hold_result("a-part-open", refused=False)
+
+    # Eight units of capacity fill a-fill-done (2) and a-fill-grant (3), and grant 3 of 4 to a-part-can.
+    book.place_offer(
+        offer_id="off-alpha",
+        grade="alpha",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=8,
+    )
+    book.resume_offer("off-alpha")
+    r_alpha_1 = book.run_round("alpha")
+    assert "a-exp-new" in r_alpha_1.expired_order_ids
+    a_fill_done = book.get_order("a-fill-done")
+    a_fill_grant = book.get_order("a-fill-grant")
+    a_part_can = book.get_order("a-part-can")
+    assert a_fill_done is not None and a_fill_done.state.status is OrderStatus.FILLED
+    assert a_fill_grant is not None and a_fill_grant.state.status is OrderStatus.FILLED
+    assert a_part_can is not None and a_part_can.state.status is OrderStatus.PARTIALLY_FILLED
+
+    # Settle a-fill-done completely so it is final, and cancel a-part-can while work is still granted.
+    fill_done_grants = book.claim_grants("gw-1", order_id="a-fill-done", limit=5)
+    assert len(fill_done_grants) == 1
+    book.settle_grant(
+        fill_done_grants[0].grant_id,
+        "gw-1",
+        delivered_quantity=2,
+        input_tokens=0,
+        output_tokens=0,
+        fee_bps=0,
+    )
+    book.cancel_order("a-part-can")
+
+    # Raise capacity to 9 so off-alpha has 3 free slots to partially fill a-part-open (3 of 10).
+    book.change_offer_capacity("off-alpha", 9)
+    book.run_round("alpha")
+    a_part_open = book.get_order("a-part-open")
+    assert a_part_open is not None
+    assert a_part_open.state.status is OrderStatus.PARTIALLY_FILLED
+    assert a_part_open.state.open == 7
+
+    # Leave two funded new orders untouched in alpha.
+    _place("a-new-1", "alpha", 4)
+    book.record_hold_result("a-new-1", refused=False)
+    _place("a-new-2", "alpha", 6)
+    book.record_hold_result("a-new-2", refused=False)
+
+    # Grade beta has only pending_new resting orders plus finished orders, and is halted.
+    _place("b-pend-1", "beta", 5)
+    _place("b-pend-2", "beta", 11)
+    _place("b-rej", "beta", 3)
+    book.record_hold_result("b-rej", refused=True)
+    _place("b-can", "beta", 2)
+    book.cancel_order("b-can")
+    book.halt_grade("beta", "scheduled pause")
+
+    # Grade gamma has funded book orders with no pending_new orders, plus finished orders.
+    _place("g-part", "gamma", 6, limit_price=80)
+    book.record_hold_result("g-part", refused=False)
+    _place("g-exp", "gamma", 4, limit_price=60)
+    book.record_hold_result("g-exp", refused=False)
+    env.expire_order_deadline("g-exp")
+    book.place_offer(
+        offer_id="off-gamma",
+        grade="gamma",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=2,
+    )
+    book.resume_offer("off-gamma")
+    book.run_round("gamma")
+    _place("g-new", "gamma", 9)
+    book.record_hold_result("g-new", refused=False)
+
+    # Grade epsilon has finished orders only and nothing resting.
+    _place("e-rej", "epsilon", 2)
+    book.record_hold_result("e-rej", refused=True)
+    _place("e-can", "epsilon", 3)
+    book.record_hold_result("e-can", refused=False)
+    book.cancel_order("e-can")
+    _place("e-exp", "epsilon", 4)
+    book.record_hold_result("e-exp", refused=False)
+    env.expire_order_deadline("e-exp")
+    _place("e-fill", "epsilon", 2)
+    book.record_hold_result("e-fill", refused=False)
+    book.place_offer(
+        offer_id="off-eps",
+        grade="epsilon",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=2,
+    )
+    book.resume_offer("off-eps")
+    book.run_round("epsilon")
+
+    # Grade delta has no orders at all.
+
+    with env.pool.connection() as conn, conn.transaction():
+        grade_rows = conn.execute("SELECT grade FROM auction_grades").fetchall()
+        order_rows = conn.execute(
+            "SELECT grade, status, open_quantity FROM auction_orders"
+        ).fetchall()
+
+    grades = [row[0] for row in grade_rows]
+    statuses_present = {OrderStatus(status) for _, status, _ in order_rows}
+    assert statuses_present == set(OrderStatus)
+
+    resting_statuses = BOOK_STATUSES | {OrderStatus.PENDING_NEW}
+    expected = tuple(
+        RestingOrders(
+            grade=grade,
+            open_orders=sum(
+                1 for g, s, _ in order_rows if g == grade and OrderStatus(s) in resting_statuses
+            ),
+            open_quantity=sum(
+                oq for g, s, oq in order_rows if g == grade and OrderStatus(s) in resting_statuses
+            ),
+            pending_orders=sum(
+                1
+                for g, s, _ in order_rows
+                if g == grade and OrderStatus(s) is OrderStatus.PENDING_NEW
+            ),
+        )
+        for grade in sorted(grades)
+    )
+
+    got = book.resting_orders()
+    assert got == expected
+    assert got == (
+        RestingOrders(grade="alpha", open_orders=5, open_quantity=27, pending_orders=2),
+        RestingOrders(grade="beta", open_orders=2, open_quantity=16, pending_orders=2),
+        RestingOrders(grade="delta", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="epsilon", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="gamma", open_orders=2, open_quantity=13, pending_orders=0),
+    )
+    for item in got:
+        assert type(item.open_orders) is int
+        assert type(item.open_quantity) is int
+        assert type(item.pending_orders) is int
+
+    env.assert_invariants()
+
+
+def test_resting_orders_tracks_order_lifecycle_transitions(env: BookEnv) -> None:
+    """An order moving from pending_new to new to partially_filled to filled to
+    canceled updates the resting counts at each step without affecting other grades."""
+    book = env.book
+    book.add_grade("other")
+    book.add_grade("pro")
+
+    book.place_order(
+        order_id="ord-other",
+        grade="other",
+        owner="buyer",
+        batch_id="batch-other",
+        limit_price=50,
+        quantity=4,
+        hold_microdollars=4_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-other", refused=False)
+    other_expected = RestingOrders(grade="other", open_orders=1, open_quantity=4, pending_orders=0)
+
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    # Start in pending_new with all five units open.
+    placed = book.place_order(
+        order_id="ord-life",
+        grade="pro",
+        owner="buyer",
+        batch_id="batch-life",
+        limit_price=50,
+        quantity=5,
+        hold_microdollars=5_000,
+        lifetime_seconds=3600,
+    )
+    assert placed.state.status is OrderStatus.PENDING_NEW
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=1, open_quantity=5, pending_orders=1),
+    )
+
+    # Funding the hold moves the order to new, dropping pending_orders to zero.
+    funded = book.record_hold_result("ord-life", refused=False)
+    assert funded.state.status is OrderStatus.NEW
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=1, open_quantity=5, pending_orders=0),
+    )
+
+    # Matching two units leaves the order partially_filled with three units open.
+    book.place_offer(
+        offer_id="off-pro",
+        grade="pro",
+        owner="seller",
+        provider="p1",
+        model="m1",
+        limit_price=30,
+        max_concurrency=2,
+    )
+    book.resume_offer("off-pro")
+    book.run_round("pro")
+    partial = book.get_order("ord-life")
+    assert partial is not None and partial.state.status is OrderStatus.PARTIALLY_FILLED
+    assert partial.state.open == 3
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=1, open_quantity=3, pending_orders=0),
+    )
+
+    # Matching the remaining three units fills the order and leaves nothing resting.
+    book.change_offer_capacity("off-pro", 5)
+    book.run_round("pro")
+    filled = book.get_order("ord-life")
+    assert filled is not None and filled.state.status is OrderStatus.FILLED
+    assert filled.state.open == 0 and filled.state.granted == 5
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    # Canceling the filled order while its grants remain active keeps resting counts at zero.
+    canceled = book.cancel_order("ord-life")
+    assert canceled.state.status is OrderStatus.CANCELED
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    # A filled order whose grant lapses reopens into resting_orders, then leaves when canceled.
+    book.place_order(
+        order_id="ord-reopen",
+        grade="pro",
+        owner="buyer",
+        batch_id="batch-reopen",
+        limit_price=50,
+        quantity=3,
+        hold_microdollars=3_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-reopen", refused=False)
+    book.change_offer_capacity("off-pro", 8)
+    r_reopen = book.run_round("pro")
+    assert len(r_reopen.grants) == 1
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+    env.age_offered_grant(r_reopen.grants[0].grant_id, age_seconds=120)
+    book.lapse_grants(offered_max_age_seconds=60, grade="pro")
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=1, open_quantity=3, pending_orders=0),
+    )
+    book.cancel_order("ord-reopen")
+    assert book.resting_orders() == (
+        other_expected,
+        RestingOrders(grade="pro", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    env.assert_invariants()
+
+
+def test_order_resting_orders_without_indexes(seqscan_env: BookEnv) -> None:
+    """Resting orders are returned in ascending grade order even when PostgreSQL
+    cannot rely on an index scan."""
+    book = seqscan_env.book
+    for grade in ("zeta", "alpha", "mu", "beta"):
+        book.add_grade(grade)
+
+    book.place_order(
+        order_id="ord-z",
+        grade="zeta",
+        owner="buyer",
+        batch_id="batch-z",
+        limit_price=50,
+        quantity=2,
+        hold_microdollars=2_000,
+        lifetime_seconds=3600,
+    )
+    book.place_order(
+        order_id="ord-b",
+        grade="beta",
+        owner="buyer",
+        batch_id="batch-b",
+        limit_price=50,
+        quantity=5,
+        hold_microdollars=5_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ord-b", refused=False)
+
+    assert book.resting_orders() == (
+        RestingOrders(grade="alpha", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="beta", open_orders=1, open_quantity=5, pending_orders=0),
+        RestingOrders(grade="mu", open_orders=0, open_quantity=0, pending_orders=0),
+        RestingOrders(grade="zeta", open_orders=1, open_quantity=2, pending_orders=1),
+    )
+
+
+def test_resting_orders_plan_uses_partial_indexes_without_seq_scan(env: BookEnv) -> None:
+    """With thousands of canceled and filled orders across two grades and a handful
+    resting, resting_orders sends one statement whose custom and generic plans use
+    auction_orders_book and auction_orders_pending with no sequential scan of
+    auction_orders and read only the resting rows."""
+    book = env.book
+    book.add_grade("alpha")
+    book.add_grade("beta")
+
+    n_finished_per_grade = 2_500
+    base_ts = datetime(2030, 8, 1, 12, 0, 0, tzinfo=UTC)
+    with env.pool.connection() as conn, conn.transaction():
+        for grade in ("alpha", "beta"):
+            conn.execute(
+                """
+                INSERT INTO auction_orders (
+                    order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                    quantity, open_quantity, granted_quantity, done_quantity,
+                    hold_microdollars, charged_microdollars, created_at, updated_at
+                )
+                SELECT
+                    %s || '-fin-' || lpad(i::text, 5, '0'),
+                    %s,
+                    'buyer',
+                    %s || '-batch-fin-' || lpad(i::text, 5, '0'),
+                    CASE WHEN i %% 2 = 0 THEN 'filled' ELSE 'canceled' END,
+                    50,
+                    %s + interval '2 hours',
+                    'spot',
+                    3,
+                    0,
+                    0,
+                    CASE WHEN i %% 2 = 0 THEN 3 ELSE 0 END,
+                    300,
+                    0,
+                    %s,
+                    %s
+                FROM generate_series(1, %s) AS s(i)
+                """,
+                [grade, grade, grade, base_ts, base_ts, base_ts, n_finished_per_grade],
+            )
+
+        # Insert a handful of resting orders across both grades.
+        resting_rows = [
+            ("alpha-p1", "alpha", "pending_new", 3, 3, 0),
+            ("alpha-p2", "alpha", "pending_new", 4, 4, 0),
+            ("alpha-n1", "alpha", "new", 5, 5, 0),
+            ("alpha-n2", "alpha", "new", 6, 6, 0),
+            ("alpha-pf1", "alpha", "partially_filled", 10, 4, 6),
+            ("beta-p1", "beta", "pending_new", 8, 8, 0),
+            ("beta-n1", "beta", "new", 9, 9, 0),
+            ("beta-pf1", "beta", "partially_filled", 7, 2, 5),
+        ]
+        conn.execute(
+            """
+            INSERT INTO auction_orders (
+                order_id, grade, owner, batch_id, status, limit_price, deadline, on_deadline,
+                quantity, open_quantity, granted_quantity, done_quantity,
+                hold_microdollars, charged_microdollars, created_at, updated_at
+            )
+            SELECT
+                v.oid, v.grade, 'buyer', 'batch-' || v.oid, v.status, 50,
+                %s + interval '2 hours', 'spot',
+                v.qty, v.open_q, 0, v.done_q, 1000, 0, %s, %s
+            FROM unnest(
+                %s::text[], %s::text[], %s::text[], %s::integer[], %s::integer[], %s::integer[]
+            ) AS v(oid, grade, status, qty, open_q, done_q)
+            """,
+            [
+                base_ts,
+                base_ts,
+                base_ts,
+                [r[0] for r in resting_rows],
+                [r[1] for r in resting_rows],
+                [r[2] for r in resting_rows],
+                [r[3] for r in resting_rows],
+                [r[4] for r in resting_rows],
+                [r[5] for r in resting_rows],
+            ],
+        )
+        conn.execute("ANALYZE auction_grades, auction_orders")
+
+    rec_pool = _ExplainPool(env.pool)
+    rec_book = AuctionBook(rec_pool)  # type: ignore[arg-type]
+
+    got = rec_book.resting_orders()
+    assert got == (
+        RestingOrders(grade="alpha", open_orders=5, open_quantity=22, pending_orders=2),
+        RestingOrders(grade="beta", open_orders=3, open_quantity=19, pending_orders=1),
+    )
+    assert len(rec_pool.recorded) == 1, (
+        f"resting_orders recorded {len(rec_pool.recorded)} SELECTs, expected 1"
+    )
+    sql_text, sql_params = rec_pool.recorded[0]
+
+    plans = _explain_custom_and_generic(env.pool, sql_text, sql_params or ())
+    for plan_kind, (plan, plan_root) in plans.items():
+        print(f"\n=== EXPLAIN ({plan_kind}) resting_orders ===\n{plan}")
+        assert "Seq Scan on auction_orders" not in plan, (
+            f"resting_orders ({plan_kind}) seq-scanned auction_orders:\n{plan}"
+        )
+        assert re.search(r"\bauction_orders_book\b", plan), (
+            f"resting_orders ({plan_kind}) did not use auction_orders_book:\n{plan}"
+        )
+        assert re.search(r"\bauction_orders_pending\b", plan), (
+            f"resting_orders ({plan_kind}) did not use auction_orders_pending:\n{plan}"
+        )
+        assert _rows_removed_by_filter(plan_root) == 0, (
+            f"resting_orders ({plan_kind}) removed rows by filter:\n{plan}"
+        )
+        assert "Rows Removed by Filter" not in plan, (
+            f"resting_orders ({plan_kind}) removed rows by filter:\n{plan}"
+        )
+
+        order_nodes = [
+            n for n in _walk_plan_nodes(plan_root) if n.get("Relation Name") == "auction_orders"
+        ]
+        assert order_nodes, f"resting_orders ({plan_kind}) missing auction_orders scan:\n{plan}"
+        assert all(n.get("Node Type") != "Seq Scan" for n in order_nodes), (
+            f"resting_orders ({plan_kind}) used Seq Scan on auction_orders:\n{plan}"
+        )
+
+        order_indexes: set[str] = set()
+        for node in order_nodes:
+            if "Index Name" in node:
+                order_indexes.add(str(node["Index Name"]))
+            for child in _walk_plan_nodes(node):
+                if "Index Name" in child:
+                    order_indexes.add(str(child["Index Name"]))
+        assert order_indexes == {"auction_orders_book", "auction_orders_pending"}, (
+            f"resting_orders ({plan_kind}) used unexpected auction_orders indexes "
+            f"{order_indexes}:\n{plan}"
+        )
+
+        rows_read = sum(
+            int(n.get("Actual Rows", 0)) * int(n.get("Actual Loops", 1)) for n in order_nodes
+        )
+        assert rows_read == len(resting_rows), (
+            f"resting_orders ({plan_kind}) read {rows_read} auction_orders rows, "
+            f"expected {len(resting_rows)}:\n{plan}"
+        )
+
+
+def test_resting_orders_writes_nothing(env: BookEnv) -> None:
+    """Calling resting_orders runs cleanly inside a READ ONLY transaction, leaves
+    no transaction id assigned, and writes no events or table changes."""
+    book = env.book
+    book.add_grade("alpha")
+    book.add_grade("beta")
+    book.place_order(
+        order_id="ro-pend",
+        grade="alpha",
+        owner="buyer",
+        batch_id="batch-ro-pend",
+        limit_price=50,
+        quantity=3,
+        hold_microdollars=3_000,
+        lifetime_seconds=3600,
+    )
+    book.place_order(
+        order_id="ro-new",
+        grade="alpha",
+        owner="buyer",
+        batch_id="batch-ro-new",
+        limit_price=50,
+        quantity=4,
+        hold_microdollars=4_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("ro-new", refused=False)
+
+    events_before = env.list_events()
+    expected = (
+        RestingOrders(grade="alpha", open_orders=2, open_quantity=7, pending_orders=1),
+        RestingOrders(grade="beta", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    with env.open_raw_connection(autocommit=False) as raw, raw.transaction():
+        raw.execute("SET TRANSACTION READ ONLY")
+        got = AuctionBook(_ExistingConnPool(raw)).resting_orders()  # type: ignore[arg-type]
+        assert got == expected
+        xid_row = raw.execute("SELECT pg_current_xact_id_if_assigned()").fetchone()
+        assert xid_row == (None,)
+
+    assert env.list_events() == events_before
+    env.assert_invariants()
+
+
+def test_resting_orders_takes_no_row_locks(env: BookEnv) -> None:
+    """Calling resting_orders succeeds while another transaction holds FOR UPDATE
+    locks on every grade and order row, and takes no lock stronger than AccessShareLock."""
+    book = env.book
+    book.add_grade("alpha")
+    book.add_grade("beta")
+    book.place_order(
+        order_id="lk-pend",
+        grade="alpha",
+        owner="buyer",
+        batch_id="batch-lk-pend",
+        limit_price=50,
+        quantity=2,
+        hold_microdollars=2_000,
+        lifetime_seconds=3600,
+    )
+    book.place_order(
+        order_id="lk-new",
+        grade="alpha",
+        owner="buyer",
+        batch_id="batch-lk-new",
+        limit_price=50,
+        quantity=5,
+        hold_microdollars=5_000,
+        lifetime_seconds=3600,
+    )
+    book.record_hold_result("lk-new", refused=False)
+
+    expected = (
+        RestingOrders(grade="alpha", open_orders=2, open_quantity=7, pending_orders=1),
+        RestingOrders(grade="beta", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+
+    # Inspect pg_locks inside an open transaction right after resting_orders runs.
+    with env.open_raw_connection(autocommit=False) as raw, raw.transaction():
+        got = AuctionBook(_ExistingConnPool(raw)).resting_orders()  # type: ignore[arg-type]
+        assert got == expected
+        strong_locks = raw.execute(
+            """
+            SELECT c.relname, l.mode
+            FROM pg_locks l
+            JOIN pg_class c ON c.oid = l.relation
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE l.pid = pg_backend_pid()
+              AND l.granted
+              AND c.relkind = 'r'
+              AND n.nspname = current_schema()
+              AND l.mode <> 'AccessShareLock'
+            """
+        ).fetchall()
+        assert strong_locks == [], f"unexpected table/row locks held: {strong_locks}"
+
+    # Run resting_orders under a short lock_timeout while another transaction holds
+    # FOR UPDATE locks on every grade and order row.
+    reader_pool = env.make_pool(max_size=2, lock_timeout_ms=250)
+    try:
+        with env.open_raw_connection(autocommit=False) as lock_conn, lock_conn.transaction():
+            lock_conn.execute("SELECT 1 FROM auction_grades FOR UPDATE")
+            lock_conn.execute("SELECT 1 FROM auction_orders FOR UPDATE")
+
+            held_tables = {
+                row[0]
+                for row in lock_conn.execute(
+                    """
+                    SELECT c.relname
+                    FROM pg_locks l
+                    JOIN pg_class c ON c.oid = l.relation
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE l.pid = pg_backend_pid()
+                      AND l.granted
+                      AND l.mode = 'RowShareLock'
+                      AND c.relkind = 'r'
+                      AND n.nspname = current_schema()
+                    """
+                ).fetchall()
+            }
+            assert held_tables == {"auction_grades", "auction_orders"}
+
+            got = AuctionBook(reader_pool).resting_orders()
+            assert got == expected
+    finally:
+        reader_pool.close()
+
+    env.assert_invariants()

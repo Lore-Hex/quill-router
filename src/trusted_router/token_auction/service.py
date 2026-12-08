@@ -59,6 +59,14 @@ from trusted_router.token_auction.book import (
     DEFAULT_LAPSE_LIMIT,
     AuctionBook,
     ConflictError,
+    RestingOrders,
+)
+from trusted_router.token_auction.fence import (
+    BookFence,
+    BookMarkStore,
+    FenceOutcome,
+    FenceReport,
+    TickFence,
 )
 from trusted_router.token_auction.ledger import (
     AuctionLedgerWorker,
@@ -141,6 +149,14 @@ class _UnavailableCreditStore:
         _ = (workspace_id, amount_microdollars, event_id)
         raise _UnavailableDrainError(self.error_type)
 
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        _ = book_id
+        raise _UnavailableDrainError(self.error_type)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        _ = (book_id, mark)
+        raise _UnavailableDrainError(self.error_type)
+
 
 class _UnavailableDrainWorker:
     """AuctionDrainWorker stand-in that marks the ledger part failed with a fixed error_type."""
@@ -186,7 +202,7 @@ def _innermost_frame_location(exc: BaseException) -> str:
     return f"{filename}:{frame.f_code.co_name}:{tb.tb_lineno}"
 
 
-class AuctionStore(CreditStore, PrepaidUsageStore, Protocol):
+class AuctionStore(CreditStore, PrepaidUsageStore, BookMarkStore, Protocol):
     """Store surface required by ``build_auction_service``."""
 
 
@@ -314,6 +330,8 @@ class TickReport:
     rounds_duration_ms: int
     duration_ms: int
     book_id: str | None = None
+    fence: FenceReport | None = None
+    resting: tuple[RestingOrders, ...] | None = None
 
     @property
     def has_errors(self) -> bool:
@@ -341,6 +359,17 @@ class TickReport:
     def as_dict(self) -> dict[str, Any]:
         return {
             "book_id": self.book_id,
+            "fence": (
+                None
+                if self.fence is None
+                else {
+                    "outcome": self.fence.outcome.value,
+                    "book_mark": self.fence.book_mark,
+                    "ledger_mark": self.fence.ledger_mark,
+                    "stop_reason": self.fence.stop_reason or None,
+                    "error_type": self.fence.error_type,
+                }
+            ),
             "rounds": [
                 {
                     "grade": r.grade,
@@ -378,6 +407,19 @@ class TickReport:
                 "error_type": self.ledger.error_type,
                 "duration_ms": self.ledger.duration_ms,
             },
+            "resting": (
+                None
+                if self.resting is None
+                else [
+                    {
+                        "grade": entry.grade,
+                        "open_orders": entry.open_orders,
+                        "open_quantity": entry.open_quantity,
+                        "pending_orders": entry.pending_orders,
+                    }
+                    for entry in self.resting
+                ]
+            ),
             "error_count": self.error_count,
             "duration_ms": self.duration_ms,
         }
@@ -591,6 +633,7 @@ class AuctionService:
         *,
         book: AuctionBook,
         worker: AuctionDrainWorker,
+        fence: TickFence,
         fee_bps: int,
         grades: tuple[str, ...],
         schema: str = "auction",
@@ -601,6 +644,7 @@ class AuctionService:
     ) -> None:
         self._book = book
         self._worker = worker
+        self._fence = fence
         self.fee_bps = fee_bps
         self.grades = tuple(grades)
         self.schema = validate_auction_database_schema(schema)
@@ -632,6 +676,11 @@ class AuctionService:
     def worker(self) -> AuctionDrainWorker:
         self._ensure_pool_open()
         return self._worker
+
+    @property
+    def fence(self) -> TickFence:
+        self._ensure_pool_open()
+        return self._fence
 
     def open(self) -> None:
         """Open the exchange connection pool. Idempotent; raises if closed."""
@@ -860,15 +909,16 @@ class AuctionService:
         budget_seconds: float = 40.0,
         clock: Callable[[], float] = time.monotonic,
     ) -> TickReport:
-        """Run one isolated market pass: rounds per grade, grant sweep, ledger drain.
+        """Run one isolated market pass: fence check, rounds per grade, grant sweep, ledger drain.
 
         Raises ``ValueError`` if ``budget_seconds`` is not a finite number
         greater than zero (booleans are refused), or ``AuctionUnavailable`` if
         the service has been closed. Otherwise never raises an ``Exception`` to
-        its caller: failures (including pool startup failures) are logged by
-        this service with fixed event names, exception type names, and code
-        locations (never raw exception text), counted in the returned
-        ``TickReport``, and do not prevent later parts from running.
+        its caller: failures (including pool startup and fence failures) are
+        logged by this service with fixed event names, exception type names, and
+        code locations (never raw exception text), and counted in the returned
+        ``TickReport``. When the fence outcome is not open, no round, sweep, or
+        ledger drain runs and every part is reported failed.
         """
         validated_budget = _validate_budget_seconds(budget_seconds)
         tick_start = clock()
@@ -883,50 +933,29 @@ class AuctionService:
                 error_type,
                 _innermost_frame_location(exc),
             )
-            failed_rounds = tuple(
-                GradeRoundReport(
-                    grade=grade,
-                    outcome=RoundOutcome.ERROR,
-                    index_level=None,
-                    price=None,
-                    volume=0,
-                    grants=0,
-                    expired_orders=0,
-                    self_match_blocked=0,
-                    refused_reason=None,
-                    error_type=error_type,
-                    duration_ms=0,
-                )
-                for grade in self.grades
-            )
-            failed_sweep = SweepReport(
-                lapsed_grants=0,
-                calls=0,
-                more_remain=False,
-                budget_exhausted=False,
+            return self._all_failed_report(
                 error_type=error_type,
-                duration_ms=0,
-            )
-            failed_ledger = LedgerDrainReport(
-                applied=0,
-                refused=0,
-                failed=0,
-                calls=0,
-                reached_end=False,
-                budget_exhausted=False,
-                error_type=error_type,
-                duration_ms=0,
-            )
-            return TickReport(
-                rounds=failed_rounds,
-                sweep=failed_sweep,
-                ledger=failed_ledger,
-                error_count=len(failed_rounds) + 2,
-                rounds_duration_ms=0,
                 duration_ms=_elapsed_ms(tick_start, clock()),
                 book_id=None,
+                fence=None,
+                resting=None,
             )
         book_id = self._read_book_id()
+        fence_report = self._check_fence()
+        if fence_report.outcome is not FenceOutcome.OPEN:
+            part_error_type = (
+                "BookStopped"
+                if fence_report.outcome is FenceOutcome.STOPPED
+                else (fence_report.error_type or "BookUnverified")
+            )
+            resting = self._read_resting()
+            return self._all_failed_report(
+                error_type=part_error_type,
+                duration_ms=_elapsed_ms(tick_start, clock()),
+                book_id=book_id,
+                fence=fence_report,
+                resting=resting,
+            )
         error_count = 0
 
         # Part (a): rounds for each configured grade in configured order.
@@ -958,6 +987,8 @@ class AuctionService:
         if ledger_report.error_type is not None or ledger_report.failed > 0:
             error_count += 1
 
+        resting = self._read_resting()
+
         return TickReport(
             rounds=tuple(round_reports),
             sweep=sweep_report,
@@ -966,7 +997,81 @@ class AuctionService:
             rounds_duration_ms=rounds_duration_ms,
             duration_ms=_elapsed_ms(tick_start, clock()),
             book_id=book_id,
+            fence=fence_report,
+            resting=resting,
         )
+
+    def _all_failed_report(
+        self,
+        *,
+        error_type: str,
+        duration_ms: int,
+        book_id: str | None,
+        fence: FenceReport | None,
+        resting: tuple[RestingOrders, ...] | None,
+    ) -> TickReport:
+        """Build a report in which every round, the sweep, and the drain failed."""
+        failed_rounds = tuple(
+            GradeRoundReport(
+                grade=grade,
+                outcome=RoundOutcome.ERROR,
+                index_level=None,
+                price=None,
+                volume=0,
+                grants=0,
+                expired_orders=0,
+                self_match_blocked=0,
+                refused_reason=None,
+                error_type=error_type,
+                duration_ms=0,
+            )
+            for grade in self.grades
+        )
+        failed_sweep = SweepReport(
+            lapsed_grants=0,
+            calls=0,
+            more_remain=False,
+            budget_exhausted=False,
+            error_type=error_type,
+            duration_ms=0,
+        )
+        failed_ledger = LedgerDrainReport(
+            applied=0,
+            refused=0,
+            failed=0,
+            calls=0,
+            reached_end=False,
+            budget_exhausted=False,
+            error_type=error_type,
+            duration_ms=0,
+        )
+        return TickReport(
+            rounds=failed_rounds,
+            sweep=failed_sweep,
+            ledger=failed_ledger,
+            error_count=len(failed_rounds) + 2,
+            rounds_duration_ms=0,
+            duration_ms=duration_ms,
+            book_id=book_id,
+            fence=fence,
+            resting=resting,
+        )
+
+    def _check_fence(self) -> FenceReport:
+        """Run the fence check once and turn any unexpected error into an unverified report."""
+        try:
+            return self._fence.check()
+        except Exception as exc:
+            error_type = type(exc).__name__
+            logger.error(
+                "auction_tick.fence_error error_type=%s where=%s",
+                error_type,
+                _innermost_frame_location(exc),
+            )
+            return FenceReport(
+                outcome=FenceOutcome.UNVERIFIED,
+                error_type=error_type,
+            )
 
     def _read_book_id(self) -> str | None:
         """Read the book identity once per tick for the report line.
@@ -981,6 +1086,18 @@ class AuctionService:
         except Exception as exc:
             logger.warning(
                 "auction_tick.book_id_unavailable error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            return None
+
+    def _read_resting(self) -> tuple[RestingOrders, ...] | None:
+        """Read the resting-order counts once per tick for the report line."""
+        try:
+            return self._book.resting_orders()
+        except Exception as exc:
+            logger.warning(
+                "auction_tick.resting_unavailable error_type=%s where=%s",
                 type(exc).__name__,
                 _innermost_frame_location(exc),
             )
@@ -1306,6 +1423,7 @@ def build_auction_service(
         return AuctionService(
             book=book,
             worker=worker,
+            fence=BookFence(book_pool, store, book_id=book.book_id),
             fee_bps=settings.auction_fee_bps,
             grades=settings.auction_grade_list,
             schema=schema,

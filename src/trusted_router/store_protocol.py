@@ -1453,6 +1453,11 @@ class Store(Protocol):
         self, *, namespace: str, subject: str, now: datetime | None = ...,
     ) -> str | None: ...
 
+    # Persistent restore-fence mark for each Pool exchange database, keyed by
+    # its twelve-character lowercase hexadecimal book identifier.
+    def get_pool_book_mark(self, book_id: str) -> int | None: ...
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None: ...
+
 
 @runtime_checkable
 class TypedBillingStore(Protocol):

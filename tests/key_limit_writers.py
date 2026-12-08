@@ -600,6 +600,9 @@ MUTATION_VERBS = frozenset({"insert_or_update", "insert_or_update_map", "insert_
 AMBIGUOUS_VERBS = {"insert": 3, "update": 3, "replace": 3, "delete": 2}
 MUTATION_KEYWORDS = frozenset({"table", "columns", "values", "keyset"})
 MAX_RENDERINGS = 32
+#: The renderings kept for one module that met a cycle of names (texts). Its
+#: largest use today is under five thousand; past this the scan fails.
+MAX_CUT_RENDERINGS = 100_000
 #: Stands for a part of a string the scanner cannot resolve to literals (an
 #: f-string interpolation, a % or .format argument, a str method's result).
 UNKNOWN = "\x00"
@@ -1766,6 +1769,11 @@ class _Index:
         self.owner[id(value)] = self._tree
 
 
+class TooManyCycles(Exception):
+    """Names bound to each other in more ways than the scan follows
+    (MAX_CUT_RENDERINGS)."""
+
+
 class _Module:
     def __init__(self, path: Path, tree: ast.Module, index: _Index) -> None:
         self.path = path
@@ -1807,7 +1815,15 @@ class _Module:
         self._sequence_cut = False
         self._sequence_pending: list[int] = []
         self._rendering: set[int] = set()
-        self._cut = False
+        #: What the rendering under way met that a cycle was cut in (texts):
+        #: the nodes a cut was made at, and those whose rendering met a cut.
+        self._met: set[int] = set()
+        #: The renderings that met a cut, by node, by what they met, by which
+        #: of that was being rendered around them.
+        self._cut_texts: dict[int, dict[frozenset[int], dict[frozenset[int], list[str]]]] = {}
+        self._cut_count = 0
+        #: What each value that is the name it is given to may be (_same_name).
+        self._again: dict[int, list[ast.AST]] = {}
         self.callees: dict[int, set[str]] = {}
         #: The module's helpers that run a statement they are given, and
         #: those shown to only run it (clean_sinks).
@@ -2130,22 +2146,46 @@ class _Module:
         (_render). At most MAX_RENDERINGS: past that, one rendering keeps
         every known segment (_bounded). (seen is kept for the callers that
         pass it; cycles are cut here, a node met again while it is being
-        rendered not known.)"""
+        rendered not known.)
+
+        A rendering that met no cut is the node's, wherever it is read. One
+        that did depends on where: on which of the nodes it met were being
+        rendered around it, and on nothing else of what is around it. It is
+        kept with those, and is the rendering wherever the same ones are.
+        Without that, everything that leads to a cycle (x = x.strip() is one)
+        would be rendered again along every path to it, and the paths
+        multiply. Names bound to each other in n ways still take 2**n, so past
+        MAX_CUT_RENDERINGS the scan fails and says where, rather than run into
+        a test's time limit, which says nothing."""
         key = id(node)
         if key in self._texts:
             return self._texts[key]
         if key in self._rendering:
-            self._cut = True
+            self._met.add(key)
             return [UNKNOWN]
-        outer, self._cut = self._cut, False
+        for met, kept in self._cut_texts.get(key, {}).items():
+            rendered = kept.get(met & self._rendering)
+            if rendered is not None:
+                self._met |= met
+                return rendered
+        outer, self._met = self._met, set()
         self._rendering.add(key)
         try:
             result = _bounded(self._render(node, frozenset()))
         finally:
             self._rendering.discard(key)
-        if not self._cut:
+            inner, self._met = self._met, outer
+        if not inner:
             self._texts[key] = result
-        self._cut = self._cut or outer
+        else:
+            self._cut_count += 1
+            if self._cut_count > MAX_CUT_RENDERINGS:
+                raise TooManyCycles(f"{self.relative}: too many ways through the names bound to each other, near line "
+                                    f"{getattr(node, 'lineno', '?')} ({ast.unparse(node)[:80]}); give the values "
+                                    "that are made from one another names of their own")
+            met = frozenset(inner | {key})
+            self._cut_texts.setdefault(key, {}).setdefault(met, {})[met & self._rendering] = result
+            self._met |= met
         return result
 
     def _render(self, node: ast.AST, seen: frozenset[int]) -> list[str]:
@@ -2253,9 +2293,49 @@ class _Module:
                 return [UNKNOWN]
             through: list[str] = []
             for value in bound:
-                through.extend([UNKNOWN] if _is_unknown(value) else self.texts(value))
+                through.extend([UNKNOWN] if _is_unknown(value) or self._same_name(value, bound)
+                               else self.texts(value))
             return through
         return [UNKNOWN]
+
+    def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
+        """Whether one of the values a name may be is that name again, read
+        where it may be the same values (self.reason = reason, the two being
+        one name in the index). It may then be nothing the name is not
+        already, so it is a cycle to cut here: followed, each of n such lines
+        in the repository leads to the others, and the paths are n!."""
+        if not isinstance(value, (ast.Name, ast.Attribute)):
+            return False
+        if id(value) not in self._again:
+            self._again[id(value)] = self._read_again(value)
+        again = self._again[id(value)]
+        return len(again) == len(bound) and all(one is other for one, other in zip(again, bound, strict=True))
+
+    def _read_again(self, value: ast.Name | ast.Attribute) -> list[ast.AST]:
+        """What a value that is the name it is given to may be there: none
+        unless it is the whole of an assignment to that one name and no part
+        of another of the name's values. Reached in any other way (self.a =
+        self.b = a, a walrus, a += piece that reads it), whether it is being
+        rendered already shows in what reaches it, so it has to be
+        followed."""
+        tree = self.index.owner.get(id(value))
+        ids = self.ids if tree is None else self.index.identities[tree]
+        statement = ids.parents.get(id(value))
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
+            target: ast.expr = statement.targets[0]
+        elif isinstance(statement, ast.AnnAssign):
+            target = statement.target
+        else:
+            return []
+        name = value.id if isinstance(value, ast.Name) else value.attr
+        if name != (target.id if isinstance(target, ast.Name) else target.attr if isinstance(target, ast.Attribute)
+                    else None):
+            return []
+        again = (self.bindings(value, name) if isinstance(value, ast.Name) else self.index.globals.get(name)) or []
+        if any(part is value or isinstance(part, _Earlier)
+               for other in again if other is not value for part in ast.walk(other)):
+            return []
+        return again
 
     def _known(self, node: ast.AST) -> list[str] | None:
         """An argument's renderings when each is known in full; else None."""

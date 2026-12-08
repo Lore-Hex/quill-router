@@ -5,27 +5,28 @@ Exit and heartbeat behaviour:
 
 * When ``TR_AUCTION_ENABLED`` is false, log once and exit 0 without opening
   connections or recording a heartbeat.
-* When the tick succeeds or only some parts fail, log the JSON report
-  (at INFO when error-free, at ERROR when any part failed), record the
-  ``job:auction-tick`` heartbeat, and exit 0. When only the ledger part fails
-  (the credit store or the worker), the rounds and the sweep still ran, so
-  the job exits 0 and logs the report at ERROR. It records the heartbeat
-  too, unless the credit store itself could not be opened (last point).
+* When the tick succeeds or only some parts fail (after the fence has opened
+  the book), log the JSON report (at INFO when error-free, at ERROR when any
+  part failed), record the ``job:auction-tick`` heartbeat, and exit 0.
 * The heartbeat is withheld when every part of the tick failed
   (``report.all_failed``), which is what happens when the exchange database
-  is down: the job exits 1 without recording a heartbeat so the staleness
-  alert fires.
-* The heartbeat is written through the credit store. If it cannot be
-  written, because the write fails or because that store could not be
-  opened, the job logs ``auction_tick.heartbeat_failed`` with the
-  exception's type name and a code location (no exception text) and keeps
-  exit code 0. No heartbeat reaches the store, so the staleness alert fires.
+  is down, when the book is stopped, or when the fence cannot verify the
+  book (including when the credit store could not be opened): no round,
+  sweep, or ledger drain runs, and the job exits 1 without recording a
+  heartbeat so the staleness alert fires.
+* The heartbeat is written through the credit store. If the write fails (or
+  if a custom service factory returns a report with ``all_failed`` false
+  even though the credit store could not be opened), the job logs
+  ``auction_tick.heartbeat_failed`` with the exception's type name and a
+  code location (no exception text) and keeps exit code 0. No heartbeat
+  reaches the store, so the staleness alert fires.
 
 After logging the tick report and after the heartbeat step (whether the
 heartbeat was recorded, withheld or could not be written), the job also tries
 unsent overload pause emails when the credit store and email delivery are
-available, or logs an error with the count of waiting pauses when they are
-not, without changing the exit status or heartbeat.
+available and the fence has opened the book, or logs an error with the count
+of waiting pauses when not, without changing the exit status or heartbeat. (A
+book that was put back may have lost the record of an email it has sent.)
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from trusted_router.config import Settings
 from trusted_router.job_exit import run_job
 from trusted_router.sentry_config import init_sentry
 from trusted_router.synthetic.fleet import write_heartbeat
+from trusted_router.token_auction.fence import FenceOutcome
 from trusted_router.token_auction.ledger import CreditStore
 from trusted_router.token_auction.service import (
     TickReport,
@@ -278,10 +280,13 @@ def main(
         if report.all_failed:
             exit_code = 1
         elif store_failure is not None:
-            # The heartbeat is written through the credit store. That store
-            # could not be opened, so the module-level store was never bound
-            # to it: a write now would go to the process's default in-memory
-            # store and be lost without an error.
+            # With the real service, a credit store that could not be opened
+            # stops the run at the fence, so report.all_failed is true above.
+            # This branch is reached only when a custom service factory returns
+            # a report with all_failed false despite the store startup failure:
+            # the module-level store was never bound to the credit store, so a
+            # write now would go to the process's default in-memory store and
+            # be lost without an error.
             logger.error(
                 "auction_tick.heartbeat_failed error_type=%s where=%s",
                 store_failure[0],
@@ -304,6 +309,8 @@ def main(
                 active_store = STORE
             if isinstance(active_store, _UnavailableCreditStore):
                 unsent_reason: str | None = "credit_store_unavailable"
+            elif report.fence is None or report.fence.outcome is not FenceOutcome.OPEN:
+                unsent_reason = "book_not_open"
             elif not sender_available(active_settings):
                 unsent_reason = "sender_disabled"
             else:

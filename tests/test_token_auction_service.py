@@ -62,9 +62,11 @@ from trusted_router.token_auction.book import (
     AuctionBook,
     ConflictError,
     LapseResult,
+    RestingOrders,
     RoundResult,
     RuleError,
 )
+from trusted_router.token_auction.fence import FenceOutcome, FenceReport, TickFence
 from trusted_router.token_auction.ledger import AuctionLedgerWorker, StoreAuctionLedger
 from trusted_router.token_auction.lifecycle import OnDeadline
 from trusted_router.token_auction.overload import (
@@ -1992,10 +1994,21 @@ def test_apply_schema_one_time_create_grant_workflow_with_dedicated_role(
 # --- Step 3: Grade index level lookup ----------------------------------------
 
 
+class _OpenFence:
+    """Stand-in fence that always reports an open book."""
+
+    def check(self) -> FenceReport:
+        return FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1)
+
+    def require_verified(self) -> None:
+        return None
+
+
 def _index_only_service(*, max_age_days: int = 7) -> AuctionService:
     return AuctionService(
         book=None,  # type: ignore[arg-type]
         worker=None,  # type: ignore[arg-type]
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced", "professional", "efficient"),
         index_max_age_days=max_age_days,
@@ -2300,12 +2313,14 @@ def _make_tick_service(
     book: Any,
     worker: _FakeDrainWorker,
     *,
+    fence: TickFence | None = None,
     grades: tuple[str, ...] = ("advanced", "professional", "efficient"),
     offered_grant_max_age_seconds: int = 180,
 ) -> AuctionService:
     return AuctionService(
         book=book,
         worker=worker,
+        fence=fence if fence is not None else _OpenFence(),
         fee_bps=550,
         grades=grades,
         index_max_age_days=7,
@@ -2938,6 +2953,9 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
     (iii) real worker order_errors are counted the same way."""
 
     class _DownCreditStore:
+        def __init__(self) -> None:
+            self._marks = InMemoryStore()
+
         def debit_workspace_guarded(
             self,
             workspace_id: str,
@@ -2958,6 +2976,12 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
         ) -> bool:
             _ = (workspace_id, amount_microdollars, event_id)
             raise ConnectionError("credit store unreachable")
+
+        def get_pool_book_mark(self, book_id: str) -> int | None:
+            return self._marks.get_pool_book_mark(book_id)
+
+        def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+            self._marks.put_pool_book_mark(book_id, mark)
 
     cfg = Settings(
         _env_file=None,
@@ -3045,6 +3069,7 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
         wrapped_svc = AuctionService(
             book=_FailingRoundSweepBook(),  # type: ignore[arg-type]
             worker=service2.worker,
+            fence=_OpenFence(),
             fee_bps=service2.fee_bps,
             grades=service2.grades,
             schema=service2.schema,
@@ -3108,6 +3133,7 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
         svc_order_err = AuctionService(
             book=_FailingRoundSweepBook(),  # type: ignore[arg-type]
             worker=order_err_worker,
+            fence=_OpenFence(),
             fee_bps=service2.fee_bps,
             grades=service2.grades,
             schema=service2.schema,
@@ -3359,6 +3385,7 @@ def test_tick_passes_once_per_minute_and_reports_too_soon_reason() -> None:
     svc_default = AuctionService(
         book=spy_default,  # type: ignore[arg-type]
         worker=_FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced", "professional"),
     )
@@ -3378,6 +3405,7 @@ def test_tick_passes_once_per_minute_and_reports_too_soon_reason() -> None:
         AuctionService(
             book=spy_default,  # type: ignore[arg-type]
             worker=_FakeDrainWorker([]),
+            fence=_OpenFence(),
             fee_bps=550,
             grades=("advanced",),
             round_min_interval_seconds=45,  # type: ignore[call-arg]
@@ -3396,6 +3424,7 @@ def test_tick_passes_once_per_minute_and_reports_too_soon_reason() -> None:
         spy_custom = _SpyBook()
         built._book = spy_custom  # type: ignore[assignment]
         built._worker = _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)])
+        built._fence = _OpenFence()
         built._book_pool = None
         built.tick(budget_seconds=40.0, clock=_FakeClock())
         assert [(g, opm) for g, _idx, opm in spy_custom.calls] == [
@@ -3466,6 +3495,7 @@ def _sample_tick_report(
         + int(ledger_error is not None)
     )
     return TickReport(
+        fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
         rounds=rounds,
         sweep=sweep,
         ledger=ledger,
@@ -4374,6 +4404,7 @@ def test_tick_real_worker_book_id_read_count_and_multipage_drain(
         svc = AuctionService(
             book=counting_book,  # type: ignore[arg-type]
             worker=real_worker,
+            fence=_OpenFence(),
             fee_bps=base_svc.fee_bps,
             grades=base_svc.grades,
             schema=base_svc.schema,
@@ -4676,7 +4707,7 @@ def test_tick_cli_default_heartbeat_is_not_written_to_an_unconfigured_store(
         configure_store(original_store)
 
 
-def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_real_db(
+def test_tick_cli_credit_store_failure_runs_no_part_against_real_db(
     pg_dsn: str,
     scratch_schema: str,
     monkeypatch: pytest.MonkeyPatch,
@@ -4772,20 +4803,15 @@ def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_re
             heartbeat=lambda name, *, settings: heartbeats.append(name),
         )
 
-    assert rc == 0
+    assert rc == 1
     assert seen_kwargs == [{"initialize_schema": False}]
-    # The heartbeat is written through the credit store, which could not be
-    # opened: none is written, and the job says so with the store's error type.
+    # With a credit store that cannot be opened, the fence cannot verify the
+    # book, so every part fails, no heartbeat is written or attempted, and
+    # neither the round nor the sweep runs.
     assert heartbeats == []
-    heartbeat_failed = [
+    assert [
         r for r in caplog.records if r.getMessage().startswith("auction_tick.heartbeat_failed ")
-    ]
-    assert len(heartbeat_failed) == 1
-    assert heartbeat_failed[0].levelno == logging.ERROR
-    assert re.fullmatch(
-        r"auction_tick\.heartbeat_failed error_type=ConnectionError where=[^:\s]+:[^:\s]+:\d+",
-        heartbeat_failed[0].getMessage(),
-    )
+    ] == []
     captured = capsys.readouterr()
     assert secret_marker not in (caplog.text + captured.out + captured.err)
     assert any(
@@ -4793,15 +4819,49 @@ def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_re
         and "auction_tick.credit_store_unavailable error_type=ConnectionError" in r.getMessage()
         for r in caplog.records
     )
+    assert any(
+        r.levelno == logging.ERROR
+        and "auction_fence.unverified step=read_mark error_type=ConnectionError where="
+        in r.getMessage()
+        for r in caplog.records
+    )
     report_records = [r for r in caplog.records if r.getMessage().startswith("auction_tick.report ")]
     assert len(report_records) == 1
     assert report_records[0].levelno == logging.ERROR
     parsed = json.loads(report_records[0].getMessage().removeprefix("auction_tick.report "))
-    assert parsed["error_count"] == 1
-    assert parsed["rounds"][0]["outcome"] == "cleared"
-    assert parsed["rounds"][0]["volume"] == 2
-    assert parsed["sweep"]["lapsed_grants"] == 1
+    assert parsed["error_count"] == 3
+    assert parsed["fence"] == {
+        "outcome": "unverified",
+        "book_mark": None,
+        "ledger_mark": None,
+        "stop_reason": None,
+        "error_type": "ConnectionError",
+    }
+    assert parsed["rounds"][0]["outcome"] == "error"
+    assert parsed["rounds"][0]["volume"] == 0
+    assert parsed["rounds"][0]["error_type"] == "ConnectionError"
+    assert parsed["sweep"]["lapsed_grants"] == 0
+    assert parsed["sweep"]["calls"] == 0
+    assert parsed["sweep"]["error_type"] == "ConnectionError"
+    assert parsed["ledger"]["calls"] == 0
     assert parsed["ledger"]["error_type"] == "ConnectionError"
+    assert parsed["resting"] == [
+        {
+            "grade": "advanced",
+            "open_orders": 1,
+            "open_quantity": 2,
+            "pending_orders": 0,
+        }
+    ]
+    # Neither the round nor the sweep mutated the exchange database.
+    verify_svc = build_auction_service(cfg, store=InMemoryStore())
+    try:
+        unmatched = verify_svc.book.get_order("ord-a7-next")
+        assert unmatched is not None and unmatched.state.open == 2
+        aged_grants = verify_svc.book.list_order_grants("ord-a7-aged")
+        assert len(aged_grants) == 1 and aged_grants[0].status.value == "offered"
+    finally:
+        verify_svc.close()
 
     # When exchange DB rounds and sweep ALSO fail alongside credit-store init failure:
     # all_failed is True -> exit 1, no heartbeat.
@@ -4832,6 +4892,7 @@ def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_re
                 raise RuntimeError("exchange down")
 
         svc._book = _DownExchangeBook()  # type: ignore[assignment]
+        svc._fence = _OpenFence()
         svc._book_pool = None
         return svc
 
@@ -4933,6 +4994,7 @@ def test_tick_cli_happy_path_never_prints_or_logs_dsn_or_iam_token(
             svc._book_pool = None
             svc._book = _NoopBook()  # type: ignore[assignment]
             svc._worker = _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)])
+            svc._fence = _OpenFence()
             return svc
 
         with caplog.at_level(logging.DEBUG):
@@ -5728,6 +5790,7 @@ def test_tick_report_omits_schema_dsn_and_ca_path_and_docstring_explains_heartbe
                 return LapseResult(grants=(), has_more=False)
 
         service._book_pool = None
+        service._fence = _OpenFence()
 
         # Clean tick report never contains schema name, DSN, password, or CA path.
         service._book = _CleanBook()  # type: ignore[assignment]
@@ -6475,6 +6538,7 @@ def test_concurrent_get_auction_service_and_lazy_pool_open_initialize_once(
     svc = AuctionService(
         book=None,  # type: ignore[arg-type]
         worker=_FakeDrainWorker([]),
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced",),
         book_pool=fake_pool,  # type: ignore[arg-type]
@@ -6605,6 +6669,7 @@ def test_tick_real_book_refused_maps_to_book_refused_reason(
         svc = AuctionService(
             book=capped_book,
             worker=AuctionLedgerWorker(capped_book, StoreAuctionLedger(store)),
+            fence=_OpenFence(),
             fee_bps=base_svc.fee_bps,
             grades=base_svc.grades,
             schema=base_svc.schema,
@@ -6622,3 +6687,612 @@ def test_tick_real_book_refused_maps_to_book_refused_reason(
         assert "book total exceeds" not in rendered
     finally:
         base_svc.close()
+
+
+@pytest.mark.parametrize(
+    ("fence_report", "expected_error_type", "expected_stop_reason"),
+    [
+        (
+            FenceReport(
+                outcome=FenceOutcome.STOPPED,
+                book_mark=4,
+                ledger_mark=7,
+                stop_reason="restored",
+            ),
+            "BookStopped",
+            "restored",
+        ),
+        (
+            FenceReport(
+                outcome=FenceOutcome.UNVERIFIED,
+                book_mark=5,
+                ledger_mark=4,
+                error_type="StoreUnavailable",
+            ),
+            "StoreUnavailable",
+            None,
+        ),
+        (
+            FenceReport(
+                outcome=FenceOutcome.UNVERIFIED,
+                book_mark=None,
+                ledger_mark=None,
+                error_type=None,
+            ),
+            "BookUnverified",
+            None,
+        ),
+    ],
+    ids=["stopped", "unverified_with_type", "unverified_without_type"],
+)
+def test_tick_checks_fence_after_book_id_and_stops_all_parts_when_not_open(
+    fence_report: FenceReport,
+    expected_error_type: str,
+    expected_stop_reason: str | None,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When the fence is stopped or unverified, no round, sweep, or drain runs and resting is still read."""
+    sample_resting = (
+        RestingOrders(grade="advanced", open_orders=2, open_quantity=5, pending_orders=1),
+        RestingOrders(grade="efficient", open_orders=0, open_quantity=0, pending_orders=0),
+    )
+    trace: list[str] = []
+
+    class _StandInFence:
+        def __init__(self, result: FenceReport) -> None:
+            self._result = result
+
+        def check(self) -> FenceReport:
+            trace.append("fence.check")
+            return self._result
+
+        def require_verified(self) -> None:
+            return None
+
+    class _GuardedBook:
+        def book_id(self) -> str:
+            trace.append("book.book_id")
+            return "0123456789ab"
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            trace.append("book.resting_orders")
+            return sample_resting
+
+        def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+            trace.append("book.run_round")
+            raise AssertionError("run_round must not be called when fence is not OPEN")
+
+        def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+            trace.append("book.lapse_grants")
+            raise AssertionError("lapse_grants must not be called when fence is not OPEN")
+
+    class _GuardedWorker:
+        def drain(self, *, limit: int = 100, after_outbox_id: int = 0) -> _FakeDrainPass:
+            _ = (limit, after_outbox_id)
+            trace.append("worker.drain")
+            raise AssertionError("worker.drain must not be called when fence is not OPEN")
+
+    svc = AuctionService(
+        book=_GuardedBook(),  # type: ignore[arg-type]
+        worker=_GuardedWorker(),
+        fence=_StandInFence(fence_report),
+        fee_bps=550,
+        grades=("advanced", "efficient"),
+    )
+    report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+
+    assert trace == ["book.book_id", "fence.check", "book.resting_orders"]
+    assert report.all_failed is True
+    assert report.has_errors is True
+    assert report.error_count == 4
+    assert report.book_id == "0123456789ab"
+    assert report.fence == fence_report
+    assert report.resting == sample_resting
+    assert [r.grade for r in report.rounds] == ["advanced", "efficient"]
+    assert all(
+        r.outcome is RoundOutcome.ERROR and r.error_type == expected_error_type
+        for r in report.rounds
+    )
+    assert report.sweep.calls == 0 and report.sweep.error_type == expected_error_type
+    assert report.ledger.calls == 0 and report.ledger.error_type == expected_error_type
+
+    serialized = report.as_dict()
+    assert serialized["fence"] == {
+        "outcome": fence_report.outcome.value,
+        "book_mark": fence_report.book_mark,
+        "ledger_mark": fence_report.ledger_mark,
+        "stop_reason": expected_stop_reason,
+        "error_type": fence_report.error_type,
+    }
+    assert serialized["resting"] == [
+        {"grade": "advanced", "open_orders": 2, "open_quantity": 5, "pending_orders": 1},
+        {"grade": "efficient", "open_orders": 0, "open_quantity": 0, "pending_orders": 0},
+    ]
+
+    # Through tick_cli: logs the report at ERROR, exits 1, and records no heartbeat.
+    caplog.clear()
+    heartbeats: list[str] = []
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
+        )
+    assert rc == 1
+    assert heartbeats == []
+    report_lines = [
+        r for r in caplog.records if r.getMessage().startswith("auction_tick.report ")
+    ]
+    assert len(report_lines) == 1
+    assert report_lines[0].levelno == logging.ERROR
+
+
+def test_tick_handles_unexpected_fence_exception_without_leaking_text(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An exception raised by fence.check is logged without text and handled as unverified."""
+    marker = "FENCE_CHECK_BOOM_MARKER"
+    resting = (RestingOrders(grade="advanced", open_orders=1, open_quantity=3, pending_orders=0),)
+
+    class _BoomFence:
+        def __init__(self, exc: BaseException) -> None:
+            self._exc = exc
+
+        def check(self) -> FenceReport:
+            raise self._exc
+
+        def require_verified(self) -> None:
+            return None
+
+    class _GuardedBook:
+        def book_id(self) -> str:
+            return "abcdef012345"
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return resting
+
+        def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+            raise AssertionError("run_round must not run when fence raises")
+
+        def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+            raise AssertionError("lapse_grants must not run when fence raises")
+
+    svc = AuctionService(
+        book=_GuardedBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([AssertionError("drain must not run")]),  # type: ignore[list-item]
+        fence=_BoomFence(RuntimeError(f"fence crashed: {marker}")),
+        fee_bps=550,
+        grades=("advanced",),
+    )
+
+    with caplog.at_level(logging.DEBUG):
+        report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+
+    assert report.all_failed is True
+    assert report.error_count == 3
+    assert report.fence == FenceReport(outcome=FenceOutcome.UNVERIFIED, error_type="RuntimeError")
+    assert report.resting == resting
+    assert report.rounds[0].outcome is RoundOutcome.ERROR
+    assert report.rounds[0].error_type == "RuntimeError"
+    assert report.sweep.error_type == "RuntimeError"
+    assert report.ledger.error_type == "RuntimeError"
+
+    fence_err_lines = [
+        r for r in caplog.records if r.getMessage().startswith("auction_tick.fence_error ")
+    ]
+    assert len(fence_err_lines) == 1
+    assert fence_err_lines[0].levelno == logging.ERROR
+    assert re.fullmatch(
+        r"auction_tick\.fence_error error_type=RuntimeError where=[^:\s]+:[^:\s]+:\d+",
+        fence_err_lines[0].getMessage(),
+    )
+    captured = capsys.readouterr()
+    combined = (
+        json.dumps(report.as_dict(), sort_keys=True)
+        + "\n"
+        + caplog.text
+        + "\n"
+        + captured.out
+        + "\n"
+        + captured.err
+    )
+    assert marker not in combined
+    assert all(r.exc_info is None for r in caplog.records)
+
+    # BaseException subclasses still propagate.
+    svc_kb = AuctionService(
+        book=_GuardedBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([]),
+        fence=_BoomFence(KeyboardInterrupt()),
+        fee_bps=550,
+        grades=("advanced",),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        svc_kb.tick(budget_seconds=40.0, clock=_FakeClock())
+
+
+def test_tick_reads_resting_orders_after_drain_and_isolates_failure(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Resting counts are read once after drain, skipped on pool-open failure, and isolated on error."""
+    trace: list[str] = []
+    sample_resting = (
+        RestingOrders(grade="advanced", open_orders=3, open_quantity=11, pending_orders=1),
+    )
+
+    class _TracingFence:
+        def check(self) -> FenceReport:
+            trace.append("fence.check")
+            return FenceReport(outcome=FenceOutcome.OPEN, book_mark=8, ledger_mark=8)
+
+        def require_verified(self) -> None:
+            return None
+
+    class _TracingBook:
+        def __init__(self, *, resting_exc: Exception | None = None) -> None:
+            self._resting_exc = resting_exc
+
+        def book_id(self) -> str:
+            trace.append("book.book_id")
+            return "112233445566"
+
+        def run_round(
+            self,
+            grade: str,
+            *,
+            index_level: int | None = None,
+            once_per_minute: bool = False,
+        ) -> RoundResult:
+            _ = (index_level, once_per_minute)
+            trace.append(f"book.run_round:{grade}")
+            return RoundResult(
+                round=None,
+                halted=True,
+                expired_order_ids=(),
+                grants=(),
+                self_match_blocked=(),
+            )
+
+        def lapse_grants(
+            self,
+            *,
+            offered_max_age_seconds: int,
+            limit: int = DEFAULT_LAPSE_LIMIT,
+        ) -> LapseResult:
+            _ = (offered_max_age_seconds, limit)
+            trace.append("book.lapse_grants")
+            return LapseResult(grants=(), has_more=False)
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            trace.append("book.resting_orders")
+            if self._resting_exc is not None:
+                raise self._resting_exc
+            return sample_resting
+
+    worker = _FakeDrainWorker(
+        [_FakeDrainPass(next_after_outbox_id=None)],
+        on_call=lambda _limit, _cursor: trace.append("worker.drain"),
+    )
+    svc = AuctionService(
+        book=_TracingBook(),  # type: ignore[arg-type]
+        worker=worker,
+        fence=_TracingFence(),
+        fee_bps=550,
+        grades=("advanced",),
+    )
+    report = svc.tick(budget_seconds=40.0, clock=_FakeClock())
+    assert trace == [
+        "book.book_id",
+        "fence.check",
+        "book.run_round:advanced",
+        "book.lapse_grants",
+        "worker.drain",
+        "book.resting_orders",
+    ]
+    assert report.error_count == 0
+    assert report.resting == sample_resting
+    serialized = report.as_dict()
+    assert serialized["fence"] == {
+        "outcome": "open",
+        "book_mark": 8,
+        "ledger_mark": 8,
+        "stop_reason": None,
+        "error_type": None,
+    }
+    assert serialized["resting"] == [
+        {"grade": "advanced", "open_orders": 3, "open_quantity": 11, "pending_orders": 1}
+    ]
+
+    # A failure reading resting_orders logs WARNING without text, leaves resting null,
+    # and changes neither error_count nor exit status.
+    resting_marker = "RESTING_UNAVAILABLE_MARKER"
+    trace.clear()
+    svc_resting_err = AuctionService(
+        book=_TracingBook(resting_exc=RuntimeError(f"query failed: {resting_marker}")),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+        fence=_TracingFence(),
+        fee_bps=550,
+        grades=("advanced",),
+    )
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    heartbeats: list[str] = []
+    with caplog.at_level(logging.DEBUG):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=svc_resting_err,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=lambda *_a, **_k: 0,
+        )
+    assert rc == 0
+    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    warn_lines = [
+        r for r in caplog.records if r.getMessage().startswith("auction_tick.resting_unavailable ")
+    ]
+    assert len(warn_lines) == 1
+    assert warn_lines[0].levelno == logging.WARNING
+    assert re.fullmatch(
+        r"auction_tick\.resting_unavailable error_type=RuntimeError where=[^:\s]+:[^:\s]+:\d+",
+        warn_lines[0].getMessage(),
+    )
+    rep_lines = [r for r in caplog.records if r.getMessage().startswith("auction_tick.report ")]
+    assert len(rep_lines) == 1
+    assert rep_lines[0].levelno == logging.INFO
+    parsed = json.loads(rep_lines[0].getMessage().removeprefix("auction_tick.report "))
+    assert parsed["resting"] is None
+    assert parsed["error_count"] == 0
+    captured = capsys.readouterr()
+    assert resting_marker not in (caplog.text + captured.out + captured.err)
+    assert all(r.exc_info is None for r in caplog.records)
+
+    # When pool startup fails, resting_orders, book_id, and fence.check are not called.
+    trace.clear()
+
+    class _FailingPool:
+        closed = True
+
+        def open(self) -> None:
+            raise RuntimeError("pool cannot open")
+
+        def close(self) -> None:
+            return None
+
+    svc_pool_err = AuctionService(
+        book=_TracingBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([]),
+        fence=_TracingFence(),
+        fee_bps=550,
+        grades=("advanced",),
+        book_pool=_FailingPool(),  # type: ignore[arg-type]
+    )
+    pool_report = svc_pool_err.tick(budget_seconds=40.0, clock=_FakeClock())
+    assert trace == []
+    assert pool_report.all_failed is True
+    assert pool_report.fence is None
+    assert pool_report.resting is None
+    assert pool_report.as_dict()["fence"] is None
+    assert pool_report.as_dict()["resting"] is None
+
+
+def test_tick_cli_credit_store_unavailable_exits_one_without_heartbeat_and_counts_unsent_emails(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When the credit store cannot be opened, tick_cli exits 1 without a heartbeat and runs no part."""
+    assert tick_cli.__doc__ is not None
+    assert "credit store could not be opened" in tick_cli.__doc__
+
+    marker = "STORE_INIT_MARKER"
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+        auction_grades="advanced",
+    )
+
+    def _failing_store_factory(_settings: Settings, **_kwargs: Any) -> Any:
+        raise ConnectionError(f"cannot reach store: {marker}")
+
+    def _service_with_standin_fence(settings: Settings, *, store: Any) -> AuctionService:
+        class _MarkReadingFence:
+            def check(self) -> FenceReport:
+                try:
+                    store.get_pool_book_mark("0123456789ab")
+                except Exception as exc:
+                    return FenceReport(
+                        outcome=FenceOutcome.UNVERIFIED,
+                        error_type=getattr(exc, "error_type", type(exc).__name__),
+                    )
+                return FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1)
+
+            def require_verified(self) -> None:
+                return None
+
+        class _NoWorkBook:
+            def book_id(self) -> str:
+                return "0123456789ab"
+
+            def resting_orders(self) -> tuple[RestingOrders, ...]:
+                return (
+                    RestingOrders(grade="advanced", open_orders=1, open_quantity=4, pending_orders=0),
+                )
+
+            # The service catches what its parts raise, so a part that ran is
+            # remembered here and looked for at the end.
+            def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+                parts_run.append("round")
+                raise AssertionError("round must not run when credit store could not be opened")
+
+            def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+                parts_run.append("sweep")
+                raise AssertionError("sweep must not run when credit store could not be opened")
+
+        class _NoWorkWorker:
+            def __getattr__(self, name: str) -> Any:
+                parts_run.append(f"worker.{name}")
+                raise AssertionError("drain must not run when credit store could not be opened")
+
+        return AuctionService(
+            book=_NoWorkBook(),  # type: ignore[arg-type]
+            worker=_NoWorkWorker(),  # type: ignore[arg-type]
+            fence=_MarkReadingFence(),
+            fee_bps=settings.auction_fee_bps,
+            grades=settings.auction_grade_list,
+        )
+
+    parts_run: list[str] = []
+    heartbeats: list[str] = []
+    pending_calls: list[int] = []
+
+    def _pending(_s: Settings, _svc: Any) -> int:
+        pending_calls.append(1)
+        return 2
+
+    with caplog.at_level(logging.DEBUG):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store_factory=_failing_store_factory,
+            service_factory=_service_with_standin_fence,
+            heartbeat=lambda name, *, settings: heartbeats.append(name),
+            pending_pauses=_pending,
+            sender_available=lambda _s: True,
+        )
+
+    assert rc == 1
+    assert parts_run == []
+    assert heartbeats == []
+    assert pending_calls == [1]
+    assert not any(
+        r.getMessage().startswith("auction_tick.heartbeat_failed ") for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage() == "auction_tick.credit_store_unavailable error_type=ConnectionError"
+        for r in caplog.records
+    )
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage() == "auction_tick.announce_unsent pending=2 reason=credit_store_unavailable"
+        for r in caplog.records
+    )
+    report_lines = [r for r in caplog.records if r.getMessage().startswith("auction_tick.report ")]
+    assert len(report_lines) == 1
+    assert report_lines[0].levelno == logging.ERROR
+    parsed = json.loads(report_lines[0].getMessage().removeprefix("auction_tick.report "))
+    assert parsed["error_count"] == 3
+    assert parsed["fence"] == {
+        "outcome": "unverified",
+        "book_mark": None,
+        "ledger_mark": None,
+        "stop_reason": None,
+        "error_type": "ConnectionError",
+    }
+    assert parsed["resting"] == [
+        {"grade": "advanced", "open_orders": 1, "open_quantity": 4, "pending_orders": 0}
+    ]
+    captured = capsys.readouterr()
+    assert marker not in (caplog.text + captured.out + captured.err)
+    assert all(r.exc_info is None for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("outcome", "sends"),
+    [
+        (FenceOutcome.OPEN, True),
+        (FenceOutcome.STOPPED, False),
+        (FenceOutcome.UNVERIFIED, False),
+        (None, False),
+    ],
+)
+def test_tick_cli_sends_owed_pause_emails_only_when_the_fence_opened_the_book(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    outcome: FenceOutcome | None,
+    sends: bool,
+) -> None:
+    """A book that was put back may have lost the record of an email it has sent.
+
+    ``None`` is a run that could not open the exchange, so the fence never looked.
+    """
+
+    class _Fence:
+        def check(self) -> FenceReport:
+            assert outcome is not None
+            return FenceReport(outcome=outcome, book_mark=1, ledger_mark=1)
+
+        def require_verified(self) -> None:
+            return None
+
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+        auction_grades="advanced",
+    )
+    service = AuctionService(
+        book=_FailingPartsBook(),  # type: ignore[arg-type]
+        worker=_FakeDrainWorker([RuntimeError("the drain is not what this is about")]),  # type: ignore[list-item]
+        fence=_Fence(),
+        fee_bps=cfg.auction_fee_bps,
+        grades=cfg.auction_grade_list,
+    )
+    if outcome is None:
+
+        def _no_exchange() -> None:
+            raise ConnectionError("no exchange")
+
+        monkeypatch.setattr(service, "_ensure_pool_open", _no_exchange)
+    sent: list[int] = []
+
+    def _announce(_settings: Settings, _service: Any, **_kwargs: Any) -> int:
+        sent.append(1)
+        return 1
+
+    with caplog.at_level(logging.INFO):
+        tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            store=InMemoryStore(),
+            service=service,
+            heartbeat=lambda name, *, settings: None,
+            announce_pauses=_announce,
+            pending_pauses=lambda _settings, _service: 2,
+            sender_available=lambda _settings: True,
+        )
+    assert sent == ([1] if sends else [])
+    unsent = [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("auction_tick.announce_unsent")
+    ]
+    assert unsent == (
+        [] if sends else ["auction_tick.announce_unsent pending=2 reason=book_not_open"]
+    )
+
+
+class _FailingPartsBook:
+    """A book whose every part fails, for tests of what comes after the parts."""
+
+    def book_id(self) -> str:
+        return "0123456789ab"
+
+    def __getattr__(self, name: str) -> Any:
+        raise RuntimeError(f"no {name}")

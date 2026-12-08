@@ -137,6 +137,11 @@ from trusted_router.storage_models import (
 )
 from trusted_router.storage_oauth_apps import InMemoryOAuthApps
 from trusted_router.storage_oauth_codes import InMemoryOAuthCodes
+from trusted_router.storage_pool_book_marks import (
+    check_pool_book_id,
+    parse_pool_book_mark,
+    pool_book_mark_body,
+)
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 from trusted_router.storage_synthetic import InMemorySyntheticChecks
 from trusted_router.storage_user_models import InMemoryUserProvidedModels
@@ -250,6 +255,7 @@ class InMemoryStore:
         self.client_event_ids: set[str] = set()
         self.receipt_keys: dict[str, ReceiptKey] = {}
         self.gateway_boots: dict[str, GatewayBoot] = {}
+        self.pool_book_marks: dict[str, Any] = {}
         #: Federated settlement claims, keyed (source_plane, authorization_id).
         #: Insert-once: the recorded terms are the verdict for every replay.
         self.federated_settlement_claims: dict[tuple[str, str], dict[str, Any]] = {}
@@ -336,6 +342,7 @@ class InMemoryStore:
             self.client_event_ids.clear()
             self.receipt_keys.clear()
             self.gateway_boots.clear()
+            self.pool_book_marks.clear()
             self.api_keys.reset()
             self.acquisition_store.reset()
             self.bedrock_group_buy_store.reset()
@@ -3941,6 +3948,20 @@ class InMemoryStore:
         self, *, namespace: str, subject: str, now: dt.datetime | None = None,
     ) -> str | None:
         return self.rate_limit_store.get_marker(namespace=namespace, subject=subject, now=now)
+
+    def get_pool_book_mark(self, book_id: str) -> int | None:
+        validated_id = check_pool_book_id(book_id)
+        with self._lock:
+            if validated_id not in self.pool_book_marks:
+                return None
+            body = self.pool_book_marks[validated_id]
+        return parse_pool_book_mark(body)
+
+    def put_pool_book_mark(self, book_id: str, mark: int) -> None:
+        validated_id = check_pool_book_id(book_id)
+        body = pool_book_mark_body(mark)
+        with self._lock:
+            self.pool_book_marks[validated_id] = body
 
     # ── Wallet challenges + verification tokens ────────────────────────
     # These delegate to composed feature stores. See

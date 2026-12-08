@@ -24,6 +24,7 @@ from trusted_router.config import Settings
 from trusted_router.storage_models import AuthSession
 from trusted_router.token_auction import lifecycle, offerable, pricing
 from trusted_router.token_auction.access import workspace_allowed as workspace_allowed
+from trusted_router.token_auction.book import BookStopped
 from trusted_router.token_auction.service import AuctionUnavailable
 from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
@@ -33,6 +34,7 @@ _T = TypeVar("_T")
 
 UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
     AuctionUnavailable,
+    BookStopped,
     ViewTimeout,
     ViewUnavailable,
     psycopg.OperationalError,

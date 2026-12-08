@@ -1122,7 +1122,11 @@ def test_send_and_announce_failure_logs_never_contain_recipient_address(
 
     monkeypatch.setattr(overload_mod, "OverloadWatch", _CallingSweepWatch)
     auction_routes_mod._reset_announce_sweep_for_tests()
-    fake_service: Any = SimpleNamespace(book=object(), book_pool=object())
+    fake_service: Any = SimpleNamespace(
+        book=object(),
+        book_pool=object(),
+        fence=SimpleNamespace(require_verified=lambda: None),
+    )
 
     with caplog.at_level(logging.DEBUG):
         auction_routes_mod._announce_unsent_pauses(settings, fake_service)

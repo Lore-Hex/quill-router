@@ -302,6 +302,7 @@ class _FakeService:
     ) -> None:
         self.book = book if book is not None else _FakeBookWithIdentity()
         self.book_pool = book_pool if book_pool is not None else object()
+        self.fence = SimpleNamespace(require_verified=lambda: None)
 
     def open(self) -> None:
         return None
@@ -1947,7 +1948,12 @@ def test_announce_unsent_pauses_rate_limit_and_swallows_errors(
         auction_enabled=True,
         auction_database_url="host=127.0.0.1 port=1 dbname=auction user=u password=pw",
     )
-    fake_service: Any = SimpleNamespace(book=object(), book_pool=object(), open=lambda: None)
+    fake_service: Any = SimpleNamespace(
+        book=object(),
+        book_pool=object(),
+        open=lambda: None,
+        fence=SimpleNamespace(require_verified=lambda: None),
+    )
     clock = [10.0]
     sweep_calls: list[Any] = []
     should_raise = [False]
@@ -2809,7 +2815,10 @@ def _pg_app_client(
         auction_fee_bps=fee_bps,
     )
     client = TestClient(create_app(settings, init_observability=False))
-    get_auction_service(settings).apply_schema()
+    service = get_auction_service(settings)
+    service.apply_schema()
+    with service.book_pool.connection() as conn, conn.transaction():
+        conn.execute("UPDATE auction_fence SET verified_at = clock_timestamp()")
     return client, settings
 
 

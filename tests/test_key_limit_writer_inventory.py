@@ -58,8 +58,9 @@ def _detail() -> ScanDetail:
     thousands of tests (coverage on, a large heap to collect) it lost the
     worker on CI, by pytest-timeout or memory. A fresh process has neither,
     frees its memory when it ends, and a crash there is this test's failure,
-    with its exit status, not a lost worker. The scanner is test code, which
-    coverage does not measure."""
+    with its exit status, not a lost worker; so is a scan that takes too
+    long, which is stopped before pytest-timeout ends the worker. The scanner
+    is test code, which coverage does not measure."""
     import json
     import os
     import subprocess
@@ -67,7 +68,7 @@ def _detail() -> ScanDetail:
 
     environment = {name: value for name, value in os.environ.items() if not name.startswith("COV_CORE")}
     run = subprocess.run([sys.executable, "-c", _SCAN_IN_A_PROCESS], cwd=ROOT, env=environment,  # noqa: S603
-                         capture_output=True, text=True, check=False)
+                         capture_output=True, text=True, check=False, timeout=540)
     assert run.returncode == 0, f"the repository scan exited {run.returncode}: {run.stderr[-3000:]}"
     data = json.loads(run.stdout)
     detail = ScanDetail({cast(tuple[str, str, str], tuple(key)): limit for key, limit in data["findings"]})
@@ -3623,6 +3624,186 @@ def test_past_every_bound_the_rendering_may_write() -> None:
     assert len(rendered) == 1 and WRITE in rendered[0].split(_U)
     assert _may_write("SELECT 1 FOR " + _U + "UPDATE x SET a=1")  # noqa: S608 (a lock, a part not known, a verb)
     assert not _may_write("SELECT 1 FOR UPDATE")
+
+
+def test_what_leads_to_a_cycle_is_rendered_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each name here reads the one before it twice, down to one that reads
+    itself: thirty names, and two to the thirtieth paths."""
+    from tests.key_limit_writers import _Module
+
+    rendered_nodes = 0
+    render = _Module._render
+
+    def counted(self: Any, node: Any, seen: Any) -> list[str]:
+        nonlocal rendered_nodes
+        rendered_nodes += 1
+        assert rendered_nodes < 1000, "a path to the cycle is rendered again"
+        return render(self, node, seen)
+
+    monkeypatch.setattr(_Module, "_render", counted)
+    chain = "".join(f"v{i} = v{i - 1} if flag else v{i - 1}\n" for i in range(1, 30))
+    assert _renderings("v29", "v0 = 'UPDATE tr_key_limit'\nv0 = v0.strip()\n" + chain) == [
+        "UPDATE tr_key_limit", _U]
+
+
+def test_lines_that_give_an_attribute_its_own_name_do_not_multiply(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Forty exceptions with self.reason = reason: to another module each is
+    a value of the name reason that is the name reason again, so each led to
+    the others, forty factorial paths. Two more of them in the repository took
+    its scan from two minutes to nine, and past ten on CI."""
+    import ast
+
+    from tests.key_limit_writers import _Index, _Module
+
+    rendered_nodes = 0
+    render = _Module._render
+
+    def counted(self: Any, node: Any, seen: Any) -> list[str]:
+        nonlocal rendered_nodes
+        rendered_nodes += 1
+        assert rendered_nodes < 1000, "the paths multiply"
+        return render(self, node, seen)
+
+    monkeypatch.setattr(_Module, "_render", counted)
+    exceptions = ast.parse("".join(
+        f"class E{i}(Exception):\n    def __init__(self, reason):\n        self.reason = reason\n" for i in range(40))
+        + "reason = 'UPDATE tr_key_limit'\n")
+    reader = ast.parse("rendered = error.reason + ' SET day_limit_micro=1'\nagain = reason\n")
+    index = _Index([exceptions, reader])
+    module = _Module(Path("probe_reader.py"), reader, index)
+    statements = [node for node in reader.body if isinstance(node, ast.Assign)]
+    assert [set(module.texts(statement.value)) for statement in statements] == [
+        {"UPDATE tr_key_limit SET day_limit_micro=1", _U + " SET day_limit_micro=1"},
+        {"UPDATE tr_key_limit", _U}]
+
+
+@pytest.mark.parametrize("source", [
+    "def f(self):\n    q = 'UPDATE tr_key_limit'\n    self.q = q\ndef g(self):\n    rendered = self.q\n",
+    "def f(self):\n    q = 'UPDATE tr_key_limit'\n    self.q = q\ndef g(self):\n    q = self.q\n    rendered = q\n",
+    "def f(self, q):\n    self.q = q\nq = 'UPDATE tr_key_limit'\ndef g(self):\n    rendered = self.q\n",
+])
+def test_a_name_that_is_another_scopes_is_followed(source: str) -> None:
+    """The same name read where it is bound to something else is not the name
+    again: an attribute given a local of its own name is that local."""
+    assert "UPDATE tr_key_limit" in _renderings("", source)
+
+
+def test_a_value_of_two_names_is_followed(tmp_path: Path) -> None:
+    """The reviewer's: self.a = self.b = a is the name a again, and is b too.
+    Read through b, it shows whether it is being rendered already, so cut at
+    once it would lose the UPDATE of a table not known."""
+    source = ("a = 'two words'\n"
+              "def seed(self):\n    self.a = self.b = a\n"
+              "    self.a = 'UPDATE ' + [self.b][0] + ' SET day_limit_micro=1'\n"
+              "def reader(self):\n    return self.a + ''\n")
+    assert ("sql.dynamic", "reader") in _scan_sample(tmp_path, "probe_two_names.py", source)
+
+
+def test_too_many_ways_through_a_cycle_fail_and_say_where(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Names bound to each other in n ways take 2**n renderings: the scan
+    fails at a bound, naming the place, rather than run into a time limit."""
+    import tests.key_limit_writers as scanner
+
+    tangle = "q = ''\n" + "".join(f"q = q.replace(x, 'a{i}')\n" for i in range(8))
+    assert _renderings("q", tangle)
+    monkeypatch.setattr(scanner, "MAX_CUT_RENDERINGS", 100)
+    with pytest.raises(scanner.TooManyCycles, match=r"probe_renderings.py: too many ways .* near line \d+ \(.*q"):
+        _renderings("q", tangle)
+
+
+def test_a_rendering_that_met_a_cycle_is_reused_only_where_it_is_the_same() -> None:
+    """Random names bound to each other, in cycles mostly: every expression
+    renders as it does with nothing kept that met a cycle and every name
+    followed to itself, in any order of asking. (The programs which that
+    takes too long for are left out: the reason for keeping any.)"""
+    import ast
+    import random
+
+    from tests.key_limit_writers import UNKNOWN, _bounded, _Index, _Module
+
+    class _TooLong(Exception):
+        pass
+
+    class _Counted(_Module):
+        """Counts the names it did not follow to themselves."""
+
+        cut = 0
+
+        def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
+            same = super()._same_name(value, bound)
+            self.cut += same
+            return same
+
+    class _NothingKept(_Module):
+        """Renders again whatever met a cycle, and follows a name to itself."""
+
+        steps = 0
+
+        def _same_name(self, value: ast.AST, bound: list[ast.AST]) -> bool:
+            return False
+
+        def texts(self, node: ast.AST, seen: frozenset[int] = frozenset()) -> list[str]:
+            key = id(node)
+            if key in self._texts:
+                return self._texts[key]
+            if key in self._rendering:
+                self._met.add(key)
+                return [UNKNOWN]
+            self.steps += 1
+            if self.steps > 3000:
+                raise _TooLong
+            outer, self._met = self._met, set()
+            self._rendering.add(key)
+            try:
+                result = _bounded(self._render(node, frozenset()))
+            finally:
+                self._rendering.discard(key)
+                met, self._met = self._met, outer
+            if not met:
+                self._texts[key] = result
+            self._met |= met
+            return result
+
+    values = ("'{i} w'", "{a}", "{a}", "{a} + '{i}'", "'{i}' + {a}", "{a} if flag else {b}", "f'{{{a}}}-{{{b}}}'",
+              "{a}.strip()", "'x{i}'.replace('x', {a})", "'%s{i}' % {a}", "[{a}, {b}][0]", "{a}.title()",
+              "'{i}'.join(({a}, {b}))", "o.{a}", "[o.{a}][0]", "({a} := {b})")
+    targets = ("{a} = ", "{a} = ", "o.{a} = ", "o.{a} = o.{b} = ", "{a} = {b} = ", "{a} += ", "o.{a} += ", "{a}: T = ")
+    reused = cut_at_once = compared = 0
+    for seed in range(600):
+        choose = random.Random(seed)  # noqa: S311 (a test's shapes)
+        names = [f"n{i}" for i in range(choose.randint(1, 3))]
+
+        def some(forms: tuple[str, ...], i: int, choose: random.Random = choose, names: list[str] = names) -> str:
+            return choose.choice(forms).format(a=choose.choice(names), b=choose.choice(names), i=i)
+
+        lines = [some(targets, i) + some(values, i) for i in range(choose.randint(2, 5))]
+        # Its own name again, which every second program is given some of.
+        lines += [f"o.{name} = {choose.choice((name, 'p.' + name))}" for name in names for _ in range(2) if seed % 2]
+        choose.shuffle(lines)
+        split = choose.randint(0, len(lines))
+        # Some in a function of another module, where the names are the parameter or a local.
+        inner = "".join(f"    {line}\n" for line in lines[split:] if ": T" not in line)
+        sources = ["\n".join(lines[:split]) + "\n",
+                   f"def f(o{choose.choice(['', ', ' + names[0]])}):\n    pass\n{inner}"]
+        trees = [ast.parse(source) for source in sources]
+        index = _Index(trees)
+        for tree in trees:
+            kept = _Counted(Path("probe_cycles.py"), tree, index)
+            plain = _NothingKept(Path("probe_cycles.py"), tree, index)
+            nodes = [node for one in trees for node in ast.walk(one) if isinstance(node, ast.expr)]
+            choose.shuffle(nodes)
+            try:
+                expected = [plain.texts(node) for node in nodes]
+            except _TooLong:
+                continue
+            for node, texts in zip(nodes, expected, strict=True):
+                assert kept.texts(node) == texts, (seed, sources, ast.unparse(node))
+            compared += 1
+            reused += bool(kept._cut_texts)
+            cut_at_once += bool(kept.cut)
+    assert compared > 900, "too many of the programs take too long"
+    assert cut_at_once > 200, "the shapes hold no name that is itself again"
+    assert reused > 200, "the shapes hold no cycles"
 
 
 def test_a_possible_write_not_run_is_dynamic(tmp_path: Path) -> None:
