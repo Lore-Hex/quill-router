@@ -311,6 +311,7 @@
       "status": 1,
       "id": "nomic-ai/nomic-embed-text",
       "upstream_id": "nomic-embed-text",
+      "retirement_at": "2026-12-15T00:00:00Z",
       "features": [],
       "context_length": 8192,
       "input_token_price_per_m": 16000,
