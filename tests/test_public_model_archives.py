@@ -2,6 +2,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from trusted_router.catalog import MODELS
+from trusted_router.config import Settings
+from trusted_router.main import create_app
 
 
 def test_removed_model_history_and_retired_pricing(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -58,3 +60,22 @@ def test_documented_delisting_and_live_model_precedence(client: TestClient, monk
     assert f"<loc>https://trustedrouter.com/models/{model_id}</loc>" in client.get("/sitemap-models.xml").text
     monkeypatch.setitem(MODELS, model_id, replace(MODELS["openai/gpt-oss-120b"], id=model_id))
     assert model_history(model_id) is None
+
+
+def test_search_visible_archive_links_from_both_models_and_sitemap(test_settings: Settings) -> None:
+    from trusted_router.public_model_history import visible_history_pairs
+
+    client = TestClient(create_app(test_settings.model_copy(update={"rate_limit_enabled": False}), init_observability=False))
+    pairs = visible_history_pairs()
+    assert pairs
+    xml = client.get("/sitemap-comparisons.xml").text
+    for left, right in pairs:
+        path = f"/compare/models/{left}/vs/{right}"
+        canonical = f"https://trustedrouter.com{path}"
+        assert xml.count(f"<loc>{canonical}</loc>") == 1
+        page = client.get(path, follow_redirects=False)
+        assert page.status_code == 200
+        assert f'rel="canonical" href="{canonical}"' in page.text
+        assert "Which model can I call today?" in page.text
+        for mid in (left, right):
+            assert f'href="{path}"' in client.get(f"/models/{mid}").text

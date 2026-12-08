@@ -7,7 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from trusted_router.catalog import MODELS, is_publicly_listed
+from trusted_router.catalog import META_MODEL_IDS, MODELS, is_publicly_listed
 from trusted_router.model_changes import active_history, load_history
 from trusted_router.provider_lifecycle import provider_retirements
 from trusted_router.public_catalog_aliases import canonical_public_model_id
@@ -81,3 +81,35 @@ def model_history(model_id: str) -> ModelHistory | None:
     if delisted:
         return ModelHistory(max(delisted.values()), tuple(sorted(delisted)), replacements)
     return None
+
+
+# Canonical pairs with observed Web impressions in the Search Console exports.
+SEARCH_VISIBLE_PAIRS: tuple[tuple[str, str], ...] = tuple(
+    (left, right) for left, right in json.loads(
+        Path(__file__).with_name("data").joinpath("search_visible_history_pairs.json").read_text()
+    )
+)
+
+
+def reviewed_history_pair(left: str, right: str) -> bool:
+    return any(
+        source in HISTORY_PAGES and peer in HISTORY_PAGES[source]["compare"]
+        for source, peer in ((left, right), (right, left))
+    )
+
+
+def visible_history_pairs(model_id: str | None = None) -> list[tuple[str, str]]:
+    """Intersect the editorial selection with public archives available today."""
+    pairs = []
+    for left, right in SEARCH_VISIBLE_PAIRS:
+        if model_id is not None and model_id not in (left, right):
+            continue
+        if not reviewed_history_pair(left, right):
+            continue
+        archived = [mid for mid in (left, right) if model_history(mid)]
+        if archived and all(
+            mid in archived or (mid in MODELS and mid not in META_MODEL_IDS and is_publicly_listed(MODELS[mid]))
+            for mid in (left, right)
+        ):
+            pairs.append((left, right))
+    return pairs
