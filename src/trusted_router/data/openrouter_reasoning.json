@@ -1022,6 +1022,16 @@
       ],
       "default_effort": "minimal"
     },
+    "google/gemini-nano-banana-3": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "high",
+        "minimal",
+        "none"
+      ],
+      "default_effort": "minimal"
+    },
     "google/gemini-omni-1.1-flash": {
       "mandatory": true,
       "default_enabled": false,
@@ -1065,6 +1075,12 @@
       "default_effort": null
     },
     "google/gemma-4-31b-it:free": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "google/gemma-4-31b-it:tee": {
       "mandatory": false,
       "default_enabled": false,
       "supported_efforts": [],
@@ -1141,6 +1157,19 @@
       "default_effort": null
     },
     "meta/muse-ember": {
+      "mandatory": true,
+      "default_enabled": false,
+      "supported_efforts": [
+        "max",
+        "xhigh",
+        "high",
+        "medium",
+        "low",
+        "minimal"
+      ],
+      "default_effort": "max"
+    },
+    "meta/muse-ember-1.1:free": {
       "mandatory": true,
       "default_enabled": false,
       "supported_efforts": [
@@ -2539,6 +2568,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "qwen/qwen3.5-27b:tee": {
+      "mandatory": false,
+      "default_enabled": false,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "qwen/qwen3.5-35b-a3b": {
       "mandatory": false,
       "default_enabled": false,
@@ -2576,6 +2611,12 @@
       "default_effort": null
     },
     "qwen/qwen3.6-27b": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
+    "qwen/qwen3.6-27b:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [],
@@ -2645,6 +2686,17 @@
       "default_effort": "xhigh"
     },
     "qwen/qwen3.8-27b:batch": {
+      "mandatory": false,
+      "default_enabled": true,
+      "supported_efforts": [
+        "xhigh",
+        "medium",
+        "low",
+        "none"
+      ],
+      "default_effort": "xhigh"
+    },
+    "qwen/qwen3.8-27b:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [
@@ -2821,14 +2873,6 @@
         "none"
       ],
       "default_effort": "high"
-    },
-    "stealth/tinsel-alpha": {
-      "mandatory": true,
-      "default_enabled": false,
-      "supported_efforts": [
-        "max"
-      ],
-      "default_effort": "max"
     },
     "stepfun/step-3.7-flash": {
       "mandatory": true,

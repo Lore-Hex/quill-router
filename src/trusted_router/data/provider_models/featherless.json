@@ -4298,8 +4298,7 @@
       "supported_features": [
         "tools"
       ],
-      "routable": false,
-      "routable_reason": "awaiting-canary",
+      "routable": true,
       "input_token_price_per_m": 200000,
       "output_token_price_per_m": 320000
     },
@@ -5271,7 +5270,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-08T17:15:45Z",
   "price_scale": "microdollars_per_million",
   "model_count": 215
 }
