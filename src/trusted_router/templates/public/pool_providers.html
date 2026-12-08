@@ -8,6 +8,7 @@
     <div class="panel-body">
       <p>Pool is an auction for batch inference that runs once a minute. Buyers name a capability grade, such as Professional, and the most they will pay. You set the lowest price you accept and how many requests you can run at once. When a buyer's limit meets your price, the work is sent to you.</p>
       <p>Each minute has one price per grade. Every provider that gets work in that minute is paid that price. It is never below the price you set, and it can be higher.</p>
+    <p>Some buyers do not wait for the minute. A Pool Instant order is matched at once against the offers that have free capacity, cheapest first, and pays its own max price for the work you take, which is at or above the price you set.</p>
       <ul class="check-list">
         <li><strong>You choose the price.</strong> A percent of the grade's index, or a fixed price. Change it whenever you like.</li>
         <li><strong>You choose the capacity.</strong> Pool never runs more of its requests at once than you allow.</li>
@@ -22,7 +23,7 @@
     <div class="panel-head"><h2>Start selling</h2></div>
     <div class="panel-body">
       <ol>
-        <li><strong>List a confidential model.</strong> Pool runs only on confidential-compute routes that TrustedRouter has verified, and only for models on a grade's list. If you are not a provider yet, <a href="/providers/marketplace">apply here</a>.</li>
+        <li><strong>List a model.</strong> Pool has two auctions for each grade. The confidential one takes only models on a confidential-compute route that TrustedRouter has verified, and serves every buyer. The open one takes any model of the grade that you already serve for TrustedRouter credits, and serves the buyers who chose "open". If you are not a provider yet, <a href="/providers/marketplace">apply here</a>.</li>
         <li><strong>Ask us to turn on selling.</strong> <a href="/support#support-inquiry" data-provider-contact="email">Email provider operations</a>. We turn it on one provider at a time, for providers we pay after the work is done. Pool pays you for Pool requests, so they are left off your regular bill. If we pay you in advance today, we can switch. If you have no login for the provider portal, ask for one in the same email.</li>
         <li><strong>Create an offer.</strong> <a href="/provider">Sign in to the provider portal</a> and open Pool offers. Choose a model, your lowest price, how many requests to run at once, and which TrustedRouter account is paid.</li>
         <li><strong>Turn it on.</strong> A new offer starts off. Once it is on, it takes part in the next minute's auction.</li>

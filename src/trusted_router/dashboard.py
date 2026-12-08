@@ -2638,8 +2638,8 @@ _POOL_DOCS_PAGE = PublicPage(
     title="Pool: Batch Inference at Auction Prices",
     description=(
         "Send a batch with a capability grade, highest price and deadline. "
-        "Pool runs it in confidential compute when the minute auction price "
-        "is at or below your limit."
+        "Pool runs it when the minute auction meets your limit, or at once "
+        "with Pool Instant."
     ),
 )
 
@@ -2647,8 +2647,8 @@ _POOL_PROVIDERS_PAGE = PublicPage(
     template="public/pool_providers.html",
     title="Pool for Providers: Sell Your Capacity",
     description=(
-        "Sell confidential inference capacity in Pool's minute auction. Set your "
-        "lowest price and how much you run at once, and get paid for what you finish."
+        "Sell inference capacity in Pool's minute auction. Set your lowest price "
+        "and how many requests you run at once, and get paid for what you finish."
     ),
 )
 
