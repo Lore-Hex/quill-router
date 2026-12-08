@@ -119,7 +119,8 @@ records no index level.
 
 ## A round
 
-Every grade clears on a short fixed interval (60 seconds planned). A round
+Every grade clears at most once in a calendar minute: a job starts each
+minute and runs one round per grade ("How it runs" gives the rule). A round
 first expires what is past its deadline, then makes one call to
 `clearing.clear(bids, asks)`:
 
@@ -616,7 +617,9 @@ transaction began. A round reads the clock once, after it holds the grade's
 lock, and uses that reading for the deadline cutoff, the round's time, its
 grants and its events. So a round whose transaction began early and was then
 delayed cannot record a time before a round that finished ahead of it, and
-it is refused if the clock has not passed the grade's last round. A claim
+it is refused if the clock has not passed the grade's last round. The round
+job's rounds are refused as well when that reading lies in the same UTC
+calendar minute as the grade's last round. A claim
 and a lease renewal read the clock after they hold the grant, so a lease
 runs its full length from the moment it is given. An order's life starts
 when the order is written: a placement that stalls still gets its whole
@@ -715,10 +718,36 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   (Decisions lists a cap at the ordinary price as open). They are one short
   page and a line in the catalog's machine-readable description (planned,
   with the routes).
-- **Round.** A scheduled job per grade locks the grade row (`FOR NO KEY
-  UPDATE`, which does not hold up new orders), reads the book,
-  resolves pegs against the index, calls `clear`, and writes the round, its
-  grants and its events in one transaction.
+- **Round.** A scheduled job runs once a minute and, for each grade, locks
+  the grade row (`FOR NO KEY UPDATE NOWAIT`: it does not hold up new orders,
+  and a second round that finds the row locked fails at once instead of
+  waiting), reads the book, resolves pegs against the index, calls `clear`, and
+  writes the round, its grants and its events in one transaction.
+- **One round per grade per calendar minute.** The book decides it, under
+  the grade lock, from the database clock: a round asked for in the same
+  UTC calendar minute as the grade's last round is refused and writes
+  nothing. Two rounds a few seconds apart on either side of a minute
+  boundary both clear; two rounds forty seconds apart inside one minute do
+  not. The rule is a keyword of `run_round` (`once_per_minute`) that the
+  round job always passes; a round driven by hand without it, as the tests
+  do, has no time rule. There is no interval setting.
+- **When the job starts.** The scheduler fires at the top of the minute and
+  the job's own start is usually a few seconds late, rarely a little early.
+  A job that starts in the last five seconds of a minute waits for the
+  boundary, so that it clears the minute it was meant for; any other start
+  runs at once. A job that starts very late clears the minute it finds
+  itself in, and the minute it missed has no round.
+- **Off, misconfigured, failed.** With `TR_AUCTION_ENABLED` false the round
+  job logs that it is disabled and exits 0 without a heartbeat, and the
+  schema job, which is run by hand, exits 1 having done nothing; neither
+  connects to anything. Enabled with no exchange database named is a
+  configuration error, not "off": both jobs exit 1 and the settings refuse
+  to load. The round job exits 1 without a heartbeat when every part of
+  the tick failed, and 0 with a heartbeat otherwise; any failure is logged
+  at ERROR with the report. Its report line and the schema job's line carry
+  the book's identity, so that a log shows which database a job acted on.
+  No log line or report carries exception text, a connection string, a
+  password or a token.
 - **Run.** The batch worker inside the gateway enclave claims grants, the way
   it claims video jobs today, runs the requests against the provider's
   attested endpoint, and reports delivered counts and token totals per grant.
@@ -798,7 +827,7 @@ gateway repository's design.
   `book.py`: the order book, the transactions that write to it.
   `views.py`: what the screens and the public tape read. `ledger.py`: the
   worker that applies the ledger instructions. `service.py`: the
-  connection pools, the index level a round clears against, and the
+  connection pool, the index level a round clears against, and the
   minute tick (a round per grade, the sweep of lapsed grants, a pass of
   the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
   entry points, which apply the schema and run one tick.
@@ -813,7 +842,8 @@ gateway repository's design.
 - Nothing calls any of it yet. No route refers to the package and neither
   entry point is deployed as a job. The settings are off by default
   (`TR_AUCTION_ENABLED` is false and no database is named), and with them
-  off the tick logs that it is disabled and exits. The fleet monitor knows
+  off the tick logs that it is disabled and exits 0 ("How it runs" says
+  what each job does when it is off or misconfigured). The fleet monitor knows
   the tick's heartbeat name and shows no row for it until a first
   heartbeat is recorded.
 
