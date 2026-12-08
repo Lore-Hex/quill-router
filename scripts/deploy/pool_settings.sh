@@ -10,14 +10,16 @@
 
 TR_POOL_SQL_INSTANCE="${TR_POOL_SQL_INSTANCE:-exchange-pg}"
 TR_POOL_SQL_DATABASE="${TR_POOL_SQL_DATABASE:-exchange}"
-# Pool's jobs and schedule run in the exchange database's region, kept separate
-# from REGION and TR_PRIMARY_REGION so a control-plane region change cannot move
-# them away from the private Cloud SQL instance.
+# Pool's jobs, rounds worker, and schedule run in the exchange database's
+# region, kept separate from REGION and TR_PRIMARY_REGION so a control-plane
+# region change cannot move them away from the private Cloud SQL instance.
 TR_POOL_REGION="${TR_POOL_REGION:-us-central1}"
 
 POOL_SCHEMA_JOB_NAME="trusted-router-pool-schema"
 POOL_ROUND_JOB_NAME="trusted-router-pool-round"
 POOL_ROUND_SCHEDULER_NAME="trusted-router-pool-round-every-minute"
+POOL_ROUNDS_SERVICE_NAME="trusted-router-pool-rounds"
+POOL_BASE_SET_SECRETS="TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
 
 # Resolve TR_POOL_DEPLOY into exactly one of: off, dark, live.
 # Exact match only: unknown values fail closed without trimming or case folding.
@@ -272,4 +274,112 @@ pool_resolve_allow_list() {
     POOL_ALLOWED_SUMMARY="${count} listed workspaces"
   fi
   return 0
+}
+
+# Join environment entries with Cloud Run's pipe delimiter so values that
+# contain commas or newlines pass without quoting ambiguity.
+pool_join_env_vars() {
+  local IFS='|'
+  printf '^|^%s' "$*"
+}
+
+# Join secret bindings with commas for Cloud Run's --set-secrets flag.
+pool_join_comma() {
+  local IFS=','
+  printf '%s' "$*"
+}
+
+# Populate POOL_COMMON_ENV_VARS with the environment entries shared by Pool's
+# jobs and rounds worker. Callers must have sourced _lib.sh and called
+# pool_resolve_database first so PROJECT_ID, SPANNER_INSTANCE_ID,
+# SPANNER_DATABASE_ID, POOL_DATABASE_URL, and POOL_DATABASE_CA_PEM are set.
+# The single argument sets TR_AUCTION_ENABLED and must be true or false.
+pool_build_common_env_vars() {
+  local auction_enabled="${1-}"
+  case "$auction_enabled" in
+    true|false) ;;
+    *)
+      echo "ERROR: internal error: pool_build_common_env_vars expects true or false. Nothing was changed." >&2
+      return 1
+      ;;
+  esac
+  POOL_COMMON_ENV_VARS=(
+    "TR_ENVIRONMENT=worker"
+    "TR_SERVICE_SURFACE=control"
+    "TR_STORAGE_BACKEND=spanner-clickhouse"
+    "TR_GCP_PROJECT_ID=${PROJECT_ID}"
+    "TR_SPANNER_INSTANCE_ID=${SPANNER_INSTANCE_ID}"
+    "TR_SPANNER_DATABASE_ID=${SPANNER_DATABASE_ID}"
+    "TR_SPANNER_POOL_SIZE=2"
+    "TR_AUCTION_ENABLED=${auction_enabled}"
+    "TR_AUCTION_DATABASE_URL=${POOL_DATABASE_URL}"
+    "TR_AUCTION_DATABASE_AUTH=gcp-iam"
+    "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
+  )
+}
+
+# Build the --set-env-vars value for Pool's round runners (the round job and
+# the always-on rounds worker) into POOL_ROUND_SET_ENV_VARS. The single
+# argument sets TR_AUCTION_ENABLED (true for the job and for the service in
+# live mode; false for the service in dark mode).
+#
+# Only the round runners enable the operational analytics outbox: their
+# heartbeat (job:auction-tick) is recorded through the Store's operational
+# outbox and would be dropped without it.
+#
+# Plain e-mail sender settings for the round runners: these literals must equal
+# rollout.sh's TR_AWS_REGION and TR_SES_* entries; a test in
+# tests/test_pool_deploy.py holds them to it.
+pool_build_round_env() {
+  local auction_enabled="${1-}"
+  POOL_ROUND_SET_ENV_VARS=""
+  if ! pool_build_common_env_vars "$auction_enabled"; then
+    return 1
+  fi
+  local -a round_email_env_vars=(
+    "TR_AWS_REGION=us-east-1"
+    "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
+    "TR_SES_FROM_NAME=TrustedRouter"
+    "TR_SES_CONFIGURATION_SET=trustedrouter-account"
+    "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
+    "TR_SES_AUTH_FROM_NAME=TrustedRouter"
+    "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
+    "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
+    "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
+    "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
+    "TR_SES_NOTICES_FROM_EMAIL=notices@notices.trustedrouter.com"
+    "TR_SES_NOTICES_FROM_NAME=TrustedRouter"
+    "TR_SES_NOTICES_CONFIGURATION_SET=trustedrouter-notices"
+  )
+  local -a round_env_vars=(
+    "${POOL_COMMON_ENV_VARS[@]}"
+    "TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=true"
+    "${round_email_env_vars[@]}"
+  )
+  POOL_ROUND_SET_ENV_VARS="$(pool_join_env_vars "${round_env_vars[@]}")"
+}
+
+# Build the --set-secrets value for Pool's round runners into
+# POOL_ROUND_SET_SECRETS from a newline-separated Secret Manager inventory,
+# and record any absent optional e-mail secrets in
+# POOL_MISSING_EMAIL_SECRETS_LIST (empty when both are present).
+pool_build_round_secrets() {
+  local secret_names="${1-}"
+  local -a round_secret_bindings=("$POOL_BASE_SET_SECRETS")
+  POOL_MISSING_EMAIL_SECRETS_LIST=""
+  if grep -Fxq -- "trustedrouter-aws-access-key-id" <<<"$secret_names"; then
+    round_secret_bindings+=("TR_AWS_ACCESS_KEY_ID=trustedrouter-aws-access-key-id:latest")
+  else
+    POOL_MISSING_EMAIL_SECRETS_LIST="trustedrouter-aws-access-key-id"
+  fi
+  if grep -Fxq -- "trustedrouter-aws-secret-access-key" <<<"$secret_names"; then
+    round_secret_bindings+=("TR_AWS_SECRET_ACCESS_KEY=trustedrouter-aws-secret-access-key:latest")
+  else
+    if [ -n "$POOL_MISSING_EMAIL_SECRETS_LIST" ]; then
+      POOL_MISSING_EMAIL_SECRETS_LIST="${POOL_MISSING_EMAIL_SECRETS_LIST}, trustedrouter-aws-secret-access-key"
+    else
+      POOL_MISSING_EMAIL_SECRETS_LIST="trustedrouter-aws-secret-access-key"
+    fi
+  fi
+  POOL_ROUND_SET_SECRETS="$(pool_join_comma "${round_secret_bindings[@]}")"
 }

@@ -1,0 +1,25 @@
+displayName: "TR Pool: a pause email was not sent"
+combiner: OR
+enabled: true
+documentation:
+  mimeType: text/markdown
+  content: |
+    Pool logged an ERROR while trying to email a provider whose offer was
+    paused for repeated request failures. The provider's offer is paused all
+    the same, and the provider portal shows its paused status.
+
+    Each minute's run tries again until the pause is a day old, except after
+    `auction_overload.announce_no_recipients`, which finishes without retrying
+    because the provider has no eligible portal recipient to email.
+
+    Check which pause is still unsent and tell the provider by hand if the
+    email did not go out. Runbook: docs/runbook.md, "Pool (the token auction)",
+    "What to watch".
+conditions:
+  - displayName: "Pool failed to send an overload pause email"
+    conditionMatchedLog:
+      filter: '((resource.type = "cloud_run_job" AND resource.labels.job_name = "trusted-router-pool-round") OR (resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router-pool-rounds") OR (resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router")) AND textPayload =~ "^ERROR[: ](trusted_router\.token_auction\.tick_cli[: ]auction_tick\.announce_|trusted_router\.token_auction\.overload[: ]auction_overload\.announce_|trusted_router\.routes\.internal\.auction[: ]auction\.announce_)"'
+alertStrategy:
+  notificationRateLimit:
+    period: 1800s
+  autoClose: 1800s

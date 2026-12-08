@@ -17,7 +17,8 @@ from trusted_router.token_auction.service import (
     build_auction_service,
 )
 
-logger = logging.getLogger(__name__)
+# Name the logger literally so running this module with python -m does not log under __main__.
+logger = logging.getLogger("trusted_router.token_auction.schema_cli")
 
 
 class _UnusedCreditStore:
@@ -50,6 +51,13 @@ class _UnusedCreditStore:
 
     def put_pool_book_mark(self, book_id: str, mark: int) -> None:
         _ = (book_id, mark)
+        raise RuntimeError("schema_cli does not use a credit store")
+
+    def get_pool_rounds_paused(self) -> bool:
+        raise RuntimeError("schema_cli does not use a credit store")
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        _ = paused
         raise RuntimeError("schema_cli does not use a credit store")
 
 

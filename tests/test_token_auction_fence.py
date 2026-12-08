@@ -49,12 +49,18 @@ class _WrappedMarks:
         *,
         on_get: Callable[[str, Callable[[str], int | None]], Any] | None = None,
         on_put: Callable[[str, int, Callable[[str, int], None]], None] | None = None,
+        on_get_pause: Callable[[Callable[[], bool]], Any] | None = None,
+        on_put_pause: Callable[[bool, Callable[[bool], None]], None] | None = None,
     ) -> None:
         self._inner = inner
         self.on_get = on_get
         self.on_put = on_put
+        self.on_get_pause = on_get_pause
+        self.on_put_pause = on_put_pause
         self.get_calls = 0
         self.put_calls = 0
+        self.get_pause_calls = 0
+        self.put_pause_calls = 0
 
     def get_pool_book_mark(self, book_id: str) -> Any:
         self.get_calls += 1
@@ -68,6 +74,19 @@ class _WrappedMarks:
             self.on_put(book_id, mark, self._inner.put_pool_book_mark)
             return
         self._inner.put_pool_book_mark(book_id, mark)
+
+    def get_pool_rounds_paused(self) -> Any:
+        self.get_pause_calls += 1
+        if self.on_get_pause is not None:
+            return self.on_get_pause(self._inner.get_pool_rounds_paused)
+        return self._inner.get_pool_rounds_paused()
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        self.put_pause_calls += 1
+        if self.on_put_pause is not None:
+            self.on_put_pause(paused, self._inner.put_pool_rounds_paused)
+            return
+        self._inner.put_pool_rounds_paused(paused)
 
 
 class _HookedPool:
@@ -1600,3 +1619,270 @@ def test_check_store_call_counts_and_ledger_mark_passthrough(
         wrapped.put_calls = 0
         assert fence.check().outcome is FenceOutcome.STOPPED
         assert (wrapped.get_calls, wrapped.put_calls) == (1, 0)
+
+
+def test_store_pool_rounds_pause_malformed_rows_raise_across_backends() -> None:
+    """Missing row reads False; any row without a boolean paused value raises ValueError."""
+    import json
+
+    from tests.fakes.postgres import postgres_store_on, sqlite_postgres_conn
+    from tests.fakes.spanner import make_fake_store
+    from trusted_router.storage_pool_book_marks import (
+        POOL_ROUNDS_PAUSE_ID,
+        POOL_ROUNDS_PAUSE_KIND,
+    )
+
+    malformed_dict_bodies: list[dict[str, Any]] = [
+        {},
+        {"updated_at": "2026-12-08T00:00:00Z"},
+        {"paused": 0, "updated_at": "2026-12-08T00:00:00Z"},
+        {"paused": 1, "updated_at": "2026-12-08T00:00:00Z"},
+        {"paused": "true", "updated_at": "2026-12-08T00:00:00Z"},
+        {"paused": "false", "updated_at": "2026-12-08T00:00:00Z"},
+        {"paused": None, "updated_at": "2026-12-08T00:00:00Z"},
+    ]
+
+    # A pause outlives releases, so the key it is stored under must not change.
+    assert (POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID) == ("pool_rounds_pause", "pause")
+
+    # 1. InMemoryStore: missing row is False, stored shape has paused and updated_at, malformed raises.
+    mem = InMemoryStore()
+    assert mem.get_pool_rounds_paused() is False
+    mem.put_pool_rounds_paused(True)
+    stored = mem.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID]
+    assert stored["paused"] is True
+    assert isinstance(stored["updated_at"], str) and stored["updated_at"]
+    for body in [*malformed_dict_bodies, "not-a-dict", 123, None]:
+        mem.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID] = body
+        with pytest.raises(ValueError):
+            mem.get_pool_rounds_paused()
+    mem.reset()
+    assert mem.get_pool_rounds_paused() is False
+
+    # 2. SpannerStore (over fake): stored under kind='pool_rounds_pause', id='pause', malformed raises.
+    spanner_store, spanner_db = make_fake_store()
+    assert spanner_store.get_pool_rounds_paused() is False
+    spanner_store.put_pool_rounds_paused(True)
+    spanner_row = spanner_db.rows[(POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID)]
+    parsed_spanner = json.loads(spanner_row.body)
+    assert parsed_spanner["paused"] is True
+    assert isinstance(parsed_spanner["updated_at"], str) and parsed_spanner["updated_at"]
+    for body in malformed_dict_bodies:
+        spanner_row.body = json.dumps(body)
+        with pytest.raises(ValueError):
+            spanner_store.get_pool_rounds_paused()
+
+    # 3. PostgresStore (over SQLite fake): stored under kind='pool_rounds_pause', id='pause', malformed raises.
+    conn = sqlite_postgres_conn()
+    try:
+        pg_store = postgres_store_on(conn)
+        assert pg_store.get_pool_rounds_paused() is False
+        pg_store.put_pool_rounds_paused(True)
+        assert pg_store.get_pool_rounds_paused() is True
+        row = conn.execute(
+            "SELECT body FROM tr_entities WHERE kind = %s AND id = %s",
+            (POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID),
+        ).fetchone()
+        assert row is not None
+        parsed_pg = json.loads(row[0]) if isinstance(row[0], str) else row[0]
+        assert parsed_pg["paused"] is True
+        assert isinstance(parsed_pg["updated_at"], str) and parsed_pg["updated_at"]
+        for body in malformed_dict_bodies:
+            conn.execute(
+                "UPDATE tr_entities SET body = %s WHERE kind = %s AND id = %s",
+                (json.dumps(body), POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID),
+            )
+            with pytest.raises(ValueError):
+                pg_store.get_pool_rounds_paused()
+    finally:
+        conn._raw.close()
+
+
+def test_check_when_rounds_paused_warns_and_writes_nothing(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A paused switch returns PAUSED, logs WARNING, and touches neither the mark nor the book."""
+    store = InMemoryStore()
+    wrapped = _WrappedMarks(store)
+    with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
+        fence = BookFence(pool, wrapped, book_id=book.book_id)
+
+        # Paused before any mark exists in the credit store.
+        fence.set_paused(True)
+        wrapped.get_calls = 0
+        wrapped.put_calls = 0
+        wrapped.get_pause_calls = 0
+        wrapped.put_pause_calls = 0
+        caplog.clear()
+        caplog.set_level(logging.WARNING, logger="trusted_router.token_auction.fence")
+        first_paused = fence.check()
+        assert first_paused == FenceReport(outcome=FenceOutcome.PAUSED)
+        assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
+        assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
+        assert fence.state().mark == 0
+        assert fence.state().verified_at is None
+        records = _fence_log_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == "auction_fence.paused"
+
+        # Resume, open once, then pause again: mark is not read and book state does not move.
+        fence.set_paused(False)
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1)
+        verified_before = fence.state().verified_at
+        fence.set_paused(True)
+        wrapped.get_calls = 0
+        wrapped.put_calls = 0
+        wrapped.get_pause_calls = 0
+        wrapped.put_pause_calls = 0
+        caplog.clear()
+        paused_again = fence.check()
+        assert paused_again == FenceReport(outcome=FenceOutcome.PAUSED)
+        assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
+        assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
+        assert fence.state().mark == 1
+        assert fence.state().verified_at == verified_before
+        assert fence.ledger_mark() == 1
+        records = _fence_log_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.WARNING
+        assert records[0].getMessage() == "auction_fence.paused"
+
+
+def test_check_when_paused_never_touches_exchange_or_mark(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When paused, check() returns PAUSED even if pool, book_id, and mark reads raise."""
+
+    class _DeadPool:
+        def __getattr__(self, name: str) -> Any:
+            raise psycopg.OperationalError(f"exchange down on {name}")
+
+    def _dead_book_id() -> str:
+        raise psycopg.OperationalError("exchange down on book_id")
+
+    store = InMemoryStore()
+    store.put_pool_rounds_paused(True)
+    wrapped = _WrappedMarks(
+        store,
+        on_get=lambda _bid, _real: (_ for _ in ()).throw(RuntimeError("mark must not be read")),
+    )
+    fence = BookFence(_DeadPool(), wrapped, book_id=_dead_book_id)  # type: ignore[arg-type]
+
+    caplog.clear()
+    caplog.set_level(logging.WARNING, logger="trusted_router.token_auction.fence")
+    report = fence.check()
+    assert report == FenceReport(outcome=FenceOutcome.PAUSED)
+    assert (wrapped.get_calls, wrapped.get_pause_calls) == (0, 1)
+    assert (wrapped.put_calls, wrapped.put_pause_calls) == (0, 0)
+    records = _fence_log_records(caplog)
+    assert len(records) == 1
+    assert records[0].levelno == logging.WARNING
+    assert records[0].getMessage() == "auction_fence.paused"
+
+
+def test_check_pause_read_failure_or_invalid_value_is_unverified_in_read_pause(
+    pg_dsn: str,
+    admin_conn: psycopg.Connection[Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A failing or non-boolean pause read fails closed as UNVERIFIED at step=read_pause."""
+    store = InMemoryStore()
+    pause_behavior: dict[str, Any] = {"mode": "ok", "value": False}
+
+    def on_get_pause(real_get: Callable[[], bool]) -> Any:
+        if pause_behavior["mode"] == "raise":
+            raise pause_behavior["value"]
+        if pause_behavior["mode"] == "return":
+            return pause_behavior["value"]
+        return real_get()
+
+    wrapped = _WrappedMarks(store, on_get_pause=on_get_pause)
+    with _scratch_book(pg_dsn, admin_conn) as (pool, book, _schema):
+        fence = BookFence(pool, wrapped, book_id=book.book_id)
+        assert fence.check() == FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1)
+
+        caplog.clear()
+        caplog.set_level(logging.WARNING, logger="trusted_router.token_auction.fence")
+        pause_behavior["mode"] = "raise"
+        pause_behavior["value"] = RuntimeError("secret-pause-read-error")
+        err_report = fence.check()
+        assert err_report == FenceReport(
+            outcome=FenceOutcome.UNVERIFIED,
+            book_mark=None,
+            ledger_mark=None,
+            error_type="RuntimeError",
+        )
+        assert fence.state().mark == 1
+        records = _fence_log_records(caplog)
+        assert len(records) == 1
+        assert records[0].levelno == logging.ERROR
+        assert "auction_fence.unverified step=read_pause error_type=RuntimeError where=" in records[0].getMessage()
+        assert "secret-pause-read-error" not in records[0].getMessage()
+
+        pause_behavior["mode"] = "return"
+        for bad in (None, 0, 1, "false", "true"):
+            pause_behavior["value"] = bad
+            bad_report = fence.check()
+            assert bad_report == FenceReport(
+                outcome=FenceOutcome.UNVERIFIED,
+                book_mark=None,
+                ledger_mark=None,
+                error_type="ValueError",
+            )
+            assert fence.state().mark == 1
+
+
+def test_fence_paused_and_set_paused_wrap_store_errors_without_touching_book() -> None:
+    """paused() and set_paused() need no exchange database and wrap store failures in BookMarkUnavailable."""
+
+    class _ForbiddenPool:
+        def connection(self) -> Any:
+            raise AssertionError("paused and set_paused must not touch the exchange database")
+
+    def _forbidden_book_id() -> str:
+        raise AssertionError("paused and set_paused must not read book_id")
+
+    store = InMemoryStore()
+    fail_state: dict[str, BaseException | None] = {"get": None, "put": None}
+
+    def on_get_pause(real_get: Callable[[], bool]) -> bool:
+        if fail_state["get"] is not None:
+            raise fail_state["get"]
+        return real_get()
+
+    def on_put_pause(paused: bool, real_put: Callable[[bool], None]) -> None:
+        if fail_state["put"] is not None:
+            raise fail_state["put"]
+        real_put(paused)
+
+    wrapped = _WrappedMarks(store, on_get_pause=on_get_pause, on_put_pause=on_put_pause)
+    fence = BookFence(_ForbiddenPool(), wrapped, book_id=_forbidden_book_id)  # type: ignore[arg-type]
+
+    assert fence.paused() is False
+    fence.set_paused(True)
+    assert fence.paused() is True
+    fence.set_paused(False)
+    assert fence.paused() is False
+
+    for bad in (0, 1, "true", None):
+        with pytest.raises(ValueError):
+            fence.set_paused(bad)  # type: ignore[arg-type]
+
+    fail_state["get"] = _ErrorTypeException("StoreUnavailable", "secret-paused-get")
+    with pytest.raises(BookMarkUnavailable) as get_err:
+        fence.paused()
+    assert get_err.value.error_type == "StoreUnavailable"
+    assert get_err.value.__cause__ is None
+    assert get_err.value.__context__ is None
+    assert "secret-paused-get" not in str(get_err.value)
+
+    fail_state["put"] = ConnectionError("secret-paused-put")
+    with pytest.raises(BookMarkUnavailable) as put_err:
+        fence.set_paused(True)
+    assert put_err.value.error_type == "ConnectionError"
+    assert put_err.value.__cause__ is None
+    assert put_err.value.__context__ is None
+    assert "secret-paused-put" not in str(put_err.value)

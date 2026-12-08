@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Inspect, stop, or clear the token-auction exchange fence.
+"""Inspect, stop, clear, pause, or resume the token-auction exchange fence.
 
-Runs one operator sub-command (``status``, ``stop``, or
-``clear --ledger-mark N``) against the exchange database and credit store.
-Never runs a market tick, never records a heartbeat, and never sends email.
+Runs one operator sub-command (``status``, ``stop``, ``clear --ledger-mark N``,
+``pause``, or ``resume``) against the exchange database and credit store. Never
+runs a market tick, never records a heartbeat, and never sends email.
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ from trusted_router.token_auction.service import (
     build_auction_service,
 )
 
-logger = logging.getLogger(__name__)
+# Name the logger literally so running this module with python -m does not log under __main__.
+logger = logging.getLogger("trusted_router.token_auction.fence_cli")
 
 
 def _parse_ledger_mark(raw: str) -> int:
@@ -57,12 +58,14 @@ def status_payload(
     state: FenceState,
     ledger_mark: int | None,
     resting: tuple[RestingOrders, ...] | None,
+    rounds_paused: bool | None = None,
 ) -> dict[str, Any]:
     """Build the JSON object logged by ``auction_fence.status``."""
     return {
         "book_id": book_id,
         "book_mark": state.mark,
         "ledger_mark": ledger_mark,
+        "rounds_paused": rounds_paused,
         "verified_at": _rfc3339_utc(state.verified_at),
         "stopped_at": _rfc3339_utc(state.stopped_at),
         "stop_reason": state.stop_reason or None,
@@ -100,6 +103,14 @@ def _parser() -> argparse.ArgumentParser:
         type=_parse_ledger_mark,
         required=True,
         help="The stop_ledger_mark recorded on the stopped book.",
+    )
+    subparsers.add_parser(
+        "pause",
+        help="Pause Pool rounds in the credit store.",
+    )
+    subparsers.add_parser(
+        "resume",
+        help="Resume Pool rounds in the credit store.",
     )
     return parser
 
@@ -185,9 +196,9 @@ def main(
         active_service = service
 
     exit_code = 0
+    switch_written = False
     try:
         fence = active_service.fence
-        book = active_service.book
         mark_error_logged = False
 
         if args.command == "stop":
@@ -207,24 +218,60 @@ def main(
                 logger.error("auction_fence.mark_unavailable error_type=%s", exc.error_type)
                 mark_error_logged = True
                 exit_code = 1
+        elif args.command == "pause":
+            try:
+                fence.set_paused(True)
+            except BookMarkUnavailable as exc:
+                logger.error("auction_fence.mark_unavailable error_type=%s", exc.error_type)
+                mark_error_logged = True
+                exit_code = 1
+            else:
+                switch_written = True
+                logger.info("auction_fence.rounds_paused")
+        elif args.command == "resume":
+            try:
+                fence.set_paused(False)
+            except BookMarkUnavailable as exc:
+                logger.error("auction_fence.mark_unavailable error_type=%s", exc.error_type)
+                mark_error_logged = True
+                exit_code = 1
+            else:
+                switch_written = True
+                logger.info("auction_fence.rounds_resumed")
 
         state = fence.state()
+        book = active_service.book
         book_id = book.book_id()
         try:
             ledger_mark = fence.ledger_mark()
         except Exception as exc:
             ledger_mark = None
-            exit_code = 1
+            if not switch_written:
+                exit_code = 1
             if not mark_error_logged:
                 logger.error(
                     "auction_fence.mark_unavailable error_type=%s",
                     _error_type_name(exc),
                 )
+                mark_error_logged = True
+        try:
+            rounds_paused: bool | None = fence.paused()
+        except Exception as exc:
+            rounds_paused = None
+            if not switch_written:
+                exit_code = 1
+            if not mark_error_logged:
+                logger.error(
+                    "auction_fence.mark_unavailable error_type=%s",
+                    _error_type_name(exc),
+                )
+                mark_error_logged = True
         try:
             resting: tuple[RestingOrders, ...] | None = book.resting_orders()
         except Exception as exc:
             resting = None
-            exit_code = 1
+            if not switch_written:
+                exit_code = 1
             logger.error(
                 "auction_fence.resting_unavailable error_type=%s where=%s",
                 type(exc).__name__,
@@ -237,6 +284,7 @@ def main(
                 state=state,
                 ledger_mark=ledger_mark,
                 resting=resting,
+                rounds_paused=rounds_paused,
             ),
             sort_keys=True,
             separators=(",", ":"),
@@ -249,14 +297,16 @@ def main(
                 type(exc).__name__,
                 _innermost_frame_location(exc),
             )
-        exit_code = 1
+        if not switch_written:
+            exit_code = 1
     except Exception as exc:
         logger.error(
             "auction_fence.failed error_type=%s where=%s",
             type(exc).__name__,
             _innermost_frame_location(exc),
         )
-        exit_code = 1
+        if not switch_written:
+            exit_code = 1
     finally:
         try:
             active_service.close()

@@ -138,9 +138,12 @@ from trusted_router.storage_models import (
 from trusted_router.storage_oauth_apps import InMemoryOAuthApps
 from trusted_router.storage_oauth_codes import InMemoryOAuthCodes
 from trusted_router.storage_pool_book_marks import (
+    POOL_ROUNDS_PAUSE_ID,
     check_pool_book_id,
     parse_pool_book_mark,
+    parse_pool_rounds_pause,
     pool_book_mark_body,
+    pool_rounds_pause_body,
 )
 from trusted_router.storage_rate_limits import InMemoryRateLimits
 from trusted_router.storage_synthetic import InMemorySyntheticChecks
@@ -256,6 +259,7 @@ class InMemoryStore:
         self.receipt_keys: dict[str, ReceiptKey] = {}
         self.gateway_boots: dict[str, GatewayBoot] = {}
         self.pool_book_marks: dict[str, Any] = {}
+        self.pool_rounds_pause: dict[str, Any] = {}
         #: Federated settlement claims, keyed (source_plane, authorization_id).
         #: Insert-once: the recorded terms are the verdict for every replay.
         self.federated_settlement_claims: dict[tuple[str, str], dict[str, Any]] = {}
@@ -343,6 +347,7 @@ class InMemoryStore:
             self.receipt_keys.clear()
             self.gateway_boots.clear()
             self.pool_book_marks.clear()
+            self.pool_rounds_pause.clear()
             self.api_keys.reset()
             self.acquisition_store.reset()
             self.bedrock_group_buy_store.reset()
@@ -3962,6 +3967,18 @@ class InMemoryStore:
         body = pool_book_mark_body(mark)
         with self._lock:
             self.pool_book_marks[validated_id] = body
+
+    def get_pool_rounds_paused(self) -> bool:
+        with self._lock:
+            if POOL_ROUNDS_PAUSE_ID not in self.pool_rounds_pause:
+                return False
+            body = self.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID]
+        return parse_pool_rounds_pause(body)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        body = pool_rounds_pause_body(paused)
+        with self._lock:
+            self.pool_rounds_pause[POOL_ROUNDS_PAUSE_ID] = body
 
     # ── Wallet challenges + verification tokens ────────────────────────
     # These delegate to composed feature stores. See

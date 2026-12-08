@@ -218,9 +218,13 @@ from trusted_router.storage_operational_analytics_reads import (
 )
 from trusted_router.storage_pool_book_marks import (
     POOL_BOOK_MARK_KIND,
+    POOL_ROUNDS_PAUSE_ID,
+    POOL_ROUNDS_PAUSE_KIND,
     check_pool_book_id,
     parse_pool_book_mark,
+    parse_pool_rounds_pause,
     pool_book_mark_body,
+    pool_rounds_pause_body,
 )
 from trusted_router.storage_postgres_group_buy import PostgresBedrockGroupBuy
 from trusted_router.storage_postgres_operational_analytics_outbox import (
@@ -8604,6 +8608,20 @@ class PostgresStore(OperationalAnalyticsReads):
         body = pool_book_mark_body(mark)
         self._run_transaction(
             lambda conn: self._write_entity_tx(conn, POOL_BOOK_MARK_KIND, validated_id, body),
+        )
+
+    def get_pool_rounds_paused(self) -> bool:
+        row = self._read_entity(POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, dict)
+        if row is None:
+            return False
+        return parse_pool_rounds_pause(row)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        body = pool_rounds_pause_body(paused)
+        self._run_transaction(
+            lambda conn: self._write_entity_tx(
+                conn, POOL_ROUNDS_PAUSE_KIND, POOL_ROUNDS_PAUSE_ID, body
+            ),
         )
 
 
