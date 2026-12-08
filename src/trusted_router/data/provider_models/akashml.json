@@ -431,10 +431,49 @@
       "input_token_price_per_m": 1000000,
       "output_token_price_per_m": 3000000,
       "cached_input_token_price_per_m": 30000
+    },
+    {
+      "display_name": "Qwen4 35B A3B",
+      "title": "Qwen/Qwen4-35B-A3B",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen4-35b-a3b",
+      "upstream_id": "Qwen/Qwen4-35B-A3B",
+      "context_length": 1048576,
+      "max_output_tokens": 262144,
+      "supported_features": [
+        "structured_outputs",
+        "tools",
+        "reasoning"
+      ],
+      "supported_sampling_parameters": [
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop",
+        "frequency_penalty",
+        "presence_penalty",
+        "repetition_penalty",
+        "seed"
+      ],
+      "routable": true,
+      "input_token_price_per_m": 60000,
+      "output_token_price_per_m": 360000,
+      "cached_input_token_price_per_m": 3000
     }
   ],
   "source": "https://api.akashml.com/v1/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T00:08:04Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 11
+  "model_count": 12
 }

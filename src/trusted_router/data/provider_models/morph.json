@@ -16,8 +16,7 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 360000,
       "cached_input_token_price_per_m": 3000,
-      "routable": false,
-      "routable_reason": "provider-canary-failed"
+      "routable": true
     },
     {
       "display_name": "Amazon Ergo",
@@ -244,6 +243,6 @@
       "cached_input_token_price_per_m": 8000
     }
   ],
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T00:08:04Z",
   "model_count": 11
 }
