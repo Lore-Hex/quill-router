@@ -40,10 +40,15 @@ PROVIDER_NAME = "Northwind Cloud"
 USER_EMAIL = "ops@northwind.example"
 WORKSPACE_NAME = "Northwind Lab"
 
+LONG_ERROR_MODEL_ID = "nw/northwind-enterprise-confidential-reasoning-v4-preview-2026"
+LONG_ORDER_ID = "ord105" + "abcdefgh12345678" * 7 + "0123456789"
+assert len(LONG_ORDER_ID) == 128
+assert " " not in LONG_ORDER_ID and "-" not in LONG_ORDER_ID
+
 SYNTHETIC_MODELS: tuple[tuple[str, str, str], ...] = (
     ("professional", "nw/atlas-pro", "Atlas Pro"),
     ("efficient", "nw/breeze", "Breeze Lite"),
-    ("advanced", "nw/c1", "Comet"),
+    ("professional", LONG_ERROR_MODEL_ID, "Comet Enterprise Confidential"),
     ("efficient", "nw/drift", "Drift"),
     ("advanced", "nw/echo", "Echo"),
 )
@@ -131,13 +136,14 @@ def render() -> dict[str, Any]:
         reveal_provider=False,
     )
 
-    # 3. Off: stopped after errors (paused by exchange on overload errors)
+    # 3. Off: stopped after errors (paused by exchange on overload errors),
+    #    with a long grade and long model id to exercise narrow-width wrapping.
     offer_err = fake.book.place_offer(
         offer_id="off-err",
-        grade="advanced",
+        grade="professional",
         owner=workspace.id,
         provider=PROVIDER_SLUG,
-        model="nw/c1",
+        model=LONG_ERROR_MODEL_ID,
         limit_bps=9_000,
         max_concurrency=8,
         reveal_provider=False,
@@ -181,9 +187,9 @@ def render() -> dict[str, Any]:
         make_seller_fill(
             grant_id="grant-st-2",
             clear_id=502,
-            grade="efficient",
-            offer_id=offer_off.offer_id,
-            model="nw/breeze",
+            grade="professional",
+            offer_id=offer_err.offer_id,
+            model=LONG_ERROR_MODEL_ID,
             quantity=8,
             delivered_quantity=8,
             weighted_tokens=400_000,
@@ -271,9 +277,27 @@ def render() -> dict[str, Any]:
             created_at=now - timedelta(days=1),
             deadline=now - timedelta(hours=2),
         ),
+        make_order(
+            order_id=LONG_ORDER_ID,
+            owner=workspace.id,
+            batch_id=LONG_ORDER_ID,
+            grade="professional",
+            status=OrderStatus.REJECTED,
+            quantity=12,
+            open_quantity=0,
+            granted_quantity=0,
+            done_quantity=0,
+            limit_bps=8_500,
+            limit_price=30_000_000,
+            on_deadline=OnDeadline.CANCEL,
+            hold_microdollars=0,
+            charged_microdollars=0,
+            created_at=now - timedelta(days=1, hours=4),
+            deadline=now - timedelta(hours=1),
+        ),
     ]
 
-    # One named fill and one unnamed fill for ord-102.
+    # One named fill and one unnamed fill (with a long model id) for ord-102.
     fake.views.buyer_fills["ord-102"] = [
         make_buyer_fill(
             grant_id="g-buy-1",
@@ -290,7 +314,7 @@ def render() -> dict[str, Any]:
         make_buyer_fill(
             grant_id="g-buy-2",
             clear_id=602,
-            model="nw/c1",
+            model=LONG_ERROR_MODEL_ID,
             provider=None,
             quantity=400,
             delivered_quantity=400,
@@ -305,17 +329,20 @@ def render() -> dict[str, Any]:
     statement_path = f"/provider/{PROVIDER_SLUG}/pool"
     orders_path = "/console/pool"
     order_path = "/console/pool/orders/ord-102"
+    long_order_path = f"/console/pool/orders/{LONG_ORDER_ID}"
 
     offers_resp = client.get(offers_path)
     statement_resp = client.get(statement_path)
     orders_resp = client.get(orders_path)
     order_resp = client.get(order_path)
+    long_order_resp = client.get(long_order_path)
 
     for label, resp in (
         ("offers", offers_resp),
         ("statement", statement_resp),
         ("orders", orders_resp),
         ("order", order_resp),
+        ("long_order", long_order_resp),
     ):
         assert resp.status_code == 200, f"{label} returned {resp.status_code}"
 
@@ -329,17 +356,19 @@ def render() -> dict[str, Any]:
             "statement": statement_path,
             "orders": orders_path,
             "order": order_path,
+            "long_order": long_order_path,
         },
         "pages": {
             "offers": offers_resp.text,
             "statement": statement_resp.text,
             "orders": orders_resp.text,
             "order": order_resp.text,
+            "long_order": long_order_resp.text,
         },
         "offers": {
             "on": {"offer_id": offer_on.offer_id, "model": "nw/atlas-pro"},
             "off": {"offer_id": offer_off.offer_id, "model": "nw/breeze"},
-            "off_errors": {"offer_id": offer_err.offer_id, "model": "nw/c1"},
+            "off_errors": {"offer_id": offer_err.offer_id, "model": LONG_ERROR_MODEL_ID},
             "suspended": {"offer_id": offer_susp.offer_id, "model": "nw/drift"},
         },
         "create_choice": "advanced|nw/echo",
@@ -348,7 +377,11 @@ def render() -> dict[str, Any]:
             "batch_id": "batch-102",
             "named_model": "nw/atlas-pro",
             "named_provider": PROVIDER_SLUG,
-            "unnamed_model": "nw/c1",
+            "unnamed_model": LONG_ERROR_MODEL_ID,
+        },
+        "long_order": {
+            "order_id": LONG_ORDER_ID,
+            "batch_id": LONG_ORDER_ID,
         },
     }
 

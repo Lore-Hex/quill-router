@@ -30,12 +30,9 @@ const fixture = JSON.parse(
   }),
 );
 
-const pageBodiesByPath = {
-  [fixture.paths.offers]: fixture.pages.offers,
-  [fixture.paths.statement]: fixture.pages.statement,
-  [fixture.paths.orders]: fixture.pages.orders,
-  [fixture.paths.order]: fixture.pages.order,
-};
+const pageBodiesByPath = Object.fromEntries(
+  Object.entries(fixture.paths).map(([name, pagePath]) => [pagePath, fixture.pages[name]]),
+);
 
 function resolveStaticFile(pathname) {
   const relative = pathname.slice("/static/".length);
@@ -261,10 +258,17 @@ test("provider statement and buyer Pool pages show sidebar links, orders, and un
     "href",
     fixture.paths.orders,
   );
-  await expect(page.locator("main article.panel")).toHaveCount(4);
-  for (const label of ["Waiting for a round", "Partly filled", "Filled", "Deadline passed"]) {
+  await expect(page.locator("main article.panel")).toHaveCount(5);
+  for (const label of [
+    "Waiting for a round",
+    "Partly filled",
+    "Filled",
+    "Deadline passed",
+    "Refused: your credits did not cover the hold",
+  ]) {
     await expect(page.locator("main")).toContainText(label);
   }
+  await expect(page.locator("main")).toContainText(fixture.long_order.order_id);
 
   // Buyer order detail page: named fill and unnamed fill ("Not named") with models.
   await openPoolPage(page, fixture.paths.order, { width: 1280, height: 900 });
@@ -286,6 +290,12 @@ test("provider statement and buyer Pool pages show sidebar links, orders, and un
   await expect(namedRow).toBeVisible();
   await expect(namedRow.locator("td").nth(1)).toContainText(fixture.order.named_model);
   await expect(namedRow.locator("td").nth(2)).toHaveText(fixture.order.named_provider);
+
+  // Buyer rejected order detail page with a 128-character unbroken id.
+  await openPoolPage(page, fixture.paths.long_order, { width: 1280, height: 900 });
+  await expect(sidebar.getByRole("link", { name: "Pool", exact: true })).toBeVisible();
+  await expect(page.locator("main")).toContainText(fixture.long_order.order_id);
+  await expect(page.locator("main")).toContainText("Refused: your credits did not cover the hold");
 });
 
 for (const viewport of [

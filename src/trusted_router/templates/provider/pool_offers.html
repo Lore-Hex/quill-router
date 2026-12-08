@@ -6,7 +6,7 @@
 {% endif %}
 
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>{{ selected_provider }}</h2>
       <p>Pool is an auction that runs once a minute for work on a capability grade. You set the lowest price you accept and how many requests you run at once, and you are paid the round's price for what you deliver. Pool keeps a fee of {{ fee_percent }} of each fill, taken from the provider's side; the rest is added to the credit balance of the account the offer is paid to. Every Pool request runs in confidential compute, so only this provider's confidential routes can be offered. One price covers every token: an output token is paid four times an input token, and a cached input token one tenth of one.</p>
@@ -38,7 +38,7 @@
 </section>
 
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>Offers</h2>
       <p>Everyone with access to {{ selected_provider }} on this site can see and change these offers.</p>
@@ -52,7 +52,7 @@
     <div class="console-page-body">
       {% for offer in offers %}
       <article class="panel">
-        <div class="panel-head">
+        <div class="panel-head pool-wrap">
           <div>
             <h3>{{ offer.display_name }} <code class="mono">{{ offer.model }}</code></h3>
             <span class="pill">{{ offer.grade_label }} grade</span>
@@ -125,7 +125,7 @@
 
           <details class="key-limit-editor">
             <summary>Change price</summary>
-            <form class="form" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/limit">
+            <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/limit">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <label>
                 The price is
@@ -153,7 +153,7 @@
 
           <details class="key-limit-editor">
             <summary>Change capacity</summary>
-            <form class="form" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/capacity">
+            <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers/{{ offer.offer_id_url }}/capacity">
               <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
               <label>
                 Requests to run at once
@@ -172,7 +172,7 @@
 </section>
 
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>Offer a model</h2>
       <p>Pick a model, set the lowest price you accept and how many requests you run at once.</p>
@@ -196,7 +196,7 @@
     {% elif create_state == 'no_managed_account' %}
     <p class="warning-note">An offer pays an account you manage as owner or admin. You do not manage one.</p>
     {% else %}
-    <form class="form" method="post" action="/provider/{{ selected_provider_url }}/offers">
+    <form class="form pool-wrap" method="post" action="/provider/{{ selected_provider_url }}/offers">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <label>
         Model
@@ -226,7 +226,7 @@
           <span class="field-help">For example 0.36. An output token is paid four times this, a cached input token one tenth of it.</span>
         </label>
       </div>
-      <div class="row">
+      <div class="row pool-wrap">
         <label>
           Requests to run at once
           <input name="max_concurrency" type="text" inputmode="numeric" value="10" placeholder="e.g. 16">

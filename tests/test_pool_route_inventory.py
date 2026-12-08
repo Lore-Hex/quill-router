@@ -21,15 +21,15 @@ EXPECTED_CONSOLE_POOL_ROUTE_METHODS: frozenset[tuple[str, str]] = frozenset(
     {
         ("/provider/{provider}/offers", "GET"),
         ("/provider/{provider}/offers", "POST"),
-        ("/provider/{provider}/offers/{offer_id}/turn-on", "POST"),
-        ("/provider/{provider}/offers/{offer_id}/pause", "POST"),
-        ("/provider/{provider}/offers/{offer_id}/withdraw", "POST"),
-        ("/provider/{provider}/offers/{offer_id}/limit", "POST"),
-        ("/provider/{provider}/offers/{offer_id}/capacity", "POST"),
+        ("/provider/{provider}/offers/{offer_id:path}/turn-on", "POST"),
+        ("/provider/{provider}/offers/{offer_id:path}/pause", "POST"),
+        ("/provider/{provider}/offers/{offer_id:path}/withdraw", "POST"),
+        ("/provider/{provider}/offers/{offer_id:path}/limit", "POST"),
+        ("/provider/{provider}/offers/{offer_id:path}/capacity", "POST"),
         ("/provider/{provider}/pool", "GET"),
         ("/provider/{provider}/pool.csv", "GET"),
         ("/console/pool", "GET"),
-        ("/console/pool/orders/{order_id}", "GET"),
+        ("/console/pool/orders/{order_id:path}", "GET"),
     }
 )
 

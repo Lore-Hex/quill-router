@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 from datetime import UTC, date, datetime
+from pathlib import Path
 
 import pytest
 from bs4 import BeautifulSoup
@@ -20,6 +21,7 @@ from trusted_router.storage_models import AuthSession, User, Workspace
 from trusted_router.token_auction import offerable
 from trusted_router.token_auction.lifecycle import OFFER_PAUSED_FOR_ERRORS
 from trusted_router.token_auction.offerable import OfferablePair
+from trusted_router.token_auction.views import ViewUnavailable
 
 
 def _make_client(*, auction_enabled: bool = True, **overrides: object) -> TestClient:
@@ -1015,3 +1017,136 @@ def test_statement_formats_counts_with_thousands_separators_and_keeps_csv_plain(
     assert rows[0]["requests_granted"] == "2500"
     assert rows[0]["requests_delivered"] == "1250"
     assert rows[0]["weighted_tokens"] == "1250000"
+
+
+def _doc_assets(html: str) -> tuple[
+    list[tuple[tuple[str, str], ...]],
+    list[tuple[tuple[str, str], ...]],
+    list[str],
+    list[str],
+    set[tuple[str, str, str]],
+]:
+    soup = BeautifulSoup(html, "html.parser")
+    stylesheets = [
+        tuple(sorted((k.lower(), str(v)) for k, v in link.attrs.items()))
+        for link in soup.find_all("link")
+        if "stylesheet" in [str(r).lower() for r in (link.get("rel") or [])]
+    ]
+    scripts_meta = [
+        tuple(sorted((k.lower(), str(v)) for k, v in script.attrs.items() if k.lower() != "nonce"))
+        for script in soup.find_all("script")
+    ]
+    script_bodies = [script.string or "" for script in soup.find_all("script")]
+    styles = [str(style) for style in soup.find_all("style")]
+    on_attrs = {
+        (el.name, attr.lower(), str(val))
+        for el in soup.find_all(True)
+        for attr, val in el.attrs.items()
+        if attr.lower().startswith("on")
+    }
+    return stylesheets, scripts_meta, script_bodies, styles, on_attrs
+
+
+def test_b4_provider_pool_pages_match_overview_document_scripts_styles_and_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    monkeypatch.setattr(provider_portal_routes, "_client", lambda _s: _FakeOverviewAnalytics())
+    client = _make_client(auction_enabled=True)
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+
+    fake.book.place_offer(
+        offer_id="off-b4",
+        grade="advanced",
+        owner=ws.id,
+        provider="chutes",
+        model="moonshotai/kimi-k3",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    fake.views.fills[(ws.id, "chutes")] = [make_seller_fill(grant_id="grant-b4")]
+
+    sibling_resp = client.get("/provider/chutes")
+    assert sibling_resp.status_code == 200
+    sib_sheets, sib_scripts, sib_bodies, sib_styles, sib_on = _doc_assets(sibling_resp.text)
+    assert sib_sheets
+    assert sib_scripts
+
+    for path in ("/provider/chutes/offers", "/provider/chutes/pool"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        sheets, scripts, bodies, styles, on_attrs = _doc_assets(resp.text)
+        assert sheets == sib_sheets, path
+        assert scripts == sib_scripts, path
+        for body, sib_body in zip(bodies, sib_bodies, strict=True):
+            if body.strip():
+                assert body == sib_body, path
+        assert styles == sib_styles == [], path
+        assert on_attrs <= sib_on, (path, on_attrs - sib_on)
+        assert on_attrs == set(), path
+
+    # Unavailable 503 HTML variants also match the overview document's assets and hygiene.
+    fake.doorway_error = ViewUnavailable("down")
+    for path in ("/provider/chutes/offers", "/provider/chutes/pool"):
+        resp = client.get(path)
+        assert resp.status_code == 503
+        sheets, scripts, bodies, styles, on_attrs = _doc_assets(resp.text)
+        assert sheets == sib_sheets, path
+        assert scripts == sib_scripts, path
+        for body, sib_body in zip(bodies, sib_bodies, strict=True):
+            if body.strip():
+                assert body == sib_body, path
+        assert styles == sib_styles == [], path
+        assert on_attrs <= sib_on, (path, on_attrs - sib_on)
+
+
+def test_a3_provider_pages_apply_wrapping_classes_and_console_css_rule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    console_css = (
+        Path(__file__).resolve().parents[1] / "src" / "trusted_router" / "static" / "console.css"
+    ).read_text(encoding="utf-8")
+    assert ".pool-wrap" in console_css
+    assert "overflow-wrap: anywhere" in console_css
+    assert "flex-wrap: wrap" in console_css
+    assert ".leaderboard-table td.pool-wrap" in console_css
+
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client(auction_enabled=True)
+    user, _session, ws = _login(client)
+    STORE.grant_provider_access(user.id, "chutes", role="admin")
+
+    fake.book.place_offer(
+        offer_id="off-wrap",
+        grade="professional",
+        owner=ws.id,
+        provider="chutes",
+        model="z-ai/glm-5.2",
+        limit_bps=8_500,
+        max_concurrency=10,
+    )
+    fake.views.fills[(ws.id, "chutes")] = [
+        make_seller_fill(grant_id="grant-wrap", model="z-ai/glm-5.2")
+    ]
+
+    r_offers = client.get("/provider/chutes/offers")
+    assert r_offers.status_code == 200
+    soup_offers = _assert_no_inline_script_style_or_handlers(r_offers.text)
+    offer_head = soup_offers.select_one("main article.panel > .panel-head")
+    assert offer_head is not None
+    assert "pool-wrap" in (offer_head.get("class") or [])
+    create_form = soup_offers.find("form", attrs={"action": "/provider/chutes/offers"})
+    assert create_form is not None
+    assert "pool-wrap" in (create_form.get("class") or [])
+
+    r_stmt = client.get(f"/provider/chutes/pool?account={ws.id}")
+    assert r_stmt.status_code == 200
+    soup_stmt = _assert_no_inline_script_style_or_handlers(r_stmt.text)
+    model_code = soup_stmt.select_one("main table tbody td code.mono")
+    assert model_code is not None
+    model_td = model_code.find_parent("td")
+    assert model_td is not None
+    assert "pool-wrap" in (model_td.get("class") or [])

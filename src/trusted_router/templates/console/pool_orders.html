@@ -2,7 +2,7 @@
 
 {% block body %}
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>Orders</h2>
       <p>Newest orders first (20 per page) for {{ workspace.name }}.</p>
@@ -19,7 +19,7 @@
     <div class="console-page-body">
       {% for order in orders %}
       <article class="panel">
-        <div class="panel-head">
+        <div class="panel-head pool-wrap">
           <div>
             <h3>Batch <code class="mono">{{ order.batch_id }}</code></h3>
             <div class="statusline">

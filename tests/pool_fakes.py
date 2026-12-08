@@ -252,6 +252,7 @@ class FakeBook:
     def suspend_offer(self, offer_id: str) -> Offer:
         self.calls.append(("suspend_offer", offer_id))
         self.mutating_calls.append(("suspend_offer", offer_id))
+        self._maybe_raise("suspend_offer")
         offer = self._require_offer(offer_id)
         if offer.status is OfferStatus.WITHDRAWN:
             raise RuleError(f"withdrawn offer {offer_id!r} cannot be suspended")
@@ -534,6 +535,7 @@ class FakeExchange:
             }
         )
         self.index_error: Exception | None = None
+        self.doorway_error: Exception | None = None
 
     def index_level(self, grade: str) -> int | None:
         if self.index_error is not None:
@@ -541,6 +543,8 @@ class FakeExchange:
         return self.index_levels.get(grade)
 
     def as_exchange(self) -> PoolExchange:
+        if self.doorway_error is not None:
+            raise self.doorway_error
         return PoolExchange(
             book=self.book,
             views=self.views,

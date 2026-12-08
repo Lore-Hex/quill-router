@@ -496,3 +496,69 @@ def test_pool_docs_service_surface_isolation() -> None:
     public_client = _client(service_surface="public", auction_docs_enabled=True)
     assert public_client.get("/docs/pool").status_code == 200
     assert public_client.get("/docs/pool/").status_code == 200
+
+
+def test_b4_pool_docs_matches_batch_docs_document_scripts_styles_and_handlers(
+    pool_client: TestClient,
+) -> None:
+    pool_resp = pool_client.get("/docs/pool")
+    batch_resp = pool_client.get("/docs/batch")
+    assert pool_resp.status_code == 200
+    assert batch_resp.status_code == 200
+
+    pool_soup = BeautifulSoup(pool_resp.text, "html.parser")
+    batch_soup = BeautifulSoup(batch_resp.text, "html.parser")
+
+    def _stylesheets(soup: BeautifulSoup) -> list[tuple[tuple[str, str], ...]]:
+        return [
+            tuple(sorted((k.lower(), str(v)) for k, v in link.attrs.items()))
+            for link in soup.find_all("link")
+            if "stylesheet" in [str(r).lower() for r in (link.get("rel") or [])]
+        ]
+
+    def _scripts(soup: BeautifulSoup) -> list[tuple[tuple[tuple[str, str], ...], str]]:
+        return [
+            (
+                tuple(
+                    sorted(
+                        (k.lower(), str(v))
+                        for k, v in script.attrs.items()
+                        if k.lower() != "nonce"
+                    )
+                ),
+                script.string or "",
+            )
+            for script in soup.find_all("script")
+        ]
+
+    def _on_attrs(soup: BeautifulSoup) -> set[tuple[str, str, str]]:
+        return {
+            (el.name, attr.lower(), str(val))
+            for el in soup.find_all(True)
+            for attr, val in el.attrs.items()
+            if attr.lower().startswith("on")
+        }
+
+    pool_sheets = _stylesheets(pool_soup)
+    batch_sheets = _stylesheets(batch_soup)
+    assert pool_sheets
+    assert pool_sheets == batch_sheets
+
+    pool_scripts = _scripts(pool_soup)
+    batch_scripts = _scripts(batch_soup)
+    assert pool_scripts
+    assert [meta for meta, _ in pool_scripts] == [meta for meta, _ in batch_scripts]
+    for (meta, body), (_sib_meta, sib_body) in zip(pool_scripts, batch_scripts, strict=True):
+        meta_dict = dict(meta)
+        if meta_dict.get("type") == "application/ld+json":
+            # Structured JSON-LD metadata (not executable JS) varies per page URL/title.
+            parsed = json.loads(body)
+            assert parsed.get("@context") == "https://schema.org"
+        elif body.strip():
+            assert body == sib_body
+
+    assert pool_soup.find_all("style") == batch_soup.find_all("style") == []
+    pool_on = _on_attrs(pool_soup)
+    batch_on = _on_attrs(batch_soup)
+    assert pool_on <= batch_on
+    assert pool_on == set()

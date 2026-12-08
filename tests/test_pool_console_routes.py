@@ -23,7 +23,7 @@ from trusted_router.storage_models import AuthSession, User, Workspace
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
 from trusted_router.token_auction.service import AuctionUnavailable
-from trusted_router.token_auction.views import ViewTimeout
+from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
 
 def _make_client(
@@ -881,19 +881,53 @@ def test_cursor_pagination_round_trip_and_malformed_cursors(
         assert resp.status_code == 400, bad_query
 
 
-# --- B6: Exchange unavailability -> 503 + Retry-After: 30 --------------------
+# --- B6 / A2: Exchange unavailability -> 503 HTML page + Retry-After: 30 -----
+
+
+def _assert_buyer_unavailable_page(
+    resp: object,
+    *,
+    expected_heading: str,
+    secret_exc_text: str,
+) -> None:
+    from httpx import Response as HttpxResponse
+
+    assert isinstance(resp, HttpxResponse)
+    assert resp.status_code == 503
+    assert resp.headers.get("retry-after") == "30"
+    assert resp.headers.get("content-type", "").startswith("text/html")
+    assert resp.headers.get("cache-control") == "private, no-store"
+    assert secret_exc_text not in resp.text
+
+    soup = BeautifulSoup(resp.text, "html.parser")
+    aside_hrefs = {str(a.get("href")) for a in soup.select("aside a")}
+    assert "/console/pool" in aside_hrefs
+
+    main = soup.find("main")
+    assert main is not None
+    h1 = main.find("h1")
+    assert h1 is not None
+    assert h1.get_text(" ", strip=True) == expected_heading
+    notices = main.select(".notice")
+    assert len(notices) == 1
+    assert notices[0].get_text(" ", strip=True) == "Pool is not available right now. Try again in a minute."
+    assert main.find("table") is None
+    assert main.find("form") is None
 
 
 @pytest.mark.parametrize(
     "exc",
     [
-        AuctionUnavailable("disabled"),
-        ViewTimeout("timed out"),
-        psycopg.OperationalError("connection refused"),
-        psycopg_pool.PoolTimeout("pool exhausted"),
-        psycopg.errors.UndefinedTable('relation "auction_orders" does not exist'),
-        psycopg.errors.UndefinedColumn('column "api_key_hash" does not exist'),
-        psycopg.errors.InsufficientPrivilege("permission denied for table auction_orders"),
+        AuctionUnavailable("secret-buyer-auction-disabled"),
+        ViewTimeout("secret-buyer-view-timeout"),
+        ViewUnavailable("secret-buyer-view-unavailable"),
+        psycopg.OperationalError("secret-buyer-pg-conn-refused"),
+        psycopg.InterfaceError("secret-buyer-pg-interface-closed"),
+        psycopg_pool.PoolTimeout("secret-buyer-pool-exhausted"),
+        psycopg_pool.PoolClosed("secret-buyer-pool-closed"),
+        psycopg.errors.UndefinedTable('secret relation "auction_orders" missing'),
+        psycopg.errors.UndefinedColumn('secret column "api_key_hash" missing'),
+        psycopg.errors.InsufficientPrivilege("secret permission denied auction_orders"),
     ],
 )
 def test_exchange_unavailability_returns_503_with_retry_after_on_both_pages(
@@ -903,6 +937,7 @@ def test_exchange_unavailability_returns_503_with_retry_after_on_both_pages(
 ) -> None:
     assert isinstance(pool_portal.UNAVAILABLE_ERRORS, tuple)
     assert type(exc) in pool_portal.UNAVAILABLE_ERRORS
+    secret_text = str(exc)
 
     fake = FakeExchange()
     _install_fake_exchange(monkeypatch, fake)
@@ -914,30 +949,268 @@ def test_exchange_unavailability_returns_503_with_retry_after_on_both_pages(
         # 1. list_orders fails.
         fake.views.errors["list_orders"] = exc
         r_list = client.get("/console/pool")
-        assert r_list.status_code == 503
-        assert r_list.headers.get("retry-after") == "30"
-        assert r_list.json()["error"]["message"] == "Pool is temporarily unavailable"
+        _assert_buyer_unavailable_page(
+            r_list,
+            expected_heading="Pool orders",
+            secret_exc_text=secret_text,
+        )
 
         # 2. get_order_for fails.
         fake.views.errors["get_order_for"] = exc
         r_get = client.get("/console/pool/orders/ord-503")
-        assert r_get.status_code == 503
-        assert r_get.headers.get("retry-after") == "30"
-        assert r_get.json()["error"]["message"] == "Pool is temporarily unavailable"
+        _assert_buyer_unavailable_page(
+            r_get,
+            expected_heading="Pool order",
+            secret_exc_text=secret_text,
+        )
 
         # 3. get_order_for succeeds, order_fills fails.
         fake.views.errors.pop("get_order_for")
         fake.views.errors["order_fills"] = exc
         r_fills = client.get("/console/pool/orders/ord-503")
-        assert r_fills.status_code == 503
-        assert r_fills.headers.get("retry-after") == "30"
-        assert r_fills.json()["error"]["message"] == "Pool is temporarily unavailable"
+        _assert_buyer_unavailable_page(
+            r_fills,
+            expected_heading="Pool order",
+            secret_exc_text=secret_text,
+        )
 
     records = [r for r in caplog.records if r.getMessage() == "pool_portal.exchange_unavailable"]
     assert len(records) == 3
     for rec in records:
         assert ws.id not in rec.getMessage()
         assert "ord-503" not in rec.getMessage()
+
+
+def test_a2_doorway_failure_renders_unavailable_page_for_both_buyer_pages(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    exc = ViewUnavailable("secret-buyer-doorway-unavailable")
+    fake = FakeExchange()
+    fake.doorway_error = exc
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _login(client, "doorway-buyer@example.com")
+
+    with caplog.at_level(logging.ERROR):
+        r_list = client.get("/console/pool")
+        r_detail = client.get("/console/pool/orders/ord-any")
+
+    _assert_buyer_unavailable_page(
+        r_list,
+        expected_heading="Pool orders",
+        secret_exc_text=str(exc),
+    )
+    _assert_buyer_unavailable_page(
+        r_detail,
+        expected_heading="Pool order",
+        secret_exc_text=str(exc),
+    )
+    records = [r for r in caplog.records if r.getMessage() == "pool_portal.exchange_unavailable"]
+    assert len(records) == 2
+
+
+def test_a3_opaque_128_byte_order_id_with_special_chars_and_cross_workspace_404(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "opaque-buyer@example.com")
+
+    prefix = "ord/a b?c#d%e/é/"
+    opaque_id = prefix + "x" * (128 - len(prefix.encode("utf-8")))
+    assert len(opaque_id.encode("utf-8")) == 128
+
+    fake.views.orders = [
+        make_order(
+            order_id=opaque_id,
+            batch_id=opaque_id,
+            owner=ws.id,
+            status=OrderStatus.FILLED,
+            quantity=2,
+            open_quantity=0,
+            granted_quantity=0,
+            done_quantity=2,
+        )
+    ]
+    fake.views.buyer_fills[opaque_id] = [
+        make_buyer_fill(
+            grant_id="g-opaque-1",
+            model="moonshotai/kimi-k3",
+            provider="chutes",
+            quantity=2,
+            delivered_quantity=2,
+        )
+    ]
+
+    r_list = client.get("/console/pool")
+    assert r_list.status_code == 200
+    soup_list = _assert_clean_main(r_list.text)
+    link = soup_list.find("a", string="Show fills")
+    assert link is not None
+    href = str(link["href"])
+
+    # Fetch the exact href emitted in the list page's HTML.
+    r_detail = client.get(href)
+    assert r_detail.status_code == 200
+    soup_detail = _assert_clean_main(r_detail.text)
+    assert opaque_id in soup_detail.find("main").get_text()  # type: ignore[union-attr]
+    assert fake.views.get_order_for_calls[-1] == (ws.id, opaque_id)
+    assert fake.views.order_fills_calls[-1] == (ws.id, opaque_id)
+
+    # Another workspace's member gets the same 404 on that exact href.
+    other_client = _make_client()
+    _login(other_client, "other-opaque-buyer@example.com")
+    r_other = other_client.get(href)
+    r_missing = other_client.get("/console/pool/orders/does-not-exist")
+    assert r_other.status_code == 404
+    assert r_missing.status_code == 404
+    assert r_other.text == r_missing.text
+
+
+def test_b1_orders_cursor_refuses_nul_and_control_characters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _login(client, "b1-cursor-buyer@example.com")
+
+    r_baseline = client.get("/console/pool?before_at=not-a-date&before_id=ord-001")
+    assert r_baseline.status_code == 400
+
+    for encoded_ts in (
+        "2026-12-06T00:00:00Z%00",
+        "2026-12-06T00:00:00Z%00garbage",
+        "2026-12-06T00:00:00Z%0A",
+        "2026-12-06T00:00:00Z%0D",
+        "2026-12-06T00:00:00Z%09",
+        "2026-12-06T00:00:00%1FZ",
+        "2026-12-06T00:00:00Z%7F",
+    ):
+        resp = client.get(f"/console/pool?before_at={encoded_ts}&before_id=ord-001")
+        assert resp.status_code == 400, encoded_ts
+        assert resp.json()["error"]["message"] == r_baseline.json()["error"]["message"]
+
+
+def _doc_assets(html: str) -> tuple[
+    list[tuple[tuple[str, str], ...]],
+    list[tuple[tuple[str, str], ...]],
+    list[str],
+    list[str],
+    set[tuple[str, str, str]],
+]:
+    soup = BeautifulSoup(html, "html.parser")
+    stylesheets = [
+        tuple(sorted((k.lower(), str(v)) for k, v in link.attrs.items()))
+        for link in soup.find_all("link")
+        if "stylesheet" in [str(r).lower() for r in (link.get("rel") or [])]
+    ]
+    scripts_meta = [
+        tuple(sorted((k.lower(), str(v)) for k, v in script.attrs.items() if k.lower() != "nonce"))
+        for script in soup.find_all("script")
+    ]
+    script_bodies = [script.string or "" for script in soup.find_all("script")]
+    styles = [str(style) for style in soup.find_all("style")]
+    on_attrs = {
+        (el.name, attr.lower(), str(val))
+        for el in soup.find_all(True)
+        for attr, val in el.attrs.items()
+        if attr.lower().startswith("on")
+    }
+    return stylesheets, scripts_meta, script_bodies, styles, on_attrs
+
+
+def test_b4_buyer_pool_pages_match_console_sibling_document_scripts_styles_and_handlers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    user, _sess, ws = _login(client, "b4-console-buyer@example.com")
+    # Also create a second workspace so the shared sidebar's workspace selector is exercised.
+    STORE.create_workspace(user.id, "Second Workspace", trial_credit_microdollars=0)
+
+    fake.views.orders = [make_order(order_id="ord-b4", batch_id="batch-b4", owner=ws.id)]
+    fake.views.buyer_fills["ord-b4"] = [make_buyer_fill(grant_id="g-b4")]
+
+    sibling_resp = client.get("/console/routing")
+    assert sibling_resp.status_code == 200
+    sib_sheets, sib_scripts, sib_bodies, sib_styles, sib_on = _doc_assets(sibling_resp.text)
+    assert sib_sheets
+    assert sib_scripts
+
+    for path in ("/console/pool", "/console/pool/orders/ord-b4"):
+        resp = client.get(path)
+        assert resp.status_code == 200
+        sheets, scripts, bodies, styles, on_attrs = _doc_assets(resp.text)
+        assert sheets == sib_sheets, path
+        assert scripts == sib_scripts, path
+        for body, sib_body in zip(bodies, sib_bodies, strict=True):
+            if body.strip():
+                assert body == sib_body, path
+        assert styles == sib_styles == [], path
+        assert on_attrs <= sib_on, (path, on_attrs - sib_on)
+
+    # Unavailable 503 HTML variants also match the console sibling's document assets.
+    fake.doorway_error = ViewUnavailable("down")
+    for path in ("/console/pool", "/console/pool/orders/ord-b4"):
+        resp = client.get(path)
+        assert resp.status_code == 503
+        sheets, scripts, bodies, styles, on_attrs = _doc_assets(resp.text)
+        assert sheets == sib_sheets, path
+        assert scripts == sib_scripts, path
+        for body, sib_body in zip(bodies, sib_bodies, strict=True):
+            if body.strip():
+                assert body == sib_body, path
+        assert styles == sib_styles == [], path
+        assert on_attrs <= sib_on, (path, on_attrs - sib_on)
+
+
+def test_a3_buyer_pages_apply_wrapping_classes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake = FakeExchange()
+    _install_fake_exchange(monkeypatch, fake)
+    client = _make_client()
+    _user, _sess, ws = _login(client, "wrap-buyer@example.com")
+
+    long_id = "ord" + "a" * 125
+    fake.views.orders = [
+        make_order(
+            order_id=long_id,
+            batch_id=long_id,
+            owner=ws.id,
+            status=OrderStatus.REJECTED,
+        )
+    ]
+    fake.views.buyer_fills[long_id] = [
+        make_buyer_fill(
+            grant_id="g-wrap-1",
+            model="vendor/very-long-unbroken-model-identifier-v1",
+            provider="chutes",
+        )
+    ]
+
+    r_list = client.get("/console/pool")
+    assert r_list.status_code == 200
+    soup_list = _assert_clean_main(r_list.text)
+    list_head = soup_list.select_one("main article.panel > .panel-head")
+    assert list_head is not None
+    assert "pool-wrap" in (list_head.get("class") or [])
+
+    r_detail = client.get(f"/console/pool/orders/{long_id}")
+    assert r_detail.status_code == 200
+    soup_detail = _assert_clean_main(r_detail.text)
+    detail_head = soup_detail.select_one("main article.panel > .panel-head")
+    assert detail_head is not None
+    assert "pool-wrap" in (detail_head.get("class") or [])
+    model_code = soup_detail.select_one("main table tbody td code.mono")
+    assert model_code is not None
+    model_td = model_code.find_parent("td")
+    assert model_td is not None
+    assert "pool-wrap" in (model_td.get("class") or [])
 
 
 # --- B8 / B10: XSS escaping and no inline script or on... attributes ---------

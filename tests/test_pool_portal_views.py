@@ -760,7 +760,7 @@ def test_provider_daily_ignores_unsettled_grants_on_same_day(
     )
     env.book.resume_offer("s1-a")
 
-    for oid in ("ord-settled", "ord-claimed", "ord-offered"):
+    for oid in ("ord-settled", "ord-claimed", "ord-offered", "ord-lapsed"):
         _place_funded_order(
             env.book,
             order_id=oid,
@@ -770,12 +770,13 @@ def test_provider_daily_ignores_unsettled_grants_on_same_day(
             quantity=5,
         )
     res = env.book.run_round("pro")
-    assert len(res.grants) == 3
+    assert len(res.grants) == 4
     by_order = {g.order_id: g for g in res.grants}
 
     g_settled = by_order["ord-settled"]
     g_claimed = by_order["ord-claimed"]
     g_offered = by_order["ord-offered"]
+    g_lapsed = by_order["ord-lapsed"]
 
     claimed_settled = env.book.claim_grants("gw-1", order_id="ord-settled", limit=1)
     assert len(claimed_settled) == 1
@@ -790,17 +791,22 @@ def test_provider_daily_ignores_unsettled_grants_on_same_day(
     claimed_open = env.book.claim_grants("gw-1", order_id="ord-claimed", limit=1)
     assert len(claimed_open) == 1
 
+    # Cancel ord-lapsed and age only its offered grant so lapse_grants lapses it alone.
+    env.book.cancel_order("ord-lapsed")
+    env.set_grant_timestamps(
+        g_lapsed.grant_id,
+        created_at=env.db_now() - timedelta(hours=2),
+    )
+    lapsed = env.book.lapse_grants(offered_max_age_seconds=60, grade="pro")
+    assert [g.grant_id for g in lapsed.grants] == [g_lapsed.grant_id]
+
     today = env.db_now().astimezone(UTC).date()
     same_day = datetime(today.year, today.month, today.day, tzinfo=UTC)
-    for grant in (g_settled, g_claimed, g_offered):
+    for grant in (g_settled, g_claimed, g_offered, g_lapsed):
         env.set_grant_timestamps(grant.grant_id, created_at=same_day, updated_at=same_day)
 
     all_fills = env.views.provider_fills("seller-1", "prov-a", limit=50)
-    assert {f.status for f in all_fills} == {
-        GrantStatus.SETTLED,
-        GrantStatus.CLAIMED,
-        GrantStatus.OFFERED,
-    }
+    assert {f.status for f in all_fills} == set(GrantStatus)
 
     daily = env.views.provider_daily("seller-1", "prov-a", days=7)
     expected_wt = weighted_tokens(input_tokens=12_000, output_tokens=3_000)

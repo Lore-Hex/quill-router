@@ -17,8 +17,9 @@ from fastapi.responses import HTMLResponse
 from trusted_router import pool_portal
 from trusted_router.auth import SettingsDep
 from trusted_router.catalog_registry import MODELS
+from trusted_router.config import Settings
 from trusted_router.money import format_money_precise
-from trusted_router.routes.console._shared import ConsoleDep, render
+from trusted_router.routes.console._shared import ConsoleContext, ConsoleDep, render
 from trusted_router.token_auction.book import NotFoundError, Order, RuleError
 from trusted_router.token_auction.lifecycle import GrantStatus, OnDeadline, OrderStatus
 from trusted_router.token_auction.views import BuyerFill
@@ -31,6 +32,7 @@ _HEADERS = {
     "Referrer-Policy": "same-origin",
     "X-Robots-Tag": "noindex, nofollow",
 }
+_UNAVAILABLE_HEADERS = {**_HEADERS, "Retry-After": "30"}
 
 _ORDER_STATUS_LABELS: dict[OrderStatus, str] = {
     OrderStatus.PENDING_NEW: "Being placed",
@@ -214,6 +216,24 @@ def _fill_view(fill: BuyerFill) -> _FillView:
     )
 
 
+def _render_unavailable(
+    *,
+    settings: Settings,
+    ctx: ConsoleContext,
+    page_title: str,
+    page_subtitle: str,
+) -> HTMLResponse:
+    html = render(
+        "console/_pool_unavailable.html",
+        settings=settings,
+        ctx=ctx,
+        active="pool",
+        page_title=page_title,
+        page_subtitle=page_subtitle,
+    )
+    return HTMLResponse(html, status_code=503, headers=_UNAVAILABLE_HEADERS)
+
+
 def register(app: FastAPI) -> None:
     """Register the buyer Pool order list and detail console routes."""
 
@@ -243,7 +263,17 @@ def register(app: FastAPI) -> None:
                 before=cursor,
             )
 
-        orders = pool_portal.call_exchange(_load_orders)
+        try:
+            orders = pool_portal.call_exchange(_load_orders)
+        except pool_portal.PoolUnavailableError:
+            return _render_unavailable(
+                settings=settings,
+                ctx=ctx,
+                page_title="Pool orders",
+                page_subtitle=(
+                    "Batch inference orders placed in the once-a-minute Pool auction for this workspace."
+                ),
+            )
         order_views = [_order_view(order) for order in orders]
 
         newest_href: str | None = "/console/pool" if cursor is not None else None
@@ -272,7 +302,7 @@ def register(app: FastAPI) -> None:
         return HTMLResponse(html, headers=_HEADERS)
 
     @app.get(
-        "/console/pool/orders/{order_id}",
+        "/console/pool/orders/{order_id:path}",
         response_class=HTMLResponse,
         include_in_schema=False,
     )
@@ -291,6 +321,13 @@ def register(app: FastAPI) -> None:
 
         try:
             order, raw_fills = pool_portal.call_exchange(_load_order_and_fills)
+        except pool_portal.PoolUnavailableError:
+            return _render_unavailable(
+                settings=settings,
+                ctx=ctx,
+                page_title="Pool order",
+                page_subtitle="Order details and fills from the Pool auction.",
+            )
         except (NotFoundError, RuleError):
             raise HTTPException(status_code=404) from None
 

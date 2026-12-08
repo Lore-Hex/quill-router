@@ -10,12 +10,19 @@ from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
 
+import psycopg
+import psycopg_pool
 import pytest
+from fastapi import HTTPException
 
+from tests.pool_fakes import FakeExchange
+from trusted_router import pool_portal
 from trusted_router.config import Settings
 from trusted_router.pool_portal import (
+    UNAVAILABLE_ERRORS,
     OfferChoice,
     PoolInputError,
+    call_exchange,
     can_be_offered,
     format_count,
     format_dollar_rate,
@@ -42,6 +49,7 @@ from trusted_router.storage_models import AuthSession
 from trusted_router.token_auction import lifecycle, offerable, pricing
 from trusted_router.token_auction.offerable import OfferablePair
 from trusted_router.token_auction.service import AuctionUnavailable, build_auction_service
+from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
 
 def test_pool_portal_import_opens_no_connection_and_builds_no_service() -> None:
@@ -442,3 +450,76 @@ def test_auction_service_book_pool_property_rejects_closed_or_missing_pool() -> 
 
     with pytest.raises(AuctionUnavailable):
         _ = service.book_pool
+
+
+def test_a1_unavailable_errors_include_new_pool_and_interface_errors() -> None:
+    expected = (
+        AuctionUnavailable,
+        ViewTimeout,
+        ViewUnavailable,
+        psycopg.OperationalError,
+        psycopg.InterfaceError,
+        psycopg_pool.PoolTimeout,
+        psycopg_pool.PoolClosed,
+        psycopg.errors.UndefinedTable,
+        psycopg.errors.UndefinedColumn,
+        psycopg.errors.InsufficientPrivilege,
+    )
+    for err_cls in expected:
+        assert err_cls in UNAVAILABLE_ERRORS, err_cls
+
+    instances: tuple[Exception, ...] = (
+        AuctionUnavailable("disabled"),
+        ViewTimeout("timed out"),
+        ViewUnavailable("pool unavailable"),
+        psycopg.OperationalError("connection refused"),
+        psycopg.InterfaceError("connection closed"),
+        psycopg_pool.PoolTimeout("pool exhausted"),
+        psycopg_pool.PoolClosed("pool closed"),
+        psycopg.errors.UndefinedTable("missing table"),
+        psycopg.errors.UndefinedColumn("missing column"),
+        psycopg.errors.InsufficientPrivilege("permission denied"),
+    )
+    for exc in instances:
+        with pytest.raises(HTTPException) as exc_info:
+            call_exchange(lambda err=exc: (_ for _ in ()).throw(err))  # type: ignore[misc]
+        assert exc_info.value.status_code == 503
+        assert exc_info.value.headers == {"Retry-After": "30"}
+        assert isinstance(exc_info.value, pool_portal.PoolUnavailableError)
+
+        # FakeBook, FakeViews, and FakeExchange doorway can each raise every error.
+        fake = FakeExchange()
+        fake.book.errors["get_offer"] = exc
+        with pytest.raises(type(exc)):
+            fake.book.get_offer("off-1")
+
+        fake.views.errors["offers_for_provider"] = exc
+        with pytest.raises(type(exc)):
+            fake.views.offers_for_provider("chutes")
+
+        fake.doorway_error = exc
+        with pytest.raises(type(exc)):
+            fake.as_exchange()
+
+
+@pytest.mark.parametrize(
+    "bad_at",
+    [
+        "2026-12-06T15:30:00Z\x00",
+        "2026-12-06T15:30:00Z\x00trailing",
+        "\x002026-12-06T15:30:00Z",
+        "2026-12-06T15:30:00Z\n",
+        "2026-12-06T15:30:00Z\r",
+        "2026-12-06T15:30:00Z\t",
+        "\t2026-12-06T15:30:00Z",
+        "2026-12-06T15:30:00\x1fZ",
+        "2026-12-06T15:30:00Z\x7f",
+        "2026-12-06T15:30:00Z\x85",
+    ],
+)
+def test_b1_parse_cursor_refuses_nul_and_control_characters_in_timestamp(bad_at: str) -> None:
+    with pytest.raises(PoolInputError, match="Invalid cursor timestamp."):
+        parse_cursor(bad_at, "grant-42")
+    # Plain surrounding ASCII spaces still parse cleanly.
+    ts = datetime(2026, 12, 6, 15, 30, 0, tzinfo=UTC)
+    assert parse_cursor(" 2026-12-06T15:30:00Z ", "grant-42") == (ts, "grant-42")

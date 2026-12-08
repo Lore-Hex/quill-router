@@ -2,7 +2,7 @@
 
 {% block body %}
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>{{ selected_provider }}</h2>
       {% if selected_account %}
@@ -19,7 +19,7 @@
   </div>
   <div class="panel-body">
     {% if selected_account %}
-    <form class="form" method="get" action="/provider/{{ selected_provider_url }}/pool">
+    <form class="form pool-wrap" method="get" action="/provider/{{ selected_provider_url }}/pool">
       <div class="row">
         {% if accounts|length > 1 %}
         <label>
@@ -85,7 +85,7 @@
 </section>
 
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>Per day (UTC)</h2>
       <p>Fills settled on each day of the last {{ days }} day{{ '' if days == 1 else 's' }}, newest first.</p>
@@ -124,7 +124,7 @@
 </section>
 
 <section class="panel">
-  <div class="panel-head">
+  <div class="panel-head pool-wrap">
     <div>
       <h2>Fills</h2>
       <p>Newest first, 50 to a page. Fills are listed under the day they settled (UTC).</p>
@@ -150,8 +150,8 @@
         {% for fill in fills %}
         <tr>
           <td><time datetime="{{ fill.created_at_iso }}">{{ fill.created_at }}</time></td>
-          <td>{{ fill.grade_label }}</td>
-          <td><code class="mono">{{ fill.model }}</code></td>
+          <td class="pool-wrap">{{ fill.grade_label }}</td>
+          <td class="pool-wrap"><code class="mono">{{ fill.model }}</code></td>
           <td>{{ fill.delivered_quantity }} of {{ fill.quantity }} delivered</td>
           <td>{{ fill.weighted_tokens }}</td>
           <td>{{ fill.price_display }}</td>

@@ -54,6 +54,7 @@ _HEADERS = {
     "Referrer-Policy": "same-origin",
     "X-Robots-Tag": "noindex, nofollow",
 }
+_UNAVAILABLE_HEADERS = {**_HEADERS, "Retry-After": "30"}
 
 _FLASH: dict[str, tuple[str, str]] = {
     "saved:created": ("success", "Offer created. It is off until you turn it on."),
@@ -375,6 +376,37 @@ def _safe_filename_slug(value: str) -> str:
     return value.replace('"', "").replace("\r", "").replace("\n", "")
 
 
+def _render_unavailable(
+    settings: Settings,
+    context: ProviderPoolContext,
+    *,
+    active: str,
+    page_title: str,
+    page_subtitle: str,
+    console_next_path: str,
+) -> HTMLResponse:
+    provider_url = quote(context.provider, safe="")
+    html = render_template(
+        "console/_pool_unavailable.html",
+        page_title=page_title,
+        page_subtitle=page_subtitle,
+        user=context.user,
+        user_email=context.user.email,
+        workspaces=[],
+        current_workspace_id="",
+        console_next_path=console_next_path,
+        provider_mode=True,
+        pool_enabled=True,
+        active=active,
+        grants=context.grants,
+        selected_provider=context.provider,
+        selected_provider_url=provider_url,
+        selected_role=context.selected_grant.role,
+        static_version=settings.release,
+    )
+    return HTMLResponse(html, status_code=503, headers=_UNAVAILABLE_HEADERS)
+
+
 def register_provider_pool_routes(app: FastAPI) -> None:
     """Register the provider Pool offers, statement, and CSV routes."""
     settings: Settings = app.state.settings
@@ -408,7 +440,20 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             levels = {grade: exchange.index_level(grade) for grade in grades_to_read}
             return loaded_offers, levels
 
-        raw_offers, index_levels = pool_portal.call_exchange(_load_offers_and_indices)
+        try:
+            raw_offers, index_levels = pool_portal.call_exchange(_load_offers_and_indices)
+        except pool_portal.PoolUnavailableError:
+            return _render_unavailable(
+                settings,
+                context,
+                active="pool-offers",
+                page_title=f"{context.provider} Pool offers",
+                page_subtitle=(
+                    "Offer spare capacity on confidential routes to Pool, "
+                    "the auction that runs once a minute."
+                ),
+                console_next_path=f"/provider/{quote(context.provider, safe='')}/offers",
+            )
 
         grade_rank = {grade: idx for idx, grade in enumerate(configured_grades)}
         ordered_offers = sorted(
@@ -584,7 +629,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         return _offers_redirect(context.provider, saved="created")
 
     @app.post(
-        "/provider/{provider}/offers/{offer_id}/turn-on",
+        "/provider/{provider}/offers/{offer_id:path}/turn-on",
         response_class=RedirectResponse,
         include_in_schema=False,
     )
@@ -617,7 +662,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         return _offers_redirect(context.provider, saved="turned_on")
 
     @app.post(
-        "/provider/{provider}/offers/{offer_id}/pause",
+        "/provider/{provider}/offers/{offer_id:path}/pause",
         response_class=RedirectResponse,
         include_in_schema=False,
     )
@@ -642,7 +687,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         return _offers_redirect(context.provider, saved="paused")
 
     @app.post(
-        "/provider/{provider}/offers/{offer_id}/withdraw",
+        "/provider/{provider}/offers/{offer_id:path}/withdraw",
         response_class=RedirectResponse,
         include_in_schema=False,
     )
@@ -667,7 +712,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         return _offers_redirect(context.provider, saved="withdrawn")
 
     @app.post(
-        "/provider/{provider}/offers/{offer_id}/limit",
+        "/provider/{provider}/offers/{offer_id:path}/limit",
         response_class=RedirectResponse,
         include_in_schema=False,
     )
@@ -709,7 +754,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         return _offers_redirect(context.provider, saved="limit")
 
     @app.post(
-        "/provider/{provider}/offers/{offer_id}/capacity",
+        "/provider/{provider}/offers/{offer_id:path}/capacity",
         response_class=RedirectResponse,
         include_in_schema=False,
     )
@@ -761,26 +806,38 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         except pool_portal.PoolInputError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
 
-        exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
-        selected_workspace = _resolve_statement_workspace(context, exchange, account)
+        try:
+            exchange = pool_portal.call_exchange(lambda: pool_portal.pool_exchange(settings))
+            selected_workspace = _resolve_statement_workspace(context, exchange, account)
 
-        if selected_workspace is not None:
-            seller_id = selected_workspace.id
-            daily_rows = pool_portal.call_exchange(
-                lambda: exchange.views.provider_daily(seller_id, context.provider, days=days)
-            )
-            fill_rows = pool_portal.call_exchange(
-                lambda: exchange.views.provider_fills(
-                    seller_id,
-                    context.provider,
-                    limit=_FILLS_PAGE_SIZE,
-                    before=cursor,
-                    days=days,
+            if selected_workspace is not None:
+                seller_id = selected_workspace.id
+                daily_rows = pool_portal.call_exchange(
+                    lambda: exchange.views.provider_daily(seller_id, context.provider, days=days)
                 )
+                fill_rows = pool_portal.call_exchange(
+                    lambda: exchange.views.provider_fills(
+                        seller_id,
+                        context.provider,
+                        limit=_FILLS_PAGE_SIZE,
+                        before=cursor,
+                        days=days,
+                    )
+                )
+            else:
+                daily_rows = ()
+                fill_rows = ()
+        except pool_portal.PoolUnavailableError:
+            return _render_unavailable(
+                settings,
+                context,
+                active="pool-statement",
+                page_title=f"{context.provider} Pool statement",
+                page_subtitle=(
+                    "What Pool paid this account for this provider's fills. Buyers are never named."
+                ),
+                console_next_path=f"/provider/{quote(context.provider, safe='')}/pool",
             )
-        else:
-            daily_rows = ()
-            fill_rows = ()
 
         totals = {
             "fills": pool_portal.format_count(sum(day.fills for day in daily_rows)),

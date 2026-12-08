@@ -24,7 +24,7 @@ from trusted_router.config import Settings
 from trusted_router.storage_models import AuthSession
 from trusted_router.token_auction import lifecycle, offerable, pricing
 from trusted_router.token_auction.service import AuctionUnavailable
-from trusted_router.token_auction.views import ViewTimeout
+from trusted_router.token_auction.views import ViewTimeout, ViewUnavailable
 
 log = logging.getLogger("trusted_router.pool_portal")
 
@@ -33,8 +33,11 @@ _T = TypeVar("_T")
 UNAVAILABLE_ERRORS: tuple[type[BaseException], ...] = (
     AuctionUnavailable,
     ViewTimeout,
+    ViewUnavailable,
     psycopg.OperationalError,
+    psycopg.InterfaceError,
     psycopg_pool.PoolTimeout,
+    psycopg_pool.PoolClosed,
     psycopg.errors.UndefinedTable,
     psycopg.errors.UndefinedColumn,
     psycopg.errors.InsufficientPrivilege,
@@ -57,6 +60,17 @@ _GRADE_TITLES: dict[str, str] = {
 
 class PoolInputError(ValueError):
     """Raised when user-supplied Pool form or query input is invalid."""
+
+
+class PoolUnavailableError(HTTPException):
+    """HTTP 503 raised when the Pool exchange cannot be reached."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            status_code=503,
+            detail="Pool is temporarily unavailable",
+            headers={"Retry-After": "30"},
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +251,8 @@ def parse_cursor(
     if not has_at or not has_id:
         raise PoolInputError("Both before_at and before_id are required.")
     assert before_at is not None and before_id is not None
+    if any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in before_at):
+        raise PoolInputError("Invalid cursor timestamp.")
     raw_at = before_at.strip()
     if not raw_at or len(raw_at) > 64:
         raise PoolInputError("Invalid cursor timestamp.")
@@ -343,8 +359,4 @@ def call_exchange(fn: Callable[[], _T]) -> _T:
         return fn()
     except UNAVAILABLE_ERRORS:
         log.exception("pool_portal.exchange_unavailable")
-        raise HTTPException(
-            status_code=503,
-            detail="Pool is temporarily unavailable",
-            headers={"Retry-After": "30"},
-        ) from None
+        raise PoolUnavailableError() from None
