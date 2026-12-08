@@ -1392,6 +1392,11 @@ def test_r1b_repair_placeholder_readbacks_fail_after_enabling_pauses_and_exits(
     assert len(error_lines) == 1, run.stderr
     assert "UPDATE_FAILED" in error_lines[0]
     assert expected_delete in error_lines[0]
+    assert "A pause was attempted and not confirmed" in error_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in error_lines[0]
     assert "next release will finish" not in run.stdout + run.stderr
     _assert_no_forbidden_scheduler_actions(run)
 
@@ -1424,6 +1429,11 @@ def test_r1b_repair_placeholder_update_fails_after_apply_leaving_enabled_pauses_
     assert len(error_lines) == 1, run.stderr
     assert "UPDATE_FAILED" in error_lines[0]
     assert expected_delete in error_lines[0]
+    assert "A pause was attempted and not confirmed" in error_lines[0]
+    assert (
+        f"gcloud --project {SYNTHETIC_PROJECT} scheduler jobs describe "
+        f"{ROUND_SCHEDULE} --location=us-central1"
+    ) in error_lines[0]
     assert "next release will finish" not in run.stdout + run.stderr
     _assert_no_forbidden_scheduler_actions(run)
 
