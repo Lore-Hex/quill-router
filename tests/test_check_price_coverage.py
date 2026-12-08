@@ -80,6 +80,7 @@ _NEW_AUTOMATIC_FEED_MODELS = {
     "deepseek/deepseek-v4-flash",
     "deepseek/deepseek-v4-flash-0731",
     "mistralai/mistral-small-2603",
+    "perceptron/perceptron-mk1.5",
     "perplexity/sonar",
     "z-ai/glm-5.2",
     "sakana-ai/fugu-ultra-v1.1",
@@ -114,6 +115,9 @@ def _known_provider_model_payload(url: str, _env_names: tuple[str, ...]) -> dict
     }
     if url in extra_feeds:
         return {"data": [{"id": extra_feeds[url]}]}
+    if url == "https://api.perceptron.inc/v1/models":
+        assert _env_names == ("PERCEPTRON_INC_API_KEY",)
+        return {"data": [{"id": "perceptron-mk1.5"}]}
     if url == "https://api.lyber.ai/v1/models":
         assert _env_names == ("LYBER_API_KEY",)
         return {"data": [{"id": "hy4-abliterated", "object": "model", "owned_by": "lyber",
@@ -1117,6 +1121,7 @@ def test_model_discovery_reports_match_when_docs_models_are_published(
     assert "zai: model discovery matched catalog (2 docs model(s)) ✓" in info
     assert any(item.startswith("minimax: model discovery matched catalog") for item in info)
     assert any(item.startswith("negbeta: model discovery matched catalog") for item in info)
+    assert any(item.startswith("perceptron-inc: model discovery matched catalog") for item in info)
     assert any(item.startswith("lyber: model discovery matched catalog") for item in info)
 
 

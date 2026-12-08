@@ -276,6 +276,9 @@ from trusted_router.storage_models import (
     iso_now,
     workspace_billing_paused,
 )
+from trusted_router.storage_models import (
+    authorization_is_synthetic as _authorization_is_synthetic,
+)
 from trusted_router.synthetic.fleet import record_heartbeat
 from trusted_router.synthetic.funding import ensure_monitor_funding, monitor_lookup_hash
 from trusted_router.transcription import (
@@ -6302,11 +6305,6 @@ def _synthetic_metadata_enabled(metadata: dict[str, Any]) -> bool:
         "yes",
         "on",
     }
-
-
-def _authorization_is_synthetic(authorization: Any) -> bool:
-    tags = getattr(authorization, "tags", None)
-    return isinstance(tags, dict) and tags.get("purpose") == "synthetic_monitoring"
 
 
 def _is_synthetic_settlement(

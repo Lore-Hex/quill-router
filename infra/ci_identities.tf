@@ -178,6 +178,7 @@ locals {
     "trustedrouter-abliteration-api-key",
     "trustedrouter-nscale-api-key",
     "trustedrouter-aion-labs-api-key",
+    "trustedrouter-perceptron-inc-api-key",
     "trustedrouter-sambanova-api-key",
     "trustedrouter-streamlake-api-key",
     "trustedrouter-arcee-api-key",

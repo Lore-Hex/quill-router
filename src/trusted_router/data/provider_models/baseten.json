@@ -2,7 +2,7 @@
   "_about": "Provider-native Baseten Model API routes, capabilities, context windows, and account-billable prices refreshed hourly from Baseten's authenticated /v1/models feed.",
   "provider": "baseten",
   "source": "https://inference.baseten.co/v1/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T03:14:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 36,
   "models": [
@@ -1045,8 +1045,7 @@
       "context_length": 16384,
       "supported_features": [],
       "supported_sampling_parameters": [],
-      "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable": true,
       "input_token_price_per_m": 10000,
       "output_token_price_per_m": 0,
       "documentation": {
@@ -1108,11 +1107,15 @@
       "context_length": 135168,
       "supported_features": [],
       "supported_sampling_parameters": [],
-      "routable": false,
-      "routable_reason": "systemone-adapter-not-implemented",
+      "routable": true,
       "input_token_price_per_m": 100000,
       "output_token_price_per_m": 0,
-      "cached_input_token_price_per_m": 0
+      "documentation": {
+        "description": "Baseten-hosted System One decision model bison-1. Returns typed answers and probabilities, not chat text.",
+        "input_format": "POST /v1/decide: text state and boolean/noul, choice or score questions. Text-only on this route; no streaming.",
+        "output_format": "Verified answers and probabilities with inputTokens usage. Input-only billing; output tokens are free.",
+        "example_input": "{\"model\": \"decision-models/baseten-bison-latest\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}"
+      }
     },
     {
       "display_name": "groundhog-1",
@@ -1133,11 +1136,15 @@
       "context_length": 16384,
       "supported_features": [],
       "supported_sampling_parameters": [],
-      "routable": false,
-      "routable_reason": "systemone-adapter-not-implemented",
+      "routable": true,
       "input_token_price_per_m": 35000,
       "output_token_price_per_m": 0,
-      "cached_input_token_price_per_m": 0
+      "documentation": {
+        "description": "Baseten-hosted System One decision model groundhog-1. Returns typed answers and probabilities, not chat text.",
+        "input_format": "POST /v1/decide: text state and boolean/noul, choice or score questions. Text-only on this route; no streaming.",
+        "output_format": "Verified answers and probabilities with inputTokens usage. Input-only billing; output tokens are free.",
+        "example_input": "{\"model\": \"decision-models/baseten-groundhog-latest\", \"state\": \"Mia owns a red bicycle.\", \"questions\": {\"color\": {\"type\": \"choice\", \"instructions\": \"Which color is the bicycle?\", \"criteria\": {\"red\": null, \"blue\": null}}}}"
+      }
     },
     {
       "display_name": "GLM 5.4",

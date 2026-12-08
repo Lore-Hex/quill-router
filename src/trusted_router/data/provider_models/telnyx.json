@@ -2,7 +2,7 @@
   "_about": "Provider-native Telnyx inference routes, context windows, capabilities, and reconciled account-billable prices refreshed hourly from Telnyx-owned sources.",
   "provider": "telnyx",
   "source": "https://api.telnyx.com/v2/ai/openai/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T03:14:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 21,
   "models": [
@@ -408,7 +408,10 @@
         "priority"
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
-      "license": "MIT"
+      "license": "MIT",
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "DeepSeek-V4-Flash-0731",
@@ -438,7 +441,10 @@
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
       "license": "mit",
-      "max_output_tokens": null
+      "max_output_tokens": null,
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Qwen3.8-27B",
@@ -570,7 +576,10 @@
         "flex"
       ],
       "pricing_source": "https://api.telnyx.com/v2/ai/openai/models",
-      "license": "mit"
+      "license": "mit",
+      "missing_since": "2026-12-08",
+      "routable": false,
+      "routable_reason": "delisted-upstream"
     },
     {
       "display_name": "Laguna-S-2.1",

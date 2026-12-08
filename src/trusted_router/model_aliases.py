@@ -11,6 +11,23 @@ _OPENROUTER_MODEL_ID_ALIASES = {
 }
 
 _ROUTER_MODEL_ID_ALIASES = {
+    # Reviewed OpenRouter request slugs. Match checkpoint identity, never a
+    # nearest name, a moving "~" alias, or the base of a billing/privacy variant.
+    "amazon/ergo-1.0": "amazon/ergo",
+    "deepseek/deepseek-chat": "deepseek/deepseek-v3",
+    "deepseek/deepseek-chat-v3-0324": "deepseek/deepseek-v3-0324",
+    "deepseek/deepseek-chat-v3.1": "deepseek/deepseek-v3.1",
+    "meta-llama/llama-4-scout": "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta/muse-glimmer-30b": "meta-models/muse-glimmer-30b",
+    "mistralai/mistral-large-4-0": "mistralai/mistral-large-4",
+    "mistralai/mistral-medium-3-5": "mistralai/mistral-medium-3.5-128b",
+    "mistralai/mistral-nemo": "mistralai/mistral-nemo-instruct-2407",
+    "mistralai/mistral-small-3.2-24b-instruct": "mistralai/mistral-small-3.2-24b-instruct-2506",
+    "nousresearch/hermes-4-405b": "NousResearch/Hermes-4-405B",
+    "qwen/qwen-2.5-72b-instruct": "qwen/qwen2.5-72b-instruct",
+    "qwen/qwen-2.5-coder-32b-instruct": "qwen/qwen2.5-coder-32b-instruct",
+    "qwen/qwen3-235b-a22b-2507": "qwen/qwen3-235b-a22b-instruct-2507",
+    "qwen/qwen3-coder": "qwen/qwen3-coder-480b-a35b-instruct",
     "amazon-fmr/ergo": "amazon/ergo",
     "minimax/minimax-m3-1-flash": "minimax/minimax-m3.1-flash",
     "z-ai/glm-5.3-flash-uncensored": "z-ai/glm-5-3-flash-uncensored",

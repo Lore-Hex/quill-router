@@ -21,6 +21,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "aion-labs",
         "akashml",
         "arcee",
+        "perceptron-inc",
         "inception",
         "mancer",
         "maple",

@@ -255,8 +255,7 @@ def test_direct_provider_secret_list_is_well_formed() -> None:
 
 
 def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
-    """quill-workload and tr-deploy are granted every provider key by one
-    resource iterating one list, so neither can lack a key the other has."""
+    """One resource grants provider keys, excluding deploy from the Mk1.5 key."""
     text = DIRECT_PROVIDER_SECRETS.read_text()
     resources = re.findall(r'^resource "(\w+)" "(\w+)"', text, re.MULTILINE)
     assert resources == [("google_secret_manager_secret_iam_member", "direct_provider_secret_reader")]
@@ -270,6 +269,9 @@ def test_enclave_and_deploy_readers_come_from_the_one_provider_list() -> None:
     assert (
         "for pair in setproduct(keys(local.direct_provider_secret_readers), local.direct_provider_secret_ids) :" in block
     )
+    resource_id = "trustedrouter-perceptron-inc-api-key"
+    assert f'if !(pair[0] == "deploy" && pair[1] == "{resource_id}")' in block
+    assert f'grant_tr_deploy_secret_access "{resource_id}"' not in (ROOT / "scripts/deploy/secrets.sh").read_text()
     assert re.findall(r"^  role\s*=\s*(.+)$", block, re.MULTILINE) == ['"roles/secretmanager.secretAccessor"']
     assert re.findall(r"^  secret_id\s*=\s*(.+)$", block, re.MULTILINE) == ["each.value.secret_id"]
     # Additive only: an authoritative binding or policy would drop the other

@@ -31,6 +31,7 @@ _IMAGE_ROUTES: dict[str, tuple[str, dict[str, Any]]] = {
     "recraft/recraftv4_1_pro": ("recraft", {"upstream_id": "recraftv4_1_pro"}),
     "decart/lucy-image-2": ("decart", {"upstream_id": "lucy-image-2"}),
     "black-forest-labs/flux-2-klein-4b": ("bfl", {"upstream_id": "flux-2-klein-4b"}),
+    "black-forest-labs/flux-3-image-klein": ("bfl", {"upstream_id": "flux-3-image-klein"}),
     "krea/krea-2-medium": ("krea", {"upstream_id": "krea/krea-2/medium"}),
 }
 
@@ -266,6 +267,7 @@ def test_gateway_authorizes_and_settles_only_image_models(
 
 @pytest.mark.parametrize("model_id,provider,quote", [
     ("black-forest-labs/flux-2-klein-4b", "bfl", 14_770),
+    ("black-forest-labs/flux-3-image-klein", "bfl", 9_495),
     ("krea/krea-2-medium", "krea", 31_650),
 ])
 def test_fixed_price_image_hold_settles_exactly_once(
@@ -289,6 +291,7 @@ def test_fixed_price_image_hold_settles_exactly_once(
             "max_output_tokens": 1,
             "route_type": "images",
             "idempotency_key": "fixed-image-one",
+            "region": "us-central1",
             "request_fingerprint": "b" * 64,
             "additional_cost_reservation_microdollars": quote,
         },

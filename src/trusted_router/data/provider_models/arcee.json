@@ -276,14 +276,12 @@
       "id": "deepseek/deepseek-v4.1-flash-1017",
       "upstream_id": "deepseek/deepseek-v4.1-flash-1017",
       "context_length": 1048576,
-      "routable": false,
+      "routable": true,
       "input_token_price_per_m": 300000,
       "output_token_price_per_m": 1200000,
       "cached_input_token_price_per_m": 6000,
-      "unserved_prior_routable": true,
-      "routable_reason": "provider-route-unserved",
-      "unserved_held_at": "2026-12-06T18:43:11Z",
-      "unserved_hold_count": 1
+      "unserved_hold_count": 1,
+      "unserved_lifted_at": "2026-12-08T00:08:05Z"
     },
     {
       "display_name": "Kimi K3.1 Pro",
@@ -310,7 +308,7 @@
   ],
   "source": "https://api.arcee.ai/api/v1/models",
   "pricing_source": "https://api.arcee.ai/api/v1/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T03:14:46Z",
   "price_scale": "microdollars_per_million",
   "model_count": 13
 }

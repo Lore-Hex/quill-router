@@ -409,6 +409,10 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                     ("baseten", "decision-models/baseten-elephant-9b-latest"),
                     ("baseten", "decision-models/baseten-mammoth-27b-latest"),
                     ("baseten", "decision-models/baseten-joey-2b-latest"),
+                    ("baseten", "decision-models/baseten-bison-latest"),
+                    ("baseten", "decision-models/baseten-groundhog-latest"),
+                    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+                    ("bfl", "black-forest-labs/flux-3-image-klein"),
                     # NEAR AI's attestation re-pin (QCP #755) is live only on
                     # the GCP fleet.
                     ("near-ai", "z-ai/glm-5.3-flash"),

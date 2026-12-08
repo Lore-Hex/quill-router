@@ -440,6 +440,13 @@ _MISTRAL_EXPLICIT_ORIGIN = {
     ("mistral", "mistralai/voxtral-small-transcribe-3"),
 }
 
+_QCP_1044_NEW_EXPLICIT_ORIGIN = {
+    ("bfl", "black-forest-labs/flux-3-image-klein"),
+    ("perceptron-inc", "perceptron/perceptron-mk1.5"),
+    ("baseten", "decision-models/baseten-bison-latest"),
+    ("baseten", "decision-models/baseten-groundhog-latest"),
+}
+
 
 def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> None:
     snapshot, inputs = live
@@ -463,6 +470,7 @@ def test_gateway_regions_agree_with_the_provider_contract(live, settings) -> Non
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
                 *_MISTRAL_EXPLICIT_ORIGIN,
+                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
             }
         )
         for region in sorted(regions):
@@ -532,6 +540,7 @@ def test_the_request_region_is_checked_even_when_it_is_not_configured(live) -> N
                 ("baseten", "decision-models/baseten-joey-2b-latest"),
                 ("near-ai", "z-ai/glm-5.3-flash"),
                 *_MISTRAL_EXPLICIT_ORIGIN,
+                *_QCP_1044_NEW_EXPLICIT_ORIGIN,
             }
             python = body_region or ("" if explicit_origin else choose_region(us_only, body_region or None))
             assert checked == python
