@@ -3,7 +3,7 @@
   "source": "https://api.novita.ai/openai/v1/models",
   "price_source": "https://novita.ai/pricing",
   "price_scale_to_microdollars_per_million_tokens": 100,
-  "generated_at": "2026-12-08T08:36:47Z",
+  "generated_at": "2026-12-08T11:27:16Z",
   "model_count": 192,
   "models": [
     {
