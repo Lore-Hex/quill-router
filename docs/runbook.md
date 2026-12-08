@@ -2681,7 +2681,8 @@ ORDER BY grade, status;
 ```
 
 The last column adds up the hold amounts of those orders. It is not the
-money held now: the hold of a `pending_new` order has not been taken yet.
+money held now: for a `pending_new` order the exchange has no answer about
+its hold yet, so the ledger may or may not have taken it.
 
 Until the report carries the count, plan a long stop as if orders rest.
 

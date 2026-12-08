@@ -332,7 +332,7 @@ finish_scheduler_creation() {
     if ! gc scheduler jobs pause "$POOL_ROUND_SCHEDULER_NAME" \
         --location="$TR_POOL_REGION" \
         --quiet >/dev/null; then
-      echo "ERROR: failed to pause Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}; the next release will finish the creation." >&2
+      echo "ERROR: failed to pause Cloud Scheduler job ${POOL_ROUND_SCHEDULER_NAME} in ${TR_POOL_REGION}: it is, or may be, ENABLED at the placeholder cadence (${POOL_PLACEHOLDER_SCHEDULE}), which fires once a year; the next release will finish the creation. Read it with: ${describe_scheduler_cmd}; if it is ENABLED, pause it with: ${pause_scheduler_cmd}" >&2
       exit 1
     fi
   fi
@@ -376,8 +376,9 @@ fail_after_placeholder_repair() {
     --location="$TR_POOL_REGION" \
     --quiet >/dev/null 2>&1 || true
 
-  # One line: what failed, then that the pause was tried and not read back.
-  echo "ERROR: ${message} A pause was attempted and not confirmed: check the state with: ${describe_scheduler_cmd}" >&2
+  # One line: what failed, that the schedule may be ENABLED, and that the pause
+  # was tried and not read back.
+  echo "ERROR: ${message} The schedule may be ENABLED, at the placeholder cadence (${POOL_PLACEHOLDER_SCHEDULE}) unless this line names another. A pause was attempted and not confirmed: check the state with: ${describe_scheduler_cmd}; if it is ENABLED, pause it with: ${pause_scheduler_cmd}" >&2
   exit 1
 }
 
