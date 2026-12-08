@@ -2092,6 +2092,13 @@ def test_retired_model_pages_redirect_to_current_catalog_entries(client: TestCli
         ("anthropic/claude-haiku-4-5-20251001", "anthropic/claude-haiku-4.5"),
         ("anthropic/claude-opus-4-5-20251101", "anthropic/claude-opus-4.5"),
         ("anthropic/claude-opus-4-6", "anthropic/claude-opus-4.6"),
+        ("cerebras/gemma-4-31b", "google/gemma-4-31b-it"),
+        ("cerebras/zai-glm-4.7", "z-ai/glm-4.7"),
+        ("moonshotai/kimi-k2-7-code", "moonshotai/kimi-k2.7-code"),
+        ("nvidia/nemotron-3-super", "nvidia/nemotron-3-super-120b-a12b"),
+        ("thinkingmachines/inkling-1m", "thinkingmachines/inkling"),
+        ("xiaomimimo/mimo-v2.5", "xiaomi/mimo-v2.5"),
+        ("xiaomimimo/mimo-v2.5-pro", "xiaomi/mimo-v2.5-pro"),
         ("moonshotai/kimi-k2-5", "moonshotai/kimi-k2.5"),
     ],
 )
