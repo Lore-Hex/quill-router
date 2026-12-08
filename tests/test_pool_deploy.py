@@ -46,6 +46,7 @@ ORCHESTRATOR_SCRIPT_REL = "scripts/deploy-gcp.sh"
 WORKFLOW_PATH = ROOT / ".github" / "workflows" / "deploy-production.yml"
 RUNBOOK_PATH = ROOT / "docs" / "runbook.md"
 TOKEN_AUCTION_DIR = ROOT / "src" / "trusted_router" / "token_auction"
+AUCTION_ROUTES = ROOT / "src" / "trusted_router" / "routes" / "internal" / "auction.py"
 
 SYNTHETIC_HOST = "10.200.0.7"
 SYNTHETIC_PROJECT = "quill-cloud-proxy"
@@ -2965,34 +2966,20 @@ def _minute_report_keys() -> tuple[set[str], set[str]]:
     return every, set(_string_keys(ledger))
 
 
-# Log lines of the step that sends the pause e-mail. The step comes with the
-# order routes and is not on this branch, so the runbook quotes these names as
-# provisional. None may be logged here: once the step lands, the runbook test
-# fails until the name leaves this list and the runbook stops calling it
-# provisional.
-PROVISIONAL_LOG_NAMES = frozenset(
-    {
-        "auction_tick.announced",
-        "auction_tick.announce_failed",
-        "auction_tick.announce_unsent",
-        "auction_overload.announce_out_of_time",
-        "auction_overload.announce_not_sent",
-        "auction_overload.announce_not_attempted",
-        "auction_overload.announce_no_recipients",
-        "auction_overload.announce_send_failed",
-    }
-)
-
-
 def _logged_markers() -> set[str]:
-    """The first word of every message a logging call under token_auction/ writes.
+    """The first word of every message the exchange's code or its routes log."""
+    return {marker for marker, _level in _logged_lines()}
+
+
+def _logged_lines() -> set[tuple[str, str]]:
+    """The first word and the level of every message under token_auction/ and its routes.
 
     Read from the calls themselves: a name that survives only in a comment,
-    a docstring or some other string is not a line a job can log.
+    a docstring or some other string is not a line a process can log.
     """
     levels = {"debug", "info", "warning", "error", "exception", "critical", "log"}
-    markers: set[str] = set()
-    for source in sorted(TOKEN_AUCTION_DIR.glob("*.py")):
+    markers: set[tuple[str, str]] = set()
+    for source in (*sorted(TOKEN_AUCTION_DIR.glob("*.py")), AUCTION_ROUTES):
         for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
             if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
                 continue
@@ -3006,7 +2993,7 @@ def _logged_markers() -> set[str]:
                 continue
             message = node.args[message_index]
             if isinstance(message, ast.Constant) and isinstance(message.value, str) and message.value.split():
-                markers.add(message.value.split()[0])
+                markers.add((message.value.split()[0], node.func.attr))
     return markers
 
 
@@ -3048,25 +3035,30 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         {
             token
             for token in inline_tokens
-            if re.fullmatch(r"auction_[a-z]+\.[a-z]+(?:_[a-z]+)*", token)
+            if re.fullmatch(r"auction(?:_[a-z]+)?\.[a-z]+(?:_[a-z]+)*", token)
         }
     )
     assert log_tokens
     logged_markers = _logged_markers()
     assert len(logged_markers) > len(log_tokens)
-    now_logged = sorted(PROVISIONAL_LOG_NAMES & logged_markers)
-    assert now_logged == [], (
-        "these lines are logged now: take them out of PROVISIONAL_LOG_NAMES and stop calling "
-        f"them provisional in the runbook's pause email part: {now_logged}"
-    )
-    assert PROVISIONAL_LOG_NAMES <= set(log_tokens), sorted(PROVISIONAL_LOG_NAMES - set(log_tokens))
-    assert "log lines are provisional" in section
-    missing_log_tokens = [
-        token
-        for token in log_tokens
-        if token not in logged_markers and token not in PROVISIONAL_LOG_NAMES
-    ]
-    assert missing_log_tokens == [], f"runbook log lines that no call under token_auction/ logs: {missing_log_tokens}"
+    missing_log_tokens = [token for token in log_tokens if token not in logged_markers]
+    assert missing_log_tokens == [], f"runbook log lines that no call logs: {missing_log_tokens}"
+
+    # The watch list says that one search for ".announce" shows every line
+    # about the pause emails, names them all, and says which are not errors.
+    announce_lines = {(marker, level) for marker, level in _logged_lines() if "announce" in marker}
+    assert announce_lines
+    assert all(".announce" in marker for marker, _level in announce_lines), sorted(announce_lines)
+    assert {marker for marker, _level in announce_lines} == {
+        token for token in log_tokens if "announce" in token
+    }
+    assert {marker for marker, level in announce_lines if level != "error"} == {
+        "auction_tick.announced",
+        "auction_overload.announce_stopped",
+        "auction_overload.announce_claim_lost",
+    }
+    assert "provisional" not in section
+    assert "not on this branch" not in section
 
     quoted_names = sorted(
         {

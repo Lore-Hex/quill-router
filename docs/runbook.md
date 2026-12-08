@@ -2255,8 +2255,9 @@ service's account, the only identity with a login on the exchange:
 - `trusted-router-pool-round` runs one minute's round. It runs at once,
   for the minute it started in; only a start in the last 5 seconds of a
   minute waits, for that minute's end. It clears each grade, then lapses
-  grants and drains the exchange's ledger outbox inside a 40 second budget
-  (150 second limit).
+  grants and drains the exchange's ledger outbox inside a 40 second budget,
+  and then spends up to about 20 seconds on pause emails that are still
+  owed (150 second limit).
 - `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
   starts the round job every minute. A release creates it paused and after
   that never changes it, whatever its state: whether rounds run is
@@ -2524,7 +2525,8 @@ role is lent only for the minutes between them.
      The execution should end well inside its 150 second limit (the list
      under "What to watch" shows how long it ran): starting up, the wait
      for the end of the minute when it starts in a minute's last 5 seconds,
-     and the round's 40 second budget all have to fit.
+     the round's 40 second budget and, when pause emails are owed, some 20
+     seconds for those all have to fit.
    - The identity row exists, and a second run of the schema job leaves it
      unchanged: the `book_id` on the second run's `auction_schema.applied`
      line (the second check above) is the one the first run printed in
@@ -2535,13 +2537,16 @@ role is lent only for the minutes between them.
 
 ### Going live
 
-Going live needs the order routes, and they are not on this branch: until
-their own change is in the release image nothing takes an order, and
-nothing reads `TR_AUCTION_ALLOWED_WORKSPACES` (the service ignores a
-setting it does not know). Stop after the first run until then: the steps
-below would pass `1` and the list to a service that uses neither. Before
-step 1, check that the image has a setting for the list in
-`src/trusted_router/config.py`.
+Going live lets orders in. Two things come first:
+
+- The first run is done. Until then the exchange has no tables, and no
+  order can be placed.
+- The gateway's serving release sends Pool orders. A buyer's order is a
+  batch with a `pool` block, sent to the gateway, which registers it on
+  this service's routes ("The gateway contract" in the
+  [design](design/token-auction.md)). The gateway is released from its own
+  repository, so no release here says whether it does. Providers post
+  their offers in the provider portal, which needs no gateway.
 
 1. Say who Pool is open to. The list is a repository secret, not a
    variable: this repository's run logs are public and print a step's
@@ -2556,6 +2561,11 @@ step 1, check that the image has a setting for the list in
    opens Pool to every workspace. With `TR_POOL_DEPLOY=1` and no list the
    release refuses to deploy: to the service an absent list means everyone,
    so a list that failed to arrive must not pass for a decision.
+
+   The list decides which workspaces may place an order, and which may post
+   an offer or turn one on, so a test needs the buyer's workspace and the
+   provider's on it. It does not touch what is already in the book:
+   cancels, order status and the settling of granted work do not read it.
 
    Proof: the secret is listed with the time it was set (its value is never
    shown):
@@ -2588,10 +2598,11 @@ step 1, check that the image has a setting for the list in
    the job name `trusted-router-pool-round` and the text
    `"auction_tick."`).
 
-   An order placed between steps 2 and 3 waits with no hold taken. The
-   first run after the resume takes its hold (a run does its ledger work
-   after its matching), so it can be matched from the next run, a minute
-   later.
+   An order placed between steps 2 and 3 has its hold taken as it is
+   placed, and the first run after the resume can match it. One whose hold
+   could not be decided then stays `pending_new`: that run decides it (a
+   run does its ledger work after its matching), so it can be matched from
+   the next run, a minute later.
 
 4. After the first test pause of an offer, do the two proofs under "The
    pause email" below.
@@ -2599,27 +2610,40 @@ step 1, check that the image has a setting for the list in
 5. Before any planned stop of more than a few minutes (a pause of the
    schedule, or `dark`), cancel the test orders that rest first: what
    rests stays held through the stop, and with `dark` set there is no
-   cancel (see "Stopping"). This needs the order routes in the deployed
-   image.
+   cancel (see "Stopping").
 
-   A cancel ends the order; it does not return the hold. The return is
-   written once none of the order's granted work is outstanding, and the
-   round job applies it. So before a pause of the schedule, let the rounds
-   run until every cancelled order's hold is back. Before `dark` with the
-   schedule left running the cancel is enough: the rounds go on and apply
-   the returns.
+   A cancel of an order with none of its granted work outstanding returns
+   what is left of the hold before it answers. Otherwise the return follows
+   the last of that work: the service applies it when the work settles, and
+   the round job when it lapses. The round job also applies any return the
+   service could not. So before either kind of stop, let the rounds run
+   until every cancelled order's hold is back.
 
-   Proof: each of those orders has the status `canceled`, and, before a
-   pause, the round job has logged `auction_ledger.applied` with
-   `kind=release` and the order's `order_id` for each of them.
+   Proof: each of those orders has the status `canceled`, and for each of
+   them the service or the round job has logged `auction_ledger.applied`
+   with `kind=release` and its `order_id`:
+
+   ```bash
+   gcloud logging read \
+     '((resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router") OR (resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round")) AND "auction_ledger.applied" AND "kind=release"' \
+     --project=quill-cloud-proxy --freshness=1h --limit=50 --format='value(textPayload)'
+   ```
 
 ### The pause email
 
-When a provider's offer is paused, the provider is told by email. The
-service that answers the gateway does not send that email: it is not given
-the mail credentials. The round job sends it, in a step that sends the
-notices that are waiting. That step is not on this branch; it arrives with
-the order routes.
+When too many requests to a provider's offer fail, the exchange pauses the
+offer (the rule is under "grants/overload" in the
+[design](design/token-auction.md)), and the people with access to that
+provider's portal are told by email. An offer the provider turns off in the
+portal sends none. Two processes can send it, because both hold the mail
+credentials:
+
+- the service, right after the report that paused the offer, and again at
+  most once a minute while the gateway asks it for work;
+- the round job, which each minute tries every pause whose email is still
+  owed, until the pause is a day old.
+
+Whichever sends it, each person gets the email once.
 
 A paused offer shows as paused in the provider portal whether or not the
 email could be sent. The portal is the record, and the email is only a
@@ -2643,28 +2667,28 @@ and the job sends no mail until a release finds both.
 Proof, after the first test pause:
 
 - The provider's email arrived.
-- The round job logged `auction_tick.announced` with `pauses=` above zero,
-  at INFO (read it as in step 4 of the first run, with the job name
-  `trusted-router-pool-round` and the text `".announce"`). A run with
-  nothing to send logs no such line.
+- Neither process says otherwise: this shows no line at ERROR.
 
-The names of the step's log lines are provisional: they are the ones the
-change that adds the step uses before it has landed, to be checked against
-its code when it does. It has two more, both at ERROR.
-`auction_tick.announce_failed` (with `error_type=`) says the step itself
-failed; it changes neither the job's exit status nor the heartbeat.
-`auction_tick.announce_unsent` (with `pending=` and
-`reason=sender_disabled` or `reason=credit_store_unavailable`) comes once
-a run when notices are waiting and the job cannot send them. Each
-delivery has lines of its own; "What to watch" lists them all.
+  ```bash
+  gcloud logging read \
+    '((resource.type="cloud_run_revision" AND resource.labels.service_name="trusted-router") OR (resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-round")) AND ".announce"' \
+    --project=quill-cloud-proxy --freshness=30m --limit=20 --format='value(textPayload)'
+  ```
+
+The service logs nothing when it has sent an email, and it is usually
+first. `auction_tick.announced` with `pauses=` says how many pauses the
+round job finished with in that run, which counts a provider with nobody to
+write to, so it is not by itself the proof that an email went out. "What to
+watch" lists every line.
 
 ### Stopping
 
 Before a planned stop of more than a few minutes, know how many orders
-rest in the book, because their holds stay held until the round job runs
-again. Nothing shows that number yet: the minute's report does not carry
-it, no page lists the whole book, and the exchange admits only the control
-service's login. This is a limit of the first version. While Pool is open
+rest in the book, because an order that rests keeps its hold until it is
+cancelled or a round expires it. Nothing shows that number yet: the
+minute's report does not carry it, no page lists the whole book (a
+workspace's Pool page lists only its own orders), and the exchange admits
+only the control service's login. This is a limit of the first version. While Pool is open
 only to the test workspaces on the allow-list, whoever stops it knows what
 rests, having placed it. A count of open orders for each grade in the
 minute's report is required before Pool opens beyond those workspaces, the
@@ -2709,14 +2733,15 @@ work:
   grant finishes or lapses.
 - No lapse of grants that were offered and never claimed, or claimed and
   never finished.
-- No ledger work. Every money movement of the exchange is an instruction in
-  its ledger outbox (`hold`, `charge`, `release`), and the round job is the
-  only thing that applies them today. So money already held stays held; an
-  order placed now gets no hold and cannot be matched until a run has taken
-  it; a cancel is recorded and, once the order has no granted work left,
-  its release is written, but the refund reaches the account only when the
-  instruction is applied; a provider's earnings for delivered work wait the
-  same way.
+- No drain of the ledger outbox. Every money movement of the exchange is an
+  instruction there (`hold`, `charge`, `release`). With Pool open the
+  service applies an order's own instructions as it takes the order, cancels
+  it or settles its work, so money still moves while the schedule is paused.
+  What waits for the round job is what the service could not apply at that
+  moment (it logs `auction_desk.apply_ledger_failed`, or one of the
+  `auction_ledger` lines under "What to watch"), and what only a round
+  starts: the return of an expired order's hold, or of one whose last
+  granted work lapsed.
 
 A pause loses nothing and applies nothing twice. Instructions are applied
 in the order they were written for each order, each under its own event id,
@@ -2724,10 +2749,10 @@ so the first run after `resume` carries on where the last one stopped.
 
 What each off state means for orders that already rest in the book:
 
-- **The schedule paused, whatever the variable says.** Only a round
-  expires an order, and only the round job applies the return of a hold.
-  So while the job does not run no order expires and no hold goes back: a
-  long stop leaves buyers' money held until the job runs again. The first
+- **The schedule paused, whatever the variable says.** Only the round job
+  expires orders and lapses grants. So while it does not run, an order that
+  is not cancelled keeps its hold, past its deadline too: a long stop
+  leaves buyers' money held until the job runs again. The first
   round of each grade after a resume expires every one of its orders that
   is past its deadline, in that one round. What is left of each one's
   hold goes back once none of its granted work is outstanding: at once if
@@ -2737,22 +2762,24 @@ What each off state means for orders that already rest in the book:
 - **`dark` with the schedule running.** The jobs are given the market
   setting as on in `dark` too, so the rounds go on: orders expire at their
   deadlines and their holds go back. This is the state that runs the book
-  down.
+  down. But the gateway's routes are all closed: work granted and not yet
+  settled can be neither claimed, renewed nor settled while the setting is
+  off. Unless it comes back on before the work's lease ends, the work
+  lapses, and what was delivered under it is neither charged to the buyer
+  nor paid to the provider.
 - **`dark` with the schedule paused** (between the first run and going
   live, and after "stop everything"): nothing new comes in, and nothing
   that rests expires or is returned.
 
-Cancelling a resting order, once the order routes are in the image: with
-the schedule paused and Pool open, the service records the cancel and the
-refund waits for the round job, like every ledger instruction. With the
-market setting off (`dark`) there is no cancel and no status: the service
-does not open the exchange while the setting is off, and the order routes
-answer 503 `pool_unavailable` without reading the book. So an order that
-should not rest through `dark` is cancelled before the variable is set;
-after that it can only be left to expire at its deadline, while the
-rounds run. An order placed with a key that has since been deleted cannot
-be looked up or cancelled either. (The order routes are not on this
-branch; these answers are their contract.)
+Cancelling a resting order: with Pool open (`1`), whether or not the
+schedule runs, the service records the cancel and returns what is left of
+the hold as step 5 of "Going live" says; a return that waits for granted
+work to lapse needs the rounds. With the market setting off (`dark`) there
+is no cancel and no status: the order routes answer 503 `pool_unavailable`
+without reading the book. So an order that should not rest through `dark`
+is cancelled before the variable is set; after that it can only be left to
+expire at its deadline, while the rounds run. A key that has since been
+deleted can neither look up nor cancel the orders placed with it.
 
 Pausing is the stop for when the rounds themselves are the problem. To close
 Pool to new orders and let it run down, set `TR_POOL_DEPLOY` back to `dark`,
@@ -2858,7 +2885,9 @@ nothing, and none of this applies.
   part (beside `"applied"` and `"refused"`), with one line naming the
   order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
   `auction_ledger.hold_answer_conflict`, `auction_ledger.invariant_failed`
-  or `auction_ledger.order_error`. A failed instruction is one the run
+  or `auction_ledger.order_error`. (The service logs the same lines for an
+  instruction it tried itself; the next run tries that one again.) A
+  failed instruction is one the run
   could not confirm as applied. It usually stays pending, keeps the later
   instructions of its own order waiting (and of no other order), and is
   tried again by the next run. Not always: the answer conflict below is
@@ -2889,19 +2918,32 @@ nothing, and none of this applies.
     names its type and where it was raised. The drain counts the ones
     raised with no instruction in hand as `order_errors`, which is part of
     `"failed"`. One such line is worth a look, and has an alert (below).
-- **Pause emails that were not sent.** One search of the round job's log
-  for the text `".announce"` (read as in step 4 of "First run") shows
-  every line of the step that sends them. `auction_tick.announced` is the
-  one that says emails went out. Any other means providers are not being
-  told about pauses. For a whole run: `auction_tick.announce_failed` and
-  `auction_tick.announce_unsent`. For one delivery:
-  `auction_overload.announce_out_of_time`,
-  `auction_overload.announce_not_sent`,
-  `auction_overload.announce_not_attempted`,
-  `auction_overload.announce_no_recipients` and
-  `auction_overload.announce_send_failed`. The names are provisional (see
-  "The pause email"). The pauses themselves stand, and the provider
-  portal shows them.
+- **Pause emails that were not sent.** Every line about them has the text
+  `".announce"`; the command under "The pause email" reads them from the
+  round job and the service. These are at ERROR, and each means that a
+  provider may not have been told:
+  - from the round job: `auction_tick.announce_failed` (the step itself
+    failed) and `auction_tick.announce_unsent` (emails are owed and the job
+    cannot send them, with `reason=sender_disabled` or
+    `reason=credit_store_unavailable`); neither changes the job's exit
+    status or the heartbeat;
+  - from either, about a delivery: `auction_overload.announce_failed`,
+    `auction_overload.announce_send_failed`,
+    `auction_overload.announce_not_sent`,
+    `auction_overload.announce_out_of_time`,
+    `auction_overload.announce_not_attempted` and
+    `auction_overload.announce_no_recipients`;
+  - from the service: `auction.announce_failed` and
+    `auction.announce_sweep_failed`.
+
+  The pause stands whatever they say, and the provider portal shows it. The
+  round job tries again every minute until the pause is a day old, except
+  after `auction_overload.announce_no_recipients`, which is final. What is
+  unsent then, tell the provider by hand: no line says that the day ended.
+  Three lines are not errors: `auction_tick.announced`,
+  `auction_overload.announce_stopped` (the offer was turned back on, so
+  nothing more is owed) and `auction_overload.announce_claim_lost` (another
+  process took the delivery over).
 - **The oldest unapplied ledger instruction.** Nothing reports its age yet.
   Until something does: `"reached_end":false` minute after minute means the
   drain is not getting through the queue inside its budget.
@@ -2924,7 +2966,7 @@ the file landed (its `confirmation` input must be `APPLY`; it then runs
 execution of the
 round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
 report's `ledger` part minute after minute; the other lines that need a
-person; the lines that say a pause email was not sent (an alert on
-them belongs with the change that adds them); and, once the exchange
+person; the ERROR lines that say a pause email was not sent; and, once the
+exchange
 reports it, the age of the oldest unapplied
 ledger instruction. Until then only the heartbeat and that one alert page.
