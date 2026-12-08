@@ -395,6 +395,7 @@ def _run(module: types.ModuleType, case: dict[str, Any], backend: str,
                 if provider == "lyber" or (provider, model) in {
                     # Toolcall's native adapter was admitted only on GCP (#3082).
                     ("scaledown", "scaledown/toolcall"),
+                    ("google-ai-studio", "google/gemini-decision-1"),
                     ("regolo", "cloudflare/clef-flash"),
                     ("cloudflare-workers-ai", "cloudflare/clairic"),
                     # Release c50fb9d5: these exact new identities are GCP-only.
