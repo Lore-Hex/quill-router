@@ -44,4 +44,10 @@ bash "${SCRIPT_DIR}/deploy/trust_jobs.sh"
 # Pool schema + round jobs: gated on TR_POOL_DEPLOY inside pool_jobs.sh;
 # the default release issues no cloud call and changes nothing.
 bash "${SCRIPT_DIR}/deploy/pool_jobs.sh"
+# Pool always-on rounds worker: gated on TR_POOL_DEPLOY inside
+# pool_rounds_worker.sh. A failure must not stop the release; the earlier
+# revision goes on running rounds, and the next release tries again.
+if ! bash "${SCRIPT_DIR}/deploy/pool_rounds_worker.sh"; then
+  echo "WARNING: Pool rounds worker deploy failed; the earlier revision goes on running rounds, and the next release will try again." >&2
+fi
 bash "${SCRIPT_DIR}/deploy/synthetic.sh"

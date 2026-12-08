@@ -157,6 +157,13 @@ class _UnavailableCreditStore:
         _ = (book_id, mark)
         raise _UnavailableDrainError(self.error_type)
 
+    def get_pool_rounds_paused(self) -> bool:
+        raise _UnavailableDrainError(self.error_type)
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        _ = paused
+        raise _UnavailableDrainError(self.error_type)
+
 
 class _UnavailableDrainWorker:
     """AuctionDrainWorker stand-in that marks the ledger part failed with a fixed error_type."""
@@ -917,8 +924,10 @@ class AuctionService:
         its caller: failures (including pool startup and fence failures) are
         logged by this service with fixed event names, exception type names, and
         code locations (never raw exception text), and counted in the returned
-        ``TickReport``. When the fence outcome is not open, no round, sweep, or
-        ledger drain runs and every part is reported failed.
+        ``TickReport``. When the fence outcome is paused, no round, sweep, or
+        ledger drain runs and the report carries no errors. When the fence
+        outcome is stopped or unverified, no round, sweep, or ledger drain runs
+        and every part is reported failed.
         """
         validated_budget = _validate_budget_seconds(budget_seconds)
         tick_start = clock()
@@ -942,6 +951,14 @@ class AuctionService:
             )
         book_id = self._read_book_id()
         fence_report = self._check_fence()
+        if fence_report.outcome is FenceOutcome.PAUSED:
+            resting = self._read_resting()
+            return self._paused_report(
+                duration_ms=_elapsed_ms(tick_start, clock()),
+                book_id=book_id,
+                fence=fence_report,
+                resting=resting,
+            )
         if fence_report.outcome is not FenceOutcome.OPEN:
             part_error_type = (
                 "BookStopped"
@@ -1050,6 +1067,45 @@ class AuctionService:
             sweep=failed_sweep,
             ledger=failed_ledger,
             error_count=len(failed_rounds) + 2,
+            rounds_duration_ms=0,
+            duration_ms=duration_ms,
+            book_id=book_id,
+            fence=fence,
+            resting=resting,
+        )
+
+    def _paused_report(
+        self,
+        *,
+        duration_ms: int,
+        book_id: str | None,
+        fence: FenceReport,
+        resting: tuple[RestingOrders, ...] | None,
+    ) -> TickReport:
+        """Build a report for a paused run in which no round, sweep, or drain ran."""
+        empty_sweep = SweepReport(
+            lapsed_grants=0,
+            calls=0,
+            more_remain=False,
+            budget_exhausted=False,
+            error_type=None,
+            duration_ms=0,
+        )
+        empty_ledger = LedgerDrainReport(
+            applied=0,
+            refused=0,
+            failed=0,
+            calls=0,
+            reached_end=False,
+            budget_exhausted=False,
+            error_type=None,
+            duration_ms=0,
+        )
+        return TickReport(
+            rounds=(),
+            sweep=empty_sweep,
+            ledger=empty_ledger,
+            error_count=0,
             rounds_duration_ms=0,
             duration_ms=duration_ms,
             book_id=book_id,

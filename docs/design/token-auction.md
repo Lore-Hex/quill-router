@@ -544,7 +544,7 @@ described in the file):
 | `auction_ledger_outbox` | Hold, charge and release instructions for the ledger: one hold and one release per order, at most one charge per grant, and whether a hold was refused. |
 | `auction_events` | The audit trail. A trigger refuses UPDATE, DELETE and TRUNCATE. |
 | `auction_book_identity` | One row: this database's identity, written when the schema is first applied. A trigger refuses UPDATE, DELETE and TRUNCATE. |
-| `auction_fence` | One row: the mark that only grows, when a run of the round job last verified the book, and the stop. Triggers refuse removing the row and lowering the mark. |
+| `auction_fence` | One row: the mark that only grows, when a run last verified the book, and the stop. Triggers refuse removing the row and lowering the mark. |
 
 What the tables refuse by themselves: an order state the lifecycle model
 cannot reach; a deadline that is not after the order arrived, or is more
@@ -618,9 +618,10 @@ In every case a buyer is debited one hold for an order and no more.
 
 **The fence** (`fence.py`) stops such a book. The book keeps a mark that
 only grows, and the credit store keeps a copy of it under the book's
-identity, for ever. Every run of the round job begins by comparing the two:
+identity, for ever. Every run begins by comparing the two:
 
-1. It reads the copy.
+1. It reads the copy. (Beside it the credit store keeps the operator's pause
+   of the rounds. If that is set, the run ends here and changes nothing.)
 2. If the copy is above the book's mark, the book has lost history: the run
    records a stop in the book and does nothing else. Otherwise it raises the
    book's mark by one.
@@ -629,8 +630,8 @@ identity, for ever. Every run of the round job begins by comparing the two:
    step 2 is no longer there, the book was put back meanwhile: it records a
    stop instead.
 
-Only then do the rounds, the sweep and the drain run. That is one read and
-one write of the credit store for each run, both by complete primary key,
+Only then do the rounds, the sweep and the drain run. That is two reads and
+one write of the credit store for each run, all by complete primary key,
 and no request outside Pool is touched.
 
 The book's mark is raised before the copy is written, and the copy is read
@@ -655,9 +656,8 @@ withdrawn. It stays stopped until an operator has reconciled it with the
 ledger and cleared the stop by command. The [runbook](../runbook.md#pool) has
 the steps.
 
-A stop only comes with a run of the round job, and whoever restores the
-database has usually paused the schedule. So two things also need a recent
-verification: an order is registered, and work is claimed, only if a run
+A stop only comes with a run, and whoever restores the database has usually
+paused the rounds. So two things also need a recent verification: an order is registered, and work is claimed, only if a run
 verified the book in the last ten minutes. A book put back by more than
 that has no such verification. The cost is that ten minutes without a run,
 whatever the cause, close Pool to new orders and new claims. Work
@@ -666,8 +666,8 @@ the money waits: the ledger instructions stay in the book until a run has
 verified it.
 
 What the fence cannot see is history lost since the last mark that reached
-the credit store: about a minute while the rounds run, and while the schedule
-is paused, everything since the pause. For that the operator has a command
+the credit store: about a minute while the rounds run, and while they are
+paused, everything since the pause. For that the operator has a command
 that stops the book and puts the copy ahead of the book's mark, so that
 whatever moment the book is put back to, the next run finds it behind. The
 runbook runs it before and after every restore. A run looks only at its
@@ -710,8 +710,8 @@ transaction began. A round reads the clock once, after it holds the grade's
 lock, and uses that reading for the deadline cutoff, the round's time, its
 grants and its events. So a round whose transaction began early and was then
 delayed cannot record a time before a round that finished ahead of it, and
-it is refused if the clock has not passed the grade's last round. The round
-job's rounds are refused as well when that reading lies in the same UTC
+it is refused if the clock has not passed the grade's last round. The minute's
+rounds are refused as well when that reading lies in the same UTC
 calendar minute as the grade's last round. A claim
 and a lease renewal read the clock after they hold the grant, so a lease
 runs its full length from the moment it is given. An order's life starts
@@ -815,30 +815,46 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   (Decisions lists a cap at the ordinary price as open). They are one short
   page and a line in the catalog's machine-readable description (planned,
   with the routes).
-- **Round.** A scheduled job runs once a minute and, for each grade, locks
-  the grade row (`FOR NO KEY UPDATE NOWAIT`: it does not hold up new orders,
-  and a second round that finds the row locked fails at once instead of
-  waiting), reads the book, resolves pegs against the index, calls `clear`, and
-  writes the round, its grants and its events in one transaction.
+- **Round.** Once a minute a run, for each grade, locks the grade row
+  (`FOR NO KEY UPDATE NOWAIT`: it does not hold up new orders, and a second
+  round that finds the row locked fails at once instead of waiting), reads
+  the book, resolves pegs against the index, calls `clear`, and writes the
+  round, its grants and its events in one transaction.
 - **One round per grade per calendar minute.** The book decides it, under
   the grade lock, from the database clock: a round asked for in the same
   UTC calendar minute as the grade's last round is refused and writes
   nothing. Two rounds a few seconds apart on either side of a minute
   boundary both clear; two rounds forty seconds apart inside one minute do
-  not. The rule is a keyword of `run_round` (`once_per_minute`) that the
-  round job always passes; a round driven by hand without it, as the tests
-  do, has no time rule. There is no interval setting.
-- **When the job starts.** The scheduler fires at the top of the minute and
-  the job's own start is usually a few seconds late, rarely a little early.
-  A job that starts in the last five seconds of a minute waits for the
-  boundary, so that it clears the minute it was meant for; any other start
-  runs at once. A job that starts very late clears the minute it finds
-  itself in, and the minute it missed has no round.
-- **Off, misconfigured, failed.** With `TR_AUCTION_ENABLED` false the round
-  job logs that it is disabled and exits 0 without a heartbeat, and the
-  schema job, which is run by hand, exits 1 having done nothing; neither
-  connects to anything. Enabled with no exchange database named is a
-  configuration error, not "off": both jobs exit 1 and the settings refuse
+  not. The rule is a keyword of `run_round` (`once_per_minute`) that every
+  run passes; a round driven by a test without it has no time rule. There is
+  no interval setting.
+- **What runs the rounds.** One process that is always up, the rounds worker
+  (`round_worker.py`), makes a run at the start of every minute. It opens
+  the credit store and the exchange's connections once, so nothing but the
+  round itself comes between the minute and its prices: starting a job each
+  minute took longer than the minute. It starts a run half a second after
+  the minute, because the database's clock decides which minute a round is
+  in, and a run that is early by that clock would be refused. A run that
+  took longer than its minute is followed at once by one for the minute it
+  ended in; the minutes between have no round. A failed run is logged and
+  the loop goes on. The process ends, for the platform to start another, when
+  five runs in a row have failed or one has not ended after 150 seconds.
+- **The round job** (`tick_cli.py`) makes one run and ends. It is the tool
+  for a run by hand, and a schedule, normally paused, can start it every
+  minute in the worker's place. A job that starts in the last five seconds
+  of a minute waits for the boundary; any other start runs at once, for the
+  minute it finds itself in. The worker and any number of jobs can run at
+  the same time, because of the two rules above and because the credit
+  ledger answers each event id once.
+- **Pausing the rounds.** One command sets a switch in the credit store, and
+  every run reads it before it does anything, whatever started it. It is
+  data, so no release and no restart undoes it, and it is not in the
+  exchange database, so a restore does not either.
+- **Off, misconfigured, failed.** With `TR_AUCTION_ENABLED` false the worker
+  stays up and does nothing, the round job logs that it is disabled and exits
+  0 without a heartbeat, and the schema job, which is run by hand, exits 1
+  having done nothing; none of them connects to anything. Enabled with no exchange database named is a
+  configuration error, not "off": all three exit 1 and the settings refuse
   to load. The round job exits 1 without a heartbeat when every part of
   the tick failed, and 0 otherwise, with a heartbeat if one could be
   written; any failure is logged at ERROR with the report. The heartbeat
@@ -851,13 +867,15 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   fence ("A database put back to an earlier moment"). When the book is
   stopped, or cannot be verified, which includes a credit store that cannot
   be opened, no round, sweep or drain runs and the job exits 1 without a
-  heartbeat.
+  heartbeat. While the rounds are paused none runs either, and there is no
+  heartbeat, but that is no failure: the job exits 0. The worker's runs do
+  the same as the job's in all of this, except that the process goes on.
 - **What the logs can carry.** The exchange's own code never logs or
   reports exception text. Its lines carry fixed event names, fixed reason
   codes, an exception's type name and a code location. A failed connection
   attempt and a failed check of a connection at checkout are replaced by
   a fixed error (fixed text and the original type name) before the
-  connection pool logs them, and the round job logs a heartbeat it could
+  connection pool logs them, and a run logs a heartbeat it could
   not write as a fixed event. One thing is not sanitized: what the
   database driver itself logs while it discards a connection that is
   already broken, a rollback that fails on a dead connection for example.
@@ -876,9 +894,9 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   there is no separate internal service. Its account is the one with a
   login on the exchange database, which it reaches over Direct VPC egress.
   `trusted-router-public` runs as another account and cannot reach the
-  exchange database. So the round job and the schema step have to run as
-  the control surface's account, and the public service cannot read the
-  tape from the exchange database. How the public tape reaches it is open.
+  exchange database. So the rounds worker, the round job and the schema step
+  have to run as the control surface's account, and the public service
+  cannot read the tape from the exchange database. How the public tape reaches it is open.
 
 ## The gateway contract
 
@@ -1540,7 +1558,8 @@ gateway repository's design.
   minute tick (a round per grade, the sweep of lapsed grants, a pass of
   the ledger worker). `schema_cli.py` and `tick_cli.py`: the two job
   entry points, which apply the schema and run one tick and the pause emails
-  still owed.
+  still owed. `round_worker.py`: the process that does the latter every
+  minute.
 - The gateway's side (see "The gateway contract"):
   `routes/internal/auction.py`, the eight internal routes;
   `gateway_desk.py`, what they do with the book; `access.py`, the list of

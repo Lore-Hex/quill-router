@@ -952,24 +952,34 @@ def test_no_exclusion_matches_a_line_a_gateway_alert_reads() -> None:
         for f in re.findall(r"^\s*filter: '([^']+)'", path.read_text(), re.M):
             if "textPayload" in f or "httpRequest" in f:
                 alerts[path.name] = f
-    entries = {
-        "billing-5xx.yaml": run_request(500, "0.4s", "https://x/internal/gateway/settle"),
-        "client-invisible-outage.yaml": run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t"),
-        "client-telemetry-stale.yaml": run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale"),
-        "pool-ledger-order-error.yaml": {
-            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
-            "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
-            "textPayload": (
-                "ERROR:trusted_router.token_auction.ledger:auction_ledger.order_error "
-                "order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1"
-            ),
-        },
+    pool_order_error = (
+        "ERROR:trusted_router.token_auction.ledger:auction_ledger.order_error "
+        "order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1"
+    )
+    entries: dict[str, list[dict[str, Any]]] = {
+        "billing-5xx.yaml": [run_request(500, "0.4s", "https://x/internal/gateway/settle")],
+        "client-invisible-outage.yaml": [
+            run_line("INFO trusted_router.routes.client_events client_observed.invisible_outage t")
+        ],
+        "client-telemetry-stale.yaml": [
+            run_line("WARNING trusted_router.client_telemetry client_observed.pipeline_stale")
+        ],
+        "pool-ledger-order-error.yaml": [
+            {
+                "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+                "resource": {"type": "cloud_run_job", "labels": {"job_name": "trusted-router-pool-round"}},
+                "textPayload": pool_order_error,
+            },
+            run_line(pool_order_error, "stderr", service="trusted-router-pool-rounds"),
+        ],
     }
     assert sorted(alerts) == sorted(entries)
     for name, alert_filter in alerts.items():
-        assert matches(alert_filter, entries[name]), name
-        for exclusion in EXCLUSIONS:
-            assert not matches(_filter(exclusion), entries[name]), (name, exclusion)
+        for entry in entries[name]:
+            assert matches(alert_filter, entry), (name, entry)
+            for exclusion in EXCLUSIONS:
+                assert not matches(_filter(exclusion), entry), (name, exclusion)
+    assert not matches(alerts["pool-ledger-order-error.yaml"], run_line(pool_order_error))
 
 
 def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like_it() -> None:
@@ -983,6 +993,9 @@ def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like
             "textPayload": text,
         }
 
+    def service_line(text: str, service: str = "trusted-router-pool-rounds") -> dict[str, Any]:
+        return run_line(text, "stderr", service=service)
+
     ledger = "trusted_router.token_auction.ledger"
     fires = [
         # No instruction in hand: what the drain counts as order_errors.
@@ -994,9 +1007,10 @@ def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like
         f"ERROR {ledger} auction_ledger.order_error order_id=o-1 error_type=RuntimeError where=ledger.py:_apply_order:1",
     ]
     for text in fires:
-        assert matches(alert_filter, job_line(text)), text
-        for exclusion in EXCLUSIONS:
-            assert not matches(_filter(exclusion), job_line(text)), (text, exclusion)
+        for entry in (job_line(text), service_line(text)):
+            assert matches(alert_filter, entry), entry
+            for exclusion in EXCLUSIONS:
+                assert not matches(_filter(exclusion), entry), (entry, exclusion)
     # A buyer chooses the order id, so a line can carry the marker as data.
     marker = "auction_ledger.order_error"
     silent = [
@@ -1009,9 +1023,46 @@ def test_the_pool_ledger_alert_reads_the_worker_line_and_not_an_order_named_like
     ]
     for text in silent:
         assert not matches(alert_filter, job_line(text)), text
-    # The same text from the schema job, or from the service, is not this alert's.
+        assert not matches(alert_filter, service_line(text)), text
+    # The same text from the schema job, another service, or a mismatched resource/label must not page.
     assert not matches(alert_filter, job_line(fires[0], job="trusted-router-pool-schema"))
-    assert not matches(alert_filter, run_line(fires[0]))
+    assert not matches(alert_filter, service_line(fires[0], service="trusted-router"))
+    assert not matches(alert_filter, service_line(fires[0], service="trusted-router-settle-drain"))
+    assert not matches(
+        alert_filter,
+        {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_job", "labels": {"service_name": "trusted-router-pool-rounds"}},
+            "textPayload": fires[0],
+        },
+    )
+    assert not matches(
+        alert_filter,
+        {
+            "logName": PROJECT_LOGS + "run.googleapis.com%2Fstderr",
+            "resource": {"type": "cloud_run_revision", "labels": {"job_name": "trusted-router-pool-round"}},
+            "textPayload": fires[0],
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        'INFO:trusted_router.token_auction.tick_cli:auction_tick.report {"book_id":"0123456789ab","error_count":0}',
+        "INFO:trusted_router.token_auction.round_worker:auction_rounds.started mode=live",
+        "INFO:trusted_router.token_auction.fence:auction_fence.open book_id=0123456789ab",
+    ],
+    ids=["auction_tick.report", "auction_rounds.", "auction_fence."],
+)
+def test_no_exclusion_drops_pool_rounds_worker_info_lines(payload: str) -> None:
+    """The always-on Pool rounds service logs INFO lines to stderr that no exclusion may drop."""
+    entry = {
+        **run_line(payload, "stderr", service="trusted-router-pool-rounds"),
+        "severity": "INFO",
+    }
+    for name in EXCLUSIONS:
+        assert not matches_either_way(_filter(name), entry), (name, entry)
 
 
 def _fastpath_alerts_filter(after: str, kind: str = "") -> str:

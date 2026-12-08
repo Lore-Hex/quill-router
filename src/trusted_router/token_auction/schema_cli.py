@@ -52,6 +52,13 @@ class _UnusedCreditStore:
         _ = (book_id, mark)
         raise RuntimeError("schema_cli does not use a credit store")
 
+    def get_pool_rounds_paused(self) -> bool:
+        raise RuntimeError("schema_cli does not use a credit store")
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        _ = paused
+        raise RuntimeError("schema_cli does not use a credit store")
+
 
 def _parser() -> argparse.ArgumentParser:
     return argparse.ArgumentParser(description=__doc__)

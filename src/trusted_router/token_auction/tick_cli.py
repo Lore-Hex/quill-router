@@ -5,6 +5,9 @@ Exit and heartbeat behaviour:
 
 * When ``TR_AUCTION_ENABLED`` is false, log once and exit 0 without opening
   connections or recording a heartbeat.
+* When rounds are paused in the credit store, the fence reports ``paused``:
+  log the JSON report at INFO, skip the heartbeat and the email step, and
+  exit 0.
 * When the tick succeeds or only some parts fail (after the fence has opened
   the book), log the JSON report (at INFO when error-free, at ERROR when any
   part failed), record the ``job:auction-tick`` heartbeat, and exit 0.
@@ -37,6 +40,7 @@ import logging
 import math
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -165,6 +169,212 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _close_built_store(built_store: Any | None) -> bool:
+    close_store = getattr(built_store, "close", None)
+    if callable(close_store):
+        try:
+            close_store()
+        except Exception as exc:
+            logger.error(
+                "auction_tick.store_close_failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            return False
+    return True
+
+
+@dataclass(slots=True)
+class TickRunner:
+    """Holds the service and store needed to run one or more market ticks."""
+
+    settings: Settings
+    service: Any
+    store: Any | None
+    store_failure: tuple[str, str] | None = None
+    built_store: Any | None = None
+
+    def run_once(
+        self,
+        *,
+        budget_seconds: float = DEFAULT_BUDGET_SECONDS,
+        clock: Callable[[], float] = time.monotonic,
+        heartbeat: Callable[..., None] = write_heartbeat,
+        announce_pauses: Callable[..., int] = announce_unsent_pauses,
+        pending_pauses: Callable[..., int] = count_unsent_pauses,
+        sender_available: Callable[[Settings], bool] = email_delivery_available,
+    ) -> tuple[int, TickReport | None]:
+        """Run one tick from ``service.tick`` through the email step.
+
+        Catches every ``Exception`` that ``main`` catches and returns
+        ``(exit_code, report)``, with ``report`` set to ``None`` if the tick
+        step raised.
+        """
+        exit_code = 0
+        try:
+            report: TickReport = self.service.tick(
+                budget_seconds=budget_seconds,
+                clock=clock,
+            )
+            payload = json.dumps(report.as_dict(), sort_keys=True, separators=(",", ":"))
+            if report.has_errors:
+                logger.error("auction_tick.report %s", payload)
+            else:
+                logger.info("auction_tick.report %s", payload)
+
+            if report.fence is not None and report.fence.outcome is FenceOutcome.PAUSED:
+                return 0, report
+
+            if report.all_failed:
+                exit_code = 1
+            elif self.store_failure is not None:
+                # With the real service, a credit store that could not be opened
+                # stops the run at the fence, so report.all_failed is true above.
+                # This branch is reached only when a custom service factory returns
+                # a report with all_failed false despite the store startup failure:
+                # the module-level store was never bound to the credit store, so a
+                # write now would go to the process's default in-memory store and
+                # be lost without an error.
+                logger.error(
+                    "auction_tick.heartbeat_failed error_type=%s where=%s",
+                    self.store_failure[0],
+                    self.store_failure[1],
+                )
+            else:
+                try:
+                    heartbeat(HEARTBEAT_TARGET, settings=self.settings)
+                except Exception as exc:
+                    logger.error(
+                        "auction_tick.heartbeat_failed error_type=%s where=%s",
+                        type(exc).__name__,
+                        _innermost_frame_location(exc),
+                    )
+
+            try:
+                active_store = self.store
+                if active_store is None:
+                    from trusted_router.storage import STORE
+
+                    active_store = STORE
+                if isinstance(active_store, _UnavailableCreditStore):
+                    unsent_reason: str | None = "credit_store_unavailable"
+                elif report.fence is None or report.fence.outcome is not FenceOutcome.OPEN:
+                    unsent_reason = "book_not_open"
+                elif not sender_available(self.settings):
+                    unsent_reason = "sender_disabled"
+                else:
+                    unsent_reason = None
+
+                if unsent_reason is None:
+                    announced = announce_pauses(
+                        self.settings,
+                        self.service,
+                        store=active_store,
+                        budget_seconds=ANNOUNCE_BUDGET_SECONDS,
+                    )
+                    if announced > 0:
+                        logger.info("auction_tick.announced pauses=%d", announced)
+                else:
+                    pending = pending_pauses(self.settings, self.service)
+                    if pending > 0:
+                        logger.error(
+                            "auction_tick.announce_unsent pending=%d reason=%s",
+                            pending,
+                            unsent_reason,
+                        )
+            except Exception as exc:
+                logger.error("auction_tick.announce_failed error_type=%s", type(exc).__name__)
+        except Exception as exc:
+            logger.error(
+                "auction_tick.failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            return 1, None
+        return exit_code, report
+
+    def close(self) -> bool:
+        """Close the service and then any store built by this runner.
+
+        Returns True when both closed without error, False otherwise.
+        """
+        closed_ok = True
+        try:
+            self.service.close()
+        except Exception as exc:
+            logger.error(
+                "auction_tick.close_failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            closed_ok = False
+        if not _close_built_store(self.built_store):
+            closed_ok = False
+        return closed_ok
+
+
+def build_tick_runner(
+    settings: Settings,
+    *,
+    store: CreditStore | None = None,
+    service: Any | None = None,
+    service_factory: Callable[..., Any] = build_auction_service,
+    store_factory: Callable[..., Any] | None = None,
+) -> TickRunner | None:
+    """Build the credit store and service needed to run market ticks.
+
+    Returns None after logging ``auction_tick.init_failed`` and closing any
+    store it built when ``service_factory`` fails.
+    """
+    built_store: Any | None = None
+    store_failure: tuple[str, str] | None = None
+    if service is None:
+        if store is None:
+            try:
+                from trusted_router.storage import configure_store, create_store
+
+                resolved_store_factory = create_store if store_factory is None else store_factory
+                built_store = resolved_store_factory(settings, initialize_schema=False)
+                # write_heartbeat writes to trusted_router.storage.STORE; bind it to
+                # the built store so heartbeats land in the real backing store.
+                configure_store(built_store)
+                active_store: Any = built_store
+            except Exception as exc:
+                store_error_type = type(exc).__name__
+                store_failure = (store_error_type, _innermost_frame_location(exc))
+                logger.error(
+                    "auction_tick.credit_store_unavailable error_type=%s",
+                    store_error_type,
+                )
+                active_store = _UnavailableCreditStore(store_error_type)
+        else:
+            active_store = store
+        try:
+            active_service = service_factory(settings, store=active_store)
+        except Exception as exc:
+            logger.error(
+                "auction_tick.init_failed error_type=%s where=%s",
+                type(exc).__name__,
+                _innermost_frame_location(exc),
+            )
+            _close_built_store(built_store)
+            return None
+    else:
+        # A caller that brings its own service and no store gets the process
+        # store. It is resolved inside the guarded email step below, its only
+        # user: nothing is imported here, before the tick and the heartbeat.
+        active_store = store
+        active_service = service
+
+    return TickRunner(
+        settings=settings,
+        service=active_service,
+        store=active_store,
+        store_failure=store_failure,
+        built_store=built_store,
+    )
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -210,54 +420,15 @@ def main(
         )
         return 1
 
-    built_store: Any | None = None
-    store_failure: tuple[str, str] | None = None
-    if service is None:
-        if store is None:
-            try:
-                from trusted_router.storage import configure_store, create_store
-
-                resolved_store_factory = create_store if store_factory is None else store_factory
-                built_store = resolved_store_factory(active_settings, initialize_schema=False)
-                # write_heartbeat writes to trusted_router.storage.STORE; bind it to
-                # the built store so heartbeats land in the real backing store.
-                configure_store(built_store)
-                active_store: Any = built_store
-            except Exception as exc:
-                store_error_type = type(exc).__name__
-                store_failure = (store_error_type, _innermost_frame_location(exc))
-                logger.error(
-                    "auction_tick.credit_store_unavailable error_type=%s",
-                    store_error_type,
-                )
-                active_store = _UnavailableCreditStore(store_error_type)
-        else:
-            active_store = store
-        try:
-            active_service = service_factory(active_settings, store=active_store)
-        except Exception as exc:
-            logger.error(
-                "auction_tick.init_failed error_type=%s where=%s",
-                type(exc).__name__,
-                _innermost_frame_location(exc),
-            )
-            close_store = getattr(built_store, "close", None)
-            if callable(close_store):
-                try:
-                    close_store()
-                except Exception as close_exc:
-                    logger.error(
-                        "auction_tick.store_close_failed error_type=%s where=%s",
-                        type(close_exc).__name__,
-                        _innermost_frame_location(close_exc),
-                    )
-            return 1
-    else:
-        # A caller that brings its own service and no store gets the process
-        # store. It is resolved inside the guarded email step below, its only
-        # user: nothing is imported here, before the tick and the heartbeat.
-        active_store = store
-        active_service = service
+    runner = build_tick_runner(
+        active_settings,
+        store=store,
+        service=service,
+        service_factory=service_factory,
+        store_factory=store_factory,
+    )
+    if runner is None:
+        return 1
 
     exit_code = 0
     try:
@@ -267,74 +438,14 @@ def main(
             if wait > 0.0:
                 sleep(wait)
 
-        report: TickReport = active_service.tick(
+        exit_code, _report = runner.run_once(
             budget_seconds=args.budget_seconds,
             clock=clock,
+            heartbeat=heartbeat,
+            announce_pauses=announce_pauses,
+            pending_pauses=pending_pauses,
+            sender_available=sender_available,
         )
-        payload = json.dumps(report.as_dict(), sort_keys=True, separators=(",", ":"))
-        if report.has_errors:
-            logger.error("auction_tick.report %s", payload)
-        else:
-            logger.info("auction_tick.report %s", payload)
-
-        if report.all_failed:
-            exit_code = 1
-        elif store_failure is not None:
-            # With the real service, a credit store that could not be opened
-            # stops the run at the fence, so report.all_failed is true above.
-            # This branch is reached only when a custom service factory returns
-            # a report with all_failed false despite the store startup failure:
-            # the module-level store was never bound to the credit store, so a
-            # write now would go to the process's default in-memory store and
-            # be lost without an error.
-            logger.error(
-                "auction_tick.heartbeat_failed error_type=%s where=%s",
-                store_failure[0],
-                store_failure[1],
-            )
-        else:
-            try:
-                heartbeat(HEARTBEAT_TARGET, settings=active_settings)
-            except Exception as exc:
-                logger.error(
-                    "auction_tick.heartbeat_failed error_type=%s where=%s",
-                    type(exc).__name__,
-                    _innermost_frame_location(exc),
-                )
-
-        try:
-            if active_store is None:
-                from trusted_router.storage import STORE
-
-                active_store = STORE
-            if isinstance(active_store, _UnavailableCreditStore):
-                unsent_reason: str | None = "credit_store_unavailable"
-            elif report.fence is None or report.fence.outcome is not FenceOutcome.OPEN:
-                unsent_reason = "book_not_open"
-            elif not sender_available(active_settings):
-                unsent_reason = "sender_disabled"
-            else:
-                unsent_reason = None
-
-            if unsent_reason is None:
-                announced = announce_pauses(
-                    active_settings,
-                    active_service,
-                    store=active_store,
-                    budget_seconds=ANNOUNCE_BUDGET_SECONDS,
-                )
-                if announced > 0:
-                    logger.info("auction_tick.announced pauses=%d", announced)
-            else:
-                pending = pending_pauses(active_settings, active_service)
-                if pending > 0:
-                    logger.error(
-                        "auction_tick.announce_unsent pending=%d reason=%s",
-                        pending,
-                        unsent_reason,
-                    )
-        except Exception as exc:
-            logger.error("auction_tick.announce_failed error_type=%s", type(exc).__name__)
     except Exception as exc:
         logger.error(
             "auction_tick.failed error_type=%s where=%s",
@@ -343,26 +454,8 @@ def main(
         )
         exit_code = 1
     finally:
-        try:
-            active_service.close()
-        except Exception as exc:
-            logger.error(
-                "auction_tick.close_failed error_type=%s where=%s",
-                type(exc).__name__,
-                _innermost_frame_location(exc),
-            )
+        if not runner.close():
             exit_code = 1
-        close_store = getattr(built_store, "close", None)
-        if callable(close_store):
-            try:
-                close_store()
-            except Exception as exc:
-                logger.error(
-                    "auction_tick.store_close_failed error_type=%s where=%s",
-                    type(exc).__name__,
-                    _innermost_frame_location(exc),
-                )
-                exit_code = 1
     return exit_code
 
 

@@ -1107,6 +1107,33 @@ jobs:
           TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
         run: bash scripts/deploy/pool_jobs.sh
 
+      # A failing or hanging Pool rounds worker deployment must never fail the
+      # release, roll anything back, or block later steps and downstream jobs.
+      # A revision that cannot run a round does not replace one that can: the
+      # process answers /health with 503 until its first run has gone through
+      # (or, in dark, until it has read its settings), so gcloud run deploy
+      # fails after the startup probe's four minutes, and the earlier revision
+      # keeps the traffic. If this step fails or reaches its time limit, the
+      # earlier revision goes on running rounds, and the next release tries
+      # again.
+      - name: Deploy the Pool rounds worker (opt-in)
+        id: pool-rounds-worker
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}
+        run: bash scripts/deploy/pool_rounds_worker.sh
+
+      - name: Report a Pool rounds worker that was not deployed
+        if: ${{ success() && steps.pool-rounds-worker.outcome != 'success' }}
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          msg='The Pool rounds worker was not deployed or could not be checked; its earlier revision, if there is one, goes on as it was (with a release that changes TR_POOL_DEPLOY, that means the change did not reach it), and the release goes on.'
+          echo "::warning::${msg}"
+          echo '### Pool rounds worker not deployed' >> "$GITHUB_STEP_SUMMARY"
+          echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+
       # No cross-region "final watchdog" step. Each region's health is
       # gated by its own per-region canary above (us-central1 first,
       # then the secondaries together, each with its own 3-min

@@ -4,10 +4,16 @@ The credit ledger does not go back when the exchange database does, so a book
 that simply carried on after a restore would clear, charge and release again
 what the ledger has already settled. The fence notices and stops the book.
 
-The book keeps a mark (``auction_fence.mark``) that only grows. Every run of
-the round job, before anything else:
+The book keeps a mark (``auction_fence.mark``) that only grows. The credit
+store also holds a rounds pause switch (kind ``pool_rounds_pause``, id
+``pause``) so an operator can pause rounds across every runner without a
+restore or a release undoing it. Every run of the round job or worker, before
+anything else:
 
-1. reads the mark that the credit store holds for this book's ``book_id``;
+1. reads the mark that the credit store holds for this book's ``book_id`` and
+   then reads the rounds pause switch. If rounds are paused, the run logs
+   ``auction_fence.paused``, returns ``PAUSED`` and stops without raising the
+   mark or writing anywhere;
 2. in one transaction with the fence row locked, compares it with the book's
    own mark. A credit store ahead of the book means the book has lost history:
    the run records a stop in the book and does nothing else. Otherwise it
@@ -25,7 +31,7 @@ ahead. Only losing committed history can. The credit store is read before the
 fence row is locked for the same reason: the value read can only be older than
 the book's, never newer.
 
-The credit store is touched by complete primary key only, at most one read and
+The credit store is touched by complete primary key only, at most two reads and
 one write for each run.
 
 What a stop does: ``AuctionBook`` refuses every change that could move work or
@@ -122,6 +128,12 @@ def _validated_mark(value: object) -> int | None:
     return int(value)
 
 
+def _validated_paused(value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("credit store returned an invalid rounds pause value")
+    return value
+
+
 def _state_from_row(row: tuple[Any, ...]) -> FenceState:
     return FenceState(
         mark=int(row[0]),
@@ -190,11 +202,15 @@ def _unverified_report(
 
 
 class BookMarkStore(Protocol):
-    """Where the credit store keeps each book's mark: one row for each ``book_id``."""
+    """Where the credit store keeps each book's mark and the rounds pause switch."""
 
     def get_pool_book_mark(self, book_id: str) -> int | None: ...
 
     def put_pool_book_mark(self, book_id: str, mark: int) -> None: ...
+
+    def get_pool_rounds_paused(self) -> bool: ...
+
+    def put_pool_rounds_paused(self, paused: bool) -> None: ...
 
 
 class TickFence(Protocol):
@@ -209,6 +225,7 @@ class FenceOutcome(StrEnum):
     """What one check found."""
 
     OPEN = "open"
+    PAUSED = "paused"
     STOPPED = "stopped"
     UNVERIFIED = "unverified"
 
@@ -218,6 +235,8 @@ class FenceReport:
     """Result of one ``check``.
 
     ``OPEN``: the book is not behind, and both sides hold the raised mark.
+    ``PAUSED``: an operator paused rounds in the credit store; nothing was
+    written and no round may run.
     ``STOPPED``: the book is stopped, by this check or before it.
     ``UNVERIFIED``: something could not be read or written; nothing was found
     wrong and nothing may run. ``error_type`` is then the exception's type name.
@@ -288,8 +307,15 @@ class BookFence:
 
         try:
             ledger_mark = _validated_mark(self._marks.get_pool_book_mark(book_id))
+            rounds_paused = _validated_paused(self._marks.get_pool_rounds_paused())
         except Exception as exc:
             return _unverified_report("read_mark", exc)
+        if rounds_paused:
+            logger.warning("auction_fence.paused")
+            return FenceReport(
+                outcome=FenceOutcome.PAUSED,
+                ledger_mark=ledger_mark,
+            )
 
         missing_row = False
         stopped_mark: int | None = None
@@ -489,6 +515,30 @@ class BookFence:
         """Read the credit store's mark for this book."""
         book_id = self._book_id()
         return _validated_mark(self._marks.get_pool_book_mark(book_id))
+
+    def paused(self) -> bool:
+        """Read whether Pool rounds are paused in the credit store."""
+        error_type: str | None = None
+        result = False
+        try:
+            result = _validated_paused(self._marks.get_pool_rounds_paused())
+        except Exception as exc:
+            error_type = _error_type_name(exc)
+        if error_type is not None:
+            raise BookMarkUnavailable(error_type)
+        return result
+
+    def set_paused(self, paused: bool) -> None:
+        """Write whether Pool rounds are paused in the credit store."""
+        if not isinstance(paused, bool):
+            raise ValueError("paused must be a boolean")
+        error_type: str | None = None
+        try:
+            self._marks.put_pool_rounds_paused(paused)
+        except Exception as exc:
+            error_type = _error_type_name(exc)
+        if error_type is not None:
+            raise BookMarkUnavailable(error_type)
 
     def stop(self) -> FenceState:
         """Stop the book by hand, and put the credit store's mark ahead of the book's.

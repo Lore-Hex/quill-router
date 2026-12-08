@@ -4,7 +4,7 @@ enabled: true
 documentation:
   mimeType: text/markdown
   content: |
-    The Pool round job logged `auction_ledger.order_error`: an exception
+    Pool's rounds logged `auction_ledger.order_error`: an exception
     nobody foresaw while the ledger worker was applying one order's
     instructions. The drain counts the ones raised with no instruction in
     hand as `order_errors`, which is part of `"failed"` in the ledger part
@@ -21,9 +21,9 @@ documentation:
     it.
     Runbook: docs/runbook.md, "Pool (the token auction)", "What to watch".
 conditions:
-  - displayName: "The Pool round job logged auction_ledger.order_error"
+  - displayName: "Pool's rounds logged auction_ledger.order_error"
     conditionMatchedLog:
-      filter: 'resource.type = "cloud_run_job" AND resource.labels.job_name = "trusted-router-pool-round" AND textPayload =~ "^ERROR[: ]trusted_router\.token_auction\.ledger[: ]auction_ledger\.order_error "'
+      filter: '((resource.type = "cloud_run_job" AND resource.labels.job_name = "trusted-router-pool-round") OR (resource.type = "cloud_run_revision" AND resource.labels.service_name = "trusted-router-pool-rounds")) AND textPayload =~ "^ERROR[: ]trusted_router\.token_auction\.ledger[: ]auction_ledger\.order_error "'
 alertStrategy:
   notificationRateLimit:
     period: 1800s

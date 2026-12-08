@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -2267,34 +2268,68 @@ def test_t17_workflow_and_orchestrator_wire_pool_opt_in_and_jobs() -> None:
     assert invocations == ["name: Warm all four regions in parallel (no traffic)"]
 
     pool_step_header = "- name: Deploy the Pool jobs (opt-in)"
+    worker_step_header = "- name: Deploy the Pool rounds worker (opt-in)"
+    report_step_header = "- name: Report a Pool rounds worker that was not deployed"
     assert workflow.count(pool_step_header) == 1
+    assert workflow.count(worker_step_header) == 1
+    assert workflow.count(report_step_header) == 1
     data_manager_pos = workflow.index("run: bash scripts/deploy/google_data_manager.sh")
     pool_step_pos = workflow.index(pool_step_header)
+    worker_step_pos = workflow.index(worker_step_header)
+    report_step_pos = workflow.index(report_step_header)
     smoke_pos = workflow.index("- name: Smoke test prod")
-    assert data_manager_pos < pool_step_pos < smoke_pos
+    assert data_manager_pos < pool_step_pos < worker_step_pos < report_step_pos < smoke_pos
 
-    pool_step_block = workflow[pool_step_pos:smoke_pos]
+    pool_step_block = workflow[pool_step_pos:worker_step_pos]
     assert "TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}" in pool_step_block
     assert "TR_AUCTION_ALLOWED_WORKSPACES" not in pool_step_block
     assert "run: bash scripts/deploy/pool_jobs.sh" in pool_step_block
+
+    parsed_workflow = yaml.safe_load(workflow)
+    rollout_steps = parsed_workflow["jobs"]["rollout-secondaries"]["steps"]
+    (worker_step,) = [
+        step
+        for step in rollout_steps
+        if isinstance(step, dict) and step.get("name") == "Deploy the Pool rounds worker (opt-in)"
+    ]
+    assert worker_step["id"] == "pool-rounds-worker"
+    assert worker_step["continue-on-error"] is True
+    assert worker_step["timeout-minutes"] == 8
+    assert worker_step["env"] == {"TR_POOL_DEPLOY": "${{ vars.TR_POOL_DEPLOY || '0' }}"}
+    assert worker_step["run"] == "bash scripts/deploy/pool_rounds_worker.sh"
+
+    report_step = rollout_steps[rollout_steps.index(worker_step) + 1]
+    assert report_step["name"] == "Report a Pool rounds worker that was not deployed"
+    assert report_step["if"] == "${{ success() && steps.pool-rounds-worker.outcome != 'success' }}"
+    assert report_step["continue-on-error"] is True
+    assert "::warning::" in report_step["run"]
+    assert "GITHUB_STEP_SUMMARY" in report_step["run"]
 
     orchestrator = ORCHESTRATOR_SCRIPT.read_text(encoding="utf-8")
     rollout_pos = orchestrator.index('bash "${SCRIPT_DIR}/deploy/rollout.sh"')
     trust_pos = orchestrator.index('bash "${SCRIPT_DIR}/deploy/trust_jobs.sh"')
     pool_pos = orchestrator.index('bash "${SCRIPT_DIR}/deploy/pool_jobs.sh"')
-    assert rollout_pos < trust_pos < pool_pos
+    worker_pos = orchestrator.index('bash "${SCRIPT_DIR}/deploy/pool_rounds_worker.sh"')
+    synthetic_pos = orchestrator.index('bash "${SCRIPT_DIR}/deploy/synthetic.sh"')
+    assert rollout_pos < trust_pos < pool_pos < worker_pos < synthetic_pos
 
 
 def test_t17_pool_jobs_step_sits_after_the_unconditional_enforcement() -> None:
     workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
     pool = "Deploy the Pool jobs (opt-in)"
+    worker = "Deploy the Pool rounds worker (opt-in)"
+    report = "Report a Pool rounds worker that was not deployed"
     names = re.findall(r"^      - name: (.+)$", workflow, flags=re.MULTILINE)
     assert names.count(pool) == 1
+    assert names.count(worker) == 1
+    assert names.count(report) == 1
     at = names.index(pool)
     # A failing opt-in step skips every later step of its job, so it must not
     # sit before the enforcement that runs on every release.
     assert names[at - 1] == "Enforce Google Data Manager sharing disabled"
-    assert names[at + 1] == "Smoke test prod"
+    assert names[at + 1] == worker
+    assert names[at + 2] == report
+    assert names[at + 3] == "Smoke test prod"
     step = workflow.split(f"\n      - name: {pool}\n", 1)[1].split("\n      - ", 1)[0]
     lines = [line.strip() for line in step.splitlines()]
     assert [line for line in lines if line and not line.startswith("#")] == [
@@ -2304,11 +2339,36 @@ def test_t17_pool_jobs_step_sits_after_the_unconditional_enforcement() -> None:
     ]
     assert workflow.count("scripts/deploy/pool_jobs.sh") == 1
 
+    worker_step = workflow.split(f"\n      - name: {worker}\n", 1)[1].split("\n      - ", 1)[0]
+    worker_lines = [line.strip() for line in worker_step.splitlines()]
+    assert [line for line in worker_lines if line and not line.startswith("#")] == [
+        "id: pool-rounds-worker",
+        "continue-on-error: true",
+        "timeout-minutes: 8",
+        "env:",
+        "TR_POOL_DEPLOY: ${{ vars.TR_POOL_DEPLOY || '0' }}",
+        "run: bash scripts/deploy/pool_rounds_worker.sh",
+    ]
+    assert workflow.count("scripts/deploy/pool_rounds_worker.sh") == 1
+    comment_above_worker = " ".join(
+        line.lstrip().removeprefix("#").strip()
+        for line in workflow.split("run: bash scripts/deploy/pool_jobs.sh\n", 1)[1]
+        .split(f"\n      - name: {worker}\n", 1)[0]
+        .splitlines()
+        if line.lstrip().startswith("#")
+    )
+    assert "earlier revision goes on running rounds" in comment_above_worker
+    assert "next release tries again" in comment_above_worker
+
     orchestrator = ORCHESTRATOR_SCRIPT.read_text(encoding="utf-8")
-    commands = [line.strip() for line in orchestrator.splitlines() if line.startswith("bash ")]
-    at = commands.index('bash "${SCRIPT_DIR}/deploy/pool_jobs.sh"')
-    assert commands[at - 1] == 'bash "${SCRIPT_DIR}/deploy/trust_jobs.sh"'
-    assert commands[at + 1] == 'bash "${SCRIPT_DIR}/deploy/synthetic.sh"'
+    non_comment_orchestrator = "\n".join(
+        line for line in orchestrator.splitlines() if not line.lstrip().startswith("#")
+    )
+    phase_order = re.findall(r"deploy/([A-Za-z0-9_.-]+\.sh)", non_comment_orchestrator)
+    at = phase_order.index("pool_jobs.sh")
+    assert phase_order[at - 1] == "trust_jobs.sh"
+    assert phase_order[at + 1] == "pool_rounds_worker.sh"
+    assert phase_order[at + 2] == "synthetic.sh"
 
 
 def test_t17_orchestrator_executes_pool_preflight_and_jobs_in_order(
@@ -2327,9 +2387,14 @@ def test_t17_orchestrator_executes_pool_preflight_and_jobs_in_order(
             if name != "_lib.sh"
         }
     )
-    assert {"pool_preflight.sh", "infra.sh", "trust_jobs.sh", "pool_jobs.sh", "synthetic.sh"} <= set(
-        phase_scripts
-    )
+    assert {
+        "pool_preflight.sh",
+        "infra.sh",
+        "trust_jobs.sh",
+        "pool_jobs.sh",
+        "pool_rounds_worker.sh",
+        "synthetic.sh",
+    } <= set(phase_scripts)
 
     for phase in phase_scripts:
         harness.write_script(
@@ -2353,6 +2418,7 @@ def test_t17_orchestrator_executes_pool_preflight_and_jobs_in_order(
     assert (
         happy_phases.index("trust_jobs.sh")
         < happy_phases.index("pool_jobs.sh")
+        < happy_phases.index("pool_rounds_worker.sh")
         < happy_phases.index("synthetic.sh")
     ), happy_phases
 
@@ -2378,7 +2444,76 @@ def test_t17_orchestrator_executes_pool_preflight_and_jobs_in_order(
     assert jobs_fail_run.returncode != 0
     jobs_fail_phases = jobs_fail_log.read_text(encoding="utf-8").splitlines()
     assert jobs_fail_phases[-1] == "pool_jobs.sh", jobs_fail_phases
+    assert "pool_rounds_worker.sh" not in jobs_fail_phases
     assert "synthetic.sh" not in jobs_fail_phases
+
+    worker_fail_log = tmp_path / "worker-fail.log"
+    worker_fail_run = harness.run(
+        ORCHESTRATOR_SCRIPT_REL,
+        extra_env={
+            "ORCHESTRATOR_PHASE_LOG": str(worker_fail_log),
+            "ORCHESTRATOR_FAIL_PHASE": "pool_rounds_worker.sh",
+        },
+    )
+    assert worker_fail_run.returncode == 0, summarise(worker_fail_run)
+    worker_fail_phases = worker_fail_log.read_text(encoding="utf-8").splitlines()
+    assert (
+        worker_fail_phases.index("pool_jobs.sh")
+        < worker_fail_phases.index("pool_rounds_worker.sh")
+        < worker_fail_phases.index("synthetic.sh")
+    ), worker_fail_phases
+    assert any(
+        line.startswith("WARNING:") for line in worker_fail_run.stderr.splitlines()
+    ), worker_fail_run.stderr
+
+
+def test_t17_pool_rounds_worker_failure_report_writes_warning_and_summary(
+    tmp_path: Path,
+) -> None:
+    """Execute the worker failure reporting step and check both the warning and summary."""
+    workflow = yaml.safe_load(WORKFLOW_PATH.read_text(encoding="utf-8"))
+    rollout_steps = workflow["jobs"]["rollout-secondaries"]["steps"]
+    (worker_index,) = [
+        idx
+        for idx, step in enumerate(rollout_steps)
+        if isinstance(step, dict) and step.get("name") == "Deploy the Pool rounds worker (opt-in)"
+    ]
+    worker_step = rollout_steps[worker_index]
+    report_step = rollout_steps[worker_index + 1]
+    assert worker_step["id"] == "pool-rounds-worker"
+    assert report_step["name"] == "Report a Pool rounds worker that was not deployed"
+    assert report_step["if"] == "${{ success() && steps.pool-rounds-worker.outcome != 'success' }}"
+    assert report_step["continue-on-error"] is True
+
+    summary_file = tmp_path / "step-summary.md"
+    summary_file.write_text("earlier summary line\n", encoding="utf-8")
+    bash = shutil.which("bash") or "/bin/bash"
+    result = subprocess.run(  # noqa: S603 - execute the workflow step script against a temp summary file
+        [bash, "-c", report_step["run"]],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "GITHUB_STEP_SUMMARY": str(summary_file),
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+
+    stdout_lines = result.stdout.splitlines()
+    assert len(stdout_lines) == 1, stdout_lines
+    assert stdout_lines[0].startswith("::warning::"), stdout_lines
+    sentence = stdout_lines[0].removeprefix("::warning::")
+    assert "not deployed" in sentence
+    assert "could not be checked" in sentence
+    assert "earlier revision" in sentence
+    assert "TR_POOL_DEPLOY" in sentence
+    assert "release goes on" in sentence
+
+    summary_text = summary_file.read_text(encoding="utf-8")
+    assert summary_text.startswith("earlier summary line\n"), summary_text
+    assert sentence in summary_text.splitlines(), summary_text
 
 
 _WARM_STEP_GCLOUD_STUB = r"""#!/usr/bin/env python3
@@ -3127,7 +3262,7 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         # section quotes is followed by what the release deployed.
         ending = " " if quoted_line == "Pool deploy: live for" else '"'
         assert f'log "{quoted_line}{ending}' in rollout_text, quoted_line
-    jobs_text = (ROOT / POOL_JOBS_SCRIPT).read_text(encoding="utf-8")
+    settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     named_secrets = sorted({token for token in inline_tokens if token.startswith("trustedrouter-aws-")})
     assert named_secrets == sorted([AWS_ACCESS_KEY_SECRET, AWS_SECRET_KEY_SECRET])
     for secret_name, setting_name in (
@@ -3135,7 +3270,7 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         (AWS_SECRET_KEY_SECRET, "TR_AWS_SECRET_ACCESS_KEY"),
     ):
         assert f"`{setting_name}` from `{secret_name}`" in section
-        assert f'"{setting_name}={secret_name}:latest"' in jobs_text
+        assert f'"{setting_name}={secret_name}:latest"' in settings_text
 
     # Resting counts come from the minute report's `resting` part and the fence
     # command's `auction_fence.status` line, held to the real serializers.
@@ -3165,11 +3300,10 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         f"{sorted(listed_status_fields)} vs {sorted(fence_status_keys)}"
     )
 
-    settings_text = (ROOT / POOL_SETTINGS_SCRIPT).read_text(encoding="utf-8")
     defined_pool_names = set(
         re.findall(r'^POOL_[A-Z_]+="(trusted-router-pool-[a-z0-9-]+)"', settings_text, flags=re.M)
     )
-    assert len(defined_pool_names) == 3, defined_pool_names
+    assert len(defined_pool_names) == 4, defined_pool_names
     runbook_pool_names = set(re.findall(r"trusted-router-pool-[a-z0-9-]+", section))
     assert runbook_pool_names
     assert runbook_pool_names <= defined_pool_names, (
@@ -3215,9 +3349,20 @@ def test_t20_pool_ledger_order_error_alert_reads_the_round_job_and_the_line_the_
     round_job = re.search(r'^POOL_ROUND_JOB_NAME="([a-z0-9-]+)"$', settings_text, flags=re.M)
     assert round_job is not None
     assert round_job.group(1) == ROUND_JOB
+    rounds_service = re.search(
+        r'^POOL_ROUNDS_SERVICE_NAME="([a-z0-9-]+)"$', settings_text, flags=re.M
+    )
+    assert rounds_service is not None
+    assert rounds_service.group(1) == "trusted-router-pool-rounds"
+    assert "Pool's rounds" in policy["documentation"]["content"]
+    assert "round job" not in policy["documentation"]["content"]
+    assert "Pool's rounds" in conditions[0]["displayName"]
+    assert "round job" not in conditions[0]["displayName"]
     before_pattern = (
-        'resource.type = "cloud_run_job" AND '
-        f'resource.labels.job_name = "{round_job.group(1)}" AND '
+        '((resource.type = "cloud_run_job" AND '
+        f'resource.labels.job_name = "{round_job.group(1)}") OR '
+        '(resource.type = "cloud_run_revision" AND '
+        f'resource.labels.service_name = "{rounds_service.group(1)}")) AND '
         'textPayload =~ "'
     )
     assert log_filter.startswith(before_pattern), log_filter
@@ -3845,7 +3990,7 @@ def test_e_round_job_email_env_matches_rollout_verbatim_and_preserves_spaces(
     tmp_path: Path,
 ) -> None:
     rollout_email_env = _extract_literal_email_env_map(ROOT / ROLLOUT_SCRIPT)
-    pool_jobs_email_env = _extract_literal_email_env_map(ROOT / POOL_JOBS_SCRIPT)
+    pool_jobs_email_env = _extract_literal_email_env_map(ROOT / POOL_SETTINGS_SCRIPT)
 
     assert rollout_email_env, "expected non-empty email env map in rollout.sh"
     assert pool_jobs_email_env == rollout_email_env

@@ -55,11 +55,15 @@ class _ClosableMarkStore:
         *,
         on_get: Callable[[str, Callable[[str], int | None]], Any] | None = None,
         on_put: Callable[[str, int, Callable[[str, int], None]], None] | None = None,
+        on_get_pause: Callable[[Callable[[], bool]], Any] | None = None,
+        on_put_pause: Callable[[bool, Callable[[bool], None]], None] | None = None,
         close_error: Exception | None = None,
     ) -> None:
         self._inner = inner
         self._on_get = on_get
         self._on_put = on_put
+        self._on_get_pause = on_get_pause
+        self._on_put_pause = on_put_pause
         self._close_error = close_error
         self.closed = False
         self.close_calls = 0
@@ -83,6 +87,17 @@ class _ClosableMarkStore:
             self._on_put(book_id, mark, self._inner.put_pool_book_mark)
             return
         self._inner.put_pool_book_mark(book_id, mark)
+
+    def get_pool_rounds_paused(self) -> Any:
+        if self._on_get_pause is not None:
+            return self._on_get_pause(self._inner.get_pool_rounds_paused)
+        return self._inner.get_pool_rounds_paused()
+
+    def put_pool_rounds_paused(self, paused: bool) -> None:
+        if self._on_put_pause is not None:
+            self._on_put_pause(paused, self._inner.put_pool_rounds_paused)
+            return
+        self._inner.put_pool_rounds_paused(paused)
 
     def close(self) -> None:
         self.close_calls += 1
@@ -302,6 +317,8 @@ def test_fence_cli_cold_import_disabled_missing_url_and_main_wiring(
         ["clear", "--ledger-mark", "1.5"],
         ["status", "--extra"],
         ["stop", "--ledger-mark", "1"],
+        ["pause", "--extra"],
+        ["resume", "--ledger-mark", "1"],
     ],
 )
 def test_fence_cli_bad_arguments_exit_two_without_loading_settings(
@@ -402,6 +419,7 @@ def test_fence_cli_status_stop_clear_lifecycle_format_and_side_effect_bounds(
         "book_id": book_id,
         "book_mark": 0,
         "ledger_mark": None,
+        "rounds_paused": False,
         "verified_at": None,
         "stopped_at": None,
         "stop_reason": None,
@@ -533,6 +551,7 @@ def test_fence_cli_unavailable_credit_store_still_acts_on_book_and_exits_one(
     assert status_lines[0][1]["book_id"] == book_id
     assert status_lines[0][1]["book_mark"] == 0
     assert status_lines[0][1]["ledger_mark"] is None
+    assert status_lines[0][1]["rounds_paused"] is None
     assert status_lines[0][1]["stopped_at"] is None
     assert marker_init not in (caplog.text + capsys.readouterr().err)
 
@@ -732,6 +751,9 @@ def test_fence_cli_resting_unreadable_prints_null_resting_and_exits_one(
         def ledger_mark(self) -> int | None:
             return 4
 
+        def paused(self) -> bool:
+            return False
+
     class _RestingFailBook:
         def book_id(self) -> str:
             return "abcdef012345"
@@ -758,6 +780,7 @@ def test_fence_cli_resting_unreadable_prints_null_resting_and_exits_one(
         "book_id": "abcdef012345",
         "book_mark": 4,
         "ledger_mark": 4,
+        "rounds_paused": False,
         "verified_at": "2026-12-07T12:00:00Z",
         "stopped_at": None,
         "stop_reason": None,
@@ -933,6 +956,9 @@ def test_fence_cli_unexpected_init_run_and_close_failures_exit_one_and_sanitize(
             def ledger_mark(self) -> int | None:
                 return 1
 
+            def paused(self) -> bool:
+                return False
+
         class _Book:
             def book_id(self) -> str:
                 return "0123456789ab"
@@ -960,3 +986,168 @@ def test_fence_cli_unexpected_init_run_and_close_failures_exit_one_and_sanitize(
         for r in caplog.records
     )
     assert close_marker not in (caplog.text + capsys.readouterr().err)
+
+
+def test_fence_cli_pause_and_resume_lifecycle(
+    pg_dsn: str,
+    scratch_schema: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """pause and resume update the switch in the credit store, log at INFO, and print status."""
+    cfg = _make_cfg(pg_dsn, scratch_schema)
+    store = InMemoryStore()
+    book_id = _apply_schema(cfg, store)
+
+    # Pause writes True, logs auction_fence.rounds_paused, and prints rounds_paused=true.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_pause = fence_cli.main(["pause"], settings=cfg, store=store)
+    assert rc_pause == 0
+    assert store.get_pool_rounds_paused() is True
+    paused_logs = [
+        r for r in caplog.records if r.getMessage() == "auction_fence.rounds_paused"
+    ]
+    assert len(paused_logs) == 1
+    assert paused_logs[0].levelno == logging.INFO
+    status_after_pause = _extract_status_lines(caplog)
+    assert len(status_after_pause) == 1
+    assert status_after_pause[0][1]["book_id"] == book_id
+    assert status_after_pause[0][1]["rounds_paused"] is True
+
+    # status reports rounds_paused=true without changing the switch.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_status = fence_cli.main(["status"], settings=cfg, store=store)
+    assert rc_status == 0
+    assert _extract_status_lines(caplog)[0][1]["rounds_paused"] is True
+
+    # Resume writes False, logs auction_fence.rounds_resumed, and prints rounds_paused=false.
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_resume = fence_cli.main(["resume"], settings=cfg, store=store)
+    assert rc_resume == 0
+    assert store.get_pool_rounds_paused() is False
+    resumed_logs = [
+        r for r in caplog.records if r.getMessage() == "auction_fence.rounds_resumed"
+    ]
+    assert len(resumed_logs) == 1
+    assert resumed_logs[0].levelno == logging.INFO
+    status_after_resume = _extract_status_lines(caplog)
+    assert len(status_after_resume) == 1
+    assert status_after_resume[0][1]["rounds_paused"] is False
+
+
+def test_fence_cli_pause_and_resume_write_switch_even_when_exchange_db_unreadable(
+    pg_dsn: str,
+    scratch_schema: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When the exchange database cannot be read, pause and resume still write the switch and exit 1."""
+    cfg = _make_cfg(pg_dsn, scratch_schema)
+    store = InMemoryStore()
+    _apply_schema(cfg, store)
+
+    with psycopg.connect(pg_dsn, autocommit=True) as conn:
+        conn.execute(
+            sql.SQL("DROP TABLE {}.auction_fence").format(sql.Identifier(scratch_schema))
+        )
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_pause = fence_cli.main(["pause"], settings=cfg, store=store)
+    assert rc_pause == 1
+    assert store.get_pool_rounds_paused() is True
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_paused"
+        for r in caplog.records
+    )
+    assert _extract_status_lines(caplog) == []
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        rc_resume = fence_cli.main(["resume"], settings=cfg, store=store)
+    assert rc_resume == 1
+    assert store.get_pool_rounds_paused() is False
+    assert any(
+        r.levelno == logging.INFO and r.getMessage() == "auction_fence.rounds_resumed"
+        for r in caplog.records
+    )
+    assert _extract_status_lines(caplog) == []
+
+
+def test_fence_cli_pause_write_and_read_failures_log_mark_unavailable_and_exit_one(
+    pg_dsn: str,
+    scratch_schema: str,
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A failing switch write or read logs auction_fence.mark_unavailable, prints status, and exits 1."""
+    cfg = _make_cfg(pg_dsn, scratch_schema)
+    raw_store = InMemoryStore()
+    book_id = _apply_schema(cfg, raw_store)
+    raw_store.put_pool_book_mark(book_id, 4)
+
+    # 1. pause fails to write: logs mark_unavailable, does not log rounds_paused, prints status, exits 1.
+    write_marker = "PAUSE_WRITE_SECRET_MARKER"
+    write_fail_store = _ClosableMarkStore(
+        raw_store,
+        on_put_pause=lambda _paused, _real: (_ for _ in ()).throw(
+            ConnectionError(f"pause write failed: {write_marker}")
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        rc_pause_fail = fence_cli.main(["pause"], settings=cfg, store=write_fail_store)
+    assert rc_pause_fail == 1
+    assert raw_store.get_pool_rounds_paused() is False
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage() == "auction_fence.mark_unavailable error_type=ConnectionError"
+        for r in caplog.records
+    )
+    assert not any(r.getMessage() == "auction_fence.rounds_paused" for r in caplog.records)
+    pause_fail_status = _extract_status_lines(caplog)
+    assert len(pause_fail_status) == 1
+    assert pause_fail_status[0][1]["ledger_mark"] == 4
+    assert pause_fail_status[0][1]["rounds_paused"] is False
+    assert write_marker not in (caplog.text + capsys.readouterr().err)
+
+    # 2. resume fails to write: logs mark_unavailable, does not log rounds_resumed, exits 1.
+    raw_store.put_pool_rounds_paused(True)
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        rc_resume_fail = fence_cli.main(["resume"], settings=cfg, store=write_fail_store)
+    assert rc_resume_fail == 1
+    assert raw_store.get_pool_rounds_paused() is True
+    assert any(
+        r.levelno == logging.ERROR
+        and r.getMessage() == "auction_fence.mark_unavailable error_type=ConnectionError"
+        for r in caplog.records
+    )
+    assert not any(r.getMessage() == "auction_fence.rounds_resumed" for r in caplog.records)
+    resume_fail_status = _extract_status_lines(caplog)
+    assert len(resume_fail_status) == 1
+    assert resume_fail_status[0][1]["rounds_paused"] is True
+
+    # 3. status when ledger_mark works but rounds_paused cannot be read: rounds_paused is null, exits 1.
+    read_marker = "PAUSE_READ_SECRET_MARKER"
+    read_fail_store = _ClosableMarkStore(
+        raw_store,
+        on_get_pause=lambda _real: (_ for _ in ()).throw(
+            ValueError(f"corrupt pause row: {read_marker}")
+        ),
+    )
+    caplog.clear()
+    with caplog.at_level(logging.DEBUG):
+        rc_read_fail = fence_cli.main(["status"], settings=cfg, store=read_fail_store)
+    assert rc_read_fail == 1
+    mark_errors = [
+        r for r in caplog.records if r.getMessage().startswith("auction_fence.mark_unavailable ")
+    ]
+    assert len(mark_errors) == 1
+    assert mark_errors[0].getMessage() == "auction_fence.mark_unavailable error_type=ValueError"
+    read_fail_status = _extract_status_lines(caplog)
+    assert len(read_fail_status) == 1
+    assert read_fail_status[0][1]["ledger_mark"] == 4
+    assert read_fail_status[0][1]["rounds_paused"] is None
+    assert read_marker not in (caplog.text + capsys.readouterr().err)

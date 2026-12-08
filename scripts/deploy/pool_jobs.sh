@@ -40,16 +40,6 @@ if ! SECRET_NAMES="$(gc secrets list --format='value(name)' 2>/dev/null)"; then
   exit 1
 fi
 
-join_env_vars() {
-  local IFS='|'
-  printf '^|^%s' "$*"
-}
-
-join_comma() {
-  local IFS=','
-  printf '%s' "$*"
-}
-
 deploy_pool_job() {
   local job_name="$1"
   local args="$2"
@@ -95,27 +85,15 @@ deploy_pool_job() {
   fi
 }
 
-# Both jobs receive TR_AUCTION_ENABLED=true in both dark and live modes: the
-# schema job refuses to run when disabled, and whether minute rounds execute is
-# governed solely by whether the operator has resumed the schedule below.
-common_env_vars=(
-  "TR_ENVIRONMENT=worker"
-  "TR_SERVICE_SURFACE=control"
-  "TR_STORAGE_BACKEND=spanner-clickhouse"
-  "TR_GCP_PROJECT_ID=${PROJECT_ID}"
-  "TR_SPANNER_INSTANCE_ID=${SPANNER_INSTANCE_ID}"
-  "TR_SPANNER_DATABASE_ID=${SPANNER_DATABASE_ID}"
-  "TR_SPANNER_POOL_SIZE=2"
-  "TR_AUCTION_ENABLED=true"
-  "TR_AUCTION_DATABASE_URL=${POOL_DATABASE_URL}"
-  "TR_AUCTION_DATABASE_AUTH=gcp-iam"
-  "TR_AUCTION_DATABASE_CA_PEM=${POOL_DATABASE_CA_PEM}"
-)
+# Both jobs get TR_AUCTION_ENABLED=true in dark and in live, because the schema
+# job refuses to run when it is off, and the round job is the tool that runs
+# rounds by hand, or by the schedule, while the worker is idle.
+pool_build_common_env_vars "true"
 
 # Schema job: never scheduled and never executed by releases; the operator runs
 # it manually when preparing or migrating the exchange database.
-schema_set_env_vars="$(join_env_vars "${common_env_vars[@]}")"
-schema_set_secrets="TR_SENTRY_DSN=trustedrouter-sentry-dsn:latest"
+schema_set_env_vars="$(pool_join_env_vars "${POOL_COMMON_ENV_VARS[@]}")"
+schema_set_secrets="$POOL_BASE_SET_SECRETS"
 deploy_pool_job \
   "$POOL_SCHEMA_JOB_NAME" \
   "-m,trusted_router.token_auction.schema_cli" \
@@ -131,63 +109,17 @@ deploy_pool_job \
 # grade per minute), the lapse sweep skips grants locked by another
 # transaction, and the ledger worker needs no lock: the credit ledger answers
 # each event id once, so a second worker's calls are replays that move nothing.
-#
-# Only the round job enables the operational analytics outbox: its heartbeat
-# (job:auction-tick) is recorded through the Store's operational outbox and
-# would be dropped without it.
-#
-# Plain e-mail sender settings for the round job: these literals must equal
-# rollout.sh's TR_AWS_REGION and TR_SES_* entries; a test in
-# tests/test_pool_deploy.py holds them to it.
-round_email_env_vars=(
-  "TR_AWS_REGION=us-east-1"
-  "TR_SES_FROM_EMAIL=hello@account.trustedrouter.com"
-  "TR_SES_FROM_NAME=TrustedRouter"
-  "TR_SES_CONFIGURATION_SET=trustedrouter-account"
-  "TR_SES_AUTH_FROM_EMAIL=verify@auth.trustedrouter.com"
-  "TR_SES_AUTH_FROM_NAME=TrustedRouter"
-  "TR_SES_AUTH_CONFIGURATION_SET=trustedrouter-auth"
-  "TR_SES_ALERT_FROM_EMAIL=alerts@alerts.trustedrouter.com"
-  "TR_SES_ALERT_FROM_NAME=TrustedRouter Alerts"
-  "TR_SES_ALERT_CONFIGURATION_SET=trustedrouter-alerts"
-  "TR_SES_NOTICES_FROM_EMAIL=notices@notices.trustedrouter.com"
-  "TR_SES_NOTICES_FROM_NAME=TrustedRouter"
-  "TR_SES_NOTICES_CONFIGURATION_SET=trustedrouter-notices"
-)
-
-round_secret_bindings=("$schema_set_secrets")
-missing_email_secrets=()
-if grep -Fxq -- "trustedrouter-aws-access-key-id" <<<"$SECRET_NAMES"; then
-  round_secret_bindings+=("TR_AWS_ACCESS_KEY_ID=trustedrouter-aws-access-key-id:latest")
-else
-  missing_email_secrets+=("trustedrouter-aws-access-key-id")
+pool_build_round_secrets "$SECRET_NAMES"
+if [ -n "$POOL_MISSING_EMAIL_SECRETS_LIST" ]; then
+  log "Pool round job: e-mail secret(s) absent (${POOL_MISSING_EMAIL_SECRETS_LIST}); the round job will not be able to send e-mail."
 fi
-if grep -Fxq -- "trustedrouter-aws-secret-access-key" <<<"$SECRET_NAMES"; then
-  round_secret_bindings+=("TR_AWS_SECRET_ACCESS_KEY=trustedrouter-aws-secret-access-key:latest")
-else
-  missing_email_secrets+=("trustedrouter-aws-secret-access-key")
-fi
-if [ "${#missing_email_secrets[@]}" -gt 0 ]; then
-  missing_email_secrets_list="${missing_email_secrets[0]}"
-  if [ "${#missing_email_secrets[@]}" -gt 1 ]; then
-    missing_email_secrets_list="${missing_email_secrets_list}, ${missing_email_secrets[1]}"
-  fi
-  log "Pool round job: e-mail secret(s) absent (${missing_email_secrets_list}); the round job will not be able to send e-mail."
-fi
-round_set_secrets="$(join_comma "${round_secret_bindings[@]}")"
-
-round_env_vars=(
-  "${common_env_vars[@]}"
-  "TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=true"
-  "${round_email_env_vars[@]}"
-)
-round_set_env_vars="$(join_env_vars "${round_env_vars[@]}")"
+pool_build_round_env "true"
 deploy_pool_job \
   "$POOL_ROUND_JOB_NAME" \
   "-m,trusted_router.token_auction.tick_cli,--budget-seconds,40" \
   "150s" \
-  "$round_set_env_vars" \
-  "$round_set_secrets"
+  "$POOL_ROUND_SET_ENV_VARS" \
+  "$POOL_ROUND_SET_SECRETS"
 
 gc run jobs add-iam-policy-binding "$POOL_ROUND_JOB_NAME" \
   --region="$TR_POOL_REGION" \

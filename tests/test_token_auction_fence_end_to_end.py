@@ -739,6 +739,12 @@ def test_e2e_credit_store_mark_write_fails_three_ticks_then_recovers(
                 raise ConnectionError("transient credit store write outage")
             raw_store.put_pool_book_mark(book_id, mark)
 
+        def get_pool_rounds_paused(self) -> bool:
+            return raw_store.get_pool_rounds_paused()
+
+        def put_pool_rounds_paused(self, paused: bool) -> None:
+            raw_store.put_pool_rounds_paused(paused)
+
     cfg = _make_cfg(pg_dsn, scratch_schema)
     service = build_auction_service(cfg, store=_FlakyMarkStore())  # type: ignore[arg-type]
     try:

@@ -2983,6 +2983,12 @@ def test_tick_and_cli_with_real_worker_and_failing_credit_store(
         def put_pool_book_mark(self, book_id: str, mark: int) -> None:
             self._marks.put_pool_book_mark(book_id, mark)
 
+        def get_pool_rounds_paused(self) -> bool:
+            return self._marks.get_pool_rounds_paused()
+
+        def put_pool_rounds_paused(self, paused: bool) -> None:
+            self._marks.put_pool_rounds_paused(paused)
+
     cfg = Settings(
         _env_file=None,
         environment="test",
@@ -7296,3 +7302,297 @@ class _FailingPartsBook:
 
     def __getattr__(self, name: str) -> Any:
         raise RuntimeError(f"no {name}")
+
+
+def test_service_tick_when_fence_paused_runs_no_work_and_reports_no_errors() -> None:
+    """A paused fence runs no round, sweep, or drain and returns an error-free paused report."""
+    parts_run: list[str] = []
+
+    class _PausedFence:
+        def check(self) -> FenceReport:
+            return FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=7)
+
+        def require_verified(self) -> None:
+            return None
+
+    class _CountingBook:
+        def book_id(self) -> str:
+            return "0123456789ab"
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return (
+                RestingOrders(grade="advanced", open_orders=2, open_quantity=9, pending_orders=1),
+            )
+
+        def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+            parts_run.append("round")
+            raise AssertionError("round must not run when paused")
+
+        def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+            parts_run.append("sweep")
+            raise AssertionError("sweep must not run when paused")
+
+    class _CountingWorker:
+        def drain(self, *_args: object, **_kwargs: object) -> Any:
+            parts_run.append("drain")
+            raise AssertionError("drain must not run when paused")
+
+    service = AuctionService(
+        book=_CountingBook(),  # type: ignore[arg-type]
+        worker=_CountingWorker(),
+        fence=_PausedFence(),
+        fee_bps=200,
+        grades=("advanced", "efficient"),
+    )
+    report = service.tick(budget_seconds=40.0, clock=_FakeClock())
+    assert parts_run == []
+    assert report.rounds == ()
+    assert report.sweep == SweepReport(
+        lapsed_grants=0,
+        calls=0,
+        more_remain=False,
+        budget_exhausted=False,
+        error_type=None,
+        duration_ms=0,
+    )
+    assert report.ledger == LedgerDrainReport(
+        applied=0,
+        refused=0,
+        failed=0,
+        calls=0,
+        reached_end=False,
+        budget_exhausted=False,
+        error_type=None,
+        duration_ms=0,
+    )
+    assert report.error_count == 0
+    assert report.has_errors is False
+    assert report.all_failed is False
+    assert report.book_id == "0123456789ab"
+    assert report.fence == FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=7)
+    assert report.resting == (
+        RestingOrders(grade="advanced", open_orders=2, open_quantity=9, pending_orders=1),
+    )
+
+
+def test_tick_cli_paused_report_logs_info_skips_heartbeat_and_email_and_exits_zero(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """After a paused report, tick_cli logs at INFO, skips heartbeat and email, and exits 0."""
+    cfg = Settings(
+        _env_file=None,
+        environment="test",
+        auction_enabled=True,
+        auction_database_url="postgresql://user:pw@localhost/auction",
+    )
+    paused_report = TickReport(
+        rounds=(),
+        sweep=SweepReport(
+            lapsed_grants=0,
+            calls=0,
+            more_remain=False,
+            budget_exhausted=False,
+            error_type=None,
+            duration_ms=0,
+        ),
+        ledger=LedgerDrainReport(
+            applied=0,
+            refused=0,
+            failed=0,
+            calls=0,
+            reached_end=False,
+            budget_exhausted=False,
+            error_type=None,
+            duration_ms=0,
+        ),
+        error_count=0,
+        rounds_duration_ms=0,
+        duration_ms=5,
+        book_id="0123456789ab",
+        fence=FenceReport(outcome=FenceOutcome.PAUSED, ledger_mark=3),
+        resting=(),
+    )
+    fake_service = _FakeCliService(report=paused_report)
+    forbid_heartbeat = _ForbiddenCalls("paused run must not write a heartbeat")
+    forbid_announce = _ForbiddenCalls("paused run must not run announce_pauses")
+    forbid_pending = _ForbiddenCalls("paused run must not run pending_pauses")
+    forbid_sender = _ForbiddenCalls("paused run must not check sender_available")
+
+    with caplog.at_level(logging.INFO):
+        rc = tick_cli.main(
+            ["--no-align"],
+            settings=cfg,
+            service=fake_service,
+            heartbeat=forbid_heartbeat,
+            announce_pauses=forbid_announce,
+            pending_pauses=forbid_pending,
+            sender_available=forbid_sender,
+        )
+    assert rc == 0
+    assert fake_service.closed is True
+    assert forbid_heartbeat.calls == []
+    assert forbid_announce.calls == []
+    assert forbid_pending.calls == []
+    assert forbid_sender.calls == []
+    report_records = [r for r in caplog.records if r.getMessage().startswith("auction_tick.report ")]
+    assert len(report_records) == 1
+    assert report_records[0].levelno == logging.INFO
+    parsed = json.loads(report_records[0].getMessage().removeprefix("auction_tick.report "))
+    assert parsed["fence"]["outcome"] == "paused"
+    assert parsed["rounds"] == []
+    assert parsed["error_count"] == 0
+
+
+def test_unavailable_and_unused_credit_stores_refuse_rounds_pause_methods() -> None:
+    """Unavailable and schema-only credit store stand-ins raise on the pause switch methods."""
+    from trusted_router.token_auction import schema_cli
+
+    unavailable = service_mod._UnavailableCreditStore("ConnectionError")
+    with pytest.raises(service_mod._UnavailableDrainError) as get_err:
+        unavailable.get_pool_rounds_paused()
+    assert get_err.value.error_type == "ConnectionError"
+    with pytest.raises(service_mod._UnavailableDrainError) as put_err:
+        unavailable.put_pool_rounds_paused(True)
+    assert put_err.value.error_type == "ConnectionError"
+
+    unused = schema_cli._UnusedCreditStore()
+    with pytest.raises(RuntimeError):
+        unused.get_pool_rounds_paused()
+    with pytest.raises(RuntimeError):
+        unused.put_pool_rounds_paused(True)
+
+
+def test_tick_runner_runs_multiple_rounds_handles_raise_and_closes_in_order(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """TickRunner reuses one store and service across runs, returns (1, None) on raise, and reports close status."""
+    original_store = _STORE_PROXY.target
+    fleet_mod.reset_for_tests()
+    try:
+        configure_store(InMemoryStore())
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://user:pw@localhost/auction",
+        )
+        events: list[str] = []
+
+        class _ClosableStore(InMemoryStore):
+            def __init__(self, *, close_error: Exception | None = None) -> None:
+                super().__init__()
+                self._close_error = close_error
+
+            def close(self) -> None:
+                events.append("store.close")
+                if self._close_error is not None:
+                    raise self._close_error
+
+        class _MultiRunService:
+            def __init__(
+                self,
+                outcomes: list[TickReport | Exception],
+                *,
+                close_error: Exception | None = None,
+            ) -> None:
+                self._outcomes = list(outcomes)
+                self._close_error = close_error
+                self.calls = 0
+
+            def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
+                _ = (budget_seconds, clock)
+                self.calls += 1
+                nxt = self._outcomes.pop(0)
+                if isinstance(nxt, Exception):
+                    raise nxt
+                return nxt
+
+            def close(self) -> None:
+                events.append("service.close")
+                if self._close_error is not None:
+                    raise self._close_error
+
+        built_store = _ClosableStore()
+        ok_report = _sample_tick_report(round_outcomes=(RoundOutcome.CLEARED,))
+        fail_report = _sample_tick_report(
+            round_outcomes=(RoundOutcome.ERROR, RoundOutcome.ERROR),
+            sweep_error="OperationalError",
+            ledger_error="OperationalError",
+        )
+        svc = _MultiRunService([ok_report, RuntimeError("tick-boom"), fail_report])
+        runner = tick_cli.build_tick_runner(
+            cfg,
+            store_factory=lambda _s, **_k: built_store,
+            service_factory=lambda _s, *, store: svc,
+        )
+        assert runner is not None
+        assert runner.store is built_store
+        assert runner.built_store is built_store
+        assert runner.store_failure is None
+        assert _STORE_PROXY.target is built_store
+
+        heartbeats: list[str] = []
+        with caplog.at_level(logging.INFO):
+            rc1, rep1 = runner.run_once(
+                heartbeat=lambda target, *, settings: heartbeats.append(target),
+                pending_pauses=lambda *_a, **_k: 0,
+            )
+            rc2, rep2 = runner.run_once(
+                heartbeat=lambda target, *, settings: heartbeats.append(target),
+                pending_pauses=lambda *_a, **_k: 0,
+            )
+            rc3, rep3 = runner.run_once(
+                heartbeat=lambda target, *, settings: heartbeats.append(target),
+                pending_pauses=lambda *_a, **_k: 0,
+            )
+
+        assert (rc1, rep1) == (0, ok_report)
+        assert (rc2, rep2) == (1, None)
+        assert (rc3, rep3) == (1, fail_report)
+        assert svc.calls == 3
+        assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+        assert runner.close() is True
+        assert events == ["service.close", "store.close"]
+
+        # Close failure on service alone returns False while still closing built store.
+        events.clear()
+        ok_store_for_bad_svc = _ClosableStore()
+        bad_svc = _MultiRunService([], close_error=OSError("svc-close-boom"))
+        runner_bad_svc = tick_cli.build_tick_runner(
+            cfg,
+            store_factory=lambda _s, **_k: ok_store_for_bad_svc,
+            service_factory=lambda _s, *, store: bad_svc,
+        )
+        assert runner_bad_svc is not None
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            assert runner_bad_svc.close() is False
+        assert events == ["service.close", "store.close"]
+        assert any(r.getMessage().startswith("auction_tick.close_failed ") for r in caplog.records)
+        assert not any(
+            r.getMessage().startswith("auction_tick.store_close_failed ") for r in caplog.records
+        )
+
+        # Close failure on built store alone also returns False after closing service first.
+        events.clear()
+        bad_store = _ClosableStore(close_error=OSError("store-close-boom"))
+        ok_svc_for_bad_store = _MultiRunService([])
+        runner_bad_store = tick_cli.build_tick_runner(
+            cfg,
+            store_factory=lambda _s, **_k: bad_store,
+            service_factory=lambda _s, *, store: ok_svc_for_bad_store,
+        )
+        assert runner_bad_store is not None
+        caplog.clear()
+        with caplog.at_level(logging.ERROR):
+            assert runner_bad_store.close() is False
+        assert events == ["service.close", "store.close"]
+        assert not any(
+            r.getMessage().startswith("auction_tick.close_failed ") for r in caplog.records
+        )
+        assert any(
+            r.getMessage().startswith("auction_tick.store_close_failed ") for r in caplog.records
+        )
+    finally:
+        fleet_mod.reset_for_tests()
+        configure_store(original_store)
