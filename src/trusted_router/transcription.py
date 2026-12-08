@@ -33,7 +33,7 @@ class TranscriptionModel:
 
     @property
     def response_formats(self) -> tuple[str, ...]:
-        return ("json",) if self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
+        return ("json",) if self.provider == "deepinfra" or self.token_billed or self.id == "mistralai/voxtral-mini-3b-2507" else ("json", "verbose_json")
 
     def quote(self, duration_ms: int) -> int:
         if type(duration_ms) is not int or not 1 <= duration_ms <= 600_000:
@@ -74,8 +74,18 @@ if _PRICES["unit"] != "microdollars":
     raise ValueError("Invalid transcription price unit")
 
 
+DEEPINFRA_AUDIO = {
+    "qwen/qwen3-asr-0.6b": "Qwen/Qwen3-ASR-0.6B",
+    "qwen/qwen3-asr-1.7b": "Qwen/Qwen3-ASR-1.7B",
+    "nvidia/nemotron-3.5-transcribe": "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+}
+
 TRANSCRIPTION_MODELS = {
     spec.id: spec for spec in (
+        *(TranscriptionModel(mid, native.split("/")[1], "deepinfra", native,
+                             minute_cost_microdollars=_PRICES["minute_prices"][mid],
+                             pricing_source="https://api.deepinfra.com/models/list")
+          for mid, native in DEEPINFRA_AUDIO.items()),
         TranscriptionModel("mistralai/voxtral-small-24b", "Voxtral Small 24B", "tinfoil", "voxtral-small-24b", input_token_cost=_PRICES["token_prices"]["mistralai/voxtral-small-24b"]["input"], output_token_cost=_PRICES["token_prices"]["mistralai/voxtral-small-24b"]["output"], pricing_source="https://inference.tinfoil.sh/v1/models"),
         TranscriptionModel("openai/whisper-large-v3-turbo", "Whisper Large V3 Turbo", "tinfoil", "whisper-large-v3-turbo", request_cost_microdollars=_PRICES["request_prices"]["openai/whisper-large-v3-turbo"], pricing_source="https://inference.tinfoil.sh/v1/models"),
         TranscriptionModel("openai/whisper-1", "OpenAI Whisper", "openai", "whisper-1", minute_cost_microdollars=_PRICES["minute_prices"]["openai/whisper-1"], pricing_source="https://developers.openai.com/api/docs/models/whisper-1"),

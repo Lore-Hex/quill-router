@@ -3,7 +3,7 @@
   "provider": "deepinfra",
   "source": "https://api.deepinfra.com/v1/openai/models",
   "generated_at": "2026-12-07T08:59:48Z",
-  "model_count": 132,
+  "model_count": 138,
   "models": [
     {
       "id": "z-ai/glm-5.2",
@@ -3817,6 +3817,137 @@
       "input_token_price_per_m": 60000,
       "output_token_price_per_m": 180000,
       "cached_input_token_price_per_m": 12000
+    },
+    {
+      "display_name": "inclusionAI/Ling-3.2-flash",
+      "title": "inclusionAI/Ling-3.2-flash",
+      "model_type": "chat",
+      "input_modalities": [
+        "text",
+        "image"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "endpoints": [
+        "chat/completions"
+      ],
+      "status": 1,
+      "id": "inclusionai/ling-3.2-flash",
+      "upstream_id": "inclusionAI/Ling-3.2-flash",
+      "supported_features": [
+        "tools",
+        "structured-outputs",
+        "json-mode",
+        "reasoning"
+      ],
+      "context_length": 262144,
+      "limits_source": "placeholder",
+      "input_token_price_per_m": 300000,
+      "output_token_price_per_m": 900000,
+      "cached_input_token_price_per_m": 60000
+    },
+    {
+      "display_name": "NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+      "title": "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "nvidia/nemotron-3.5-transcribe",
+      "upstream_id": "nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "billing_unit": "audio_minute",
+      "audio_minute_price_microdollars": 2000
+    },
+    {
+      "display_name": "Qwen3-ASR-0.6B",
+      "title": "Qwen/Qwen3-ASR-0.6B",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-asr-0.6b",
+      "upstream_id": "Qwen/Qwen3-ASR-0.6B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "billing_unit": "audio_minute",
+      "audio_minute_price_microdollars": 200
+    },
+    {
+      "display_name": "Qwen3-ASR-1.7B",
+      "title": "Qwen/Qwen3-ASR-1.7B",
+      "model_type": "audio",
+      "input_modalities": [
+        "audio"
+      ],
+      "output_modalities": [
+        "transcription"
+      ],
+      "endpoints": [
+        "audio/transcriptions"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-asr-1.7b",
+      "upstream_id": "Qwen/Qwen3-ASR-1.7B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "billing_unit": "audio_minute",
+      "audio_minute_price_microdollars": 450
+    },
+    {
+      "display_name": "Qwen3-Reranker-0.6B",
+      "title": "Qwen/Qwen3-Reranker-0.6B",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-reranker-0.6b",
+      "upstream_id": "Qwen/Qwen3-Reranker-0.6B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "context_length": 32768,
+      "input_token_price_per_m": 10000,
+      "output_token_price_per_m": 0
+    },
+    {
+      "display_name": "Qwen3-Reranker-8B",
+      "title": "Qwen/Qwen3-Reranker-8B",
+      "model_type": "rerank",
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "scores"
+      ],
+      "endpoints": [
+        "rerank"
+      ],
+      "status": 1,
+      "id": "qwen/qwen3-reranker-8b",
+      "upstream_id": "Qwen/Qwen3-Reranker-8B",
+      "pricing_source": "https://api.deepinfra.com/models/list",
+      "context_length": 32768,
+      "input_token_price_per_m": 50000,
+      "output_token_price_per_m": 0
     }
   ],
   "price_scale": "microdollars_per_million"

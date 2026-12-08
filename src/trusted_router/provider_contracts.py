@@ -297,8 +297,15 @@ BASETEN_SYSTEMONE_MODEL_IDS: frozenset[str] = frozenset({
 # to a fleet before it can serve these. Older gateways send hosted decisions to
 # /evaluate, which Baseten does not serve.
 BASETEN_SYSTEMONE_GATEWAY_REGIONS = frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
+COHERE_COMMAND_NATIVE = frozenset({"command-r7b-12-2024", "command-r-08-2024", "command-r-plus-08-2024"})
 # QCP #1044 runs these exact new or repaired native routes on GCP only.
 QCP_1044_GCP_ROUTES = frozenset({
+    *(("cohere", "cohere/" + native) for native in COHERE_COMMAND_NATIVE),
+    ("deepinfra", "qwen/qwen3-reranker-0.6b"),
+    ("deepinfra", "qwen/qwen3-reranker-8b"),
+    ("deepinfra", "qwen/qwen3-asr-0.6b"),
+    ("deepinfra", "qwen/qwen3-asr-1.7b"),
+    ("deepinfra", "nvidia/nemotron-3.5-transcribe"),
     ("perceptron-inc", "perceptron/perceptron-mk1.5"),
     ("bfl", "black-forest-labs/flux-3-image-klein"),
     ("baseten", "decision-models/baseten-bison-latest"),

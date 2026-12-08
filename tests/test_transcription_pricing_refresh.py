@@ -21,6 +21,13 @@ def sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for spec in transcription.TRANSCRIPTION_MODELS.values():
         if spec.provider == "openai":
             pages[spec.pricing_source] = "Transcription Cost / minute $0.0065"
+        elif spec.provider == "deepinfra":
+            pages[spec.pricing_source] = json.dumps([
+                {"model_name": native, "type": "automatic-speech-recognition",
+                 "pricing": {"type": "input_length", "cents_per_input_sec": cents}}
+                for native, cents in (("Qwen/Qwen3-ASR-0.6B", 0.000333), ("Qwen/Qwen3-ASR-1.7B", 0.00075),
+                                      ("nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B", 0.00333333))
+            ])
         elif spec.upstream_id in {"voxtral-mini-transcribe-3", "voxtral-small-transcribe-3"}:
             pages[spec.pricing_source] = """<table><tr><th>Model</th><th>Input</th><th>Cached input</th><th>Output</th></tr>
             <tr><td>Voxtral Mini Transcribe 3</td><td>$0.0035 /Min</td><td>-</td><td>-</td></tr>
@@ -179,6 +186,18 @@ def test_all_sources_refresh_and_update_checked_date(sources):
     path, _, _ = sources
     assert transcription.refresh() == 0
     assert json.loads(path.read_text())["checked_on"] == datetime.now(UTC).date().isoformat()
+
+
+def test_native_audio_tariff_rejects_duplicate_or_wrong_unit(sources):
+    _, pages, _ = sources
+    model = "qwen/qwen3-asr-0.6b"
+    rows = json.loads(pages[url(model)])
+    assert transcription.parse_price(model, json.dumps(rows)) == 200
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, json.dumps(rows + [rows[0]]))
+    rows[0]["pricing"]["type"] = "tokens"
+    with pytest.raises(ValueError):
+        transcription.parse_price(model, json.dumps(rows))
 
 
 def test_workflow_reports_transcription_holds_and_preserves_pipefail():

@@ -63,6 +63,7 @@ from trusted_router.provider_contract import (
 )
 from trusted_router.provider_contracts import (
     BASETEN_SYSTEMONE_PREFIX,
+    COHERE_COMMAND_NATIVE,
     INPUT_ONLY_PROVIDER_MODELS,
     PREPAID_PROVIDER_HOLD_REASONS,
     baseten_systemone_model_reviewed,
@@ -1178,6 +1179,7 @@ def _supplemental_provider_models_and_endpoints(
         "google-vertex",
         "fireworks",
         "deepinfra",
+        "cohere",
         "deepseek",
         "grok",
         "gmi",
@@ -1304,6 +1306,11 @@ def _supplemental_provider_models_and_endpoints(
             upstream_id = raw_model.get("upstream_id")
             if not isinstance(upstream_id, str) or not upstream_id:
                 upstream_id = model_id
+            if feed == "cohere" and (upstream_id not in COHERE_COMMAND_NATIVE
+                                     or model_id != "cohere/" + upstream_id
+                                     or raw_model.get("endpoints") != ["chat/completions"]
+                                     or raw_model.get("model_type") != "chat"):
+                continue
             if provider_model_operator_held(provider_slug, model_id, upstream_id):
                 continue
             if _is_provider_deprecated_model(provider_slug, model_id, upstream_id, at=at):
