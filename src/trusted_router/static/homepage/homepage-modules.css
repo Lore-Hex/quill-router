@@ -179,7 +179,6 @@ details.was[open] summary{margin-bottom:12px}
 /* footer mock */
 .trft{background:var(--tr-color-surface-bg);color:var(--tr-color-text-primary);font-family:var(--sans)}
 .trft .cols{display:grid;grid-template-columns:1.6fr repeat(5,1fr);gap:28px;padding:44px 48px 36px}
-
 .trft .live{display:inline-flex;align-items:center;gap:8px;white-space:nowrap;font:400 12px/1 var(--mono);color:var(--tr-color-text-secondary);border:1px solid var(--tr-legacy-29332d, #29332D);padding:7px 9px;align-self:flex-start}
 .trft .live i{width:6px;height:6px;border-radius:50%;background:var(--tr-color-accent-base)}
 .trft .col{display:flex;flex-direction:column;gap:9px}
