@@ -33,6 +33,7 @@ Index:
 - [DNS-vendor-split symptoms (Cloudflare vs Cloud DNS)](#dns-vendor-split)
 - [Adding a cloud (and when it is allowed to be called done)](#adding-a-cloud)
 - [Authorize-time billing-pause gate](#billing-pause-gate)
+- [Pool (the token auction): first run, going live, stopping](#pool)
 
 ---
 
@@ -2220,3 +2221,709 @@ went off has finished and until the pending decide rows have drained. The
 ticket's lifetime does not bound that wait: a call that outlives its ticket
 still presents it on the snapshot-sync retry. The drain worker's apply path does not read the route, so
 an older drain worker applies decide rows correctly; the limit is the router.
+
+---
+
+## <a id="pool"></a>Pool (the token auction): first run, going live, stopping
+
+Pool's exchange is its own PostgreSQL database: Cloud SQL instance
+`exchange-pg`, database `exchange`, private address only, IAM logins. Which
+service and which account reach it is in the
+[design](design/token-auction.md) ("How it runs", "Where it runs"). This
+section covers what a release deploys, the one-time first run, going live,
+stopping, and what to watch. Each step below is a command and the proof
+that it worked. No release and no job runs any of these commands.
+
+### What a release does
+
+One repository variable, `TR_POOL_DEPLOY`, decides, and every release reads
+it afresh:
+
+| `TR_POOL_DEPLOY` | The service (`scripts/deploy/rollout.sh`) | The jobs (`scripts/deploy/pool_jobs.sh`) |
+| --- | --- | --- |
+| unset or `0` | No Pool setting and no extra cloud call: the release as it was before Pool. | Nothing: the script makes no cloud call at all. |
+| `dark` | The database settings, with `TR_AUCTION_ENABLED=false`: Pool stays closed. | Both jobs are created or re-imaged. The schedule is created PAUSED if it does not exist. |
+| `1` | The database settings with `TR_AUCTION_ENABLED=true`, and the workspaces Pool is open to. | As `dark`. |
+| anything else | The release is refused before it takes the deploy lock: nothing changes. | The script stops before any cloud call. |
+
+The jobs are in `us-central1`, the database's region, and run as the control
+service's account, the only identity with a login on the exchange:
+
+- `trusted-router-pool-schema` applies the schema. Nothing schedules it and
+  no release runs it: only the command in "First run" executes it (5
+  minute limit).
+- `trusted-router-pool-round` runs one minute's round. It runs at once,
+  for the minute it started in; only a start in the last 5 seconds of a
+  minute waits, for that minute's end. It clears each grade, then lapses
+  grants and drains the exchange's ledger outbox inside a 40 second budget
+  (150 second limit).
+- `trusted-router-pool-round-every-minute` is the Cloud Scheduler job that
+  starts the round job every minute. A release creates it paused and after
+  that never changes it, whatever its state: whether rounds run is
+  decided by the `resume` and `pause` commands below and by nothing else.
+  To change its definition,
+  delete it; the next release recreates it, paused. The cadence is one run
+  a minute and one round per grade per calendar minute, and the database
+  enforces the second: the book refuses another round for a grade inside
+  the same calendar minute of the database's clock, whatever started the
+  run (a retry, an overlap, a run by hand). No setting changes that, and no
+  release passes one.
+
+A release creates the schedule in steps, because Cloud Scheduler cannot
+create a job paused: at a once-a-year cadence first (`0 0 1 1 *`), then
+paused, and only then at every minute. A release that could not finish
+says what it left. Usually that is the schedule at the once-a-year cadence,
+and the next release finishes it. That cadence does fire, once: a schedule
+left `ENABLED` at it starts one round at 00:00 UTC on 1 January, so pause it
+(the command under "Stopping") rather than leave it. Two cases need a
+command:
+
+- The message says the schedule is in a state a release cannot finish
+  (`UPDATE_FAILED`, which a failed update leaves and from which a pause is
+  refused), or it carries a delete command. Delete the schedule; the next
+  release creates it again, paused:
+
+  ```sh
+  gcloud scheduler jobs delete trusted-router-pool-round-every-minute \
+    --project=quill-cloud-proxy --location=us-central1
+  ```
+
+  Proof: after the next release, the `describe` in step 2 of "First run"
+  prints `PAUSED` and `* * * * *`.
+
+- A line starts with `CRITICAL:`. The schedule may be running every minute
+  without having been resumed. Pause it with the command under
+  "Stopping" below, which has its proof, and if the pause is refused,
+  delete it as above.
+
+Two more messages are about the creation itself. Both end the release
+with an error:
+
+- `could not read Cloud Scheduler job`: the release could not tell whether
+  the schedule exists. It takes the schedule to be absent only when gcloud
+  answers `NOT_FOUND`; a read that fails any other way, a refused
+  permission included, stops the release at that point. Nothing about the
+  schedule was changed and none was created. Read it with the `describe`
+  in step 2 of "First run", and release again once it can be read.
+- `was not confirmed`: gcloud reported the creation as failed. A creation
+  can take effect and still be reported as failed, which would leave the
+  schedule `ENABLED` at the once-a-year cadence, so the release tries to
+  pause it and reads the state back. The message says which it found:
+  - `a pause was attempted and confirmed`: the schedule exists and reads
+    `PAUSED`. The next release finishes the creation.
+  - `a pause was attempted and NOT confirmed`: the schedule may exist
+    `ENABLED` at the once-a-year cadence, or may not exist. Read it with
+    the `describe` in step 2 of "First run". If it prints `ENABLED`, pause
+    it with the command under "Stopping", which has its proof. If there is
+    no schedule, the next release creates it.
+
+A run that starts in a minute's last 5 seconds waits for the next minute,
+and a slow one can run into the next, so two executions can be alive at
+once. Nothing prevents
+that, and it is harmless: a second matcher on a grade is refused by the
+grade's row lock and, once the first has cleared, by the rule of one round
+per calendar minute; the sweep skips rows another run holds; and the
+ledger work takes no lock, because the credit ledger answers each event id
+once, so a second run's calls for the same order are replays that move no
+money.
+
+A release re-images the service first and the jobs some minutes later, so
+for those minutes the round job runs the previous image. A change the
+service and the round must agree on has to work across that window, or the
+schedule is paused across that release.
+
+A release reads the database's address and its server certificate authority
+from the instance itself (`gcloud sql instances describe exchange-pg`), each
+time, so neither is kept in this repository or in its variables. It reads
+the certificate authority in force at that moment and no other: rotating
+the instance's server certificate authority needs a release right after it,
+and until that release the service and the jobs still trust the old one and
+cannot connect. The release identity needs `cloudsql.instances.get` for the
+read, which its project-wide `roles/viewer` includes
+([ci-identities](runbooks/ci-identities.md)).
+
+Everything a release with Pool switched on can refuse is checked first, by
+`scripts/deploy/pool_preflight.sh`: in the release's `admit-cloud` job,
+before the release takes the deploy lock, and at the top of
+`scripts/deploy-gcp.sh`. It refuses an unknown value of the variable, `1`
+without the list of workspaces, a read of the instance that fails, an
+instance with no single private address, and one with no usable certificate
+authority. A refusal there says which, changes nothing and leaves nothing
+to recover, and every release after it is refused the same way until the
+cause is gone or the variable is back at `0`. The same checks run again
+where the values are used (the warm step and the Pool jobs step). A refusal
+there needs the instance to have changed while the release was running; it
+stops the release before that step deploys anything, and the deploy lock is
+then recovered as after any failed release
+([Production deployment mutex](#deployment-mutex)).
+
+Nothing is inherited from the serving revision. A release path that does not
+carry the variable (a break-glass run, or `scripts/deploy-gcp.sh` from a
+shell where it is not exported) deploys the service WITHOUT Pool's settings:
+Pool closes at the service, while the jobs and the schedule stay as they
+are. Export `TR_POOL_DEPLOY`, and with `1` also
+`TR_AUCTION_ALLOWED_WORKSPACES`, in that shell first.
+
+A release prints none of the connection string, the database's address, the
+certificate authority or the list of workspaces, and its refusals blank them
+out of anything gcloud says. gcloud's HTTP logging would undo that: with it
+on, every read of the service or of a job prints the settings that service
+or job carries. A release with Pool switched on therefore turns that logging
+off for the Pool scripts' own calls (`CLOUDSDK_CORE_LOG_HTTP=false`), and
+that is all it covers. So this is a rule: while the service or the jobs
+carry Pool's settings, do not switch gcloud's HTTP logging on (the
+`--log-http` flag, `CLOUDSDK_CORE_LOG_HTTP`, or `core/log_http` in a gcloud
+configuration) in any workflow, step or shell whose output other people can
+read. That includes a release run with the variable back at `0` while the
+serving revision still carries the settings: such a release switches nothing
+off.
+
+### First run (once)
+
+The database starts empty, and its login may only use what it owns. So the
+first run lends the login the instance's admin role for the one step that
+creates the schema, and takes it back. Do steps 3 to 5 in one sitting: the
+role is lent only for the minutes between them.
+
+1. Arm the wiring dark and let one release run (the next merge that
+   deploys, or `gh workflow run deploy.yml -R Lore-Hex/quill-router`):
+
+   ```bash
+   gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
+   ```
+
+2. Check that the release left the schedule paused:
+
+   ```bash
+   gcloud scheduler jobs describe trusted-router-pool-round-every-minute \
+     --project=quill-cloud-proxy --location=us-central1 \
+     --format='value(state,schedule)'
+   ```
+
+   It prints `PAUSED` and `* * * * *`. Anything else means the creation
+   did not finish. If the state is `ENABLED`, pause it with the command
+   under "Stopping". Then read the release's "Deploy the Pool jobs
+   (opt-in)" step: it says what it left. A schedule left `ENABLED` or
+   `PAUSED` at the cadence `0 0 1 1 *` is finished by the next release. In
+   any other state a pause is refused and a later release may not be able
+   to finish it: "What a release does" above says what to do then.
+
+3. Lend the admin role to the login:
+
+   ```bash
+   gcloud sql users assign-roles trusted-router-control-run@quill-cloud-proxy.iam \
+     --project=quill-cloud-proxy --instance=exchange-pg \
+     --type=CLOUD_IAM_SERVICE_ACCOUNT --database-roles=cloudsqlsuperuser
+   ```
+
+   Proof: the login's roles now name `cloudsqlsuperuser`.
+
+   ```bash
+   gcloud sql users describe trusted-router-control-run@quill-cloud-proxy.iam \
+     --project=quill-cloud-proxy --instance=exchange-pg --format=json
+   ```
+
+4. Run the schema job once:
+
+   ```bash
+   gcloud run jobs execute trusted-router-pool-schema \
+     --project=quill-cloud-proxy --region=us-central1 --wait
+   ```
+
+   Proof: one line, `auction_schema.applied`, whose JSON says
+   `"schema":"auction"`, `"schema_created":true` and lists the three grades
+   under `added_grades`. It also carries the book's identity as `book_id`,
+   twelve hexadecimal characters: write it down for step 6.
+
+   ```bash
+   gcloud logging read \
+     'resource.type="cloud_run_job" AND resource.labels.job_name="trusted-router-pool-schema" AND "auction_schema."' \
+     --project=quill-cloud-proxy --freshness=30m --limit=5 --format='value(textPayload)'
+   ```
+
+   A failed execution says why: `auction_schema.settings_error` (the job's
+   settings do not validate), `auction_schema.init_failed` (the Store or the
+   service could not be built), or a traceback from the database driver
+   (read the same job's log without the `"auction_schema."` term). This is
+   the first login through the database's IAM binding, so a refused login
+   shows up here: if it is refused for lack of `cloudsql.instances.login`,
+   suspect the condition on that binding (quill-cloud-infra, the
+   exchange-postgres module). Whatever the outcome, do step 5 before you
+   look into it.
+
+   `schema.sql` describes the finished schema and carries no upgrade
+   statements: the job creates the tables and indexes that are missing,
+   replaces the functions and triggers, and never alters a table that
+   exists. That is right only for a database that has never held the
+   schema, so this first production run must be against the empty
+   database. A database is never emptied and used again: a new book is a
+   new database, with an identity of its own. The identity is one row in
+   `auction_book_identity`, written by this first run and never changed
+   afterwards. Every ledger event id carries it, which keeps one book's
+   events apart from every other book's, and the credit ledger remembers
+   event ids for ever. A hold and its return are named by the order id,
+   which whoever places the order chooses. So in a book that started again
+   under an identity already used, an order id used before would have its
+   hold and its return answered from what the credit ledger recorded for
+   the earlier book, instead of being applied. (Payments are named by a
+   grant id with a random part and would not collide.)
+
+   After this first run, running the job again is NOT how a change to
+   `schema.sql` reaches production. It would apply part of the change and
+   not the rest: a new table, a new index and a changed function or
+   trigger would arrive, and a changed column, constraint or default of a
+   table that exists would not, with nothing said. A change to
+   `schema.sql` needs its own reviewed step.
+
+5. Take the role back:
+
+   ```bash
+   gcloud sql users assign-roles trusted-router-control-run@quill-cloud-proxy.iam \
+     --project=quill-cloud-proxy --instance=exchange-pg \
+     --type=CLOUD_IAM_SERVICE_ACCOUNT --revoke-existing-roles
+   ```
+
+   Proof: the `describe` of step 3 no longer names `cloudsqlsuperuser`.
+
+6. Prove the first run worked. The first four checks are the ones in the
+   header of the module that created the database (quill-cloud-infra,
+   `modules/gcp/exchange-postgres`); the fifth is the book's identity:
+
+   - The login is no longer a member of `cloudsqlsuperuser`: the proof of
+     step 5.
+   - The schema job run once more still succeeds: repeat step 4. This time
+     the line says `"schema_created":false` and an empty `added_grades`.
+   - The schema and its tables are owned by the login. The second success
+     is the evidence: without the lent role, a login that did not own a
+     table is refused at that table's first `CREATE INDEX IF NOT EXISTS`
+     ("must be owner of table"), and one without rights on the schema at
+     the first `CREATE TABLE IF NOT EXISTS` ("permission denied for
+     schema"). PostgreSQL makes both checks before it looks whether the
+     object exists (checked on PostgreSQL 17). No other login exists that
+     could have created them.
+   - An ordinary round still runs:
+
+     ```bash
+     gcloud run jobs execute trusted-router-pool-round \
+       --project=quill-cloud-proxy --region=us-central1 --wait \
+       --update-env-vars=TR_OPERATIONAL_ANALYTICS_OUTBOX_ENABLED=false
+     ```
+
+     It logs one `auction_tick.report` line with a round per grade and the
+     `book_id` that the schema job printed (read it as in step 4, with the
+     job name `trusted-router-pool-round` and the text `"auction_tick."`).
+     The
+     override keeps this one execution from recording the heartbeat, which
+     is the point: a recorded heartbeat starts the staleness clock under
+     "What to watch", and the schedule is still paused. With the override
+     the job has nowhere to write the heartbeat, so after the report it
+     logs `auction_tick.heartbeat_failed error_type=RuntimeError` at ERROR
+     (the same search shows it), and the execution still succeeds: a
+     heartbeat that cannot be written does not change the exit status.
+
+     The execution should end well inside its 150 second limit (the list
+     under "What to watch" shows how long it ran): starting up, the wait
+     for the end of the minute when it starts in a minute's last 5 seconds,
+     and the round's 40 second budget all have to fit.
+   - The identity row exists, and a second run of the schema job leaves it
+     unchanged: the `book_id` on the second run's `auction_schema.applied`
+     line (the second check above) is the one the first run printed in
+     step 4. A different value, or none, stops you here: do not go live.
+     The same twelve characters are the middle of every ledger event id of
+     this book (`auction_hold:<identity>:<order>`), for as long as it
+     exists.
+
+### Going live
+
+Going live needs the order routes, and they are not on this branch: until
+their own change is in the release image nothing takes an order, and
+nothing reads `TR_AUCTION_ALLOWED_WORKSPACES` (the service ignores a
+setting it does not know). Stop after the first run until then: the steps
+below would pass `1` and the list to a service that uses neither. Before
+step 1, check that the image has a setting for the list in
+`src/trusted_router/config.py`.
+
+1. Say who Pool is open to. The list is a repository secret, not a
+   variable: this repository's run logs are public and print a step's
+   variables.
+
+   ```bash
+   gh secret set TR_AUCTION_ALLOWED_WORKSPACES --repo Lore-Hex/quill-router \
+     --body '<workspace id>,<workspace id>'
+   ```
+
+   Ids are separated by commas, with no spaces. The single character `*`
+   opens Pool to every workspace. With `TR_POOL_DEPLOY=1` and no list the
+   release refuses to deploy: to the service an absent list means everyone,
+   so a list that failed to arrive must not pass for a decision.
+
+   Proof: the secret is listed with the time it was set (its value is never
+   shown):
+
+   ```bash
+   gh secret list --repo Lore-Hex/quill-router
+   ```
+
+2. Switch the service on and let one release run:
+
+   ```bash
+   gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body 1
+   ```
+
+   Proof: the release's warm step logs which it deployed, on a line that
+   carries `Pool deploy: live for` after the log's time of day: the number
+   of listed workspaces, or
+   every workspace.
+
+3. Start the rounds:
+
+   ```bash
+   gcloud scheduler jobs resume trusted-router-pool-round-every-minute \
+     --project=quill-cloud-proxy --location=us-central1
+   ```
+
+   Proof: the `describe` in step 2 of "First run" prints `ENABLED` and
+   `* * * * *`, and within two minutes the round job logs an
+   `auction_tick.report` line (read it as in step 4 of "First run", with
+   the job name `trusted-router-pool-round` and the text
+   `"auction_tick."`).
+
+   An order placed between steps 2 and 3 waits with no hold taken. The
+   first run after the resume takes its hold (a run does its ledger work
+   after its matching), so it can be matched from the next run, a minute
+   later.
+
+4. After the first test pause of an offer, do the two proofs under "The
+   pause email" below.
+
+5. Before any planned stop of more than a few minutes (a pause of the
+   schedule, or `dark`), cancel the test orders that rest first: what
+   rests stays held through the stop, and with `dark` set there is no
+   cancel (see "Stopping"). This needs the order routes in the deployed
+   image.
+
+   A cancel ends the order; it does not return the hold. The return is
+   written once none of the order's granted work is outstanding, and the
+   round job applies it. So before a pause of the schedule, let the rounds
+   run until every cancelled order's hold is back. Before `dark` with the
+   schedule left running the cancel is enough: the rounds go on and apply
+   the returns.
+
+   Proof: each of those orders has the status `canceled`, and, before a
+   pause, the round job has logged `auction_ledger.applied` with
+   `kind=release` and the order's `order_id` for each of them.
+
+### The pause email
+
+When a provider's offer is paused, the provider is told by email. The
+service that answers the gateway does not send that email: it is not given
+the mail credentials. The round job sends it, in a step that sends the
+notices that are waiting. That step is not on this branch; it arrives with
+the order routes.
+
+A paused offer shows as paused in the provider portal whether or not the
+email could be sent. The portal is the record, and the email is only a
+notice: a provider who got no email has still been paused, and can see it.
+
+The round job is given what the control service's own sender needs, the
+way the service gets it:
+
+- the mail account's two keys, as Secret Manager bindings:
+  `TR_AWS_ACCESS_KEY_ID` from `trustedrouter-aws-access-key-id` and
+  `TR_AWS_SECRET_ACCESS_KEY` from `trustedrouter-aws-secret-access-key`,
+  each bound only if the secret exists;
+- `TR_AWS_REGION` and the `TR_SES_` settings, with the values
+  `scripts/deploy/rollout.sh` gives the service.
+
+The job runs as the control service's account, which reads those two
+secrets for the service today, so nothing new is granted. If either secret
+is absent, the release's "Deploy the Pool jobs (opt-in)" step says which,
+and the job sends no mail until a release finds both.
+
+Proof, after the first test pause:
+
+- The provider's email arrived.
+- The round job logged `auction_tick.announced` with `pauses=` above zero,
+  at INFO (read it as in step 4 of the first run, with the job name
+  `trusted-router-pool-round` and the text `".announce"`). A run with
+  nothing to send logs no such line.
+
+The names of the step's log lines are provisional: they are the ones the
+change that adds the step uses before it has landed, to be checked against
+its code when it does. It has two more, both at ERROR.
+`auction_tick.announce_failed` (with `error_type=`) says the step itself
+failed; it changes neither the job's exit status nor the heartbeat.
+`auction_tick.announce_unsent` (with `pending=` and
+`reason=sender_disabled` or `reason=credit_store_unavailable`) comes once
+a run when notices are waiting and the job cannot send them. Each
+delivery has lines of its own; "What to watch" lists them all.
+
+### Stopping
+
+Before a planned stop of more than a few minutes, know how many orders
+rest in the book, because their holds stay held until the round job runs
+again. Nothing shows that number yet: the minute's report does not carry
+it, no page lists the whole book, and the exchange admits only the control
+service's login. This is a limit of the first version. While Pool is open
+only to the test workspaces on the allow-list, whoever stops it knows what
+rests, having placed it. A count of open orders for each grade in the
+minute's report is required before Pool opens beyond those workspaces, the
+same gate as the fence for a restored book (below). The query, for
+whatever can run it:
+
+```sql
+SELECT grade, status, count(*) AS orders,
+       sum(hold_microdollars) AS hold_amounts_microdollars
+FROM auction.auction_orders
+WHERE status IN ('pending_new', 'new', 'partially_filled')
+GROUP BY grade, status
+ORDER BY grade, status;
+```
+
+The last column adds up the hold amounts of those orders. It is not the
+money held now: the hold of a `pending_new` order has not been taken yet.
+
+Until the report carries the count, plan a long stop as if orders rest.
+
+To stop the rounds, now:
+
+```bash
+gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
+  --project=quill-cloud-proxy --location=us-central1
+```
+
+Proof: the `describe` in step 2 of "First run" prints `PAUSED`, beside
+the cadence the schedule had: `* * * * *` when running rounds were
+stopped, `0 0 1 1 *` when an unfinished creation was paused.
+
+No release undoes this. An execution already started finishes its round
+(at most 150 seconds). While the schedule is paused nothing does a round's
+work:
+
+- No matching. Open orders and offers stay in the book as they are.
+- No expiry. Only a round expires an order, so an order past its deadline
+  stays open, and its hold stays held, until a round after you resume
+  expires it. What is left of its hold is released once none of its granted
+  work is outstanding: at once if it has none, otherwise when its last
+  grant finishes or lapses.
+- No lapse of grants that were offered and never claimed, or claimed and
+  never finished.
+- No ledger work. Every money movement of the exchange is an instruction in
+  its ledger outbox (`hold`, `charge`, `release`), and the round job is the
+  only thing that applies them today. So money already held stays held; an
+  order placed now gets no hold and cannot be matched until a run has taken
+  it; a cancel is recorded and, once the order has no granted work left,
+  its release is written, but the refund reaches the account only when the
+  instruction is applied; a provider's earnings for delivered work wait the
+  same way.
+
+A pause loses nothing and applies nothing twice. Instructions are applied
+in the order they were written for each order, each under its own event id,
+so the first run after `resume` carries on where the last one stopped.
+
+What each off state means for orders that already rest in the book:
+
+- **The schedule paused, whatever the variable says.** Only a round
+  expires an order, and only the round job applies the return of a hold.
+  So while the job does not run no order expires and no hold goes back: a
+  long stop leaves buyers' money held until the job runs again. The first
+  round of each grade after a resume expires every one of its orders that
+  is past its deadline, in that one round. What is left of each one's
+  hold goes back once none of its granted work is outstanding: at once if
+  it has none, otherwise when its last grant finishes or lapses. The
+  return is then applied by that run's drain, or by later runs' when the
+  queue is longer than one run's 40 second budget.
+- **`dark` with the schedule running.** The jobs are given the market
+  setting as on in `dark` too, so the rounds go on: orders expire at their
+  deadlines and their holds go back. This is the state that runs the book
+  down.
+- **`dark` with the schedule paused** (between the first run and going
+  live, and after "stop everything"): nothing new comes in, and nothing
+  that rests expires or is returned.
+
+Cancelling a resting order, once the order routes are in the image: with
+the schedule paused and Pool open, the service records the cancel and the
+refund waits for the round job, like every ledger instruction. With the
+market setting off (`dark`) there is no cancel and no status: the service
+does not open the exchange while the setting is off, and the order routes
+answer 503 `pool_unavailable` without reading the book. So an order that
+should not rest through `dark` is cancelled before the variable is set;
+after that it can only be left to expire at its deadline, while the
+rounds run. An order placed with a key that has since been deleted cannot
+be looked up or cancelled either. (The order routes are not on this
+branch; these answers are their contract.)
+
+Pausing is the stop for when the rounds themselves are the problem. To close
+Pool to new orders and let it run down, set `TR_POOL_DEPLOY` back to `dark`,
+release (proof: the release's warm step logs
+`Pool deploy: dark (settings passed, Pool closed)`), and leave the schedule
+running: rounds keep expiring orders at
+their deadlines and, as their granted work finishes or lapses, returning
+what is left of their holds.
+
+To stop everything, do both: `dark`, a release, and once the book has run
+down, the pause. Setting the variable to `0` afterwards takes Pool's
+settings off the service at the next release; no release removes the jobs
+or the schedule, which stay as they were left (delete them with
+`gcloud run jobs delete` and `gcloud scheduler jobs delete` if they are to
+go).
+
+### Before and after a restore of the exchange database
+
+This is a rule, not advice.
+
+**Before** the exchange database is restored to an earlier moment (from a
+backup, or to a point in time), switch the market off. Stop the rounds:
+
+```bash
+gcloud scheduler jobs pause trusted-router-pool-round-every-minute \
+  --project=quill-cloud-proxy --location=us-central1
+```
+
+Proof: the `describe` in step 2 of "First run" prints `PAUSED`.
+
+Then close the service to orders, and let one release run:
+
+```bash
+gh variable set TR_POOL_DEPLOY --repo Lore-Hex/quill-router --body dark
+```
+
+Proof: the release's warm step logs
+`Pool deploy: dark (settings passed, Pool closed)`.
+
+The service takes orders until that release has finished, so the restore
+waits for it. (`0` closes the service as well; `dark` keeps the jobs on
+the release image.) The stale-heartbeat page under "What to watch" fires
+while the schedule is paused; here that is expected.
+
+**After** the restore, the market stays off until the book has been
+reconciled with the credit ledger by hand. No command switches it back on
+before that: not the `resume` of the schedule, not `TR_POOL_DEPLOY=1`, and
+not a round run by hand. The credit ledger is not restored with the book,
+so after a restore the ledger is ahead of the book: charges it has already
+paid would be paid again for work that clears again, and holds taken in
+the lost interval stay debited with no order behind them.
+
+Nothing in the code detects a restored book. A fence that does is planned
+and not built, and there is no tool for the reconciliation yet, so this
+rule is the only protection.
+
+A failover of the database's regional pair is not a restore: it loses
+nothing, and none of this applies.
+
+### What to watch
+
+- **The heartbeat.** A round that was not a total failure records
+  `job:auction-tick`. A run that could not write it logs
+  `auction_tick.heartbeat_failed` at ERROR, with the error's type and where
+  it was raised, and keeps its exit status: the missing heartbeat is the
+  signal. The remediator pages `heartbeat-stale` for it when the
+  newest one is older than 11 minutes: the schedule is not running the job,
+  or every run is failing. A heartbeat is stamped with the start of its
+  five-minute window, so the page comes some 6 to 11 minutes after the last
+  good run. That includes a schedule paused on purpose: after the first
+  recorded heartbeat, a pause longer than that pages until the schedule is
+  resumed. The
+  heartbeat says the job ran; it does not say that every instruction was
+  applied.
+- **Failed executions.**
+
+  ```bash
+  gcloud run jobs executions list --job=trusted-router-pool-round \
+    --project=quill-cloud-proxy --region=us-central1 --limit=10
+  ```
+
+- **Each minute's report.** `auction_tick.report` is one JSON line per run
+  (`book_id`, rounds, sweep, ledger, `error_count`). `error_count` counts
+  the parts that failed: each grade whose round raised an error, the
+  sweep, and the drain, which counts when it raised an error or left any
+  instruction failed. The line is logged at ERROR when the count is above
+  zero. A partly failed run still records its heartbeat, so this line, not
+  the heartbeat, is where a failing grade or a failing drain shows.
+- **Rounds that were refused.** A round's `refused_reason` is one of four
+  words, and none of them raises `error_count`. `too_soon` is normal: the
+  grade already cleared in this calendar minute, which is what a second
+  run inside one minute gets (a retry, an overlap, a run by hand).
+  `halted`: the grade is halted, and the round only expired orders.
+  `conflict`: another run held the grade at that moment, or the database's
+  clock was not ahead of the grade's last round. `book_refused`: the book
+  refused the round for a reason of its own, such as a round total above
+  its limit; that one is worth a look when it repeats.
+- **Instructions that did not apply.** A single instruction that fails
+  raises `error_count` by one, through the drain, so the report is logged
+  at ERROR. The heartbeat is still recorded as long as some part of the
+  run worked (a grade's round, the sweep or the drain). The failure shows
+  as `"failed"` above zero in the report's `ledger`
+  part (beside `"applied"` and `"refused"`), with one line naming the
+  order: `auction_ledger.failed`, `auction_ledger.hold_unanswered`,
+  `auction_ledger.hold_answer_conflict`, `auction_ledger.invariant_failed`
+  or `auction_ledger.order_error`. A failed instruction is one the run
+  could not confirm as applied. It usually stays pending, keeps the later
+  instructions of its own order waiting (and of no other order), and is
+  tried again by the next run. Not always: the answer conflict below is
+  not tried again, and an instruction is already applied when its mark was
+  written and only the acknowledgment was lost, or when another run
+  completed it in the meantime. Trying again moves no money
+  twice, because the credit ledger answers each event id once. So a
+  `"failed"` that clears by itself was a passing error:
+  `auction_ledger.failed` with `reason=store_error`, a hold the ledger had
+  not answered yet, or an `auction_ledger.order_error` raised by a lost
+  connection to the exchange database. What needs a person is the same
+  instruction failing run after run: the lines carry `order_id`, and
+  `outbox_id` when an instruction was in hand, so compare them across
+  runs. These do not clear by themselves:
+  - `auction_ledger.failed` with `reason=missing_credit_account`: the
+    workspace on the line has no credit account, so a provider's earnings
+    (`charge`) or a buyer's returned hold (`release`) cannot be paid. A
+    charge that waits keeps that order's release waiting behind it.
+  - `auction_ledger.invariant_failed`: the worker refused an instruction
+    because the order's own numbers do not add up. It fails again every run
+    until someone looks.
+  - `auction_ledger.hold_answer_conflict`: the ledger's answer about a hold
+    contradicts the one the exchange already recorded for that order. The
+    recorded answer stands and the instruction is not tried again, so the
+    line comes once: it needs a person the first time.
+  - `auction_ledger.order_error` for the same order run after run: an
+    exception nobody foresaw while that order was being applied; the line
+    names its type and where it was raised. The drain counts the ones
+    raised with no instruction in hand as `order_errors`, which is part of
+    `"failed"`. One such line is worth a look, and has an alert (below).
+- **Pause emails that were not sent.** One search of the round job's log
+  for the text `".announce"` (read as in step 4 of "First run") shows
+  every line of the step that sends them. `auction_tick.announced` is the
+  one that says emails went out. Any other means providers are not being
+  told about pauses. For a whole run: `auction_tick.announce_failed` and
+  `auction_tick.announce_unsent`. For one delivery:
+  `auction_overload.announce_out_of_time`,
+  `auction_overload.announce_not_sent`,
+  `auction_overload.announce_not_attempted`,
+  `auction_overload.announce_no_recipients` and
+  `auction_overload.announce_send_failed`. The names are provisional (see
+  "The pause email"). The pauses themselves stand, and the provider
+  portal shows them.
+- **The oldest unapplied ledger instruction.** Nothing reports its age yet.
+  Until something does: `"reached_end":false` minute after minute means the
+  drain is not getting through the queue inside its budget.
+  `"reached_end":true` means only that the drain read to the end of the
+  queue, not that everything in it was applied, so read `"failed"` beside
+  it: a count above zero minute after minute is one instruction that keeps
+  failing or different ones each time, and the lines' `outbox_id` say
+  which.
+
+One alert is written, on the pattern of
+`scripts/deploy/gateway_reliability.sh` (one policy file each under
+`scripts/deploy/gateway-alerts/`, applied by the "Configure Gateway
+Reliability Alerts" workflow, which no release starts):
+`scripts/deploy/gateway-alerts/pool-ledger-order-error.yaml` fires on any
+`auction_ledger.order_error` line of the round job, that is on
+`order_errors` above zero and on the same exception raised with an
+instruction in hand. It pages only once that workflow has been run since
+the file landed (its `confirmation` input must be `APPLY`; it then runs
+`scripts/deploy/gateway_reliability.sh --apply`). Still owed: a failed
+execution of the
+round job; `auction_tick.report` at ERROR; `"failed"` above zero in the
+report's `ledger` part minute after minute; the other lines that need a
+person; the lines that say a pause email was not sent (an alert on
+them belongs with the change that adds them); and, once the exchange
+reports it, the age of the oldest unapplied
+ledger instruction. Until then only the heartbeat and that one alert page.
