@@ -2734,16 +2734,17 @@ work:
 - No drain of the ledger outbox. Every money movement of the exchange is an
   instruction there (`hold`, `charge`, `release`). With Pool open the
   service applies an order's own instructions as it takes the order, cancels
-  it or settles its work, so money still moves while the schedule is paused.
-  What waits for the round job is what the service could not apply at that
-  moment (it logs `auction_desk.apply_ledger_failed`, or one of the
-  `auction_ledger` lines under "What to watch"), and what only a round
-  starts: the return of an expired order's hold, or of one whose last
+  it or settles its work, so money still moves for the first ten minutes of
+  a pause. What waits for the round job meanwhile is what the service could
+  not apply at that moment (it logs `auction_desk.apply_ledger_failed`, or
+  one of the `auction_ledger` lines under "What to watch"), and what only a
+  round starts: the return of an expired order's hold, or of one whose last
   granted work lapsed.
-
 - After ten minutes, no new order and no new claim: both answer 503
   `pool_unavailable` until a round has run again ("The fence", below). Work
-  already claimed can still be renewed and settled, and orders cancelled.
+  already claimed can still be renewed and settled, and orders cancelled,
+  but every ledger instruction waits for the round job (the service logs
+  `auction_desk.ledger_waits`).
 
 A pause loses nothing and applies nothing twice. Instructions are applied
 in the order they were written for each order, each under its own event id,

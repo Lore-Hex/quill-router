@@ -49,6 +49,7 @@ so instructions appearing behind the previous pass's cursor are never missed.
 
 from __future__ import annotations
 
+import logging
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -89,6 +90,8 @@ from trusted_router.token_auction.pricing import (
     usage_cost_microdollars,
     weighted_tokens,
 )
+
+logger = logging.getLogger(__name__)
 
 # Largest signed 64-bit integer stored in auction_clears.{volume,demand_at_price,supply_at_price}
 # and in bigint identity columns (clear_id, outbox_id).
@@ -565,6 +568,41 @@ def _resting_orders_from_row(row: tuple[Any, ...]) -> RestingOrders:
 # --- Internal transaction helpers -------------------------------------------
 
 
+def _innermost_frame_location(exc: BaseException) -> str:
+    tb = exc.__traceback__
+    if tb is None:
+        return "<unknown>:<unknown>:0"
+    while tb.tb_next is not None:
+        tb = tb.tb_next
+    frame = tb.tb_frame
+    filename = Path(frame.f_code.co_filename).name
+    return f"{filename}:{frame.f_code.co_name}:{tb.tb_lineno}"
+
+
+def _require_running(conn: psycopg.Connection[Any]) -> None:
+    """Read the fence row without locking and refuse when stopped or missing."""
+    row: tuple[Any, ...] | None = None
+    missing_table = False
+    try:
+        row = conn.execute(
+            "SELECT stopped_at FROM auction_fence WHERE singleton"
+        ).fetchone()
+    except errors.UndefinedTable as exc:
+        logger.error(
+            "auction_fence.missing reason=missing_table error_type=%s where=%s",
+            type(exc).__name__,
+            _innermost_frame_location(exc),
+        )
+        missing_table = True
+    if missing_table:
+        raise BookStopped("missing")
+    if row is None:
+        logger.error("auction_fence.missing reason=missing_row")
+        raise BookStopped("missing")
+    if row[0] is not None:
+        raise BookStopped("stopped")
+
+
 def _clock_timestamp(conn: psycopg.Connection[Any]) -> datetime:
     row = conn.execute("SELECT clock_timestamp()").fetchone()
     assert row is not None
@@ -726,7 +764,19 @@ def _check_idempotent_order(
 
 
 class AuctionBook:
-    """Transactional order book for the token auction on PostgreSQL."""
+    """Transactional order book for the token auction on PostgreSQL.
+
+    When ``auction_fence`` marks the book stopped, or when the fence table or
+    row is missing, every method that could move work or money refuses with
+    ``BookStopped`` at the start of its transaction: placing, resuming, lifting
+    suspension on, or changing offers; placing, answering holds for, or
+    canceling orders; running rounds; claiming, renewing, settling, or lapsing
+    grants; and reading or marking pending ledger instructions. Refusing
+    pending ledger reads keeps the ledger worker from moving money while the
+    book may have lost history. Schema setup, grade changes, actions that only
+    take capacity away (pausing, suspending, or withdrawing an offer), and all
+    other readers still run while the book is stopped.
+    """
 
     def __init__(
         self,
@@ -871,6 +921,7 @@ class AuctionBook:
         _require_bool(reveal_provider, "reveal_provider")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             grade_row = conn.execute(
                 "SELECT 1 FROM auction_grades WHERE grade = %s",
                 [grade],
@@ -933,6 +984,7 @@ class AuctionBook:
         """Make a paused offer live, clearing any pause cause."""
         _require_identifier(offer_id, "offer_id")
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             offer = _lock_offer(conn, offer_id)
             if offer.status is OfferStatus.WITHDRAWN:
                 raise RuleError(f"withdrawn offer {offer_id!r} cannot be resumed")
@@ -1061,6 +1113,7 @@ class AuctionBook:
         """Lift an exchange suspension, returning the offer to paused."""
         _require_identifier(offer_id, "offer_id")
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             offer = _lock_offer(conn, offer_id)
             if offer.status is OfferStatus.WITHDRAWN:
                 raise RuleError(f"withdrawn offer {offer_id!r} cannot be revived")
@@ -1118,6 +1171,7 @@ class AuctionBook:
         _require_identifier(offer_id, "offer_id")
         _validate_offer_limit(limit_price, limit_bps)
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             offer = _lock_offer(conn, offer_id)
             if offer.status is OfferStatus.WITHDRAWN:
                 raise RuleError(f"withdrawn offer {offer_id!r} cannot change its limit")
@@ -1150,6 +1204,7 @@ class AuctionBook:
         _require_identifier(offer_id, "offer_id")
         _validate_offer_concurrency(max_concurrency)
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             offer = _lock_offer(conn, offer_id)
             if offer.status is OfferStatus.WITHDRAWN:
                 raise RuleError(f"withdrawn offer {offer_id!r} cannot change its capacity")
@@ -1241,6 +1296,7 @@ class AuctionBook:
             raise RuleError("on_deadline must be an OnDeadline member")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             existing = _select_order(conn, order_id)
             if existing is not None:
                 return _check_idempotent_order(
@@ -1363,6 +1419,7 @@ class AuctionBook:
         _require_bool(refused, "refused")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             order = _lock_order(conn, order_id)
             hold_row = conn.execute(
                 """
@@ -1457,6 +1514,7 @@ class AuctionBook:
         """Cancel an order: closes open work immediately and leaves granted work to settle or lapse."""
         _require_identifier(order_id, "order_id")
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             order = _lock_order(conn, order_id)
             try:
                 new_state = order.state.canceled()
@@ -1540,6 +1598,7 @@ class AuctionBook:
         _require_bool(once_per_minute, "once_per_minute")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             try:
                 grade_row = conn.execute(
                     """
@@ -1968,6 +2027,7 @@ class AuctionBook:
             )
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             effective_limit = limit
             if admit is not None:
                 admitted = admit(conn)
@@ -2086,6 +2146,7 @@ class AuctionBook:
         _require_bounded_int(lease_seconds, "lease_seconds", minimum=1, maximum=MAX_LEASE_SECONDS)
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             row = conn.execute(
                 """
                 SELECT grant_id, clear_id, grade, order_id, buyer, offer_id, seller,
@@ -2196,6 +2257,7 @@ class AuctionBook:
             raise RuleError("cannot report token usage when delivered_quantity is zero")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             # Lock order: grant -> order -> offer -> outbox.
             grant_row = conn.execute(
                 """
@@ -2403,6 +2465,7 @@ class AuctionBook:
             _require_identifier(grade, "grade")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             # Lock order: grants (grant_id ASC, SKIP LOCKED) -> orders (order_id ASC) -> offers (offer_id ASC).
             lapse_now = _clock_timestamp(conn)
             if grade is None:
@@ -2670,6 +2733,7 @@ class AuctionBook:
             _require_identifier(order_id, "order_id")
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             if order_id is None:
                 rows = conn.execute(
                     """
@@ -2707,6 +2771,7 @@ class AuctionBook:
         _require_bounded_int(outbox_id, "outbox_id", minimum=1, maximum=_MAX_BIGINT)
 
         with self._pool.connection() as conn, conn.transaction():
+            _require_running(conn)
             owner_row = conn.execute(
                 "SELECT order_id FROM auction_ledger_outbox WHERE outbox_id = %s",
                 [outbox_id],

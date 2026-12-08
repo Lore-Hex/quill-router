@@ -31,6 +31,7 @@ from trusted_router.token_auction.book import (
     OutboxKind,
     RuleError,
 )
+from trusted_router.token_auction.fence import FenceOutcome, FenceReport
 from trusted_router.token_auction.gateway_desk import (
     GatewayDesk,
     IndexUnavailable,
@@ -208,6 +209,13 @@ def test_order_hold_bounds_and_errors() -> None:
 
 
 def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
+    class _OpenFence:
+        def check(self) -> FenceReport:
+            return FenceReport(outcome=FenceOutcome.OPEN)
+
+        def require_verified(self) -> None:
+            return None
+
     class _DrainOnlyWorker:
         def drain(self, *, limit: int = 100, after_outbox_id: int = 0) -> Any:
             _ = (limit, after_outbox_id)
@@ -216,6 +224,7 @@ def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
     svc_no_apply = AuctionService(
         book=None,  # type: ignore[arg-type]
         worker=_DrainOnlyWorker(),
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced",),
     )
@@ -233,6 +242,7 @@ def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
     svc_no_pool = AuctionService(
         book=None,  # type: ignore[arg-type]
         worker=_ApplyWorker(),
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced",),
         book_pool=None,
@@ -262,6 +272,7 @@ def test_desk_for_requires_apply_and_open_service_with_pool() -> None:
     svc_unopened = AuctionService(
         book=fake_book,  # type: ignore[arg-type]
         worker=_ApplyWorker(),
+        fence=_OpenFence(),
         fee_bps=550,
         grades=("advanced",),
         book_pool=lazy_pool,  # type: ignore[arg-type]

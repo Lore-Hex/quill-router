@@ -658,7 +658,9 @@ verification: an order is registered, and work is claimed, only if a run
 verified the book in the last ten minutes. A book that has just been put
 back has no such verification. The cost is that ten minutes without a
 round, whatever the cause, close Pool to new orders and new claims. Work
-already claimed can still be renewed and settled, and orders canceled.
+already claimed can still be renewed and settled, and orders canceled, but
+the money waits: the ledger instructions stay in the book until a run has
+verified it.
 
 What the fence cannot see is history lost since the last mark: up to a
 minute while the rounds run, and while the schedule is paused, everything

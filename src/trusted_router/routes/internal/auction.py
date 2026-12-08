@@ -204,7 +204,12 @@ def _map_auction_errors() -> Iterator[None]:
         conflict_store_error_types,
         transient_store_error_types,
     )
-    from trusted_router.token_auction.book import ConflictError, NotFoundError, RuleError
+    from trusted_router.token_auction.book import (
+        BookStopped,
+        ConflictError,
+        NotFoundError,
+        RuleError,
+    )
     from trusted_router.token_auction.gateway_desk import (
         IndexUnavailable,
         OrderNotFound,
@@ -219,6 +224,7 @@ def _map_auction_errors() -> Iterator[None]:
     unavailable_errors: tuple[type[Exception], ...] = (
         AuctionUnavailable,
         AuctionPoolConnectionError,
+        BookStopped,
         ViewUnavailable,
         psycopg.OperationalError,
         psycopg.InterfaceError,
