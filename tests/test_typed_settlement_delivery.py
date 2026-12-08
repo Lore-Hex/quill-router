@@ -11,6 +11,12 @@ import pytest
 
 from tests.fakes.spanner import FakeAlreadyExists, _FakeTransaction, make_fake_store
 from tests.fakes.spanner_order import record_statements
+from tests.prepaid_records import (
+    SPEEDS,
+    assert_same_record,
+    narrowest_prepaid_generation,
+    widest_prepaid_generation,
+)
 from trusted_router.operational_analytics import _generation as _generation_from_row
 from trusted_router.operational_analytics_direct import DirectOperationalAnalyticsSink
 from trusted_router.prepaid_usage import POOL_PROVIDER, pool_provider_name
@@ -541,6 +547,39 @@ def test_spanner_prepaid_generation_stores_a_named_provider_as_given(
     assert payload["provider"] == "anthropic"
     assert payload["provider_name"] == "Anthropic"
     assert payload == activity_payload(as_given)
+
+
+@pytest.mark.parametrize("generation_records_enabled", [True, False])
+def test_spanner_prepaid_generation_answers_back_the_widest_and_the_narrowest_record(
+    generation_records_enabled: bool,
+) -> None:
+    # With generation records and with the older entities: the record read
+    # back is the one given, value and type, and the Activity row queued
+    # is the projection of it.
+    store, database = make_fake_store(
+        operational_analytics_outbox_enabled=True,
+        generation_records_enabled=generation_records_enabled,
+    )
+    edges = [
+        widest_prepaid_generation("g" * 128, "w" * 64),
+        narrowest_prepaid_generation("g", "w"),
+    ]
+    for number, speed in enumerate(SPEEDS):
+        with_speed = dataclasses.replace(
+            _prepaid_pool_generation(f"gen-spanner-speed-{number}"), tokens_completion=0,
+        )
+        with_speed.speed_tokens_per_second = speed
+        edges.append(with_speed)
+    for queued, given in enumerate(edges, start=1):
+        as_given = dataclasses.replace(given)
+        assert store.record_prepaid_generation(given) is True
+        assert_same_record(store.get_generation(given.id), as_given)
+        assert store.record_prepaid_generation(given) is False
+        assert_same_record(store.get_generation(given.id), as_given)
+        assert len(database.operational_analytics_outbox) == queued
+        event = database.operational_analytics_outbox[-1]
+        assert event["event_id"] == given.id
+        assert json.loads(str(event["payload"])) == activity_payload(as_given)
 
 
 @pytest.mark.parametrize("generation_records_enabled", [True, False])

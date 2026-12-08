@@ -1133,21 +1133,26 @@ class Store(Protocol):
 
         Refusals. A ``ValueError`` before anything is read or written, the
         same on every backend; ``prepaid_usage.validate_prepaid_generation``
-        lists every rule and their order; what follows is a summary.
+        lists every rule and their order, and says field by field why every
+        store takes what is accepted; what follows is a summary. The record
+        must be exactly a ``Generation`` that holds plain values: text
+        exactly ``str``, a whole number exactly ``int``, a flag exactly
+        ``bool``, never an instance of a subclass.
         ``id`` (at most 128 characters), ``workspace_id`` (64) and
         ``key_hash`` (128) must be text, the two ids not empty, and the two
         ids may hold only ASCII letters and digits and
         ``. _ : -``; ``tool_calls`` must be ``None``, ``app_categories`` a
         list of text and ``tags`` a ``dict`` of text to text (exactly a
-        ``list`` and a ``dict``, not a subclass); no text
-        anywhere in the record may hold a NUL character or a surrogate code
+        ``list`` and a ``dict``), each of at most 1,000 entries; the record
+        may hold at most 32,768 characters of text in all, and no text
+        anywhere in it may hold a NUL character or a surrogate code
         point; the cost and the token counts must be
         whole numbers from zero to 2**63 - 1, and so must each duration
         that is known (``None`` says it is not), and the operator's cost and
         the video duration when known; each client-telemetry
         number that is known must fit its analytics column; the speed must
-        be a finite number of at least zero (a whole number at most
-        2**63 - 1; negative zero is refused), and not so small that the
+        be a float or a whole number from zero to 2**53 (negative zero is
+        refused), and not so small that the
         generation time readers derive from it leaves that range;
         ``usage_type`` must be Credits; no markup and no BYOK reference
         amount; ``created_at`` must be a UTC time written
@@ -1193,8 +1198,8 @@ class Store(Protocol):
         key reads through ``GET /generation`` only the generations it made;
         ``streamed = False`` and ``usage_estimated = False``; ``tool_calls``
         left ``None``; and one ``created_at`` that is the same on every
-        replay. Apart from ``tool_calls``, the method itself does not
-        require these values.
+        replay. Apart from ``usage_type`` and ``tool_calls``, the method
+        itself does not require these values.
 
         Known limits of this version. The usage is not added to any API
         key's usage counter. The credits page's own "used" total does not
@@ -1204,8 +1209,7 @@ class Store(Protocol):
         from the Activity rows does count it: the public app directory, for
         one, adds its tokens to the app the record names, as usage that is
         not confidential (``pool`` is no provider registry key). A record
-        carries no tool calls. No rule bounds the size of a record beyond
-        the three lengths above.
+        carries no tool calls, and at most 32,768 characters of text.
         """
         ...
     def record_client_events_batch(self, payload: dict[str, Any]) -> None: ...
