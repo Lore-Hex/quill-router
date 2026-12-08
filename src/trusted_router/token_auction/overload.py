@@ -22,7 +22,11 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
-from trusted_router.services.email import EmailMessage, get_email_service
+from trusted_router.services.email import (
+    EmailMessage,
+    alert_sender_configured,
+    get_email_service,
+)
 from trusted_router.token_auction.book import NotFoundError, RuleError
 from trusted_router.token_auction.lifecycle import (
     OFFER_PAUSED_FOR_ERRORS,
@@ -820,11 +824,7 @@ def email_overload_pause(
 
 def email_delivery_available(settings: Settings) -> bool:
     """Return True when this process's email service is able to send alerts."""
-    if not (settings.ses_alert_from_email or "").strip():
-        return False
-    if not (settings.ses_alert_configuration_set or "").strip():
-        return False
-    return bool(get_email_service(settings).enabled)
+    return alert_sender_configured(settings) and bool(get_email_service(settings).enabled)
 
 
 def watch_for(settings: Settings, service: AuctionService) -> OverloadWatch:
