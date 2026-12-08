@@ -8,14 +8,16 @@
 # mismatch that lasted.
 #
 # The signal is each workflow's public status badge, read by an uptime check:
-# it says "failing" while the newest finished run on main failed. Both
+# it says "passing" only if the newest finished run on main passed. Both
 # repositories are public, so the check needs no credential and the workflows
 # gain none. Three reads in a row, fifteen minutes, so one bad answer from
 # GitHub notifies no one; GitHub refusing the badge for fifteen minutes does,
 # and then neither check can be seen. The policy closes by itself once a run
 # passes.
 #
-# Not covered: a workflow that stops running keeps its last colour.
+# Not covered: a workflow that stops running keeps its last colour. A skipped
+# run reads as passing, so neither workflow skips after its own main's events
+# (trust-drift.yml checks after a failed deploy too).
 
 locals {
   trust_checks = {
@@ -34,7 +36,7 @@ resource "google_monitoring_uptime_check_config" "trust_check" {
   for_each = local.trust_checks
 
   project      = local.gcp_project_id
-  display_name = "TR Trust: ${each.value.name} is not failing"
+  display_name = "TR Trust: ${each.value.name} is passing"
   period       = "300s"
   timeout      = "10s"
 
@@ -53,11 +55,11 @@ resource "google_monitoring_uptime_check_config" "trust_check" {
     }
   }
 
-  # Not "contains passing": a run skipped because its deploy failed says
-  # neither, and it compared nothing.
+  # Anything but "passing" counts: a cancelled run, or a badge GitHub no longer
+  # words this way, must not look like a check that passed.
   content_matchers {
-    content = "failing"
-    matcher = "NOT_CONTAINS_STRING"
+    content = "passing"
+    matcher = "CONTAINS_STRING"
   }
 
   monitored_resource {
@@ -73,12 +75,12 @@ resource "google_monitoring_alert_policy" "trust_check" {
   for_each = local.trust_checks
 
   project      = local.gcp_project_id
-  display_name = "TR Trust: ${each.value.name} is failing"
+  display_name = "TR Trust: ${each.value.name} is not passing"
   combiner     = "OR"
   severity     = "ERROR"
 
   conditions {
-    display_name = "The workflow's badge read failing, or could not be read, for fifteen minutes"
+    display_name = "The workflow's badge did not read passing for fifteen minutes"
     condition_threshold {
       filter = join(" AND ", [
         "resource.type = \"uptime_url\"",

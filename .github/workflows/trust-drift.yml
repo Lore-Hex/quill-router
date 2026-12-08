@@ -61,9 +61,11 @@ jobs:
     # request can add a workflow with any name, so a workflow_run trigger
     # counts only when it came from this repository's own push or dispatch
     # deploy (tests/test_workflow_run_guard.py).
+    # A deploy that failed counts as well: a skipped run reads as passing on
+    # the status badge infra/trust_check_alerts.tf watches, so skipping here
+    # would clear a red check that nothing had fixed.
     if: >-
       github.repository == 'Lore-Hex/quill-router'
-      && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
       && (github.event_name != 'workflow_run' || (github.event.workflow_run.head_repository.full_name == github.repository && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')))
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

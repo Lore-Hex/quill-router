@@ -903,6 +903,15 @@ def test_a_scheduled_workflow_runs_the_checker_in_strict_mode() -> None:
     assert "pull_request" not in workflow
 
 
+def test_a_failed_deploy_does_not_skip_the_check() -> None:
+    """A skipped run reads as passing on the badge the notification watches."""
+    workflow = yaml.safe_load(
+        (Path(__file__).resolve().parents[1] / ".github/workflows/trust-drift.yml").read_text()
+    )
+
+    assert "conclusion" not in workflow["jobs"]["drift"]["if"]
+
+
 @pytest.mark.parametrize(
     ("passes_on", "status", "checks"), [(1, 0, 1), (3, 0, 3), (4, 0, 4), (9, 1, 4)]
 )
