@@ -298,6 +298,18 @@ def test_non_public_split_surfaces_do_not_serve_openapi(surface: str) -> None:
     assert TestClient(_app(surface)).get("/openapi.json").status_code == 404
 
 
+@pytest.mark.parametrize("hostname", ["aws.trustedrouter.com", "azure.trustedrouter.com"])
+@pytest.mark.parametrize("path", ["/openapi.json", "/bedrock-group-buy"])
+def test_regional_observer_public_documents_redirect(hostname: str, path: str) -> None:
+    from fastapi.testclient import TestClient
+
+    client = TestClient(_app("observer"), base_url=f"https://{hostname}")
+    for method in ("GET", "HEAD"):
+        response = client.request(method, path, follow_redirects=False)
+        assert response.status_code == 301
+        assert response.headers["location"] == f"https://trustedrouter.com{path}"
+
+
 def test_observer_api_reference_redirects_to_public_docs() -> None:
     from fastapi.testclient import TestClient
 

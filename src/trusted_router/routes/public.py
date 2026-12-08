@@ -1363,6 +1363,18 @@ def register_public_routes(app: FastAPI, settings: Settings) -> None:
                 legacy_api_reference
             )
 
+    if settings.service_surface == "observer":
+        @app.api_route("/openapi.json", methods=["GET", "HEAD"], include_in_schema=False)
+        @app.api_route("/bedrock-group-buy", methods=["GET", "HEAD"], include_in_schema=False)
+        def observer_public_document(request: Request) -> RedirectResponse:
+            # Regional marketing hosts link to the public schema and signup
+            # site. Keep private observer origins and other surfaces closed.
+            if request_hostname(request) not in {
+                f"aws.{settings.trusted_domain}", f"azure.{settings.trusted_domain}",
+            }:
+                raise HTTPException(status_code=404)
+            return RedirectResponse(url=f"https://{settings.trusted_domain}{request.url.path}", status_code=301)
+
     def legacy_openapi_spec() -> RedirectResponse:
         return RedirectResponse(url="/openapi.json", status_code=301)
 
