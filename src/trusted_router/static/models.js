@@ -10,6 +10,9 @@
   const showMore = explorer.querySelector("[data-model-show-more]");
   const clearButtons = [...explorer.querySelectorAll("[data-model-clear]")];
   const requestLinks = [...document.querySelectorAll("[data-model-request]")];
+  // The search shortcut is ⌘K on Apple keyboards and Ctrl K everywhere else.
+  const shortcutHint = explorer.querySelector(".models-search-box kbd");
+  if (shortcutHint && !/Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent)) shortcutHint.textContent = "Ctrl K";
   const cards = [...explorer.querySelectorAll("[data-model-card]")];
   const kindTabs = [...explorer.querySelectorAll("[data-model-kind-tab]")];
   const kindRow = explorer.querySelector("[data-model-kind-row]");
@@ -442,6 +445,18 @@
         delete toggle.dataset.loading;
       }
     });
+  });
+
+  // Cards (phones and tablets): a tap anywhere on the card opens its providers, not just the small arrow.
+  // The name link, the copy button and the model ID keep their own behaviour.
+  const cardLayout = window.matchMedia("(max-width: 900px)");
+  explorer.addEventListener("click", (event) => {
+    if (!cardLayout.matches) return;
+    const row = event.target.closest(".models-table-row > tr:first-child");
+    if (!row || event.target.closest("a, button, code, input, select, label")) return;
+    if (String(window.getSelection && window.getSelection()).trim()) return;
+    const toggle = row.querySelector("[data-route-toggle]");
+    if (toggle) toggle.click();
   });
 
   render();

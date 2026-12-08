@@ -132,7 +132,8 @@
       data-privacy="{{ model.privacy_level }}"
       data-origin="{{ model.origin_group }}"
       data-open-weights="{{ 'true' if model.open_weights else 'false' }}"
-      data-search-text="{{ model.search_text }}"
+      {#- Search also finds the privacy tag, the origin country and "open weights", which are filters too. #}
+      data-search-text="{{ model.search_text }} {{ privacy_badge_label.get(model.privacy_level, '')|lower }} {{ (model.origin_country or '')|lower }}{% for option in origin_options if option.id == model.origin_group %} {{ option.label|lower }}{% endfor %}{% if model.open_weights %} open weights{% endif %}"
       data-initial-index="{{ loop.index0 }}"
       data-featured-rank="{{ model.featured_rank if model.featured_rank is not none else '' }}"
       data-input-price="{{ model.prompt_price_sort if model.prompt_price_sort is not none and not is_media else '' }}"
