@@ -13,7 +13,7 @@ from tests.conformance import spanner_ddl
 from tests.conformance import spanner_schema_source as schema
 from tests.conformance.spanner_emulator import require_emulators
 from tests.conformance.spanner_schema_source import ROOT, assert_schema_matches, migration_ddl
-from tests.conformance.spanner_sql_inventory import SRC, assert_complete
+from tests.conformance.spanner_sql_inventory import EXCLUSIONS, SRC, assert_complete
 
 
 def _fixture_git(*args: str, **kwargs):
@@ -53,6 +53,38 @@ def test_new_builder_fails_in_a_copy(tmp_path):
     path = source / "storage_gcp.py"
     path.write_text(path.read_text() + '\ndef unregistered_statement():\n    return _API_KEY_AUTH_CONTEXT_SQL\n')
     with pytest.raises(AssertionError, match="builder inventory changed"):
+        assert_complete(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_call_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    assert_complete(source)
+    path = source / relative
+    # A deliberate mutation in a copy: a Spanner call appended to an excluded file.
+    spanner_call = '\ndef _unreviewed(database):\n    return database.execute_sql("SELECT id FROM tr_entities")\n'
+    path.write_text(path.read_text() + spanner_call)
+    with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* calls execute_sql"):
+        assert_complete(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    path = source / relative
+    path.write_text(path.read_text() + "\nfrom google.cloud import spanner  # noqa: F401\n")
+    with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+        assert_complete(source)
+
+
+@pytest.mark.parametrize("relative", sorted(EXCLUSIONS))
+def test_removed_excluded_file_fails_in_a_copy(tmp_path, relative):
+    source = tmp_path / "src"
+    shutil.copytree(SRC, source)
+    (source / relative).unlink()
+    with pytest.raises(AssertionError, match="stale dialect exclusion"):
         assert_complete(source)
 
 
