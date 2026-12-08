@@ -22,6 +22,7 @@ MANIFEST_PATH = (
 )
 
 MODELS = {
+    "Recraft V4.1 Flash V2": ("recraft/recraft-v4.1-flash-v2", "recraftv4_1_flash_v2"),
     "Recraft V4.1 Utility Pro": ("recraft/recraftv4_1_utility_pro", "recraftv4_1_utility_pro"),
     "Recraft V4.1 Pro": ("recraft/recraftv4_1_pro", "recraftv4_1_pro"),
     "Recraft V4.1 Utility": ("recraft/recraftv4_1_utility", "recraftv4_1_utility"),

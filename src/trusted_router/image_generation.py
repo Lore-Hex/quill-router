@@ -35,6 +35,12 @@ IMAGE_MODEL_IDS: Final[tuple[str, ...]] = (
     "black-forest-labs/flux.1-schnell",
     "decart/lucy-image-2",
     "krea/krea-2-medium",
+    "krea/krea-2-large",
+    "krea/krea-2-medium-turbo",
+    "recraft/recraft-v4.1-flash-v2",
+    "bytedance-seed/seedream-4.5",
+    "bytedance-seed/seedream-5-0-flash",
+    "bytedance-seed/seedream-5-0-pro",
     "fal/flux-1-schnell",
 )
 IMAGE_MODEL_ID_SET: Final[frozenset[str]] = frozenset(IMAGE_MODEL_IDS)
@@ -73,6 +79,12 @@ FIXED_IMAGE_PRICES_MICRODOLLARS: Final[dict[str, dict[str, int]]] = {
     "black-forest-labs/flux.1-schnell": {"1k": 1_364},
     "decart/lucy-image-2": {"480p": 10_000, "720p": 20_000},
     "krea/krea-2-medium": {"1k": 30_000},
+    "krea/krea-2-large": {"1k": 60_000},
+    "krea/krea-2-medium-turbo": {"1k": 15_000},
+    "recraft/recraft-v4.1-flash-v2": {"1k": 7_000},
+    "bytedance-seed/seedream-4.5": {"2k": 40_000},
+    "bytedance-seed/seedream-5-0-flash": {"2k": 18_000},
+    "bytedance-seed/seedream-5-0-pro": {"2k": 90_000},
     "fal/flux-1-schnell": {"1k": 3_146},
 }
 
