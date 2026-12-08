@@ -46,6 +46,12 @@
       "supported_efforts": [],
       "default_effort": null
     },
+    "amazon/ergo-1.0:tee": {
+      "mandatory": true,
+      "default_enabled": true,
+      "supported_efforts": [],
+      "default_effort": null
+    },
     "amazon/nova-2-lite-v1": {
       "mandatory": false,
       "default_enabled": false,
@@ -3191,16 +3197,6 @@
       "default_effort": null
     },
     "z-ai/glm-5.2": {
-      "mandatory": false,
-      "default_enabled": true,
-      "supported_efforts": [
-        "xhigh",
-        "high",
-        "none"
-      ],
-      "default_effort": "high"
-    },
-    "z-ai/glm-5.2:tee": {
       "mandatory": false,
       "default_enabled": true,
       "supported_efforts": [

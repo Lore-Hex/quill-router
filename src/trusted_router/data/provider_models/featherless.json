@@ -4346,7 +4346,7 @@
       "context_length": 32768,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 650000,
       "output_token_price_per_m": 650000
     },
@@ -4369,7 +4369,7 @@
       "context_length": 8192,
       "supported_features": [],
       "routable": false,
-      "routable_reason": "provider-canary-failed",
+      "routable_reason": "awaiting-canary",
       "input_token_price_per_m": 320000,
       "output_token_price_per_m": 1600000
     },
@@ -4594,7 +4594,8 @@
       "title": "google/gemma-4-E4B-it",
       "model_type": "chat",
       "input_modalities": [
-        "text"
+        "text",
+        "image"
       ],
       "output_modalities": [
         "text"
@@ -5270,7 +5271,7 @@
   ],
   "source": "https://api.featherless.ai/v1/models",
   "pricing_source": "https://featherless.ai/docs/request-pricing-and-credits",
-  "generated_at": "2026-12-08T11:27:16Z",
+  "generated_at": "2026-12-08T14:15:22Z",
   "price_scale": "microdollars_per_million",
   "model_count": 215
 }
