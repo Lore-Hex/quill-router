@@ -2537,6 +2537,28 @@ def _minute_report_keys() -> tuple[set[str], set[str]]:
     return every, set(_string_keys(ledger))
 
 
+def _logged_markers() -> set[str]:
+    """The first word of every message a logging call under token_auction/ writes.
+
+    Read from the calls themselves: a name that survives only in a comment,
+    a docstring or some other string is not a line a job can log.
+    """
+    levels = {"debug", "info", "warning", "error", "exception", "critical", "log"}
+    markers: set[str] = set()
+    for source in sorted(TOKEN_AUCTION_DIR.glob("*.py")):
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8"))):
+            if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
+                continue
+            if node.func.attr not in levels:
+                continue
+            for argument in node.args[:2]:
+                if isinstance(argument, ast.Constant) and isinstance(argument.value, str):
+                    if argument.value.split():
+                        markers.add(argument.value.split()[0])
+                    break
+    return markers
+
+
 def _schema_line_keys() -> set[str]:
     """The keys of the JSON the schema job logs, from schema_cli.py."""
     tree = ast.parse((TOKEN_AUCTION_DIR / "schema_cli.py").read_text(encoding="utf-8"))
@@ -2569,11 +2591,6 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
     )
     section = "\n".join(runbook_lines[start_idx:end_idx])
 
-    auction_text = "\n".join(
-        path.read_text(encoding="utf-8")
-        for path in sorted(TOKEN_AUCTION_DIR.iterdir())
-        if path.is_file()
-    )
     inline_tokens = re.findall(r"(?<!`)`([^`\n]+)`(?!`)", section)
 
     log_tokens = sorted(
@@ -2584,8 +2601,10 @@ def test_t19_runbook_pool_section_matches_code_and_deploy_scripts() -> None:
         }
     )
     assert log_tokens
-    missing_log_tokens = [token for token in log_tokens if token not in auction_text]
-    assert missing_log_tokens == [], f"runbook log tokens absent from token_auction/: {missing_log_tokens}"
+    logged_markers = _logged_markers()
+    assert len(logged_markers) > len(log_tokens)
+    missing_log_tokens = [token for token in log_tokens if token not in logged_markers]
+    assert missing_log_tokens == [], f"runbook log lines that no call under token_auction/ logs: {missing_log_tokens}"
 
     quoted_names = sorted(
         {

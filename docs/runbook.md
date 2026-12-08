@@ -2358,11 +2358,13 @@ role is lent only for the minutes between them.
      --format='value(state,schedule)'
    ```
 
-   It prints `PAUSED` and `* * * * *`. Anything else (`ENABLED`, or the
-   cadence `0 0 1 1 *` the creation starts from) means the creation did not
-   finish: pause it with the command under "Stopping", then read the
-   release's "Deploy the Pool jobs (opt-in)" step. The next release finishes
-   an unfinished creation.
+   It prints `PAUSED` and `* * * * *`. Anything else means the creation
+   did not finish. If the state is `ENABLED`, pause it with the command
+   under "Stopping". Then read the release's "Deploy the Pool jobs
+   (opt-in)" step: it says what it left. A schedule left `ENABLED` or
+   `PAUSED` at the cadence `0 0 1 1 *` is finished by the next release. In
+   any other state a pause is refused and a later release may not be able
+   to finish it: "What a release does" above says what to do then.
 
 3. Lend the admin role to the login:
 
@@ -2408,8 +2410,9 @@ role is lent only for the minutes between them.
    look into it.
 
    `schema.sql` describes the finished schema and carries no upgrade
-   statements: the job creates what is missing and never alters a table
-   that exists. That is right only for a database that has never held the
+   statements: the job creates the tables and indexes that are missing,
+   replaces the functions and triggers, and never alters a table that
+   exists. That is right only for a database that has never held the
    schema, so this first production run must be against the empty
    database. A database is never emptied and used again: a new book is a
    new database, with an identity of its own. The identity is one row in
@@ -2421,9 +2424,14 @@ role is lent only for the minutes between them.
    under an identity already used, an order id used before would have its
    hold and its return answered from what the credit ledger recorded for
    the earlier book, instead of being applied. (Payments are named by a
-   grant id with a random part and would not collide.) A change to
-   `schema.sql` after this first run does NOT reach production by running
-   the job again: it needs its own reviewed step.
+   grant id with a random part and would not collide.)
+
+   After this first run, running the job again is NOT how a change to
+   `schema.sql` reaches production. It would apply part of the change and
+   not the rest: a new table, a new index and a changed function or
+   trigger would arrive, and a changed column, constraint or default of a
+   table that exists would not, with nothing said. A change to
+   `schema.sql` needs its own reviewed step.
 
 5. Take the role back:
 
