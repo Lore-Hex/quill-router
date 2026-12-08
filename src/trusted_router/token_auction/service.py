@@ -538,9 +538,12 @@ def _make_pool(
     ca_cert_path: str | None = None,
 ) -> ConnectionPool[Any]:
     configure = _make_connection_configurer(schema)
-    conn_kwargs: dict[str, Any] | None = (
-        {"sslrootcert": ca_cert_path} if ca_cert_path is not None else None
-    )
+    # libpq prefers GSSAPI encryption to TLS, whatever sslmode says, when the
+    # process holds Kerberos credentials. Turned off so that the certificate
+    # check sslmode asks for always happens. This overrides the URL.
+    conn_kwargs: dict[str, Any] = {"gssencmode": "disable"}
+    if ca_cert_path is not None:
+        conn_kwargs["sslrootcert"] = ca_cert_path
     if auth == "password":
         return _SanitizedConnectionPool(
             conninfo=dsn,

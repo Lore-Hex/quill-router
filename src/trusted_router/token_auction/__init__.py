@@ -13,7 +13,7 @@ The rules are pure: ``clearing``, ``lifecycle``, and ``pricing`` do no I/O,
 read no clock, and import nothing from the control plane, so every rule in them
 can be tested exhaustively. ``book`` persists them to the exchange database
 (``schema.sql``), ``ledger`` applies its outbox to the credit ledger, and
-``service``, ``tick_cli``, and ``schema_cli`` wire the pools and scheduled jobs.
+``service``, ``tick_cli``, and ``schema_cli`` wire the pool and scheduled jobs.
 """
 
 from __future__ import annotations

@@ -9,14 +9,17 @@ Exit and heartbeat behaviour:
   (at INFO when error-free, at ERROR when any part failed), record the
   ``job:auction-tick`` heartbeat, and exit 0. When only the ledger part fails
   (the credit store or the worker), the rounds and the sweep still ran, so
-  the job exits 0 with a heartbeat and logs the report at ERROR.
-* The heartbeat is withheld only when every part of the tick failed
+  the job exits 0 and logs the report at ERROR. It records the heartbeat
+  too, unless the credit store itself could not be opened (last point).
+* The heartbeat is withheld when every part of the tick failed
   (``report.all_failed``), which is what happens when the exchange database
   is down: the job exits 1 without recording a heartbeat so the staleness
   alert fires.
-* If writing the heartbeat itself fails, the job logs
-  ``auction_tick.heartbeat_failed`` with the exception's type name and a code
-  location (no exception text) and keeps exit code 0.
+* The heartbeat is written through the credit store. If it cannot be
+  written, because the write fails or because that store could not be
+  opened, the job logs ``auction_tick.heartbeat_failed`` with the
+  exception's type name and a code location (no exception text) and keeps
+  exit code 0. No heartbeat reaches the store, so the staleness alert fires.
 """
 
 from __future__ import annotations
@@ -56,8 +59,8 @@ def align_wait_seconds(now: datetime) -> float:
     late, rarely slightly early. ``main`` samples ``now`` after settings loading
     and service construction: if ``now`` falls in the last
     ``EARLY_START_WINDOW_SECONDS`` (5.0 s) of a UTC minute, returns the time
-    remaining until the minute boundary (at most 5.0 s). Otherwise returns 0.0
-    so late starts run immediately for their scheduled minute.
+    remaining until the minute boundary (at most 5.0 s). Otherwise returns 0.0,
+    so a late start runs at once, in whatever UTC calendar minute it is by then.
     """
     utc_now = now.astimezone(UTC) if now.tzinfo is not None else now.replace(tzinfo=UTC)
     elapsed = utc_now.second + utc_now.microsecond / 1_000_000.0
@@ -141,6 +144,7 @@ def main(
         return 1
 
     built_store: Any | None = None
+    store_failure: tuple[str, str] | None = None
     if service is None:
         if store is None:
             try:
@@ -154,6 +158,7 @@ def main(
                 active_store: Any = built_store
             except Exception as exc:
                 store_error_type = type(exc).__name__
+                store_failure = (store_error_type, _innermost_frame_location(exc))
                 logger.error(
                     "auction_tick.credit_store_unavailable error_type=%s",
                     store_error_type,
@@ -203,6 +208,16 @@ def main(
 
         if report.all_failed:
             exit_code = 1
+        elif store_failure is not None:
+            # The heartbeat is written through the credit store. That store
+            # could not be opened, so the module-level store was never bound
+            # to it: a write now would go to the process's default in-memory
+            # store and be lost without an error.
+            logger.error(
+                "auction_tick.heartbeat_failed error_type=%s where=%s",
+                store_failure[0],
+                store_failure[1],
+            )
         else:
             try:
                 heartbeat(HEARTBEAT_TARGET, settings=active_settings)

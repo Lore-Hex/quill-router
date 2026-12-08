@@ -44,6 +44,7 @@ from trusted_router.config import (
     AUCTION_MAX_OFFERED_GRANT_AGE_SECONDS,
     SERVICE_SURFACE_SECRET_OWNERS,
     Settings,
+    auction_dsn_destinations_are_tcp,
     parse_auction_grades,
     validate_auction_ca_pem,
     validate_auction_database_schema,
@@ -199,6 +200,24 @@ def test_config_import_is_light_and_matches_book_offered_age_bound() -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
+
+
+class _ForbiddenCalls:
+    """A stand-in for something a job must not call.
+
+    The jobs catch ``Exception``, so an ``AssertionError`` raised inside one is
+    swallowed and the job still returns its usual exit code. Every call is
+    therefore recorded too, and the test asserts after ``main`` returns that
+    ``calls`` is empty.
+    """
+
+    def __init__(self, message: str) -> None:
+        self.message = message
+        self.calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def __call__(self, *args: object, **kwargs: object) -> Any:
+        self.calls.append((args, kwargs))
+        raise AssertionError(self.message)
 
 
 def _cold_subprocess_env(empty_dir: Path) -> dict[str, str]:
@@ -428,8 +447,13 @@ def test_auction_enabled_requires_database_url(dsn: str | None) -> None:
             "postgresql://auction:SUPER_SECRET_SURROGATE_PW_\ud800@db.example/auction",
             "SUPER_SECRET_SURROGATE_PW",
         ),
+        (
+            # libpq percent-decodes %ff into a byte that is not UTF-8.
+            "postgresql://auction:SUPER_SECRET_BYTE_PW_%ff@db.example/auction",
+            "SUPER_SECRET_BYTE_PW",
+        ),
     ],
-    ids=["bad_dsn", "bad_ipv6", "lone_surrogate"],
+    ids=["bad_dsn", "bad_ipv6", "lone_surrogate", "percent_encoded_non_utf8"],
 )
 def test_auction_database_url_rejects_malformed_libpq_and_hides_value(
     bad_dsn: str,
@@ -449,6 +473,12 @@ def test_auction_database_url_rejects_malformed_libpq_and_hides_value(
     assert inner_error.__cause__ is None
     assert inner_error.__context__ is None
     assert secret_marker not in str(inner_error)
+    assert type(inner_error) is ValueError
+    assert secret_marker not in repr(inner_error)
+    assert secret_marker.encode() not in b"".join(
+        value if isinstance(value, bytes) else str(value).encode()
+        for value in vars(inner_error).values()
+    )
 
 
 @pytest.mark.parametrize("env_name", ["test", "local", "worker", "production"])
@@ -618,6 +648,115 @@ def test_auction_deployed_environments_refuse_missing_certificate_authority(
                 auction_database_url=dsn,
             ),
         )
+
+
+_SOCKET_DESTINATION_DSNS = [
+    # A Unix socket directory as the host, as key/value pairs and as a URI.
+    "host=/var/run/postgresql dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+    "postgresql://auction@%2Fvar%2Frun%2Fpostgresql/auction?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem",
+    # No host at all: libpq's default destination is a Unix socket.
+    "dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+    "postgresql:///auction?sslmode=verify-ca&sslrootcert=/etc/ssl/ca.pem",
+    # An abstract socket.
+    "host=@auction dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+    # Several destinations, one of them a socket or left empty.
+    "host=db.example,/var/run/postgresql dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+    "host=db.example, dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+    "host=/var/run/postgresql,/run/pg hostaddr=10.0.0.5, dbname=auction user=auction sslmode=verify-ca sslrootcert=/etc/ssl/ca.pem",
+]
+
+
+@pytest.mark.parametrize("dsn", _SOCKET_DESTINATION_DSNS)
+@pytest.mark.parametrize("env_name", ["worker", "canary", "production"])
+def test_auction_deployed_environments_refuse_socket_destinations(
+    dsn: str,
+    env_name: str,
+) -> None:
+    """libpq makes no TLS handshake on a Unix socket, so a deployed environment that
+    asked for a verified certificate would silently get none."""
+    with pytest.raises(ValidationError, match="must name a TCP host for every destination"):
+        Settings(
+            _env_file=None,
+            **_deployed_env_kwargs(
+                env_name,
+                auction_enabled=True,
+                auction_database_url=dsn,
+            ),
+        )
+    # The same connection string with a CA given by setting instead of by sslrootcert.
+    without_rootcert = dsn.replace(" sslrootcert=/etc/ssl/ca.pem", "").replace(
+        "&sslrootcert=/etc/ssl/ca.pem", ""
+    )
+    assert "sslrootcert" not in without_rootcert
+    with pytest.raises(ValidationError, match="must name a TCP host for every destination"):
+        Settings(
+            _env_file=None,
+            **_deployed_env_kwargs(
+                env_name,
+                auction_enabled=True,
+                auction_database_url=without_rootcert,
+                auction_database_ca_pem=_TEST_CA_PEM_1,
+            ),
+        )
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "hostaddr=10.0.0.5 dbname=auction user=auction sslmode=verify-ca sslrootcert=/etc/ssl/ca.pem",
+        "host=db.example hostaddr=10.0.0.5 dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+        "host=db1.example,db2.example dbname=auction user=auction sslmode=verify-full sslrootcert=/etc/ssl/ca.pem",
+        "host=/var/run/postgresql,db2.example hostaddr=10.0.0.5, dbname=auction user=auction sslmode=verify-ca sslrootcert=/etc/ssl/ca.pem",
+        "postgresql://auction@db1.example:5432,db2.example:5432/auction?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem",
+    ],
+)
+@pytest.mark.parametrize("env_name", ["worker", "canary", "production"])
+def test_auction_deployed_environments_accept_tcp_by_address_and_several_hosts(
+    dsn: str,
+    env_name: str,
+) -> None:
+    cfg = Settings(
+        _env_file=None,
+        **_deployed_env_kwargs(env_name, auction_enabled=True, auction_database_url=dsn),
+    )
+    assert cfg.auction_database_url == dsn
+
+
+@pytest.mark.parametrize("env_name", ["local", "test"])
+@pytest.mark.parametrize("dsn", _SOCKET_DESTINATION_DSNS)
+def test_auction_local_and_test_accept_socket_destinations(env_name: str, dsn: str) -> None:
+    cfg = Settings(
+        _env_file=None,
+        environment=env_name,
+        auction_enabled=True,
+        auction_database_url=dsn,
+    )
+    assert cfg.auction_database_url == dsn
+
+
+@pytest.mark.parametrize(
+    ("params", "expected"),
+    [
+        ({}, False),
+        ({"host": ""}, False),
+        ({"host": "db.example"}, True),
+        ({"host": " db.example "}, True),
+        ({"host": "/var/run/postgresql"}, False),
+        ({"host": " /var/run/postgresql"}, False),
+        ({"host": "@auction"}, False),
+        ({"hostaddr": "10.0.0.5"}, True),
+        ({"host": "/var/run/postgresql", "hostaddr": "10.0.0.5"}, True),
+        ({"host": "db1.example,db2.example"}, True),
+        ({"host": "db1.example,"}, False),
+        ({"host": ",db2.example"}, False),
+        ({"host": "db1.example,/run/pg"}, False),
+        ({"host": "db1.example", "hostaddr": "10.0.0.5,"}, False),
+        ({"host": "db1.example,/run/pg", "hostaddr": ",10.0.0.6"}, True),
+        ({"host": "/run/pg,db2.example", "hostaddr": ",10.0.0.6"}, False),
+    ],
+)
+def test_auction_dsn_destinations_are_tcp(params: dict[str, str], expected: bool) -> None:
+    assert auction_dsn_destinations_are_tcp(params) is expected
 
 
 @pytest.mark.parametrize("env_name", ["test", "local", "worker", "canary", "production"])
@@ -1302,6 +1441,83 @@ def test_build_auction_service_removes_ca_file_when_pool_creation_fails(
 
     assert len(created_paths) == 1
     assert not os.path.exists(created_paths[0])
+
+
+@pytest.mark.parametrize("auth", ["password", "gcp-iam"])
+@pytest.mark.parametrize("ca_cert_path", [None, "/etc/ssl/ca.pem"])
+def test_make_pool_turns_gssapi_encryption_off_so_that_sslmode_decides(
+    monkeypatch: pytest.MonkeyPatch,
+    auth: str,
+    ca_cert_path: str | None,
+) -> None:
+    """GSSAPI encryption would replace TLS and skip the certificate check, so the
+    option every connection is opened with must be ``disable``, over the URL's."""
+    opened: list[dict[str, Any]] = []
+
+    def _fake_connect(conninfo: str = "", **kwargs: Any) -> Any:
+        opened.append(conninfo_to_dict(conninfo, **{k: v for k, v in kwargs.items() if k in {"gssencmode", "sslrootcert"}}))
+        raise psycopg.OperationalError("not a real connection")
+
+    pool = service_mod._make_pool(
+        dsn="host=db.example dbname=auction user=auction sslmode=verify-full gssencmode=require",
+        auth=auth,
+        schema="auction",
+        max_size=1,
+        name=f"gss-{auth}",
+        token_provider=(lambda: "token") if auth == "gcp-iam" else None,
+        ca_cert_path=ca_cert_path,
+    )
+    monkeypatch.setattr(pool.connection_class, "connect", _fake_connect)
+    with pytest.raises(service_mod.AuctionPoolConnectionError):
+        pool._connect(timeout=1.0)
+    assert [o["gssencmode"] for o in opened] == ["disable"]
+    assert [o["sslmode"] for o in opened] == ["verify-full"]
+    assert [o.get("sslrootcert") for o in opened] == [ca_cert_path]
+
+
+@pytest.mark.parametrize("auth", ["password", "gcp-iam"])
+def test_make_pool_sets_utc_and_the_exchange_schema_on_real_sessions_for_both_auth_modes(
+    pg_dsn: str,
+    scratch_schema: str,
+    auth: str,
+) -> None:
+    """Both pool classes must run the session set-up on every physical connection.
+
+    The connection asks for a non-UTC session zone through ``options``, so the
+    zone can only read UTC if the pool's ``configure`` callback ran. With
+    ``gcp-iam`` the password comes from the token provider alone.
+    """
+    params = conninfo_to_dict(pg_dsn)
+    static_password = params.pop("password", None)
+    if auth == "password" and static_password is not None:
+        params["password"] = static_password
+    dsn = make_conninfo(**params, options="-c TimeZone=America/Los_Angeles")
+    provided: list[str] = []
+
+    def _token_provider() -> str:
+        # The scratch server has no IAM login: its own password, if it has one,
+        # stands in for the token.
+        provided.append("token")
+        return str(static_password) if static_password is not None else "unused-token"
+
+    pool = service_mod._make_pool(
+        dsn=dsn,
+        auth=auth,
+        schema=scratch_schema,
+        max_size=1,
+        name=f"session-setup-{auth}",
+        token_provider=_token_provider if auth == "gcp-iam" else None,
+    )
+    try:
+        pool.open(wait=True, timeout=10.0)
+        with pool.connection() as conn:
+            zone = conn.execute("SHOW TimeZone").fetchone()
+            search_path = conn.execute("SHOW search_path").fetchone()
+        assert zone is not None and zone[0] == "UTC"
+        assert search_path is not None and search_path[0] in {scratch_schema, f'"{scratch_schema}"'}
+    finally:
+        pool.close()
+    assert (provided != []) is (auth == "gcp-iam")
 
 
 def test_service_book_and_worker_open_lazy_pool_on_first_use_against_real_db(
@@ -3402,8 +3618,9 @@ def test_tick_cli_off_switch_exits_zero_without_connecting_or_sleeping(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def forbid(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("must not init sentry, connect, write files, or build resources when disabled")
+    forbid = _ForbiddenCalls(
+        "must not init sentry, connect, write files, or build resources when disabled"
+    )
 
     monkeypatch.setattr(tick_cli, "init_sentry", forbid)
     monkeypatch.setattr(service_mod, "_make_pool", forbid)
@@ -3434,6 +3651,7 @@ def test_tick_cli_off_switch_exits_zero_without_connecting_or_sleeping(
             )
 
         assert rc == 0
+        assert forbid.calls == []
         assert sleeps == []
         assert heartbeats == []
         disabled_logs = [r for r in caplog.records if r.getMessage() == "auction_tick.disabled"]
@@ -3646,8 +3864,9 @@ def test_schema_cli_off_switch_exits_one_with_clear_message(
     assert "store_factory" not in sig_params
     assert "store" not in sig_params
 
-    def forbid(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("must not init sentry, connect, write files, or build resources when disabled")
+    forbid = _ForbiddenCalls(
+        "must not init sentry, connect, write files, or build resources when disabled"
+    )
 
     monkeypatch.setattr(schema_cli, "init_sentry", forbid)
     monkeypatch.setattr(service_mod, "_make_pool", forbid)
@@ -3671,6 +3890,7 @@ def test_schema_cli_off_switch_exits_one_with_clear_message(
             )
 
         assert rc == 1
+        assert forbid.calls == []
         assert any(
             "auction_schema.disabled" in r.getMessage() and "TR_AUCTION_ENABLED" in r.getMessage()
             for r in caplog.records
@@ -3681,8 +3901,7 @@ def test_jobs_missing_database_url_is_config_error_before_sentry_and_factories(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    def forbid(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("must not run before settings/enabled/URL checks pass")
+    forbid = _ForbiddenCalls("must not run before settings/enabled/URL checks pass")
 
     monkeypatch.setattr(tick_cli, "init_sentry", forbid)
     monkeypatch.setattr(schema_cli, "init_sentry", forbid)
@@ -3711,6 +3930,7 @@ def test_jobs_missing_database_url_is_config_error_before_sentry_and_factories(
         )
     assert rc_tick_val == 1
     assert rc_schema_val == 1
+    assert forbid.calls == []
     assert any(
         "auction_tick.settings_error error_type=ValidationError" in r.getMessage()
         for r in caplog.records
@@ -3744,6 +3964,7 @@ def test_jobs_missing_database_url_is_config_error_before_sentry_and_factories(
             )
         assert rc_tick == 1
         assert rc_schema == 1
+        assert forbid.calls == []
         assert any(
             "auction_tick.config_error reason=missing_database_url" in r.getMessage()
             for r in caplog.records
@@ -4378,6 +4599,69 @@ def test_tick_cli_default_heartbeat_writes_one_sample_to_working_store() -> None
         configure_store(original_store)
 
 
+def test_tick_cli_default_heartbeat_is_not_written_to_an_unconfigured_store(
+    caplog: pytest.LogCaptureFixture,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The credit store cannot be opened and the rest of the tick works.
+
+    The default heartbeat writes through the module-level store. That store was
+    never bound to the credit store, so a write would land in whatever store the
+    process happens to hold and be lost. The job must not write it, and must say
+    that the heartbeat failed.
+    """
+    error_text = "store-error-text-that-must-not-be-logged"
+    original_store = _STORE_PROXY.target
+    fleet_mod.reset_for_tests()
+    try:
+        process_store = InMemoryStore()
+        configure_store(process_store)
+        cfg = Settings(
+            _env_file=None,
+            environment="test",
+            auction_enabled=True,
+            auction_database_url="postgresql://auction:pw@db.example/auction",
+        )
+
+        def _failing_store_factory(_settings: Settings, **_kwargs: Any) -> Any:
+            raise ConnectionError(f"credit store unreachable: {error_text}")
+
+        service = _FakeCliService()
+        assert service.report.all_failed is False
+        with caplog.at_level(logging.DEBUG):
+            rc = tick_cli.main(
+                ["--no-align"],
+                settings=cfg,
+                store_factory=_failing_store_factory,
+                service_factory=lambda _s, *, store: service,
+            )
+        assert rc == 0
+        assert service.tick_calls != []
+        assert _STORE_PROXY.target is process_store
+        assert (
+            process_store.synthetic_probe_samples(
+                target="job:auction-tick",
+                probe_type=fleet_mod.HEARTBEAT_PROBE,
+                limit=10,
+            )
+            == []
+        )
+        heartbeat_failed = [
+            r for r in caplog.records if r.getMessage().startswith("auction_tick.heartbeat_failed ")
+        ]
+        assert len(heartbeat_failed) == 1
+        assert heartbeat_failed[0].levelno == logging.ERROR
+        assert re.fullmatch(
+            r"auction_tick\.heartbeat_failed error_type=ConnectionError where=[^:\s]+:[^:\s]+:\d+",
+            heartbeat_failed[0].getMessage(),
+        )
+        captured = capsys.readouterr()
+        assert error_text not in (caplog.text + captured.out + captured.err)
+    finally:
+        fleet_mod.reset_for_tests()
+        configure_store(original_store)
+
+
 def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_real_db(
     pg_dsn: str,
     scratch_schema: str,
@@ -4476,7 +4760,18 @@ def test_tick_cli_isolates_credit_store_failure_runs_rounds_and_sweep_against_re
 
     assert rc == 0
     assert seen_kwargs == [{"initialize_schema": False}]
-    assert heartbeats == [tick_cli.HEARTBEAT_TARGET]
+    # The heartbeat is written through the credit store, which could not be
+    # opened: none is written, and the job says so with the store's error type.
+    assert heartbeats == []
+    heartbeat_failed = [
+        r for r in caplog.records if r.getMessage().startswith("auction_tick.heartbeat_failed ")
+    ]
+    assert len(heartbeat_failed) == 1
+    assert heartbeat_failed[0].levelno == logging.ERROR
+    assert re.fullmatch(
+        r"auction_tick\.heartbeat_failed error_type=ConnectionError where=[^:\s]+:[^:\s]+:\d+",
+        heartbeat_failed[0].getMessage(),
+    )
     captured = capsys.readouterr()
     assert secret_marker not in (caplog.text + captured.out + captured.err)
     assert any(
@@ -5106,8 +5401,9 @@ def test_tick_cli_refuses_invalid_budget_seconds_without_traceback(
     bad_arg: str,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def forbid(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("must reject bad --budget-seconds before loading settings or factories")
+    forbid = _ForbiddenCalls(
+        "must reject bad --budget-seconds before loading settings or factories"
+    )
 
     with pytest.raises(SystemExit) as exc_info:
         tick_cli.main(
@@ -5118,6 +5414,7 @@ def test_tick_cli_refuses_invalid_budget_seconds_without_traceback(
             heartbeat=forbid,
         )
     assert exc_info.value.code == 2
+    assert forbid.calls == []
     captured = capsys.readouterr()
     assert "Traceback" not in captured.err
     assert "--budget-seconds" in captured.err
