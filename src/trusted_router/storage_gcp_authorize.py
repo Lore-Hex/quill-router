@@ -110,6 +110,7 @@ from trusted_router.storage_models import (
     Generation,
     SettleOutboxRow,
     UserModelPayout,
+    authorization_is_synthetic,
 )
 from trusted_router.types import UsageType
 
@@ -1035,6 +1036,8 @@ class ReapPassResult:
     guard_lost: int = 0
     errors: int = 0
     refunded: int = 0
+    # Of refunded, those tagged as our own synthetic monitor's.
+    synthetic_refunded: int = 0
     orphans_closed: int = 0
     # The heartbeated leased rows the pass left to their leases: the
     # reconcile reads each one's disposition.
@@ -1069,6 +1072,7 @@ class _ReapOneResult:
     started_marker: bool = False
     snapshot_booked: bool = False
     out_of_cohort: bool = False
+    synthetic: bool = False
     missing_key_releases: tuple[dict[str, Any], ...] = ()
     authorization_id: str = ""
 
@@ -1507,6 +1511,7 @@ def reap_expired_reservations_result(
     guard_lost = 0
     errors = 0
     refunded = 0
+    synthetic_refunded = 0
     orphans_closed = 0
     leased: list[str] = []
     for (
@@ -1591,6 +1596,7 @@ def reap_expired_reservations_result(
         started_markers += int(result.started_marker)
         snapshot_bookings += int(result.snapshot_booked)
         refunded += int(not result.snapshot_booked)
+        synthetic_refunded += int(result.synthetic and not result.snapshot_booked)
         out_of_cohort += int(result.out_of_cohort)
     return ReapPassResult(
         count=count,
@@ -1603,6 +1609,7 @@ def reap_expired_reservations_result(
         guard_lost=guard_lost,
         errors=errors,
         refunded=refunded,
+        synthetic_refunded=synthetic_refunded,
         orphans_closed=orphans_closed,
         leased=tuple(leased),
     )
@@ -1944,6 +1951,7 @@ def _finalize_reaped_reservation_atomic(
             started_marker=started_marker,
             snapshot_booked=snapshot_booked,
             out_of_cohort=out_of_cohort,
+            synthetic=authorization_is_synthetic(authorization),
             missing_key_releases=tuple(missing_key_releases),
         )
 

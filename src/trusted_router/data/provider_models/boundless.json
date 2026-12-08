@@ -920,7 +920,7 @@
       "routable_reason": "provider-canary-failed",
       "input_token_price_per_m": 3000000,
       "output_token_price_per_m": 12000000,
-      "cached_input_token_price_per_m": 2000000
+      "cached_input_token_price_per_m": 300000
     },
     {
       "display_name": "moonshotai/kimi-k3.1-pro-abliterated",
@@ -1299,9 +1299,9 @@
       "context_length": 1048576,
       "routable": false,
       "routable_reason": "provider-canary-failed",
-      "input_token_price_per_m": 60000,
-      "output_token_price_per_m": 360000,
-      "cached_input_token_price_per_m": 3000
+      "input_token_price_per_m": 72000,
+      "output_token_price_per_m": 432000,
+      "cached_input_token_price_per_m": 3600
     },
     {
       "display_name": "Qwen4-35B-A3B",
@@ -1337,7 +1337,7 @@
   ],
   "source": "https://api.inference.boundless.network/v1/models",
   "pricing_source": "https://inference.boundless.network/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T00:08:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 44
 }

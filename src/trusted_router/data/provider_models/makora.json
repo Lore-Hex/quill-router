@@ -3,7 +3,7 @@
   "provider": "makora",
   "source": "https://inference.makora.com/v1/models",
   "pricing_source": "https://inference.makora.com/v1/models",
-  "generated_at": "2026-12-07T17:29:04Z",
+  "generated_at": "2026-12-08T00:08:04Z",
   "price_scale": "microdollars_per_million",
   "model_count": 25,
   "models": [
@@ -691,9 +691,9 @@
         "seed",
         "max_tokens"
       ],
-      "input_token_price_per_m": 150000,
-      "output_token_price_per_m": 300000,
-      "cached_input_token_price_per_m": 8000
+      "input_token_price_per_m": 140000,
+      "output_token_price_per_m": 270000,
+      "cached_input_token_price_per_m": 2700
     },
     {
       "display_name": "tencent/Hy4-preview",
