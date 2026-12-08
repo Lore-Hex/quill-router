@@ -7691,6 +7691,7 @@ def test_tick_missing_grade_concurrent_add_and_failing_second_try(
         def __init__(self) -> None:
             self.run_calls = 0
             self.add_calls = 0
+            self.minute_rule: list[bool] = []
 
         def book_id(self) -> str:
             return "0123456789ab"
@@ -7709,8 +7710,9 @@ def test_tick_missing_grade_concurrent_add_and_failing_second_try(
             index_level: int | None = None,
             once_per_minute: bool = False,
         ) -> RoundResult:
-            _ = (index_level, once_per_minute)
+            _ = index_level
             self.run_calls += 1
+            self.minute_rule.append(once_per_minute)
             if self.run_calls == 1:
                 raise NotFoundError(f"grade {grade!r} does not exist")
             return _no_trade(grade)
@@ -7732,6 +7734,7 @@ def test_tick_missing_grade_concurrent_add_and_failing_second_try(
     assert rep.rounds[0].outcome is RoundOutcome.NO_TRADE
     assert concurrent_book.add_calls == 1
     assert concurrent_book.run_calls == 2
+    assert concurrent_book.minute_rule == [True, True]
     assert not any(
         r.getMessage().startswith("auction_tick.grade_added ") for r in caplog.records
     )
@@ -7787,6 +7790,79 @@ def test_tick_missing_grade_concurrent_add_and_failing_second_try(
         assert failing_book.run_calls == 2
 
 
+def test_tick_missing_grade_second_try_keeps_the_minute_rule(
+    book_env: tuple[AuctionBook, ConnectionPool[Any], str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another worker adds the grade and holds its round before this tick's second try.
+
+    The second try must still be a once-a-minute round: it is refused as too
+    soon, and the grade has cleared once in that minute, not twice.
+    """
+    book, pool, _ = book_env
+    book.apply_schema()
+    assert book.get_grade("advanced-open") is None
+    db_now = [datetime(2030, 5, 1, 12, 0, 5, tzinfo=UTC)]
+    monkeypatch.setattr(book_mod, "_clock_timestamp", lambda _conn: db_now[0])
+
+    class _RacedBook:
+        def __init__(self) -> None:
+            self.minute_rule: list[bool] = []
+            self.add_refused = 0
+
+        def book_id(self) -> str:
+            return book.book_id()
+
+        def resting_orders(self) -> tuple[RestingOrders, ...]:
+            return book.resting_orders()
+
+        def add_grade(self, grade: str) -> Any:
+            try:
+                return book.add_grade(grade)
+            except ConflictError:
+                self.add_refused += 1
+                raise
+
+        def run_round(
+            self,
+            grade: str,
+            *,
+            index_level: int | None = None,
+            once_per_minute: bool = False,
+        ) -> RoundResult:
+            self.minute_rule.append(once_per_minute)
+            if len(self.minute_rule) == 1:
+                # The other worker: it adds the grade and holds this minute's round.
+                book.add_grade(grade)
+                other = book.run_round(grade, index_level=index_level, once_per_minute=True)
+                assert other.round is not None and other.too_soon is False
+                db_now[0] = datetime(2030, 5, 1, 12, 0, 6, tzinfo=UTC)
+                raise NotFoundError(f"grade {grade!r} does not exist")
+            return book.run_round(grade, index_level=index_level, once_per_minute=once_per_minute)
+
+        def lapse_grants(self, **kwargs: Any) -> LapseResult:
+            return book.lapse_grants(**kwargs)
+
+    raced = _RacedBook()
+    service = _make_tick_service(
+        raced,
+        _FakeDrainWorker([_FakeDrainPass(next_after_outbox_id=None)]),
+        grades=("advanced-open",),
+    )
+    report = service.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+
+    assert raced.minute_rule == [True, True]
+    assert raced.add_refused == 1
+    assert report.error_count == 0
+    assert [r.outcome for r in report.rounds] == [RoundOutcome.REFUSED]
+    assert report.rounds[0].refused_reason == "too_soon"
+    with pool.connection() as conn:
+        rounds = conn.execute(
+            "SELECT count(*) FROM auction_clears WHERE grade = %s", ["advanced-open"]
+        ).fetchone()
+    assert rounds is not None and rounds[0] == 1
+
+
 @pytest.mark.parametrize(
     "fence_report",
     [
@@ -7804,6 +7880,7 @@ def test_tick_does_not_add_missing_grade_when_fence_is_closed(
     assert book.get_grade("advanced-open") is None
 
     add_calls: list[str] = []
+    attempts: list[str] = []
 
     class _TrackingBook:
         def book_id(self) -> str:
@@ -7817,9 +7894,13 @@ def test_tick_does_not_add_missing_grade_when_fence_is_closed(
             raise AssertionError("add_grade must not be called while fence is closed")
 
         def run_round(self, *_args: object, **_kwargs: object) -> RoundResult:
+            # The tick turns an exception into an error report, so the attempt
+            # itself is recorded: the assertion alone would not fail the test.
+            attempts.append("run_round")
             raise AssertionError("run_round must not be called while fence is closed")
 
         def lapse_grants(self, *_args: object, **_kwargs: object) -> LapseResult:
+            attempts.append("lapse_grants")
             raise AssertionError("lapse_grants must not be called while fence is closed")
 
     class _ClosedFence:
@@ -7836,6 +7917,15 @@ def test_tick_does_not_add_missing_grade_when_fence_is_closed(
         fee_bps=550,
         grades=("advanced-open",),
     )
-    svc.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
+    report = svc.tick(budget_seconds=40.0, clock=_FakeClock(10.0))
     assert add_calls == []
+    assert attempts == []
+    # A paused book reports no round; a stopped or unverified one reports each
+    # grade as refused by the fence, never as an error the book itself raised.
+    expected_error = {
+        FenceOutcome.PAUSED: [],
+        FenceOutcome.STOPPED: ["BookStopped"],
+        FenceOutcome.UNVERIFIED: [fence_report.error_type],
+    }[fence_report.outcome]
+    assert [r.error_type for r in report.rounds] == expected_error
     assert book.get_grade("advanced-open") is None

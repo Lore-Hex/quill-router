@@ -7,7 +7,7 @@
     <span class="eyebrow">Minute-cadence batch auction</span>
     <h2>What Pool is</h2>
     <p>Pool is an auction that runs once a minute. You send a batch, name a capability grade instead of a model, the highest price you will pay, and how long you can wait.</p>
-    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route unless you choose "open", and each result names the model that ran.</p>
+    <p>Each minute one price is set per grade, and your requests run when that price is at or below your limit; you pay the round's price, never more than your limit. In the auction every request runs on a confidential-compute route, and each result names the model that ran.</p>
     <p>If no round reaches your price before your deadline, your requests run at the ordinary price, or not at all if you choose <code>"cancel"</code>.</p>
     <p>Do you run models? See <a href="/docs/pool/providers">Pool for providers</a>.</p>
   </div>
@@ -120,7 +120,7 @@ print(batch["results"])</code></pre>
             </tr>
             <tr>
               <td><code>pool.min_privacy</code></td>
-              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. With "confidential", the order runs only on confidential providers, in the auction and after a missed deadline. With "open", any provider of the grade may compete for the order, in an auction of its own with its own price, and after a missed deadline any provider of the alias may run it; there is no confidentiality promise. Thinking and reasoning settings are refused on "open" batches. Any other value is refused with HTTP 400.</td>
+              <td>Optional: <code>"confidential"</code> (the default) or <code>"open"</code>. During the auction every order is served by confidential providers only, whatever this field says. The field decides the run at the ordinary price after a missed deadline: with "confidential" that run is limited to confidential providers of the grade's alias; with "open" it may use any provider of the alias (more capacity, no confidentiality promise for that run). Any other value is refused with HTTP 400.</td>
             </tr>
           </tbody>
         </table>

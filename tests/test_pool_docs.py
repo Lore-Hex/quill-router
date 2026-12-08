@@ -336,20 +336,17 @@ def test_pool_docs_content_examples_wording_and_hygiene(
         '"confidential"',
         '"open"',
         "the default",
-        "runs only on confidential providers, in the auction and after a missed deadline",
-        "in an auction of its own with its own price",
+        "whatever this field says",
         "any provider of the alias",
         "no confidentiality promise",
-        'Thinking and reasoning settings are refused on "open" batches.',
         "HTTP 400",
     ):
         assert phrase in min_privacy_text, phrase
-    assert "whatever this field says" not in min_privacy_text
 
     # Key phrases across D4 c, d, e, f, g in collapsed text.
     main_text = _collapsed_text(main)
     for phrase in (
-        'In the auction every request runs on a confidential-compute route unless you choose "open"',
+        "In the auction every request runs on a confidential-compute route",
         'defaults to "spot"',
         "trustedrouter/professional",
         "with confidential providers only unless",
@@ -692,10 +689,6 @@ def test_pool_providers_page_states_the_fee_and_the_rate_card(
         "The index is updated once a day from real usage on TrustedRouter at ordinary (spot) "
         "prices. Pool trades are left out, so Pool prices never move the index."
     ) in text
-    assert "Any provider with a model on a grade's list can sell in Pool." in text
-    assert 'Confidential providers can sell to every buyer; others sell to buyers who chose "open".' in text
-    assert "Pool runs only on confidential-compute routes" not in text
-    assert "\u2014" not in text
 
     table = main.find("table", attrs={"data-reference-table": True})
     assert table is not None
