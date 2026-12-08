@@ -5,6 +5,7 @@ from __future__ import annotations
 import pytest
 
 from trusted_router.store_protocol import Store
+from trusted_router.token_auction.book import MAX_ORDER_ID_BYTES
 from trusted_router.token_auction.ledger import (
     HoldOutcome,
     LedgerError,
@@ -186,3 +187,51 @@ def test_store_auction_ledger_zero_amount_makes_no_store_call(
     assert calls == []
     assert _available(store, workspace_id) == 0
     assert store.list_credit_movements(workspace_id) == []
+
+
+def test_store_auction_ledger_soft_deleted_workspace_still_receives_credit(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    store.update_workspace(workspace_id, deleted=True)
+    assert store.get_workspace(workspace_id) is None
+    ledger = StoreAuctionLedger(store)
+    ev = ledger_event_id(unique, f"charge:g-del-{unique}")
+
+    ledger.pay_provider(workspace_id=workspace_id, amount_microdollars=225, event_id=ev)
+    ledger.pay_provider(workspace_id=workspace_id, amount_microdollars=225, event_id=ev)
+
+    assert _available(store, workspace_id) == 225
+
+
+def test_store_auction_ledger_max_length_event_ids_round_trip(
+    store: Store,
+    workspace_id: str,
+    unique: str,
+) -> None:
+    assert store.credit_workspace_once(workspace_id, 1_000, f"seed-maxlen-{unique}") is True
+    ledger = StoreAuctionLedger(store)
+    max_order_id = f"{unique}-{'o' * (MAX_ORDER_ID_BYTES - len(unique) - 1)}"
+    max_grant_id = f"grant-{'9' * 19}-{'9' * 7}-{unique}{'f' * 20}"
+    hold_ev = hold_event_id(unique, max_order_id)
+    charge_ev = ledger_event_id(unique, f"charge:{max_grant_id}")
+    release_ev = ledger_event_id(unique, f"release:{max_order_id}")
+    assert (len(hold_ev), len(charge_ev), len(release_ev)) == (154, 94, 157)
+
+    assert (
+        ledger.hold(workspace_id=workspace_id, amount_microdollars=400, event_id=hold_ev)
+        is HoldOutcome.ACCEPTED
+    )
+    assert (
+        ledger.hold(workspace_id=workspace_id, amount_microdollars=400, event_id=hold_ev)
+        is HoldOutcome.ACCEPTED
+    )
+    ledger.pay_provider(workspace_id=workspace_id, amount_microdollars=150, event_id=charge_ev)
+    ledger.pay_provider(workspace_id=workspace_id, amount_microdollars=150, event_id=charge_ev)
+    ledger.release(workspace_id=workspace_id, amount_microdollars=250, event_id=release_ev)
+    ledger.release(workspace_id=workspace_id, amount_microdollars=250, event_id=release_ev)
+
+    assert _available(store, workspace_id) == 1_000 - 400 + 150 + 250
+    hold_moves = [m for m in store.list_credit_movements(workspace_id) if m.movement_id == hold_ev]
+    assert [(m.movement_id, m.amount_microdollars) for m in hold_moves] == [(hold_ev, -400)]

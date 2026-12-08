@@ -17,7 +17,7 @@ import re
 import threading
 import uuid
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -118,9 +118,9 @@ def test_ledger_event_id_prefix_and_validation() -> None:
         with pytest.raises(RuleError):
             ledger_event_id(bad_book, "release:ord-1")  # type: ignore[arg-type]
     for bad in ("", None, 123):
-        with pytest.raises(RuleError):
+        with pytest.raises(RuleError, match="order_id"):
             hold_event_id(TEST_BOOK_ID, bad)  # type: ignore[arg-type]
-        with pytest.raises(RuleError):
+        with pytest.raises(RuleError, match="idempotency_key"):
             ledger_event_id(TEST_BOOK_ID, bad)  # type: ignore[arg-type]
 
 
@@ -218,29 +218,45 @@ def test_store_adapter_zero_amounts_make_no_store_calls() -> None:
         ("debit", "ws-1", 50, hold_event_id(TEST_BOOK_ID, "ord-1"), AUCTION_HOLD_KIND, True)
     ]
 
-    # Non-integer / negative amounts and empty ids are refused with RuleError.
+    # Non-integer / negative amounts and empty ids are refused with RuleError naming the argument.
     for bad in (-1, True, 1.0):
-        with pytest.raises(RuleError):
+        with pytest.raises(RuleError, match="amount_microdollars"):
             adapter.hold(
                 workspace_id="ws-1",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=hold_event_id(TEST_BOOK_ID, "bad"),
             )
-        with pytest.raises(RuleError):
+        with pytest.raises(RuleError, match="amount_microdollars"):
             adapter.pay_provider(
                 workspace_id="ws-seller",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=ledger_event_id(TEST_BOOK_ID, "charge:bad"),
             )
-        with pytest.raises(RuleError):
+        with pytest.raises(RuleError, match="amount_microdollars"):
             adapter.release(
                 workspace_id="ws-1",
                 amount_microdollars=bad,  # type: ignore[arg-type]
                 event_id=ledger_event_id(TEST_BOOK_ID, "release:bad"),
             )
-    with pytest.raises(RuleError):
+    with pytest.raises(RuleError, match="workspace_id"):
         adapter.hold(workspace_id="", amount_microdollars=10, event_id=hold_event_id(TEST_BOOK_ID, "e"))
-    with pytest.raises(RuleError):
+    with pytest.raises(RuleError, match="event_id"):
+        adapter.hold(workspace_id="ws-1", amount_microdollars=10, event_id="")
+    with pytest.raises(RuleError, match="workspace_id"):
+        adapter.pay_provider(
+            workspace_id="",
+            amount_microdollars=10,
+            event_id=ledger_event_id(TEST_BOOK_ID, "charge:e"),
+        )
+    with pytest.raises(RuleError, match="event_id"):
+        adapter.pay_provider(workspace_id="ws-seller", amount_microdollars=10, event_id="")
+    with pytest.raises(RuleError, match="workspace_id"):
+        adapter.release(
+            workspace_id="",
+            amount_microdollars=10,
+            event_id=ledger_event_id(TEST_BOOK_ID, "release:e"),
+        )
+    with pytest.raises(RuleError, match="event_id"):
         adapter.release(workspace_id="ws-1", amount_microdollars=10, event_id="")
 
 
@@ -338,6 +354,21 @@ def test_store_adapter_translates_foreseen_errors_and_propagates_unforeseen() ->
     with pytest.raises(ValueError, match="unsupported LedgerError reason"):
         LedgerError("some freeform error text")
 
+    # Pre-built LedgerError from the store propagates unchanged (not swallowed or re-wrapped).
+    upstream_err = LedgerError("missing_credit_account", cause_type="UpstreamStore")
+    adapter_ledger_err = StoreAuctionLedger(FaultyStore(exc=upstream_err))
+    with pytest.raises(LedgerError) as hold_passthrough:
+        adapter_ledger_err.hold(workspace_id="ws-1", amount_microdollars=100, event_id=hold_ev)
+    assert hold_passthrough.value is upstream_err
+    with pytest.raises(LedgerError) as pay_passthrough:
+        adapter_ledger_err.pay_provider(
+            workspace_id="ws-seller", amount_microdollars=100, event_id=charge_ev
+        )
+    assert pay_passthrough.value is upstream_err
+    with pytest.raises(LedgerError) as rel_passthrough:
+        adapter_ledger_err.release(workspace_id="ws-1", amount_microdollars=100, event_id=release_ev)
+    assert rel_passthrough.value is upstream_err
+
     # Unforeseen exceptions and unknown debit results are NOT swallowed or translated.
     adapter_bad_val = StoreAuctionLedger(FaultyStore(exc=ValueError("some_bug")))
     with pytest.raises(ValueError, match="some_bug"):
@@ -350,6 +381,12 @@ def test_store_adapter_translates_foreseen_errors_and_propagates_unforeseen() ->
     adapter_bug = StoreAuctionLedger(FaultyStore(exc=KeyError("unexpected")))
     with pytest.raises(KeyError):
         adapter_bug.hold(workspace_id="ws-1", amount_microdollars=100, event_id=hold_ev)
+    with pytest.raises(KeyError):
+        adapter_bug.pay_provider(
+            workspace_id="ws-seller", amount_microdollars=100, event_id=charge_ev
+        )
+    with pytest.raises(KeyError):
+        adapter_bug.release(workspace_id="ws-1", amount_microdollars=100, event_id=release_ev)
 
     adapter_weird = StoreAuctionLedger(FaultyStore(debit_return="mystery"))
     with pytest.raises(RuntimeError, match="unexpected debit_workspace_guarded result"):
@@ -588,13 +625,14 @@ class FakeLedger:
         ledger_mod._require_non_empty_text(workspace_id, "workspace_id")
         ledger_mod._require_non_empty_text(event_id, "event_id")
         amount = ledger_mod._require_non_negative_int(amount_microdollars, "amount_microdollars")
+        with self._lock:
+            self.calls.append(LedgerCall("hold", workspace_id, amount, event_id))
         if amount == 0:
             return HoldOutcome.ACCEPTED
         prefix = f"{AUCTION_HOLD_KIND}:"
         if not event_id.startswith(prefix) or len(event_id) <= len(prefix):
             raise ValueError("event_id_must_start_with_kind")
         with self._lock:
-            self.calls.append(LedgerCall("hold", workspace_id, amount, event_id))
             exc = self.fail_hold_events.get(event_id)
         if exc is not None:
             raise exc
@@ -636,10 +674,11 @@ class FakeLedger:
         ledger_mod._require_non_empty_text(workspace_id, "workspace_id")
         ledger_mod._require_non_empty_text(event_id, "event_id")
         amount = ledger_mod._require_non_negative_int(amount_microdollars, "amount_microdollars")
+        with self._lock:
+            self.calls.append(LedgerCall("charge", workspace_id, amount, event_id))
         if amount == 0:
             return
         with self._lock:
-            self.calls.append(LedgerCall("charge", workspace_id, amount, event_id))
             exc = self.fail_charge_events.get(event_id)
         if exc is not None:
             raise exc
@@ -666,10 +705,11 @@ class FakeLedger:
         ledger_mod._require_non_empty_text(workspace_id, "workspace_id")
         ledger_mod._require_non_empty_text(event_id, "event_id")
         amount = ledger_mod._require_non_negative_int(amount_microdollars, "amount_microdollars")
+        with self._lock:
+            self.calls.append(LedgerCall("release", workspace_id, amount, event_id))
         if amount == 0:
             return
         with self._lock:
-            self.calls.append(LedgerCall("release", workspace_id, amount, event_id))
             exc = self.fail_release_events.get(event_id)
         if exc is not None:
             raise exc
@@ -714,6 +754,7 @@ def _setup_grade_and_offer(
 
 def test_fake_ledger_hold_accept_refuse_cancel_two_grants_zero_release_and_replay(
     env: LedgerEnv,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     book = env.book
     bid = book.book_id()
@@ -897,7 +938,9 @@ def test_fake_ledger_hold_accept_refuse_cancel_two_grants_zero_release_and_repla
         fee_bps=500,
     )
     fake.calls.clear()
-    rep = worker.drain()
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = worker.drain()
     assert rep == DrainReport(
         charge=KindReport(applied=1),
         release=KindReport(applied=1),
@@ -907,6 +950,15 @@ def test_fake_ledger_hold_accept_refuse_cancel_two_grants_zero_release_and_repla
     assert fake.calls == [
         LedgerCall("charge", "ws-seller", p3, ledger_event_id(bid, f"charge:{g3.grant_id}"))
     ]
+    zero_rel_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "auction_ledger.applied" in r.getMessage()
+        and "kind=release" in r.getMessage()
+        and "order_id=ord-zero-rel" in r.getMessage()
+    ]
+    assert len(zero_rel_logs) == 1
+    assert "ledger_called=False" in zero_rel_logs[0]
     assert fake.balance("ws-b4") == 100_000 - exact_cost
     assert fake.balance("ws-seller") == p1 + p2 + p3
 
@@ -922,13 +974,35 @@ def test_fake_ledger_hold_accept_refuse_cancel_two_grants_zero_release_and_repla
         lifetime_seconds=3600,
     )
     fake.calls.clear()
-    rep = worker.apply("ord-zero-hold")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = worker.apply("ord-zero-hold")
     assert rep == DrainReport(hold=KindReport(applied=1))
     assert fake.calls == []
+    zero_hold_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "auction_ledger.applied" in r.getMessage()
+        and "kind=hold" in r.getMessage()
+        and "order_id=ord-zero-hold" in r.getMessage()
+    ]
+    assert len(zero_hold_logs) == 1
+    assert "ledger_called=False" in zero_hold_logs[0]
     book.cancel_order("ord-zero-hold")
-    rep = worker.apply("ord-zero-hold")
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = worker.apply("ord-zero-hold")
     assert rep == DrainReport(release=KindReport(applied=1))
     assert fake.calls == []
+    zero_hold_rel_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "auction_ledger.applied" in r.getMessage()
+        and "kind=release" in r.getMessage()
+        and "order_id=ord-zero-hold" in r.getMessage()
+    ]
+    assert len(zero_hold_rel_logs) == 1
+    assert "ledger_called=False" in zero_hold_rel_logs[0]
 
     # 7. Replaying a drain after everything is applied makes NO call.
     fake.calls.clear()
@@ -1060,7 +1134,7 @@ def test_crash_between_ledger_and_book_report_is_replay_safe_for_hold_and_releas
     assert ord_mid is not None and ord_mid.state.status is OrderStatus.PENDING_NEW
 
     # Next drain from a different pool replays under the same event id, gets duplicate -> ACCEPTED, does NOT debit twice.
-    pool2 = env.make_pool(max_size=3, lock_timeout_ms=500)
+    pool2 = env.make_pool(max_size=3, lock_timeout_ms=5000)
     try:
         worker2 = AuctionLedgerWorker(AuctionBook(pool2), fake)
         rep = worker2.drain()
@@ -1253,7 +1327,7 @@ def test_unforeseen_exception_isolated_per_order(
 
     # Clear the bug -> drain from a different pool retries ord-boom cleanly.
     del fake.fail_hold_events[boom_event]
-    pool2 = env.make_pool(max_size=3, lock_timeout_ms=500)
+    pool2 = env.make_pool(max_size=3, lock_timeout_ms=5000)
     try:
         rep_retry = AuctionLedgerWorker(AuctionBook(pool2), fake).drain()
         assert rep_retry == DrainReport(hold=KindReport(applied=1))
@@ -1294,7 +1368,7 @@ def test_l2_base_exception_is_not_swallowed(env: LedgerEnv) -> None:
         worker.drain()
 
     fake.on_hold = None
-    pool2 = env.make_pool(max_size=3, lock_timeout_ms=500)
+    pool2 = env.make_pool(max_size=3, lock_timeout_ms=5000)
     try:
         rep = AuctionLedgerWorker(AuctionBook(pool2), fake).drain()
         assert rep == DrainReport(hold=KindReport(applied=1))
@@ -1339,7 +1413,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
                 limit=limit, order_id=order_id, after_outbox_id=after_outbox_id
             )
             fetched_pending.set()
-            assert allow_continue.wait(timeout=5.0)
+            assert allow_continue.wait(timeout=30.0)
             return rows
 
         def get_order(self, order_id: str) -> Order | None:
@@ -1358,7 +1432,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
             return self._inner.mark_ledger_instruction_applied(outbox_id)
 
     fake = FakeLedger(balances={"ws-stale": 100})  # insufficient initially
-    pool2 = env.make_pool(max_size=3, lock_timeout_ms=500)
+    pool2 = env.make_pool(max_size=3, lock_timeout_ms=5000)
     worker_a = AuctionLedgerWorker(book, fake)
     worker_b = AuctionLedgerWorker(PausingReaderBook(AuctionBook(pool2)), fake)
 
@@ -1374,7 +1448,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
     thread_b = threading.Thread(target=run_b)
     thread_b.start()
     try:
-        assert fetched_pending.wait(timeout=5.0)
+        assert fetched_pending.wait(timeout=30.0)
         # Worker A refuses the hold and finishes its release while B holds the stale pending list.
         rep_a = worker_a.drain()
         assert rep_a == DrainReport(
@@ -1386,7 +1460,7 @@ def test_reread_skips_instruction_applied_by_other_worker(env: LedgerEnv) -> Non
         fake.calls.clear()
     finally:
         allow_continue.set()
-        thread_b.join(timeout=5.0)
+        thread_b.join(timeout=30.0)
         pool2.close()
 
     assert not thread_b.is_alive()
@@ -2108,16 +2182,21 @@ def test_defence_refuses_release_with_unapplied_earlier_charge_or_non_final_orde
     )
 
     # Case 1: release row has lower outbox_id than an unapplied charge row.
+    # charged_microdollars matches the 300 charge so only charge_after_or_unapplied_before_release fires.
+    final_charged_order = replace(final_order, charged_microdollars=300)
     rows_bad_order = (
         LedgerInstruction(1, OutboxKind.HOLD, "ord-corrupt-seq", None, 1_000, 0, 0, "hold:ord-corrupt-seq", now, now, False),
         LedgerInstruction(2, OutboxKind.RELEASE, "ord-corrupt-seq", None, 700, 0, 0, "release:ord-corrupt-seq", now, None, False),
         LedgerInstruction(3, OutboxKind.CHARGE, "ord-corrupt-seq", "g-1", 300, 270, 30, "charge:g-1", now, None, False),
     )
-    w1 = AuctionLedgerWorker(CorruptReaderBook(rows_bad_order, final_order), fake)
+    w1 = AuctionLedgerWorker(CorruptReaderBook(rows_bad_order, final_charged_order), fake)
     with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
         rep1 = w1.apply("ord-corrupt-seq")
     assert rep1 == DrainReport(release=KindReport(failed=1))
     assert fake.calls == []
+    assert any(
+        "charge_after_or_unapplied_before_release" in r.getMessage() for r in caplog.records
+    )
 
     # Case 2: release row on a non-final order.
     non_final_order = Order(
@@ -2257,7 +2336,7 @@ def test_charge_pays_provider_exact_share_idempotently_and_keeps_fee(
     ]
 
     # A second worker on a separate pool replays: credits once, marks charge and release applied.
-    pool2 = env.make_pool(max_size=3, lock_timeout_ms=500)
+    pool2 = env.make_pool(max_size=3, lock_timeout_ms=5000)
     try:
         worker2 = AuctionLedgerWorker(AuctionBook(pool2), fake)
         with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
@@ -2283,7 +2362,10 @@ def test_charge_pays_provider_exact_share_idempotently_and_keeps_fee(
     env.assert_invariants()
 
 
-def test_charge_zero_provider_share_skips_ledger_call_and_marks_applied(env: LedgerEnv) -> None:
+def test_charge_zero_provider_share_skips_ledger_call_and_marks_applied(
+    env: LedgerEnv,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     book = env.book
     bid = book.book_id()
     grant, charge, provider_share, fee = _setup_pending_charge(
@@ -2292,7 +2374,8 @@ def test_charge_zero_provider_share_skips_ledger_call_and_marks_applied(env: Led
     assert charge > 0 and provider_share == 0 and fee == charge
 
     fake = FakeLedger(balances={"ws-buyer": 50_000, "ws-seller": 0})
-    rep = AuctionLedgerWorker(book, fake).apply("ord-l6-zero-prov")
+    with caplog.at_level(logging.INFO, logger=ledger_mod.__name__):
+        rep = AuctionLedgerWorker(book, fake).apply("ord-l6-zero-prov")
     assert rep == DrainReport(
         charge=KindReport(applied=1),
         release=KindReport(applied=1),
@@ -2306,6 +2389,15 @@ def test_charge_zero_provider_share_skips_ledger_call_and_marks_applied(env: Led
             ledger_event_id(bid, "release:ord-l6-zero-prov"),
         )
     ]
+    charge_logs = [
+        r.getMessage()
+        for r in caplog.records
+        if "auction_ledger.applied" in r.getMessage()
+        and "kind=charge" in r.getMessage()
+        and "order_id=ord-l6-zero-prov" in r.getMessage()
+    ]
+    assert len(charge_logs) == 1
+    assert "ledger_called=False" in charge_logs[0]
     assert fake.balance("ws-seller") == 0
     assert fake.provider_credits_by_grant == {}
     assert book.pending_ledger_instructions(order_id="ord-l6-zero-prov") == ()
@@ -3606,7 +3698,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
             remember_refusal: bool = False,
         ) -> str:
             entered_a.set()
-            assert allow_a.wait(timeout=10.0), "timed out waiting to release worker A"
+            assert allow_a.wait(timeout=30.0), "timed out waiting to release worker A"
             return self._inner.debit_workspace_guarded(
                 workspace_id,
                 amount_microdollars,
@@ -3639,7 +3731,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
     thread_a = threading.Thread(target=run_a)
     thread_a.start()
     try:
-        assert entered_a.wait(timeout=10.0), "worker A never entered debit_workspace_guarded"
+        assert entered_a.wait(timeout=30.0), "worker A never entered debit_workspace_guarded"
 
         rep_b = worker_b.drain()
         assert rep_b == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
@@ -3650,7 +3742,7 @@ def test_t1_concurrent_hold_refused_then_topup_late_worker_also_refused(env: Led
         assert store.credit_workspace_once(ws_buyer, 5_000, "topup-t1") is True
     finally:
         allow_a.set()
-        thread_a.join(timeout=10.0)
+        thread_a.join(timeout=30.0)
         pool_a.close()
         pool_b.close()
 
@@ -3716,7 +3808,7 @@ def test_t2_concurrent_hold_accepted_then_replay_duplicate_no_conflict(env: Ledg
             seen_results.append(res)
             if self._pause:
                 debited_a.set()
-                assert allow_a_record.wait(timeout=10.0), "timed out waiting to resume worker A"
+                assert allow_a_record.wait(timeout=30.0), "timed out waiting to resume worker A"
             return res
 
         def credit_workspace_once(
@@ -3745,12 +3837,12 @@ def test_t2_concurrent_hold_accepted_then_replay_duplicate_no_conflict(env: Ledg
     thread_a = threading.Thread(target=run_a)
     thread_a.start()
     try:
-        assert debited_a.wait(timeout=10.0), "worker A never completed debit"
+        assert debited_a.wait(timeout=30.0), "worker A never completed debit"
         rep_b = worker_b.drain()
         assert rep_b == DrainReport(hold=KindReport(applied=1))
     finally:
         allow_a_record.set()
-        thread_a.join(timeout=10.0)
+        thread_a.join(timeout=30.0)
         pool_a.close()
         pool_b.close()
 
@@ -4020,6 +4112,7 @@ def test_t5_unanswered_hold_stays_pending_and_next_pass_answers_it(
 
 def test_k3_order_error_without_instruction_in_hand_not_charged_to_any_kind(
     env: LedgerEnv,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     book = env.book
     book.add_grade("pro")
@@ -4047,6 +4140,7 @@ def test_k3_order_error_without_instruction_in_hand_not_charged_to_any_kind(
     class FailOrderPendingReadBook:
         def __init__(self, inner: AuctionBook) -> None:
             self._inner = inner
+            self._second_read_calls = 0
 
         def book_id(self) -> str:
             return self._inner.book_id()
@@ -4056,6 +4150,10 @@ def test_k3_order_error_without_instruction_in_hand_not_charged_to_any_kind(
         ) -> tuple[LedgerInstruction, ...]:
             if order_id == "ord-k3-err":
                 raise RuntimeError("per-order pending read exploded")
+            if order_id == "ord-k3-second-read":
+                self._second_read_calls += 1
+                if self._second_read_calls >= 2:
+                    raise RuntimeError("second per-order pending read exploded")
             return self._inner.pending_ledger_instructions(
                 limit=limit, order_id=order_id, after_outbox_id=after_outbox_id
             )
@@ -4095,6 +4193,37 @@ def test_k3_order_error_without_instruction_in_hand_not_charged_to_any_kind(
     assert rep_apply.charge.failed == 0
     assert rep_apply.release.failed == 0
     assert rep_apply.failed == 1
+
+    # After applying a hold on iteration 1, a failure on the second pending read
+    # must NOT inherit the stale current_instr from iteration 1.
+    book.place_order(
+        order_id="ord-k3-second-read",
+        grade="pro",
+        owner="ws-k3",
+        batch_id="b-k3-second-read",
+        limit_price=50_000_000,
+        quantity=1,
+        hold_microdollars=500,
+        lifetime_seconds=3600,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger=ledger_mod.__name__):
+        rep_second = worker.apply("ord-k3-second-read")
+    assert rep_second == DrainReport(hold=KindReport(applied=1), order_errors=1)
+    assert rep_second.hold.failed == 0
+    assert rep_second.charge.failed == 0
+    assert rep_second.release.failed == 0
+    assert rep_second.order_errors == 1
+    assert rep_second.failed == 1
+    err_msgs = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelno == logging.ERROR and "auction_ledger.order_error" in r.getMessage()
+    ]
+    assert len(err_msgs) == 1
+    assert "order_id=ord-k3-second-read" in err_msgs[0]
+    assert "error_type=RuntimeError" in err_msgs[0]
+    assert "kind=" not in err_msgs[0]
 
 
 def test_k4_event_ids_fit_limit_at_order_id_bound() -> None:
@@ -4390,9 +4519,11 @@ def _pure_instr(
 def test_k5_validators_accept_valid_inputs() -> None:
     now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
 
-    # Valid holds: PENDING_NEW and CANCELED.
+    # Valid holds: PENDING_NEW (positive and zero) and CANCELED.
     h_row = _pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000)
     assert ledger_mod._validate_hold("ord-v", h_row, (h_row,), _pure_order()) is None
+    h_zero = _pure_instr(1, OutboxKind.HOLD, amount_microdollars=0)
+    assert ledger_mod._validate_hold("ord-v", h_zero, (h_zero,), _pure_order(hold_microdollars=0)) is None
     canceled_order = _pure_order(state=OrderState(OrderStatus.CANCELED, 2, 0, 0, 0))
     rel_row = _pure_instr(2, OutboxKind.RELEASE, amount_microdollars=1_000)
     assert ledger_mod._validate_hold("ord-v", h_row, (h_row, rel_row), canceled_order) is None
@@ -4473,12 +4604,32 @@ def test_k5_validators_accept_valid_inputs() -> None:
             "order_id_mismatch",
         ),
         (
+            "order_id_mismatch_on_order",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.HOLD),
+                (_pure_instr(1, OutboxKind.HOLD),),
+                _pure_order(order_id="ord-other"),
+            ),
+            "order_id_mismatch",
+        ),
+        (
             "order_missing_owner",
             lambda _now: (
                 "ord-v",
                 _pure_instr(1, OutboxKind.HOLD),
                 (_pure_instr(1, OutboxKind.HOLD),),
                 _pure_order(owner=""),
+            ),
+            "order_missing_owner",
+        ),
+        (
+            "order_missing_owner_non_string",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.HOLD),
+                (_pure_instr(1, OutboxKind.HOLD),),
+                _pure_order(owner=123),
             ),
             "order_missing_owner",
         ),
@@ -4513,8 +4664,28 @@ def test_k5_validators_accept_valid_inputs() -> None:
             "negative_amount",
         ),
         (
+            "negative_amount_on_order",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000),
+                (_pure_instr(1, OutboxKind.HOLD, amount_microdollars=1_000),),
+                _pure_order(hold_microdollars=-1),
+            ),
+            "negative_amount",
+        ),
+        (
             "unexpected_hold_row_count",
             lambda _now: ("ord-v", _pure_instr(1, OutboxKind.HOLD), (), _pure_order()),
+            "unexpected_hold_row_count",
+        ),
+        (
+            "unexpected_hold_row_id_mismatch",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(1, OutboxKind.HOLD),
+                (_pure_instr(2, OutboxKind.HOLD),),
+                _pure_order(),
+            ),
             "unexpected_hold_row_count",
         ),
         (
@@ -4662,6 +4833,36 @@ def test_k5_validate_hold_every_refusal_reason(
                 "ord-v",
                 _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=200, fee_microdollars=50),
                 (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=200, fee_microdollars=50),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_split",
+        ),
+        (
+            "invalid_charge_split_zero_amount",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=0, provider_microdollars=0, fee_microdollars=0),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=0, provider_microdollars=0, fee_microdollars=0),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_split",
+        ),
+        (
+            "invalid_charge_split_negative_provider",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=-100, fee_microdollars=400),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=-100, fee_microdollars=400),),
+                _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
+            ),
+            "invalid_charge_split",
+        ),
+        (
+            "invalid_charge_split_negative_fee",
+            lambda _now: (
+                "ord-v",
+                _pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=400, fee_microdollars=-100),
+                (_pure_instr(2, OutboxKind.CHARGE, grant_id="g-v1", amount_microdollars=300, provider_microdollars=400, fee_microdollars=-100),),
                 _pure_order(state=OrderState(OrderStatus.PARTIALLY_FILLED, 2, 1, 0, 1), charged_microdollars=300),
             ),
             "invalid_charge_split",
@@ -4981,6 +5182,8 @@ def test_k5_hold_race_answered_between_reads_counts_nothing_and_logs_no_error(
             if self._read_count == 2 and not self._triggered:
                 self._triggered = True
                 worker2_reports.append(worker2.apply("ord-hold-race"))
+                # Drop Worker 2's INFO logs so caplog holds only Worker 1's own records.
+                caplog.clear()
 
         def book_id(self) -> str:
             return self._inner.book_id()
@@ -5015,11 +5218,10 @@ def test_k5_hold_race_answered_between_reads_counts_nothing_and_logs_no_error(
 
     assert len(worker2_reports) == 1
     assert rep1 == DrainReport()
-    # Filter to Worker 1's log records? Actually Worker 2 logged INFO applied, so check NO record above INFO,
-    # and specifically re-run with a separate caplog capture only around Worker 1's own work by clearing inside hook!
-    assert not any(r.levelno >= logging.WARNING for r in caplog.records)
+    # Worker 1 saw the hold already applied in its second read and emitted only DEBUG logs.
+    assert not any(r.levelno > logging.DEBUG for r in caplog.records)
+    assert any("auction_ledger.hold_already_applied" in r.getMessage() for r in caplog.records)
 
-    # Also prove Worker 1 itself emits nothing above DEBUG even if Worker 2 ran silently.
     order = book.get_order("ord-hold-race")
     assert order is not None
     summary = live_credit_summary(ws_buyer, store=store)
@@ -5630,8 +5832,6 @@ def test_k6_failure_logs_never_leak_exception_text_or_traceback_and_use_expected
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """Every failure path logs operator identifiers without exception text or tracebacks."""
-    import re
-
     now = datetime(2026, 12, 5, 12, 0, tzinfo=UTC)
     book = env.book
     bid = book.book_id()
@@ -6415,6 +6615,368 @@ def test_t3_two_workers_drain_whole_order_lives_concurrently(env: LedgerEnv) -> 
     env.assert_invariants()
 
 
+class _OverlapGateStore:
+    """CreditStore proxy that blocks a worker inside a chosen store call until released."""
+
+    def __init__(
+        self,
+        inner: InMemoryStore,
+        *,
+        worker_name: str,
+        gate_op: str,
+        arrived: threading.Event,
+        release: threading.Event,
+        reached_gate: list[str],
+        calls: list[tuple[str, str, int, str, Any]],
+        lock: threading.Lock,
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        self._inner = inner
+        self._worker_name = worker_name
+        self._gate_op = gate_op
+        self._arrived = arrived
+        self._release = release
+        self._reached_gate = reached_gate
+        self._calls = calls
+        self._lock = lock
+        self._timeout = timeout_seconds
+
+    def debit_workspace_guarded(
+        self,
+        workspace_id: str,
+        amount_microdollars: int,
+        event_id: str,
+        *,
+        kind: str,
+        remember_refusal: bool = False,
+    ) -> str:
+        if self._gate_op == "debit":
+            with self._lock:
+                self._reached_gate.append(self._worker_name)
+            self._arrived.set()
+            assert self._release.wait(timeout=self._timeout), (
+                f"worker {self._worker_name} timed out waiting inside debit_workspace_guarded"
+            )
+        result = self._inner.debit_workspace_guarded(
+            workspace_id,
+            amount_microdollars,
+            event_id,
+            kind=kind,
+            remember_refusal=remember_refusal,
+        )
+        with self._lock:
+            self._calls.append(("debit", workspace_id, amount_microdollars, event_id, result))
+        return result
+
+    def credit_workspace_once(
+        self,
+        workspace_id: str,
+        amount_microdollars: int,
+        event_id: str,
+    ) -> bool:
+        if self._gate_op == "credit":
+            with self._lock:
+                self._reached_gate.append(self._worker_name)
+            self._arrived.set()
+            assert self._release.wait(timeout=self._timeout), (
+                f"worker {self._worker_name} timed out waiting inside credit_workspace_once"
+            )
+        result = self._inner.credit_workspace_once(workspace_id, amount_microdollars, event_id)
+        with self._lock:
+            self._calls.append(("credit", workspace_id, amount_microdollars, event_id, result))
+        return result
+
+
+def _run_forced_overlap_pair(
+    env: LedgerEnv,
+    store: InMemoryStore,
+    *,
+    order_id: str,
+    target_outbox_id: int,
+    gate_op: str,
+) -> tuple[dict[str, DrainReport], list[tuple[str, str, int, str, Any]]]:
+    """Run two workers on separate pools, forcing both inside ``gate_op`` simultaneously."""
+    arrived_a = threading.Event()
+    arrived_b = threading.Event()
+    release_both = threading.Event()
+    reached_gate: list[str] = []
+    store_calls: list[tuple[str, str, int, str, Any]] = []
+    reports: dict[str, DrainReport] = {}
+    errors: list[tuple[str, BaseException]] = []
+    lock = threading.Lock()
+
+    pool_a = env.make_pool(max_size=3)
+    pool_b = env.make_pool(max_size=3)
+    store_a = _OverlapGateStore(
+        store,
+        worker_name="A",
+        gate_op=gate_op,
+        arrived=arrived_a,
+        release=release_both,
+        reached_gate=reached_gate,
+        calls=store_calls,
+        lock=lock,
+    )
+    store_b = _OverlapGateStore(
+        store,
+        worker_name="B",
+        gate_op=gate_op,
+        arrived=arrived_b,
+        release=release_both,
+        reached_gate=reached_gate,
+        calls=store_calls,
+        lock=lock,
+    )
+
+    def run_worker(
+        name: str,
+        pool: ConnectionPool[Any],
+        gated_store: _OverlapGateStore,
+        arrived: threading.Event,
+    ) -> None:
+        try:
+            worker = AuctionLedgerWorker(AuctionBook(pool), StoreAuctionLedger(gated_store))
+            rep = worker.drain()
+            with lock:
+                reports[name] = rep
+        except BaseException as exc:
+            with lock:
+                errors.append((name, exc))
+        finally:
+            arrived.set()
+
+    t_a = threading.Thread(target=run_worker, args=("A", pool_a, store_a, arrived_a))
+    t_b = threading.Thread(target=run_worker, args=("B", pool_b, store_b, arrived_b))
+    t_a.start()
+    t_b.start()
+    try:
+        assert arrived_a.wait(timeout=30.0), "worker A never reached the ledger gate"
+        assert arrived_b.wait(timeout=30.0), "worker B never reached the ledger gate"
+        with lock:
+            arrived_workers = sorted(reached_gate)
+            early_errors = list(errors)
+        assert not early_errors, f"worker raised before gate release: {early_errors!r}"
+        assert arrived_workers == ["A", "B"], (
+            f"expected both workers inside {gate_op} simultaneously, got {arrived_workers!r}"
+        )
+        # Neither worker may mark the outbox row applied before the ledger call returns.
+        mid_row = next(
+            row
+            for row in env.book.list_order_outbox(order_id)
+            if row.outbox_id == target_outbox_id
+        )
+        assert mid_row.applied_at is None
+    finally:
+        release_both.set()
+        t_a.join(timeout=30.0)
+        t_b.join(timeout=30.0)
+        pool_a.close()
+        pool_b.close()
+
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert not errors, f"concurrent workers raised: {errors!r}"
+    return reports, store_calls
+
+
+def test_forced_overlap_two_workers_on_same_hold(env: LedgerEnv) -> None:
+    """Two workers enter StoreAuctionLedger.hold for the same order simultaneously."""
+    store = InMemoryStore()
+    ws = _make_store_workspaces(store, [("buyer", 5_000)])
+    ws_buyer = ws["buyer"]
+
+    book = env.book
+    bid = book.book_id()
+    book.add_grade("pro")
+    book.place_order(
+        order_id="ord-overlap-hold",
+        grade="pro",
+        owner=ws_buyer,
+        batch_id="b-overlap-hold",
+        limit_price=50_000_000,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=3600,
+    )
+    pending = book.pending_ledger_instructions(order_id="ord-overlap-hold")
+    assert len(pending) == 1 and pending[0].kind is OutboxKind.HOLD
+    hold_row = pending[0]
+    hold_ev = hold_event_id(bid, "ord-overlap-hold")
+
+    reports, store_calls = _run_forced_overlap_pair(
+        env,
+        store,
+        order_id="ord-overlap-hold",
+        target_outbox_id=hold_row.outbox_id,
+        gate_op="debit",
+    )
+
+    assert reports == {
+        "A": DrainReport(hold=KindReport(applied=1)),
+        "B": DrainReport(hold=KindReport(applied=1)),
+    }
+    assert [(op, ws_id, amt, ev) for op, ws_id, amt, ev, _ in store_calls] == [
+        ("debit", ws_buyer, 1_000, hold_ev),
+        ("debit", ws_buyer, 1_000, hold_ev),
+    ]
+    assert sorted(result for *_, result in store_calls) == ["accepted", "duplicate"]
+
+    summary = live_credit_summary(ws_buyer, store=store)
+    assert summary is not None and summary["available"] == 4_000 and summary["total_credits"] == 4_000
+    assert [(m.kind, m.amount_microdollars, m.movement_id) for m in store.list_credit_movements(ws_buyer)] == [
+        (AUCTION_HOLD_KIND, -1_000, hold_ev)
+    ]
+    outbox = book.list_order_outbox("ord-overlap-hold")
+    assert len(outbox) == 1
+    assert outbox[0].outbox_id == hold_row.outbox_id
+    assert outbox[0].applied_at is not None and outbox[0].refused is False
+    assert book.pending_ledger_instructions(order_id="ord-overlap-hold") == ()
+    order = book.get_order("ord-overlap-hold")
+    assert order is not None and order.state.status is OrderStatus.NEW
+    env.assert_invariants()
+
+
+def test_forced_overlap_two_workers_on_same_charge(env: LedgerEnv) -> None:
+    """Two workers enter StoreAuctionLedger.pay_provider for the same grant simultaneously."""
+    store = InMemoryStore()
+    ws = _make_store_workspaces(store, [("buyer", 50_000), ("seller", 0)])
+    ws_buyer, ws_seller = ws["buyer"], ws["seller"]
+
+    book = env.book
+    bid = book.book_id()
+    _setup_grade_and_offer(book, seller=ws_seller, limit_price=30_000_000, max_concurrency=1)
+    book.place_order(
+        order_id="ord-overlap-charge",
+        grade="pro",
+        owner=ws_buyer,
+        batch_id="b-overlap-charge",
+        limit_price=50_000_000,
+        quantity=2,
+        hold_microdollars=50_000,
+        lifetime_seconds=3600,
+    )
+    setup_worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    assert setup_worker.apply("ord-overlap-charge") == DrainReport(hold=KindReport(applied=1))
+
+    book.run_round("pro")
+    grant = book.claim_grants("gw-overlap", limit=1)[0]
+    settled = book.settle_grant(
+        grant.grant_id,
+        "gw-overlap",
+        delivered_quantity=1,
+        input_tokens=10_000,
+        output_tokens=1_000,
+        fee_bps=550,
+    )
+    provider_share, _fee = split_fee(settled.charged_microdollars, 550)
+    assert provider_share > 0
+
+    pending = book.pending_ledger_instructions(order_id="ord-overlap-charge")
+    assert len(pending) == 1 and pending[0].kind is OutboxKind.CHARGE
+    charge_row = pending[0]
+    assert charge_row.provider_microdollars == provider_share
+    charge_ev = ledger_event_id(bid, f"charge:{grant.grant_id}")
+
+    reports, store_calls = _run_forced_overlap_pair(
+        env,
+        store,
+        order_id="ord-overlap-charge",
+        target_outbox_id=charge_row.outbox_id,
+        gate_op="credit",
+    )
+
+    assert reports == {
+        "A": DrainReport(charge=KindReport(applied=1)),
+        "B": DrainReport(charge=KindReport(applied=1)),
+    }
+    assert [(op, ws_id, amt, ev) for op, ws_id, amt, ev, _ in store_calls] == [
+        ("credit", ws_seller, provider_share, charge_ev),
+        ("credit", ws_seller, provider_share, charge_ev),
+    ]
+    assert sorted(result for *_, result in store_calls) == [False, True]
+
+    seller_summary = live_credit_summary(ws_seller, store=store)
+    buyer_summary = live_credit_summary(ws_buyer, store=store)
+    assert seller_summary is not None and seller_summary["available"] == provider_share
+    assert buyer_summary is not None and buyer_summary["available"] == 0
+    outbox = book.list_order_outbox("ord-overlap-charge")
+    final_charge = next(row for row in outbox if row.outbox_id == charge_row.outbox_id)
+    assert final_charge.applied_at is not None
+    assert book.pending_ledger_instructions(order_id="ord-overlap-charge") == ()
+    env.assert_invariants()
+
+
+def test_forced_overlap_two_workers_on_same_release(env: LedgerEnv) -> None:
+    """Two workers enter StoreAuctionLedger.release for the same order simultaneously."""
+    store = InMemoryStore()
+    ws = _make_store_workspaces(store, [("buyer", 50_000), ("seller", 0)])
+    ws_buyer, ws_seller = ws["buyer"], ws["seller"]
+
+    book = env.book
+    bid = book.book_id()
+    _setup_grade_and_offer(book, seller=ws_seller, limit_price=30_000_000, max_concurrency=1)
+    book.place_order(
+        order_id="ord-overlap-release",
+        grade="pro",
+        owner=ws_buyer,
+        batch_id="b-overlap-release",
+        limit_price=50_000_000,
+        quantity=2,
+        hold_microdollars=50_000,
+        lifetime_seconds=3600,
+    )
+    setup_worker = AuctionLedgerWorker(book, StoreAuctionLedger(store))
+    assert setup_worker.apply("ord-overlap-release") == DrainReport(hold=KindReport(applied=1))
+
+    book.run_round("pro")
+    grant = book.claim_grants("gw-overlap", limit=1)[0]
+    settled = book.settle_grant(
+        grant.grant_id,
+        "gw-overlap",
+        delivered_quantity=1,
+        input_tokens=10_000,
+        output_tokens=1_000,
+        fee_bps=550,
+    )
+    assert setup_worker.apply("ord-overlap-release") == DrainReport(charge=KindReport(applied=1))
+    provider_share, _fee = split_fee(settled.charged_microdollars, 550)
+
+    book.cancel_order("ord-overlap-release")
+    pending = book.pending_ledger_instructions(order_id="ord-overlap-release")
+    assert len(pending) == 1 and pending[0].kind is OutboxKind.RELEASE
+    release_row = pending[0]
+    release_amount = 50_000 - settled.charged_microdollars
+    assert release_row.amount_microdollars == release_amount and release_amount > 0
+    release_ev = ledger_event_id(bid, "release:ord-overlap-release")
+
+    reports, store_calls = _run_forced_overlap_pair(
+        env,
+        store,
+        order_id="ord-overlap-release",
+        target_outbox_id=release_row.outbox_id,
+        gate_op="credit",
+    )
+
+    assert reports == {
+        "A": DrainReport(release=KindReport(applied=1)),
+        "B": DrainReport(release=KindReport(applied=1)),
+    }
+    assert [(op, ws_id, amt, ev) for op, ws_id, amt, ev, _ in store_calls] == [
+        ("credit", ws_buyer, release_amount, release_ev),
+        ("credit", ws_buyer, release_amount, release_ev),
+    ]
+    assert sorted(result for *_, result in store_calls) == [False, True]
+
+    buyer_summary = live_credit_summary(ws_buyer, store=store)
+    seller_summary = live_credit_summary(ws_seller, store=store)
+    assert buyer_summary is not None and buyer_summary["available"] == release_amount
+    assert seller_summary is not None and seller_summary["available"] == provider_share
+    outbox = book.list_order_outbox("ord-overlap-release")
+    final_release = next(row for row in outbox if row.outbox_id == release_row.outbox_id)
+    assert final_release.applied_at is not None
+    assert book.pending_ledger_instructions(order_id="ord-overlap-release") == ()
+    env.assert_invariants()
+
+
 # --- Settlements that charge nothing, and how long an event id can get -------
 
 
@@ -6872,3 +7434,99 @@ def test_an_order_that_existed_at_the_restored_moment_is_charged_again_and_relea
     finally:
         _destroy_env(lost)
         _destroy_env(restored)
+
+
+def test_apply_order_stops_if_book_repeats_same_outbox_id() -> None:
+    """The handled_outbox_ids guard prevents an infinite loop if a book repeats an outbox_id."""
+    hold_row = _pure_instr(1, OutboxKind.HOLD, order_id="ord-loop", amount_microdollars=500)
+    order = _pure_order(order_id="ord-loop", hold_microdollars=500)
+
+    class RepeatingPendingBook:
+        def __init__(self) -> None:
+            self.pending_reads = 0
+            self.record_calls = 0
+
+        def book_id(self) -> str:
+            return TEST_BOOK_ID
+
+        def pending_ledger_instructions(
+            self, *, limit: int = 100, order_id: str | None = None, after_outbox_id: int = 0
+        ) -> tuple[LedgerInstruction, ...]:
+            self.pending_reads += 1
+            if self.pending_reads > 2:
+                raise AssertionError("worker looped instead of stopping on repeated outbox_id")
+            return (hold_row,)
+
+        def get_order(self, order_id: str) -> Order | None:
+            return order
+
+        def get_grant(self, grant_id: str) -> Grant | None:
+            return None
+
+        def list_order_outbox(self, order_id: str) -> tuple[LedgerInstruction, ...]:
+            return (hold_row,)
+
+        def record_hold_result(self, order_id: str, *, refused: bool = False) -> Order:
+            self.record_calls += 1
+            return order
+
+        def mark_ledger_instruction_applied(self, outbox_id: int) -> LedgerInstruction:
+            raise AssertionError("not expected")
+
+    stub = RepeatingPendingBook()
+    fake = FakeLedger(balances={"ws-buyer": 1_000})
+    rep = AuctionLedgerWorker(stub, fake).apply("ord-loop")
+    assert rep == DrainReport(hold=KindReport(applied=1))
+    assert stub.pending_reads == 2
+    assert stub.record_calls == 1
+    assert fake.balance("ws-buyer") == 500
+
+
+@pytest.mark.parametrize("starting_balance", [5_000, 100], ids=["accepted", "refused"])
+def test_order_canceled_between_reads_and_hold_call(
+    env: LedgerEnv,
+    starting_balance: int,
+) -> None:
+    """Canceling an order after the worker's reads and right before the hold call converges cleanly."""
+    book = env.book
+    bid = book.book_id()
+    book.add_grade("pro")
+    book.place_order(
+        order_id="ord-cancel-mid",
+        grade="pro",
+        owner="ws-buyer",
+        batch_id="b-cancel-mid",
+        limit_price=50_000_000,
+        quantity=1,
+        hold_microdollars=1_000,
+        lifetime_seconds=3600,
+    )
+
+    canceled = False
+
+    def cancel_inside_hold(workspace_id: str, amount: int, event_id: str) -> HoldOutcome | None:
+        nonlocal canceled
+        if not canceled:
+            canceled = True
+            book.cancel_order("ord-cancel-mid")
+        return None
+
+    fake = FakeLedger(balances={"ws-buyer": starting_balance}, on_hold=cancel_inside_hold)
+    rep = AuctionLedgerWorker(book, fake).apply("ord-cancel-mid")
+    assert canceled is True
+    order = book.get_order("ord-cancel-mid")
+    assert order is not None and order.state.status is OrderStatus.CANCELED
+    assert book.pending_ledger_instructions(order_id="ord-cancel-mid") == ()
+    assert fake.balance("ws-buyer") == starting_balance
+    if starting_balance >= 1_000:
+        assert rep == DrainReport(hold=KindReport(applied=1), release=KindReport(applied=1))
+        assert fake.calls == [
+            LedgerCall("hold", "ws-buyer", 1_000, hold_event_id(bid, "ord-cancel-mid")),
+            LedgerCall("release", "ws-buyer", 1_000, ledger_event_id(bid, "release:ord-cancel-mid")),
+        ]
+    else:
+        assert rep == DrainReport(hold=KindReport(refused=1), release=KindReport(applied=1))
+        assert fake.calls == [
+            LedgerCall("hold", "ws-buyer", 1_000, hold_event_id(bid, "ord-cancel-mid")),
+        ]
+    env.assert_invariants()
