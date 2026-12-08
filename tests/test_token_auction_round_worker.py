@@ -356,7 +356,7 @@ def scratch_schema(admin_conn: psycopg.Connection[Any]) -> Iterator[str]:
 @pytest.mark.parametrize(
     ("now", "last_minute", "expected_wait", "expected_minute"),
     [
-        # Startup (last_minute is None) runs immediately, shifting by 0.5s.
+        # Startup (last_minute is None): due at once, or half a second into the minute.
         (
             datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC),
             None,
@@ -364,12 +364,12 @@ def scratch_schema(admin_conn: psycopg.Connection[Any]) -> Iterator[str]:
             datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
         ),
         (
-            datetime(2026, 12, 8, 12, 0, 0, 499_000, tzinfo=UTC),
+            datetime(2026, 12, 8, 12, 0, 0, 100_000, tzinfo=UTC),
             None,
-            0.0,
-            datetime(2026, 12, 8, 11, 59, tzinfo=UTC),
+            0.4,
+            datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
         ),
-        # Already ran in this shifted minute: wait until next minute + 0.5s.
+        # Already ran in this minute: wait until next minute + 0.5s.
         (
             datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC),
             datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
@@ -386,9 +386,9 @@ def scratch_schema(admin_conn: psycopg.Connection[Any]) -> Iterator[str]:
             datetime(2026, 12, 8, 12, 1, 0, 400_000, tzinfo=UTC),
             datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
             0.1,
-            datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
+            datetime(2026, 12, 8, 12, 1, tzinfo=UTC),
         ),
-        # Exact turn of shifted minute: run at once.
+        # Half a second into the next minute: run at once.
         (
             datetime(2026, 12, 8, 12, 1, 0, 500_000, tzinfo=UTC),
             datetime(2026, 12, 8, 12, 0, tzinfo=UTC),
@@ -422,6 +422,14 @@ def test_next_run_wait_seconds_arithmetic(
     assert wait == pytest.approx(expected_wait)
     assert current_minute == expected_minute
     assert current_minute.tzinfo == UTC
+
+
+def test_a_process_that_has_not_held_a_round_starts_before_one_that_has() -> None:
+    now = datetime(2026, 12, 8, 12, 1, 0, 100_000, tzinfo=UTC)
+    last = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
+    first, _ = round_worker.next_run_wait_seconds(now, last, round_worker.FIRST_START_DELAY_SECONDS)
+    later, _ = round_worker.next_run_wait_seconds(now, last)
+    assert (first, later) == (pytest.approx(0.15), pytest.approx(0.4))
 
 
 def test_health_server_endpoints_port_env_and_silent_access_log(
@@ -684,24 +692,25 @@ _ROUND_BOOK_REFUSED = (RoundOutcome.REFUSED, RoundRefusedReason.BOOK_REFUSED)
 
 
 @pytest.mark.parametrize(
-    ("rounds", "held"),
+    ("rounds", "expected"),
     [
-        ((_ROUND_ERROR, _ROUND_ERROR), False),
-        ((_ROUND_CONFLICT, _ROUND_CONFLICT), False),
-        ((_ROUND_BOOK_REFUSED, _ROUND_ERROR), False),
-        (((RoundOutcome.CLEARED, None), _ROUND_ERROR), True),
-        (((RoundOutcome.NO_TRADE, None), _ROUND_CONFLICT), True),
-        (((RoundOutcome.HALTED, RoundRefusedReason.HALTED), _ROUND_ERROR), True),
-        (((RoundOutcome.REFUSED, RoundRefusedReason.TOO_SOON), _ROUND_ERROR), True),
+        ((_ROUND_ERROR, _ROUND_ERROR), "failed"),
+        ((_ROUND_CONFLICT, _ROUND_CONFLICT), "failed"),
+        ((_ROUND_BOOK_REFUSED, _ROUND_ERROR), "failed"),
+        (((RoundOutcome.CLEARED, None), _ROUND_ERROR), "held"),
+        (((RoundOutcome.NO_TRADE, None), _ROUND_CONFLICT), "held"),
+        (((RoundOutcome.HALTED, RoundRefusedReason.HALTED), _ROUND_ERROR), "held"),
+        # Another process, such as the revision to be replaced, held it first.
+        (((RoundOutcome.REFUSED, RoundRefusedReason.TOO_SOON), _ROUND_ERROR), "held elsewhere"),
     ],
 )
-def test_a_run_that_held_no_round_is_a_failed_run_for_the_worker(
+def test_the_rounds_of_a_run_decide_whether_the_worker_is_ready_and_whether_it_gives_up(
     rounds: tuple[tuple[RoundOutcome, RoundRefusedReason | None], ...],
-    held: bool,
+    expected: str,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """With the sweep and the drain fine, the rounds decide: health 200 at once, or 503 and giving up."""
+    """The sweep and the drain work every time here, which makes no difference to either."""
     monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
     report = TickReport(
         rounds=tuple(
@@ -726,6 +735,8 @@ def test_a_run_that_held_no_round_is_a_failed_run_for_the_worker(
     server = round_worker.HealthServer(host="127.0.0.1", port=0)
     observed: list[tuple[int, dict[str, Any]]] = []
     heartbeats: list[str] = []
+    runs = round_worker.MAX_FAILED_RUNS
+    starting = (503, {"status": "starting"})
 
     class _Service:
         def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
@@ -737,7 +748,7 @@ def test_a_run_that_held_no_round_is_a_failed_run_for_the_worker(
 
     def _on_wait(_timeout: float) -> float | None:
         observed.append(_http_health(server.port))
-        if held or len(observed) > round_worker.MAX_FAILED_RUNS:
+        if expected == "held" or len(observed) > runs:
             stop.set()
         return None
 
@@ -754,14 +765,94 @@ def test_a_run_that_held_no_round_is_a_failed_run_for_the_worker(
             pending_pauses=lambda *_a, **_k: 0,
             sender_available=lambda _s: False,
         )
-    if held:
-        assert (rc, observed) == (0, [(200, {"status": "ok"})])
-        return
-    runs = round_worker.MAX_FAILED_RUNS
-    assert (rc, observed) == (1, [(503, {"status": "starting"})] * (runs - 1))
-    # The heartbeat is the run's own and follows the job's rule: some part worked.
-    assert len(heartbeats) == runs
-    assert any(r.getMessage() == f"auction_rounds.giving_up failed_runs={runs}" for r in caplog.records)
+    gave_up = any(r.getMessage() == f"auction_rounds.giving_up failed_runs={runs}" for r in caplog.records)
+    if expected == "held":
+        assert (rc, observed, gave_up) == (0, [(200, {"status": "ok"})], False)
+    elif expected == "held elsewhere":
+        assert (rc, gave_up) == (0, False)
+        assert set(map(str, observed)) == {str(starting)} and len(heartbeats) > runs
+    else:
+        assert (rc, observed, gave_up) == (1, [starting] * (runs - 1), True)
+        # The heartbeat is the run's own and follows the job's rule: some part worked.
+        assert len(heartbeats) == runs
+
+
+@pytest.mark.parametrize("can_hold_a_round", [True, False])
+def test_a_new_revision_is_ready_only_once_it_has_held_a_round_before_the_one_it_replaces(
+    can_hold_a_round: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The revision being replaced holds each minute's round 0.5 s in; this one starts at 0:40."""
+    monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
+    wall = [datetime(2026, 12, 8, 12, 0, 40, tzinfo=UTC)]
+    server = round_worker.HealthServer(host="127.0.0.1", port=0)
+    runs: list[tuple[str, RoundOutcome]] = []
+    statuses: list[int] = []
+
+    class _Service:
+        def tick(self, *, budget_seconds: float = 40.0, clock: Any = None) -> TickReport:
+            started = wall[0]
+            in_minute = started.second + started.microsecond / 1e6
+            # A minute has one round, so whichever of the two comes first decides.
+            refused = RoundRefusedReason.TOO_SOON if not statuses or in_minute > 0.5 else None
+            if refused is not None:
+                outcome = RoundOutcome.REFUSED
+            else:
+                outcome = RoundOutcome.NO_TRADE if can_hold_a_round else RoundOutcome.ERROR
+            runs.append((started.strftime("%M:%S.%f")[:-3], outcome))
+            wall[0] = started + timedelta(seconds=0.1)
+            return TickReport(
+                rounds=(
+                    GradeRoundReport("advanced", outcome, None, None, 0, 0, 0, 0, refused, None, 1),
+                ),
+                sweep=SweepReport(0, 1, False, False, None, 0),
+                ledger=LedgerDrainReport(0, 0, 0, 1, True, False, None, 0),
+                error_count=int(outcome is RoundOutcome.ERROR),
+                rounds_duration_ms=1,
+                duration_ms=2,
+                book_id="0123456789ab",
+                fence=FenceReport(outcome=FenceOutcome.OPEN, book_mark=1, ledger_mark=1),
+                resting=(),
+            )
+
+        def close(self) -> None:
+            return None
+
+    def _on_wait(_timeout: float) -> float | None:
+        statuses.append(_http_health(server.port)[0])
+        if len(statuses) == 3:
+            stop.set()
+        return None
+
+    stop = _FakeStopEvent(wall, on_wait=_on_wait)
+    with caplog.at_level(logging.ERROR):
+        rc = round_worker.main(
+            settings=_make_cfg(),
+            service=_Service(),
+            now=lambda: wall[0],
+            stop_event=stop,
+            watchdog=_RecordingWatchdog(),
+            health_server=server,
+            heartbeat=lambda *_a, **_k: None,
+            pending_pauses=lambda *_a, **_k: 0,
+            sender_available=lambda _s: False,
+        )
+    assert rc == 0
+    if can_hold_a_round:
+        assert statuses == [503, 200, 200]
+        assert runs == [
+            ("00:40.000", RoundOutcome.REFUSED),
+            ("01:00.250", RoundOutcome.NO_TRADE),
+            ("02:00.500", RoundOutcome.NO_TRADE),
+        ]
+    else:
+        assert statuses == [503, 503, 503]
+        assert runs == [
+            ("00:40.000", RoundOutcome.REFUSED),
+            ("01:00.250", RoundOutcome.ERROR),
+            ("02:00.250", RoundOutcome.ERROR),
+        ]
 
 
 def test_health_503_when_settings_fail_never_200(
@@ -1075,7 +1166,7 @@ def test_failed_build_counts_as_minutes_failed_run_under_watchdog(
 ) -> None:
     """A build failure stays under the watchdog, takes that minute, and gives up after five minutes."""
     monkeypatch.setattr(round_worker, "init_sentry", lambda _s: None)
-    wall = [datetime(2026, 12, 8, 12, 0, 0, 500_000, tzinfo=UTC)]
+    wall = [datetime(2026, 12, 8, 12, 0, 0, 250_000, tzinfo=UTC)]
     stop = _FakeStopEvent(wall)
     watchdog = _RecordingWatchdog()
     health = _NullHealthServer()
@@ -1104,7 +1195,7 @@ def test_failed_build_counts_as_minutes_failed_run_under_watchdog(
         )
     assert rc == 1
     assert build_times == [
-        datetime(2026, 12, 8, 12, minute, 0, 500_000, tzinfo=UTC) for minute in range(5)
+        datetime(2026, 12, 8, 12, minute, 0, 250_000, tzinfo=UTC) for minute in range(5)
     ]
     assert stop.waits == pytest.approx([59.9, 59.9, 59.9, 59.9])
     assert health.statuses == []

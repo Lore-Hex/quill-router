@@ -3,9 +3,10 @@
 
 Starts a standard-library HTTP health listener on ``0.0.0.0:$PORT`` before
 loading settings or opening any store. The health endpoint answers 503 until
-the worker finishes its first non-failed run, or 200 once it finds the market
-switched off. A ``faulthandler`` watchdog bounds waits, builds, runs, and
-shutdown after SIGTERM or SIGINT.
+this process has held a round itself or found none to hold (the rounds paused,
+the book stopped, the market switched off), and 200 from then on. A
+``faulthandler`` watchdog bounds waits, builds, runs, and shutdown after
+SIGTERM or SIGINT.
 """
 
 from __future__ import annotations
@@ -32,7 +33,6 @@ from trusted_router.token_auction.fence import FenceOutcome
 from trusted_router.token_auction.service import (
     RoundOutcome,
     RoundRefusedReason,
-    TickReport,
     _innermost_frame_location,
     build_auction_service,
 )
@@ -42,23 +42,22 @@ logger = logging.getLogger("trusted_router.token_auction.round_worker")
 
 DEFAULT_PORT = 8080
 START_DELAY_SECONDS = 0.5
+# A process that has not yet held a round starts a little sooner. The revision
+# it is about to replace is still running, and would otherwise often hold the
+# minute's rounds first and leave none to prove this one with.
+FIRST_START_DELAY_SECONDS = 0.25
 MAX_FAILED_RUNS = 5
 RUN_LIMIT_SECONDS = 150.0
 WAIT_WATCHDOG_MARGIN_SECONDS = 30.0
 STOP_LIMIT_SECONDS = 6.0
+# Fence outcomes that leave a run with no rounds to hold, which is no failure.
+NO_ROUNDS_DUE = (FenceOutcome.STOPPED, FenceOutcome.PAUSED)
+# Round outcomes that say that this run held the grade's round.
+ROUND_HELD = (RoundOutcome.CLEARED, RoundOutcome.NO_TRADE, RoundOutcome.HALTED)
 # Cloud Run sends SIGKILL ten seconds after SIGTERM; keep post-main exit waits
 # within the margin left after STOP_LIMIT_SECONDS.
 EXIT_JOIN_SECONDS = 1.0
 EXIT_HANDLER_SECONDS = 2.0
-
-
-def _held_a_round(report: TickReport | None) -> bool:
-    """Whether some grade's round was held in this minute, by this run or by another."""
-    return report is not None and any(
-        r.outcome in (RoundOutcome.CLEARED, RoundOutcome.NO_TRADE, RoundOutcome.HALTED)
-        or r.refused_reason is RoundRefusedReason.TOO_SOON
-        for r in report.rounds
-    )
 
 
 def _error_fields(exc: Exception) -> tuple[str, str]:
@@ -143,19 +142,20 @@ class _FaultHandlerWatchdog:
         self._dump_fd = self._stderr_fd = None
 
 
-def next_run_wait_seconds(now: datetime, last_minute: datetime | None) -> tuple[float, datetime]:
-    """Return ``(wait_seconds, shifted_minute)`` for timezone-aware UTC inputs.
+def next_run_wait_seconds(
+    now: datetime, last_minute: datetime | None, delay_seconds: float = START_DELAY_SECONDS,
+) -> tuple[float, datetime]:
+    """Return how long to wait for this process's next run, and the UTC minute ``now`` is in.
 
-    Shifts each UTC minute forward by ``START_DELAY_SECONDS`` so runs reach the
-    exchange database just after the minute turns on the database clock.
-    Returns ``0.0`` when this process has not yet run in the current shifted
-    minute, and otherwise the seconds until the next shifted minute starts.
+    A run starts ``delay_seconds`` after its minute begins, because the exchange
+    database's clock decides which minute a round belongs to. A minute in which
+    this process has not run yet is due at once when that moment has passed.
     """
-    current_minute = (now - timedelta(seconds=START_DELAY_SECONDS)).replace(second=0, microsecond=0)
-    if last_minute is None or current_minute != last_minute:
-        return 0.0, current_minute
-    next_start = current_minute + timedelta(minutes=1, seconds=START_DELAY_SECONDS)
-    return (next_start - now).total_seconds(), current_minute
+    minute = now.replace(second=0, microsecond=0)
+    start = minute + timedelta(seconds=delay_seconds)
+    if minute == last_minute:
+        start += timedelta(minutes=1)
+    return max(0.0, (start - now).total_seconds()), minute
 
 
 def main(
@@ -238,15 +238,21 @@ def main(
         ready = False
 
         while not stop.is_set():
-            wait_seconds, current_minute = next_run_wait_seconds(wall_clock(), last_minute)
+            wait_seconds, minute = next_run_wait_seconds(
+                wall_clock(), last_minute,
+                START_DELAY_SECONDS if ready else FIRST_START_DELAY_SECONDS,
+            )
             if wait_seconds > 0.0:
                 _arm(wait_seconds + WAIT_WATCHDOG_MARGIN_SECONDS)
                 stop.wait(wait_seconds)
                 continue
 
-            run_failed = False
+            _arm(RUN_LIMIT_SECONDS)
+            if stop.is_set():
+                break
+
+            run_failed = proven = False
             if runner is None:
-                _arm(RUN_LIMIT_SECONDS)
                 try:
                     runner = tick_cli.build_tick_runner(
                         active_settings, store=store, service=service,
@@ -254,25 +260,25 @@ def main(
                     )
                 except Exception as exc:
                     logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
-                if runner is None:
-                    last_minute, run_failed = current_minute, True
-                else:
-                    _, current_minute = next_run_wait_seconds(wall_clock(), None)
-
-            if runner is not None:
-                _arm(RUN_LIMIT_SECONDS)
-                if stop.is_set():
-                    break
-                last_minute = current_minute
+                if runner is not None:
+                    continue  # Building may have taken longer than the minute: look again.
+                last_minute, run_failed = minute, True
+            else:
+                last_minute = minute
                 try:
                     exit_code, report = runner.run_once(
                         heartbeat=heartbeat, pending_pauses=pending_pauses,
                         sender_available=sender_available,
                     )
-                    outcome = report.fence.outcome if report and report.fence else None
-                    run_failed = outcome not in (
-                        FenceOutcome.STOPPED, FenceOutcome.PAUSED,
-                    ) and (exit_code != 0 or not _held_a_round(report))
+                    rounds = report.rounds if report else ()
+                    if report and report.fence and report.fence.outcome in NO_ROUNDS_DUE:
+                        proven = True
+                    else:
+                        proven = any(r.outcome in ROUND_HELD for r in rounds)
+                        already_held = any(
+                            r.refused_reason is RoundRefusedReason.TOO_SOON for r in rounds
+                        )
+                        run_failed = exit_code != 0 or not (proven or already_held)
                 except Exception as exc:
                     logger.error("auction_rounds.run_failed error_type=%s where=%s", *_error_fields(exc))
                     run_failed = True
@@ -286,11 +292,11 @@ def main(
                 if not stop.is_set() and failed_runs >= MAX_FAILED_RUNS:
                     logger.error("auction_rounds.giving_up failed_runs=%d", failed_runs)
                     return 1
-            else:
-                failed_runs = 0
-                if not ready:
-                    ready = True
-                    active_health.set_status("ok")
+                continue
+            failed_runs = 0
+            if proven and not ready:
+                ready = True
+                active_health.set_status("ok")
 
         logger.info("auction_rounds.stopped")
         return 0

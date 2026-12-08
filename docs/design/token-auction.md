@@ -835,7 +835,10 @@ provider enclave ◀──requests── batch worker ◀──claim── grant
   round itself comes between the minute and its prices: starting a job each
   minute took longer than the minute. It starts a run half a second after
   the minute, because the database's clock decides which minute a round is
-  in, and a run that is early by that clock would be refused. A run that
+  in, and a run that is early by that clock would be refused. A new process
+  starts a quarter of a second sooner until it has held a round itself,
+  because during a release it has to hold one, while the old process still
+  runs, before it may take the old one's place. A run that
   took longer than its minute is followed at once by one for the minute it
   ended in; the minutes between have no round. A failed run is logged and
   the loop goes on. The process ends, for the platform to start another, when
