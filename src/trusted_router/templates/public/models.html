@@ -92,17 +92,28 @@
         </fieldset>
       </details>
     </div>
-    <label class="models-filter models-filter-sort">
-      <span class="models-filter-label">Sort</span>
-      <select class="models-select" data-model-sort>
-        <option value="featured">Our picks</option>
-        <option value="price">Lowest input price</option>
-        <option value="output">Lowest output price</option>
-        <option value="context">Largest context</option>
-        <option value="providers">Most providers</option>
-        <option value="name">Name</option>
+    {%- set sort_options = [("featured", "Our picks"), ("price", "Lowest input price"), ("output", "Lowest output price"), ("context", "Largest context"), ("providers", "Most providers"), ("name", "Name")] %}
+    <div class="models-filter models-filter-sort">
+      <span class="models-filter-label" id="models-sort-label">Sort</span>
+      {#- The hidden select holds the sort value for models.js and the URL; the dropdown below sets it. #}
+      <select class="models-select" data-model-sort hidden aria-hidden="true" tabindex="-1">
+        {%- for value, label in sort_options %}
+        <option value="{{ value }}">{{ label }}</option>
+        {%- endfor %}
       </select>
-    </label>
+      <details class="models-dd" data-models-dd data-sort-dd>
+        <summary aria-describedby="models-sort-label"><span data-sort-summary>Our picks</span></summary>
+        <fieldset class="models-dd-panel">
+          <legend class="models-dd-legend">Sort</legend>
+          {%- for value, label in sort_options %}
+          <label class="models-dd-option models-dd-check">
+            <input type="radio" name="models-sort" value="{{ value }}" data-sort-option{% if value == 'featured' %} checked{% endif %}>
+            <span class="models-dd-tag" data-option-label>{{ label }}</span>
+          </label>
+          {%- endfor %}
+        </fieldset>
+      </details>
+    </div>
     <label class="models-open-weights">
       <input type="checkbox" data-open-weights-filter>
       <span>Open weights</span>
@@ -227,12 +238,21 @@
   <section class="models-tools" aria-labelledby="models-tools-heading">
     <h2 id="models-tools-heading">Go deeper</h2>
     <nav class="models-tools-links" aria-label="Model tools">
-      <a href="/choose">Guided model chooser</a>
-      <a href="/compare/models">Compare models</a>
-      <a href="/for-developers">API quickstart</a>
-      <a href="/docs#model-changes">Route change alerts</a>
-      <a href="/v1/models/changes.atom" type="application/atom+xml">Subscribe via Atom</a>
-      <a href="/support?category=model#support-inquiry" data-model-request>Request a model</a>
+      <div class="models-tools-group">
+        <h3>Choose</h3>
+        <a href="/choose">Guided model chooser</a>
+        <a href="/compare/models">Compare models</a>
+      </div>
+      <div class="models-tools-group">
+        <h3>Build</h3>
+        <a href="/for-developers">API quickstart</a>
+        <a href="/support?category=model#support-inquiry" data-model-request>Request a model</a>
+      </div>
+      <div class="models-tools-group">
+        <h3>Stay updated</h3>
+        <a href="/docs#model-changes">Route change alerts</a>
+        <a href="/v1/models/changes.atom" type="application/atom+xml">Subscribe via Atom</a>
+      </div>
     </nav>
   </section>
 </section>

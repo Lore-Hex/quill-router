@@ -22,6 +22,8 @@
   const privacySummary = explorer.querySelector("[data-privacy-summary]");
   const originOptions = [...explorer.querySelectorAll("[data-origin-option]")];
   const originSummary = explorer.querySelector("[data-origin-summary]");
+  const sortSummary = explorer.querySelector("[data-sort-summary]");
+  const sortOptions = [...explorer.querySelectorAll("[data-sort-option]")];
   const openWeights = explorer.querySelector("[data-open-weights-filter]");
   const dropdowns = [...explorer.querySelectorAll("[data-models-dd]")];
   const sheet = explorer.querySelector("[data-filter-sheet]");
@@ -147,6 +149,8 @@
       else th.removeAttribute("aria-sort");
     });
     const chosenPrivacy = privacyOptions.find((option) => option.checked);
+    sortOptions.forEach((option) => { option.checked = option.value === sort.value; });
+    if (sortSummary) sortSummary.textContent = sort.options[sort.selectedIndex].textContent;
     privacySummary.textContent = chosenPrivacy ? chosenPrivacy.closest("label").querySelector("[data-option-label]").textContent : "Open";
     const chosenOrigins = originOptions.filter((option) => option.checked);
     originSummary.textContent = chosenOrigins.length === 0 ? "Any"
@@ -216,6 +220,13 @@
   }));
   search.addEventListener("input", refresh);
   sort.addEventListener("change", refresh);
+  sortOptions.forEach((option) => option.addEventListener("change", () => {
+    sort.value = option.value;
+    refresh();
+    const dropdown = option.closest("details");
+    dropdown.open = false;
+    dropdown.querySelector("summary").focus({ preventScroll: true });
+  }));
   openWeights.addEventListener("change", refresh);
   originOptions.forEach((option) => option.addEventListener("change", refresh));
   privacyOptions.forEach((option) => option.addEventListener("change", () => {
@@ -242,7 +253,11 @@
   // One dropdown open at a time; outside clicks and Escape close it.
   // Inside the Filters panel both lists stay open, so these rules apply to the filter row only.
   dropdowns.forEach((dropdown) => dropdown.addEventListener("toggle", () => {
-    if (panelIsOpen()) return;
+    if (panelIsOpen()) {
+      // In the Filters panel, bring the opened Sort list fully into view above the buttons.
+      if (dropdown.open && dropdown.hasAttribute("data-sort-dd")) dropdown.scrollIntoView({ block: "end", behavior: "smooth" });
+      return;
+    }
     if (dropdown.open) dropdowns.forEach((other) => { if (other !== dropdown) other.open = false; });
   }));
   document.addEventListener("click", (event) => {
@@ -480,7 +495,7 @@
     if (open) {
       sheet.setAttribute("role", "dialog");
       sheet.setAttribute("aria-modal", "true");
-      dropdowns.forEach((dropdown) => { dropdown.open = true; });
+      dropdowns.forEach((dropdown) => { dropdown.open = !dropdown.hasAttribute("data-sort-dd"); });
       sheet.scrollTop = 0;
       sheet.querySelector("#models-filter-sheet-title").focus({ preventScroll: true });
     } else {
