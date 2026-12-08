@@ -40,6 +40,7 @@ EXCLUSIONS = {
         "PostgreSQL dialect adapter: a settlement's token split in the exchange database"
     ),
     "token_auction/views.py": "PostgreSQL dialect adapter: read views over the exchange database",
+    "token_auction/portal_views.py": "PostgreSQL dialect adapter: the provider portal's read views over the exchange database",
 }
 # The Spanner SDK calls that send SQL or DML and whose scopes the manifest tracks.
 SPANNER_DISPATCH_METHODS = frozenset(

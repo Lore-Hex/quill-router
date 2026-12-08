@@ -125,6 +125,7 @@ def render(
             available = summary["available"] if summary else 0
             context["credits_available"] = format_money_display(available)
             context["credits_empty"] = available <= 0
+    context.setdefault("pool_enabled", settings.auction_enabled)
     return render_template(
         template,
         # Every console stylesheet and script must change URL with the release.
@@ -163,6 +164,7 @@ def _console_path_for_active(active: str) -> str:
         "earnings": "/console/earnings",
         "routing": "/console/routing",
         "activity": "/console/activity",
+        "pool": "/console/pool",
         "broadcast": "/console/broadcast",
         "settings": "/console/settings",
         "credits": "/console/credits",
