@@ -326,7 +326,7 @@ TINFOIL_INKLING_SMALL = "thinkingmachines/inkling-2-small"
 # Lyber requires both the new gateway adapter and a cloud-local credential.
 EXPLICIT_GATEWAY_REGIONS_BY_PROVIDER = {
     slug: frozenset({"us-central1", "us-east4", "europe-west4", "us-west1"})
-    for slug in ("lyber", "juice")
+    for slug in ("lyber", "juice", "doubleword")
 }
 # Regolo's decision adapter also requires a cloud-local credential. The Azure
 # bundle has no Regolo entry; only the GCP fleet is verified for this route.

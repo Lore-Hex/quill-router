@@ -48,6 +48,7 @@ EXPIRING_PROVIDER_MANIFEST_SLUGS = frozenset(
         "muna",
         "negbeta",
         "lyber",
+        "doubleword",
         "coralbricks",
         "boundless",
         "zro",

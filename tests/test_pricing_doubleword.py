@@ -63,3 +63,23 @@ def test_rejects_unsupported_cache_pricing(kimi: dict[str, Any], field: str, val
     kimi["cache_pricing"][field] = value
     with pytest.raises(ValueError):
         normalize_rows([kimi])
+
+
+def test_doubleword_exact_managed_zdr_endpoint() -> None:
+    from dataclasses import replace
+
+    from trusted_router.catalog import MODEL_ENDPOINTS
+    from trusted_router.catalog_privacy import endpoint_privacy_tier
+    from trusted_router.provider_contracts import provider_model_available_from_gateway_region
+
+    ep, = (ep for ep in MODEL_ENDPOINTS.values() if ep.provider == "doubleword")
+    assert (ep.id, ep.upstream_id, ep.usage_type) == (f"{MODEL_ID}@doubleword/prepaid", NATIVE_ID, "Credits")
+    assert endpoint_privacy_tier(ep) == 2
+    for other in (replace(ep, upstream_id="unreviewed"), replace(ep, model_id="other/model"),
+                  replace(ep, usage_type="BYOK")):
+        assert endpoint_privacy_tier(other) == 0
+    assert CATALOG.model_id("meta/muse-ember") is None
+    for region in ("us-central1", "us-east4", "us-west1", "europe-west4"):
+        assert provider_model_available_from_gateway_region(ep.provider, ep.model_id, region)
+    for region in ("", "aws-eu-west-1", "azure-australiaeast"):
+        assert not provider_model_available_from_gateway_region(ep.provider, ep.model_id, region)

@@ -1,4 +1,4 @@
-"""Doubleword's authenticated realtime Kimi tariff. Not registered for publication."""
+"""Doubleword's authenticated, organization-managed realtime Kimi tariff."""
 
 from __future__ import annotations
 
@@ -65,13 +65,18 @@ def normalize_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if rate.scaleb(12) != rate.scaleb(12).to_integral_value():
             raise ValueError("doubleword: unsupported sub-microdollar-per-million precision")
     return [{"id": NATIVE_ID, "name": "Kimi K3.1 Pro", "input_modalities": ["text"],
+             "supported_sampling_parameters": ["max_tokens", "reasoning_effort"],
              "output_modalities": ["text"], "pricing": {k: str(v) for k, v in rates.items()}}]
 
 
 CATALOG = DirectOpenAIProvider(DirectOpenAIProviderSpec(
     slug=SLUG, base_url=BASE_URL, catalog_url=URL, api_key_env="DOUBLEWORD_API_KEY",
-    explicit_model_map={NATIVE_ID: MODEL_ID}, normalize_rows=normalize_rows,
+    explicit_model_map={NATIVE_ID: MODEL_ID}, model_id_resolver=lambda _: None, normalize_rows=normalize_rows,
     canary_prompt="Reply with only PONG.", canary_max_tokens=48, canary_expected_content="PONG",
     canary_require_usage=True, canary_require_message=True, canary_require_model_match=True,
     canary_extra_body={"reasoning_effort": "none", "service_tier": "priority"},
 ), manifest_path=MANIFEST_PATH)
+
+UPSTREAM_ID_MAP = CATALOG.upstream_id_map
+fetch = CATALOG.fetch
+write_provider_manifest = CATALOG.write_provider_manifest
