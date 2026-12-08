@@ -669,8 +669,9 @@ def _validate_release(
         return None, "unexpected_release_row_count"
     # Once the release is written the order is final (open=0, granted=0), so no new charge can appear after it;
     # every earlier charge was already applied before pending returned release first and applied_at only moves one way.
+    # Outbox ids are unique, so a charge can never share the release's id; like the hold above, it must be strictly earlier.
     charges = [row for row in outbox if row.kind is OutboxKind.CHARGE]
-    if any(c.outbox_id > instr.outbox_id or c.applied_at is None for c in charges):
+    if any(c.outbox_id >= instr.outbox_id or c.applied_at is None for c in charges):
         return None, "charge_after_or_unapplied_before_release"
     # hold.refused is immutable once hold.applied_at is set, and a refused order never gets charges.
     if hold.refused and charges:
