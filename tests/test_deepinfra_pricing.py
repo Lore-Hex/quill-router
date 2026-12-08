@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import pytest
+
+from scripts.pricing.deepinfra_native import RERANK_NATIVE, tariff
 from scripts.pricing.providers import deepinfra
 
 
@@ -14,6 +17,21 @@ def test_deepinfra_llama_31_70b_deprecation_aliases_to_canonical_model() -> None
         deepinfra._NATIVE_TO_OR_ID["meta-llama/Meta-Llama-3.1-70B-Instruct-Turbo"]
         == canonical
     )
+
+
+@pytest.mark.parametrize("native,cents,expected", [
+    ("Qwen/Qwen3-Reranker-0.6B", 0.000001, 10_000),
+    ("Qwen/Qwen3-Reranker-8B", 0.000005, 50_000),
+])
+def test_native_rerank_price_is_input_only(native, cents, expected):
+    assert native in RERANK_NATIVE
+    row = {"model_name": native, "type": "reranker",
+           "pricing": {"type": "input_tokens", "cents_per_input_token": cents}}
+    assert tariff(row, audio=False) == expected
+    for change in ({"deprecated": True}, {"private": True}, {"type": "text-generation"},
+                   {"pricing": {"type": "per_request", "cents_per_input_token": cents}}):
+        with pytest.raises(ValueError):
+            tariff(row | change, audio=False)
 
 
 def test_deepinfra_fetch_discovers_current_glm_models(monkeypatch) -> None:  # noqa: ANN001

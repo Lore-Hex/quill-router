@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
+
+from bs4 import BeautifulSoup
 
 from scripts.pricing.base import (
     ModelPrice,
@@ -16,8 +19,29 @@ from scripts.pricing.base import (
 )
 from scripts.pricing.manifest import write_embedding_provider_manifest
 from scripts.pricing.parsers import cohere as parser
+from trusted_router.provider_contracts import COHERE_COMMAND_NATIVE
 
 SLUG = "cohere"
+COMMAND_CARDS = {
+    "command-r7b-12-2024": "https://docs.cohere.com/v1/docs/command-r7b",
+    "command-r-08-2024": "https://docs.cohere.com/v2/docs/command-r",
+    "command-r-plus-08-2024": "https://docs.cohere.com/v2/docs/command-r-plus",
+}
+
+
+def command_card_price(html: str, native: str) -> ModelPrice:
+    text = BeautifulSoup(html, "html.parser").get_text(" ", strip=True)
+    if native not in COHERE_COMMAND_NATIVE or f"Model ID {native} " not in text:
+        raise ValueError("Wrong Cohere Command model card")
+    rates = re.findall(r"Pricing Input \$\s*([\d.]+) / 1M tokens Output \$\s*([\d.]+) / 1M tokens", text)
+    if len(rates) != 1:
+        raise ValueError("Missing or ambiguous Cohere Command tariff")
+    prompt, completion = (Decimal(value) * 1_000_000 for value in rates[0])
+    if min(prompt, completion) <= 0 or any(v != v.to_integral_value() for v in (prompt, completion)):
+        raise ValueError("Invalid Cohere Command tariff")
+    return ModelPrice(int(prompt), int(completion))
+
+
 URL = "https://cohere.com/pricing"
 EXPECTED_MODELS = ["cohere/embed-v4.0"]
 # Pricing labels are not API identifiers. Add entries only with API evidence.
@@ -93,6 +117,13 @@ def fetch() -> ProviderPricingResult:
         model_id = "cohere/" + name.lower().replace(" ", "-")
         if model_id not in result.prices:
             result.notes.append(f"skipped {name}: no positive per-token price (source unit: {unit})")
+    for native, card in COMMAND_CARDS.items():
+        model_id = "cohere/" + native
+        try:
+            result.prices[model_id] = command_card_price(fetch_html(card), native)
+        except Exception:  # A moved card must not erase a verified tariff or stop embedding refresh.
+            result.notes.append(f"{model_id}: first-party model card unavailable; kept committed tariff")
+            result.price_holds[model_id] = "first-party Command tariff unavailable"
     result.price_index_model_ids = frozenset(key for key in result.prices
                                              if not key.startswith("cohere/rerank-"))
     return result
@@ -112,6 +143,20 @@ def write_provider_manifest(result: ProviderPricingResult) -> list[str]:
     notes.extend(f"skipped {key}: no documented API id for pricing label" for key in sorted(unknown))
     raw = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     by_id = {r.get("id"): r for r in raw["models"] if isinstance(r, dict)}
+    for native, card in COMMAND_CARDS.items():
+        mid = "cohere/" + native
+        price = result.prices.get(mid)
+        if price is None or mid in result.price_holds:
+            continue
+        row = by_id.get(mid)
+        if row is None:
+            row = {"id": mid}
+            raw["models"].append(row)
+        row.update(upstream_id=native, display_name=native, model_type="chat",
+                   endpoints=["chat/completions"], input_modalities=["text"], output_modalities=["text"],
+                   context_length=128_000, max_output_tokens=4_000, limits_source="api",
+                   input_token_price_per_m=price.prompt_micro_per_m,
+                   output_token_price_per_m=price.completion_micro_per_m, pricing_source=card)
     for model_id, native in EMBED5_UPSTREAM_IDS.items():
         existing = by_id.get(model_id)
         price = result.prices.get(model_id)

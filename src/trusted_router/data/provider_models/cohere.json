@@ -3,9 +3,9 @@
   "provider": "cohere",
   "source": "https://docs.cohere.com/docs/cohere-embed",
   "pricing_source": "https://cohere.com/pricing",
-  "generated_at": "2026-12-08T14:15:22Z",
+  "generated_at": "2026-12-08T17:15:45Z",
   "price_scale": "microdollars_per_million",
-  "model_count": 7,
+  "model_count": 10,
   "models": [
     {
       "id": "cohere/embed-v4.0",
@@ -121,6 +121,69 @@
       "input_token_price_per_m": 120000,
       "output_token_price_per_m": 0,
       "pricing_source": "https://cohere.com/pricing"
+    },
+    {
+      "id": "cohere/command-r7b-12-2024",
+      "upstream_id": "command-r7b-12-2024",
+      "display_name": "command-r7b-12-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 37500,
+      "output_token_price_per_m": 150000,
+      "pricing_source": "https://docs.cohere.com/v1/docs/command-r7b"
+    },
+    {
+      "id": "cohere/command-r-08-2024",
+      "upstream_id": "command-r-08-2024",
+      "display_name": "command-r-08-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 150000,
+      "output_token_price_per_m": 600000,
+      "pricing_source": "https://docs.cohere.com/v2/docs/command-r"
+    },
+    {
+      "id": "cohere/command-r-plus-08-2024",
+      "upstream_id": "command-r-plus-08-2024",
+      "display_name": "command-r-plus-08-2024",
+      "model_type": "chat",
+      "endpoints": [
+        "chat/completions"
+      ],
+      "input_modalities": [
+        "text"
+      ],
+      "output_modalities": [
+        "text"
+      ],
+      "context_length": 128000,
+      "max_output_tokens": 4000,
+      "limits_source": "api",
+      "input_token_price_per_m": 2500000,
+      "output_token_price_per_m": 10000000,
+      "pricing_source": "https://docs.cohere.com/v2/docs/command-r-plus"
     }
   ]
 }

@@ -33,7 +33,7 @@ from trusted_router.storage_models import (
     User,
     Workspace,
 )
-from trusted_router.token_auction import lifecycle, pricing
+from trusted_router.token_auction import lifecycle, plain_grade, pricing
 from trusted_router.token_auction.book import (
     ConflictError,
     NotFoundError,
@@ -319,11 +319,14 @@ def _offer_view(
     model_info = MODELS.get(offer.model)
     display_name = model_info.name if model_info is not None else offer.model
     grade_label = pool_portal.grade_title(offer.grade)
+    index_grade_label = pool_portal.grade_title(plain_grade(offer.grade))
     owner_ws = workspace_by_id.get(offer.owner)
     paid_to = owner_ws.name if owner_ws is not None else "an account you are not a member of"
 
     if offer.limit_bps is not None:
-        limit_primary = f"{pool_portal.format_percent_bps(offer.limit_bps)} of the {grade_label} index"
+        limit_primary = (
+            f"{pool_portal.format_percent_bps(offer.limit_bps)} of the {index_grade_label} index"
+        )
         if index_level is not None:
             resolved_price = pricing.price_at(index_level, offer.limit_bps)
             inp, out = pool_portal.format_price_rates(resolved_price)
@@ -358,7 +361,7 @@ def _offer_view(
                 "This model can no longer be offered in this grade, "
                 "so the offer cannot be turned on. Withdraw it."
             )
-        elif not pool_portal.selling_allowed(settings, offer.owner):
+        elif not pool_portal.selling_allowed(settings, offer.provider, offer.owner):
             turn_on_blocked_reason = "Pool is not open to this account yet."
         else:
             can_turn_on = True
@@ -458,6 +461,10 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             exchange = pool_portal.pool_exchange(settings)
             loaded_offers = exchange.views.offers_for_provider(context.provider)
             grades_to_read: list[str] = list(configured_grades)
+            for grade in configured_grades:
+                base = plain_grade(grade)
+                if base not in grades_to_read:
+                    grades_to_read.append(base)
             for offer in loaded_offers:
                 if offer.grade not in grades_to_read:
                     grades_to_read.append(offer.grade)
@@ -473,7 +480,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                 active="pool-offers",
                 page_title=f"{context.provider} Pool offers",
                 page_subtitle=(
-                    "Offer spare capacity on confidential routes to Pool, "
+                    "Offer spare capacity to Pool, "
                     "the auction that runs once a minute."
                 ),
                 console_next_path=f"/provider/{quote(context.provider, safe='')}/offers",
@@ -502,8 +509,15 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         ]
 
         grade_references = []
+        seen_index_grades: set[str] = set()
         for grade in configured_grades:
-            level = index_levels.get(grade)
+            base = plain_grade(grade)
+            if base in seen_index_grades:
+                continue
+            seen_index_grades.add(base)
+            level = index_levels.get(base)
+            if level is None:
+                level = index_levels.get(grade)
             if level is not None:
                 p100 = pricing.price_at(level, pricing.BASIS_POINTS)
                 inp, out = pool_portal.format_price_rates(p100)
@@ -512,8 +526,8 @@ def register_provider_pool_routes(app: FastAPI) -> None:
                 rate_text = None
             grade_references.append(
                 {
-                    "grade": grade,
-                    "label": pool_portal.grade_title(grade),
+                    "grade": base,
+                    "label": pool_portal.grade_title(base),
                     "rate_text": rate_text,
                 }
             )
@@ -541,7 +555,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
         allowed_managed_workspaces = [
             ws
             for ws in managed_workspaces
-            if pool_portal.selling_allowed(settings, ws.id)
+            if pool_portal.selling_allowed(settings, context.provider, ws.id)
         ]
 
         if not choices:
@@ -562,7 +576,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             "provider/pool_offers.html",
             page_title=f"{context.provider} Pool offers",
             page_subtitle=(
-                "Offer spare capacity on confidential routes to Pool, "
+                "Offer spare capacity to Pool, "
                 "the auction that runs once a minute."
             ),
             user=context.user,
@@ -626,7 +640,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             return _offers_redirect(context.provider, error="capacity")
         if workspace_id not in context.management_workspace_ids:
             return _offers_redirect(context.provider, error="workspace")
-        if not pool_portal.selling_allowed(settings, workspace_id):
+        if not pool_portal.selling_allowed(settings, context.provider, workspace_id):
             return _offers_redirect(context.provider, error="workspace_not_allowed")
 
         offer_id = f"offer_{uuid.uuid4().hex}"
@@ -675,7 +689,7 @@ def register_provider_pool_routes(app: FastAPI) -> None:
             return _offers_redirect(context.provider, error="offer_suspended")
         if not pool_portal.can_be_offered(settings, offer.grade, offer.provider, offer.model):
             return _offers_redirect(context.provider, error="not_offerable")
-        if not pool_portal.selling_allowed(settings, offer.owner):
+        if not pool_portal.selling_allowed(settings, offer.provider, offer.owner):
             return _offers_redirect(context.provider, error="workspace_not_allowed")
         try:
             pool_portal.call_exchange(lambda: exchange.book.resume_offer(offer.offer_id))

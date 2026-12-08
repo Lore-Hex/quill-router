@@ -24,6 +24,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from trusted_router.auth import SettingsDep, is_api_key_expired
+from trusted_router.catalog_registry import MODEL_ENDPOINTS
 from trusted_router.config import Settings
 from trusted_router.errors import api_error, assert_workspace_billing_active, expected_api_error
 from trusted_router.routes.internal._shared import require_internal_gateway
@@ -31,11 +32,12 @@ from trusted_router.routes.internal.gateway import _assert_gateway_key_scope
 from trusted_router.storage import STORE
 from trusted_router.storage_key_patch import has_spend_limit
 from trusted_router.storage_models import ApiKey
+from trusted_router.token_auction import is_open_grade
 from trusted_router.token_auction.access import workspace_allowed
 from trusted_router.types import ErrorType
 
 if TYPE_CHECKING:
-    from trusted_router.token_auction.gateway_desk import GatewayDesk
+    from trusted_router.token_auction.gateway_desk import ClaimedGrant, GatewayDesk
     from trusted_router.token_auction.overload import Announce, OverloadWatch
     from trusted_router.token_auction.service import AuctionService
 
@@ -378,6 +380,31 @@ def _require_lease_expires_at(value: datetime | None) -> str:
     return _rfc3339_utc(value)
 
 
+def _open_grant_upstream_model(model: str, provider: str) -> str | None:
+    endpoint = MODEL_ENDPOINTS.get(f"{model}@{provider}/prepaid")
+    if endpoint is None or endpoint.usage_type != "Credits":
+        return None
+    return endpoint.upstream_id or endpoint.model_id
+
+
+def _claimed_grant_payload(item: ClaimedGrant) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "grant_id": item.grant.grant_id,
+        "order_id": item.grant.order_id,
+        "quantity": item.grant.quantity,
+        "price": item.grant.price,
+        "model": item.model,
+        "provider": item.provider,
+        "reveal_provider": item.reveal_provider,
+        "lease_expires_at": _require_lease_expires_at(item.grant.lease_expires_at),
+    }
+    if is_open_grade(item.grant.grade):
+        upstream_model = _open_grant_upstream_model(item.model, item.provider)
+        if upstream_model is not None:
+            payload["upstream_model"] = upstream_model
+    return payload
+
+
 def register(router: APIRouter) -> None:
     @router.post(
         "/internal/gateway/auction/orders/register",
@@ -511,19 +538,7 @@ def register(router: APIRouter) -> None:
             )
         return {
             "data": {
-                "grants": [
-                    {
-                        "grant_id": item.grant.grant_id,
-                        "order_id": item.grant.order_id,
-                        "quantity": item.grant.quantity,
-                        "price": item.grant.price,
-                        "model": item.model,
-                        "provider": item.provider,
-                        "reveal_provider": item.reveal_provider,
-                        "lease_expires_at": _require_lease_expires_at(item.grant.lease_expires_at),
-                    }
-                    for item in claimed
-                ]
+                "grants": [_claimed_grant_payload(item) for item in claimed]
             }
         }
 

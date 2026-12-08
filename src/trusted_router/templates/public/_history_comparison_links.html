@@ -1,0 +1,10 @@
+{% if history_pairs %}
+<section class="panel">
+  <div class="panel-head"><h2>Model availability comparisons</h2></div>
+  <div class="panel-body"><ul>
+    {% for left, right in history_pairs %}
+    <li><a href="/compare/models/{{ left }}/vs/{{ right }}">{{ left }} vs {{ right }}</a></li>
+    {% endfor %}
+  </ul></div>
+</section>
+{% endif %}
