@@ -10,6 +10,8 @@
     {% for mid, model in current_models.items() %}
     <p>Of these two model IDs, <a href="/models/{{ mid }}">{{ model.name }}</a> is currently listed.
     {% if model.context_length > 0 %}Its published context window is {{ "{:,}".format(model.context_length) }} tokens.{% endif %}
+    {% if "image" in model.input_modalities and "text" in model.output_modalities %}For image-to-text work, try the same image and prompt on the listed route and compare the response with your existing output.{% elif model.input_modalities == ("text",) %}For a text workload, replay a representative prompt on this route before switching the model ID.{% endif %}
+    {% if "tools" in model.supported_parameters %}For an application that calls tools, test the same tool definitions and check the returned arguments.{% endif %}
     Check <a href="/models/{{ mid }}/providers">provider availability</a> and <a href="/models/{{ mid }}/pricing">token prices</a> before sending a request.</p>
     {% endfor %}
     {% else %}
