@@ -4360,6 +4360,18 @@ _MODEL_ORIGIN_INDEPENDENT_SAO10K = ModelOrigin(
 )
 
 MODEL_ORIGINS: dict[str, ModelOrigin] = {
+    "krea": ModelOrigin(
+        country=PROVIDER_JURISDICTION_US,
+        lab_name="Krea",
+        source_url="https://www.krea.ai/business-terms",
+        note="KREA.AI, INC. gives its business address in San Francisco, California.",
+    ),
+    "bytedance-seed": ModelOrigin(
+        country=PROVIDER_JURISDICTION_CN,
+        lab_name="ByteDance Seed",
+        source_url="https://www.bytedance.com/about?locale=en",
+        note="ByteDance was founded in Beijing. Model origin is distinct from BytePlus serving location.",
+    ),
     "baai": ModelOrigin(
         country="CN", lab_name="Beijing Academy of Artificial Intelligence",
         source_url="https://huggingface.co/BAAI/bge-m3",
