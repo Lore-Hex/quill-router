@@ -111,9 +111,23 @@ def test_spanner_import_in_an_excluded_file_fails_in_a_copy(tmp_path, relative):
     source = tmp_path / "src"
     shutil.copytree(SRC, source)
     path = source / relative
-    path.write_text(path.read_text() + "\nfrom google.cloud import spanner  # noqa: F401\n")
+    original = path.read_text()
+    # Every spelling of an import that reaches the Google Cloud SDK.
+    for line in (
+        "from google.cloud import spanner",
+        "import google.cloud.spanner",
+        "import google.cloud.spanner_v1 as spanner_v1",
+        "from google import cloud",
+        "from google import cloud as gcloud",
+    ):
+        path.write_text(original + f"\n{line}  # noqa: F401\n")
+        with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
+            assert_exclusions_reviewed(source)
     with pytest.raises(AssertionError, match=r"dialect exclusion broken: .* imports google\.cloud"):
         assert_complete(source)
+    # An import of another google package is not a Spanner import.
+    path.write_text(original + "\nfrom google import auth  # noqa: F401\n")
+    assert_exclusions_reviewed(source)
 
 
 @pytest.mark.parametrize("relative", sorted(EXCLUSIONS))

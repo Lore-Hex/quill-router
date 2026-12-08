@@ -204,9 +204,11 @@ def assert_exclusions_reviewed(src: Path = SRC) -> None:
             if isinstance(node, ast.Import):
                 modules = [alias.name for alias in node.names]
             elif isinstance(node, ast.ImportFrom):
-                modules = [node.module or ""]
+                base = node.module or ""
+                # `from google import cloud` names the package in the alias.
+                modules = [base, *(f"{base}.{alias.name}" for alias in node.names if base)]
             for module in modules:
-                assert not module.startswith("google.cloud"), (
+                assert module != "google.cloud" and not module.startswith("google.cloud."), (
                     f"dialect exclusion broken: {relative} imports {module} at line {node.lineno}; "
                     "a file that can reach Spanner must be inventoried"
                 )
